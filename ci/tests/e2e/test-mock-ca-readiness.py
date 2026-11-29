@@ -5,6 +5,7 @@ import os
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -64,9 +65,9 @@ class ReadinessTest(unittest.TestCase):
             stderr=subprocess.DEVNULL,
         )
         cls.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(cls.ca, key)
-        cls.server.socket = ctx.wrap_socket(cls.server.socket, server_side=True)
+        cls.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        cls.ctx.load_cert_chain(cls.ca, key)
+        cls.server.socket = cls.ctx.wrap_socket(cls.server.socket, server_side=True)
         cls.proxy = http.server.HTTPServer(("127.0.0.1", 0), Handler)
         for server in (cls.server, cls.proxy):
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -94,11 +95,13 @@ class ReadinessTest(unittest.TestCase):
             server.server_close()
         cls.tmp.cleanup()
 
-    def probe(self, host, port, ca, pid, mode, sudo=False):
+    def probe(self, host, port, ca, pid, mode, sudo=False, stalled=False):
         cmd = [
             "bash",
             "-c",
-            'source "$1"; sleep() { :; }; wait_for_mock_ca "$2" "$3" "$4" "$5" "$6"',
+            'source "$1"; sleep() { :; }; '
+            + ("seq() { echo 30; }; " if stalled else "")
+            + 'wait_for_mock_ca "$2" "$3" "$4" "$5" "$6"',
             "probe",
             str(HERE / "mock-ca-readiness.sh"),
             host,
@@ -115,7 +118,12 @@ class ReadinessTest(unittest.TestCase):
                 *cmd,
             ]
         return subprocess.run(
-            cmd, env=self.env, capture_output=True, text=True, check=False
+            cmd,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=8 if stalled else None,
         )
 
     def test_proxy_and_tls(self):
@@ -151,6 +159,51 @@ class ReadinessTest(unittest.TestCase):
         self.assertIn("state=dead", result.stderr)
         self.assertIn(f"{HOSTS[0]}:{port}", result.stderr)
         self.assertNotIn(self.env["https_proxy"], result.stderr)
+
+    def test_stalled_peer_times_out(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(8)
+            done = threading.Event()
+            requests = []
+
+            def stall():
+                try:
+                    conn, _ = listener.accept()
+                    with conn:
+                        conn.settimeout(8)
+                        with self.ctx.wrap_socket(conn, server_side=True) as tls:
+                            request = tls.recv(4096)
+                            requests.append(request)
+                            if request.startswith(b"GET /dir "):
+                                print(
+                                    "stalled peer received GET /dir",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            done.wait(10)
+                except TimeoutError:
+                    pass
+
+            thread = threading.Thread(target=stall)
+            thread.start()
+            try:
+                result = self.probe(
+                    HOSTS[0],
+                    listener.getsockname()[1],
+                    self.ca,
+                    os.getpid(),
+                    "verify",
+                    stalled=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("curl exit=28 category=timeout", result.stderr)
+                self.assertIn("state=alive", result.stderr)
+            finally:
+                done.set()
+                thread.join()
+            self.assertTrue(requests and requests[0].startswith(b"GET /dir "))
 
     def test_original_probe_rejected_by_proxy(self):
         # Run the original curl command directly; its HTTPS CONNECT gets a 403.

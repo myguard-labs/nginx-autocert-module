@@ -7,7 +7,7 @@ wait_for_mock_ca() {
         tls=(-k)
     fi
     for attempt in $(seq 1 30); do
-        if curl -sf "${tls[@]}" --noproxy '*' --resolve "${host}:${port}:127.0.0.1" \
+        if curl -sf "${tls[@]}" --connect-timeout 2 --max-time 3 --noproxy '*' --resolve "${host}:${port}:127.0.0.1" \
             --cacert "$ca" "https://${host}:${port}/dir" >/dev/null 2>&1; then
             return 0
         else
@@ -18,6 +18,7 @@ wait_for_mock_ca() {
     case $rc in
         7) category=connection ;;
         22) category=http ;;
+        28) category=timeout ;;
         35|51|58|60|77|83|90|91) category=tls ;;
         *) category=other ;;
     esac
