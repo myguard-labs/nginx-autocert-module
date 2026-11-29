@@ -254,8 +254,13 @@ fi
     echo "make target is 'none' -- configure only, skipping make"
   elif [ -n "$make_target" ]; then
     make -j"$(nproc)" "$make_target"
+    # Only the modules target guarantees all module objects were built.
+    if [ "$make_target" = "modules" ]; then
+      python3 "$repo_root/ci/tests/build-deps.py" "$PWD"
+    fi
   else
     make -j"$(nproc)"
+    python3 "$repo_root/ci/tests/build-deps.py" "$PWD"
   fi
 )
 
