@@ -20,10 +20,9 @@ NEW_HEADERS = (
     "ngx_autocert_ratecap.h",
     "ngx_autocert_timeconv.h",
 )
-CONTROL_HEADER = "ngx_autocert_acme.h"
 
 
-def check_config() -> None:
+def check_config() -> list[str]:
     config = Path(
         os.environ.get(
             "AUTOCERT_CONFIG", Path(__file__).resolve().parents[2] / "config"
@@ -43,6 +42,7 @@ def check_config() -> None:
     for header in NEW_HEADERS:
         if f"src/{header}" not in block:
             raise RuntimeError(f"config AUTOCERT_DEPS omits {header}")
+    return sorted(configured)
 
 
 def run(directory: Path, *command: str) -> str:
@@ -88,7 +88,7 @@ def rules(database: str) -> dict[str, str]:
 
 
 def check_header(
-    build: Path, database: str, graph: dict[str, str], header: str
+    build: Path, database: str, graph: dict[str, str], header: str, targets: list[str]
 ) -> Path:
     match = re.search(r"(?:^|\s)(\S*/src/" + re.escape(header) + r")(?:\s|$)", database)
     if not match:
@@ -97,9 +97,14 @@ def check_header(
         )
     dependency = match.group(1)
     path = build / dependency
-    targets = [target for target, deps in graph.items() if dependency in deps]
-    if not targets:
+    consumers = {target for target in targets if dependency in graph[target].split()}
+    if not consumers:
         raise RuntimeError(f"no generated object depends on {dependency} in {build}")
+    missing = sorted(set(targets) - consumers)
+    if missing:
+        raise RuntimeError(
+            f"{header} missing from module objects in {build}: {missing}"
+        )
     if rebuilds(build, targets):
         raise RuntimeError(f"build is not current before {header} probe in {build}")
     original = path.stat()
@@ -123,17 +128,12 @@ def check_header(
     return path.parent
 
 
-def check(build: Path) -> None:
+def check(build: Path, headers: list[str]) -> None:
     makefile = build / "Makefile"
     if not makefile.is_file():
         raise RuntimeError(f"missing configured Makefile: {makefile}")
     database = run(build, "make", "-f", "objs/Makefile", "-pn", "modules")
     graph = rules(database)
-    source_root: Path | None = None
-    for header in (*NEW_HEADERS, CONTROL_HEADER):
-        source_root = check_header(build, database, graph, header)
-
-    assert source_root is not None
     module_targets = [
         target
         for target in graph
@@ -141,6 +141,11 @@ def check(build: Path) -> None:
     ]
     if not module_targets:
         raise RuntimeError(f"no module objects found in generated graph in {build}")
+    source_root: Path | None = None
+    for header in headers:
+        source_root = check_header(build, database, graph, header, module_targets)
+
+    assert source_root is not None
     with tempfile.NamedTemporaryFile(
         prefix="autocert-irrelevant-", dir=source_root
     ) as irrelevant:
@@ -158,7 +163,7 @@ def check(build: Path) -> None:
 
 
 def main() -> int:
-    check_config()
+    headers = check_config()
     if sys.argv[1:] == ["--check-config"]:
         print("PASS: AUTOCERT_DEPS covers required production headers")
         return 0
@@ -166,7 +171,7 @@ def main() -> int:
         print(__doc__, file=sys.stderr)
         return 2
     for name in sys.argv[1:]:
-        check(Path(name).resolve())
+        check(Path(name).resolve(), headers)
         print(f"PASS: incremental dependencies in {name}")
     return 0
 
