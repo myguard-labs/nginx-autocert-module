@@ -69,6 +69,143 @@ class CALogSafetyTests(unittest.TestCase):
                 with self.subTest(field=field, access=access):
                     self.assert_unsafe(error_call(access), field)
 
+    def test_parenthesized_log_function_names(self):
+        self.assert_unsafe(error_call(name="(ngx_log_error_core)"))
+        for depth in (0, 1, 2, 16):
+            name = "(" * depth + "ngx_log_error_core" + ")" * depth
+            for field in (
+                "url",
+                "body_out",
+                "nonce",
+                "kid",
+                "new_nonce_url",
+                "new_account_url",
+                "post_url",
+                "new_order_url",
+                "order_url",
+                "finalize_url",
+                "authz_url",
+                "challenge_url",
+                "cert_url",
+                "cert_chain",
+            ):
+                with self.subTest(depth=depth, field=field):
+                    self.assert_unsafe(error_call(f"&r->{field}", name=name), field)
+        self.assert_unsafe(
+            error_call(name="( /* outer */ (ngx_log_error_core) /* close */ )")
+        )
+        source = '\n(\n ngx_log_error_core\n)(1, log, 0, "%V", &r->url);'
+        self.assertIn("fixture.c:3:", self.findings(source)[0])
+
+    def test_parenthesized_call_exemptions_and_near_misses(self):
+        for name in ("(ngx_log_error_core)", "((ngx_log_error_core))"):
+            with self.subTest(name=name):
+                self.assertEqual(self.findings(error_call("r->url.len", name=name)), [])
+                self.assertEqual(
+                    self.findings(
+                        error_call("ngx_autocert_acme_log_safe(&r->url)", name=name)
+                    ),
+                    [],
+                )
+        for name in ("ngx_log_debug", "ngx_log_debug1", "ngx_log_debug_core"):
+            self.assertEqual(self.findings(error_call(name=f"(({name}))")), [])
+        for source in (
+            "ngx_log_error_core",
+            "(ngx_log_error_core)",
+            "((ngx_log_error_core))",
+            "ngx_log_error_core)",
+            ")(ngx_log_error_core)(1, log, 0, &r->url);",
+            "&ngx_log_error_core;",
+            "(ngx_log_error_core + other)(1, log, 0, &r->url);",
+            "(ngx_log_error_core, other)(1, log, 0, &r->url);",
+            "(&ngx_log_error_core)(1, log, 0, &r->url);",
+            "(other + ngx_log_error_core)(1, log, 0, &r->url);",
+            '"(ngx_log_error_core)(1, log, 0, &r->url);";',
+            "/* (ngx_log_error_core)(1, log, 0, &r->url); */",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.findings(source), [])
+        self.assert_unsafe(
+            error_call(name="(ngx_log_error_core)")
+            + error_call(name="((ngx_log_debug1))")
+        )
+
+    def test_wrapper_argument_is_not_direct_safe_call(self):
+        self.assert_unsafe(
+            'ngx_log_error_core(1, log, 0, "%V", '
+            "choose_wrapper(ngx_autocert_acme_log_safe)(pool, &r->url));"
+        )
+        for callee in (
+            "choose_wrapper(ngx_autocert_acme_log_safe)",
+            "choose_wrapper((ngx_autocert_acme_log_safe))",
+            "choose_wrapper(((ngx_autocert_acme_log_safe)))",
+            "choose_wrapper /* comment */ (ngx_autocert_acme_log_safe)",
+            "choose_wrapper()(ngx_autocert_acme_log_safe)",
+            "wrappers[0](ngx_autocert_acme_log_safe)",
+            "(choose_wrapper)(ngx_autocert_acme_log_safe)",
+            "((choose_wrapper))(ngx_autocert_acme_log_safe)",
+            "(factory->choose)(ngx_autocert_acme_log_safe)",
+            "sizeof(ngx_autocert_acme_log_safe)",
+            '"literal"(ngx_autocert_acme_log_safe)',
+            "(fn_ptr){choose_wrapper}(ngx_autocert_acme_log_safe)",
+        ):
+            with self.subTest(callee=callee):
+                self.assert_unsafe(error_call(f"{callee}(pool, &r->url)"))
+        for keyword in ("if", "while", "switch", "for"):
+            self.assert_unsafe(
+                error_call(
+                    f"({{{keyword} (ngx_autocert_acme_log_safe)(pool, &r->url);}})"
+                )
+            )
+
+    def test_valid_grouped_call_contexts(self):
+        for prefix in (
+            "return ",
+            "if (ready) ",
+            "while (ready) ",
+            "switch (ready) ",
+            "for (;;) ",
+            "else ",
+            "do ",
+        ):
+            with self.subTest(prefix=prefix):
+                self.assert_unsafe(prefix + error_call(name="((ngx_log_error_core))"))
+        # Type names and compound-block endings are ambiguous in a lexical
+        # scan: keep potential log calls visible, without granting exemptions.
+        for prefix in ("(void)", "ready ? (void)", "if (ready) {} "):
+            self.assert_unsafe(prefix + error_call(name="(ngx_log_error_core)"))
+        for value in (
+            "((ngx_autocert_acme_log_safe))(pool, &r->url)",
+            "choose_wrapper((ngx_autocert_acme_log_safe)(pool, &r->url))",
+            "choose_wrapper(((ngx_autocert_acme_log_safe))(pool, &r->url))",
+            "({if (ready) (ngx_autocert_acme_log_safe)(pool, &r->url);})",
+            "({return (ngx_autocert_acme_log_safe)(pool, &r->url);})",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(self.findings(error_call(value)), [])
+        for source in (
+            'choose_log(ngx_log_error_core)(1, log, 0, "%V", &r->url);',
+            'if (ngx_log_error_core)(1, log, 0, "%V", &r->url);',
+        ):
+            self.assertEqual(self.findings(source), [])
+
+    def test_parenthesized_calls_fail_closed(self):
+        for suffix, message in (
+            ('(1, log, 0, "%V", &r->url', "unfinished log call at EOF"),
+            ('(1, log, 0, "%V", &r->url;', "unfinished log call before semicolon"),
+            ("(1, log, 0, &r->url]", "mismatched delimiter"),
+            (
+                "(1, log, 0,\n#if REDACT\n &safe_url);",
+                "preprocessor directive inside log call",
+            ),
+        ):
+            for name in ("(ngx_log_error_core)", "((ngx_log_debug1))"):
+                with (
+                    self.subTest(name=name, suffix=suffix),
+                    self.assertRaisesRegex(GUARD.ScanError, message),
+                ):
+                    self.findings(name + suffix)
+
     def test_existing_spacing_and_continuation_controls(self):
         for value in (
             "&r->url",
@@ -89,6 +226,11 @@ class CALogSafetyTests(unittest.TestCase):
             "ngx_autocert_account_log_safe",
             "ngx_autocert_account_kid_log_safe",
         ):
+            for spelling in (helper, f"({helper})", f"(({helper}))"):
+                with self.subTest(spelling=spelling):
+                    self.assertEqual(
+                        self.findings(error_call(f"{spelling}(pool, &r->url)")), []
+                    )
             for spacing in ("", " ", "\n", " /* comment */ "):
                 with self.subTest(helper=helper, spacing=spacing):
                     self.assertEqual(
@@ -108,6 +250,10 @@ class CALogSafetyTests(unittest.TestCase):
             "body_out",
         )
         self.assert_unsafe(error_call("not_ngx_autocert_acme_log_safe(p, &r->url)"))
+        self.assert_unsafe(error_call("ngx_autocert_acme_log_safe, &r->url"))
+        self.assert_unsafe(
+            error_call("(other + ngx_autocert_acme_log_safe)(p, &r->url)")
+        )
 
     def test_real_debug_calls_only(self):
         for name in (

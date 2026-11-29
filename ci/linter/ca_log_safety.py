@@ -129,6 +129,50 @@ def tokenize(source: str) -> list[Token]:
     return tokens
 
 
+def grouping_context(tokens: list[Token], opening: int, strict: bool) -> bool:
+    """Separate name grouping from call/control operands without C type lookup."""
+    if opening == 0:
+        return True
+    previous = tokens[opening - 1].value
+    if previous == ")":
+        # A completed control condition starts a statement; other postfix
+        # expressions may be calls, and a cast is ambiguous without type lookup.
+        depth = 1
+        for i in range(opening - 2, -1, -1):
+            value = tokens[i].value
+            depth += (value == ")") - (value == "(")
+            if depth == 0:
+                before = tokens[i - 1].value if i else ""
+                if before in {"if", "while", "for", "switch"}:
+                    return True
+                return not strict and (
+                    not before
+                    or before in {"return", "else", "do"}
+                    or not (before[0].isalnum() or before[0] == "_")
+                )
+        return False
+    if previous in {"]", "}", "<literal>"}:
+        return not strict and previous == "}"
+    return previous in {"return", "else", "do"} or not (
+        previous[0].isalnum() or previous[0] == "_"
+    )
+
+
+def call_opening(tokens: list[Token], name: int, *, strict: bool = False) -> int | None:
+    """Find possible calls; strict requires unambiguous direct-name grouping."""
+    start, end = name, name + 1
+    while end < len(tokens) and tokens[end].value == ")":
+        if start == 0 or tokens[start - 1].value != "(":
+            return None
+        start -= 1
+        if not grouping_context(tokens, start, strict):
+            return None
+        end += 1
+    if end < len(tokens) and tokens[end].value == "(":
+        return end
+    return None
+
+
 def call_end(tokens: list[Token], opening: int) -> int:
     """Balance C delimiters, never statement terminators inside comments/strings."""
     stack = []
@@ -154,9 +198,11 @@ def unwrapped_fields(tokens: list[Token], opening: int, end: int) -> set[str]:
     i = opening + 1
     while i < end:
         value = tokens[i].value
-        if value in SAFE_WRAPPERS and tokens[i + 1].value == "(":
-            i = call_end(tokens, i + 1) + 1
-            continue
+        if value in SAFE_WRAPPERS:
+            wrapper_opening = call_opening(tokens, i, strict=True)
+            if wrapper_opening is not None:
+                i = call_end(tokens, wrapper_opening) + 1
+                continue
         if value in (".", "->") and tokens[i + 1].value in CA_FIELDS:
             field = tokens[i + 1].value
             # Logging a string's numeric length does not emit its bytes.
@@ -171,12 +217,15 @@ def scan_source(source: str, filename: str) -> list[str]:
     findings = []
     for i, token in enumerate(tokens[:-1]):
         name = token.value
-        if not name.startswith("ngx_log_") or tokens[i + 1].value != "(":
+        if not name.startswith("ngx_log_"):
             continue
-        end = call_end(tokens, i + 1)
+        opening = call_opening(tokens, i)
+        if opening is None:
+            continue
+        end = call_end(tokens, opening)
         if name.startswith("ngx_log_debug"):
             continue
-        for field in sorted(unwrapped_fields(tokens, i + 1, end)):
+        for field in sorted(unwrapped_fields(tokens, opening, end)):
             findings.append(
                 f"{filename}:{token.line}: unwrapped CA-controlled field {field} "
                 f"in {name} (use a bounded log-safe wrapper)"
