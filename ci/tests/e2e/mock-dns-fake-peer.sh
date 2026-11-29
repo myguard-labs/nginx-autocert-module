@@ -516,17 +516,9 @@ echo "drop" >"$MODE_FILE"
 echo "== starting mock ACME CA on :$CA_PORT =="
 python3 "$PREFIX/mockca.py" &
 MOCK_PID=$!
-for i in $(seq 1 30); do
-	if curl -sf --resolve "${CA_HOST}:${CA_PORT}:127.0.0.1" \
-		--cacert "$PREFIX/ca.pem" "https://${CA_HOST}:${CA_PORT}/dir" >/dev/null 2>&1; then
-		break
-	fi
-	sleep 0.5
-	[ "$i" = 30 ] && {
-		echo "::error::mock CA did not come up"
-		exit 1
-	}
-done
+# shellcheck source=ci/tests/e2e/mock-ca-readiness.sh
+. "$(dirname "${BASH_SOURCE[0]}")/mock-ca-readiness.sh"
+wait_for_mock_ca "$CA_HOST" "$CA_PORT" "$PREFIX/ca.pem" "$MOCK_PID" verify || exit 1
 echo "✓ mock ACME CA up"
 
 # master_process off so SIGHUP -> driver_reload() -> cancel_inflight() runs in

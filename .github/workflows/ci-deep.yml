@@ -1,4 +1,4 @@
-# sync-sha: f4a31ccb6841d366ed3ab093a8ac104d5454601e5338c30cab2e8932149c7726
+# sync-sha: 4bb3ac3354a606ca42ac603572efb38c8e9ea4c71ed7a22d1736cfc52fdc4749
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron, release, and on-demand only,
@@ -452,6 +452,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y python3-cryptography
+
+      - name: Test mock CA readiness with runner proxy settings
+        run: python3 ci/tests/e2e/test-mock-ca-readiness.py
 
       - name: Run the full e2e suite against angie
         env:

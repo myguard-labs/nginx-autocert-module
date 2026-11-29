@@ -183,18 +183,9 @@ PYEOF
 echo "== starting mock ACME CA on :$CA_PORT =="
 python3 "$PREFIX/mockca.py" &
 MOCK_PID=$!
-for i in $(seq 1 30); do
-	if curl -sf --resolve "${CA_HOST}:${CA_PORT}:127.0.0.1" \
-		--cacert "$PREFIX/ca.pem" "https://${CA_HOST}:${CA_PORT}/dir" >/dev/null 2>&1; then
-		break
-	fi
-	sleep 0.5
-	[ "$i" = 30 ] && {
-		echo "::error::mock CA did not come up"
-		exit 1
-	}
-done
-
+# shellcheck source=ci/tests/e2e/mock-ca-readiness.sh
+. "$(dirname "${BASH_SOURCE[0]}")/mock-ca-readiness.sh"
+wait_for_mock_ca "$CA_HOST" "$CA_PORT" "$PREFIX/ca.pem" "$MOCK_PID" verify || exit 1
 # Hooks: add.sh sleeps well past HOOK_TIMEOUT so the deadline timer genuinely
 # fires and SIGKILLs it; remove.sh is a normal fast success so the finish path
 # proves the reset happened (see the reasoning header above). Each hook logs

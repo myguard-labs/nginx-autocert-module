@@ -230,13 +230,9 @@ PYEOF
 echo "== starting mock ACME CA on :$CA_PORT =="
 python3 "$PREFIX/mockca.py" &
 MOCK_PID=$!
-for i in $(seq 1 30); do
-    curl -ksf --resolve "${CA_HOST}:${CA_PORT}:127.0.0.1" \
-        --cacert "$PREFIX/ca.pem" "https://${CA_HOST}:${CA_PORT}/dir" >/dev/null 2>&1 && break
-    sleep 0.5
-    [ "$i" = 30 ] && { echo "::error::mock CA did not come up"; exit 1; }
-done
-
+# shellcheck source=ci/tests/e2e/mock-ca-readiness.sh
+. "$(dirname "${BASH_SOURCE[0]}")/mock-ca-readiness.sh"
+wait_for_mock_ca "$CA_HOST" "$CA_PORT" "$PREFIX/ca.pem" "$MOCK_PID" insecure || exit 1
 cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 user root;
