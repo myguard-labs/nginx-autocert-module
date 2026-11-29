@@ -118,7 +118,6 @@ class CALogSafetyTests(unittest.TestCase):
             "&ngx_log_error_core;",
             "(ngx_log_error_core + other)(1, log, 0, &r->url);",
             "(ngx_log_error_core, other)(1, log, 0, &r->url);",
-            "(&ngx_log_error_core)(1, log, 0, &r->url);",
             "(other + ngx_log_error_core)(1, log, 0, &r->url);",
             '"(ngx_log_error_core)(1, log, 0, &r->url);";',
             "/* (ngx_log_error_core)(1, log, 0, &r->url); */",
@@ -129,6 +128,84 @@ class CALogSafetyTests(unittest.TestCase):
             error_call(name="(ngx_log_error_core)")
             + error_call(name="((ngx_log_debug1))")
         )
+
+    def test_unary_log_function_designators(self):
+        # Compiler-valid C11: taking a function address still calls that logger.
+        self.assert_unsafe('(&ngx_log_error_core)(1, log, 0, "%V", &r->url);')
+        for name in (
+            "(&ngx_log_error_core)",
+            "(*ngx_log_error_core)",
+            "(*&ngx_log_error_core)",
+            "(&*ngx_log_error_core)",
+            "(**ngx_log_error_core)",
+            "(*(&ngx_log_error_core))",
+            "(&(*ngx_log_error_core))",
+            "(*(&(*(&ngx_log_error_core))))",
+            "( /* unary */ & (ngx_log_error_core) /* grouped */ )",
+        ):
+            for prefix in ("", "if (ready) ", "return "):
+                with self.subTest(name=name, prefix=prefix):
+                    self.assert_unsafe(prefix + error_call(name=name))
+            with self.subTest(name=name):
+                self.assertEqual(self.findings(error_call("r->url.len", name=name)), [])
+                self.assertEqual(
+                    self.findings(
+                        error_call(
+                            "(ngx_autocert_acme_log_safe)(pool, &r->url)", name=name
+                        )
+                    ),
+                    [],
+                )
+                self.assertEqual(
+                    self.findings(error_call(name=name.replace("error", "debug"))), []
+                )
+        source = '\n( &\n ngx_log_error_core\n)(1, log, 0, "%V", &r->url);'
+        self.assertIn("fixture.c:3:", self.findings(source)[0])
+
+    def test_unary_designator_near_misses_and_strict_wrappers(self):
+        for source in (
+            "&ngx_log_error_core;",
+            "(&ngx_log_error_core);",
+            "(*(&ngx_log_error_core));",
+            'choose_log(&ngx_log_error_core)(1, log, 0, "%V", &r->url);',
+            'choose_log(*ngx_log_error_core)(1, log, 0, "%V", &r->url);',
+            '(0, &ngx_log_error_core)(1, log, 0, "%V", &r->url);',
+            '(other * ngx_log_error_core)(1, log, 0, "%V", &r->url);',
+            '(other & ngx_log_error_core)(1, log, 0, "%V", &r->url);',
+            '(*ngx_log_error_core + other)(1, log, 0, "%V", &r->url);',
+            '(&ngx_log_error_core, other)(1, log, 0, "%V", &r->url);',
+            'if (&ngx_log_error_core)(1, log, 0, "%V", &r->url);',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.findings(source), [])
+        for callee in (
+            "(&ngx_autocert_acme_log_safe)",
+            "(*ngx_autocert_acme_log_safe)",
+            "(*(&ngx_autocert_acme_log_safe))",
+            "(&(*ngx_autocert_acme_log_safe))",
+            "(*callbacks->ngx_autocert_acme_log_safe)",
+            "(&callbacks.ngx_autocert_acme_log_safe)",
+            "choose_wrapper(&ngx_autocert_acme_log_safe)",
+        ):
+            with self.subTest(callee=callee):
+                self.assert_unsafe(error_call(f"{callee}(pool, &r->url)"))
+
+    def test_unary_log_calls_fail_closed(self):
+        for name in ("(&ngx_log_error_core)", "(*(&ngx_log_debug1))"):
+            for suffix, message in (
+                ("(1, log, 0, &r->url", "unfinished log call at EOF"),
+                ("(1, log, 0, &r->url;", "unfinished log call before semicolon"),
+                ("(1, log, 0, &r->url]", "mismatched delimiter"),
+                (
+                    "(1, log, 0,\n#if REDACT\n &safe_url);",
+                    "preprocessor directive inside log call",
+                ),
+            ):
+                with (
+                    self.subTest(name=name, suffix=suffix),
+                    self.assertRaisesRegex(GUARD.ScanError, message),
+                ):
+                    self.findings(name + suffix)
 
     def test_wrapper_argument_is_not_direct_safe_call(self):
         self.assert_unsafe(

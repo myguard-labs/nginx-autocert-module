@@ -181,9 +181,14 @@ def grouping_context(tokens: list[Token], opening: int, strict: bool) -> bool:
 
 
 def call_opening(tokens: list[Token], name: int, *, strict: bool = False) -> int | None:
-    """Find possible calls; strict requires unambiguous direct-name grouping."""
+    """Find grouped/unary log calls; strict permits only direct-name grouping."""
     start, end = name, name + 1
     while end < len(tokens) and tokens[end].value == ")":
+        # & and * preserve a known function designator. Require enclosing
+        # grouping so binary expressions and passed function pointers do not
+        # become calls. These forms never grant a safe-wrapper exemption.
+        while not strict and start and tokens[start - 1].value in {"&", "*"}:
+            start -= 1
         if start == 0 or tokens[start - 1].value != "(":
             return None
         start -= 1
