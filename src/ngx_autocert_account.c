@@ -1117,6 +1117,52 @@ ngx_autocert_account_log_safe(ngx_str_t *src, u_char *buf, size_t buf_size)
 
 
 /*
+ * Preserve complete account identifiers when their escaped bytes fit. Stop
+ * scanning once the output budget is exhausted; on truncation reserve room
+ * for "..." and never split an escape sequence. One/two-byte buffers contain
+ * only as many dots as fit; a zero-capacity buffer produces no output.
+ */
+static ngx_str_t
+ngx_autocert_account_kid_log_safe(ngx_str_t *src, u_char *buf, size_t buf_size)
+{
+    ngx_str_t  out;
+    size_t     i, cost, escaped, keep, dots, budget;
+
+    out.data = buf;
+    out.len = 0;
+    if (buf_size == 0) {
+        return out;
+    }
+
+    dots = buf_size < 3 ? buf_size : 3;
+    budget = buf_size - dots;
+    escaped = keep = 0;
+
+    for (i = 0; i < src->len; i++) {
+        cost = 1 + (size_t) ngx_escape_json(NULL, src->data + i, 1);
+        if (cost > buf_size - escaped) {
+            break;
+        }
+        escaped += cost;
+        if (escaped <= budget) {
+            keep = i + 1;
+        }
+    }
+
+    if (i == src->len) {
+        out.len = (size_t) ((u_char *) ngx_escape_json(buf, src->data, i)
+                              - buf);
+        return out;
+    }
+
+    out.len = (size_t) ((u_char *) ngx_escape_json(buf, src->data, keep) - buf);
+    ngx_memset(buf + out.len, '.', dots);
+    out.len += dots;
+    return out;
+}
+
+
+/*
  * Replace the account's current nonce with `nonce`, copied into a dedicated
  * pool that is reset (not grown) on every refresh — so the long-lived session
  * pool doesn't accumulate one dead nonce per signed POST/poll/retry.
@@ -1544,9 +1590,13 @@ ngx_autocert_account_finish(ngx_autocert_account_t *acct, ngx_int_t rc)
     acct->done = 1;
 
     if (rc == NGX_OK) {
+        u_char     safe_buf[256];
+        ngx_str_t  safe_kid = ngx_autocert_account_kid_log_safe(
+                                 &acct->kid, safe_buf, sizeof(safe_buf));
+
         ngx_log_error(NGX_LOG_NOTICE, acct->log, 0,
                       "autocert: ACME account registered, kid \"%V\"",
-                      &acct->kid);
+                      &safe_kid);
     }
 
     /*

@@ -23,6 +23,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$DIR/lib/slice.sh"
 SRC="$DIR/../../../src/ngx_autocert_account.c"
 OUT="$DIR/generated_jsonsafe.inc"
+FINISH_OUT="$DIR/generated_account_finish.inc"
 FNS=(
     "ngx_autocert_account_json_safe"
     "ngx_autocert_account_log_safe"
@@ -81,6 +82,18 @@ for FN in "${FNS[@]}"; do
         rm -f "$OUT"
         exit 1
     fi
+done
+
+# Keep the NOTICE helper/call site separate from json_safe-only consumers.
+: >"$FINISH_OUT"
+for FN in ngx_autocert_account_kid_log_safe ngx_autocert_account_finish; do
+	if ! start=$(slice_find_start "$SRC" "$FN") ||
+		! body=$(slice_function "$SRC" "$start" "$FN"); then
+		echo "✗ could not extract $FN from $SRC" >&2
+		rm -f "$OUT" "$FINISH_OUT"
+		exit 1
+	fi
+	printf '%s\n\n' "$body" >>"$FINISH_OUT"
 done
 
 echo "✓ extracted account.c helpers -> $OUT"

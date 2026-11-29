@@ -24,6 +24,10 @@ set -uo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT" || exit 2
 
+if [ "${1:-}" = "--ca-log-safety" ]; then
+	exec python3 ci/tests/unit/test_ca_log_safety.py
+fi
+
 rc=0
 
 # case <expected-exit> <description> -- command...
@@ -621,6 +625,9 @@ calog_case 1 "lint-ca-log-safety: commented-out helper call does not mask a raw 
 calog_case 1 "lint-ca-log-safety: legitimate trailing comment after ; still terminates the statement" \
     'ngx_log_error(NGX_LOG_ERR, r->log, 0, "%V", &r->url); /* trailing comment */
     ngx_log_error(NGX_LOG_ERR, r->log, 0, "%V", ngx_autocert_acme_log_safe(&r->url));'
+
+case_ 0 "lint-ca-log-safety: C lexical and complete-field controls" \
+	python3 ci/tests/unit/test_ca_log_safety.py
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="
