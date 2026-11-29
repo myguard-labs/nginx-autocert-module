@@ -66,6 +66,10 @@ target_fn(void)
     /* body */
     return 0;
 } /* target_fn */
+
+static ngx_int_t
+next_fn(void)
+{ return 1; }
 EOF
 
 	cat >"$dir/fixture_unclosed.c" <<'EOF'
@@ -152,8 +156,8 @@ test_a() {
 	[ "$rc" -eq 0 ] || fail "(a) slice_function rc=$rc, expected 0"
 	got=$(printf '%s\n' "$body" | wc -l)
 	[ "$got" -eq 6 ] || fail "(a) expected 6 sliced lines (through the commented closer), got $got"
-	printf '%s\n' "$body" | grep -qE '^\} /\* target_fn \*/$' \
-		|| fail "(a) sliced body does not include the commented closer line"
+	printf '%s\n' "$body" | grep -qE '^\} /\* target_fn \*/$' ||
+		fail "(a) sliced body does not include the commented closer line"
 	pass "(a) trailing-comment closer: correct 6-line slice, closer line present"
 }
 
@@ -179,12 +183,12 @@ test_c() {
 	# no longer drives depth negative -- the slice is simply CORRECT.
 	[ "$rc" -eq 0 ] || fail "(c) expected rc=0 for braces inside a string literal, got rc=$rc"
 	got=$(printf '%s\n' "$body" | wc -l)
-	[ "$got" -eq 9 ] \
-		|| fail "(c) expected 9 sliced lines through the real closer, got $got"
+	[ "$got" -eq 9 ] ||
+		fail "(c) expected 9 sliced lines through the real closer, got $got"
 	rc=0
 	slice_function "$TMP/fixture_stray_code.c" 1 target_fn >/dev/null || rc=$?
-	[ "$rc" -eq 2 ] \
-		|| fail "(c) stray '}' in real code must exit 2 (depth<0 guard), got rc=$rc"
+	[ "$rc" -eq 2 ] ||
+		fail "(c) stray '}' in real code must exit 2 (depth<0 guard), got rc=$rc"
 	pass "(c) braces in a literal ignored; a stray closer in code still exits 2"
 }
 
@@ -235,8 +239,8 @@ test_g() {
 	[ "$rc" -eq 0 ] || fail "(g) slice_function rc=$rc, expected 0 for a one-line body"
 	got=$(printf '%s\n' "$body" | wc -l)
 	[ "$got" -eq 3 ] || fail "(g) expected 3 sliced lines (through the one-line body), got $got"
-	printf '%s\n' "$body" | grep -qE '^\{ return 0; \}$' \
-		|| fail "(g) sliced body does not include the one-line open+close brace line"
+	printf '%s\n' "$body" | grep -qE '^\{ return 0; \}$' ||
+		fail "(g) sliced body does not include the one-line open+close brace line"
 	end=0
 	got_end=$(slice_end_line "$TMP/fixture_one_line_body.c" 1 target_fn) || end=$?
 	[ "$end" -eq 0 ] || fail "(g) slice_end_line rc=$end, expected 0 for a one-line body"
@@ -246,14 +250,14 @@ test_g() {
 	body=$(slice_function "$TMP/fixture_param_braces.c" 1 target_fn) || rc=$?
 	[ "$rc" -eq 0 ] || fail "(g) param-brace fixture: slice_function rc=$rc, expected 0"
 	got=$(printf '%s\n' "$body" | wc -l)
-	[ "$got" -eq 6 ] \
-		|| fail "(g) param-brace fixture: expected 6 sliced lines through the real body, got $got (slice truncated at the parameter list)"
+	[ "$got" -eq 6 ] ||
+		fail "(g) param-brace fixture: expected 6 sliced lines through the real body, got $got (slice truncated at the parameter list)"
 	rc=0
 	body=$(slice_function "$TMP/fixture_comment_own_line.c" 1 target_fn) || rc=$?
 	[ "$rc" -eq 0 ] || fail "(g) own-line-comment fixture: slice_function rc=$rc, expected 0"
 	got=$(printf '%s\n' "$body" | wc -l)
-	[ "$got" -eq 6 ] \
-		|| fail "(g) own-line-comment fixture: expected 6 sliced lines through the real body, got $got (slice truncated at the comment)"
+	[ "$got" -eq 6 ] ||
+		fail "(g) own-line-comment fixture: expected 6 sliced lines through the real body, got $got (slice truncated at the comment)"
 	pass "(g) one-line body + comment and parameter braces: correct slices"
 }
 
@@ -285,11 +289,51 @@ test_h() {
 		rc=0
 		got=$(slice_end_line "$src" 1 "$fn") || rc=$?
 		[ "$rc" -eq 0 ] || fail "(h) slice_end_line($fn) rc=$rc, expected 0"
-		[ "$got" -eq "$want" ] \
-			|| fail "(h) $fn ends at $want (first column-0 closer after line $sig), slicer said $got"
+		[ "$got" -eq "$want" ] ||
+			fail "(h) $fn ends at $want (first column-0 closer after line $sig), slicer said $got"
 	done
 
 	pass "(h) real src/ngx_autocert_json.c: both function ends exact"
+}
+
+# --- (i) both emissions preserve status and exact stdout -----------------
+
+test_i() {
+	# shellcheck source=ci/tests/unit/lib/slice.sh
+	source "$SRC_LIB"
+	local fixture start want_rc last_line want_end fn rc got want
+	# last_line is the final line printed by slice_function, including its
+	# partial stdout on failure. slice_end_line emits only on success.
+	while read -r fixture start want_rc last_line want_end; do
+		for fn in slice_function slice_end_line; do
+			rc=0
+			got=$("$fn" "$TMP/fixture_$fixture.c" "$start" target_fn) || rc=$?
+			[ "$rc" -eq "$want_rc" ] ||
+				fail "(i) $fn($fixture, start=$start): rc=$rc, expected $want_rc"
+			want=""
+			if [ "$fn" = slice_function ] && [ "$last_line" -gt 0 ]; then
+				want=$(sed -n "${start},${last_line}p" "$TMP/fixture_$fixture.c")
+			elif [ "$fn" = slice_end_line ] && [ "$want_rc" -eq 0 ]; then
+				want="$want_end"
+			fi
+			[ "$got" = "$want" ] ||
+				fail "(i) $fn($fixture, start=$start): stdout differs from expected slice/end"
+		done
+	done <<'EOF'
+reformatted 1 0 6 6
+reformatted 2 0 6 6
+reformatted 3 1 10 -
+reformatted 20 1 0 -
+one_line_body 1 0 3 3
+param_braces 1 0 6 6
+comment_own_line 1 0 6 6
+stray_close 1 0 9 9
+stray_code 1 2 3 -
+unclosed 1 1 6 -
+no_anchor 1 1 5 -
+missing 1 4 0 -
+EOF
+	pass "(i) both emissions: exact stdout and status for success, offsets and failures"
 }
 
 # --- prove each control is real: remove the guard, require red ----------
@@ -336,11 +380,17 @@ if [ "${1:-}" = "__run_single__" ]; then
 	# child exit of 1 as "the assertion went red", so harness breakage must
 	# use a distinct status or it re-opens the false-pass hole this file
 	# exists to close.
-	[ -n "${MUTATED_SRC_LIB:-}" ] \
-		|| { echo "__run_single__ requires MUTATED_SRC_LIB set by run_variant" >&2; exit 2; }
+	[ -n "${MUTATED_SRC_LIB:-}" ] ||
+		{
+			echo "__run_single__ requires MUTATED_SRC_LIB set by run_variant" >&2
+			exit 2
+		}
 	SRC_LIB="$MUTATED_SRC_LIB"
-	declare -F "$2" >/dev/null \
-		|| { echo "__run_single__: no such test function: $2" >&2; exit 2; }
+	declare -F "$2" >/dev/null ||
+		{
+			echo "__run_single__: no such test function: $2" >&2
+			exit 2
+		}
 	TMP="$(mktemp -d)"
 	trap 'rm -rf "$TMP"' EXIT
 	make_fixtures "$TMP"
@@ -358,6 +408,7 @@ test_e
 test_f
 test_g
 test_h
+test_i
 
 # (c)'s guard is the `if (depth < 0) { exit 2 }` line -- remove it and rerun
 # test_c, which must now fail (rc will be 0 instead of 2: the stray '}'
@@ -398,5 +449,9 @@ run_variant "param_list_gate" \
 # shape that made a comment-only strip worse than none).
 run_variant "char_constant_strip" \
 	'/gsub(q "/d' test_h
+# The shared parser's emission choice must preserve the exact closing line
+# number as well as the body text. Mutate the maintained parser, not a stub.
+run_variant "end_line_emission" \
+	's/if (emit == "end") { print NR }/if (emit == "end") { print NR + 1 }/' test_i
 
 echo "✓ all slicer guard assertions passed, including mutation controls"

@@ -16,13 +16,21 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 
+#include "../../../src/ngx_autocert_account.h"
 #include "generated_jsonsafe.inc"
+#include "generated_account_finish.inc"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
 
 static int  failures;
+static size_t  logged_len;
+static u_char  logged_kid[4096];
+static ngx_uint_t  log_count, callback_count;
+static ngx_int_t  callback_rc;
+static u_char  *callback_kid;
 
 #define CHECK(cond, msg)                                                      \
     do {                                                                      \
@@ -51,6 +59,77 @@ safe_n(const u_char *data, size_t len)
     s.data = (u_char *) data;
     s.len = len;
     return ngx_autocert_account_json_safe(&s);
+}
+
+
+static void
+finish_callback(ngx_autocert_account_t *acct, ngx_int_t rc)
+{
+    callback_count++;
+    callback_rc = rc;
+    callback_kid = acct->kid.data;
+    CHECK(acct->done == 1, "finish: done is set before callback");
+}
+
+
+static void
+check_finish(u_char *raw, size_t len, u_char *expected, size_t expected_len)
+{
+    ngx_autocert_account_t  acct;
+    ngx_log_t              log;
+    u_char                 original[4096];
+
+    memcpy(original, raw, len);
+    ngx_memzero(&acct, sizeof(acct));
+    ngx_memzero(&log, sizeof(log));
+    log.log_level = NGX_LOG_NOTICE;
+    acct.log = &log;
+    acct.pool = (ngx_pool_t *) &log;  /* identity marker, never dereferenced */
+    acct.kid.data = raw;
+    acct.kid.len = len;
+    acct.handler = finish_callback;
+    log_count = callback_count = 0;
+    ngx_autocert_account_finish(&acct, NGX_OK);
+
+    CHECK(log_count == 1 && logged_len == expected_len
+          && memcmp(logged_kid, expected, expected_len) == 0,
+          "finish: NOTICE uses bounded escaped kid from real call site");
+    CHECK(acct.kid.data == raw && acct.kid.len == len
+          && memcmp(raw, original, len) == 0 && callback_kid == raw,
+          "finish: stored and callback kid identity/bytes unchanged");
+    CHECK(callback_count == 1 && callback_rc == NGX_OK
+          && acct.pool == (ngx_pool_t *) &log,
+          "finish: callback rc and account lifetime preserved");
+    ngx_autocert_account_finish(&acct, NGX_ERROR);
+    CHECK(log_count == 1 && callback_count == 1,
+          "finish: already-done guard prevents duplicate log/callback");
+
+    acct.done = 0;
+    log_count = callback_count = 0;
+    ngx_autocert_account_finish(&acct, NGX_ERROR);
+    CHECK(log_count == 0 && callback_count == 1 && callback_rc == NGX_ERROR,
+          "finish: error completion preserves rc/callback without success log");
+}
+
+
+static void
+check_kid_capacity(u_char *raw, size_t len, size_t capacity,
+    u_char *expected, size_t expected_len)
+{
+    u_char     guarded[258];
+    ngx_str_t  src, out;
+
+    memset(guarded, 0xa5, sizeof(guarded));
+    src.data = raw;
+    src.len = len;
+    out = ngx_autocert_account_kid_log_safe(&src,
+                capacity == 0 ? NULL : guarded + 1, capacity);
+    CHECK(out.len == expected_len
+          && (expected_len == 0
+              || memcmp(out.data, expected, expected_len) == 0),
+          "kid_log_safe: exact escaped capacity and truncation marker");
+    CHECK(guarded[0] == 0xa5 && guarded[capacity + 1] == 0xa5,
+          "kid_log_safe: no write before or beyond the output capacity");
 }
 
 
@@ -163,6 +242,54 @@ main(void)
         }
     }
 
+    /* Exercise the production log argument, not merely the escaping helper. */
+    {
+        u_char  printable[] = "https://acme-v02.api.letsencrypt.org/acme/acct/123";
+        u_char  hostile[] = { 'a', '\r', '\n', 0, 1, '"', '\\' };
+        u_char  escaped[] = "a\\r\\n\\u0000\\u0001\\\"\\\\";
+        u_char  boundary[257];
+        u_char  overlong[4096];
+        u_char  capped[255];
+        u_char  escaped_boundary[129];
+        u_char  escaped_exact[256];
+        u_char  escaped_capped[255];
+        size_t  i;
+
+        check_finish(printable, sizeof(printable) - 1,
+                     printable, sizeof(printable) - 1);
+        check_finish(hostile, sizeof(hostile), escaped, sizeof(escaped) - 1);
+        check_finish(printable, 0, printable, 0);
+        memset(boundary, 'x', sizeof(boundary));
+        check_finish(boundary, 256, boundary, 256);
+        memset(overlong, 'x', 253);
+        memcpy(overlong + 253, "...", 3);
+        check_finish(boundary, 257, overlong, 256);
+        memset(overlong, 1, sizeof(overlong));
+        for (i = 0; i < 252; i += 6) {
+            memcpy(capped + i, "\\u0001", 6);
+        }
+        memcpy(capped + 252, "...", 3);
+        check_finish(overlong, sizeof(overlong), capped, sizeof(capped));
+
+        memset(escaped_boundary, '\n', sizeof(escaped_boundary));
+        for (i = 0; i < sizeof(escaped_exact); i += 2) {
+            memcpy(escaped_exact + i, "\\n", 2);
+        }
+        memcpy(escaped_capped, escaped_exact, 252);
+        memcpy(escaped_capped + 252, "...", 3);
+        check_finish(escaped_boundary, 128, escaped_exact, 256);
+        check_finish(escaped_boundary, 129, escaped_capped, 255);
+
+        check_kid_capacity(printable, sizeof(printable) - 1, 0, printable, 0);
+        check_kid_capacity(printable, 0, 1, printable, 0);
+        check_kid_capacity(boundary, 1, 1, boundary, 1);
+        check_kid_capacity(boundary, 2, 1, (u_char *) ".", 1);
+        check_kid_capacity(boundary, 3, 2, (u_char *) "..", 2);
+        check_kid_capacity(boundary, 4, 3, (u_char *) "...", 3);
+        check_kid_capacity(escaped_boundary, 3, 6, (u_char *) "\\n\\n\\n", 6);
+        check_kid_capacity(escaped_boundary, 3, 5, (u_char *) "\\n...", 5);
+    }
+
     if (failures) {
         fprintf(stderr, "\n%d test(s) FAILED\n", failures);
         return 1;
@@ -185,5 +312,20 @@ void
 ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...)
 {
-    (void) level; (void) log; (void) err; (void) fmt;
+    va_list     args;
+    ngx_str_t  *kid;
+
+    (void) log; (void) err;
+    if (level == NGX_LOG_NOTICE
+        && strstr(fmt, "ACME account registered") != NULL)
+    {
+        va_start(args, fmt);
+        kid = va_arg(args, ngx_str_t *);
+        logged_len = kid->len;
+        if (kid->len <= sizeof(logged_kid)) {
+            memcpy(logged_kid, kid->data, kid->len);
+        }
+        va_end(args);
+        log_count++;
+    }
 }
