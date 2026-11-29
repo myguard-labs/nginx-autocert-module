@@ -189,6 +189,165 @@ class CALogSafetyTests(unittest.TestCase):
         ):
             self.assertEqual(self.findings(source), [])
 
+    def test_grouped_logs_after_external_directive_boundaries(self):
+        for directive in (
+            "#if ENABLE",
+            "#ifdef ENABLE",
+            "#ifndef ENABLE",
+            "#elif ENABLE",
+            "#else",
+            "#endif",
+            "#if (ENABLE)",
+            "#if ENABLE /* trailing */",
+            "#if ENABLE // trailing",
+            "  /* before */ %:if ENABLE",
+            "#i\\\nf EN\\\nABLE",
+            "#if ENABLE /* multiline\n */",
+        ):
+            for depth in (1, 2):
+                name = "(" * depth + "ngx_log_error_core" + ")" * depth
+                source = directive + "\n" + error_call(name=name) + "\n#endif\n"
+                with self.subTest(directive=directive, depth=depth):
+                    self.assert_unsafe(source)
+                    self.assertIn(
+                        f"fixture.c:{directive.count(chr(10)) + 2}:",
+                        self.findings(source)[0],
+                    )
+
+    def test_directive_boundaries_preserve_macro_and_safe_calls(self):
+        for prefix in (
+            "#if ENABLE\n",
+            "#if ENABLE /* multiline\n */ ",
+            "#define LOG(x) ",
+            "#define LOG(x) \\\n ",
+            "#define LOG(x) do { ",
+        ):
+            with self.subTest(prefix=prefix):
+                self.assert_unsafe(prefix + error_call())
+                self.assertEqual(
+                    self.findings(
+                        prefix
+                        + error_call("(ngx_autocert_acme_log_safe)(pool, &r->url)")
+                    ),
+                    [],
+                )
+        for value in ("r->url.len", "ngx_autocert_acme_log_safe(pool, &r->url)"):
+            self.assertEqual(
+                self.findings(
+                    "#if ENABLE\n" + error_call(value, name="(ngx_log_error_core)")
+                ),
+                [],
+            )
+        self.assert_unsafe(
+            "#define LOG(x) do { \\\n"
+            + error_call(name="((ngx_log_error_core))")
+            + " } while (0)"
+        )
+
+    def test_grouped_calls_at_macro_replacement_start(self):
+        for prefix in (
+            "#define LOG ",
+            "#define LOG(x) ",
+            "#define LOG() ",
+            "#define LOG(x, ...) ",
+            "#define LOG \\\n ",
+            "#define LOG(x) \\\n ",
+            "#define LOG\\\n(x) ",
+            "#define LOG/**/ ",
+            "#define LOG(x /* parameter */) /* replacement */ ",
+            "%:define LOG(x) ",
+            "#de\\\nfine LOG(x) ",
+            "# /* prefix */ define /* name */ LOG(x) ",
+        ):
+            for depth in (1, 2):
+                name = "(" * depth + "ngx_log_error_core" + ")" * depth
+                with self.subTest(prefix=prefix, depth=depth):
+                    self.assert_unsafe(prefix + error_call(name=name))
+                    self.assertEqual(
+                        self.findings(prefix + error_call("r->url.len", name=name)),
+                        [],
+                    )
+                    self.assertEqual(
+                        self.findings(
+                            prefix
+                            + error_call(
+                                "((ngx_autocert_acme_log_safe))(pool, &r->url)",
+                                name=name,
+                            )
+                        ),
+                        [],
+                    )
+            for callee in (
+                "choose_wrapper(ngx_autocert_acme_log_safe)",
+                "choose_wrapper((ngx_autocert_acme_log_safe))",
+                "callbacks->ngx_autocert_acme_log_safe",
+                "(callbacks.ngx_autocert_acme_log_safe)",
+            ):
+                with self.subTest(prefix=prefix, callee=callee):
+                    self.assert_unsafe(prefix + error_call(f"{callee}(pool, &r->url)"))
+
+    def test_macro_headers_keep_state_through_multiline_comments(self):
+        for header, invocation in (
+            ("#define LOG(x /*\n */)", "LOG(1)"),
+            ("#define LOG(x, /*\n */ y)", "LOG(1, 2)"),
+            ("#define LOG(/*\n */ x)", "LOG(1)"),
+            ("#define /*\n */ LOG(x)", "LOG(1)"),
+            ("# /*\n */ define LOG(x)", "LOG(1)"),
+            ("#define LOG /*\n */", "LOG"),
+            ("%:define LOG(x /*\n */)", "LOG(1)"),
+            ("#define LOG(x, /*\n */ \\\n y)", "LOG(1, 2)"),
+        ):
+            for name in ("(ngx_log_error_core)", "((ngx_log_error_core))"):
+                with self.subTest(header=header, name=name):
+                    source = header + " " + error_call(name=name) + "\n" + invocation
+                    self.assert_unsafe(source)
+                    self.assertIn(
+                        f"fixture.c:{header.count(chr(10)) + 1}:",
+                        self.findings(source)[0],
+                    )
+                    self.assertEqual(
+                        self.findings(
+                            header
+                            + " "
+                            + error_call(
+                                "((ngx_autocert_acme_log_safe))(pool, &r->url)",
+                                name=name,
+                            )
+                            + "\n"
+                            + invocation
+                        ),
+                        [],
+                    )
+                    with self.assertRaisesRegex(
+                        GUARD.ScanError, "preprocessor directive inside log call"
+                    ):
+                        self.findings(
+                            header
+                            + " "
+                            + error_call("\n#if REDACT\n &safe_url", name=name)
+                        )
+
+    def test_member_callees_do_not_inherit_safe_wrapper_exemption(self):
+        for helper in (
+            "ngx_autocert_acme_log_safe",
+            "ngx_autocert_account_log_safe",
+            "ngx_autocert_account_kid_log_safe",
+        ):
+            for access in ("callbacks->", "callbacks.", "(callbacks)->"):
+                for callee in (
+                    access + helper,
+                    "(" + access + helper + ")",
+                    "((" + access + helper + "))",
+                    access + "(" + helper + ")",
+                ):
+                    with self.subTest(callee=callee):
+                        self.assert_unsafe(error_call(f"{callee}(&r->url)"))
+            for callee in (helper, f"({helper})", f"(({helper}))"):
+                with self.subTest(callee=callee):
+                    self.assertEqual(
+                        self.findings(error_call(f"{callee}(&r->url)")), []
+                    )
+
     def test_parenthesized_calls_fail_closed(self):
         for suffix, message in (
             ('(1, log, 0, "%V", &r->url', "unfinished log call at EOF"),

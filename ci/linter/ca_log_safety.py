@@ -78,10 +78,16 @@ def tokenize(source: str) -> list[Token]:
     tokens = []
     i = 0
     line_start = True
+    in_directive = False
+    macro_parameters = False
     while i < len(text):
         ch, start = text[i], i
         if ch.isspace():
             if ch == "\n":
+                if in_directive:
+                    tokens.append(Token("<directive-end>", lines[i]))
+                    in_directive = False
+                    macro_parameters = False
                 line_start = True
             i += 1
             continue
@@ -94,11 +100,14 @@ def tokenize(source: str) -> list[Token]:
             if end < 0:
                 raise ScanError(lines[i], "unterminated C comment")
             if "\n" in text[i:end]:
+                # A block comment is whitespace within a directive/header.
                 line_start = True
             i = end + 2
             continue
         if line_start and (ch == "#" or text.startswith("%:", i)):
             tokens.append(Token("<directive>", lines[i]))
+            in_directive = True
+            macro_parameters = False
             i += 1 if ch == "#" else 2
             line_start = False
             continue
@@ -125,7 +134,20 @@ def tokenize(source: str) -> list[Token]:
                 i += 1
         else:
             i += 2 if text.startswith("->", i) else 1
-        tokens.append(Token(text[start:i], lines[start]))
+        value = text[start:i]
+        tokens.append(Token(value, lines[start]))
+        if (
+            len(tokens) >= 3
+            and tokens[-3].value == "<directive>"
+            and tokens[-2].value == "define"
+        ):
+            # Only an adjacent '(' belongs to a function-like macro header.
+            macro_parameters = text.startswith("(", i)
+            if not macro_parameters:
+                tokens.append(Token("<macro-body>", lines[start]))
+        elif macro_parameters and value == ")":
+            tokens.append(Token("<macro-body>", lines[start]))
+            macro_parameters = False
     return tokens
 
 
@@ -168,6 +190,8 @@ def call_opening(tokens: list[Token], name: int, *, strict: bool = False) -> int
         if not grouping_context(tokens, start, strict):
             return None
         end += 1
+    if strict and start and tokens[start - 1].value in {".", "->"}:
+        return None
     if end < len(tokens) and tokens[end].value == "(":
         return end
     return None
