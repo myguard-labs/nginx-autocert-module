@@ -1150,7 +1150,8 @@ ngx_autocert_account_kid_log_safe(ngx_str_t *src, u_char *buf, size_t buf_size)
     }
 
     if (i == src->len) {
-        out.len = (size_t) ((u_char *) ngx_escape_json(buf, src->data, i) - buf);
+        out.len = (size_t) ((u_char *) ngx_escape_json(buf, src->data, i)
+                              - buf);
         return out;
     }
 
