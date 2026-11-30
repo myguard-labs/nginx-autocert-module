@@ -1,4 +1,4 @@
-# sync-sha: 69a4cf733c76c39f8f557eea779715bcaa80d11c06d5338daa169792d4a9a540
+# sync-sha: ae779b1db42609f8d7de03e5c0d4881c9e211b13c9af6140d6ce10a1ad9fd916
 name: Valgrind
 
 # Manual Valgrind memcheck lite soak — 30s soak of the HTTP-01 serve path, no
@@ -49,3 +49,11 @@ jobs:
         run: |
           bash ci/tools/soak.sh \
             "$GITHUB_WORKSPACE/nginx-${NGINX_VERSION}/objs/nginx" 30 4
+
+      - name: Worker cache disconnect and single-process reload
+        env:
+          SERVER_BIN: ${{ github.workspace }}/nginx-${{ env.NGINX_VERSION }}/objs/nginx
+          NGX_BUILD_DIR: ${{ github.workspace }}/nginx-${{ env.NGINX_VERSION }}
+          CACHE_VALGRIND: "1"
+          CACHE_VALGRIND_LOG: ${{ runner.temp }}/worker-cache-valgrind.log
+        run: python3 ci/tests/e2e/worker-cache-reload.py

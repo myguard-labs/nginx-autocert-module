@@ -122,6 +122,7 @@ SCRIPTS=(
   multi-ca.sh:sudo
   multi-ca-contact.sh:sudo
   single-process-reload.sh
+  worker-cache-reload.sh
   reload-inflight.sh
   tls-alpn-issue.sh
   rsa-issue.sh

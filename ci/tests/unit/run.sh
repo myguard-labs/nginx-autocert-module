@@ -437,6 +437,11 @@ bash "$WORKSPACE/ci/tests/unit/extract_slotfresh.sh"
 	"$WORKSPACE/ci/tests/unit/test_slot_fresh.c" -lssl -lcrypto $SANITIZE_LIBS
 "$BUILD_DIR/test_slot_fresh"
 
+# Actual cert callback + runtime TTL/GC churn, allocation faults and SSL refs.
+env NGX_BUILD_DIR="$NGX" CC="$CC" SANITIZE_CFLAGS="$SANITIZE_CFLAGS" \
+    SANITIZE_LIBS="$SANITIZE_LIBS" EXTRA_CFLAGS="$EXTRA_CFLAGS" \
+    bash "$WORKSPACE/ci/tests/unit/test_worker_cache.sh"
+
 # dns-01 orphan-reap table (audit MAJOR/Robustness): ngx_autocert_order_free()
 # used to reap the SIGKILLed dns-01 hook child with a BLOCKING waitpid(), which
 # parks the worker event loop when the child is wedged in uninterruptible
