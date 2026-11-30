@@ -65,6 +65,7 @@
 
 static void *ngx_http_autocert_create_main_conf(ngx_conf_t *cf);
 static char *ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf);
+static char *ngx_http_autocert_seed_ssl(ngx_conf_t *cf);
 static void *ngx_http_autocert_create_srv_conf(ngx_conf_t *cf);
 static char *ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent,
     void *child);
@@ -684,6 +685,61 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
             "\"autocert_challenge dns-01\" requires both "
             "\"autocert_dns_hook_add\" and \"autocert_dns_hook_remove\"");
         return NGX_CONF_ERROR;
+    }
+
+    return ngx_http_autocert_seed_ssl(cf);
+}
+
+
+/*
+ * config orders us before ngx_http_ssl_module. All directives have been parsed,
+ * but SSL has not merged yet: leave operator arrays unset for native
+ * inheritance
+ * (including http{} certificates declared after server{}). Only explicit
+ * server-level autocert on with no effective certificate gets an empty array,
+ * making SSL build its fully wired SSL_CTX for our postconfig bootstrap cert.
+ * Never seed the http{} template or replace independently configured keys.
+ */
+static char *
+ngx_http_autocert_seed_ssl(ngx_conf_t *cf)
+{
+    ngx_http_core_main_conf_t    *cmcf;
+    ngx_http_core_srv_conf_t    **cscfp;
+    ngx_http_ssl_srv_conf_t      *parent, *sscf;
+    ngx_http_autocert_srv_conf_t *ascf;
+    ngx_uint_t                   s;
+
+    parent = ngx_http_conf_get_module_srv_conf(cf, ngx_http_ssl_module);
+    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+    cscfp = cmcf->servers.elts;
+
+    for (s = 0; s < cmcf->servers.nelts; s++) {
+        ascf = cscfp[s]->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
+        sscf = cscfp[s]->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
+
+        if (ascf->enable != 1
+            || sscf->certificates != NGX_CONF_UNSET_PTR
+            || (parent->certificates != NGX_CONF_UNSET_PTR
+                && parent->certificates != NULL))
+        {
+            continue;
+        }
+
+        sscf->certificates = ngx_array_create(cf->pool, 1, sizeof(ngx_str_t));
+        if (sscf->certificates == NULL) {
+            return NGX_CONF_ERROR;
+        }
+
+        if (sscf->certificate_keys == NGX_CONF_UNSET_PTR
+            && (parent->certificate_keys == NGX_CONF_UNSET_PTR
+                || parent->certificate_keys == NULL))
+        {
+            sscf->certificate_keys = ngx_array_create(cf->pool, 1,
+                                                     sizeof(ngx_str_t));
+            if (sscf->certificate_keys == NULL) {
+                return NGX_CONF_ERROR;
+            }
+        }
     }
 
     return NGX_CONF_OK;
@@ -1944,45 +2000,6 @@ ngx_http_autocert(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                        "autocert: directive parsed: on (cmd_type %xi)",
                        cf->cmd_type);
 
-        /*
-         * Make nginx build the server's SSL_CTX even though the operator gave
-         * no ssl_certificate. ngx_http_ssl_module's merge returns before
-         * ngx_ssl_create when sscf->certificates == NULL, and its postconfig
-         * (ngx_http_ssl_init) rejects a `listen ssl` server with no
-         * certificates. Both gate on sscf->certificates being non-NULL — so we
-         * seed EMPTY certificates + certificate_keys arrays here, at parse time
-         * (before any merge/postconfig, dodging the module-order problem that
-         * blocks a dynamic module from hooking earlier). ssl then creates a
-         * fully nginx-wired ctx (ALPN, servername cb, ciphers, session cache)
-         * that loads zero certs; ngx_http_autocert_serve_init installs a
-         * bootstrap cert + the per-SNI cert_cb on top.
-         *
-         * Seed ONLY for a server{}-level `autocert on` (NGX_HTTP_SRV_CONF in
-         * cmd_type). The http{}-level global occurrence writes the template srv
-         * conf that EVERY server inherits via merge_ptr — seeding there would
-         * give a plain `listen 80;` vhost empty cert arrays too, which makes
-         * ssl build a pointless ctx and trips the no-cert checks. A server that
-         * wants autocert TLS serving therefore carries its own `autocert on`
-         * (the documented form). Skip if the operator already set
-         * ssl_certificate (UNSET_PTR test).
-         */
-        if (cf->cmd_type & NGX_HTTP_SRV_CONF) {
-            ngx_http_ssl_srv_conf_t  *sscf;
-
-            sscf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_ssl_module);
-
-            if (sscf != NULL && sscf->certificates == NGX_CONF_UNSET_PTR) {
-                sscf->certificates = ngx_array_create(cf->pool, 1,
-                                                      sizeof(ngx_str_t));
-                sscf->certificate_keys = ngx_array_create(cf->pool, 1,
-                                                          sizeof(ngx_str_t));
-                if (sscf->certificates == NULL
-                    || sscf->certificate_keys == NULL)
-                {
-                    return NGX_CONF_ERROR;
-                }
-            }
-        }
 
     } else if (ngx_strcasecmp(value[1].data, (u_char *) "off") == 0) {
         ascf->enable = 0;
