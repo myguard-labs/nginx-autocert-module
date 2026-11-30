@@ -135,6 +135,7 @@ fi
 if test -n "$ngx_module_link"; then
     ngx_module_type=HTTP
     ngx_module_name=ngx_http_autocert_module
+    ngx_module_order="ngx_http_autocert_module ngx_http_ssl_module"
     ngx_module_srcs="$AUTOCERT_SRCS"
     ngx_module_libs="$AUTOCERT_LIBS"
     ngx_module_deps="$AUTOCERT_DEPS"
@@ -144,4 +145,26 @@ else
     NGX_ADDON_SRCS="$NGX_ADDON_SRCS $AUTOCERT_SRCS"
     NGX_ADDON_DEPS="$NGX_ADDON_DEPS $AUTOCERT_DEPS"
     CORE_LIBS="$CORE_LIBS $AUTOCERT_LIBS"
+fi
+
+# Static addons ignore ngx_module_order in auto/module. Apply the same order
+# directly so init_main_conf can seed bootstrap arrays before SSL merges.
+if [ "${ngx_module_link:-}" != DYNAMIC ]; then
+    autocert_http_modules=
+    autocert_ssl_found=no
+    for autocert_module in $HTTP_MODULES; do
+        case "$autocert_module" in
+            ngx_http_autocert_module) continue ;;
+            ngx_http_ssl_module)
+                autocert_http_modules="$autocert_http_modules ngx_http_autocert_module"
+                autocert_ssl_found=yes
+                ;;
+        esac
+        autocert_http_modules="$autocert_http_modules $autocert_module"
+    done
+    if [ "$autocert_ssl_found" != yes ]; then
+        echo "$0: error: $ngx_addon_name requires ngx_http_ssl_module"
+        exit 1
+    fi
+    HTTP_MODULES="$autocert_http_modules"
 fi

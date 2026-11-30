@@ -70,6 +70,10 @@ unset _abs
 # ABI guard runs before any SSL srv_conf access, using the real core types.
 env WORKSPACE="$WORKSPACE" NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" \
 	bash "$WORKSPACE/ci/tests/unit/test_ssl_abi.sh"
+env WORKSPACE="$WORKSPACE" NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" \
+	bash "$WORKSPACE/ci/tests/unit/test_ssl_seed.sh"
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" \
+	python3 "$WORKSPACE/ci/tests/unit/test_ssl_order.py"
 
 # Build directory for binaries (use scratch under repo root)
 BUILD_DIR="${WORKSPACE}/.build/unit"
