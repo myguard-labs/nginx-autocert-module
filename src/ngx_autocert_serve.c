@@ -1045,7 +1045,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
          * using the same time for selection and binding on this handshake. */
         for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
             if (ngx_autocert_slot_usable(&cert->slots[s], now)) {
-                usable |= (1U << s);
+                usable |= ((ngx_uint_t) 1U << s);
             }
         }
         if (usable == 0) {
@@ -1084,7 +1084,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
             ngx_autocert_slot_t  *sl = &cert->slots[s];
 
-            if (!(usable & (1U << s))) {
+            if (!(usable & ((ngx_uint_t) 1U << s))) {
                 continue;
             }
 
