@@ -153,17 +153,30 @@ class RunDiagnosticsTests(unittest.TestCase):
         self.log = Path(self.tmp.name) / "valgrind.log"
         self.log.write_text("Valgrind stack trace")
         self.output = io.StringIO()
+        self.nginx_log = b"nginx debug trace"
         self.process = mock.MagicMock(returncode=0)
         self.process.__enter__.return_value = self.process
 
     def run_probe(self, failure=None, enabled=True):
+        def prepare(root, build, port):
+            logs = root / "logs"
+            logs.mkdir()
+            if self.nginx_log is not None:
+                (logs / "error.log").write_bytes(self.nginx_log)
+            return Path("config")
+
+        def popen(command, stdout, stderr):
+            stdout.write("process output")
+            stdout.flush()
+            return self.process
+
         env = {"SERVER_BIN": "/fake/nginx", "CACHE_VALGRIND_LOG": str(self.log)}
         if enabled:
             env["CACHE_VALGRIND"] = "1"
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(reload_probe, "prepare", return_value=Path("config")),
-            mock.patch.object(subprocess, "Popen", return_value=self.process),
+            mock.patch.object(reload_probe, "prepare", side_effect=prepare),
+            mock.patch.object(subprocess, "Popen", side_effect=popen),
             mock.patch.object(reload_probe, "probe", side_effect=failure),
             redirect_stdout(self.output),
         ):
@@ -173,16 +186,21 @@ class RunDiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "probe failed"):
             self.run_probe(RuntimeError("probe failed"))
         self.assertIn("Valgrind stack trace", self.output.getvalue())
+        self.assertIn("process output", self.output.getvalue())
+        self.assertIn("nginx debug trace", self.output.getvalue())
 
     def test_nonzero_exit_prints_valgrind_log(self):
         self.process.returncode = 97
         with self.assertRaisesRegex(AssertionError, "exit 97"):
             self.run_probe()
         self.assertIn("Valgrind stack trace", self.output.getvalue())
+        self.assertIn("nginx debug trace", self.output.getvalue())
 
     def test_success_does_not_print_diagnostics(self):
         self.run_probe()
         self.assertNotIn("Valgrind stack trace", self.output.getvalue())
+        self.assertNotIn("process output", self.output.getvalue())
+        self.assertNotIn("nginx debug trace", self.output.getvalue())
         self.assertIn("PASS", self.output.getvalue())
 
     def test_missing_or_unreadable_log_does_not_mask_failure(self):
@@ -196,6 +214,30 @@ class RunDiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "probe failed"):
             self.run_probe(RuntimeError("probe failed"), enabled=False)
         self.assertNotIn("Valgrind stack trace", self.output.getvalue())
+        self.assertIn("nginx debug trace", self.output.getvalue())
+
+    def test_missing_or_invalid_nginx_log_does_not_mask_failure(self):
+        for content in (None, b"\xff"):
+            with self.subTest(content=content):
+                self.nginx_log = content
+                with self.assertRaisesRegex(RuntimeError, "probe failed"):
+                    self.run_probe(RuntimeError("probe failed"))
+                self.assertIn("Valgrind stack trace", self.output.getvalue())
+
+    def test_unreadable_nginx_log_does_not_mask_failure(self):
+        original_read_text = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path.name == "error.log":
+                raise PermissionError("unreadable")
+            return original_read_text(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "read_text", read_text),
+            self.assertRaisesRegex(RuntimeError, "probe failed"),
+        ):
+            self.run_probe(RuntimeError("probe failed"))
+        self.assertIn("Valgrind stack trace", self.output.getvalue())
 
 
 if __name__ == "__main__":

@@ -176,6 +176,7 @@ def run():
             )
         except BaseException:
             print_diagnostic(root / "process.log")
+            print_diagnostic(root / "logs/error.log")
             if os.environ.get("CACHE_VALGRIND") == "1":
                 log = os.environ.get("CACHE_VALGRIND_LOG")
                 if log:
