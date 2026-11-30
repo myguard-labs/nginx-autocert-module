@@ -148,9 +148,9 @@ class ReloadProbeTests(unittest.TestCase):
 
 class RunDiagnosticsTests(unittest.TestCase):
     def setUp(self):
-        self.log = (
-            Path(self.enterContext(tempfile.TemporaryDirectory())) / "valgrind.log"
-        )
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.log = Path(self.tmp.name) / "valgrind.log"
         self.log.write_text("Valgrind stack trace")
         self.output = io.StringIO()
         self.process = mock.MagicMock(returncode=0)

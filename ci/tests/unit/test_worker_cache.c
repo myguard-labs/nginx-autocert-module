@@ -155,8 +155,15 @@ int main(void)
     SSL *held, *ssl;
     X509_EXTENSION *san;
     X509_NAME *subject;
+    const unsigned total_hosts = 2 * NGX_AUTOCERT_REQUESTS_MAX + 2;
+    const unsigned oldest_survivor = total_hosts - NGX_AUTOCERT_REQUESTS_MAX;
     unsigned i;
-    char host[80], path[512];
+    char host[80], oldest_host[80], next_host[80], path[512];
+
+    snprintf(oldest_host, sizeof(oldest_host), "runtime%u.example.com",
+             oldest_survivor);
+    snprintf(next_host, sizeof(next_host), "runtime%u.example.com",
+             oldest_survivor + 1);
 
     cycle.log = &log_object;
     ngx_pid = getpid();
@@ -221,7 +228,7 @@ int main(void)
     CHECK(lookup("unissued.example.com") == NULL);
     saved = lookup("config.example.com");
     held = NULL;
-    for (i = 0; i < 130; i++) {
+    for (i = 0; i < total_hosts; i++) {
         snprintf(host, sizeof(host), "runtime%u.example.com", i);
         write_leaf(host);
         issue(host);
@@ -238,23 +245,23 @@ int main(void)
     CHECK(X509_check_private_key(SSL_get_certificate(held),
                                    SSL_get_privatekey(held)) == 1);
     /* Allocation failure cannot evict even the LRU's last-good material. */
-    saved = lookup("runtime66.example.com");
+    saved = lookup(oldest_host);
     CHECK(saved != NULL);
     fail_alloc = 1;
     issue("new.example.com");
     SSL_free(serve("new.example.com", 0));
-    CHECK(lookup("runtime66.example.com") == saved);
+    CHECK(lookup(oldest_host) == saved);
     CHECK(lookup("new.example.com") == NULL);
     SSL_free(serve("config.example.com", 1));
     fail_alloc = 0;
     gc();
-    issue("runtime66.example.com");
-    SSL_free(serve("runtime66.example.com", 1)); /* LRU hit -> newest. */
+    issue(oldest_host);
+    SSL_free(serve(oldest_host, 1)); /* LRU hit -> newest. */
     gc();
     issue("runtime0.example.com");
     SSL_free(serve("runtime0.example.com", 1)); /* Relearn/reload after eviction. */
-    CHECK(lookup("runtime66.example.com") == saved);
-    CHECK(lookup("runtime67.example.com") == NULL);
+    CHECK(lookup(oldest_host) == saved);
+    CHECK(lookup(next_host) == NULL);
     gc();
     /* Missing files on refresh keep a pinned last-good certificate. */
     snprintf(path, sizeof(path), "%s/config.example.com/fullchain.pem", root);
@@ -281,11 +288,12 @@ int main(void)
     remove_leaf("config.example.com");
     remove_leaf("_wildcard_.wild.example.com");
     remove_leaf("replacement.example.com");
-    for (i = 0; i < 130; i++) {
+    for (i = 0; i < total_hosts; i++) {
         snprintf(host, sizeof(host), "runtime%u.example.com", i);
         remove_leaf(host);
     }
     CHECK(rmdir(root) == 0);
-    puts("PASS worker cache: 130 TTL/GC churn, LRU, allocation errors, pinned names, held SSL, reload");
+    printf("PASS worker cache: %u TTL/GC churn, LRU, allocation errors, "
+           "pinned names, held SSL, reload\n", total_hosts);
     return 0;
 }
