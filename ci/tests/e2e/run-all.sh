@@ -114,6 +114,7 @@ SCRIPTS=(
   wildcard-issue.sh
   wildcard-shared.sh
   runtime-issue.sh
+  runtime-renewal-serving.sh
   runtime-zero-static-names.sh
   runtime-ttl-gc.sh
   multi-ca-grouping.sh
