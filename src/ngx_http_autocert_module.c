@@ -728,8 +728,9 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
 
     /*
      * M4 CA-config inheritance. The CA selector is the pair {autocert_ca,
-     * autocert_staging}; the ancillary knobs (ca_certificate trust bundle, EAB
-     * key-id + HMAC) are CA-BOUND credentials/roots.
+     * autocert_staging}; the ancillary knobs (ca_certificate and
+     * issuance_certificate trust bundles, EAB key-id + HMAC) are CA-BOUND
+     * credentials/roots.
      *
      * Rule 1 (selector is a unit): a server that explicitly sets EITHER ca or
      * staging fully owns the selector and inherits NEITHER from the http{}
@@ -737,12 +738,11 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
      * `autocert_ca` cleanly instead of inheriting it and then tripping the
      * staging<->ca mutual-exclusion check.
      *
-     * Rule 2 (don't leak CA-bound creds across CAs): the trust bundle + EAB
-     * credentials inherit from the global ONLY when the server did NOT switch
-     * CAs. A server that overrides the CA but leaves EAB/trust unset gets none
-     * — inheriting CA-A's EAB key or pinned root for CA-B would send the wrong
-     * credentials or trust the wrong root. Such a server must set
-     * them explicitly.
+     * Rule 2 (CA-bound credentials follow selector inheritance): the trust
+     * bundles + EAB credentials inherit from the global ONLY when the server
+     * leaves BOTH CA selectors unset. Explicitly setting either selector
+     * suppresses inheritance even if the effective CA is unchanged. Such a
+     * server must set its trust and EAB values explicitly.
      *
      * Strings use a raw data==NULL inherit (NOT ngx_conf_merge_str_value) so
      * the "unset" signal survives into postconfig's resolve step.

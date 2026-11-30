@@ -98,8 +98,9 @@ ngx_autocert_acme_client_create(ngx_autocert_acme_client_t *client,
      * value uses OpenSSL's default CA paths. SSL_VERIFY_PEER enables chain
      * verification independently of loading those trust roots. The worker-0
      * driver has no config-time ngx_conf_t, so it cannot use
-     * ngx_ssl_trusted_certificate(); the configured path is made absolute in
-     * init_main_conf and is NUL-terminated as a directive argument.
+     * ngx_ssl_trusted_certificate(); ngx_http_autocert_resolve_ca_conf() makes
+     * the configured path absolute during postconfiguration. The path is
+     * NUL-terminated as a directive argument.
      */
     if (trusted_cert->len != 0) {
         if (SSL_CTX_load_verify_locations(client->ssl.ctx,

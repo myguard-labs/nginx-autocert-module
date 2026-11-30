@@ -395,8 +395,9 @@ Flow and timing:
 
 Each hook exec is bounded by `autocert_dns_hook_timeout` (default `30s`, must be
 `> 0`, capped at an effective maximum of `3600s`); on timeout the whole hook
-process group is SIGKILLed. The hook runs on worker 0 and blocks it for up to
-the timeout (only one order runs at a time).
+process group is SIGKILLed. Worker 0 starts each hook as a child process. The
+order waits for completion or the timeout while the worker continues processing
+events.
 
 For a wildcard `*.example.org` the ACME identifier is `*.example.org`, but the
 hook is called with the base — `argv[1] = "_acme-challenge.example.org"`.

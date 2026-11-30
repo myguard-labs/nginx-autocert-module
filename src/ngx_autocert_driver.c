@@ -1877,11 +1877,11 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
     /*
      * Drain ONE host at a time (max=1) and dispose of it before claiming the
      * next. This avoids claiming the whole REQUESTED backlog and then releasing
-     * most of it back. Limiting each drain to one host bounds the work of a
-     * pump under a distinct-host flood. Each iteration terminally disposes the
+     * most of it back. Each drain claims at most one host; a pump can drain
+     * multiple hosts. Each iteration terminally disposes the
      * claimed PENDING node (ISSUED / held-REQUESTED / FAILED / launched-order),
      * so a re-drain never re-sees it and the loop converges. The GLOBAL
-     * new-order rate cap is A3.4; this only bounds per-pump work.
+     * new-order rate cap is A3.4; max=1 limits each drain.
      */
     for ( ;; ) {
         if (ngx_quit || ngx_terminate || ngx_exiting) {
