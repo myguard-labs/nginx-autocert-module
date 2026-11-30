@@ -18,6 +18,7 @@
 
 static ngx_cycle_t cycle;
 static ngx_log_t log_object;
+static ngx_log_t connection_log;
 volatile ngx_cycle_t *ngx_cycle = &cycle;
 ngx_pid_t ngx_pid;
 ngx_int_t ngx_ncpu = 1;
@@ -91,7 +92,7 @@ serve(const char *host, int installed)
     SSL *ssl = SSL_new(ssl_ctx);
     CHECK(ssl != NULL && SSL_set_tlsext_host_name(ssl, host) == 1);
     ngx_memzero(&connection, sizeof(connection));
-    connection.log = &log_object;
+    connection.log = &connection_log;
     CHECK(SSL_set_ex_data(ssl, ngx_ssl_connection_index, &connection) == 1);
     CHECK(ngx_http_autocert_cert_cb(ssl, &ctx) == 1);
     CHECK((SSL_get_certificate(ssl) != NULL) == installed);
