@@ -89,10 +89,9 @@ def probe(process, root, port):
         )
         # This is the FIRST handshake: its log must not own cache state.
         with tls.wrap_socket(
-            socket.create_connection(("127.0.0.1", port)),
+            socket.create_connection(("127.0.0.1", port), timeout=10),
             server_hostname="cache.example.com",
         ) as first:
-            first.settimeout(10)
             assert first.getpeercert(binary_form=True) == wanted, (
                 "first connection did not receive the stored leaf"
             )
@@ -102,10 +101,9 @@ def probe(process, root, port):
                 pass
         # The server closed that connection; a second SSL remains live.
         held = tls.wrap_socket(
-            socket.create_connection(("127.0.0.1", port)),
+            socket.create_connection(("127.0.0.1", port), timeout=10),
             server_hostname="cache.example.com",
         )
-        held.settimeout(10)
         assert held.getpeercert(binary_form=True) == wanted, (
             "held connection did not receive the stored leaf"
         )
@@ -133,7 +131,11 @@ def probe(process, root, port):
             held.close()
         if process.poll() is None:
             process.terminate()
-            process.wait(timeout=10)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
         if process.returncode:
             print((root / "process.log").read_text())
 
