@@ -903,8 +903,9 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
          * hash). The CA-bound ancillary knobs must therefore agree too: the
          * group resolves to ONE trust bundle + ONE EAB credential, and grouping
          * keys only on the URL, so two vhosts that name the same CA URL with a
-         * different trust bundle, issuance certificate or EAB would share one CA
-         * account group, so the second configuration could not take effect.
+         * different trust bundle, issuance certificate or EAB would share
+         * one CA account group, so the second configuration could not take
+         * effect.
          * Reject the conflict.
          */
         /*

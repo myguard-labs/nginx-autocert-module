@@ -68,8 +68,9 @@ ngx_int_t ngx_autocert_challenge_init_zone(ngx_shm_zone_t *shm_zone,
 
 /*
  * Insert or replace token->keyauth in the zone (worker-0 driver side).
- * Copies both into slab memory under the slab mutex. Returns NGX_OK, NGX_ERROR on a bad
- * argument / slab OOM. Re-inserting an existing token replaces its keyauth.
+ * Copies both into slab memory under the slab mutex. Returns NGX_OK,
+ * NGX_ERROR on a bad argument / slab OOM. Re-inserting an existing token
+ * replaces its keyauth.
  */
 ngx_int_t ngx_autocert_challenge_set(ngx_shm_zone_t *shm_zone,
     ngx_str_t *token, ngx_str_t *keyauth);
@@ -86,7 +87,8 @@ ngx_int_t ngx_autocert_challenge_remove(ngx_shm_zone_t *shm_zone,
  * Look up a token and copy its keyauth into *out, allocated from `pool`
  * (worker side, in the request). Returns NGX_OK if found (out set),
  * NGX_DECLINED if absent, NGX_ERROR on a bad argument / OOM. Copying out under
- * the lock keeps the value stable if the worker-0 driver removes it right after.
+ * the lock keeps the value stable if the worker-0 driver removes it right
+ * after.
  */
 ngx_int_t ngx_autocert_challenge_get(ngx_shm_zone_t *shm_zone,
     ngx_str_t *token, ngx_pool_t *pool, ngx_str_t *out);
