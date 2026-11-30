@@ -1,6 +1,8 @@
 """Regression checks for the reload probe's failure cleanup."""
 
 import importlib.util
+import io
+import os
 import signal
 import socket
 import ssl
@@ -9,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -141,6 +144,58 @@ class ReloadProbeTests(unittest.TestCase):
         self.process.terminate.assert_not_called()
         self.process.kill.assert_not_called()
         self.process.wait.assert_not_called()
+
+
+class RunDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        self.log = (
+            Path(self.enterContext(tempfile.TemporaryDirectory())) / "valgrind.log"
+        )
+        self.log.write_text("Valgrind stack trace")
+        self.output = io.StringIO()
+        self.process = mock.MagicMock(returncode=0)
+        self.process.__enter__.return_value = self.process
+
+    def run_probe(self, failure=None, enabled=True):
+        env = {"SERVER_BIN": "/fake/nginx", "CACHE_VALGRIND_LOG": str(self.log)}
+        if enabled:
+            env["CACHE_VALGRIND"] = "1"
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(reload_probe, "prepare", return_value=Path("config")),
+            mock.patch.object(subprocess, "Popen", return_value=self.process),
+            mock.patch.object(reload_probe, "probe", side_effect=failure),
+            redirect_stdout(self.output),
+        ):
+            reload_probe.run()
+
+    def test_probe_failure_prints_valgrind_log_and_preserves_exception(self):
+        with self.assertRaisesRegex(RuntimeError, "probe failed"):
+            self.run_probe(RuntimeError("probe failed"))
+        self.assertIn("Valgrind stack trace", self.output.getvalue())
+
+    def test_nonzero_exit_prints_valgrind_log(self):
+        self.process.returncode = 97
+        with self.assertRaisesRegex(AssertionError, "exit 97"):
+            self.run_probe()
+        self.assertIn("Valgrind stack trace", self.output.getvalue())
+
+    def test_success_does_not_print_diagnostics(self):
+        self.run_probe()
+        self.assertNotIn("Valgrind stack trace", self.output.getvalue())
+        self.assertIn("PASS", self.output.getvalue())
+
+    def test_missing_or_unreadable_log_does_not_mask_failure(self):
+        for log in (self.log.parent / "missing", self.log.parent):
+            with self.subTest(log=log):
+                self.log = log
+                with self.assertRaisesRegex(RuntimeError, "probe failed"):
+                    self.run_probe(RuntimeError("probe failed"))
+
+    def test_disabled_valgrind_does_not_print_stale_log(self):
+        with self.assertRaisesRegex(RuntimeError, "probe failed"):
+            self.run_probe(RuntimeError("probe failed"), enabled=False)
+        self.assertNotIn("Valgrind stack trace", self.output.getvalue())
 
 
 if __name__ == "__main__":

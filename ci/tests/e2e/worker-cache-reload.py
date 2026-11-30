@@ -8,6 +8,7 @@ import ssl
 import subprocess
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -136,8 +137,12 @@ def probe(process, root, port):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-        if process.returncode:
-            print((root / "process.log").read_text())
+
+
+def print_diagnostic(path):
+    """Print an available diagnostic without obscuring the probe failure."""
+    with suppress(OSError, UnicodeError):
+        print(path.read_text())
 
 
 def run():
@@ -160,14 +165,22 @@ def run():
                 "--log-file=" + os.environ["CACHE_VALGRIND_LOG"],
                 *command,
             ]
-        with (
-            (root / "process.log").open("w") as output,
-            subprocess.Popen(command, stdout=output, stderr=output) as process,
-        ):
-            probe(process, root, port)
-        assert process.returncode == 0, (
-            f"nginx/Valgrind exit {process.returncode}; see CACHE_VALGRIND_LOG"
-        )
+        try:
+            with (
+                (root / "process.log").open("w") as output,
+                subprocess.Popen(command, stdout=output, stderr=output) as process,
+            ):
+                probe(process, root, port)
+            assert process.returncode == 0, (
+                f"nginx/Valgrind exit {process.returncode}; see CACHE_VALGRIND_LOG"
+            )
+        except BaseException:
+            print_diagnostic(root / "process.log")
+            if os.environ.get("CACHE_VALGRIND") == "1":
+                log = os.environ.get("CACHE_VALGRIND_LOG")
+                if log:
+                    print_diagnostic(Path(log))
+            raise
         print("PASS first handshake/disconnect/SIGHUP and held SSL across reload")
 
 
