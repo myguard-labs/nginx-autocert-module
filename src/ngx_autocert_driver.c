@@ -1906,12 +1906,11 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
         if (ngx_autocert_name_is_config(h, &cover)) {
             /*
              * Operator already manages this name; the config sweep owns its
-             * issuance+renewal. Only report ISSUED if a valid cert is actually
-             * on disk — the config sweep may not have issued it yet (CA account
-             * not live, backoff, or a prior failure), so reporting ISSUED
-             * before a certificate exists would misstate its status. If no cert
-             * yet, release to REQUESTED with a short hold so we re-check after
-             * the config sweep has had a chance to run, without spinning.
+             * issuance+renewal. Mark ISSUED when the covering name is not
+             * due; this includes skipped checks such as overlong paths and
+             * transient certificate read errors. If it is due, release to
+             * REQUESTED with a short hold so the config sweep can run before
+             * the next check, without spinning.
              *
              * A3.4 MINOR (a): freshness is checked against the COVERING config
              * name (`cover`), not the concrete host — a wildcard
