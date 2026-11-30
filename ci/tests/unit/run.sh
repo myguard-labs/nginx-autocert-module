@@ -434,7 +434,7 @@ bash "$WORKSPACE/ci/tests/unit/extract_slotfresh.sh"
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror -Ici/tests/unit -I"$WORKSPACE" \
 	$CORE_INC \
 	-o "$BUILD_DIR/test_slot_fresh" \
-	"$WORKSPACE/ci/tests/unit/test_slot_fresh.c" $SANITIZE_LIBS
+	"$WORKSPACE/ci/tests/unit/test_slot_fresh.c" -lssl -lcrypto $SANITIZE_LIBS
 "$BUILD_DIR/test_slot_fresh"
 
 # dns-01 orphan-reap table (audit MAJOR/Robustness): ngx_autocert_order_free()

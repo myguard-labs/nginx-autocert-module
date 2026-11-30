@@ -218,6 +218,7 @@ static ngx_cycle_t         *ngx_autocert_cert_cb_next_cycle;
 
 
 static int ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg);
+static ngx_int_t ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now);
 static ngx_int_t ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c,
     ngx_uint_t slot, ngx_str_t *host, ngx_str_t *verify,
     ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log);
@@ -888,14 +889,13 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 
         /*
          * A4 runtime fallback: not a configured (or wildcard-configured) name,
-         * but label-autoconf may have gotten it ISSUED via the requests_zone
+         * but a previously issued leaf may still be available during renewal
          * (see ngx_autocert_requests.h). Runtime certs are stored under the
          * concrete host (no wildcard cover — driver.c A3.5 comment), so on a
          * hit `store`/`store_hash` stay the plain SNI (already set above).
          */
         if (!matched && sctx->requests_zone != NULL
-            && ngx_autocert_requests_state(sctx->requests_zone, &host)
-               == NGX_AUTOCERT_REQ_ISSUED)
+            && ngx_autocert_requests_available(sctx->requests_zone, &host))
         {
             matched = 1;
         }
@@ -946,7 +946,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      * matched against the actual requested name.
      */
     {
-        ngx_uint_t  s, installed = 0;
+        ngx_uint_t  s, usable = 0, installed = 0;
         time_t      now = ngx_time();
 
         /*
@@ -1040,17 +1040,23 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                            "serving cached cert for \"%V\"", &host);
         }
 
-        if (cert->slots[NGX_AUTOCERT_SLOT_EC].cert == NULL
-            && cert->slots[NGX_AUTOCERT_SLOT_RSA].cert == NULL)
-        {
+        /* Reload failures retain the last-good slot, but time still advances.
+         * Select currently valid slots before clearing the inherited bootstrap,
+         * using the same time for selection and binding on this handshake. */
+        for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+            if (ngx_autocert_slot_usable(&cert->slots[s], now)) {
+                usable |= (1U << s);
+            }
+        }
+        if (usable == 0) {
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
-                           "autocert: no cached cert for \"%V\", keeping "
+                           "autocert: no usable cert for \"%V\", keeping "
                            "bootstrap cert", &host);
-            return 1;                     /* nothing issued yet -> bootstrap */
+            return 1;                     /* no usable leaf -> bootstrap */
         }
 
         /*
-         * Install EVERY present slot (EC and/or RSA) on this connection so the
+         * Install EVERY usable slot (EC and/or RSA) on this connection so the
          * handshake selects by the client's offered sigalgs/ciphers.
          *
          * set1_chain acts on the SSL's "current" certificate, which is the one
@@ -1078,7 +1084,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
             ngx_autocert_slot_t  *sl = &cert->slots[s];
 
-            if (sl->cert == NULL || sl->key == NULL) {
+            if (!(usable & (1U << s))) {
                 continue;
             }
 
@@ -1095,11 +1101,9 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         }
 
         if (installed == 0) {
-            /* Defensive: a slot's cert!=NULL but key==NULL. The loader always
-             * sets cert+key+chain together, so this is unreachable in practice;
-             * but we already cleared the inherited bootstrap cert, so we cannot
-             * return 1 (that would hand the client a certificate-less SSL).
-             * Fail the handshake rather than serve nothing. */
+            /* Defensive if selection and binding ever diverge: we already
+             * cleared the inherited bootstrap cert, so returning 1 would hand
+             * the client a certificate-less SSL. Fail the handshake. */
             ngx_log_error(NGX_LOG_ERR, c->log, 0,
                           "autocert: no installable cert for \"%V\" after "
                           "clearing inherited certs", &host);
@@ -1108,6 +1112,17 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     }
 
     return 1;
+}
+
+
+/* Availability survives renewal failures; the leaf's validity does not.
+ * X509_cmp_time returns zero on malformed times, which must fail closed. */
+static ngx_int_t
+ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now)
+{
+    return sl->cert != NULL && sl->key != NULL
+           && X509_cmp_time(X509_get0_notBefore(sl->cert), &now) < 0
+           && X509_cmp_time(X509_get0_notAfter(sl->cert), &now) > 0;
 }
 
 

@@ -420,6 +420,7 @@ ngx_autocert_requests_ensure(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
 
     rn->node.key = hash;
     rn->state = NGX_AUTOCERT_REQ_REQUESTED;
+    rn->available = 0;
     rn->first_seen = ngx_time();
     rn->last_seen = rn->first_seen;
     rn->last_attempt = 0;
@@ -472,6 +473,45 @@ ngx_autocert_requests_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
     ngx_shmtx_lock(&shpool->mutex);
     rn = ngx_autocert_requests_lookup(sh, &norm, hash);
     state = (rn != NULL) ? (ngx_int_t) rn->state : NGX_AUTOCERT_REQ_UNKNOWN;
+    ngx_shmtx_unlock(&shpool->mutex);
+
+    return state;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_available(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
+{
+    ngx_slab_pool_t             *shpool;
+    ngx_autocert_requests_sh_t  *sh;
+    ngx_autocert_request_t      *rn;
+    ngx_str_t                    norm;
+    u_char                       buf[NGX_AUTOCERT_REQUEST_NAME_MAX];
+    uint32_t                     hash;
+    ngx_int_t                    state;
+
+    if (shm_zone == NULL || shm_zone->shm.addr == NULL) {
+        return 0;
+    }
+
+    norm.len = ngx_autocert_requests_normalize(host, buf);
+    if (norm.len == 0) {
+        return 0;
+    }
+    norm.data = buf;
+
+    shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
+    sh = shpool->data;
+
+    if (sh == NULL || sh->api_version != NGX_AUTOCERT_API_VERSION) {
+        return 0;
+    }
+
+    hash = ngx_crc32_long(norm.data, norm.len);
+
+    ngx_shmtx_lock(&shpool->mutex);
+    rn = ngx_autocert_requests_lookup(sh, &norm, hash);
+    state = (rn != NULL) ? (ngx_int_t) rn->available : 0;
     ngx_shmtx_unlock(&shpool->mutex);
 
     return state;
@@ -826,6 +866,11 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     }
 
     rn->state = state;
+    if (state == NGX_AUTOCERT_REQ_ISSUED) {
+        rn->available = 1;
+    } else if (state == NGX_AUTOCERT_REQ_DENIED) {
+        rn->available = 0;
+    }
     rn->last_attempt = ngx_time();
 
     /* Idle-TTL keep-alive: any driver-side transition (issuance outcome,
