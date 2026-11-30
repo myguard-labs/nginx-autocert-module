@@ -93,19 +93,13 @@ ngx_autocert_acme_client_create(ngx_autocert_acme_client_t *client,
     }
 
     /*
-     * Verify the ACME server's certificate. depth 2 covers a normal
-     * leaf+intermediate chain to a trusted root. With an empty trusted_cert we
-     * fall back to OpenSSL's default CA store (correct for Let's Encrypt prod);
-     * CI passes Pebble's self-signed CA bundle here.
-     *
-     * Load the custom trust bundle directly with OpenSSL rather than
-     * ngx_ssl_trusted_certificate(): that nginx helper is a CONFIG-TIME API
-     * that resolves the path through the SSL object cache via
-     * cf->cycle->old_cycle, which is a dangling/uninitialised pointer in a
-     * worker process and faults. The driver now runs on worker 0, so we must
-     * avoid config-time SSL APIs. The path is already made absolute at config
-     * time (init_main_conf), and is NUL-terminated (it came from a config
-     * directive argument).
+     * Verify the ACME server's certificate against the configured trust. A
+     * non-empty trusted_cert is loaded explicitly with OpenSSL below; an empty
+     * value uses OpenSSL's default CA paths. SSL_VERIFY_PEER enables chain
+     * verification independently of loading those trust roots. The worker-0
+     * driver has no config-time ngx_conf_t, so it cannot use
+     * ngx_ssl_trusted_certificate(); the configured path is made absolute in
+     * init_main_conf and is NUL-terminated as a directive argument.
      */
     if (trusted_cert->len != 0) {
         if (SSL_CTX_load_verify_locations(client->ssl.ctx,
@@ -122,14 +116,11 @@ ngx_autocert_acme_client_create(ngx_autocert_acme_client_t *client,
     }
 
     /*
-     * ngx_ssl_trusted_certificate() loads the trust store but leaves the verify
-     * MODE untouched (it starts as SSL_VERIFY_NONE). Without this the handshake
-     * would succeed against ANY peer and SSL_get_verify_result() would return
-     * X509_V_OK -- a self-signed impostor with a matching name would pass. Turn
-     * on peer verification explicitly. When no custom CA was supplied, also
-     * load the system default trust store (ngx_ssl_trusted_certificate with an
-     * empty path does not), so verification has roots to chain to (Let's
-     * Encrypt prod).
+     * Loading trust roots does not enable certificate verification; the SSL
+     * context starts with SSL_VERIFY_NONE. Enable peer verification explicitly
+     * so a self-signed impostor cannot pass. When trusted_cert is empty, load
+     * OpenSSL's system default trust paths so public ACME certificates can
+     * chain to their roots.
      */
     SSL_CTX_set_verify(client->ssl.ctx, SSL_VERIFY_PEER, NULL);
     /*

@@ -3,12 +3,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * ngx_autocert_challenge — shared-memory HTTP-01 challenge token store (M5).
  *
- * The ACME helper process discovers a per-authorization token and computes its
+ * The worker-0 ACME driver discovers a per-authorization token and computes its
  * key authorization (token "." base64url(SHA-256(account JWK))). The HTTP-01
  * validation request, however, arrives at a worker process on :80 as
  *   GET /.well-known/acme-challenge/<token>
  * so the token->keyauth mapping must cross the process boundary. This is that
- * map: an rbtree in a shared-memory slab zone, written by the helper and read
+ * map: an rbtree in a shared-memory slab zone, written by worker 0 and read
  * by the workers under the zone's slab mutex.
  *
  * The store functions are compiled into BOTH the CORE helper module (writer)
@@ -67,8 +67,8 @@ ngx_int_t ngx_autocert_challenge_init_zone(ngx_shm_zone_t *shm_zone,
 
 
 /*
- * Insert or replace token->keyauth in the zone (helper side). Copies both into
- * slab memory under the slab mutex. Returns NGX_OK, NGX_ERROR on a bad
+ * Insert or replace token->keyauth in the zone (worker-0 driver side).
+ * Copies both into slab memory under the slab mutex. Returns NGX_OK, NGX_ERROR on a bad
  * argument / slab OOM. Re-inserting an existing token replaces its keyauth.
  */
 ngx_int_t ngx_autocert_challenge_set(ngx_shm_zone_t *shm_zone,
@@ -76,8 +76,8 @@ ngx_int_t ngx_autocert_challenge_set(ngx_shm_zone_t *shm_zone,
 
 
 /*
- * Remove a token (helper side, after the authorization is validated). Returns
- * NGX_OK whether or not it was present.
+ * Remove a token (worker-0 driver side, after authorization validation).
+ * Returns NGX_OK whether or not it was present.
  */
 ngx_int_t ngx_autocert_challenge_remove(ngx_shm_zone_t *shm_zone,
     ngx_str_t *token);
@@ -86,7 +86,7 @@ ngx_int_t ngx_autocert_challenge_remove(ngx_shm_zone_t *shm_zone,
  * Look up a token and copy its keyauth into *out, allocated from `pool`
  * (worker side, in the request). Returns NGX_OK if found (out set),
  * NGX_DECLINED if absent, NGX_ERROR on a bad argument / OOM. Copying out under
- * the lock keeps the value stable even if the helper removes it right after.
+ * the lock keeps the value stable if the worker-0 driver removes it right after.
  */
 ngx_int_t ngx_autocert_challenge_get(ngx_shm_zone_t *shm_zone,
     ngx_str_t *token, ngx_pool_t *pool, ngx_str_t *out);

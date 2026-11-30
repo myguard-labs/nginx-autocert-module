@@ -1877,8 +1877,8 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
     /*
      * Drain ONE host at a time (max=1) and dispose of it before claiming the
      * next. This avoids claiming the whole REQUESTED backlog and then releasing
-     * most of it back — a distinct-host flood cannot make one pump churn the
-     * full set (Codex A3.3 MAJOR). Each iteration terminally disposes the
+     * most of it back. Limiting each drain to one host bounds the work of a
+     * pump under a distinct-host flood. Each iteration terminally disposes the
      * claimed PENDING node (ISSUED / held-REQUESTED / FAILED / launched-order),
      * so a re-drain never re-sees it and the loop converges. The GLOBAL
      * new-order rate cap is A3.4; this only bounds per-pump work.
@@ -1908,8 +1908,8 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
              * Operator already manages this name; the config sweep owns its
              * issuance+renewal. Only report ISSUED if a valid cert is actually
              * on disk — the config sweep may not have issued it yet (CA account
-             * not live, backoff, or a prior failure), so an unconditional
-             * ISSUED would lie to the requester (Codex A3.3 MAJOR). If no cert
+             * not live, backoff, or a prior failure), so reporting ISSUED
+             * before a certificate exists would misstate its status. If no cert
              * yet, release to REQUESTED with a short hold so we re-check after
              * the config sweep has had a chance to run, without spinning.
              *
@@ -2001,8 +2001,8 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
         /*
          * Launch failed (transient pool/OOM, or a deterministic startup
          * reject). Mark FAILED so the shm node's own backoff advances —
-         * releasing to REQUESTED,0 would retry it every sweep with no failure
-         * count and spin on a persistent failure (Codex A3.3 MAJOR).
+         * releasing to REQUESTED,0 would retry it every sweep without
+         * advancing failure backoff, spinning on a persistent failure.
          * set_state(FAILED,0) computes the exponential backoff on the node.
          */
         (void) ngx_autocert_requests_set_state(acf->requests_zone, h,

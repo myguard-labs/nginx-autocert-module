@@ -146,7 +146,7 @@ typedef struct {
      */
     ngx_str_t    profile;
 
-    /* M4b outbound-client knobs, read by the helper process. */
+    /* M4b outbound-client knobs, read by the worker-0 ACME driver. */
     ngx_resolver_t  *resolver;      /* built at config time, NULL if unset */
     time_t       resolver_timeout;  /* seconds */
 
