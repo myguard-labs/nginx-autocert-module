@@ -3061,7 +3061,7 @@ static ngx_int_t ngx_autocert_order_split_chain( ngx_str_t *full,
      || (kt) == NGX_HTTP_AUTOCERT_KEY_RSA4096)
 
 /*
- * Every file either layout can leave in a <seg> dir, across BOTH keytypes.
+ * PEM files either layout can leave in a <seg> dir, across BOTH keytypes.
  * Used to (a) seed staging from live so the OTHER keytype's files survive the
  * whole-dir swap, and (b) sweep a staging dir clean. Order is irrelevant.
  */
@@ -3516,6 +3516,10 @@ ngx_autocert_order_rm_staging_at(int cfd, const char *leaf)
             (void) ngx_autocert_unlinkat(fd, ngx_autocert_store_files[i], 0);
         }
     }
+    /* After a whole-dir swap, staging also holds the old runtime marker.
+     * Remove it here only: seeding it would publish a marker before the
+     * success callback and hardlink it to the live marker. */
+    (void) ngx_autocert_unlinkat(fd, NGX_AUTOCERT_RUNTIME_MARKER, 0);
     (void) ngx_autocert_close(fd);
     (void) ngx_autocert_unlinkat(cfd, leaf, AT_REMOVEDIR);
 }

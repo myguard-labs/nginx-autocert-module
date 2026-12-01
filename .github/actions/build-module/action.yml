@@ -1,4 +1,4 @@
-# sync-sha: f4f4b4d4016e63f008d1fb418662f7abb60acb80449582f507738571a850ff68
+# sync-sha: 28d4b23a2de150fff2947c994c767cdc0b944d5cd987320ae3f399d9691d7af7
 name: Build module + load/serve tests
 description: >
   Fetch one flavor (nginx | angie), configure + build the autocert dynamic
@@ -323,7 +323,7 @@ runs:
           AC_TEST_PORT=18180 \
           bash "$GITHUB_WORKSPACE/ci/tests/e2e/tls-alpn-challenge.sh"
 
-    # Publish the built tree (objs + src headers) so unit/integration jobs
+    # Publish the built tree and module ordering helper so unit/integration jobs
     # link/run against it instead of recompiling.
     - name: Upload built tree
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -332,5 +332,6 @@ runs:
         path: |
           ${{ inputs.dir }}/objs
           ${{ inputs.dir }}/src
+          ${{ inputs.dir }}/auto/module
         retention-days: 1
         if-no-files-found: error

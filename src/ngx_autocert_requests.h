@@ -107,7 +107,7 @@
  * compares the zone-header `api_version` against its compiled value and
  * disables the feature on mismatch (fail safe, never mis-parse a foreign
  * layout). */
-#define NGX_AUTOCERT_API_VERSION   2
+#define NGX_AUTOCERT_API_VERSION   3
 
 /* Reserve the high bit as the inactive marker. The low bits still identify the
  * immutable on-shm layout, while an exact unflagged version means an autocert
@@ -159,6 +159,12 @@ typedef enum {
 typedef struct {
     ngx_rbtree_node_t   node;
     ngx_uint_t          state;         /* ngx_autocert_request_state_e */
+    /* Protected with state by the slab mutex. Starts false; only ISSUED
+     * publishes availability. REQUESTED/PENDING/FAILED retain it during
+     * renewal; DENIED revokes it. Removal/reinsert starts false again.
+     * This is admission only: serve.c still validates the actual leaf's
+     * identity, time and key before binding it. ABI: added in version 3. */
+    ngx_uint_t          available;
     time_t              first_seen;
     time_t              last_attempt;
     time_t              last_seen; /* idle-TTL marker: stamped on insert, on
@@ -246,6 +252,11 @@ ngx_autocert_requests_ensure(ngx_shm_zone_t *shm_zone,
 NGX_AUTOCERT_REQUESTS_API ngx_int_t
 ngx_autocert_requests_state(ngx_shm_zone_t *shm_zone,
     ngx_str_t *host);
+
+/* Certificate admission independent of order progress. Returns 0 for a
+ * never-issued, denied, absent or incompatible node. Takes the slab mutex. */
+NGX_AUTOCERT_REQUESTS_API ngx_int_t
+ngx_autocert_requests_available(ngx_shm_zone_t *shm_zone, ngx_str_t *host);
 
 /*
  * Driver-side state transition (autocert only). Sets an existing node's state

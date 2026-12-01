@@ -1,12 +1,13 @@
 /*
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
- * ngx_autocert_shared — the narrow interface the CORE helper process uses to
- * read the HTTP module's configuration without depending on the HTTP module's
- * private conf struct. The helper is an NGX_CORE_MODULE; it cannot use
+ * ngx_autocert_shared — the narrow interface the CORE module's worker-0 ACME
+ * driver uses to read the HTTP module's configuration without depending on
+ * the HTTP module's private conf struct. The CORE module is an
+ * NGX_CORE_MODULE, so this driver cannot use
  * ngx_http_conf_get_module_main_conf, and the autocert main-conf struct is
  * file-private to ngx_http_autocert_module.c. So the HTTP module exports one
- * accessor that copies the few fields the helper needs into this flat struct.
+ * accessor that copies the few fields the driver needs into this flat struct.
  */
 
 #ifndef _NGX_AUTOCERT_SHARED_H_INCLUDED_

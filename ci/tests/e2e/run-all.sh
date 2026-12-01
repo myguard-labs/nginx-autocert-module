@@ -114,6 +114,7 @@ SCRIPTS=(
   wildcard-issue.sh
   wildcard-shared.sh
   runtime-issue.sh
+  runtime-renewal-serving.sh
   runtime-zero-static-names.sh
   runtime-ttl-gc.sh
   multi-ca-grouping.sh
@@ -121,6 +122,7 @@ SCRIPTS=(
   multi-ca.sh:sudo
   multi-ca-contact.sh:sudo
   single-process-reload.sh
+  worker-cache-reload.sh
   reload-inflight.sh
   tls-alpn-issue.sh
   rsa-issue.sh

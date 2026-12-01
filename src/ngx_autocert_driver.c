@@ -1320,10 +1320,12 @@ ngx_autocert_cert_read_due(ngx_int_t rc)
  * Decide whether `name` needs an order now: true if no fullchain.pem is stored
  * yet, if it is invalid, or if it is inside the renew_before window. Transient
  * read failures back off until a later sweep instead of launching a CA order.
+ * If requested, availability is reported separately after pair/name/family
+ * validation: a valid leaf remains available even when renewal is due.
  */
 static ngx_int_t
-ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
-    ngx_str_t *name, ngx_uint_t key_type)
+ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, ngx_uint_t *available)
 {
     u_char      path[NGX_MAX_PATH];
     u_char      key_path[NGX_MAX_PATH];
@@ -1338,6 +1340,10 @@ ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t   verify, *verifyp;
     u_char      seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
     u_char      verify_buf[256];
+
+    if (available != NULL) {
+        *available = 0;
+    }
 
     /* Per-keytype fullchain leaf name: EC keeps the legacy flat name, RSA gets
      * the .rsa. variant — must match the store writer (order.c). */
@@ -1516,6 +1522,9 @@ ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
 
     now = ngx_time();
+    if (available != NULL && now < not_after) {
+        *available = 1;
+    }
     if (now >= not_after - acf->renew_before) {
         ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
                       "autocert: \"%V\" within renew window (notAfter=%T)",
@@ -1527,6 +1536,14 @@ ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                    "autocert: cert for \"%V\" fresh until %T",
                    name, not_after);
     return 0;                           /* still fresh */
+}
+
+
+static ngx_int_t
+ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type)
+{
+    return ngx_autocert_name_check(cycle, acf, name, key_type, NULL);
 }
 
 
@@ -1860,11 +1877,11 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
     /*
      * Drain ONE host at a time (max=1) and dispose of it before claiming the
      * next. This avoids claiming the whole REQUESTED backlog and then releasing
-     * most of it back — a distinct-host flood cannot make one pump churn the
-     * full set (Codex A3.3 MAJOR). Each iteration terminally disposes the
+     * most of it back. Each drain claims at most one host; a pump can drain
+     * multiple hosts. Each iteration terminally disposes the
      * claimed PENDING node (ISSUED / held-REQUESTED / FAILED / launched-order),
      * so a re-drain never re-sees it and the loop converges. The GLOBAL
-     * new-order rate cap is A3.4; this only bounds per-pump work.
+     * new-order rate cap is A3.4; max=1 limits each drain.
      */
     for ( ;; ) {
         if (ngx_quit || ngx_terminate || ngx_exiting) {
@@ -1889,12 +1906,11 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
         if (ngx_autocert_name_is_config(h, &cover)) {
             /*
              * Operator already manages this name; the config sweep owns its
-             * issuance+renewal. Only report ISSUED if a valid cert is actually
-             * on disk — the config sweep may not have issued it yet (CA account
-             * not live, backoff, or a prior failure), so an unconditional
-             * ISSUED would lie to the requester (Codex A3.3 MAJOR). If no cert
-             * yet, release to REQUESTED with a short hold so we re-check after
-             * the config sweep has had a chance to run, without spinning.
+             * issuance+renewal. Mark ISSUED when the covering name is not
+             * due; this includes skipped checks such as overlong paths and
+             * transient certificate read errors. If it is due, release to
+             * REQUESTED with a short hold so the config sweep can run before
+             * the next check, without spinning.
              *
              * A3.4 MINOR (a): freshness is checked against the COVERING config
              * name (`cover`), not the concrete host — a wildcard
@@ -1984,8 +2000,8 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
         /*
          * Launch failed (transient pool/OOM, or a deterministic startup
          * reject). Mark FAILED so the shm node's own backoff advances —
-         * releasing to REQUESTED,0 would retry it every sweep with no failure
-         * count and spin on a persistent failure (Codex A3.3 MAJOR).
+         * releasing to REQUESTED,0 would retry it every sweep without
+         * advancing failure backoff, spinning on a persistent failure.
          * set_state(FAILED,0) computes the exponential backoff on the node.
          */
         (void) ngx_autocert_requests_set_state(acf->requests_zone, h,
@@ -2599,7 +2615,7 @@ ngx_autocert_runtime_seed_stop(void)
  * For each top-level directory entry in the store container that carries the
  * marker: read the literal host, skip it if a config name now covers it (the
  * config sweep owns it), otherwise re-insert it as ISSUED if a valid fullchain
- * is still on disk (ngx_autocert_name_due == 0), or drop the stale marker
+ * is still on disk (even when renewal is due), or drop the stale marker
  * (cert expired/missing while the process was down — a fresh label event will
  * re-request it; there is nothing safe to seed for a nonexistent cert).
  *
@@ -2731,15 +2747,17 @@ ngx_autocert_seed_restore_entry(void *data, ngx_str_t *host)
     ngx_cycle_t          *cycle = ctx->cycle;
     ngx_autocert_conf_t  *acf = ctx->acf;
     ngx_int_t             rc;
+    ngx_uint_t            available;
 
     if (ngx_autocert_name_is_config(host, NULL)) {
         return NGX_DECLINED;             /* config sweep owns it now */
     }
 
-    if (ngx_autocert_name_due(cycle, acf, host,
-                              ngx_autocert_seed_key_type))
-    {
-        /* Cert gone/expired while the process was down. Nothing valid to
+    (void) ngx_autocert_name_check(cycle, acf, host,
+                                  ngx_autocert_seed_key_type, &available);
+    if (!available) {
+        /* Cert missing/invalid/expired while the process was down. A valid
+         * leaf inside the renewal window remains available. Nothing valid to
          * seed; do not fabricate an ISSUED state. Next label-autoconf
          * discovery re-enqueues it via a fresh ensure(). */
         return NGX_DECLINED;

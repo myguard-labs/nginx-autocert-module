@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Build and run the production store/marker lifecycle in isolation.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$DIR/../../.." && pwd)"
+# shellcheck source=ci/tests/unit/lib/slice.sh
+source "$DIR/lib/slice.sh"
+NGX="$(cd "${NGX_BUILD_DIR:?point NGX_BUILD_DIR at a configured nginx tree}" && pwd)"
+BUILD="${UNIT_BUILD_DIR:-$ROOT/.build/unit/runtime-store}"
+mkdir -p "$BUILD"
+BUILD="$(cd "$BUILD" && pwd)"
+ORDER="$ROOT/src/ngx_autocert_order.c"
+DRIVER="$ROOT/src/ngx_autocert_driver.c"
+
+# Keep the production PEM list and keytype predicate together; the marker is
+# intentionally cleanup-only, never a member of the seed-from-live list.
+start=$(awk '/^#define ngx_autocert_keytype_is_rsa\(/ { print NR }' "$ORDER")
+[[ $start =~ ^[0-9]+$ ]]
+end=$(slice_find_start "$ORDER" ngx_autocert_order_store)
+sed -n "${start},$((end - 1))p" "$ORDER" >"$BUILD/runtime_store.inc"
+
+# split_chain has its return type and name on the same line.
+start=$(awk '/^static ngx_int_t ngx_autocert_order_split_chain\(/ { print NR }' "$ORDER")
+[[ $start =~ ^[0-9]+$ ]]
+slice_function "$ORDER" "$start" 'static ngx_int_t ngx_autocert_order_split_chain' >>"$BUILD/runtime_store.inc"
+for fn in order_domain_safe order_store order_fsync_dirfd order_rm_staging_at \
+	order_seed_staging_at order_swap_dirs_at order_write_tmp_at; do
+	name="ngx_autocert_$fn"
+	start=$(slice_find_start "$ORDER" "$name")
+	slice_function "$ORDER" "$start" "$name" >>"$BUILD/runtime_store.inc"
+done
+for fn in runtime_dir runtime_marker_write order_complete; do
+	name="ngx_autocert_$fn"
+	if [[ $fn == order_complete ]]; then
+		# Count calls while forwarding to the actual marker writer.
+		echo '#define ngx_autocert_runtime_marker_write(c,a,h) (marker_calls++, ngx_autocert_runtime_marker_write(c,a,h))' >>"$BUILD/runtime_store.inc"
+	fi
+	start=$(slice_find_start "$DRIVER" "$name")
+	slice_function "$DRIVER" "$start" "$name" >>"$BUILD/runtime_store.inc"
+done
+
+INC=(-I"$ROOT/src" -I"$BUILD")
+for path in src/core src/event src/event/modules src/os/unix src/http \
+	src/http/modules src/http/v2 objs; do
+	INC+=(-I"$NGX/$path")
+done
+SAN_FLAGS=()
+if [[ -n ${SANITIZE:-} ]]; then
+	SAN_FLAGS=("-fsanitize=address,undefined" -fno-sanitize-recover=all)
+fi
+# Match run.sh's compiler/extra-flags contract. Build these two nginx sources
+# with section GC so unrelated nginx runtime symbols need no fabricated stubs.
+# shellcheck disable=SC2086
+"${CC:-gcc}" -O2 ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -Wall -Wextra -Werror \
+	-ffunction-sections -fdata-sections "${INC[@]}" \
+	"$DIR/test_runtime_store.c" "$NGX/src/core/ngx_string.c" \
+	"$NGX/src/core/ngx_inet.c" -Wl,--gc-sections -o "$BUILD/test_runtime_store"
+
+fixtures=$(mktemp -d "$BUILD/fixtures.XXXXXX")
+trap 'rm -rf -- "$fixtures"' EXIT
+"$BUILD/test_runtime_store" "$fixtures"

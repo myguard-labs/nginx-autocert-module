@@ -70,6 +70,10 @@ unset _abs
 # ABI guard runs before any SSL srv_conf access, using the real core types.
 env WORKSPACE="$WORKSPACE" NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" \
 	bash "$WORKSPACE/ci/tests/unit/test_ssl_abi.sh"
+env WORKSPACE="$WORKSPACE" NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" \
+	bash "$WORKSPACE/ci/tests/unit/test_ssl_seed.sh"
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" \
+	python3 "$WORKSPACE/ci/tests/unit/test_ssl_order.py"
 
 # Build directory for binaries (use scratch under repo root)
 BUILD_DIR="${WORKSPACE}/.build/unit"
@@ -196,6 +200,11 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 	"$WORKSPACE/ci/tests/unit/test_marker_open.c" \
 	-o test_marker_open $SANITIZE_LIBS
 ./test_marker_open
+
+# Runtime store/swap/cleanup and completion-marker helpers, including
+# consecutive secure/certbot renewals and failed-transaction/trust controls.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_runtime_store.sh"
 
 # Store cert retrieval: ngx_autocert_open_file_path (ngx_autocert_shared.h)
 # is the fd-pinned open the serve path uses to read a leaf out of the
@@ -429,8 +438,13 @@ bash "$WORKSPACE/ci/tests/unit/extract_slotfresh.sh"
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror -Ici/tests/unit -I"$WORKSPACE" \
 	$CORE_INC \
 	-o "$BUILD_DIR/test_slot_fresh" \
-	"$WORKSPACE/ci/tests/unit/test_slot_fresh.c" $SANITIZE_LIBS
+	"$WORKSPACE/ci/tests/unit/test_slot_fresh.c" -lssl -lcrypto $SANITIZE_LIBS
 "$BUILD_DIR/test_slot_fresh"
+
+# Actual cert callback + runtime TTL/GC churn, allocation faults and SSL refs.
+env NGX_BUILD_DIR="$NGX" CC="$CC" SANITIZE_CFLAGS="$SANITIZE_CFLAGS" \
+    SANITIZE_LIBS="$SANITIZE_LIBS" EXTRA_CFLAGS="$EXTRA_CFLAGS" \
+    bash "$WORKSPACE/ci/tests/unit/test_worker_cache.sh"
 
 # dns-01 orphan-reap table (audit MAJOR/Robustness): ngx_autocert_order_free()
 # used to reap the SIGKILLed dns-01 hook child with a BLOCKING waitpid(), which

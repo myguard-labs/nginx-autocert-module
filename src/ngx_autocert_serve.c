@@ -53,14 +53,14 @@
 
 
 /*
- * One cached certificate, keyed by SNI host. Lives for the life of the worker
- * process in a static rbtree; the cert/key OpenSSL objects are refcounted and
- * handed to each connection's SSL via SSL_use_*. mtime/size/uniq are the
+ * One cached certificate, keyed by SNI host. Configured names live for the
+ * worker's life; runtime names have a bounded LRU. Refcounted OpenSSL objects
+ * are handed to each connection's SSL via SSL_use_*. mtime/size/uniq are the
  * fullchain.pem mtime, size and inode/file-id observed at load; a renewal
  * rewrites the files (M6b stores atomically), so a change in ANY of the three
  * triggers a reload on the next handshake -- mtime alone is whole-second
  * resolution and blind to an atomic rename landing a same-second,
- * same-mtime file (audit MINOR).
+ * same-mtime file.
  */
 /*
  * Dual-cert (Phase B): a name can have an EC and an RSA cert on disk at once
@@ -81,7 +81,7 @@ typedef struct {
     time_t              mtime; /* this variant's fullchain mtime at load */
     off_t               size;  /* this variant's fullchain size at load */
     ngx_file_uniq_t      uniq; /* this variant's fullchain inode/file-id at
-                                * load (audit MINOR): mtime alone is
+                                * load: mtime alone is
                                 * whole-second resolution and unchanged by an
                                 * atomic rename that happens to land a
                                 * same-second, same-mtime file, so two
@@ -107,8 +107,10 @@ typedef struct {
 
 typedef struct {
     ngx_str_node_t      sn;          /* {node (key=crc32), str=host}; first! */
+    ngx_queue_t         queue;       /* runtime LRU; configured names pinned */
     ngx_autocert_slot_t slots[NGX_AUTOCERT_NSLOTS];   /* EC, RSA */
     time_t              checked; /* last time we stat()'d, coarse (all slots) */
+    unsigned            runtime:1;
     unsigned            deferred:1; /* the handshake load budget denied this
                                      * name in an earlier window and it has not
                                      * refreshed since. Set on denial, cleared
@@ -174,6 +176,8 @@ static int  ngx_autocert_alpn_conn_index = -1;
 static ngx_rbtree_t         ngx_autocert_cache_rbtree;
 static ngx_rbtree_node_t    ngx_autocert_cache_sentinel;
 static ngx_pool_t          *ngx_autocert_cache_pool; /* NULL until first use */
+static ngx_queue_t          ngx_autocert_cache_lru;
+static ngx_uint_t           ngx_autocert_cache_runtime_count;
 
 /*
  * Per-worker budget for synchronous certificate loads on the handshake path.
@@ -218,6 +222,7 @@ static ngx_cycle_t         *ngx_autocert_cert_cb_next_cycle;
 
 
 static int ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg);
+static ngx_int_t ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now);
 static ngx_int_t ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c,
     ngx_uint_t slot, ngx_str_t *host, ngx_str_t *verify,
     ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log);
@@ -518,13 +523,88 @@ ngx_autocert_serve_name_match(ngx_autocert_serve_ctx_t *sctx, ngx_str_t *name,
 }
 
 
+/* Cache owns one reference; SSL_use_* gives each live SSL its own reference. */
+static void
+ngx_autocert_cache_free(ngx_autocert_cert_t *c)
+{
+    ngx_uint_t  s;
+
+    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+        if (c->slots[s].cert != NULL) {
+            X509_free(c->slots[s].cert);
+        }
+        if (c->slots[s].chain != NULL) {
+            sk_X509_pop_free(c->slots[s].chain, X509_free);
+        }
+        if (c->slots[s].key != NULL) {
+            EVP_PKEY_free(c->slots[s].key);
+        }
+    }
+    ngx_free(c);
+}
+
+
 /*
- * Free the OpenSSL objects held by every cert-cache node, in-order over the
- * rbtree. The nodes themselves (ngx_autocert_cert_t) live in the cache pool and
- * are reclaimed when the caller destroys it; only the X509/EVP_PKEY/chain are
- * refcounted heap objects the pool would otherwise leak. Recursion depth is
- * O(log n) for a balanced rbtree (the issuable-name set is small).
+ * Runtime registry GC does not notify workers. Bound cumulative churn here,
+ * independent of registry membership, using O(1) LRU maintenance and one
+ * O(log n) tree deletion on a miss at capacity. Configured exact/wildcard
+ * names are pinned outside the runtime limit. Nodes use individually freed
+ * allocations: removing a pool node would otherwise retain all its bytes.
+ * Allocate before eviction so a failed allocation keeps every last-good slot.
  */
+static ngx_autocert_cert_t *
+ngx_autocert_cache_get(ngx_str_t *store, uint32_t hash, ngx_uint_t runtime)
+{
+    ngx_autocert_cert_t  *c, *old;
+    ngx_uint_t           s;
+
+    c = (ngx_autocert_cert_t *)
+            ngx_str_rbtree_lookup(&ngx_autocert_cache_rbtree, store, hash);
+    if (c != NULL) {
+        if (c->runtime) {
+            ngx_queue_remove(&c->queue);
+            if (runtime) {
+                ngx_queue_insert_head(&ngx_autocert_cache_lru, &c->queue);
+            } else {
+                c->runtime = 0;
+                ngx_autocert_cache_runtime_count--;
+            }
+        }
+        return c;
+    }
+
+    c = ngx_calloc(sizeof(ngx_autocert_cert_t) + store->len, ngx_cycle->log);
+    if (c == NULL) {
+        return NULL;
+    }
+    c->sn.str.data = (u_char *) c + sizeof(ngx_autocert_cert_t);
+    ngx_memcpy(c->sn.str.data, store->data, store->len);
+    c->sn.str.len = store->len;
+    c->sn.node.key = hash;
+    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+        c->slots[s].mtime = -1;
+        c->slots[s].uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
+    }
+
+    if (runtime) {
+        if (ngx_autocert_cache_runtime_count >= NGX_AUTOCERT_REQUESTS_MAX) {
+            old = ngx_queue_data(ngx_queue_last(&ngx_autocert_cache_lru),
+                                  ngx_autocert_cert_t, queue);
+            ngx_queue_remove(&old->queue);
+            ngx_rbtree_delete(&ngx_autocert_cache_rbtree, &old->sn.node);
+            ngx_autocert_cache_free(old);
+            ngx_autocert_cache_runtime_count--;
+        }
+        c->runtime = 1;
+        ngx_queue_insert_head(&ngx_autocert_cache_lru, &c->queue);
+        ngx_autocert_cache_runtime_count++;
+    }
+    ngx_rbtree_insert(&ngx_autocert_cache_rbtree, &c->sn.node);
+    return c;
+}
+
+
+/* Free individually owned cert nodes at reload; recursion is O(log n). */
 static void
 ngx_autocert_serve_free_cache_certs(ngx_rbtree_node_t *node,
     ngx_rbtree_node_t *sentinel)
@@ -539,20 +619,7 @@ ngx_autocert_serve_free_cache_certs(ngx_rbtree_node_t *node,
     ngx_autocert_serve_free_cache_certs(node->right, sentinel);
 
     c = (ngx_autocert_cert_t *) node;     /* sn.node is first member */
-    {
-        ngx_uint_t  s;
-        for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
-            if (c->slots[s].cert != NULL) {
-                X509_free(c->slots[s].cert);
-            }
-            if (c->slots[s].chain != NULL) {
-                sk_X509_pop_free(c->slots[s].chain, X509_free);
-            }
-            if (c->slots[s].key != NULL) {
-                EVP_PKEY_free(c->slots[s].key);
-            }
-        }
-    }
+    ngx_autocert_cache_free(c);
 }
 
 
@@ -560,9 +627,8 @@ ngx_autocert_serve_free_cache_certs(ngx_rbtree_node_t *node,
  * `master_process off` reload of the per-worker serve state. In single-process
  * mode the worker survives a SIGHUP, so the lazily-built configured-name gate
  * and the cert cache stay bound to the old config — a removed name would remain
- * servable, and stale cert nodes would linger. Drop the whole cache pool (it
- * holds both the cert nodes and the name-index nodes) after freeing the cert
- * objects it references, and clear the build latches so the next handshake
+ * servable, and stale cert nodes would linger. Free the cert nodes and drop
+ * the configured-name pool, then clear the build latches so the next handshake
  * rebuilds the gate and cache from the new config. Called from init_module on
  * the single-process path only.
  */
@@ -580,7 +646,10 @@ ngx_autocert_serve_reload(void)
         ngx_autocert_cache_pool = NULL;
     }
 
-    /* Both rbtrees lived in the now-freed pool; drop the dangling roots. The
+    ngx_queue_init(&ngx_autocert_cache_lru);
+    ngx_autocert_cache_runtime_count = 0;
+
+    /* Both rbtrees are now freed; drop the dangling roots. The
      * lazy rebuild re-inits them into a fresh pool on the next handshake. */
     ngx_memzero(&ngx_autocert_cache_rbtree, sizeof(ngx_rbtree_t));
     ngx_memzero(&ngx_autocert_names_rbtree, sizeof(ngx_rbtree_t));
@@ -662,6 +731,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     u_char                     key_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
     const char                *servername;
     uint32_t                   hash, store_hash;
+    ngx_uint_t                 runtime = 0;
 
     c = ngx_ssl_get_connection(ssl_conn);
     if (c == NULL) {
@@ -757,13 +827,16 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      * (gate, below) is built into the same pool on the same first pass.
      */
     if (ngx_autocert_cache_pool == NULL) {
-        ngx_autocert_cache_pool = ngx_create_pool(4096, c->log);
+        /* A connection log dies on disconnect, before this pool's reload. */
+        ngx_autocert_cache_pool = ngx_create_pool(4096, ngx_cycle->log);
         if (ngx_autocert_cache_pool == NULL) {
             return 1;
         }
         ngx_rbtree_init(&ngx_autocert_cache_rbtree,
                         &ngx_autocert_cache_sentinel,
                         ngx_str_rbtree_insert_value);
+        ngx_queue_init(&ngx_autocert_cache_lru);
+        ngx_autocert_cache_runtime_count = 0;
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
                        "autocert: initialized worker cert cache");
     }
@@ -888,16 +961,16 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 
         /*
          * A4 runtime fallback: not a configured (or wildcard-configured) name,
-         * but label-autoconf may have gotten it ISSUED via the requests_zone
+         * but a previously issued leaf may still be available during renewal
          * (see ngx_autocert_requests.h). Runtime certs are stored under the
          * concrete host (no wildcard cover — driver.c A3.5 comment), so on a
          * hit `store`/`store_hash` stay the plain SNI (already set above).
          */
         if (!matched && sctx->requests_zone != NULL
-            && ngx_autocert_requests_state(sctx->requests_zone, &host)
-               == NGX_AUTOCERT_REQ_ISSUED)
+            && ngx_autocert_requests_available(sctx->requests_zone, &host))
         {
             matched = 1;
+            runtime = 1;
         }
 
         if (!matched) {
@@ -908,32 +981,11 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         }
     }
 
-    cert = (ngx_autocert_cert_t *)
-               ngx_str_rbtree_lookup(&ngx_autocert_cache_rbtree, &store,
-                                     store_hash);
-
+    /* No configured-name gate also means no finite configured set to pin. */
+    cert = ngx_autocert_cache_get(&store, store_hash,
+                                   runtime || sctx->names == NULL);
     if (cert == NULL) {
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
-                       "autocert: cache miss for \"%V\", creating entry",
-                       &store);
-        cert = ngx_pcalloc(ngx_autocert_cache_pool,
-                           sizeof(ngx_autocert_cert_t) + store.len);
-        if (cert == NULL) {
-            return 1;
-        }
-
-        cert->sn.str.data = (u_char *) cert + sizeof(ngx_autocert_cert_t);
-        ngx_memcpy(cert->sn.str.data, store.data, store.len);
-        cert->sn.str.len = store.len;
-        cert->sn.node.key = store_hash;
-        cert->slots[NGX_AUTOCERT_SLOT_EC].mtime = -1;    /* force first load */
-        cert->slots[NGX_AUTOCERT_SLOT_EC].uniq =
-            NGX_AUTOCERT_UNIQ_NEVER_LOADED;
-        cert->slots[NGX_AUTOCERT_SLOT_RSA].mtime = -1;
-        cert->slots[NGX_AUTOCERT_SLOT_RSA].uniq =
-            NGX_AUTOCERT_UNIQ_NEVER_LOADED;
-
-        ngx_rbtree_insert(&ngx_autocert_cache_rbtree, &cert->sn.node);
+        return 1;
     }
 
     /*
@@ -946,7 +998,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      * matched against the actual requested name.
      */
     {
-        ngx_uint_t  s, installed = 0;
+        ngx_uint_t  s, usable = 0, installed = 0;
         time_t      now = ngx_time();
 
         /*
@@ -1040,17 +1092,23 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                            "serving cached cert for \"%V\"", &host);
         }
 
-        if (cert->slots[NGX_AUTOCERT_SLOT_EC].cert == NULL
-            && cert->slots[NGX_AUTOCERT_SLOT_RSA].cert == NULL)
-        {
+        /* Reload failures retain the last-good slot, but time still advances.
+         * Select currently valid slots before clearing the inherited bootstrap,
+         * using the same time for selection and binding on this handshake. */
+        for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+            if (ngx_autocert_slot_usable(&cert->slots[s], now)) {
+                usable |= ((ngx_uint_t) 1U << s);
+            }
+        }
+        if (usable == 0) {
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
-                           "autocert: no cached cert for \"%V\", keeping "
+                           "autocert: no usable cert for \"%V\", keeping "
                            "bootstrap cert", &host);
-            return 1;                     /* nothing issued yet -> bootstrap */
+            return 1;                     /* no usable leaf -> bootstrap */
         }
 
         /*
-         * Install EVERY present slot (EC and/or RSA) on this connection so the
+         * Install EVERY usable slot (EC and/or RSA) on this connection so the
          * handshake selects by the client's offered sigalgs/ciphers.
          *
          * set1_chain acts on the SSL's "current" certificate, which is the one
@@ -1078,7 +1136,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
             ngx_autocert_slot_t  *sl = &cert->slots[s];
 
-            if (sl->cert == NULL || sl->key == NULL) {
+            if (!(usable & ((ngx_uint_t) 1U << s))) {
                 continue;
             }
 
@@ -1095,11 +1153,9 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         }
 
         if (installed == 0) {
-            /* Defensive: a slot's cert!=NULL but key==NULL. The loader always
-             * sets cert+key+chain together, so this is unreachable in practice;
-             * but we already cleared the inherited bootstrap cert, so we cannot
-             * return 1 (that would hand the client a certificate-less SSL).
-             * Fail the handshake rather than serve nothing. */
+            /* Defensive if selection and binding ever diverge: we already
+             * cleared the inherited bootstrap cert, so returning 1 would hand
+             * the client a certificate-less SSL. Fail the handshake. */
             ngx_log_error(NGX_LOG_ERR, c->log, 0,
                           "autocert: no installable cert for \"%V\" after "
                           "clearing inherited certs", &host);
@@ -1111,9 +1167,20 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 }
 
 
+/* Availability survives renewal failures; the leaf's validity does not.
+ * X509_cmp_time returns zero on malformed times, which must fail closed. */
+static ngx_int_t
+ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now)
+{
+    return sl->cert != NULL && sl->key != NULL
+           && X509_cmp_time(X509_get0_notBefore(sl->cert), &now) < 0
+           && X509_cmp_time(X509_get0_notAfter(sl->cert), &now) > 0;
+}
+
+
 /*
- * Is slot `sl`'s cached freshness key still current against `st` (audit
- * MINOR)? All three of mtime, size and inode/file-id must match for
+ * Is slot `sl`'s cached freshness key still current against `st`? All three
+ * of mtime, size and inode/file-id must match for
  * "unchanged" -- mtime alone is whole-second resolution and blind to an
  * atomic rename that lands a different file with a coincidentally equal
  * mtime (or two renewals inside the same second), which previously left a
@@ -1139,9 +1206,10 @@ ngx_autocert_slot_fresh(ngx_autocert_slot_t *sl, ngx_autocert_stat_t *st)
 
 
 /*
- * Reload the cert files for `host` into `c` when their mtime has advanced. The
- * stat is cheap; we do it at most once per second per name (the `checked`
- * coarse throttle) to keep a connection storm from stat()ing every handshake.
+ * Reload the cert files for `host` into `c` when the fullchain mtime, size,
+ * or inode/file-id changes. The stat is cheap; we do it at most once per second
+ * per name (the `checked` coarse throttle) to avoid stat()ing on every
+ * handshake during a connection storm.
  * On any error the previously cached cert (if any) is left intact.
  */
 static ngx_int_t

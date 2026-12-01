@@ -2,9 +2,9 @@
 #
 # Slice the slot struct + sentinel + ngx_autocert_slot_fresh() out of the
 # shipped ../../../src/ngx_autocert_serve.c into generated_slotfresh.inc,
-# compiled by tests/unit/test_slot_fresh.c against nothing but <ngx_core.h> +
-# OpenSSL's opaque X509/EVP_PKEY type declarations (never linked, only the
-# struct layout is needed).
+# compiled by tests/unit/test_slot_fresh.c against <ngx_core.h> and OpenSSL.
+# The same output includes slot_usable so fixed-clock tests exercise the
+# production validity check on cached leaves.
 #
 # Why slice, not include-shim the whole .c: ngx_autocert_serve.c is the SSL
 # cert_cb + PEM-parse + ACME order reload path and pulls in
@@ -99,3 +99,8 @@ if ! grep -q "ngx_autocert_slot_t;" "$OUT"; then
 fi
 
 echo "✓ extracted slot struct + sentinel + ${FN}() -> $OUT"
+
+# Cached leaves must age out even when a reload keeps the old slot intact.
+usable=ngx_autocert_slot_usable
+start=$(slice_find_start "$SRC" "$usable")
+slice_function "$SRC" "$start" "$usable" >>"$OUT"

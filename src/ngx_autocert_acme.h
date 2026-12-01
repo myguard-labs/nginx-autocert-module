@@ -1,11 +1,11 @@
 /*
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
- * ngx_autocert_acme — outbound HTTP/1.1-over-TLS client for the ACME helper
- * (M4b).
+ * ngx_autocert_acme — outbound HTTP/1.1-over-TLS client for the worker-0
+ * ACME driver (M4b).
  *
  * A minimal, single-request-at-a-time HTTPS client that runs entirely on the
- * helper process's nginx event loop: async DNS via ngx_resolver, non-blocking
+ * worker-0 driver's nginx event loop: async DNS via ngx_resolver, non-blocking
  * connect via ngx_event_connect_peer, a TLS handshake via ngx_ssl with peer
  * certificate verification, then one HTTP/1.1 request and a buffered response.
  *

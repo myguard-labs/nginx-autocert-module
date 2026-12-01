@@ -1,4 +1,4 @@
-# sync-sha: a6077dca9163d9c55402ef96e31a112f56f95ca267ae35e4bfedfe2110b033ef
+# sync-sha: 354b185c3babaf0d845547440348c8481dde0bc81fd5f09d4a9188a943e3ee10
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
