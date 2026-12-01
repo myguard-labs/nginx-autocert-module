@@ -1150,6 +1150,51 @@ test_gc(void)
 }
 
 
+static void
+test_availability(ngx_shm_zone_t *zone)
+{
+    ngx_str_t host = S("renewal.example"), absent = S("absent.example");
+    ngx_uint_t states[] = { NGX_AUTOCERT_REQ_REQUESTED,
+                           NGX_AUTOCERT_REQ_PENDING, NGX_AUTOCERT_REQ_FAILED };
+    size_t i;
+
+    CHECK(!ngx_autocert_requests_available(zone, &absent), "absent unavailable");
+    CHECK(!ngx_autocert_requests_available(NULL, &host), "bad zone unavailable");
+    CHECK(ngx_autocert_requests_ensure(zone, &host) == NGX_AUTOCERT_REQ_REQUESTED,
+          "availability starts with requested node");
+    for (i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        CHECK(ngx_autocert_requests_set_state(zone, &host, states[i], 0) == NGX_OK,
+              "never-issued work transition succeeds");
+        CHECK(!ngx_autocert_requests_available(zone, &host),
+              "never-issued requested/pending/failed unavailable");
+    }
+    CHECK(ngx_autocert_requests_set_state(zone, &host,
+              NGX_AUTOCERT_REQ_ISSUED, 0) == NGX_OK, "publish issued leaf");
+    CHECK(ngx_autocert_requests_available(zone, &host), "issued available");
+    for (i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        CHECK(ngx_autocert_requests_set_state(zone, &host, states[i], 0) == NGX_OK,
+              "renewal work transition succeeds");
+        CHECK(ngx_autocert_requests_available(zone, &host),
+              "renewal requested/pending/failed retains availability");
+    }
+    CHECK(ngx_autocert_requests_set_state(zone, &host,
+              NGX_AUTOCERT_REQ_DENIED, 0) == NGX_OK, "deny node");
+    CHECK(!ngx_autocert_requests_available(zone, &host), "denial revokes admission");
+    {
+        ngx_autocert_requests_sh_t *sh =
+            ((ngx_slab_pool_t *) zone->shm.addr)->data;
+
+        sh->api_version = 2;  /* v2 has no availability field */
+        CHECK(!ngx_autocert_requests_available(zone, &host),
+              "v2 arena is unavailable without reading its node layout");
+        CHECK(ngx_autocert_requests_init_zone(zone, NULL) == NGX_ERROR,
+              "v3 owner rejects graceful reload over v2 arena");
+        CHECK(sh->api_version == 2, "v2 layout stamp remains unchanged");
+        sh->api_version = NGX_AUTOCERT_API_VERSION;
+    }
+}
+
+
 int
 main(void)
 {
@@ -1181,6 +1226,7 @@ main(void)
     test_reject_charset(zone);
     test_reject_ip_literals(zone);
     test_set_state(zone);
+    test_availability(zone);
 
     ngx_autocert_test_zone_destroy();
 

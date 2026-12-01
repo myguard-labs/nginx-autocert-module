@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Copyright (C) 2026 Thijs Eilander
+# SPDX-License-Identifier: BSD-2-Clause
+# Native SSL inheritance, explicit ownership and bootstrap, before issuance.
+set -euo pipefail
+SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
+NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
+HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
+PORT="${AC_TEST_PORT:-${AC_PORT_8443:-8443}}"
+PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/ac-fallback.XXXXXX")
+pid=
+stop_server() {
+	if [ -n "$pid" ]; then
+		kill "$pid" 2>/dev/null || true
+		wait "$pid" || true
+		pid=
+	fi
+}
+cleanup() {
+	stop_server
+	rm -rf -- "${PREFIX:?}"
+}
+trap cleanup EXIT
+mkdir -p "$PREFIX/logs" "$PREFIX/store"
+chmod 0700 "$PREFIX/store"
+for name in inherited explicit; do
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+		-keyout "$PREFIX/$name.key" -out "$PREFIX/$name.pem" -days 2 \
+		-subj "/CN=$name.example.com" >/dev/null 2>&1
+done
+inherited="ssl_certificate $PREFIX/inherited.pem; ssl_certificate_key $PREFIX/inherited.key;"
+explicit="ssl_certificate $PREFIX/explicit.pem; ssl_certificate_key $PREFIX/explicit.key;"
+write_config() {
+	cat >"$PREFIX/nginx.conf" <<CONF
+load_module $HTTP_SO;
+daemon off;
+master_process off;
+pid $PREFIX/nginx.pid;
+error_log $PREFIX/logs/error.log notice;
+events {}
+http {
+    access_log off;
+    autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:9/directory;
+$1
+}
+CONF
+}
+accept() {
+	"$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/nginx.conf" \
+		>"$PREFIX/config.out" 2>&1 || {
+		cat "$PREFIX/config.out"
+		return 1
+	}
+}
+reject() {
+	local label="$1" message="$2"
+	if "$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/nginx.conf" \
+		>"$PREFIX/config.out" 2>&1; then
+		echo "FAIL $label: invalid config accepted"
+		return 1
+	fi
+	if ! grep -F "$message" "$PREFIX/config.out"; then
+		cat "$PREFIX/config.out"
+		echo "FAIL $label: wrong rejection"
+		return 1
+	fi
+	echo "PASS $label"
+}
+peer_cert() {
+	local out args=(-noservername)
+	[ -z "$1" ] || args=(-servername "$1")
+	out=$(timeout 3 openssl s_client -connect "127.0.0.1:$PORT" \
+		"${args[@]}" </dev/null 2>/dev/null || true)
+	printf '%s\n' "$out" | openssl x509 -noout -fingerprint -sha256 2>/dev/null
+}
+serve() {
+	local label="$1" cert="$2" expected got host ready=0
+	accept
+	"$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/nginx.conf" \
+		>"$PREFIX/start.out" 2>&1 &
+	pid=$!
+	# Readiness is a completed TLS handshake, with a bounded deadline.
+	for ((i = 0; i < 100; i++)); do
+		if peer_cert "" >"$PREFIX/peer"; then
+			ready=1
+			break
+		fi
+		kill -0 "$pid" 2>/dev/null || break
+		sleep 0.05
+	done
+	if [ "$ready" != 1 ]; then
+		cat "$PREFIX/start.out" "$PREFIX/logs/error.log"
+		echo "FAIL $label: TLS listener did not become ready"
+		return 1
+	fi
+	if [ "$cert" = bootstrap ]; then
+		# No disk fallback: the module's real bootstrap leaf must be served.
+		local out
+		out=$(timeout 3 openssl s_client -connect "127.0.0.1:$PORT" \
+			-noservername </dev/null 2>/dev/null || true)
+		printf '%s\n' "$out" | openssl x509 -noout -subject >"$PREFIX/subject"
+		grep -Eq 'CN *= *localhost([,/]|$)' "$PREFIX/subject"
+	else
+		expected=$(openssl x509 -in "$PREFIX/$cert.pem" -noout -fingerprint -sha256)
+		for host in '' unknown.example.com served.example.com; do
+			got=$(peer_cert "$host")
+			if [ "$got" != "$expected" ]; then
+				echo "FAIL $label: fallback fingerprint for SNI '${host:-none}'"
+				echo "expected $expected; got $got"
+				return 1
+			fi
+		done
+	fi
+	stop_server
+	echo "PASS $label"
+}
+server="listen $PORT ssl; server_name served.example.com;"
+write_config "$inherited server { $server autocert on; }"
+serve http-before inherited
+write_config "server { $server autocert on; } $inherited"
+serve http-after inherited
+write_config "server { $server $explicit autocert on; }"
+serve server-before explicit
+write_config "server { $server autocert on; $explicit }"
+serve server-after explicit
+write_config "$inherited server { $server autocert on; $explicit }"
+serve server-overrides-http explicit
+write_config "server { $server autocert on; }"
+serve bootstrap bootstrap
+# Enabling only at http scope must not seed the shared template or plain server.
+write_config "autocert on; server { listen $PORT; server_name served.example.com; }"
+accept
+echo 'PASS global-enable plain server'
+write_config "autocert on; server { $server autocert off; }"
+reject disabled-no-certificate 'no "ssl_certificate"'
+write_config "ssl_certificate $PREFIX/inherited.pem; server { $server autocert on; }"
+reject inherited-missing-key 'no "ssl_certificate_key"'
+write_config "ssl_certificate $PREFIX/inherited.pem; ssl_certificate_key $PREFIX/explicit.key;
+server { $server autocert on; }"
+reject inherited-key-mismatch 'key values mismatch'
+write_config "server { $server autocert on; ssl_certificate $PREFIX/missing.pem;
+ssl_certificate_key $PREFIX/explicit.key; }"
+reject missing-explicit-certificate 'cannot load certificate'
+# nginx variables below must remain literal.
+# shellcheck disable=SC2016
+write_config 'map $ssl_server_name $cert_path { default /missing.pem; }
+ssl_certificate $cert_path; ssl_certificate_key $cert_path;
+server { '"$server"' autocert on; }'
+reject inherited-variable-certificate 'variable "ssl_certificate"'
+echo 'PASS fallback inheritance: 12 cases'

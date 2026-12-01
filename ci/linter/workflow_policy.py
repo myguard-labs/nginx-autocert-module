@@ -762,7 +762,30 @@ def check_cadence() -> int:
     """
     errors: list[str] = []
     for path in workflows():
-        trigger = events(load(path))
+        doc = load(path)
+        for job_name, job in jobs(doc):
+            steps = job.get("steps", [])
+            if not isinstance(steps, list):
+                continue
+            pins: dict[str, set[str]] = {"init": set(), "analyze": set()}
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                uses = step.get("uses")
+                if not isinstance(uses, str):
+                    continue
+                match = re.fullmatch(r"github/codeql-action/(init|analyze)@(.+)", uses)
+                if match:
+                    pins[match.group(1)].add(match.group(2))
+            if (
+                pins["init"]
+                and pins["analyze"]
+                and (len(pins["init"]) != 1 or pins["init"] != pins["analyze"])
+            ):
+                errors.append(
+                    f"{path.name} job {job_name}: CodeQL init/analyze pins differ"
+                )
+        trigger = events(doc)
         if "workflow_call" not in trigger:
             continue
         for dupe in sorted(trigger & {"pull_request"}):

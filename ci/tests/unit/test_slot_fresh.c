@@ -2,7 +2,7 @@
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Unit tests for ngx_autocert_slot_fresh() (ngx_autocert_serve.c, audit
+ * Unit tests for cache freshness and validity (ngx_autocert_serve.c, audit
  * MINOR): the cert-cache freshness predicate widened from mtime-only to
  * mtime + size + inode/file-id (ngx_file_uniq_t), plus the paired
  * NGX_AUTOCERT_UNIQ_NEVER_LOADED "never loaded" sentinel.
@@ -17,7 +17,9 @@
  * ci/tests/unit/extract_slotfresh.sh -- the whole .c is the SSL cert_cb +
  * PEM-parse reload path and would drag in ngx_http_ssl_module.h /
  * ngx_http_v2_module.h / ngx_http_v3.h plus OpenSSL linking to reach one
- * three-field comparison. Locked to production code, no copy drift.
+ * three-field comparison and the cached-leaf validity predicate. The validity
+ * cases link OpenSSL and use fixed-clock X509 times. Locked to production code,
+ * no copy drift.
  *
  * ngx_autocert_fstat() (ngx_autocert_shared.h) is exercised for real against
  * temp files, so the ngx_autocert_stat_t values fed to the predicate are
@@ -106,6 +108,47 @@ stat_file(const char *path, ngx_autocert_stat_t *st)
     rc = ngx_autocert_fstat(fd, st);
     close(fd);
     return rc;
+}
+
+
+static void
+test_slot_validity(void)
+{
+    ngx_autocert_slot_t sl;
+    time_t now = 1700000000;
+
+    memset(&sl, 0, sizeof(sl));
+    CHECK(!ngx_autocert_slot_usable(&sl, now), "empty slot unusable");
+    sl.cert = X509_new();
+    CHECK(sl.cert != NULL, "allocate validity leaf");
+    if (sl.cert == NULL) {
+        return;
+    }
+    CHECK(!ngx_autocert_slot_usable(&sl, now), "certificate without key unusable");
+    sl.key = EVP_PKEY_new();
+    CHECK(sl.key != NULL, "allocate validity key");
+    if (sl.key == NULL) {
+        X509_free(sl.cert);
+        return;
+    }
+    CHECK(ASN1_TIME_set(X509_getm_notBefore(sl.cert), now - 1) != NULL,
+          "set past notBefore");
+    CHECK(ASN1_TIME_set(X509_getm_notAfter(sl.cert), now + 1) != NULL,
+          "set future notAfter");
+    CHECK(ngx_autocert_slot_usable(&sl, now), "unexpired cached leaf usable");
+    CHECK(!ngx_autocert_slot_usable(&sl, now + 1), "exact expiry unusable");
+    CHECK(!ngx_autocert_slot_usable(&sl, now + 2), "expired cached leaf unusable");
+    CHECK(!ngx_autocert_slot_usable(&sl, now - 2), "future cached leaf unusable");
+    CHECK(ASN1_STRING_set(X509_getm_notAfter(sl.cert), "invalid", 7) == 1,
+          "set malformed notAfter");
+    CHECK(!ngx_autocert_slot_usable(&sl, now), "malformed notAfter unusable");
+    CHECK(ASN1_TIME_set(X509_getm_notAfter(sl.cert), now + 1) != NULL,
+          "restore future notAfter");
+    CHECK(ASN1_STRING_set(X509_getm_notBefore(sl.cert), "invalid", 7) == 1,
+          "set malformed notBefore");
+    CHECK(!ngx_autocert_slot_usable(&sl, now), "malformed notBefore unusable");
+    EVP_PKEY_free(sl.key);
+    X509_free(sl.cert);
 }
 
 
@@ -258,6 +301,8 @@ main(void)
         unlink(pl);
     }
     rmdir(base);
+
+    test_slot_validity();
 
     if (failures) {
         fprintf(stderr, "\n%d test(s) FAILED\n", failures);
