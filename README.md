@@ -66,11 +66,19 @@ Can't (or won't) open port 80? Switch the challenge to `tls-alpn-01` — it vali
 inside a TLS handshake on `:443`, so no HTTP listener is needed:
 
 ```nginx
-server {
-    listen 443 ssl;
-    server_name example.com www.example.com;
-    autocert on;
-    autocert_challenge tls-alpn-01;    # validate in-handshake on :443, no port 80
+load_module modules/ngx_http_autocert_module.so;
+
+events {}
+
+http {
+    resolver 1.1.1.1;
+    autocert_challenge tls-alpn-01;    # http{} context, instance-wide
+
+    server {
+        listen 443 ssl;
+        server_name example.com www.example.com;
+        autocert on;
+    }
 }
 ```
 
@@ -215,8 +223,8 @@ http {
     autocert_challenge             dns-01;        # http only   | default: http-01
     autocert_dns_hook_add          /etc/nginx/acme/dns-add.sh;    # http only | default: (none)  (absolute path)
     autocert_dns_hook_remove       /etc/nginx/acme/dns-del.sh;    # http only | default: (none)  (absolute path)
-    autocert_dns_propagation_delay 10s;           # http only   | default: 10s  (wait after add-hook before asking CA to validate)
-    autocert_dns_hook_timeout      30s;           # http only   | default: 30s  (per-hook exec timeout; must be > 0)
+    autocert_dns_propagation_delay 10s;           # http only   | default: 10s, effective max: 3600s
+    autocert_dns_hook_timeout      30s;           # http only   | default: 30s, effective max: 3600s (must be > 0)
 }
 ```
 
@@ -254,8 +262,8 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert_resolver_timeout <time>` | http | `30s` | Timeout for that DNS resolution. Must be `<= 3600s` — rejected at config load rather than silently capped at runtime. |
 | `autocert_dns_hook_add <path>` | http | (none) | Absolute path to the executable that **publishes** the dns-01 TXT record. Required when challenge is `dns-01`. |
 | `autocert_dns_hook_remove <path>` | http | (none) | Absolute path to the executable that **removes** the TXT record after validation. Required when challenge is `dns-01`. |
-| `autocert_dns_propagation_delay <time>` | http | `10s` | Wait after the add-hook returns before asking the CA to validate. `0` = no wait. |
-| `autocert_dns_hook_timeout <time>` | http | `30s` | Per-hook exec timeout before SIGKILL. Must be `> 0`. |
+| `autocert_dns_propagation_delay <time>` | http | `10s` | Wait after add-hook before CA validation. `0` = no wait; cap: `3600s`. |
+| `autocert_dns_hook_timeout <time>` | http | `30s` | Per-hook timeout; must be `> 0`; cap: `3600s`. |
 
 **Config-time rejections to know about:**
 
@@ -379,14 +387,17 @@ Flow and timing:
 
 1. Add-hook runs, publishing the TXT record. Must exit `0`; a non-zero exit or a
    signal fails the order.
-2. The module waits `autocert_dns_propagation_delay` (default `10s`) for DNS to
-   propagate, then asks the CA to validate.
+2. The module waits `autocert_dns_propagation_delay` (default `10s`, capped at
+   an effective maximum of `3600s`) for DNS to propagate, then asks the CA to
+   validate. `0` means no wait.
 3. After validation the remove-hook runs (same argv). A remove failure is
    non-fatal — the record expires by TTL.
 
 Each hook exec is bounded by `autocert_dns_hook_timeout` (default `30s`, must be
-`> 0`); on timeout the whole hook process group is SIGKILLed. The hook runs on
-worker 0 and blocks it for up to the timeout (only one order runs at a time).
+`> 0`, capped at an effective maximum of `3600s`); on timeout the whole hook
+process group is SIGKILLed. Worker 0 starts each hook as a child process. The
+order waits for completion or the timeout while the worker continues processing
+events.
 
 For a wildcard `*.example.org` the ACME identifier is `*.example.org`, but the
 hook is called with the base — `argv[1] = "_acme-challenge.example.org"`.

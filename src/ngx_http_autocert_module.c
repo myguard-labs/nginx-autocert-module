@@ -9,8 +9,8 @@
  *     `autocert_key_type`, `autocert_store`, `autocert_path`,
  *     `autocert_challenge`) and the config-model walk that, at the end of
  *     configuration, collects the server_name set of every autocert-enabled
- *     vhost into a shared-memory zone. That zone is the seed the ACME helper
- *     process (M4) will consume; no ACME logic runs yet.
+ *     vhost into a shared-memory zone. That zone seeds the worker-0 ACME
+ *     driver (M4); no ACME logic runs during configuration.
  *
  * Builds and loads on both nginx and angie.
  */
@@ -784,21 +784,21 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
 
     /*
      * M4 CA-config inheritance. The CA selector is the pair {autocert_ca,
-     * autocert_staging}; the ancillary knobs (ca_certificate trust bundle, EAB
-     * key-id + HMAC) are CA-BOUND credentials/roots.
+     * autocert_staging}; the ancillary knobs (ca_certificate and
+     * issuance_certificate trust bundles, EAB key-id + HMAC) are CA-BOUND
+     * credentials/roots.
      *
      * Rule 1 (selector is a unit): a server that explicitly sets EITHER ca or
      * staging fully owns the selector and inherits NEITHER from the http{}
      * default — so `server { autocert_staging on; }` overrides a global
      * `autocert_ca` cleanly instead of inheriting it and then tripping the
-     * staging<->ca mutual-exclusion check (Codex M4 #1).
+     * staging<->ca mutual-exclusion check.
      *
-     * Rule 2 (don't leak CA-bound creds across CAs): the trust bundle + EAB
-     * credentials inherit from the global ONLY when the server did NOT switch
-     * CAs. A server that overrides the CA but leaves EAB/trust unset gets none
-     * — inheriting CA-A's EAB key or pinned root for CA-B would send the wrong
-     * credentials / pin the wrong root (Codex M4 #2). Such a server must set
-     * them explicitly.
+     * Rule 2 (CA-bound credentials follow selector inheritance): the trust
+     * bundles + EAB credentials inherit from the global ONLY when the server
+     * leaves BOTH CA selectors unset. Explicitly setting either selector
+     * suppresses inheritance even if the effective CA is unchanged. Such a
+     * server must set its trust and EAB values explicitly.
      *
      * Strings use a raw data==NULL inherit (NOT ngx_conf_merge_str_value) so
      * the "unset" signal survives into postconfig's resolve step.
@@ -959,8 +959,10 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
          * hash). The CA-bound ancillary knobs must therefore agree too: the
          * group resolves to ONE trust bundle + ONE EAB credential, and grouping
          * keys only on the URL, so two vhosts that name the same CA URL with a
-         * different ca_certificate or different EAB would silently collapse and
-         * the second config would be ignored (Codex M4 #3). Reject instead.
+         * different trust bundle, issuance certificate or EAB would share
+         * one CA account group, so the second configuration could not take
+         * effect.
+         * Reject the conflict.
          */
         /*
          * Compare lengths first, and only ngx_strncmp() when the shared length

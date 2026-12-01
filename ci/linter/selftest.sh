@@ -28,6 +28,10 @@ if [ "${1:-}" = "--ca-log-safety" ]; then
 	exec python3 ci/tests/unit/test_ca_log_safety.py
 fi
 
+if [ "${1:-}" = "--hook-parity" ]; then
+	exec bash ci/linter/test-hook-parity.sh
+fi
+
 rc=0
 
 # case <expected-exit> <description> -- command...
@@ -43,6 +47,9 @@ case_() {
         rc=1
     fi
 }
+
+case_ 0 "tracked hook and CI use the same selector" \
+    bash ci/linter/test-hook-parity.sh
 
 # The regression itself: an unmatched selector must be "could not run" (2),
 # not "clean" (0).

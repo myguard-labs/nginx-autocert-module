@@ -1877,11 +1877,11 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
     /*
      * Drain ONE host at a time (max=1) and dispose of it before claiming the
      * next. This avoids claiming the whole REQUESTED backlog and then releasing
-     * most of it back — a distinct-host flood cannot make one pump churn the
-     * full set (Codex A3.3 MAJOR). Each iteration terminally disposes the
+     * most of it back. Each drain claims at most one host; a pump can drain
+     * multiple hosts. Each iteration terminally disposes the
      * claimed PENDING node (ISSUED / held-REQUESTED / FAILED / launched-order),
      * so a re-drain never re-sees it and the loop converges. The GLOBAL
-     * new-order rate cap is A3.4; this only bounds per-pump work.
+     * new-order rate cap is A3.4; max=1 limits each drain.
      */
     for ( ;; ) {
         if (ngx_quit || ngx_terminate || ngx_exiting) {
@@ -1906,12 +1906,11 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
         if (ngx_autocert_name_is_config(h, &cover)) {
             /*
              * Operator already manages this name; the config sweep owns its
-             * issuance+renewal. Only report ISSUED if a valid cert is actually
-             * on disk — the config sweep may not have issued it yet (CA account
-             * not live, backoff, or a prior failure), so an unconditional
-             * ISSUED would lie to the requester (Codex A3.3 MAJOR). If no cert
-             * yet, release to REQUESTED with a short hold so we re-check after
-             * the config sweep has had a chance to run, without spinning.
+             * issuance+renewal. Mark ISSUED when the covering name is not
+             * due; this includes skipped checks such as overlong paths and
+             * transient certificate read errors. If it is due, release to
+             * REQUESTED with a short hold so the config sweep can run before
+             * the next check, without spinning.
              *
              * A3.4 MINOR (a): freshness is checked against the COVERING config
              * name (`cover`), not the concrete host — a wildcard
@@ -2001,8 +2000,8 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
         /*
          * Launch failed (transient pool/OOM, or a deterministic startup
          * reject). Mark FAILED so the shm node's own backoff advances —
-         * releasing to REQUESTED,0 would retry it every sweep with no failure
-         * count and spin on a persistent failure (Codex A3.3 MAJOR).
+         * releasing to REQUESTED,0 would retry it every sweep without
+         * advancing failure backoff, spinning on a persistent failure.
          * set_state(FAILED,0) computes the exponential backoff on the node.
          */
         (void) ngx_autocert_requests_set_state(acf->requests_zone, h,

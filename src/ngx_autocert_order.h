@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * ngx_autocert_order — ACME order + authorization + issuance flow (M6a/M6b).
  *
- * Drives full RFC 8555 issuance on the helper process event loop, reusing a
+ * Drives full RFC 8555 issuance on the worker-0 driver event loop, reusing a
  * LIVE registered account (ngx_autocert_account_t) for every kid-signed POST:
  *
  *   1. POST newOrder {identifiers:[{type:dns,value:<name>}]}

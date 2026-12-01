@@ -60,7 +60,7 @@
  * rewrites the files (M6b stores atomically), so a change in ANY of the three
  * triggers a reload on the next handshake -- mtime alone is whole-second
  * resolution and blind to an atomic rename landing a same-second,
- * same-mtime file (audit MINOR).
+ * same-mtime file.
  */
 /*
  * Dual-cert (Phase B): a name can have an EC and an RSA cert on disk at once
@@ -81,7 +81,7 @@ typedef struct {
     time_t              mtime; /* this variant's fullchain mtime at load */
     off_t               size;  /* this variant's fullchain size at load */
     ngx_file_uniq_t      uniq; /* this variant's fullchain inode/file-id at
-                                * load (audit MINOR): mtime alone is
+                                * load: mtime alone is
                                 * whole-second resolution and unchanged by an
                                 * atomic rename that happens to land a
                                 * same-second, same-mtime file, so two
@@ -1179,8 +1179,8 @@ ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now)
 
 
 /*
- * Is slot `sl`'s cached freshness key still current against `st` (audit
- * MINOR)? All three of mtime, size and inode/file-id must match for
+ * Is slot `sl`'s cached freshness key still current against `st`? All three
+ * of mtime, size and inode/file-id must match for
  * "unchanged" -- mtime alone is whole-second resolution and blind to an
  * atomic rename that lands a different file with a coincidentally equal
  * mtime (or two renewals inside the same second), which previously left a
@@ -1206,9 +1206,10 @@ ngx_autocert_slot_fresh(ngx_autocert_slot_t *sl, ngx_autocert_stat_t *st)
 
 
 /*
- * Reload the cert files for `host` into `c` when their mtime has advanced. The
- * stat is cheap; we do it at most once per second per name (the `checked`
- * coarse throttle) to keep a connection storm from stat()ing every handshake.
+ * Reload the cert files for `host` into `c` when the fullchain mtime, size,
+ * or inode/file-id changes. The stat is cheap; we do it at most once per second
+ * per name (the `checked` coarse throttle) to avoid stat()ing on every
+ * handshake during a connection storm.
  * On any error the previously cached cert (if any) is left intact.
  */
 static ngx_int_t
