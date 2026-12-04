@@ -33,6 +33,7 @@ def openssl(*args, input_bytes=None):
         input=input_bytes,
         capture_output=True,
         check=True,
+        timeout=30,
     ).stdout
 
 
@@ -53,7 +54,7 @@ class Authority:
             "[policy]\ncommonName = supplied\n"
             "[v3_ca]\nbasicConstraints = critical,CA:true\n"
             "keyUsage = critical,keyCertSign,cRLSign\n",
-            encoding="ascii",
+            encoding="utf-8",
         )
         openssl("genpkey", "-algorithm", "ML-DSA-65", "-out", self.path / "ca.key")
         openssl(
@@ -205,6 +206,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_reply(200, {"status": "valid", "certificate": "/certificate"})
             else:
                 self.json_reply(404, {"error": "not found"})
+        except subprocess.TimeoutExpired:
+            self.json_reply(500, {"error": "OpenSSL timed out"})
         except (ValueError, KeyError, TypeError, subprocess.CalledProcessError):
             self.json_reply(400, {"error": "malformed request"})
 
@@ -375,6 +378,8 @@ def run():
                     str(CLOCK),
                     "-CAfile",
                     ca.path / "ca.pem",
+                    "-no-CApath",
+                    "-no-CAstore",
                     ca.path / downloaded,
                 )
             try:
@@ -384,6 +389,8 @@ def run():
                     str(BEFORE_LEAF_VALIDITY),
                     "-CAfile",
                     ca.path / "ca.pem",
+                    "-no-CApath",
+                    "-no-CAstore",
                     ca.path / "download.pem",
                 )
             except subprocess.CalledProcessError as error:
@@ -402,7 +409,13 @@ def run():
                 "/finalize", {"csr": base64.b64encode(csr).decode()}
             )
             assert status == 200
-            _, headers, _ = client.request(json.loads(body)["certificate"])
+            cert_status, headers, cert_body = client.request(
+                json.loads(body)["certificate"]
+            )
+            assert cert_status == 200
+            assert headers.get_content_type() == "application/pem-certificate-chain"
+            assert cert_body == ca.order["certificate"]
+            assert cert_body.startswith(b"-----BEGIN CERTIFICATE-----")
             assert "Link" not in headers
             assert ca.orders == 2 and ca.order["alternate_polls"] == 0
             assert client.request("/alternate")[0] == 404

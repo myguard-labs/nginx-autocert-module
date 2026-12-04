@@ -25,8 +25,7 @@ openssl_commit=a6c30526dc4e019ec65cb4e33c2828ae725c99d6
 openssl_sha=004b52bd4d8438713a85376d0aee9d77b612a97b45d09a9d78e4aaf0fe338fee
 ietf_commit=233135b0872380d610091585b63292229f5a295f
 ietf_sha=c357885578c96455b16bdf436005fed96a9ac80ee2f86a0745f8dff883788957
-scratch="$root/.pqc-build"
-mkdir -m 700 "$scratch"
+scratch=$(mktemp -d "$root/.pqc-build.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 fetch="$root/.github/scripts/fetch-verify.sh"
 # Optional verified input directory makes subsequent runs independent of network.
@@ -36,10 +35,11 @@ if [[ -n ${PQC_SOURCE_DIR:-} ]]; then
   done
   (cd "$scratch" && printf '%s  %s\n' "$openssl_sha" openssl.tar.gz \
     "$ietf_sha" ietf.tar.gz "$NGINX_VERSION_SHA256" nginx.tar.gz | sha256sum -c -)
+else
+  bash "$fetch" "https://codeload.github.com/openssl/openssl/tar.gz/$openssl_commit" "$openssl_sha" "$scratch/openssl.tar.gz"
+  bash "$fetch" "https://codeload.github.com/ietf-plants-wg/merkle-tree-certs/tar.gz/$ietf_commit" "$ietf_sha" "$scratch/ietf.tar.gz"
+  bash "$fetch" "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz" "$NGINX_VERSION_SHA256" "$scratch/nginx.tar.gz"
 fi
-bash "$fetch" "https://codeload.github.com/openssl/openssl/tar.gz/$openssl_commit" "$openssl_sha" "$scratch/openssl.tar.gz"
-bash "$fetch" "https://codeload.github.com/ietf-plants-wg/merkle-tree-certs/tar.gz/$ietf_commit" "$ietf_sha" "$scratch/ietf.tar.gz"
-bash "$fetch" "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz" "$NGINX_VERSION_SHA256" "$scratch/nginx.tar.gz"
 for source in openssl ietf nginx; do
   mkdir "$scratch/$source"
   tar -xzf "$scratch/$source.tar.gz" -C "$scratch/$source" --strip-components=1
