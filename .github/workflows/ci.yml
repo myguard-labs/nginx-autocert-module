@@ -1,4 +1,4 @@
-# sync-sha: 6b3cd3a68492696d25cb29707568fce8d6e46f6d8090b5c630878519e3f3e4bc
+# sync-sha: 52ed035172265155674b55363ee8a1f856c6858d9884edc87082dc493358961c
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
@@ -12,7 +12,8 @@ name: CI
 # `pull_request:` trigger on a workflow_call member (policy decision
 # 2026-08-15).
 #
-# Lane map (step 37/38, ci/PROMPT.md): NO new orchestrator-level lanes. The
+# Lane map (step 37/38, ci/PROMPT.md): The experimental PQC job is
+# independent and hosted; the existing self-hosted lane structure remains. The
 # lane structure already exists as build-test.yml's internal `needs:` graph
 # (validation/resolve -> build-nginx/build-angie/guard-suite -> unit-tests,
 # e2e), and it fits within the 6 ephemeral self-hosted runner slots (measured
@@ -38,6 +39,9 @@ name: CI
 # `needs:` dependencies, not queueing. Re-derive with:
 #   gh run view 31325771926 -R myguard-labs/nginx-autocert-module --json jobs \
 #     -q '.jobs[] | [.name, .conclusion, (((.completedAt|fromdate)-(.startedAt|fromdate))|tostring)+"s", .startedAt, .completedAt] | @tsv'
+#
+# The experimental fixture adds a separate hosted job without changing the
+# dependencies or runner allocation of those members.
 #
 # ci.yml itself takes no `push:` trigger: the merge commit is identical to the
 # tested PR head, so a second run would prove nothing.
@@ -91,3 +95,21 @@ jobs:
       security-events: write  # CodeQL uploads its SARIF to code scanning
       actions: read  # the CodeQL action reads run metadata to attribute results
     uses: ./.github/workflows/codeql.yml  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+
+  pqc-fixture:
+    name: Experimental PQC fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+        with:
+          packages: build-essential libpcre2-dev zlib1g-dev perl python3 curl ripgrep
+      - name: Test pin and input controls
+        run: bash ci/pqc/test-controls.sh
+      - name: Build and verify local fixture
+        run: bash ci/pqc/run.sh
