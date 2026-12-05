@@ -31,9 +31,11 @@ def check(lines, name):
         except ValueError as exc:
             raise ValueError("malformed timestamp") from exc
         events.append((match[2], stamp))
-        if len(events) == 5:
+        if len(events) == 7:
             break
     expected = [
+        "starting ACME order for",
+        "ACME order failed for",
         "starting ACME order for",
         "ACME order failed for",
         "starting ACME order for",
@@ -48,10 +50,17 @@ def check(lines, name):
     holds = [
         (times[2] - times[1]).total_seconds(),
         (times[4] - times[3]).total_seconds(),
+        (times[6] - times[5]).total_seconds(),
     ]
-    if not (4 <= holds[0] <= 9 and 9 <= holds[1] <= 14 and holds[1] - holds[0] >= 3):
+    if not (
+        4 <= holds[0] <= 9
+        and 9 <= holds[1] <= 14
+        and holds[1] > holds[0]
+        and 19 <= holds[2] <= 24
+    ):
         raise ValueError(
-            f"backoff holds {holds[0]:g}s -> {holds[1]:g}s outside expected 5s -> 10s"
+            f"backoff holds {holds[0]:g}s -> {holds[1]:g}s -> {holds[2]:g}s "
+            "outside expected 5s -> 10s -> 20s"
         )
     return holds
 
@@ -63,7 +72,9 @@ def main():
     except (OSError, ValueError, IndexError) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
-    print(f"✓ failure-to-next-start holds {holds[0]:g}s -> {holds[1]:g}s")
+    print(
+        f"✓ failure-to-next-start holds {holds[0]:g}s -> {holds[1]:g}s -> {holds[2]:g}s"
+    )
     return 0
 
 

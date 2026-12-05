@@ -20,8 +20,8 @@
 # Order durations vary independently of the scheduler. Measure each hold from
 # the failed-order log entry to the next start, rather than comparing start gaps.
 # Log timestamps have one-second resolution and sweeps run at most 5s apart.
-# Allow one second early and up to four seconds late for each 5s/10s hold,
-# and require at least 3s growth to reject a flat retry cadence.
+# Allow one second early and up to four seconds late for each 5s/10s/20s
+# hold. Require growth in the first two and a third hold in its disjoint window.
 #
 # Inputs (env):
 #   SERVER_BIN   - path to the built nginx/angie binary (required)
@@ -164,13 +164,13 @@ for i in $(seq 1 120); do
 done
 echo "✓ ${GOOD} provisioned"
 
-# Wait for three starts; the oracle also requires the intervening failures.
-echo "== watching bad-name order attempts (up to ~90s) =="
-deadline=$(( $(date +%s) + 90 ))
+# Wait for four starts; the oracle also requires the intervening failures.
+echo "== watching bad-name order attempts (up to ~150s) =="
+deadline=$(( $(date +%s) + 150 ))
 while :; do
     n=$(grep -Fc "starting ACME order for \"${BAD}\"" "$LOG" || true)
-    [ "$n" -ge 3 ] && break
-    [ "$(date +%s)" -ge "$deadline" ] && { echo "::error::did not observe 3 order attempts for ${BAD} (got $n)"; grep autocert "$LOG" | tail -40; exit 1; }
+    [ "$n" -ge 4 ] && break
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "::error::did not observe 4 order attempts for ${BAD} (got $n)"; grep autocert "$LOG" | tail -40; exit 1; }
     sleep 2
 done
 
