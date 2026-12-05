@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+REQUIRED_AUTO_SCRIPTS = ("feature", "have", "init", "module")
+
 
 class SSLOrderTest(unittest.TestCase):
     def setUp(self):
@@ -15,7 +17,7 @@ class SSLOrderTest(unittest.TestCase):
         self.nginx = Path(os.environ["NGX_BUILD_DIR"])
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "auto").mkdir()
-        for script in ("feature", "have", "init", "module"):
+        for script in REQUIRED_AUTO_SCRIPTS:
             shutil.copyfile(self.nginx / "auto" / script, self.root / "auto" / script)
         (self.root / "objs").mkdir()
         self.auto_config = self.root / "objs/ngx_auto_config.h"

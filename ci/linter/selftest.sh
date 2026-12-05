@@ -32,6 +32,8 @@ if [ "${1:-}" = "--hook-parity" ]; then
 	exec bash ci/linter/test-hook-parity.sh
 fi
 
+python3 ci/tests/unit/test_build_artifact_contract.py || exit 1
+
 rc=0
 
 # case <expected-exit> <description> -- command...
