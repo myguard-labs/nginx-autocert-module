@@ -713,10 +713,12 @@ To compile the in-tree test directives and run the test suite, configure the bui
 with `AUTOCERT_TEST=1` set in the environment:
 
 ```sh
-AUTOCERT_TEST=1 ./configure --with-compat --with-http_ssl_module \
+AUTOCERT_TEST=1 ./configure --with-compat --with-debug --with-http_ssl_module \
     --add-dynamic-module=/path/to/nginx-autocert-module
 make
 ```
+
+The backoff end-to-end test reads retry deadlines from the debug log.
 
 `AUTOCERT_TEST=1` is consumed at configure time only (it bakes
 `-DNGX_AUTOCERT_TEST=1` into the generated Makefile), so it is set on `./configure`

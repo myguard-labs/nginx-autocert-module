@@ -11,20 +11,15 @@
 #
 # The scheduler must NOT re-order the failing name every sweep: after a failure
 # it holds the name off for an exponential backoff (5s, then 10s, then 20s...
-# BASE=5, NGX_AUTOCERT_TEST build). The oracle only works if the sweep period is
-# SHORTER than the backoff step being measured -- otherwise the sweep, not the
-# backoff, sets the spacing between failures and a build with backoff deleted
-# would still pass. autocert_renew_before is set here to floor the sweep at the
-# 5s NGX_AUTOCERT_SCHED_FLOOR.
+# BASE=5, NGX_AUTOCERT_TEST build). Keep sweeps at the 5s test floor so a sweep
+# without backoff can retry early on the longer steps.
 #
-# Order durations vary independently of the scheduler. Measure each hold from
-# the failed-order log entry to the next start, rather than comparing start gaps.
-# Log timestamps have one-second resolution and sweeps run at most 5s apart.
-# Allow one second early and up to four seconds late for each 5s/10s/20s
-# hold. Require growth in the first two and a third hold in its disjoint window.
+# Match each failure to its debug backoff record and check that its deadline
+# grows by policy. Check that the next order honors that deadline. A delayed
+# sweep may start later without changing the policy, within the scenario limit.
 #
 # Inputs (env):
-#   SERVER_BIN   - path to the built nginx/angie binary (required)
+#   SERVER_BIN   - path to the built nginx/angie binary with debug logging (required)
 #   NGX_BUILD_DIR- build dir holding objs/*.so (defaults to dir of SERVER_BIN)
 
 set -euo pipefail
@@ -125,14 +120,13 @@ done
 
 docker cp "$PEBBLE_NAME:/test/certs/pebble.minica.pem" "$PREFIX/ca.pem"
 
-# renew_before 10s => sweep period = renew_before/2 = 5s, clamped at the 5s
-# NGX_AUTOCERT_TEST NGX_AUTOCERT_SCHED_FLOOR -- deliberately shorter than the
-# backoff step under measurement below (10s), so the backoff, not the sweep,
-# is what spaces out the failing name's retries.
+# renew_before 10s => sweep period = renew_before/2 = 5s, at the test floor.
+# Keep the log timestamps in UTC for comparison with the epoch deadline.
+export TZ=UTC
 cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 user root;   # worker-0 ACME driver writes the store; keep worker uid able to
-error_log $PREFIX/logs/error.log notice;
+error_log $PREFIX/logs/error.log debug;
 events {}
 http {
     autocert on;
