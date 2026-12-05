@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -27,10 +28,18 @@ def has_algorithm(text, field):
     )
 
 
-def openssl(*args, input_bytes=None):
+def openssl(*args, input_bytes=None, cwd=None):
+    executable = os.environ.get("PQC_OPENSSL", "openssl")
+    if cwd is not None:
+        resolved = shutil.which(executable)
+        if resolved is not None:
+            executable = os.path.abspath(resolved)
+        elif os.path.dirname(executable):
+            executable = os.path.abspath(executable)
     return subprocess.run(
-        [os.environ.get("PQC_OPENSSL", "openssl"), *map(str, args)],
+        [executable, *map(str, args)],
         input=input_bytes,
+        cwd=cwd,
         capture_output=True,
         check=True,
         timeout=30,
@@ -39,17 +48,15 @@ def openssl(*args, input_bytes=None):
 
 class Authority:
     def __init__(self, path):
-        self.path = Path(path)
+        self.path = Path(path).absolute()
         (self.path / "newcerts").mkdir()
         (self.path / "index").write_text("", encoding="ascii")
         (self.path / "serial").write_text("01\n", encoding="ascii")
         self.config = self.path / "ca.cnf"
         self.config.write_text(
             "[ ca ]\ndefault_ca = test\n[test]\n"
-            f"database = {self.path / 'index'}\n"
-            f"new_certs_dir = {self.path / 'newcerts'}\n"
-            f"serial = {self.path / 'serial'}\nprivate_key = {self.path / 'ca.key'}\n"
-            f"certificate = {self.path / 'ca.pem'}\n"
+            "database = index\nnew_certs_dir = newcerts\n"
+            "serial = serial\nprivate_key = ca.key\ncertificate = ca.pem\n"
             "default_md = default\npolicy = policy\nunique_subject = no\n"
             "[policy]\ncommonName = supplied\n"
             "[v3_ca]\nbasicConstraints = critical,CA:true\n"
@@ -84,6 +91,7 @@ class Authority:
             "-extensions",
             "v3_ca",
             "-notext",
+            cwd=self.path,
         )
         self.orders = 0
         self.order = None
@@ -108,6 +116,7 @@ class Authority:
             "-enddate",
             "20270101000000Z",
             "-notext",
+            cwd=self.path,
         )
         return (self.path / "leaf.pem").read_bytes()
 

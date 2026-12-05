@@ -116,7 +116,7 @@ path = pathlib.Path(sys.argv[2]) / 'caf\u00e9'
 path.mkdir()
 with patch.object(fixture, 'openssl', return_value=b''):
     ca = fixture.Authority(path)
-assert str(path) in ca.config.read_text(encoding='utf-8')
+assert 'database = index\n' in ca.config.read_text(encoding='utf-8')
 ca.order = {'certificate': None}
 def timeout_issue(_csr):
     raise subprocess.TimeoutExpired('openssl', 30)
@@ -135,4 +135,5 @@ finally:
     thread.join()
     server.server_close()
 PY
+PYTHONDONTWRITEBYTECODE=1 python3 "$root/ci/pqc/test-ca-paths.py"
 echo 'pin, checkout path, offline input and build-parallelism controls passed'
