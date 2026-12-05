@@ -43,6 +43,8 @@ ngx_uint_t  ngx_http_autocert_test_fail_pnalloc;
 ngx_uint_t  ngx_http_autocert_test_fail_md_ctx_new;
 #endif
 
+#define NGX_HTTP_AUTOCERT_MLDSA65_NAME  "ML-DSA-65"
+
 
 /* Per-curve facts: OpenSSL group NID, coordinate width, JOSE crv/alg names. */
 typedef struct {
@@ -140,6 +142,33 @@ ngx_http_autocert_sign_md(EVP_PKEY *pkey)
     }
 
     return (EVP_PKEY_bits(pkey) > 256) ? EVP_sha384() : EVP_sha256();
+}
+
+
+EVP_PKEY *
+ngx_http_autocert_mldsa65_key_generate(OSSL_LIB_CTX *libctx, const char *propq,
+    const ngx_autocert_tls_caps_t *caps)
+{
+    EVP_PKEY      *pkey = NULL;
+    EVP_PKEY_CTX  *ctx;
+
+    if (caps == NULL || !(caps->mldsa & NGX_AUTOCERT_MLDSA_65)) {
+        return NULL;
+    }
+
+    ctx = EVP_PKEY_CTX_new_from_name(libctx, NGX_HTTP_AUTOCERT_MLDSA65_NAME,
+                                     propq);
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    if (EVP_PKEY_keygen_init(ctx) != 1 || EVP_PKEY_keygen(ctx, &pkey) != 1) {
+        EVP_PKEY_free(pkey);
+        pkey = NULL;
+    }
+
+    EVP_PKEY_CTX_free(ctx);
+    return pkey;
 }
 
 
@@ -808,16 +837,18 @@ done:
  * The subject is left EMPTY — ACME ignores the CSR subject and takes the names
  * exclusively from the subjectAltName extension (RFC 8555 §7.4). Per RFC 5280
  * §4.2.1.6 a SAN with an empty subject MUST be marked critical, so it is.
- * Signed with the curve-matched digest (SHA-256 for P-256, SHA-384 for P-384).
+ * A NULL digest selects pure ML-DSA. OpenSSL encodes its AlgorithmIdentifiers
+ * without parameters (RFC 9881) and signs with the default empty context.
  */
-ngx_int_t
-ngx_http_autocert_csr_der(ngx_pool_t *pool, EVP_PKEY *pkey, ngx_str_t *domain,
+static ngx_int_t
+ngx_http_autocert_csr_build(ngx_pool_t *pool, OSSL_LIB_CTX *libctx,
+    const char *propq, EVP_PKEY *pkey, const EVP_MD *md, ngx_str_t *domain,
     ngx_str_t *out)
 {
     ngx_int_t                          rc = NGX_ERROR;
     int                                der_len;
     int                                family;
-    u_char                            *der = NULL;
+    u_char                            *der = NULL, *buf;
     X509_REQ                          *req = NULL;
     STACK_OF(X509_EXTENSION)          *exts = NULL;
     X509_EXTENSION                    *san = NULL;
@@ -826,14 +857,8 @@ ngx_http_autocert_csr_der(ngx_pool_t *pool, EVP_PKEY *pkey, ngx_str_t *domain,
     ASN1_IA5STRING                    *ia5 = NULL;
     ASN1_OCTET_STRING                 *oct = NULL;
     struct in6_addr                    v6;
-    const EVP_MD                      *md;
 
-    md = ngx_http_autocert_sign_md(pkey);
-    if (md == NULL || domain->len == 0) {
-        return NGX_ERROR;
-    }
-
-    req = X509_REQ_new();
+    req = X509_REQ_new_ex(libctx, propq);
     if (req == NULL) {
         return NGX_ERROR;
     }
@@ -912,7 +937,7 @@ ngx_http_autocert_csr_der(ngx_pool_t *pool, EVP_PKEY *pkey, ngx_str_t *domain,
         goto done;
     }
 
-    if (X509_REQ_sign(req, pkey, md) == 0) {
+    if (X509_REQ_sign(req, pkey, md) <= 0) {
         goto done;
     }
 
@@ -921,11 +946,12 @@ ngx_http_autocert_csr_der(ngx_pool_t *pool, EVP_PKEY *pkey, ngx_str_t *domain,
         goto done;
     }
 
-    out->data = ngx_pnalloc(pool, der_len);
-    if (out->data == NULL) {
+    buf = ngx_pnalloc(pool, der_len);
+    if (buf == NULL) {
         goto done;
     }
-    ngx_memcpy(out->data, der, der_len);
+    ngx_memcpy(buf, der, der_len);
+    out->data = buf;
     out->len = der_len;
     rc = NGX_OK;
 
@@ -955,6 +981,37 @@ done:
         X509_REQ_free(req);
     }
     return rc;
+}
+
+
+ngx_int_t
+ngx_http_autocert_csr_der(ngx_pool_t *pool, EVP_PKEY *pkey, ngx_str_t *domain,
+    ngx_str_t *out)
+{
+    const EVP_MD  *md;
+
+    md = ngx_http_autocert_sign_md(pkey);
+    if (md == NULL || domain->len == 0) {
+        return NGX_ERROR;
+    }
+
+    return ngx_http_autocert_csr_build(pool, NULL, NULL, pkey, md, domain, out);
+}
+
+
+ngx_int_t
+ngx_http_autocert_mldsa65_csr_der(ngx_pool_t *pool, OSSL_LIB_CTX *libctx,
+    const char *propq, EVP_PKEY *pkey, ngx_str_t *domain, ngx_str_t *out)
+{
+    if (pool == NULL || pkey == NULL || domain == NULL || out == NULL
+        || domain->data == NULL || domain->len == 0 || domain->len > 253
+        || !EVP_PKEY_is_a(pkey, NGX_HTTP_AUTOCERT_MLDSA65_NAME))
+    {
+        return NGX_ERROR;
+    }
+
+    return ngx_http_autocert_csr_build(pool, libctx, propq, pkey, NULL,
+                                       domain, out);
 }
 
 

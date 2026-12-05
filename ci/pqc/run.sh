@@ -111,6 +111,8 @@ sha256sum "$scratch/mtc-oracle"
 "$scratch/mtc-oracle" "$scratch/mtc-fixtures" "$scratch/ca.pem" "$scratch/server.pem" "$scratch/server.key"
 bash "$root/ci/pqc/test-capabilities.sh" "$scratch/nginx" "$scratch/openssl/.openssl" \
   "$scratch/capabilities"
+bash "$root/ci/pqc/test-leaf-csr.sh" "$scratch/nginx" "$scratch/openssl/.openssl" \
+  "$scratch/leaf-csr"
 mkdir -p "$scratch/run/logs"
 cat >"$scratch/run/nginx.conf" <<CONFIG
 events {}

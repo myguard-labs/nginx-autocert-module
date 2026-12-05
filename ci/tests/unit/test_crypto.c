@@ -470,7 +470,7 @@ static void
 test_csr(ngx_uint_t curve, const char *domain)
 {
     EVP_PKEY                  *pkey;
-    ngx_str_t                  dom, der;
+    ngx_str_t                  dom, der = ngx_null_string;
     const unsigned char       *dp;
     X509_REQ                  *req;
     EVP_PKEY                  *reqpub;
@@ -783,6 +783,7 @@ main(void)
     test_jws_mdctx_alloc_failure();
     test_csr(NGX_HTTP_AUTOCERT_CRYPTO_P256, "le.example.com");
     test_csr(NGX_HTTP_AUTOCERT_CRYPTO_P384, "example.org");
+    test_csr(NGX_HTTP_AUTOCERT_CRYPTO_RSA2048, "rsa.example.org");
     test_dummy_cert();
     test_acme_tls_cert(NGX_HTTP_AUTOCERT_CRYPTO_P256, "le.example.com",
                        "tok-abc.thumbprint-xyz");
