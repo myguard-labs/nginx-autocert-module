@@ -1,9 +1,9 @@
 # Continuous integration
 
-The CI pipeline is intentionally split by feedback speed and failure class.
-`ci.yml` is the sole PR entry point: it calls `build-test.yml`,
-`security-scanners.yml`, `fuzzing.yml`, `lint.yml` and `codeql.yml`, so each
-runs exactly once per PR. The rest are scheduled or manual only.
+`ci.yml` is the pull request entry point. It calls `build-test.yml`,
+`security-scanners.yml`, `fuzzing.yml`, `lint.yml` and `codeql.yml` once
+per PR. The sections below show which checks are required and which run
+on another trigger.
 
 ## Runs on every PR (via ci.yml)
 
@@ -44,20 +44,19 @@ calls them.
 | `bump.yml` | weekly | checks nginx.org/angie.software for newer pins, opens a PR against `.github/versions.env` |
 | `windows-build.yml` | every PR touching win32 paths + push | MSVC compile/link and a runtime HTTP-01 challenge-serve smoke test on Windows -- the one workflow here that DOES gate a PR, via its own path filter rather than `ci.yml` |
 
-`fuzzing.yml`'s deep campaign lives in `ci-deep.yml` (`FUZZ_SECS`, 3600s
-default); the per-PR `fuzzing.yml` run above is the fast 30s/target
-regression only.
+The PR gate runs `fuzzing.yml` for 30 seconds per target. The long
+campaign runs in `ci-deep.yml`, with `FUZZ_SECS` set to 3600 seconds by
+default.
 
 ## Action pins
 
-All third-party actions are pinned to immutable commit SHAs.
-`.github/dependabot.yml` is the source of truth for these pins across
-`.github/workflows/` and `.github/actions/*`; it opens a PR per bump. Workflow
-headers no longer carry hand-maintained "keep in sync" pin tables — check
-`.github/dependabot.yml` and the individual `uses:` lines instead.
+Third-party actions are pinned to immutable commit SHAs. Check the
+`uses:` lines in `.github/workflows/` and `.github/actions/*` for the
+effective pins. The settings in `.github/dependabot.yml` control the
+update PRs.
 
-Workflows use read-only repository permissions except CodeQL/SARIF upload
-jobs, which also receive `security-events: write`.
+Workflows use read-only permissions for the repository, except for CodeQL/SARIF
+upload jobs, which also use `security-events: write`.
 
 ## Local validation
 

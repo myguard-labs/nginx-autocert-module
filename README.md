@@ -9,21 +9,21 @@
 [![CI Deep](https://github.com/myguard-labs/nginx-autocert-module/actions/workflows/ci-deep.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocert-module/actions/workflows/ci-deep.yml)
 [![Windows build](https://github.com/myguard-labs/nginx-autocert-module/actions/workflows/windows-build.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocert-module/actions/workflows/windows-build.yml)
 
-See [.github/CI.md](.github/CI.md) for what each workflow gates and when it runs.
+See [.github/CI.md](.github/CI.md) for details on what each workflow gates and
+when it runs.
 
-**Automatic TLS certificates for NGINX — built into the server.**
+**Automatic TLS certificates inside nginx and Angie.**
 
-Features: wildcard, IP-address certs, TLS-ALPN01 (skip port 80), dual-cert.
+`nginx-autocert-module` obtains, serves and renews certificates using
+[ACME](https://datatracker.ietf.org/doc/html/rfc8555). Enable it with
+`autocert on;` in a `server` block. The module reads the names to request
+from `server_name` and uses Let's Encrypt by default. You can point it at
+another compatible ACME CA.
 
-`nginx-autocert-module` is an [ACME](https://datatracker.ietf.org/doc/html/rfc8555)
-client that lives *inside* NGINX. Add `autocert on;` to a vhost and NGINX itself
-obtains, serves, and renews a certificate from Let's Encrypt (or any ACME CA) for
-that vhost's `server_name`s — no certbot, no cron job, no deploy hook, no reload.
-Certificates are ECDSA by default; RSA and dual EC+RSA (one of each, served by
-client preference) are also supported. The whole flow runs inside the worker, and
-the new certificate is served on the very next TLS handshake. **Your existing
-`server_name` list *is* the domain list.** Works on both NGINX and Angie (coexists
-with Angie's native `acme`).
+The module supports wildcard and IP-address certificates. It defaults to
+an ECDSA P-384 certificate and can also issue RSA or one EC and one RSA
+certificate for the same host. OpenSSL picks a certificate the client
+supports. The module can run alongside Angie's native `acme` module.
 
 > 📖 New here? Start with the walkthrough:
 > **[Automatic TLS Certs, No Certbot](https://deb.myguard.nl/articles/nginx-autocert-module/)**
@@ -33,9 +33,10 @@ with Angie's native `acme`).
 
 ## Quick start — set and forget
 
-**One directive.** Add `autocert on;` to a vhost, make sure NGINX can reach the CA
-(a `resolver`), and you are done — issuance and renewal then happen on their own,
-forever.
+Enable `autocert on;` in the virtual host and give nginx a DNS resolver to
+reach the CA. In this example the CA validates over HTTP-01. Point the
+public names at this listener and make port 80 reachable. Use the example
+inside a configuration with an `events` block.
 
 ```nginx
 load_module modules/ngx_http_autocert_module.so;
@@ -48,17 +49,19 @@ http {
         listen 443 ssl;
         server_name example.com www.example.com;
 
-        autocert on;                   # ← the whole feature. Nothing else needed.
+        autocert on;                   # enable ACME for this virtual host
         # no ssl_certificate / ssl_certificate_key — autocert supplies them
     }
 }
 ```
 
-That is a complete, production-ready config. The first handshake triggers issuance
-from Let's Encrypt; a self-signed placeholder is served for the few seconds until
-the real certificate lands, after which the module renews it on its own (by default
-7 days before expiry). Add a vhost, set `autocert on;`, reload once — that's the
-whole workflow.
+Worker 0 schedules issuance at startup. While issuance is pending, nginx
+may present a self-signed bootstrap certificate. Check from outside that
+nginx serves the issued certificate before directing public HTTPS traffic
+to this listener.
+
+The certificate becomes eligible for renewal seven days before expiry by
+default. Workers pick up the replacement during normal operation.
 
 ### No port 80? Use TLS-ALPN-01
 
@@ -82,48 +85,39 @@ http {
 }
 ```
 
-**Read these caveats before switching — `tls-alpn-01` is not a drop-in for every setup:**
+Check the CA and listener before switching.
 
-- **Not every CA offers it.** `tls-alpn-01` is optional in ACME
+- Confirm that your CA offers `tls-alpn-01`. It is optional in ACME
   ([RFC 8737](https://datatracker.ietf.org/doc/html/rfc8737)). Let's Encrypt
-  supports it; many commercial CAs do **not**. The module asks the CA only for the
-  configured challenge and **fails the order** if the CA doesn't list it. `http-01`
-  is universal — that's why it's the default.
-- **Validation must terminate on NGINX.** The proof is a raw TLS handshake with
-  ALPN `acme-tls/1` that the module answers in-process. **Any** TLS-terminating
-  layer in front — reverse proxy, load balancer, CDN — intercepts that handshake
-  and validation fails. Behind such a layer, use `http-01` or `dns-01` instead.
-- **It's instance-wide, not per-vhost.** `autocert_challenge` lives in `http{}` —
-  one challenge type for the whole NGINX instance. You can't pair a `tls-alpn-01`
-  vhost with an `http-01` one; flipping it switches **every** autocert vhost.
-- **`:443` must be reachable from the internet** on the standard port — the CA
-  always connects there for this challenge (no custom port).
-
-Everything below is for when you want *more* — LE staging, wildcards, DNS-01, a
-different CA, EAB. **None of it is needed for the common case above.**
+  supports it. An order fails if the CA omits the configured challenge.
+- Route the validation handshake to this nginx listener. The CA connects
+  to port 443 and asks for ALPN `acme-tls/1`. A TLS-terminating proxy,
+  load balancer or CDN ends that handshake before nginx sees it. Use
+  `http-01` or `dns-01` if a device in front terminates TLS.
+- Set one challenge type for the instance in `http{}`. Changing
+  `autocert_challenge` switches every enabled virtual host.
+- Keep the standard port 443 reachable from the CA. It connects there for
+  validation.
 
 ---
 
 ## Why
 
-- **No moving parts.** Issuance, renewal, and serving all happen inside the
-  running server. Nothing to install alongside, nothing to schedule.
-- **Three challenge types:** `http-01` (default), `tls-alpn-01`
-  ([RFC 8737](https://datatracker.ietf.org/doc/html/rfc8737)), and `dns-01`.
-- **ECDSA, RSA, or both.** `autocert_key_type` selects the leaf key — P-384
-  (default), P-256, RSA-2048/3072/4096, or a dual EC+RSA pair (one of each).
-  With a dual pair both certs are issued and stored, and OpenSSL serves whichever
-  the client's handshake prefers.
-- **Wildcards** via `dns-01` and an operator-supplied DNS hook (the only challenge
-  type the ACME spec allows for `*.example.com`).
-- **External Account Binding (EAB)** for commercial CAs (ZeroSSL, Sectigo, Google)
-  that gate `newAccount` behind a key-id + HMAC key.
-- **Certbot-compatible store** option — drop-in `live/<domain>/` layout — alongside
-  the module's own hardened default.
-- **Multiple CAs per instance**, selected per-vhost; each CA gets its own account
-  and account key.
-- **Per-SNI serving** — the right certificate is chosen in the TLS handshake from
-  the requested SNI, with a self-signed bootstrap cert served until issuance lands.
+- The running server orders, renews and serves certificates. Worker 0
+  handles ACME while every worker can serve the resulting certificate.
+- Choose `http-01` (the default), `tls-alpn-01`
+  ([RFC 8737](https://datatracker.ietf.org/doc/html/rfc8737)), or `dns-01`.
+  Wildcards require `dns-01` and your DNS hooks.
+- Set `autocert_key_type` to choose ECDSA P-384 (the default), P-256,
+  RSA-2048, RSA-3072 or RSA-4096. A dual configuration issues one EC and
+  one RSA certificate and lets OpenSSL select a compatible one.
+- Use External Account Binding (EAB) if the CA requires a key ID and HMAC
+  key for `newAccount`. ZeroSSL, Sectigo and Google are examples.
+- Choose the default store layout or the certbot-compatible
+  `live/<domain>/` layout.
+- Select a CA per virtual host. Each CA has its own account and key.
+- The module selects the certificate by SNI. It serves a self-signed
+  bootstrap certificate while first issuance is pending.
 
 ---
 
@@ -565,46 +559,36 @@ If a previous run created the store as root, fix it once with
 
 ## How it works
 
-1. **One driver, worker 0.** The ACME engine — account bootstrap, order flow,
-   renewal scheduler — runs in exactly one process: worker 0 (or the single
-   process under `master_process off`). It is a deterministic, zero-IPC election:
-   a `flock` on `<path>/.driver.lock` guarantees a single driver even across a
-   reload generation. Every other worker only serves challenges and certificates.
-
-2. **Per-SNI serving.** On each TLS handshake a cert callback resolves the SNI,
-   checks it against the set of issuable names, and serves the matching cert from a
-   per-worker cache (reloaded by mtime, throttled to ≤1 stat/sec/name). With a dual
-   EC+RSA config both leaves are installed and OpenSSL picks the one the client's
-   ciphersuites/sigalgs support. A name with no issued cert yet gets a self-signed
-   **bootstrap** cert (CN `localhost`) — the honest pre-issuance state; the client
-   sees a name mismatch until the real cert lands. (Under `acme-tls/1` the callback
-   fails closed instead of leaking the bootstrap cert.)
-
-3. **Renewal.** A periodic sweep on worker 0 checks each name's stored leaf
-   (`fullchain.pem`, and `fullchain.rsa.pem` for the RSA half of a dual config,
-   each tracked independently). A name is due — and gets reissued — when no cert is
-   stored, the cert is unreadable, or `now >= notAfter − autocert_renew_before`
-   (default `7d`).
-   The sweep runs at most every 12 h and at least every 60 s; failures back off
-   exponentially (60 s base, capped at 1 h), and a CA `429 Retry-After` is honoured.
-
-4. **Staging vs production.** The default CA is Let's Encrypt **production**. Set
-   `autocert_staging on;` to exercise the full issuance flow against LE **staging**
-   without burning production rate limits — useful in CI. Staging certs are not
-   publicly trusted, and (per the account-hash rule above) staging keeps its own
-   account.
-
-5. **Origin-pinned ACME client.** The outbound client is pinned to the origin
-   (scheme `https`, host, port) of the configured `autocert_ca` directory URL.
-   Every resource URL the CA returns — `newNonce`, `newAccount`, `newOrder`,
-   `finalize`, the authorizations, the challenge, the final certificate — must
-   stay on that origin or the request is refused before any account-signed JWS
-   is sent. TLS verification already stops untrusted endpoints; this additionally
-   stops a compromised or malicious directory document from redirecting the
-   client at *another* HTTPS origin that merely happens to be in the trust store
-   (an SSRF-shaped risk that widens with a broad private trust bundle). Real CAs
-   (Let's Encrypt, ZeroSSL, Pebble) serve every resource from the directory's own
-   origin, so this is transparent.
+1. **Start the driver.** Worker 0 bootstraps the ACME account, orders
+   certificates and schedules renewal. With `master_process off`, the
+   single process runs the driver. A `flock` on `<path>/.driver.lock`
+   keeps it single across reload generations. The other workers serve
+   challenges and certificates.
+2. **Serve the requested name.** The TLS callback checks SNI against the
+   issuable names and looks up the matching leaf in the worker's cache.
+   It checks the file modification time at most once per second per
+   name. With an EC and an RSA leaf, OpenSSL selects one the client's
+   handshake supports. A name awaiting its first certificate receives
+   the self-signed `localhost` bootstrap certificate. The callback
+   fails closed for `acme-tls/1` when the challenge certificate is
+   unavailable.
+3. **Renew each leaf.** Worker 0 checks `fullchain.pem` and
+   `fullchain.rsa.pem` independently. It orders a replacement if the
+   file is absent, unreadable or within `autocert_renew_before` of
+   expiry. The default window is `7d`. The timer schedules sweeps
+   between 60 seconds and 12 hours apart. On failure it backs off
+   exponentially from 60 seconds up to one hour and honours a CA's
+   `429 Retry-After`.
+4. **Test against staging.** Let's Encrypt production is the default.
+   Use `autocert_staging on;` to exercise issuance against staging.
+   This uses a separate ACME account and keeps test orders outside
+   production rate limits. Staging certificates require staging trust.
+5. **Keep ACME requests on the configured origin.** The HTTPS scheme,
+   host and port in `autocert_ca` also apply to the URLs returned by the
+   CA. The client refuses other origins before sending an
+   account-signed JWS. TLS endpoint verification still applies.
+   Let's Encrypt, ZeroSSL and Pebble serve their ACME resources from
+   their directory's origin.
 
 This module exposes **no nginx variables** — it is purely a cert/challenge-serving
 module.

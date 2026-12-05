@@ -1,14 +1,12 @@
 # ci/linter/fixtures/ — trees the linters must go RED on
 
-**Nothing here is a workflow this repo runs. Do not "fix" these files.**
+These workflow files are test inputs. Keep the deliberate errors in
+place so the linters can exercise their negative controls.
 
-Every file under `policy/` is deliberately wrong in one specific way. They are
-the negative controls for `ci/linter/workflow_policy.py`, driven by
-`ci/linter/selftest.sh`, which points a check at one of these trees with
-`WORKFLOW_POLICY_ROOT=<dir>` and asserts the exit status.
-
-`policy/clean/` is the positive control and must stay clean. Every sibling
-encodes a bypass that valid YAML used to walk straight through:
+`ci/linter/selftest.sh` sets `WORKFLOW_POLICY_ROOT=<dir>` and checks
+the exit status of `ci/linter/workflow_policy.py`. The
+`policy/clean/` fixture is the positive control. Each negative fixture
+isolates one condition the linter must reject.
 
 | Fixture | Encodes |
 |---|---|
@@ -19,14 +17,15 @@ encodes a bypass that valid YAML used to walk straight through:
 
 ## Why a scanner will flag these, and why that is correct
 
-These workflows select self-hosted runners for fork pull requests, use
-`pull_request_target`, and declare no `permissions:`. That is the point — a
-fixture that passed a security scanner would not be testing anything.
+These workflows are designed to select self-hosted runners for fork pull
+requests, use `pull_request_target`, and have no `permissions:`. This is
+intentional, as a fixture that passes a security scanner would not be testing
+anything.
 
-The repo's own gate does not see them: `ci/linter/lint-yaml.sh` scopes
+The repo's own gate doesn't see them: `ci/linter/lint-yaml.sh` scopes
 actionlint and zizmor to paths matching `^\.github/workflows/`, which these are
-not (they live under `ci/linter/fixtures/.../.github/workflows/`). yamllint does
-read them, and they are valid YAML, so it passes.
+not (they live under `ci/linter/fixtures/.../.github/workflows/`). yamllint
+does read them, and they are valid YAML, so it passes.
 
 If a future scanner is added that walks the whole tree, **exclude this
 directory rather than editing the fixtures.** Making these files pass a security

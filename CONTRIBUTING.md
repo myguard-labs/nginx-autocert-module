@@ -1,24 +1,18 @@
 # Contributing
 
-Thank you for contributing — genuinely. Small modules like this live or die
-on people who show up with a patch, a bug report, or an awkward question.
-You are welcome here.
+Bug reports, patches and questions are welcome. Read the checklist before
+opening a PR. It covers the local hook, the scope of each change and the
+checks that run in CI.
 
-That said: this document is not decoration. Every rule below exists because
-someone (usually us) broke something in a way that took a weekend to clean
-up. Read it once before your first PR and you will save us both a round
-trip. Break the rules and CI will catch you anyway — the robots are
-patient, but they do not negotiate.
-
-If anything here is unclear, **ask**. Asking early is a sign you're doing it
-right, not that you're slow. Open an issue, open a draft PR, or mail
-**github@myguard.nl**. We answer, and we mentor — everyone who works on
-this code started by not knowing nginx internals either.
+For help with the nginx internals or the contribution process, open an
+issue or a draft PR, or email `github@myguard.nl`. Ask early if a
+requirement is unclear.
 
 ## TL;DR checklist
 
 - [ ] Pre-commit hook enabled (`git config core.hooksPath .githooks`) — see below.
-- [ ] One feature or fix per PR — no stacked PRs, no drive-by refactors.
+- [ ] One feature or fix per PR. Keep unrelated changes separate.
+  refactors.
 - [ ] Code follows nginx style and matches the code around it.
 - [ ] Every new feature or bugfix ships a test in the same PR.
 - [ ] README updated in the same PR if behaviour changed.
@@ -159,11 +153,9 @@ a test will not be merged, and yes, we check.
 
 ## Ask for help
 
-Stuck on nginx internals? Not sure where a test belongs? Fuzzer output
-looks like hieroglyphics? Ask. Open a draft PR with what you have and say
-what you're unsure about — a draft PR full of questions is a perfectly
-good contribution. We would much rather spend ten minutes pointing you in
-the right direction than review a week of effort aimed at the wrong wall.
+Open a draft PR if you need help with an nginx detail, where to put a test
+or how to read a fuzzer result. Include the code you have and the question
+you are trying to answer.
 
 ## Contact
 
