@@ -35,24 +35,36 @@ ngx_autocert_tls_linked_symbol(ngx_autocert_tls_symbol_pt volatile symbol)
 #define ngx_autocert_tls_crypto_symbol(symbol)                                \
     ngx_autocert_tls_ssl_symbol(symbol)
 
-#elif (NGX_WIN32 || NGX_AUTOCERT_HAVE_DLADDR)
+#elif (NGX_WIN32)
 
 static int
 ngx_autocert_tls_backend_symbol(uintptr_t anchor, const char *name)
 {
-#if (NGX_WIN32)
     HMODULE  backend;
 
     return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                              | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                              (LPCSTR) anchor, &backend)
            && GetProcAddress(backend, name) != NULL;
-#else
+}
+
+#define ngx_autocert_tls_ssl_symbol(symbol)                                    \
+    ngx_autocert_tls_backend_symbol((uintptr_t) SSL_CTX_new, #symbol)
+#define ngx_autocert_tls_crypto_symbol(symbol)                                 \
+    ngx_autocert_tls_backend_symbol((uintptr_t) X509_STORE_new, #symbol)
+
+#elif (NGX_AUTOCERT_HAVE_DLADDR)
+
+static int
+ngx_autocert_tls_backend_symbol(const char *anchor, const char *name)
+{
     int      available;
     Dl_info  backend, owner;
-    void    *handle, *symbol;
+    void    *address, *handle, *symbol;
 
-    if (dladdr((void *) anchor, &backend) == 0) {
+    /* A direct function address can refer to an executable's PLT entry. */
+    address = dlsym(RTLD_DEFAULT, anchor);
+    if (address == NULL || dladdr(address, &backend) == 0) {
         return 0;
     }
 
@@ -77,14 +89,13 @@ ngx_autocert_tls_backend_symbol(uintptr_t anchor, const char *name)
     }
 
     return available;
-#endif
 }
 
 /* Look only in the images supplying the baseline SSL and crypto APIs. */
 #define ngx_autocert_tls_ssl_symbol(symbol)                                    \
-    ngx_autocert_tls_backend_symbol((uintptr_t) SSL_CTX_new, #symbol)
+    ngx_autocert_tls_backend_symbol("SSL_CTX_new", #symbol)
 #define ngx_autocert_tls_crypto_symbol(symbol)                                 \
-    ngx_autocert_tls_backend_symbol((uintptr_t) X509_STORE_new, #symbol)
+    ngx_autocert_tls_backend_symbol("X509_STORE_new", #symbol)
 
 #else
 #define ngx_autocert_tls_ssl_symbol(symbol)     0

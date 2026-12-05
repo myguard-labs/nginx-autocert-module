@@ -8,13 +8,13 @@ openssl=${2:?installed fixture OpenSSL required}
 work=${3:?private fixture build directory required}
 mkdir "$work"
 
-flags=(-std=c11 -O2 -Wall -Wextra -Werror -fPIC
+flags=(-std=c11 -O2 -Wall -Wextra -Werror
   -I"$nginx/src/core" -I"$nginx/src/os/unix" -I"$nginx/objs"
   -I"$openssl/include" -I"$root/src")
 sources=("$root/ci/pqc/capabilities.c" "$root/src/ngx_autocert_tls_caps.c")
 archives=("$openssl/lib/libssl.a" "$openssl/lib/libcrypto.a")
 
-cc "${flags[@]}" -DNGX_AUTOCERT_STATIC_OPENSSL=1 "${sources[@]}" \
+cc "${flags[@]}" -fPIC -DNGX_AUTOCERT_STATIC_OPENSSL=1 "${sources[@]}" \
   "${archives[@]}" -ldl -pthread -o "$work/static"
 "$work/static" fixture
 
@@ -36,11 +36,6 @@ for backend in full missing; do
     -Wl,--whole-archive "${archives[@]}" -Wl,--no-whole-archive -ldl -pthread \
     -o "$work/$backend/libpqc-capability-fixture.so"
 done
-cc "${flags[@]}" -DNGX_AUTOCERT_HAVE_DLADDR=1 "${sources[@]}" \
-  -L"$work/full" -lpqc-capability-fixture -ldl -o "$work/dynamic"
-LD_LIBRARY_PATH="$work/full" "$work/dynamic" fixture
-LD_LIBRARY_PATH="$work/missing" "$work/dynamic" missing-landmark
-
 # A foreign symbol cannot supply a missing export or hide a real one.
 cc -shared -fPIC -Wall -Wextra -Werror -I"$openssl/include" \
   -x c -o "$work/foreign.so" - <<'C'
@@ -51,7 +46,18 @@ int OSSL_MTC_CA_load_landmarks(OSSL_MTC_CA *ca, uint64_t log_number,
     return ca != NULL && log_number != 0 && in != NULL && cutoff != 0;
 }
 C
-LD_LIBRARY_PATH="$work/full" LD_PRELOAD="$work/foreign.so" \
-  "$work/dynamic" fixture
-LD_LIBRARY_PATH="$work/missing" LD_PRELOAD="$work/foreign.so" \
-  "$work/dynamic" missing-landmark
+
+check_shared_link() {
+  local probe="$work/$1"
+  shift
+  cc "${flags[@]}" "$@" -DNGX_AUTOCERT_HAVE_DLADDR=1 "${sources[@]}" \
+    -L"$work/full" -lpqc-capability-fixture -ldl -o "$probe"
+  LD_LIBRARY_PATH="$work/full" "$probe" fixture
+  LD_LIBRARY_PATH="$work/missing" "$probe" missing-landmark
+  LD_LIBRARY_PATH="$work/full" LD_PRELOAD="$work/foreign.so" "$probe" fixture
+  LD_LIBRARY_PATH="$work/missing" LD_PRELOAD="$work/foreign.so" \
+    "$probe" missing-landmark
+}
+
+check_shared_link dynamic-pic -fPIC
+check_shared_link dynamic-non-pie -fno-pic -no-pie
