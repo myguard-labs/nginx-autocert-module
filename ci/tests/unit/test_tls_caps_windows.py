@@ -50,7 +50,10 @@ def build_and_run(args, build):
     )
     includes = [nginx, args.openssl_include, args.source.parent]
     msvc = args.toolchain == "msvc"
+    lld_link = shutil.which("lld-link") if msvc else None
     if msvc:
+        if lld_link is None:
+            raise SystemExit("MSVC forwarded DLL fixtures require lld-link on PATH")
         base = [args.cc, "/nologo", "/O2", "/W4", "/WX"]
         base += [f"/I{path}" for path in includes]
     else:
@@ -65,25 +68,44 @@ def build_and_run(args, build):
         dll = f"caps_{kind}.dll"
         definition = path / f"caps_{kind}.def"
         aliases = {name: "fixture_optional" for name in exports}
-        linker_exports = []
         if mode == "missing":
             del aliases[exports[0]]
         elif mode == "forwarded":
             name = exports[0]
-            target = f"caps_other.{name}"
-            if msvc:
-                # LINK checks .def forwarders for a local symbol (LNK2001).
-                del aliases[name]
-                linker_exports.append(f"/EXPORT:{name}={target}")
-            else:
-                aliases[name] = target
+            aliases[name] = f"caps_other.{name}"
         definition.write_text(
             f"LIBRARY {dll}\nEXPORTS\n"
             + "".join(f"    {name}\n" for name in REQUIRED.get(kind, ()))
             + "".join(f"    {name}={alias}\n" for name, alias in aliases.items())
         )
         macro = f"FIXTURE_{kind.upper()}"
-        if msvc:
+        if lld_link is not None and mode == "forwarded":
+            # LINK rejects these mixed exports with LNK2001. Only the two
+            # forwarder fixtures use LLD; their MSVC objects need no CRT.
+            obj = f"caps_{kind}.obj"
+            run(
+                [
+                    *base,
+                    f"/D{macro}",
+                    "/c",
+                    fixture,
+                    f"/Fo{obj}",  # codespell:ignore fo
+                ],
+                path,
+            )
+            run(
+                [
+                    lld_link,
+                    "/dll",
+                    "/noentry",
+                    "/nodefaultlib",
+                    f"/def:{definition}",
+                    f"/out:{dll}",
+                    obj,
+                ],
+                path,
+            )
+        elif msvc:
             run(
                 [
                     *base,
@@ -93,7 +115,6 @@ def build_and_run(args, build):
                     f"/Fe{dll}",
                     "/link",
                     f"/DEF:{definition}",
-                    *linker_exports,
                 ],
                 path,
             )
