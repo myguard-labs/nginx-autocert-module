@@ -27,9 +27,11 @@ It checks a classic-only client separately from an MTC client restricted to a
 classical group. MTC anchor identity is inferred from successful verification
 with one configured MTC CA; it is not returned as a selected CA object. This
 fixture does not establish cross-draft interoperability, real ACME issuance, browser
-trust, or production readiness. nginx is built without this module:
-the current module does not compile against the pinned OpenSSL 4.2 prototype
-because the return type of `X509_get_subject_name` changed to const.
+trust, or production readiness. The standalone nginx build is also used to
+compile the module's capability probe. The probe checks provider-scoped
+ML-KEM and ML-DSA discovery and the availability of public TLS APIs under
+static and shared linking. Shared-link controls hide a landmark API and
+provide a symbol of the same name from a separate object.
 
 The separate loopback ACME-shaped scenario uses the pinned backend to sign an
 ML-DSA-65 CSR with a local ML-DSA-65 CA. It verifies the returned certificate's

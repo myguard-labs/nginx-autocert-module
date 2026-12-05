@@ -1001,11 +1001,12 @@ ngx_http_autocert_dummy_cert(EVP_PKEY *pkey)
         goto failed;
     }
 
-    name = X509_get_subject_name(x);                  /* internal ptr */
+    name = X509_NAME_new();
     if (name == NULL
         || X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
                                       (const unsigned char *) "localhost",
                                       -1, -1, 0) != 1
+        || X509_set_subject_name(x, name) != 1
         || X509_set_issuer_name(x, name) != 1)        /* self-signed */
     {
         goto failed;
@@ -1018,11 +1019,13 @@ ngx_http_autocert_dummy_cert(EVP_PKEY *pkey)
         goto failed;
     }
 
+    X509_NAME_free(name);
     ASN1_INTEGER_free(serial);
     return x;
 
 failed:
 
+    X509_NAME_free(name);
     if (serial != NULL) {
         ASN1_INTEGER_free(serial);
     }
@@ -1036,7 +1039,7 @@ ngx_http_autocert_acme_tls_cert(EVP_PKEY *pkey, ngx_str_t *domain,
     ngx_str_t *keyauth)
 {
     X509               *x = NULL;
-    X509_NAME          *name;
+    const X509_NAME    *name;
     ASN1_INTEGER       *serial = NULL;
     GENERAL_NAMES      *gns = NULL;
     GENERAL_NAME       *gn = NULL;

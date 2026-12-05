@@ -109,6 +109,8 @@ cc -std=c11 -Wall -Wextra -Werror -I"$scratch/openssl/.openssl/include" \
 stat -c 'mtc-oracle mode=%a size=%s' "$scratch/mtc-oracle"
 sha256sum "$scratch/mtc-oracle"
 "$scratch/mtc-oracle" "$scratch/mtc-fixtures" "$scratch/ca.pem" "$scratch/server.pem" "$scratch/server.key"
+bash "$root/ci/pqc/test-capabilities.sh" "$scratch/nginx" "$scratch/openssl/.openssl" \
+  "$scratch/capabilities"
 mkdir -p "$scratch/run/logs"
 cat >"$scratch/run/nginx.conf" <<CONFIG
 events {}

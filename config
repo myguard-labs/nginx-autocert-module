@@ -53,6 +53,7 @@ AUTOCERT_SRCS="$ngx_addon_dir/src/ngx_http_autocert_module.c \
                $ngx_addon_dir/src/ngx_autocert_serve.c \
                $ngx_addon_dir/src/ngx_autocert_requests.c \
                $ngx_addon_dir/src/ngx_http_autocert_crypto.c \
+               $ngx_addon_dir/src/ngx_autocert_tls_caps.c \
                $ngx_addon_dir/src/ngx_autocert_conf.c"
 
 AUTOCERT_DEPS="$ngx_addon_dir/src/ngx_autocert_driver.h \
@@ -69,9 +70,26 @@ AUTOCERT_DEPS="$ngx_addon_dir/src/ngx_autocert_driver.h \
                $ngx_addon_dir/src/ngx_autocert_ratecap.h \
                $ngx_addon_dir/src/ngx_autocert_timeconv.h \
                $ngx_addon_dir/src/ngx_http_autocert_crypto.h \
+               $ngx_addon_dir/src/ngx_autocert_tls_caps.h \
                $ngx_addon_dir/src/ngx_autocert_shared.h \
                $ngx_addon_dir/src/ngx_autocert_win32.h \
                $ngx_addon_dir/src/ngx_http_autocert_conf.h"
+
+# A bundled static backend has matching headers and archives. Dynamic POSIX
+# modules must check the backend already in use for optional symbols.
+if [ "${OPENSSL:-NONE}" != NONE ] \
+    && { [ "${ngx_module_link:-}" != DYNAMIC ] || [ "${NGX_PLATFORM:-}" = win32 ]; }; then
+    have=NGX_AUTOCERT_STATIC_OPENSSL . auto/have
+elif [ "${NGX_PLATFORM:-}" != win32 ]; then
+    ngx_feature="dladdr() for autocert's optional TLS APIs"
+    ngx_feature_name=NGX_AUTOCERT_HAVE_DLADDR
+    ngx_feature_run=no
+    ngx_feature_incs="#include <dlfcn.h>"
+    ngx_feature_path=
+    ngx_feature_libs="$NGX_LIBDL"
+    ngx_feature_test="Dl_info info; dladdr(dlsym(RTLD_DEFAULT, \"SSL_CTX_new\"), &info)"
+    . auto/feature
+fi
 
 # Link libraries differ per platform, and the difference is not just spelling.
 #
@@ -129,7 +147,7 @@ else
     # own real, load-bearing dependency, resolved normally via the system
     # linker's default -L search path (no absolute-path duplication problem
     # exists on this arm).
-    AUTOCERT_LIBS="-lssl -lcrypto"
+    AUTOCERT_LIBS="-lssl -lcrypto $NGX_LIBDL"
 fi
 
 if test -n "$ngx_module_link"; then
