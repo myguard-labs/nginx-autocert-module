@@ -89,6 +89,9 @@
 "AAAA"
 "AAAAA"
 
-# --- SSL directive names required by the source-literal drift gate ---
+# --- SSL directive names and group values required by the drift gate ---
 "ssl_certificate"
 "ssl_certificate_key"
+"ssl_conf_command"
+"ssl_ecdh_curve"
+"auto"
