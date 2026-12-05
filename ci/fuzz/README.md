@@ -1,11 +1,9 @@
 # Fuzzing
 
-Coverage-guided (libFuzzer) fuzzing of the parsers that read attacker-
-influenceable ACME server bytes: the JSON parser, the HTTP-response parser,
-and the base64url decoder. All three targets are built from the SHIPPED
-parser source by their `extract_*.sh` slicers — no hand-maintained copy and
-no nginx build tree required. `fuzz/build.sh` builds all three (`fuzz_json`,
-`fuzz_http`, `fuzz_b64`).
+LibFuzzer tests the JSON, HTTP-response and base64url parsers that read
+data from an ACME server. The `extract_*.sh` scripts take the parser code
+directly from the module sources. Run `ci/fuzz/build.sh` to build
+`fuzz_json`, `fuzz_http` and `fuzz_b64` independently of the nginx build.
 
 ## Targets
 

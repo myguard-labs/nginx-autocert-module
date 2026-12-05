@@ -1,8 +1,8 @@
 # ci/linter — local lint gate
 
-Mirrors the cheap half of remote CI so a push does not burn a round-trip on a
-finding shellcheck could have named in two seconds. Every script is standalone;
-`run-all.sh` runs them all and `.githooks/pre-commit` runs `run-all.sh --staged`.
+Run the fast CI checks locally with `run-all.sh`. You can also run each
+check on its own. The `.githooks/pre-commit` hook calls
+`run-all.sh --staged` to check the files in the Git index before a commit.
 
 ## Layout
 
@@ -36,16 +36,17 @@ one there and move it here **in the same commit**, or local-green stops
 predicting remote-green — the only reason this directory exists.
 
 The `ci-*`, `docs-drift` and `sync-stamp` rows are **repo-policy** checks, not
-general linters, and that is why they are here rather than left to actionlint or
-zizmor. Those two read a workflow against general knowledge: syntax, and a
-catalogue of known attack shapes. These encode facts only this repo knows: which
-self-hosted labels exist, that the runners are persistent and shared with the
-Debian package builds, which port band each job owns, that `ci.yml` is the single
-orchestrator, that a member's secret surface is declared at the member, which
-files an adopter copies, and which file documents the pipeline. Each one goes red when a
-NEW workflow is added without a property every existing workflow happens to have
-— the case where copying an existing file is the only thing between the repo and
-a regression, and nothing enforces the copy.
+general linters, which is why they live here rather than being left to
+actionlint or zizmor. Those two tools read a workflow against general
+knowledge: syntax, and a catalogue of known attack shapes. These encode facts
+that only this repo knows: which self-hosted labels exist, that the runners are
+persistent and shared with the Debian package builds, which port band each job
+owns, that `ci.yml` is the single orchestrator, that a member's secret surface
+is declared at the member, which files an adopter copies, and which file
+documents the pipeline. Each one goes red when a NEW workflow is added without
+a property that every existing workflow happens to have - the case where
+copying an existing file is the only thing between the repo and a regression,
+and nothing enforces the copy.
 
 `clang-tidy` is **CI-only**: it needs `ngx_auto_config.h`, which exists only in
 a configured nginx tree. A hook cannot assume one, and a check that skips

@@ -1,29 +1,26 @@
 # Runtime cert shm API — consumer guide
 
-Audience: authors of a **separate** nginx dynamic module that wants autocert
-to obtain and serve a TLS certificate for a host discovered at runtime (e.g.
-a Docker label), without linking against autocert's `.so`.
+Use the runtime certificate API from another nginx dynamic module when
+it discovers a host name at runtime, for example from a Docker label.
+Your module requests a certificate through a shared-memory zone.
+Autocert handles issuance and serving.
 
-For the full ABI contract (struct layout, exact function signatures, locking
-rule) read [`src/ngx_autocert_requests.h`](../src/ngx_autocert_requests.h) —
-it is the single source of truth; this doc is a task-oriented walkthrough on
-top of it. If the two disagree, the header wins.
+Read [`src/ngx_autocert_requests.h`](../src/ngx_autocert_requests.h) for
+the ABI contract. It defines the struct layout, function signatures and
+locking rules. This guide follows the order in which a consumer uses the
+API.
 
 ## Why a shm zone and not a function call
 
-The state both modules must agree on lives in shared memory anyway (it is read
-and written from every worker), so the integration surface is a **named nginx
-shared-memory zone** plus a versioned on-shm layout, not an exported function
-API. Both modules attach the same zone by name and compile the same accessor
-code against the same struct layout.
+Both modules read and write a named nginx shared-memory zone. The
+zone uses a versioned layout, and each module compiles the same accessors
+against that layout.
 
-Crucially, this is **not** because the symbols are invisible to each other:
-nginx `dlopen()`s modules with `RTLD_NOW | RTLD_GLOBAL`
-(`src/os/unix/ngx_dlopen.h`), so every module's globals land in the process's
-global symbol scope. That is precisely why the accessors must be **hidden**
-(see below) — otherwise two `.so`s carrying a copy of the same helper would
-interpose on each other and whichever loaded first would serve both, so an
-N/N+1 version skew would parse one layout with the other's code.
+nginx uses `dlopen()` with `RTLD_NOW | RTLD_GLOBAL`
+(`src/os/unix/ngx_dlopen.h`). That puts module symbols in the process's
+global scope. Hide each copy of the accessors so both modules use their
+own code. Otherwise the first module to load could supply helpers that
+expect a different version of the layout.
 
 ## 1. Compile the header AND the .c into your module
 
@@ -155,10 +152,10 @@ if (state == NGX_AUTOCERT_REQ_ISSUED) {
 }
 ```
 
-There is no "please serve this now" call — `ISSUED` in the zone is itself the
-signal that the cert is servable. If your module needs to know *when* a name
-transitions to `ISSUED` (e.g. to flip a health check), poll on your own
-module's timer; there is no shm-side notification/callback mechanism.
+`ISSUED` means the certificate is ready to serve. If your consumer
+needs to react to that transition, for example to update a health check,
+poll the zone from the consumer's timer. The shared-memory API has no
+completion notification.
 
 ## 6. If your module ALSO serves certificates: delegate, never install
 
