@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Isolated nonproduction build and local CA smoke test; no public services.
+set -euo pipefail
+umask 077
+export OPENSSL_CONF=/dev/null
+export SOURCE_DATE_EPOCH=1764547200
+jobs=${PQC_JOBS:-4}
+case "$jobs" in
+[1-8]) ;;
+*)
+  echo "PQC_JOBS must be between 1 and 8" >&2
+  exit 2
+  ;;
+esac
+root=$(cd "$(dirname "$0")/../.." && pwd)
+case "$root" in
+*[[:space:]]*)
+  echo "PQC fixture requires a checkout path without whitespace for nginx's pinned OpenSSL build" >&2
+  exit 2
+  ;;
+esac
+# shellcheck source=.github/versions.env
+source "$root/.github/versions.env"
+openssl_commit=a6c30526dc4e019ec65cb4e33c2828ae725c99d6
+openssl_sha=004b52bd4d8438713a85376d0aee9d77b612a97b45d09a9d78e4aaf0fe338fee
+ietf_commit=233135b0872380d610091585b63292229f5a295f
+ietf_sha=c357885578c96455b16bdf436005fed96a9ac80ee2f86a0745f8dff883788957
+scratch=$(mktemp -d /tmp/pqc-build.XXXXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+fetch="$root/.github/scripts/fetch-verify.sh"
+# Optional verified input directory makes subsequent runs independent of network.
+if [[ -n ${PQC_SOURCE_DIR:-} ]]; then
+  for source in openssl ietf nginx; do
+    cp -- "$PQC_SOURCE_DIR/$source.tar.gz" "$scratch/$source.tar.gz"
+  done
+  (cd "$scratch" && printf '%s  %s\n' "$openssl_sha" openssl.tar.gz \
+    "$ietf_sha" ietf.tar.gz "$NGINX_VERSION_SHA256" nginx.tar.gz | sha256sum -c -)
+else
+  bash "$fetch" "https://codeload.github.com/openssl/openssl/tar.gz/$openssl_commit" "$openssl_sha" "$scratch/openssl.tar.gz"
+  bash "$fetch" "https://codeload.github.com/ietf-plants-wg/merkle-tree-certs/tar.gz/$ietf_commit" "$ietf_sha" "$scratch/ietf.tar.gz"
+  bash "$fetch" "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz" "$NGINX_VERSION_SHA256" "$scratch/nginx.tar.gz"
+fi
+for source in openssl ietf nginx; do
+  mkdir "$scratch/$source"
+  tar -xzf "$scratch/$source.tar.gz" -C "$scratch/$source" --strip-components=1
+done
+python3 - "$scratch/ietf/demo/mtc.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    if json.load(source)["Version"] != "plants-07":
+        raise SystemExit("unexpected IETF demo draft version")
+PY
+rg -q 'plants-06' "$scratch/openssl/test/mtc/README.md"
+cd "$scratch/nginx"
+./configure --with-http_ssl_module --with-openssl="$scratch/openssl" --with-openssl-opt=no-tests
+make -j "$jobs"
+openssl="$scratch/openssl/.openssl/bin/openssl"
+"$openssl" version
+sha256sum "$openssl" ./objs/nginx
+"$openssl" list -providers -provider default | grep -q default
+sha256sum "$root/ci/pqc/acme-fixture.py"
+PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/acme-fixture.py"
+if "$openssl" list -providers -provider pqc-provider-does-not-exist >"$scratch/provider.log" 2>&1; then
+  echo 'unavailable provider unexpectedly loaded' >&2
+  exit 1
+fi
+grep -q 'unable to load provider' "$scratch/provider.log"
+echo 'unavailable provider rejected as expected'
+"$openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+  -subj /CN=PQC-local-test-CA -addext basicConstraints=critical,CA:TRUE \
+  -addext keyUsage=critical,keyCertSign,cRLSign -keyout "$scratch/ca.key" -out "$scratch/ca.pem"
+"$openssl" req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -subj /CN=localhost -keyout "$scratch/server.key" -out "$scratch/server.csr"
+"$openssl" x509 -req -in "$scratch/server.csr" -CA "$scratch/ca.pem" -CAkey "$scratch/ca.key" \
+  -set_serial 1 -days 1 -out "$scratch/server.pem"
+"$openssl" verify -CAfile "$scratch/ca.pem" "$scratch/server.pem"
+"$openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+  -subj /CN=PQC-wrong-test-CA -addext basicConstraints=critical,CA:TRUE \
+  -addext keyUsage=critical,keyCertSign,cRLSign -keyout "$scratch/wrong-ca.key" -out "$scratch/wrong-ca.pem"
+cc -std=c11 -Wall -Wextra -Werror -I"$scratch/openssl/.openssl/include" \
+  "$root/ci/pqc/oracle.c" "$scratch/openssl/.openssl/lib/libssl.a" \
+  "$scratch/openssl/.openssl/lib/libcrypto.a" -ldl -pthread -o "$scratch/oracle"
+stat -c 'oracle mode=%a size=%s' "$scratch/oracle"
+sha256sum "$scratch/oracle"
+"$scratch/oracle" "$scratch/ca.pem" "$scratch/server.pem" "$scratch/server.key" "$scratch/wrong-ca.pem"
+mkdir "$scratch/mtc-fixtures"
+cp -- "$scratch/openssl/test/mtc/"* "$scratch/mtc-fixtures/"
+python3 - "$scratch/mtc-fixtures" <<'PYCODE'
+import base64
+import pathlib
+import re
+import sys
+
+path = pathlib.Path(sys.argv[1])
+text = (path / "mtc-server.pem").read_text(encoding="ascii")
+match = re.search(r"(-----BEGIN CERTIFICATE-----\s*)(.*?)(\s*-----END CERTIFICATE-----)", text, re.S)
+if match is None:
+    raise SystemExit("standalone certificate missing")
+der = bytearray(base64.b64decode(match.group(2), validate=False))
+if not der:
+    raise SystemExit("empty standalone certificate")
+der[-1] ^= 1
+body = base64.encodebytes(der).decode("ascii").strip()
+(path / "corrupt.pem").write_text(text[:match.start(2)] + body + text[match.end(2):], encoding="ascii")
+PYCODE
+cc -std=c11 -Wall -Wextra -Werror -I"$scratch/openssl/.openssl/include" \
+  "$root/ci/pqc/mtc-oracle.c" "$scratch/openssl/.openssl/lib/libssl.a" \
+  "$scratch/openssl/.openssl/lib/libcrypto.a" -ldl -pthread -o "$scratch/mtc-oracle"
+stat -c 'mtc-oracle mode=%a size=%s' "$scratch/mtc-oracle"
+sha256sum "$scratch/mtc-oracle"
+"$scratch/mtc-oracle" "$scratch/mtc-fixtures" "$scratch/ca.pem" "$scratch/server.pem" "$scratch/server.key"
+mkdir -p "$scratch/run/logs"
+cat >"$scratch/run/nginx.conf" <<CONFIG
+events {}
+http { server { listen 127.0.0.1:18443 ssl; ssl_certificate $scratch/server.pem; ssl_certificate_key $scratch/server.key; } }
+CONFIG
+./objs/nginx -V 2>&1
+./objs/nginx -p "$scratch/run" -c "$scratch/run/nginx.conf" -t
+printf '%s\n' "contract: nginx=$NGINX_VERSION openssl=$openssl_commit ietf=$ietf_commit backend-fixtures=plants-06 ietf-demo=plants-07"
