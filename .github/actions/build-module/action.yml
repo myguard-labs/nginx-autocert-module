@@ -1,4 +1,4 @@
-# sync-sha: 28d4b23a2de150fff2947c994c767cdc0b944d5cd987320ae3f399d9691d7af7
+# sync-sha: 0974ebab0a877de27c5e11f9dddcbd10233546fa63eacded1b27ddd31bbf95f3
 name: Build module + load/serve tests
 description: >
   Fetch one flavor (nginx | angie), configure + build the autocert dynamic
@@ -332,6 +332,9 @@ runs:
         path: |
           ${{ inputs.dir }}/objs
           ${{ inputs.dir }}/src
+          ${{ inputs.dir }}/auto/feature
+          ${{ inputs.dir }}/auto/have
+          ${{ inputs.dir }}/auto/init
           ${{ inputs.dir }}/auto/module
         retention-days: 1
         if-no-files-found: error
