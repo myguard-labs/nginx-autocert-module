@@ -65,10 +65,18 @@ def build_and_run(args, build):
         dll = f"caps_{kind}.dll"
         definition = path / f"caps_{kind}.def"
         aliases = {name: "fixture_optional" for name in exports}
+        linker_exports = []
         if mode == "missing":
             del aliases[exports[0]]
         elif mode == "forwarded":
-            aliases[exports[0]] = f"caps_other.{exports[0]}"
+            name = exports[0]
+            target = f"caps_other.{name}"
+            if msvc:
+                # LINK checks .def forwarders for a local symbol (LNK2001).
+                del aliases[name]
+                linker_exports.append(f"/EXPORT:{name}={target}")
+            else:
+                aliases[name] = target
         definition.write_text(
             f"LIBRARY {dll}\nEXPORTS\n"
             + "".join(f"    {name}\n" for name in REQUIRED.get(kind, ()))
@@ -85,6 +93,7 @@ def build_and_run(args, build):
                     f"/Fe{dll}",
                     "/link",
                     f"/DEF:{definition}",
+                    *linker_exports,
                 ],
                 path,
             )
