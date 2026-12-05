@@ -25,7 +25,7 @@ openssl_commit=a6c30526dc4e019ec65cb4e33c2828ae725c99d6
 openssl_sha=004b52bd4d8438713a85376d0aee9d77b612a97b45d09a9d78e4aaf0fe338fee
 ietf_commit=233135b0872380d610091585b63292229f5a295f
 ietf_sha=c357885578c96455b16bdf436005fed96a9ac80ee2f86a0745f8dff883788957
-scratch=$(mktemp -d "$root/.pqc-build.XXXXXXXX")
+scratch=$(mktemp -d /tmp/pqc-build.XXXXXXXX)
 trap 'rm -rf -- "$scratch"' EXIT
 fetch="$root/.github/scripts/fetch-verify.sh"
 # Optional verified input directory makes subsequent runs independent of network.

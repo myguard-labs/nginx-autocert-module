@@ -31,6 +31,15 @@ for jobs in 0 9 bad; do
   grep -q 'PQC_JOBS must be between 1 and 8' "$scratch/error"
 done
 mkdir "$scratch/offline"
+unicode_root="$scratch/checkout-café"
+mkdir -p "$unicode_root/ci/pqc" "$unicode_root/.github"
+cp -- "$root/ci/pqc/run.sh" "$unicode_root/ci/pqc/run.sh"
+cp -- "$root/.github/versions.env" "$unicode_root/.github/versions.env"
+rc=0
+PQC_SOURCE_DIR="$scratch/offline" bash "$unicode_root/ci/pqc/run.sh" >"$scratch/error" 2>&1 || rc=$?
+test "$rc" -ne 0
+grep -q 'openssl.tar.gz' "$scratch/error"
+test -z "$(find "$unicode_root" -maxdepth 1 -name '.pqc-build*' -print -quit)"
 if PQC_SOURCE_DIR="$scratch/offline" bash "$root/ci/pqc/run.sh" >"$scratch/error" 2>&1; then
   echo 'missing offline inputs unexpectedly accepted' >&2
   exit 1
@@ -52,8 +61,8 @@ if grep -q 'downloading:' "$scratch/error"; then
   echo 'invalid offline inputs triggered a network fallback' >&2
   exit 1
 fi
-# A backslash in the checkout path must not turn a verified offline run online.
-offline_root="$scratch/checkout\\offline"
+# Checkout punctuation and TMPDIR must not affect the build path or offline mode.
+offline_root="$scratch/checkout#café\\offline"
 mkdir -p "$offline_root/ci/pqc" "$offline_root/.github/scripts" "$scratch/bin"
 cp "$root/ci/pqc/run.sh" "$offline_root/ci/pqc/run.sh"
 cp "$root/.github/versions.env" "$offline_root/.github/versions.env"
@@ -74,7 +83,7 @@ PY
 # shellcheck disable=SC2016
 printf '#!/bin/sh\ntouch "$PQC_FETCH_CALLED"\nexit 1\n' >"$offline_root/.github/scripts/fetch-verify.sh"
 # shellcheck disable=SC2016
-printf '#!/bin/sh\ntouch "$PQC_TAR_CALLED"\nexit 1\n' >"$scratch/bin/tar"
+printf '#!/bin/sh\nwhile [ "$1" != -C ]; do shift; done\nshift\ndirname "$1" >"$PQC_TAR_CALLED"\nexit 1\n' >"$scratch/bin/tar"
 chmod +x "$scratch/bin/tar"
 mkdir "$scratch/empty"
 if PQC_FETCH_CALLED="$scratch/fetch-called" PQC_SOURCE_DIR="$scratch/empty" \
@@ -84,13 +93,16 @@ if PQC_FETCH_CALLED="$scratch/fetch-called" PQC_SOURCE_DIR="$scratch/empty" \
 fi
 grep -q 'openssl.tar.gz' "$scratch/error"
 test ! -e "$scratch/fetch-called"
-if PATH="$scratch/bin:$PATH" PQC_FETCH_CALLED="$scratch/fetch-called" \
+if TMPDIR="$offline_root" PATH="$scratch/bin:$PATH" PQC_FETCH_CALLED="$scratch/fetch-called" \
   PQC_TAR_CALLED="$scratch/tar-called" PQC_SOURCE_DIR="$scratch/offline" \
   bash "$offline_root/ci/pqc/run.sh" >"$scratch/error" 2>&1; then
   echo 'stub extraction unexpectedly succeeded' >&2
   exit 1
 fi
 test -e "$scratch/tar-called"
+build_path=$(cat "$scratch/tar-called")
+[[ "$build_path" =~ ^/tmp/pqc-build\.[[:alnum:]]{8}$ ]]
+test ! -e "$build_path"
 test ! -e "$scratch/fetch-called"
 PYTHONDONTWRITEBYTECODE=1 python3 - "$root/ci/pqc/acme-fixture.py" "$scratch" <<'PY'
 import importlib.util

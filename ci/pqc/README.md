@@ -2,7 +2,8 @@
 
 Run `bash ci/pqc/run.sh` on Linux with a C toolchain, Perl, make, curl,
 Python 3, ripgrep, PCRE2 and zlib development headers. The checkout path must
-be free of whitespace for nginx's pinned OpenSSL build. Downloads are bounded
+be free of whitespace. The build uses a private directory under `/tmp` so
+checkout punctuation does not enter nginx's generated Makefile. Downloads are bounded
 and SHA-256 checked. The script builds a standalone nginx against the pinned
 OpenSSL source and creates a short-lived local test CA and server certificate
 in a private temporary directory. It verifies the certificate and nginx
