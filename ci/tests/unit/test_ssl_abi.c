@@ -38,6 +38,12 @@ static ngx_command_t commands[] = {
     { ngx_string("ssl_certificate_key"), NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
       NULL, NGX_HTTP_SRV_CONF_OFFSET,
       offsetof(ngx_http_ssl_srv_conf_t, certificate_keys), NULL },
+    { ngx_string("ssl_ecdh_curve"), NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF
+      |NGX_CONF_TAKE1, NULL, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_ssl_srv_conf_t, ecdh_curve), NULL },
+    { ngx_string("ssl_conf_command"), NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF
+      |NGX_CONF_TAKE2, NULL, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_ssl_srv_conf_t, conf_commands), NULL },
     { ngx_string("unrelated"), 0, NULL, 0, 0, NULL },
     ngx_null_command
 };
@@ -64,7 +70,7 @@ check(const char *label, ngx_int_t expected)
 int
 main(void)
 {
-    ngx_command_t saved[4], tmp;
+    ngx_command_t saved[sizeof(commands) / sizeof(commands[0])], tmp;
 
     memcpy(saved, commands, sizeof(commands));
     ngx_http_ssl_module.commands = commands;
@@ -82,6 +88,12 @@ main(void)
     commands[0].offset++;
     check("certificate-only one-byte drift", NGX_ERROR);
     memcpy(commands, saved, sizeof(commands));
+    commands[2].offset++;
+    check("ssl_ecdh_curve-only one-byte drift", NGX_ERROR);
+    memcpy(commands, saved, sizeof(commands));
+    commands[3].offset++;
+    check("ssl_conf_command-only one-byte drift", NGX_ERROR);
+    memcpy(commands, saved, sizeof(commands));
     commands[0].conf = 0;
     check("wrong configuration offset", NGX_ERROR);
     memcpy(commands, saved, sizeof(commands));
@@ -96,6 +108,12 @@ main(void)
     memcpy(commands, saved, sizeof(commands));
     commands[0].name.data = (u_char *) "ssl_certificatX";
     check("missing certificate directive", NGX_ERROR);
+    memcpy(commands, saved, sizeof(commands));
+    commands[2] = commands[4];
+    check("missing ssl_ecdh_curve directive", NGX_ERROR);
+    memcpy(commands, saved, sizeof(commands));
+    commands[3] = commands[4];
+    check("missing ssl_conf_command directive", NGX_ERROR);
     memcpy(commands, saved, sizeof(commands));
     ngx_http_ssl_module.commands = NULL;
     check("absent command table", NGX_ERROR);

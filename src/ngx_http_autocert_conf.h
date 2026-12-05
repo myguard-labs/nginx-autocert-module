@@ -49,6 +49,26 @@ typedef enum {
     NGX_HTTP_AUTOCERT_CHALLENGE_DNS_01
 } ngx_http_autocert_challenge_e;
 
+/* A CA group records which of its vhosts enable or disable PQC. */
+typedef enum {
+    NGX_AUTOCERT_PQC_AUTO = 1,
+    NGX_AUTOCERT_PQC_OFF = 2,
+    NGX_AUTOCERT_PQC_REQUIRE = 4
+} ngx_autocert_pqc_mode_e;
+
+/* Config-time disposition, not a measured handshake or issuance result. */
+typedef enum {
+    NGX_AUTOCERT_PQC_DISABLED = 0,
+    NGX_AUTOCERT_PQC_NO_TLS_CONTEXT,
+    NGX_AUTOCERT_PQC_OPERATOR_GROUPS,
+    NGX_AUTOCERT_PQC_TLS13_DISABLED,
+    NGX_AUTOCERT_PQC_NO_ALGORITHMS,
+    NGX_AUTOCERT_PQC_NO_MTC,
+    NGX_AUTOCERT_PQC_CUSTOM_CA,
+    NGX_AUTOCERT_PQC_CLASSIC_PROFILE,
+    NGX_AUTOCERT_PQC_NOT_IMPLEMENTED
+} ngx_autocert_pqc_status_e;
+
 /*
  * multi-CA M1 (#15 residual): the CA-identifying knobs grouped into one struct
  * so they live per-server (autocert_ca / _staging / _ca_certificate / _eab_kid
@@ -97,6 +117,8 @@ typedef struct {
      * = one account = one contact). "" if no vhost in the group set an email.
      */
     ngx_str_t               email;
+    ngx_uint_t              pqc_modes; /* bitwise union of AUTO and OFF */
+    ngx_autocert_pqc_status_e pqc_acme;
 } ngx_autocert_ca_entry_t;
 
 
@@ -104,6 +126,9 @@ typedef struct {
 typedef struct {
     ngx_flag_t   enable;    /* autocert on|off; NGX_CONF_UNSET until set */
     ngx_str_t    email;     /* optional ACME account contact, "" if absent */
+    ngx_uint_t   pqc_mode;  /* ngx_autocert_pqc_mode_e */
+    ngx_autocert_pqc_status_e pqc_tls;
+    ngx_autocert_pqc_status_e pqc_acme;
 
     /* M4: per-server CA knobs. The CA directives are MAIN+SRV scope and write
      * here via SRV_CONF_OFFSET; merge_srv_conf folds the http{} default into
