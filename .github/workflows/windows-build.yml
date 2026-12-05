@@ -1,4 +1,4 @@
-# sync-sha: 14796b3cf6c2893117ab84a73b6b3989d381d1a934205ec3db5e8024ff18d5f9
+# sync-sha: 888cf32e1ab1552d638164cb10dea45421bdc6696a875c469cc92c955e75147f
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -33,6 +33,7 @@ on:
     paths:
       - 'src/**'
       - 'config'
+      - 'ci/tests/unit/test_tls_caps_windows.*'
       - '.github/workflows/windows-build.yml'
       - '.github/versions.env'
   push:
@@ -293,6 +294,13 @@ jobs:
           if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found at $vcvars" }
           "VCVARS=$vcvars" >> $env:GITHUB_ENV
           Write-Host "using $vcvars"
+
+      - name: Test shared TLS API lookup (MSVC)
+        shell: cmd  # zizmor: ignore[misfeature]
+        run: |
+          call "%VCVARS%" || exit /b 1
+          python ci/tests/unit/test_tls_caps_windows.py --toolchain msvc --cc cl ^
+            --openssl-include "%OPENSSL_ROOT%\include" || exit /b 1
 
       # nginx's makefile.msvc builds the bundled PCRE2/zlib as a single
       # `cd <lib> && cl ... && link -lib ...` chain, which returns 0x1/0x2 under
@@ -1934,6 +1942,7 @@ jobs:
           install: >-
             base-devel
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-python
             perl
 
       - name: Load pinned nginx version
@@ -2090,6 +2099,13 @@ jobs:
         run: |
           set -euo pipefail
           make
+
+      - name: Test shared TLS API lookup (MinGW)
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          python ci/tests/unit/test_tls_caps_windows.py --toolchain mingw --cc gcc \
+            --openssl-include openssl-3.5.4/.openssl/include
 
       # Same assertion as the MSVC job, and for the same reason: a green build
       # proves nginx compiled, not that the addon was registered.

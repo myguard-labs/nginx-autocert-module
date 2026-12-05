@@ -5,9 +5,27 @@
 
 #include <ngx_config.h>
 
+#if (NGX_WIN32 && !NGX_AUTOCERT_STATIC_OPENSSL)
+/*
+ * These OpenSSL declarations lack dllimport. Keep the unqualified prototypes
+ * out of the way so MSVC does not see contradictory linkage declarations.
+ */
+#define SSL_CTX_new     ngx_autocert_unqualified_SSL_CTX_new
+#define X509_STORE_new  ngx_autocert_unqualified_X509_STORE_new
+#endif
+
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
+
+#if (NGX_WIN32 && !NGX_AUTOCERT_STATIC_OPENSSL)
+#undef SSL_CTX_new
+#undef X509_STORE_new
+
+/* Read the resolved DLL addresses from the IAT, not local linker thunks. */
+__declspec(dllimport) SSL_CTX *SSL_CTX_new(const SSL_METHOD *meth);
+__declspec(dllimport) X509_STORE *X509_STORE_new(void);
+#endif
 
 #include "ngx_autocert_tls_caps.h"
 
@@ -37,15 +55,36 @@ ngx_autocert_tls_linked_symbol(ngx_autocert_tls_symbol_pt volatile symbol)
 
 #elif (NGX_WIN32)
 
+static HMODULE
+ngx_autocert_tls_symbol_owner(uintptr_t address)
+{
+    HMODULE  owner;
+
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                            | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR) address, &owner))
+    {
+        return NULL;
+    }
+
+    return owner;
+}
+
 static int
 ngx_autocert_tls_backend_symbol(uintptr_t anchor, const char *name)
 {
+    FARPROC  symbol;
     HMODULE  backend;
 
-    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                             | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             (LPCSTR) anchor, &backend)
-           && GetProcAddress(backend, name) != NULL;
+    backend = ngx_autocert_tls_symbol_owner(anchor);
+    if (backend == NULL) {
+        return 0;
+    }
+
+    /* A PE export can forward to a different DLL. */
+    symbol = GetProcAddress(backend, name);
+    return symbol != NULL
+           && ngx_autocert_tls_symbol_owner((uintptr_t) symbol) == backend;
 }
 
 #define ngx_autocert_tls_ssl_symbol(symbol)                                    \
