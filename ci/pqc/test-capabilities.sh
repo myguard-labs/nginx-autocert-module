@@ -50,7 +50,8 @@ C
 check_shared_link() {
   local probe="$work/$1"
   shift
-  cc "${flags[@]}" "$@" -DNGX_AUTOCERT_HAVE_DLADDR=1 "${sources[@]}" \
+  cc "${flags[@]}" "$@" -DNGX_AUTOCERT_STATIC_OPENSSL=0 \
+    -DNGX_AUTOCERT_HAVE_DLADDR=1 "${sources[@]}" \
     -L"$work/full" -lpqc-capability-fixture -ldl -o "$probe"
   LD_LIBRARY_PATH="$work/full" "$probe" fixture
   LD_LIBRARY_PATH="$work/missing" "$probe" missing-landmark
