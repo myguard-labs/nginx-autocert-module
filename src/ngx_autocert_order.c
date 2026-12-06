@@ -82,8 +82,9 @@
 /* Order (finalize) poll: same budget. */
 #define NGX_AUTOCERT_ORDER_FIN_POLL_MAX 180
 #define NGX_AUTOCERT_ORDER_FIN_DELAY    1000    /* ms */
+#define NGX_AUTOCERT_ORDER_RESUME_DELAY 100     /* ms */
+#define NGX_AUTOCERT_CLASSIC_HOLD_MAX   10      /* seconds */
 #define NGX_AUTOCERT_ORDER_PROFILE_MEMBERS  64
-#define NGX_AUTOCERT_ORDER_PROFILE_URL_MAX  2048
 
 
 static void ngx_autocert_order_directory_done(
@@ -100,6 +101,12 @@ static void ngx_autocert_order_respond_done(
 static void ngx_autocert_order_poll_timer(ngx_event_t *ev);
 static void ngx_autocert_order_poll_done(
     ngx_autocert_acme_request_t *req, ngx_int_t rc);
+static void ngx_autocert_order_pause(ngx_autocert_order_t *order);
+static ngx_int_t ngx_autocert_order_resume_timer(ngx_event_t *ev);
+static ngx_msec_t ngx_autocert_order_poll_delay(ngx_autocert_order_t *order,
+    ngx_msec_t normal);
+static ngx_uint_t ngx_autocert_order_classic_hold_excessive(
+    ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_finalize(ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_finalize_csr(ngx_autocert_order_t *order);
 #if (NGX_THREADS)
@@ -283,6 +290,70 @@ ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
 }
 
 
+/* A PQ order is deliberately lower priority than ordinary renewal. Once its
+ * state is durable at the CA, timer waits can release the driver's one-order
+ * slot. The driver retains the order pool and restores it before the timer
+ * handler continues, so yielding never sends a second newOrder. */
+static void
+ngx_autocert_order_pause(ngx_autocert_order_t *order)
+{
+    if (order->pqc && order->on_pause != NULL) {
+        order->on_pause(order);
+    }
+}
+
+
+static ngx_int_t
+ngx_autocert_order_resume_timer(ngx_event_t *ev)
+{
+    ngx_autocert_order_t  *order = ev->data;
+    ngx_int_t              rc;
+
+    if (!order->pqc || order->on_resume == NULL) {
+        return NGX_OK;
+    }
+
+    rc = order->on_resume(order);
+    if (rc == NGX_AGAIN) {
+        ngx_add_timer(ev, NGX_AUTOCERT_ORDER_RESUME_DELAY);
+    } else if (rc != NGX_OK) {
+        ngx_autocert_order_finish(order, NGX_ERROR);
+    }
+    return rc;
+}
+
+
+/* Retry-After is an absolute wall-clock deadline. Keep the normal poll
+ * cadence when there is no hold, but never access the same ACME resource
+ * before a recorded 429 deadline. The parser caps holds at 24 hours, which is
+ * safely representable as milliseconds on every nginx target. */
+static ngx_msec_t
+ngx_autocert_order_poll_delay(ngx_autocert_order_t *order, ngx_msec_t normal)
+{
+    time_t      now = ngx_time();
+    uint64_t    hold;
+
+    if (order->retry_after <= now) {
+        return normal;
+    }
+
+    hold = (uint64_t) (order->retry_after - now) * 1000;
+    return hold > (uint64_t) normal ? (ngx_msec_t) hold : normal;
+}
+
+
+/* A long CA hold belongs in the classical per-name backoff, not in the sole
+ * active order slot. Short holds can still recover the same durable order. */
+static ngx_uint_t
+ngx_autocert_order_classic_hold_excessive(ngx_autocert_order_t *order)
+{
+    time_t  now = ngx_time();
+
+    return !order->pqc && order->retry_after > now
+           && order->retry_after - now > NGX_AUTOCERT_CLASSIC_HOLD_MAX;
+}
+
+
 ngx_int_t
 ngx_autocert_order_start(ngx_autocert_order_t *order)
 {
@@ -433,174 +504,6 @@ ngx_autocert_order_unique_string(ngx_autocert_json_value_t *obj,
 
 
 static ngx_int_t
-ngx_autocert_order_uri_alpha(u_char ch)
-{
-    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
-}
-
-
-/* Bound the syntax without interpreting or requesting the locator. Allow
- * opaque forms like data: and a conservative URI character set (literal
- * brackets, for example, must be escaped). */
-static ngx_int_t
-ngx_autocert_order_locator_valid(const ngx_str_t *url)
-{
-    size_t      authority, authority_end, host, i, j, literal_end,
-                literal_start, port;
-    ngx_uint_t  fragment = 0, userinfo = 0, web = 0;
-    u_char      ch;
-#if (NGX_HAVE_INET6)
-    u_char      addr6[16];
-#endif
-
-    if (url->len == 0 || url->len > NGX_AUTOCERT_ORDER_PROFILE_URL_MAX
-        || !ngx_autocert_order_uri_alpha(url->data[0]))
-    {
-        return NGX_DECLINED;
-    }
-
-    for (i = 1; i < url->len && url->data[i] != ':'; i++) {
-        ch = url->data[i];
-        if (!ngx_autocert_order_uri_alpha(ch) && !(ch >= '0' && ch <= '9')
-            && ch != '+' && ch != '-' && ch != '.')
-        {
-            return NGX_DECLINED;
-        }
-    }
-
-    if (++i >= url->len) {
-        return NGX_DECLINED;
-    }
-
-    literal_start = url->len;
-    literal_end = url->len;
-
-    if ((i == sizeof("http")
-         && ngx_strncasecmp(url->data, (u_char *) "http", i - 1) == 0)
-        || (i == sizeof("https")
-            && ngx_strncasecmp(url->data, (u_char *) "https", i - 1) == 0))
-    {
-        web = 1;
-    }
-
-    if (web) {
-        if (url->len - i < 3 || url->data[i] != '/'
-            || url->data[i + 1] != '/')
-        {
-            return NGX_DECLINED;
-        }
-    }
-
-    if (url->len - i >= 2 && url->data[i] == '/'
-        && url->data[i + 1] == '/')
-    {
-        authority = i + 2;
-        for (authority_end = authority; authority_end < url->len;
-             authority_end++)
-        {
-            ch = url->data[authority_end];
-            if (ch == '/' || ch == '?' || ch == '#') {
-                break;
-            }
-        }
-
-        host = authority;
-        for (j = authority; j < authority_end; j++) {
-            if (url->data[j] == '@') {
-                if (userinfo || j == authority || j + 1 == authority_end) {
-                    return NGX_DECLINED;
-                }
-                userinfo = 1;
-                host = j + 1;
-            }
-        }
-
-        if (web && host >= authority_end) {
-            return NGX_DECLINED;
-        }
-
-        port = 0;
-        if (host < authority_end && url->data[host] == '[') {
-#if (NGX_HAVE_INET6)
-            literal_start = host;
-            for (j = host + 1;
-                 j < authority_end && url->data[j] != ']'; j++)
-            {
-                /* void */
-            }
-            if (j == authority_end || j == host + 1
-                || ngx_inet6_addr(&url->data[host + 1], j - host - 1, addr6)
-                   != NGX_OK)
-            {
-                return NGX_DECLINED;
-            }
-            literal_end = j;
-            if (j + 1 < authority_end) {
-                if (url->data[j + 1] != ':' || j + 2 == authority_end) {
-                    return NGX_DECLINED;
-                }
-                port = j + 2;
-            }
-#else
-            return NGX_DECLINED;
-#endif
-
-        } else if (host < authority_end) {
-            for (j = host; j < authority_end; j++) {
-                if (url->data[j] != ':') {
-                    continue;
-                }
-                if (port != 0) {
-                    return NGX_DECLINED;
-                }
-                port = j + 1;
-            }
-        }
-
-        if (port != 0 && (port - 1 <= host || port >= authority_end))
-        {
-            return NGX_DECLINED;
-        }
-        for (j = port; port != 0 && j < authority_end; j++) {
-            if (url->data[j] < '0' || url->data[j] > '9') {
-                return NGX_DECLINED;
-            }
-        }
-    }
-
-    for ( ; i < url->len; i++) {
-        ch = url->data[i];
-        if (ch == '%') {
-            if (url->len - i < 3
-                || ngx_hextoi(&url->data[i + 1], 2) == NGX_ERROR)
-            {
-                return NGX_DECLINED;
-            }
-            i += 2;
-
-        } else if (ch == '#') {
-            if (fragment) {
-                return NGX_DECLINED;
-            }
-            fragment = 1;
-
-        } else if (i == literal_start || i == literal_end) {
-            continue;
-
-        } else if (!ngx_autocert_order_uri_alpha(ch)
-                   && !(ch >= '0' && ch <= '9')
-                   && (ch == '\0'
-                       || ngx_strchr("-._~:/?@!$&'()*+,;=", ch) == NULL))
-        {
-            return NGX_DECLINED;
-        }
-    }
-
-    return NGX_OK;
-}
-
-
-static ngx_int_t
 ngx_autocert_order_profile_advertised(ngx_autocert_json_value_t *root,
     const ngx_str_t *profile)
 {
@@ -615,11 +518,15 @@ ngx_autocert_order_profile_advertised(ngx_autocert_json_value_t *root,
     root = ngx_autocert_order_unique_member(root, &meta);
     root = ngx_autocert_order_unique_member(root, &profiles);
     description = ngx_autocert_order_unique_member(root, profile);
-    if (description == NULL || description->type != NGX_AUTOCERT_JSON_STRING) {
+    if (description == NULL || description->type != NGX_AUTOCERT_JSON_STRING
+        || description->u.string.len == 0)
+    {
         return NGX_DECLINED;
     }
 
-    return ngx_autocert_order_locator_valid(&description->u.string);
+    /* Draft -01 permits human-readable prose here; later drafts use a URL.
+     * The value is descriptive only and is never fetched or trusted. */
+    return NGX_OK;
 }
 
 
@@ -808,7 +715,7 @@ ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
      * create a second order. An explicit 4xx rejection is safe to retry; a
      * synchronous account_post() error never reaches this callback because
      * the request was not accepted for sending. */
-    if (order->pqc
+    if (order->pqc && !req->bad_nonce_retry_not_sent
         && (rc != NGX_OK || req->status < 400 || req->status >= 500))
     {
         order->pqc_created = 1;
@@ -1995,7 +1902,7 @@ ngx_autocert_order_dns_delay_start(ngx_autocert_order_t *order)
      * it re-orders next sweep. */
     order->dns_delay_timer.cancelable = 1;
     ngx_add_timer(&order->dns_delay_timer, delay);
-
+    ngx_autocert_order_pause(order);
 }
 
 
@@ -2004,6 +1911,10 @@ static void
 ngx_autocert_order_dns_delay_timer(ngx_event_t *ev)
 {
     ngx_autocert_order_t  *order = ev->data;
+
+    if (ngx_autocert_order_resume_timer(ev) != NGX_OK) {
+        return;
+    }
 
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: dns-01 propagation wait elapsed for \"%V\", "
@@ -2087,6 +1998,7 @@ ngx_autocert_order_respond_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
      * event, so the flag persists across re-arms. */
     order->poll_timer.cancelable = 1;
     ngx_add_timer(&order->poll_timer, NGX_AUTOCERT_ORDER_POLL_DELAY);
+    ngx_autocert_order_pause(order);
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: authz poll armed in %M ms",
                    (ngx_msec_t) NGX_AUTOCERT_ORDER_POLL_DELAY);
@@ -2098,6 +2010,10 @@ ngx_autocert_order_poll_timer(ngx_event_t *ev)
 {
     ngx_autocert_order_t  *order = ev->data;
     ngx_str_t              empty = ngx_null_string;
+
+    if (ngx_autocert_order_resume_timer(ev) != NGX_OK) {
+        return;
+    }
 
     if (++order->poll_tries > NGX_AUTOCERT_ORDER_POLL_MAX) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
@@ -2207,7 +2123,10 @@ ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     /* still pending/processing -> poll again after the delay */
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: authz still pending for \"%V\"", &order->domain);
-    ngx_add_timer(&order->poll_timer, NGX_AUTOCERT_ORDER_POLL_DELAY);
+    ngx_add_timer(&order->poll_timer,
+                  ngx_autocert_order_poll_delay(
+                      order, NGX_AUTOCERT_ORDER_POLL_DELAY));
+    ngx_autocert_order_pause(order);
 }
 
 
@@ -2739,7 +2658,10 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         order->order_timer.data = order;
         order->order_timer.log = order->log;
         order->order_timer.cancelable = 1;
-        ngx_add_timer(&order->order_timer, NGX_AUTOCERT_ORDER_FIN_DELAY);
+        ngx_add_timer(&order->order_timer,
+                      ngx_autocert_order_poll_delay(
+                          order, NGX_AUTOCERT_ORDER_FIN_DELAY));
+        ngx_autocert_order_pause(order);
         return;
     }
 
@@ -2791,7 +2713,10 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     order->order_timer.data = order;
     order->order_timer.log = order->log;
     order->order_timer.cancelable = 1;   /* don't pin exiting worker 0 */
-    ngx_add_timer(&order->order_timer, NGX_AUTOCERT_ORDER_FIN_DELAY);
+    ngx_add_timer(&order->order_timer,
+                  ngx_autocert_order_poll_delay(
+                      order, NGX_AUTOCERT_ORDER_FIN_DELAY));
+    ngx_autocert_order_pause(order);
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: order poll armed in %M ms",
                    (ngx_msec_t) NGX_AUTOCERT_ORDER_FIN_DELAY);
@@ -2804,6 +2729,10 @@ ngx_autocert_order_poll_order_timer(ngx_event_t *ev)
 {
     ngx_autocert_order_t  *order = ev->data;
     ngx_str_t              empty = ngx_null_string;
+
+    if (ngx_autocert_order_resume_timer(ev) != NGX_OK) {
+        return;
+    }
 
     if (++order->order_poll_tries > NGX_AUTOCERT_ORDER_FIN_POLL_MAX) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
@@ -2902,6 +2831,16 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
 
     ngx_destroy_pool(req->pool);
 
+    if (status_code == 429
+        && ngx_autocert_order_classic_hold_excessive(order))
+    {
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: long order poll hold for \"%V\"; "
+                      "deferring classical retry", &order->domain);
+        ngx_autocert_order_finish(order, NGX_ERROR);
+        return;
+    }
+
     if (valid) {
         if (order->pqc) {
             ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
@@ -2942,6 +2881,18 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
         return;
     }
 
+    /* A final transient/pending response has consumed the poll budget. Fail
+     * now instead of parking a PQ order through a Retry-After that cannot lead
+     * to another request. Completion keeps the CA hold for its next attempt. */
+    if ((transient || pending)
+        && order->order_poll_tries >= NGX_AUTOCERT_ORDER_FIN_POLL_MAX)
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: order poll timed out");
+        ngx_autocert_order_finish(order, NGX_ERROR);
+        return;
+    }
+
     if (!pending) {
         /*
          * A transient poll with no usable response (rc != OK or non-200) must
@@ -2958,7 +2909,10 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
                           "autocert: order poll for \"%V\" got no usable "
                           "response (rc:%i status:%ui); re-polling",
                           &order->domain, rc, status_code);
-            ngx_add_timer(&order->order_timer, NGX_AUTOCERT_ORDER_FIN_DELAY);
+            ngx_add_timer(&order->order_timer,
+                          ngx_autocert_order_poll_delay(
+                              order, NGX_AUTOCERT_ORDER_FIN_DELAY));
+            ngx_autocert_order_pause(order);
             return;
         }
 
@@ -2970,7 +2924,10 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
 
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: order still pending for \"%V\"", &order->domain);
-    ngx_add_timer(&order->order_timer, NGX_AUTOCERT_ORDER_FIN_DELAY);
+    ngx_add_timer(&order->order_timer,
+                  ngx_autocert_order_poll_delay(
+                      order, NGX_AUTOCERT_ORDER_FIN_DELAY));
+    ngx_autocert_order_pause(order);
 }
 
 
@@ -3259,7 +3216,10 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             order->order_timer.data = order;
             order->order_timer.log = order->log;
             order->order_timer.cancelable = 1; /* don't pin exiting worker 0 */
-            ngx_add_timer(&order->order_timer, NGX_AUTOCERT_ORDER_FIN_DELAY);
+            ngx_add_timer(&order->order_timer,
+                          ngx_autocert_order_poll_delay(
+                              order, NGX_AUTOCERT_ORDER_FIN_DELAY));
+            ngx_autocert_order_pause(order);
             return;
         }
 

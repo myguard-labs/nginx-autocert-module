@@ -94,6 +94,13 @@ struct ngx_autocert_order_s {
      * failure never consumes budget. NULL = not counted (config orders). */
     void                           (*on_new_order)(ngx_autocert_order_t *order);
 
+    /* Low-priority PQ orders yield while waiting on local timers so classical
+     * renewals can use the single transport slot. The driver owns the paused
+     * order and restores it before a timer handler resumes the state
+     * machine. */
+    void                           (*on_pause)(ngx_autocert_order_t *order);
+    ngx_int_t                     (*on_resume)(ngx_autocert_order_t *order);
+
     /* outputs (valid on handler NGX_OK) */
     ngx_str_t                        order_url;      /* order resource URL */
     ngx_str_t                        finalize_url;   /* finalize endpoint */

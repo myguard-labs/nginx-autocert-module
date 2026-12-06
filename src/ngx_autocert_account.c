@@ -1057,7 +1057,8 @@ static void ngx_autocert_account_renonce_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc);
 static ngx_uint_t ngx_autocert_account_is_bad_nonce(
     ngx_autocert_acme_request_t *req);
-static void ngx_autocert_account_post_fail(ngx_autocert_account_t *acct);
+static void ngx_autocert_account_post_fail(ngx_autocert_account_t *acct,
+    ngx_uint_t bad_nonce_retry_not_sent);
 static ngx_int_t ngx_autocert_account_set_nonce(ngx_autocert_account_t *acct,
     ngx_str_t *nonce);
 
@@ -1428,7 +1429,8 @@ ngx_autocert_account_is_bad_nonce(ngx_autocert_acme_request_t *req)
  * The caller owns and destroys req->pool, as on the success path.
  */
 static void
-ngx_autocert_account_post_fail(ngx_autocert_account_t *acct)
+ngx_autocert_account_post_fail(ngx_autocert_account_t *acct,
+    ngx_uint_t bad_nonce_retry_not_sent)
 {
     ngx_autocert_acme_handler_pt  handler = acct->post_handler;
     void                         *data = acct->post_data;
@@ -1464,6 +1466,7 @@ ngx_autocert_account_post_fail(ngx_autocert_account_t *acct)
 
     req->data = data;
     req->status = 0;
+    req->bad_nonce_retry_not_sent = bad_nonce_retry_not_sent;
 
     handler(req, NGX_ERROR);
 }
@@ -1503,13 +1506,13 @@ ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 
             pool = ngx_create_pool(NGX_MIN_POOL_SIZE, acct->log);
             if (pool == NULL) {
-                ngx_autocert_account_post_fail(acct);
+                ngx_autocert_account_post_fail(acct, 1);
                 return;
             }
             nreq = ngx_pcalloc(pool, sizeof(ngx_autocert_acme_request_t));
             if (nreq == NULL) {
                 ngx_destroy_pool(pool);
-                ngx_autocert_account_post_fail(acct);
+                ngx_autocert_account_post_fail(acct, 1);
                 return;
             }
             nreq->client = acct->client;
@@ -1522,7 +1525,7 @@ ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 
             if (ngx_autocert_acme_request(nreq) != NGX_OK) {
                 ngx_destroy_pool(pool);
-                ngx_autocert_account_post_fail(acct);
+                ngx_autocert_account_post_fail(acct, 1);
             }
         }
         return;
@@ -1576,7 +1579,7 @@ ngx_autocert_account_renonce_done(ngx_autocert_acme_request_t *req,
     if (ok != NGX_OK || ngx_autocert_account_send_post(acct) != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, acct->log, 0,
                       "autocert: badNonce retry failed");
-        ngx_autocert_account_post_fail(acct);
+        ngx_autocert_account_post_fail(acct, 1);
     }
 }
 

@@ -170,6 +170,8 @@ static ngx_cycle_t                 *ngx_autocert_cycle; /* for account_done */
  */
 static ngx_autocert_order_t        *ngx_autocert_order;
 static ngx_pool_t                  *ngx_autocert_order_pool;
+static ngx_autocert_order_t        *ngx_autocert_pqc_paused;
+static ngx_pool_t                  *ngx_autocert_pqc_paused_pool;
 static ngx_uint_t                   ngx_autocert_test_seeded;
 static ngx_uint_t                   ngx_autocert_test_alpn_seeded;
 static ngx_uint_t                   ngx_autocert_test_runtime_seeded;
@@ -916,6 +918,8 @@ static void ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf);
 static void ngx_autocert_pqc_complete(ngx_autocert_order_t *order,
     ngx_int_t rc);
+static void ngx_autocert_pqc_pause(ngx_autocert_order_t *order);
+static ngx_int_t ngx_autocert_pqc_resume(ngx_autocert_order_t *order);
 static void ngx_autocert_backoff_update(ngx_autocert_backoff_t *b,
     ngx_uint_t index, ngx_uint_t success);
 static void ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle,
@@ -992,8 +996,10 @@ ngx_autocert_sched_handler(ngx_event_t *ev)
     ngx_autocert_sched_ca = 0;
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_kt = 0;
-    ngx_autocert_pqc_ca = 0;
-    ngx_autocert_pqc_index = 0;
+    if (ngx_autocert_pqc_paused == NULL) {
+        ngx_autocert_pqc_ca = 0;
+        ngx_autocert_pqc_index = 0;
+    }
     ngx_autocert_sched_sweep_start = ngx_time();
     ngx_autocert_sched_pump(cycle);
 }
@@ -1704,6 +1710,8 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
      * hook fires once, when the real newOrder POST is accepted (not here at
      * launch). */
     order->on_new_order = runtime ? ngx_autocert_rt_order_accounted : NULL;
+    order->on_pause = pqc ? ngx_autocert_pqc_pause : NULL;
+    order->on_resume = pqc ? ngx_autocert_pqc_resume : NULL;
 
     ngx_autocert_order = order;
     ngx_autocert_order_pool = pool;
@@ -1727,6 +1735,53 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
+/* A PQ order has already created its durable CA resource, but is idle on a
+ * local timer. Move it out of the one-active-order slot and re-scan classical
+ * names from the beginning. Its PQ cursor and pool remain owned here. */
+static void
+ngx_autocert_pqc_pause(ngx_autocert_order_t *order)
+{
+    ngx_cycle_t  *cycle = order->data;
+
+    if (ngx_autocert_order != order || ngx_autocert_pqc_paused != NULL) {
+        return;
+    }
+
+    ngx_autocert_pqc_paused = order;
+    ngx_autocert_pqc_paused_pool = ngx_autocert_order_pool;
+    ngx_autocert_order = NULL;
+    ngx_autocert_order_pool = NULL;
+
+    ngx_autocert_sched_ca = 0;
+    ngx_autocert_sched_index = 0;
+    ngx_autocert_sched_kt = 0;
+    ngx_autocert_sched_pump(cycle);
+}
+
+
+static ngx_int_t
+ngx_autocert_pqc_resume(ngx_autocert_order_t *order)
+{
+    if (ngx_autocert_order == order) {
+        return NGX_OK;
+    }
+    if (ngx_autocert_order != NULL) {
+        return NGX_AGAIN;
+    }
+    if (ngx_autocert_pqc_paused != order
+        || ngx_autocert_pqc_paused_pool == NULL)
+    {
+        return NGX_ERROR;
+    }
+
+    ngx_autocert_order = order;
+    ngx_autocert_order_pool = ngx_autocert_pqc_paused_pool;
+    ngx_autocert_pqc_paused = NULL;
+    ngx_autocert_pqc_paused_pool = NULL;
+    return NGX_OK;
+}
+
+
 /* Low-priority, worker-local orders for explicit names only. A single shared
  * transport slot still serializes the whole ACME state machine. Completion
  * never uses the classical cursor or the shared runtime requests ledger. */
@@ -1738,6 +1793,10 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
     ngx_str_t                   *names;
     ngx_uint_t                   i, n;
     time_t                       now = ngx_time();
+
+    if (ngx_autocert_pqc_paused != NULL) {
+        return;
+    }
 
     for ( ; ngx_autocert_pqc_ca < ngx_autocert_ca_states_n;
          ngx_autocert_pqc_ca++, ngx_autocert_pqc_index = 0)
@@ -2345,6 +2404,7 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
     ngx_cycle_t                *cycle = order->data;
     ngx_autocert_ca_state_t    *state;
     ngx_autocert_pqc_attempt_t *attempt;
+    ngx_pool_t                 *pool = ngx_autocert_order_pool;
     ngx_uint_t                  i = ngx_autocert_pqc_index - 1;
 
     state = &ngx_autocert_ca_states[ngx_autocert_pqc_ca];
@@ -2370,11 +2430,25 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
                   : rc == NGX_DECLINED ? "not eligible" : "failed",
                   &order->domain);
 
+    if (ngx_autocert_pqc_paused == order) {
+        pool = ngx_autocert_pqc_paused_pool;
+        ngx_autocert_pqc_paused = NULL;
+        ngx_autocert_pqc_paused_pool = NULL;
+    }
     ngx_autocert_order_free(order);
-    ngx_autocert_order = NULL;
-    ngx_destroy_pool(ngx_autocert_order_pool);
+    if (ngx_autocert_order == order) {
+        ngx_autocert_order = NULL;
+    }
+    if (pool != NULL) {
+        ngx_destroy_pool(pool);
+    }
     ngx_autocert_order_pool = NULL;
 
+    /* A certificate may have entered its renewal window while this lab order
+     * ran. Classical work gets a fresh scan before the next PQ name. */
+    ngx_autocert_sched_ca = 0;
+    ngx_autocert_sched_index = 0;
+    ngx_autocert_sched_kt = 0;
     ngx_autocert_sched_pump(cycle);
 }
 
@@ -3549,6 +3623,15 @@ ngx_autocert_driver_drop_order(void)
     if (ngx_autocert_order_pool != NULL) {
         ngx_destroy_pool(ngx_autocert_order_pool);
         ngx_autocert_order_pool = NULL;
+    }
+
+    if (ngx_autocert_pqc_paused != NULL) {
+        ngx_autocert_order_free(ngx_autocert_pqc_paused);
+        ngx_autocert_pqc_paused = NULL;
+    }
+    if (ngx_autocert_pqc_paused_pool != NULL) {
+        ngx_destroy_pool(ngx_autocert_pqc_paused_pool);
+        ngx_autocert_pqc_paused_pool = NULL;
     }
 }
 

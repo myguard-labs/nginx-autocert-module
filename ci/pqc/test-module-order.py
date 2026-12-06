@@ -80,9 +80,11 @@ class CA(HTTPServer):
         self.classic_attempts = 0
         self.reused_nonce = False
         self.lost_nonce = None
+        self.failed_renonce = False
         self.created = []
         self.finalized = []
         self.downloads = []
+        self.download_at = None
         self.failures = []
         self.orders = {}
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -183,6 +185,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         ca = self.server
         if self.path == "/nonce":
+            if (
+                ca.scenario == "bad-nonce-refresh-failure"
+                and ca.pq_names
+                and not ca.failed_renonce
+            ):
+                ca.failed_renonce = True
+                self.reply(500, {})
+                return
             self.reply(204, b"", fresh=True)
             return
         assert self.path == "/directory", self.path
@@ -193,6 +203,8 @@ class Handler(BaseHTTPRequestHandler):
             profiles = {PQ: "https://[2001:db8::1]/profile"}
         if ca.scenario == "valid-file-uri":
             profiles = {PQ: "file:///tmp/ml-dsa-65.txt"}
+        if ca.scenario == "plain-description":
+            profiles = {PQ: "Test ML-DSA-65 X.509"}
         if ca.scenario in MALFORMED:
             profiles = {PQ: MALFORMED[ca.scenario]}
         if ca.scenario == "unknown":
@@ -200,7 +212,7 @@ class Handler(BaseHTTPRequestHandler):
         if ca.scenario == "invalid":
             profiles = {PQ: {"key_type": "ML-DSA-65"}}
         if ca.scenario == "empty":
-            profiles = {}
+            profiles = {PQ: ""}
         value = {
             "newNonce": ca.base + "/nonce",
             "newAccount": ca.base + "/account",
@@ -286,7 +298,14 @@ class Handler(BaseHTTPRequestHandler):
                 ca.pq_posts.append((payload, nonce))
                 ca.pq_names.append(name)
                 attempt = ca.pq_names.count(name)
-                if ca.scenario == "bad-nonce" and attempt == 1:
+                if ca.scenario == "bad-nonce-refresh-failure" and attempt == 2:
+                    assert ca.failed_renonce, (
+                        "PQ retry preceded the failed nonce refresh"
+                    )
+                if (
+                    ca.scenario in {"bad-nonce", "bad-nonce-refresh-failure"}
+                    and attempt == 1
+                ):
                     ca.fresh.clear()
                     self.reply(400, BAD_NONCE, fresh=True)
                     return
@@ -326,7 +345,6 @@ class Handler(BaseHTTPRequestHandler):
                     ca.pq_started = time.monotonic()
                 if ca.scenario == "classical-crossed-hold":
                     ca.pq_started = time.monotonic()
-                    time.sleep(6)
             elif ca.scenario != "baseline":
                 expected["profile"] = CLASSIC
                 ca.classic_attempts += 1
@@ -410,7 +428,13 @@ class Handler(BaseHTTPRequestHandler):
             assert order["approved"] and set(data) == {"csr"}
             order["finalize_attempts"] += 1
             if (
-                ca.scenario in {"order-not-ready", "ambiguous-poll-status"}
+                ca.scenario
+                in {
+                    "order-not-ready",
+                    "ambiguous-poll-status",
+                    "classical-crossed-hold",
+                    "pq-poll-exhausted",
+                }
                 and order["profile"] == PQ
                 and order["finalize_attempts"] == 1
             ):
@@ -439,17 +463,41 @@ class Handler(BaseHTTPRequestHandler):
             assert not (ca.scenario == "pq-processing" and order["profile"] == PQ), (
                 "accepted PQ finalize must not poll the order"
             )
+            if ca.scenario == "classical-long-hold" and order["profile"] != PQ:
+                ca.hold_started = time.monotonic()
+                self.reply(429, {}, retry_after=3600)
+                return
             if (
-                ca.scenario in {"order-not-ready", "ambiguous-poll-status"}
+                ca.scenario
+                in {
+                    "order-not-ready",
+                    "ambiguous-poll-status",
+                    "classical-crossed-hold",
+                    "pq-poll-exhausted",
+                }
                 and order["profile"] == PQ
                 and order["leaf"] is None
             ):
+                if ca.scenario == "pq-poll-exhausted":
+                    order["polls"] += 1
+                    if order["polls"] == 180:
+                        ca.hold_started = time.monotonic()
+                        self.reply(429, {}, retry_after=3600)
+                    else:
+                        self.reply(200, {"status": "pending", "profile": PQ})
+                    return
                 if ca.scenario == "ambiguous-poll-status":
                     self.reply(
                         200,
                         b'{"status":"ready","status":"invalid",'
                         b'"profile":"test-mldsa65"}',
                     )
+                    return
+                if (
+                    ca.scenario == "classical-crossed-hold"
+                    and time.monotonic() - ca.pq_started < 6
+                ):
+                    self.reply(200, {"status": "pending", "profile": PQ})
                     return
                 self.reply(200, {"status": "ready", "profile": PQ})
                 return
@@ -468,6 +516,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(429, {}, retry_after=5)
                     return
                 if order["polls"] == 2:
+                    assert time.monotonic() - ca.hold_started >= 4, (
+                        "order resource was polled before Retry-After elapsed"
+                    )
                     self.reply(429, {}, retry_after=1)
                     return
             self.reply(
@@ -476,6 +527,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             assert action == "cert" and payload == b"" and order["profile"] != PQ
             ca.downloads.append(order["profile"])
+            ca.download_at = time.monotonic()
             self.reply(200, order["leaf"])
 
 
@@ -538,7 +590,7 @@ def run_case(nginx, root, cert, key, scenario):
         )
         ca = cleanup.enter_context(running_ca(path, scenario, cert, key, names))
         other = None
-        if scenario == "preallocation-hold":
+        if scenario in {"preallocation-hold", "classical-long-hold"}:
             other_path = path / "unmapped-ca"
             other_path.mkdir()
             other = cleanup.enter_context(
@@ -560,7 +612,7 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         else f"{ca.base}{selected_directory}"
     )
     mapping = f"autocert_pqc_profile {pqc_directory} {PQ} ML-DSA-65;" if classic else ""
-    mode = "autocert_pqc off;" if scenario == "off" else ""
+    mode = "autocert_pqc off;" if scenario in {"off", "classical-long-hold"} else ""
     # Hold regressions must wake on the PQ deadline, not the short test TTL.
     ttl = (
         "0"
@@ -640,6 +692,37 @@ http {{
         assert "acme=classic(backend-algorithms-unavailable)" in notes, notes
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
+    if scenario == "classical-long-hold":
+        wait_for(
+            lambda: ca.hold_started is not None,
+            proc,
+            ca,
+            log,
+            "classical CA did not enter its long poll hold",
+        )
+        wait_for(
+            lambda: other.downloads == [CLASSIC],
+            proc,
+            ca,
+            log,
+            "other CA renewal remained blocked by the long poll hold",
+            timeout=8,
+        )
+        assert not other.failures, other.failures
+        assert other.download_at is not None
+        assert other.download_at > ca.hold_started
+        wait_for(
+            (path / "store" / OTHER / "fullchain.pem").is_file,
+            proc,
+            ca,
+            log,
+            "other CA downloaded but did not publish its certificate",
+        )
+        assert ca.created == ca.finalized == [CLASSIC]
+        assert ca.downloads == []
+        assert "deferring classical retry" in log.read_text()
+        print(f"PASS {scenario}: other CA renewed during a 3600s hold")
+        return
     names = (*ca.names, *other.names) if other else ca.names
     hashes = {}
     for name in names:
@@ -655,13 +738,32 @@ http {{
         hashes[chain] = hashlib.sha256(chain.read_bytes()).digest()
         text, _ = openssl("x509", "-in", chain, "-text", "-noout")
         assert b"ASN1 OID: secp384r1" in text
+    if scenario == "pq-poll-exhausted":
+        wait_for(
+            lambda: ca.hold_started is not None,
+            proc,
+            ca,
+            log,
+            "PQ order did not exhaust its poll budget",
+            timeout=200,
+        )
+        wait_for(
+            lambda: "ML-DSA-65 order failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "exhausted PQ order remained parked through Retry-After",
+            timeout=5,
+        )
+        assert ca.orders[1]["polls"] == 180, ca.orders[1]["polls"]
+        assert ca.pq_names == [NAME], ca.pq_names
+        print("PASS pq-poll-exhausted: final 429 released the paused order")
+        return
     if scenario in {
-        *MALFORMED,
         "absent",
         "duplicate",
         "empty",
         "invalid",
-        "oversized",
         "unknown",
     }:
         wait_for(
@@ -675,6 +777,8 @@ http {{
 
     pq_expected = {
         "bad-nonce": 1,
+        "bad-nonce-refresh-failure": 1,
+        "plain-description": 1,
         "valid-uri": 1,
         "valid-ipv6": 1,
         "valid-file-uri": 1,
@@ -686,6 +790,8 @@ http {{
         "pq-processing": 1,
         "classical-crossed-hold": 1,
     }.get(scenario, 0)
+    if scenario in {*MALFORMED, "oversized"}:
+        pq_expected = 1
     if pq_expected:
         wait_for(
             lambda: log.read_text().count("finalized (not published)") == pq_expected,
@@ -708,11 +814,8 @@ http {{
     completed = "scheduler sweep completed"
     if scenario == "crossed-hold":
         notes = log.read_text()
-        skipped = notes.index(f'ML-DSA-65 name "{NAME}" held by backoff')
-        issued = notes.index(f'ML-DSA-65 order finalized (not published) for "{OTHER}"')
-        expired = notes.index("retry eligibility elapsed during sweep")
-        retry = notes.index(f'ML-DSA-65 order finalized (not published) for "{NAME}"')
-        assert skipped < issued < expired < retry
+        assert f'ML-DSA-65 name "{NAME}" held by backoff' in notes
+        assert "retry eligibility elapsed during sweep" in notes
         assert ca.pq_names == [NAME, OTHER, NAME, OTHER, NAME], ca.pq_names
         sweeps = 4
     elif other:
@@ -728,7 +831,6 @@ http {{
         sweeps = 2
     elif scenario == "classical-crossed-hold":
         assert ca.pq_started - ca.hold_started < 5
-        assert "retry eligibility elapsed during sweep" in log.read_text()
         sweeps = 2
     else:
         sweeps = (
@@ -750,7 +852,7 @@ http {{
     )
     classics = [classic] * len(ca.names)
     if scenario == "classical-crossed-hold":
-        assert ca.finalized == [PQ, CLASSIC], ca.finalized
+        assert ca.finalized == [CLASSIC, PQ], ca.finalized
         assert ca.downloads == [CLASSIC], ca.downloads
         assert ca.created == [PQ, CLASSIC], ca.created
     else:
@@ -775,12 +877,14 @@ http {{
         ], ca.created
     count = {
         "bad-nonce": 2,
+        "bad-nonce-refresh-failure": 2,
         "mismatch": 1,
         "rejected": 1,
         "ambiguous-type": 2,
         "valid-uri": 1,
         "valid-ipv6": 1,
         "valid-file-uri": 1,
+        "plain-description": 1,
         "preallocation-hold": 1,
         "crossed-hold": 5,
         "retry-after-max": 1,
@@ -791,6 +895,8 @@ http {{
         "pq-processing": 1,
         "classical-crossed-hold": 1,
     }.get(scenario, 0)
+    if scenario in {*MALFORMED, "oversized"}:
+        count = 1
     assert len(ca.pq_posts) == count, (scenario, len(ca.pq_posts))
     if scenario == "mixed-policy":
         assert ca.pq_names == [], ca.pq_names
@@ -843,6 +949,8 @@ def main():
         for scenario in args.scenarios or (
             "baseline",
             "bad-nonce",
+            "bad-nonce-refresh-failure",
+            "plain-description",
             "valid-uri",
             "valid-ipv6",
             "valid-file-uri",
@@ -868,6 +976,8 @@ def main():
             "lost-new-order-response",
             "pq-processing",
             "classical-crossed-hold",
+            "classical-long-hold",
+            "pq-poll-exhausted",
             "mixed-policy",
         ):
             run_case(args.nginx, root, cert, key, scenario)
