@@ -470,7 +470,7 @@ static void
 test_csr(ngx_uint_t curve, const char *domain)
 {
     EVP_PKEY                  *pkey;
-    ngx_str_t                  dom, der;
+    ngx_str_t                  dom, der = ngx_null_string;
     const unsigned char       *dp;
     X509_REQ                  *req;
     EVP_PKEY                  *reqpub;
@@ -539,6 +539,43 @@ test_csr(ngx_uint_t curve, const char *domain)
 }
 
 
+static void
+test_dummy_cert(void)
+{
+    EVP_PKEY        *pkey;
+    X509            *cert;
+    const X509_NAME *subject;
+    char             common_name[sizeof("localhost")];
+
+    CHECK(ngx_http_autocert_dummy_cert(NULL) == NULL,
+          "dummy cert: missing key rejected");
+    pkey = ngx_http_autocert_key_generate(NGX_HTTP_AUTOCERT_CRYPTO_P256);
+    CHECK(pkey != NULL, "dummy cert: key generated");
+    if (pkey == NULL) {
+        return;
+    }
+
+    cert = ngx_http_autocert_dummy_cert(pkey);
+    CHECK(cert != NULL, "dummy cert: cert built");
+    if (cert != NULL) {
+        subject = X509_get_subject_name(cert);
+        CHECK(subject != NULL
+              && X509_NAME_get_text_by_NID(subject, NID_commonName, common_name,
+                                          sizeof(common_name))
+                 == sizeof(common_name) - 1
+              && strcmp(common_name, "localhost") == 0,
+              "dummy cert: subject CN is localhost");
+        CHECK(subject != NULL
+              && X509_NAME_cmp(subject, X509_get_issuer_name(cert)) == 0,
+              "dummy cert: issuer matches subject");
+        CHECK(X509_verify(cert, pkey) == 1, "dummy cert: signature verifies");
+        X509_free(cert);
+    }
+
+    ngx_http_autocert_key_free(pkey);
+}
+
+
 /*
  * Build a tls-alpn-01 challenge cert for `domain` with key authorization
  * `keyauth`, then verify: it self-verifies, lists `domain` in its SAN, and
@@ -572,6 +609,10 @@ test_acme_tls_cert(ngx_uint_t curve, const char *domain, const char *keyauth)
     }
 
     CHECK(X509_verify(x, pkey) == 1, "acme-tls: self-signature verifies");
+    CHECK(X509_NAME_entry_count(X509_get_subject_name(x)) == 0
+          && X509_NAME_cmp(X509_get_subject_name(x),
+                           X509_get_issuer_name(x)) == 0,
+          "acme-tls: subject and issuer are matching empty names");
 
     /* SAN lists exactly the domain. */
     found = 0;
@@ -599,19 +640,20 @@ test_acme_tls_cert(ngx_uint_t curve, const char *domain, const char *keyauth)
     found = 0;
     crit = 0;
     for (i = 0; i < X509_get_ext_count(x); i++) {
-        X509_EXTENSION     *ext = X509_get_ext(x, i);
-        ASN1_OBJECT        *o = X509_EXTENSION_get_object(ext);
-        ASN1_OCTET_STRING  *data;
-        const unsigned char *dp;
-        ASN1_OCTET_STRING  *got;
+        X509_EXTENSION           *ext = X509_EXTENSION_dup(X509_get_ext(x, i));
+        const ASN1_OCTET_STRING  *data;
+        const unsigned char      *dp;
+        ASN1_OCTET_STRING        *got;
 
-        if (OBJ_cmp(o, want) != 0) {
+        if (ext == NULL || OBJ_cmp(X509_EXTENSION_get_object(ext), want) != 0) {
+            X509_EXTENSION_free(ext);
             continue;
         }
         crit = X509_EXTENSION_get_critical(ext);
         data = X509_EXTENSION_get_data(ext);
         dp = ASN1_STRING_get0_data(data);
         got = d2i_ASN1_OCTET_STRING(NULL, &dp, ASN1_STRING_length(data));
+        X509_EXTENSION_free(ext);
         if (got != NULL) {
             if (ASN1_STRING_length(got) == (int) sizeof(expect)
                 && memcmp(ASN1_STRING_get0_data(got), expect, sizeof(expect))
@@ -741,6 +783,8 @@ main(void)
     test_jws_mdctx_alloc_failure();
     test_csr(NGX_HTTP_AUTOCERT_CRYPTO_P256, "le.example.com");
     test_csr(NGX_HTTP_AUTOCERT_CRYPTO_P384, "example.org");
+    test_csr(NGX_HTTP_AUTOCERT_CRYPTO_RSA2048, "rsa.example.org");
+    test_dummy_cert();
     test_acme_tls_cert(NGX_HTTP_AUTOCERT_CRYPTO_P256, "le.example.com",
                        "tok-abc.thumbprint-xyz");
     test_acme_tls_cert(NGX_HTTP_AUTOCERT_CRYPTO_P384, "example.org",

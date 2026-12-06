@@ -103,6 +103,12 @@ typedef struct {
 } ngx_autocert_backoff_t;
 
 
+typedef struct {
+    ngx_autocert_backoff_t  backoff;
+    ngx_uint_t             finished;
+} ngx_autocert_pqc_attempt_t;
+
+
 /*
  * M5 multi-engine driver: one ACME engine per distinct CA the instance issues
  * against (ngx_autocert_conf.ca_list, an ngx_autocert_ca_entry_t array grouped
@@ -126,6 +132,8 @@ typedef struct {
     ngx_autocert_backoff_t      *backoff;
     ngx_uint_t                   backoff_n;     /* total slots (names*nkt) */
     ngx_uint_t                   backoff_nkt;   /* keytypes per name (stride) */
+    ngx_autocert_pqc_attempt_t  *pqc;            /* one attempt slot per name */
+    time_t                      pqc_retry_after;  /* CA-wide hold */
 } ngx_autocert_ca_state_t;
 
 
@@ -162,6 +170,8 @@ static ngx_cycle_t                 *ngx_autocert_cycle; /* for account_done */
  */
 static ngx_autocert_order_t        *ngx_autocert_order;
 static ngx_pool_t                  *ngx_autocert_order_pool;
+static ngx_autocert_order_t        *ngx_autocert_pqc_paused;
+static ngx_pool_t                  *ngx_autocert_pqc_paused_pool;
 static ngx_uint_t                   ngx_autocert_test_seeded;
 static ngx_uint_t                   ngx_autocert_test_alpn_seeded;
 static ngx_uint_t                   ngx_autocert_test_runtime_seeded;
@@ -852,6 +862,9 @@ static ngx_uint_t ngx_autocert_sched_cur;    /* backoff slot in flight */
  * tells order_complete which ledger to write.
  */
 static ngx_uint_t ngx_autocert_sched_runtime; /* in-flight order is runtime */
+static ngx_uint_t ngx_autocert_pqc_ca;         /* next CA in PQ sweep */
+static ngx_uint_t ngx_autocert_pqc_index;      /* next name in that CA */
+static time_t     ngx_autocert_sched_sweep_start;
 
 /*
  * A3.4: driver-local global rate cap on RUNTIME new-orders. The driver runs on
@@ -900,7 +913,15 @@ static ngx_int_t ngx_autocert_name_due(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_str_t *name, ngx_uint_t key_type);
 static ngx_int_t ngx_autocert_start_order_for(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_autocert_ca_state_t *state, ngx_str_t *name,
-    ngx_uint_t key_type, ngx_uint_t runtime);
+    ngx_uint_t key_type, ngx_uint_t runtime, ngx_uint_t pqc);
+static void ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle,
+    ngx_autocert_conf_t *acf);
+static void ngx_autocert_pqc_complete(ngx_autocert_order_t *order,
+    ngx_int_t rc);
+static void ngx_autocert_pqc_pause(ngx_autocert_order_t *order);
+static ngx_int_t ngx_autocert_pqc_resume(ngx_autocert_order_t *order);
+static void ngx_autocert_backoff_update(ngx_autocert_backoff_t *b,
+    ngx_uint_t index, ngx_uint_t success);
 static void ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf);
 static ngx_uint_t ngx_autocert_rt_order_at_cap(time_t now);
@@ -975,6 +996,11 @@ ngx_autocert_sched_handler(ngx_event_t *ev)
     ngx_autocert_sched_ca = 0;
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_kt = 0;
+    if (ngx_autocert_pqc_paused == NULL) {
+        ngx_autocert_pqc_ca = 0;
+        ngx_autocert_pqc_index = 0;
+    }
+    ngx_autocert_sched_sweep_start = ngx_time();
     ngx_autocert_sched_pump(cycle);
 }
 
@@ -1030,6 +1056,14 @@ ngx_autocert_ca_backoff_ensure(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     state->backoff_nkt = nkt;
     return NGX_OK;
 }
+
+static ngx_int_t
+ngx_autocert_pqc_has_names(const ngx_autocert_ca_state_t *state)
+{
+    return state->account_live && state->entry->pqc_profile.len != 0
+           && state->entry->names != NULL && state->entry->names->nelts != 0;
+}
+
 
 /*
  * Advance the (CA, name) cursor from (sched_ca, sched_index), launching an
@@ -1129,12 +1163,27 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                     continue;
                 }
 
+                /* The ALPN store has one entry per domain. Leave this name
+                 * for a fresh scan after its paused PQ challenge completes;
+                 * other classical names can use the free order slot now. */
+                if (ngx_autocert_pqc_paused != NULL
+                    && ngx_autocert_pqc_paused->alpn_set
+                    && ngx_autocert_pqc_paused->domain.len == name->len
+                    && ngx_memcmp(ngx_autocert_pqc_paused->domain.data,
+                                  name->data, name->len) == 0)
+                {
+                    ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                                   "autocert: name \"%V\" awaits its PQ "
+                                   "ALPN challenge", name);
+                    continue;
+                }
+
                 ngx_autocert_sched_cur_ca = ngx_autocert_sched_ca;
                 ngx_autocert_sched_cur =
                     slot; /* (CA, name, keytype) in flight */
 
                 if (ngx_autocert_start_order_for(cycle, &acf, state, name,
-                                                 key_type, 0) == NGX_OK)
+                                                 key_type, 0, 0) == NGX_OK)
                 {
                     return;             /* order_complete will pump again */
                 }
@@ -1161,6 +1210,11 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
     ngx_autocert_sched_pump_runtime(cycle, &acf);
     if (ngx_autocert_order != NULL) {
         return; /* runtime order launched; complete re-pumps */
+    }
+
+    ngx_autocert_sched_pump_pqc(cycle, &acf);
+    if (ngx_autocert_order != NULL) {
+        return;
     }
 
 rearm:
@@ -1206,14 +1260,51 @@ rearm:
          * expires (so a 60s backoff isn't stuck behind a 12h sweep). */
         for (c = 0; c < ngx_autocert_ca_states_n; c++) {
             ngx_autocert_ca_state_t  *s = &ngx_autocert_ca_states[c];
+            ngx_uint_t                n;
+
             for (i = 0; i < s->backoff_n; i++) {
                 time_t  e = s->backoff[i].next_eligible;
-                if (e > now && (soonest == 0 || e < soonest)) {
+                if ((e > now || e > ngx_autocert_sched_sweep_start)
+                    && (soonest == 0 || e < soonest))
+                {
+                    soonest = e;
+                }
+            }
+            if (!ngx_autocert_pqc_has_names(s)) {
+                continue;
+            }
+
+            /* A CA hold can prevent even allocating its attempt array. */
+            n = s->pqc != NULL ? s->entry->names->nelts : 1;
+            for (i = 0; i < n; i++) {
+                time_t  e = s->pqc_retry_after;
+
+                if (s->pqc != NULL) {
+                    if (s->pqc[i].finished) {
+                        continue;
+                    }
+                    if (s->pqc[i].backoff.next_eligible > e) {
+                        e = s->pqc[i].backoff.next_eligible;
+                    }
+                }
+
+                /* The serial slot may have been occupied as a hold expired.
+                 * Include deadlines that could have held this sweep, not
+                 * those already elapsed when the cursor last reset. */
+                if ((e > now || e > ngx_autocert_sched_sweep_start)
+                    && (soonest == 0 || e < soonest))
+                {
                     soonest = e;
                 }
             }
         }
-        if (soonest != 0) {
+        if (soonest != 0 && soonest <= now) {
+            ngx_log_debug0(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                           "autocert: retry eligibility elapsed "
+                           "during sweep");
+            interval = NGX_AUTOCERT_SCHED_FLOOR;
+
+        } else if (soonest != 0) {
             /* 64-bit multiply BEFORE the ngx_msec_t narrow (mirrors the
              * renew_before math above): soonest is CAP-bounded today so this
              * cannot wrap, but doing it in 64-bit is regression-proof if the
@@ -1229,6 +1320,9 @@ rearm:
             interval = NGX_AUTOCERT_SCHED_FLOOR;
         }
         ngx_add_timer(&ngx_autocert_sched_timer, interval);
+        ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                       "autocert: scheduler sweep completed; next in %M ms",
+                       interval);
     }
 }
 
@@ -1243,15 +1337,20 @@ static void
 ngx_autocert_backoff_record(ngx_autocert_ca_state_t *state, ngx_uint_t index,
     ngx_uint_t success)
 {
-    ngx_autocert_backoff_t  *b;
-    ngx_uint_t               shift;
-    time_t                   delay;
-
     if (state->backoff == NULL || index >= state->backoff_n) {
         return;
     }
 
-    b = &state->backoff[index];
+    ngx_autocert_backoff_update(&state->backoff[index], index, success);
+}
+
+
+static void
+ngx_autocert_backoff_update(ngx_autocert_backoff_t *b, ngx_uint_t index,
+    ngx_uint_t success)
+{
+    ngx_uint_t  shift;
+    time_t      delay;
 
     if (success) {
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, ngx_cycle->log, 0,
@@ -1557,7 +1656,7 @@ ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 static ngx_int_t
 ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_autocert_ca_state_t *state, ngx_str_t *name, ngx_uint_t key_type,
-    ngx_uint_t runtime)
+    ngx_uint_t runtime, ngx_uint_t pqc)
 {
     ngx_pool_t            *pool;
     ngx_autocert_order_t  *order;
@@ -1617,13 +1716,17 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     order->key_type = key_type; /* dual-cert: this variant's leaf key type */
     order->store = acf->store;
     order->store_path = acf->path;
-    order->profile = acf->profile;
-    order->handler = ngx_autocert_order_complete;
+    order->pqc = pqc;
+    order->profile = pqc ? state->entry->pqc_profile : acf->profile;
+    order->handler = pqc ? ngx_autocert_pqc_complete
+                         : ngx_autocert_order_complete;
     order->data = cycle;
     /* A3.4: only runtime orders count against the global new-order cap; the
      * hook fires once, when the real newOrder POST is accepted (not here at
      * launch). */
     order->on_new_order = runtime ? ngx_autocert_rt_order_accounted : NULL;
+    order->on_pause = pqc ? ngx_autocert_pqc_pause : NULL;
+    order->on_resume = pqc ? ngx_autocert_pqc_resume : NULL;
 
     ngx_autocert_order = order;
     ngx_autocert_order_pool = pool;
@@ -1632,7 +1735,7 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
     ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
                   "autocert: starting ACME order for \"%V\"%s", name,
-                  runtime ? " (runtime)" : "");
+                  runtime ? " (runtime)" : pqc ? " (ML-DSA-65)" : "");
 
     if (ngx_autocert_order_start(order) != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
@@ -1644,6 +1747,127 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
 
     return NGX_OK;
+}
+
+
+/* A PQ order has already created its durable CA resource, but is idle on a
+ * local timer. Move it out of the one-active-order slot and re-scan classical
+ * names from the beginning. Its PQ cursor and pool remain owned here. */
+static void
+ngx_autocert_pqc_pause(ngx_autocert_order_t *order)
+{
+    ngx_cycle_t  *cycle = order->data;
+
+    if (ngx_autocert_order != order || ngx_autocert_pqc_paused != NULL) {
+        return;
+    }
+
+    ngx_autocert_pqc_paused = order;
+    ngx_autocert_pqc_paused_pool = ngx_autocert_order_pool;
+    ngx_autocert_order = NULL;
+    ngx_autocert_order_pool = NULL;
+
+    ngx_autocert_sched_ca = 0;
+    ngx_autocert_sched_index = 0;
+    ngx_autocert_sched_kt = 0;
+    ngx_autocert_sched_pump(cycle);
+}
+
+
+static ngx_int_t
+ngx_autocert_pqc_resume(ngx_autocert_order_t *order)
+{
+    ngx_autocert_ca_state_t  *state;
+
+    if (ngx_autocert_order == order) {
+        return NGX_OK;
+    }
+    if (ngx_autocert_order != NULL) {
+        return NGX_AGAIN;
+    }
+    if (ngx_autocert_pqc_paused != order
+        || ngx_autocert_pqc_paused_pool == NULL)
+    {
+        return NGX_ERROR;
+    }
+
+    state = order->account->data;
+    if (state->pqc_retry_after > ngx_time()) {
+        if (state->pqc_retry_after > order->retry_after) {
+            order->retry_after = state->pqc_retry_after;
+        }
+        return NGX_AGAIN;
+    }
+
+    ngx_autocert_order = order;
+    ngx_autocert_order_pool = ngx_autocert_pqc_paused_pool;
+    ngx_autocert_pqc_paused = NULL;
+    ngx_autocert_pqc_paused_pool = NULL;
+    return NGX_OK;
+}
+
+
+/* Low-priority, worker-local orders for explicit names only. A single shared
+ * transport slot still serializes the whole ACME state machine. Completion
+ * never uses the classical cursor or the shared runtime requests ledger. */
+static void
+ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
+{
+    ngx_autocert_ca_state_t     *state;
+    ngx_autocert_pqc_attempt_t  *attempt;
+    ngx_str_t                   *names;
+    ngx_uint_t                   i, n;
+    time_t                       now = ngx_time();
+
+    if (ngx_autocert_pqc_paused != NULL) {
+        return;
+    }
+
+    for ( ; ngx_autocert_pqc_ca < ngx_autocert_ca_states_n;
+         ngx_autocert_pqc_ca++, ngx_autocert_pqc_index = 0)
+    {
+        state = &ngx_autocert_ca_states[ngx_autocert_pqc_ca];
+        if (!ngx_autocert_pqc_has_names(state)
+            || state->pqc_retry_after > now)
+        {
+            continue;
+        }
+
+        n = state->entry->names->nelts;
+        names = state->entry->names->elts;
+        if (state->pqc == NULL) {
+            if (n > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_autocert_pqc_attempt_t)) {
+                continue;
+            }
+            state->pqc = ngx_pcalloc(cycle->pool,
+                                     n * sizeof(ngx_autocert_pqc_attempt_t));
+            if (state->pqc == NULL) {
+                continue;
+            }
+        }
+
+        while (ngx_autocert_pqc_index < n) {
+            i = ngx_autocert_pqc_index++;
+            attempt = &state->pqc[i];
+            if (attempt->finished) {
+                continue;
+            }
+            if (attempt->backoff.next_eligible > now) {
+                ngx_log_debug2(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                               "autocert: ML-DSA-65 name \"%V\" held by "
+                               "backoff until %T", &names[i],
+                               attempt->backoff.next_eligible);
+                continue;
+            }
+
+            if (ngx_autocert_start_order_for(cycle, acf, state, &names[i],
+                                             0, 0, 1) == NGX_OK)
+            {
+                return;
+            }
+            ngx_autocert_backoff_update(&attempt->backoff, i, 0);
+        }
+    }
 }
 
 /*
@@ -1991,7 +2215,7 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
          * launches directory discovery; the real ACME newOrder POST is counted
          * later via ngx_autocert_rt_order_account() from the order flow, so a
          * pre-newOrder failure never consumes budget (Codex A3.4 MAJOR). */
-        if (ngx_autocert_start_order_for(cycle, acf, state, h, key_type, 1)
+        if (ngx_autocert_start_order_for(cycle, acf, state, h, key_type, 1, 0)
             == NGX_OK)
         {
             break; /* singleton consumed; complete re-pumps */
@@ -2098,6 +2322,17 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
     ngx_cycle_t              *cycle = order->data;
     ngx_autocert_ca_state_t  *state;
 
+    /* A rate-limited classical order must not be followed by extra PQ work
+     * on that account before the hold expires. Classical holds stay intact. */
+    if (!ngx_autocert_sched_runtime) {
+        state = &ngx_autocert_ca_states[ngx_autocert_sched_cur_ca];
+    } else {
+        state = order->account->data;
+    }
+    if (order->retry_after > state->pqc_retry_after) {
+        state->pqc_retry_after = order->retry_after;
+    }
+
     if (rc == NGX_OK) {
         ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                       "autocert: certificate provisioned for \"%V\"",
@@ -2184,6 +2419,61 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
     /* Continue the current sweep with the next name (or rearm if done). A
      * failed name is held off by its backoff slot; the next periodic tick
      * retries it once next_eligible passes. */
+    ngx_autocert_sched_pump(cycle);
+}
+
+
+static void
+ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
+{
+    ngx_cycle_t                *cycle = order->data;
+    ngx_autocert_ca_state_t    *state;
+    ngx_autocert_pqc_attempt_t *attempt;
+    ngx_pool_t                 *pool = ngx_autocert_order_pool;
+    ngx_uint_t                  i = ngx_autocert_pqc_index - 1;
+
+    state = &ngx_autocert_ca_states[ngx_autocert_pqc_ca];
+    attempt = &state->pqc[i];
+
+    if (order->retry_after > state->pqc_retry_after) {
+        state->pqc_retry_after = order->retry_after;
+    }
+
+    if (rc == NGX_ERROR && !order->pqc_created) {
+        ngx_autocert_backoff_update(&attempt->backoff, i, 0);
+
+    } else {
+        /* There is no PQ renewal or publication yet. A created order must
+         * not be replaced on later ticks even if authorization/finalize fails.
+         */
+        attempt->finished = 1;
+    }
+
+    ngx_log_error((rc == NGX_ERROR ? NGX_LOG_WARN : NGX_LOG_NOTICE),
+                  order->log, 0, "autocert: ML-DSA-65 order %s for \"%V\"",
+                  rc == NGX_OK ? "finalized (not published)"
+                  : rc == NGX_DECLINED ? "not eligible" : "failed",
+                  &order->domain);
+
+    if (ngx_autocert_pqc_paused == order) {
+        pool = ngx_autocert_pqc_paused_pool;
+        ngx_autocert_pqc_paused = NULL;
+        ngx_autocert_pqc_paused_pool = NULL;
+    }
+    ngx_autocert_order_free(order);
+    if (ngx_autocert_order == order) {
+        ngx_autocert_order = NULL;
+    }
+    if (pool != NULL) {
+        ngx_destroy_pool(pool);
+    }
+    ngx_autocert_order_pool = NULL;
+
+    /* A certificate may have entered its renewal window while this lab order
+     * ran. Classical work gets a fresh scan before the next PQ name. */
+    ngx_autocert_sched_ca = 0;
+    ngx_autocert_sched_index = 0;
+    ngx_autocert_sched_kt = 0;
     ngx_autocert_sched_pump(cycle);
 }
 
@@ -3358,6 +3648,15 @@ ngx_autocert_driver_drop_order(void)
     if (ngx_autocert_order_pool != NULL) {
         ngx_destroy_pool(ngx_autocert_order_pool);
         ngx_autocert_order_pool = NULL;
+    }
+
+    if (ngx_autocert_pqc_paused != NULL) {
+        ngx_autocert_order_free(ngx_autocert_pqc_paused);
+        ngx_autocert_pqc_paused = NULL;
+    }
+    if (ngx_autocert_pqc_paused_pool != NULL) {
+        ngx_destroy_pool(ngx_autocert_pqc_paused_pool);
+        ngx_autocert_pqc_paused_pool = NULL;
     }
 }
 

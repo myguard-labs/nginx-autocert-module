@@ -1,17 +1,18 @@
 # Experimental local PQC fixture
 
 Run `bash ci/pqc/run.sh` on Linux with a C toolchain, Perl, make, curl,
-Python 3, ripgrep, PCRE2 and zlib development headers. The checkout path must
-be free of whitespace. The build uses a private directory under `/tmp` so
-checkout punctuation does not enter nginx's generated Makefile. Downloads are bounded
-and SHA-256 checked. The script builds a standalone nginx against the pinned
+Python 3, ripgrep, PCRE2 and zlib development headers. The build uses an addon
+alias in a private directory under `/tmp` so checkout spaces and punctuation
+do not enter nginx's generated Makefile. Downloads are bounded and SHA-256
+checked. The script builds a standalone nginx against the pinned
 OpenSSL source and creates a short-lived local test CA and server certificate
 in a private temporary directory. It verifies the certificate and nginx
 configuration, checks that a nonexistent provider is rejected, and performs
 TLS 1.3 handshakes over an in-memory BIO pair. The oracle checks the negotiated
 hybrid and explicitly classical groups, CertificateVerify algorithm, peer
 certificate and verified local CA, and rejects an unrelated CA. It removes the
-temporary directory on exit, starts no service and contacts no public CA.
+temporary directory on exit. The order tests start temporary loopback
+services only, and the lane contacts no public CA.
 Set `PQC_JOBS` to select the build parallelism. To run offline after obtaining
 the pinned archives, set `PQC_SOURCE_DIR` to a directory containing
 `openssl.tar.gz`, `ietf.tar.gz`, and `nginx.tar.gz`; all three are reverified
@@ -27,9 +28,11 @@ It checks a classic-only client separately from an MTC client restricted to a
 classical group. MTC anchor identity is inferred from successful verification
 with one configured MTC CA; it is not returned as a selected CA object. This
 fixture does not establish cross-draft interoperability, real ACME issuance, browser
-trust, or production readiness. nginx is built without this module:
-the current module does not compile against the pinned OpenSSL 4.2 prototype
-because the return type of `X509_get_subject_name` changed to const.
+trust, or production readiness. The standalone nginx build is also used to
+compile the module's capability probe. The probe checks provider-scoped
+ML-KEM and ML-DSA discovery and the availability of public TLS APIs under
+static and shared linking. Shared-link controls hide a landmark API and
+provide a symbol of the same name from a separate object.
 
 The separate loopback ACME-shaped scenario uses the pinned backend to sign an
 ML-DSA-65 CSR with a local ML-DSA-65 CA. It verifies the returned certificate's
@@ -43,6 +46,17 @@ response's `Link` header. The scenario uses synthetic JSON messages, no ACME
 JWS, account authentication or challenge validation. The plants-06 handshake fixtures
 above remain separate evidence. Ordinary Pebble lanes and public staging are
 independent of this scenario.
+
+`test-module-order.py` drives the compiled module over verified loopback HTTPS.
+The CA independently verifies ES384 JWS, account ID, URL and single-use nonces,
+and the leaf algorithm, identifier and self-signature of each finalize CSR.
+It observes one accepted PQ order after a real `badNonce` retry and multiple
+completed sweeps, no PQ publication, and unchanged classical issuance. It
+blocks PQ newOrder for absent, unknown or malformed advertisements and checks
+CA and mode isolation, rejection of a mismatched response profile, and retry
+after an ambiguous problem type. Two hold controls cover a configured CA
+without PQ attempt slots and expiry while a later order occupies the serial
+slot, without borrowing the runtime sweep timer.
 
 `pebble-control.py https://localhost:PORT` is a separate optional control for
 the pinned Pebble image with `PEBBLE_VA_ALWAYS_VALID=1` and

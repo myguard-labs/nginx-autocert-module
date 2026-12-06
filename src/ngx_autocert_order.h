@@ -69,6 +69,8 @@ struct ngx_autocert_order_s {
     /* ACME Profiles: CA issuance profile emitted in newOrder ("shortlived" for
      * LE IP certs). "" = omit the field. */
     ngx_str_t                        profile;
+    ngx_uint_t                       pqc;            /* ML-DSA-65 order */
+    ngx_uint_t                       pqc_created;    /* CA accepted newOrder */
 
     /* M10c challenge selection: NGX_AUTOCERT_CHALLENGE_* (0 = http-01 default).
      * tls-alpn-01 publishes a challenge cert into alpn_zone instead of a token
@@ -91,6 +93,13 @@ struct ngx_autocert_order_s {
      * count runtime new-orders against the global rate cap so a pre-newOrder
      * failure never consumes budget. NULL = not counted (config orders). */
     void                           (*on_new_order)(ngx_autocert_order_t *order);
+
+    /* Low-priority PQ orders yield while waiting on local timers so classical
+     * renewals can use the single transport slot. The driver owns the paused
+     * order and restores it before a timer handler resumes the state
+     * machine. */
+    void                           (*on_pause)(ngx_autocert_order_t *order);
+    ngx_int_t                     (*on_resume)(ngx_autocert_order_t *order);
 
     /* outputs (valid on handler NGX_OK) */
     ngx_str_t                        order_url;      /* order resource URL */
@@ -138,6 +147,8 @@ struct ngx_autocert_order_s {
 
     /* M6b issuance state */
     EVP_PKEY                        *cert_key;        /* fresh cert key */
+    ngx_pool_t                      *pqc_csr_pool;    /* owns prebuilt CSR */
+    ngx_str_t                        pqc_csr;
     ngx_str_t                        cert_key_pem;     /* PEM of cert_key */
     ngx_str_t                        cert_url;         /* download URL */
     ngx_str_t                        cert_chain;       /* PEM fullchain */

@@ -96,8 +96,9 @@ test_renameat2(int oldfd, const char *old, int newfd, const char *new,
 #define ngx_autocert_order_free(order) ((void)(order))
 #define ngx_destroy_pool(pool) ((void)(pool))
 #define ngx_autocert_sched_pump(cycle) ((void)(cycle))
-typedef struct { int unused; } ngx_autocert_ca_state_t;
+typedef struct { time_t pqc_retry_after; } ngx_autocert_ca_state_t;
 static ngx_autocert_ca_state_t ca_state;
+static ngx_autocert_account_t account;
 static ngx_autocert_ca_state_t *ngx_autocert_ca_states = &ca_state;
 static ngx_uint_t ngx_autocert_sched_runtime, ngx_autocert_sched_cur_ca;
 static ngx_uint_t ngx_autocert_sched_cur;
@@ -170,7 +171,11 @@ static void
 complete(ngx_autocert_order_t *order, ngx_int_t rc)
 {
     unsigned before = marker_calls, states = state_calls;
+    time_t hold = ca_state.pqc_retry_after;
+    time_t expected = order->retry_after > hold ? order->retry_after : hold;
     ngx_autocert_order_complete(order, rc);
+    CHECK(ca_state.pqc_retry_after == expected,
+          "completion retains the longest CA Retry-After hold");
     CHECK(marker_calls - before
           == (unsigned) (ngx_autocert_sched_runtime && rc == NGX_OK),
           "only successful runtime callback writes marker");
@@ -199,10 +204,46 @@ init_order(ngx_autocert_order_t *order, ngx_cycle_t *cycle, char *path,
                           : NGX_HTTP_AUTOCERT_STORE_SECURE;
     order->key_type = NGX_HTTP_AUTOCERT_KEY_P256;
     order->pool = (ngx_pool_t *) order;
+    account.data = &ca_state;
+    order->account = &account;
     test_conf.path = order->store_path;
     test_conf.store = order->store;
     test_conf.requests_zone = (ngx_shm_zone_t *) order;
     ngx_autocert_sched_runtime = runtime;
+}
+
+
+static void
+test_retry_after_holds(ngx_cycle_t *cycle)
+{
+    ngx_autocert_order_t order;
+    unsigned before = failures;
+
+    for (unsigned runtime = 0; runtime < 2; runtime++) {
+        init_order(&order, cycle, "/unused", 0, runtime);
+        ca_state.pqc_retry_after = 200;
+        order.retry_after = 100;
+        complete(&order, NGX_ERROR);
+        CHECK(ca_state.pqc_retry_after == 200,
+              "completion keeps a later existing CA hold");
+
+        init_order(&order, cycle, "/unused", 0, runtime);
+        ca_state.pqc_retry_after = 100;
+        order.retry_after = 200;
+        complete(&order, NGX_ERROR);
+        CHECK(ca_state.pqc_retry_after == 200,
+              "completion promotes a later order deadline");
+
+        init_order(&order, cycle, "/unused", 0, runtime);
+        ca_state.pqc_retry_after = 200;
+        order.retry_after = 0;
+        complete(&order, NGX_ERROR);
+        CHECK(ca_state.pqc_retry_after == 200,
+              "completion without a hint retains the CA hold");
+    }
+
+    printf("TEST retry-after-hold-completion-paths: %s\n",
+           failures == before ? "PASS" : "FAIL");
 }
 
 static void
@@ -412,6 +453,7 @@ main(int argc, char **argv)
     ngx_log_t log = {0};
     ngx_cycle_t cycle = {0};
     cycle.log = &log;
+    test_retry_after_holds(&cycle);
     char path[1024];
     int len;
     for (int certbot = 0; certbot < 2; certbot++) {
@@ -428,6 +470,6 @@ main(int argc, char **argv)
     len = snprintf(path, sizeof(path), "%s/cleanup", argv[1]);
     assert(len >= 0 && len < (int) sizeof(path));
     test_cleanup(path);
-    printf("runtime-store: 9 cases, %u failures\n", failures);
+    printf("runtime-store: 10 cases, %u failures\n", failures);
     return failures ? 1 : 0;
 }

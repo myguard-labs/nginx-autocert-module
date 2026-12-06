@@ -128,6 +128,38 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
 
 static EVP_PKEY  *freed_keys[8];
 static int        freed_n;
+static int        pqc_csr_fail;
+
+void
+ngx_autocert_tls_probe(OSSL_LIB_CTX *libctx, const char *propq,
+    ngx_autocert_tls_caps_t *caps)
+{
+    (void) libctx; (void) propq;
+    ngx_memzero(caps, sizeof(*caps));
+    caps->mldsa = NGX_AUTOCERT_MLDSA_65;
+}
+
+EVP_PKEY *
+ngx_http_autocert_mldsa65_key_generate(OSSL_LIB_CTX *libctx,
+    const char *propq, const ngx_autocert_tls_caps_t *caps)
+{
+    (void) libctx; (void) propq;
+    /* Test ownership even on older libcrypto. The loopback CA tests real DER. */
+    return caps->mldsa == NGX_AUTOCERT_MLDSA_65 ? EVP_PKEY_new() : NULL;
+}
+
+ngx_int_t
+ngx_http_autocert_mldsa65_csr_der(ngx_pool_t *pool, OSSL_LIB_CTX *libctx,
+    const char *propq, EVP_PKEY *key, ngx_str_t *domain, ngx_str_t *out)
+{
+    (void) libctx; (void) propq; (void) key;
+    if (pqc_csr_fail) {
+        return NGX_ERROR;
+    }
+    out->len = domain->len;
+    out->data = ngx_pstrdup(pool, domain);
+    return out->data != NULL ? NGX_OK : NGX_ERROR;
+}
 
 EVP_PKEY *
 ngx_http_autocert_key_generate(ngx_uint_t curve)
@@ -252,6 +284,7 @@ ngx_thread_task_post(ngx_thread_pool_t *tp, ngx_thread_task_t *task)
  */
 
 static int        csr_calls;
+static int        new_order_calls;
 static int        csr_rc = NGX_OK;
 static int        finish_calls;
 static ngx_int_t  finish_rc_seen;
@@ -260,10 +293,20 @@ static ngx_int_t  finish_rc_seen;
 static ngx_uint_t busy_during_csr;
 
 static ngx_int_t ngx_autocert_order_finalize_csr(ngx_autocert_order_t *order);
+static ngx_int_t ngx_autocert_order_new_order(ngx_autocert_order_t *order);
 static void ngx_autocert_order_finish(ngx_autocert_order_t *order,
     ngx_int_t rc);
 
 #include "generated_keygen.inc"
+
+static ngx_int_t
+ngx_autocert_order_new_order(ngx_autocert_order_t *order)
+{
+    new_order_calls++;
+    OK(ngx_autocert_keygen.busy == 0 && order->pqc_csr_pool != NULL,
+       "PQ newOrder runs after transfer of the independent task pool");
+    return NGX_OK;
+}
 
 static ngx_int_t
 ngx_autocert_order_finalize_csr(ngx_autocert_order_t *order)
@@ -295,6 +338,8 @@ reset_state(void)
     }
     ngx_memzero(&ngx_autocert_keygen, sizeof(ngx_autocert_keygen));
     csr_calls = 0;
+    new_order_calls = 0;
+    pqc_csr_fail = 0;
     csr_rc = NGX_OK;
     pool_get_result = &fake_pool;
     task_post_result = NGX_OK;
@@ -345,6 +390,7 @@ main(void)
 {
     ngx_autocert_order_t  order;
     ngx_autocert_order_t  other;
+    u_char                identifier[] = "fixture.example.test";
 
     test_cycle.log = &test_log;
 
@@ -762,6 +808,57 @@ main(void)
     ngx_autocert_keygen_abandon(&order);
     OK(ngx_autocert_keygen.order == &order,
        "_abandon() ignores a non-busy slot (no completion is pending)");
+
+    printf("== PQ key and CSR task ownership ==\n");
+    reset_state();
+    ngx_memzero(&order, sizeof(order));
+    order.pqc = 1;
+    order.log = &test_log;
+    order.domain.data = identifier;
+    order.domain.len = sizeof(identifier) - 1;
+    pool_get_result = NULL;
+    OK(ngx_autocert_keygen_post(&order, 0) == NGX_ERROR && csr_calls == 0,
+       "PQ crypto never falls back to the event loop");
+
+    pool_get_result = &fake_pool;
+    OK(ngx_autocert_keygen_post(&order, 0) == NGX_AGAIN,
+       "PQ crypto posts to the thread pool");
+    ngx_memset(identifier, 'x', sizeof(identifier) - 1);
+    ngx_str_set(&order.domain, "order storage replaced");
+    ngx_autocert_keygen_thread(&ngx_autocert_keygen, &test_log);
+    run_completion();
+    OK(new_order_calls == 1 && csr_calls == 0 && finish_calls == 0,
+       "prepared PQ CSR starts newOrder rather than classical finalize");
+    OK(order.pqc_csr.len == sizeof("fixture.example.test") - 1
+       && ngx_memcmp(order.pqc_csr.data, "fixture.example.test",
+                     order.pqc_csr.len) == 0,
+       "worker used a copy of the order identifier");
+    ngx_http_autocert_key_free(order.cert_key);
+    ngx_destroy_pool(order.pqc_csr_pool);
+
+    reset_state();
+    ngx_memzero(&order, sizeof(order));
+    order.pqc = 1;
+    order.log = &test_log;
+    ngx_str_set(&order.domain, "fixture.example.test");
+    OK(ngx_autocert_keygen_post(&order, 0) == NGX_AGAIN,
+       "PQ task posted before provider CSR failure");
+    pqc_csr_fail = 1;
+    ngx_autocert_keygen_thread(&ngx_autocert_keygen, &test_log);
+    run_completion();
+    OK(new_order_calls == 0 && finish_calls == 1 && finish_rc_seen == NGX_ERROR
+       && freed_n == 1 && ngx_autocert_keygen.pqc_pool == NULL,
+       "failed PQ CSR frees task resources without starting an order");
+
+    reset_state();
+    OK(ngx_autocert_keygen_post(&order, 0) == NGX_AGAIN,
+       "PQ task posted before abandonment");
+    ngx_autocert_keygen_abandon(&order);
+    ngx_autocert_keygen_thread(&ngx_autocert_keygen, &test_log);
+    run_completion();
+    OK(new_order_calls == 0 && finish_calls == 0 && freed_n == 1
+       && ngx_autocert_keygen.pqc_pool == NULL,
+       "abandoned PQ task frees its independent resources without resuming");
 
     /* That last case parks a pointer to a main() local in a file-scope struct.
      * Clear it before returning so the slot never outlives the storage it

@@ -114,6 +114,10 @@ struct ngx_autocert_acme_request_s {
 
     /* response outputs (valid when handler rc == NGX_OK) */
     ngx_uint_t                    status;   /* HTTP status code */
+    /* The account layer could not send the one-shot badNonce retry (for
+     * example, its nonce refresh failed), so the original POST was explicitly
+     * rejected and the caller may safely try a new order later. */
+    ngx_uint_t                    bad_nonce_retry_not_sent;
     ngx_str_t                     body_out; /* response body (pool-allocated) */
     ngx_array_t                  *headers;  /* ngx_autocert_acme_header_t,
                                              * response headers in order; query

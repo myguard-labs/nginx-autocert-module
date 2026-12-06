@@ -63,7 +63,9 @@ static ngx_inline int
 ngx_autocert_str_is_ip(const ngx_str_t *name, struct in6_addr *out6)
 {
     in_addr_t        v4;
+#if (NGX_HAVE_INET6)
     struct in6_addr  v6;
+#endif
 
     /* ngx_inet_addr returns INADDR_NONE (0xffffffff) both on parse failure AND
      * for the valid all-ones address 255.255.255.255, so that one literal would
@@ -77,12 +79,14 @@ ngx_autocert_str_is_ip(const ngx_str_t *name, struct in6_addr *out6)
         return AF_INET;
     }
 
+#if (NGX_HAVE_INET6)
     if (ngx_inet6_addr(name->data, name->len, v6.s6_addr) == NGX_OK) {
         if (out6 != NULL) {
             *out6 = v6;
         }
         return AF_INET6;
     }
+#endif
 
     return 0;
 }

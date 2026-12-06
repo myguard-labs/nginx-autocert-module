@@ -252,6 +252,8 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert_runtime_ttl <time>` | http | `7d` | Idle TTL for **runtime-requested** names (the bounded shared registry a consumer module fills — see [Runtime cert requests](#runtime-cert-api-for-other-modules)). A node idle longer than this is evicted, freeing its cap slot and closing its SNI serve gate; its on-disk cert is kept (a re-learned host reuses it). "Idle" means no consumer `ensure()` and no driver activity (issuance outcome / renewal) — a live host is refreshed by both, so only de-labelled hosts age out. `0` disables eviction (learned hosts persist until restart; the 64-name cap can then wedge). Config names are never swept. |
 | `autocert_handshake_load_limit <n>` | http | `64` | Maximum **synchronous certificate loads a worker performs on the TLS handshake path in any one second**, across all names. Serving a cached certificate costs nothing and is not charged; only a name whose cache entry has not been refreshed this second is, and such a refresh is charged **one unit per config-enabled key type** — a dual-key (EC + RSA) deployment therefore spends 2 units per name, so `64` admits 32 name refreshes a second, not 64. Beyond the budget the load is **deferred**: the handshake installs the certificate already cached for that exact name (or, if it has none, lets nginx serve the server's configured/bootstrap certificate, as it does before issuance) and retries on the next handshake in the next second. Another name's certificate is never served and the handshake is never failed. This exists because the per-name once-per-second reload throttle cannot bound a flood of **distinct** SNIs — each is a fresh cache entry and so a fresh open + read + PEM parse on the event loop, with the client choosing how many. The instance-wide ceiling is `worker_processes` × this value loads/second, since each worker enforces its own independent budget. `0` disables the cap (unbounded, pre-1.x behaviour). A worker with more configured names than the budget allows takes `ceil(names / (limit / enabled key types))` seconds to warm its whole cache after start or reload, serving the bootstrap certificate for not-yet-warmed names meanwhile — correct and self-healing, but a real behavior change from the old unbounded default; operators with large name sets may want to raise the limit. Setting the limit *below* the enabled key-type count does not stall: one name still refreshes per second, using that whole second's budget. **Fairness:** a quarter of each second's budget (at least one unit, whenever the limit is 2 or more) is reserved for names a previous second's budget already deferred. In the second a flood starts, its names have never been loaded and so are all first attempts: they can only spend the other three quarters and cannot touch the reserve at all. From the next second onward the flood's own names have themselves been deferred and do compete for the reserve — but only a name this server is configured to serve (directly, by wildcard, or already issued at runtime) ever gets a cache entry, so the set of deferred names is bounded by **your** configured name set and cannot be inflated by however many distinct SNIs a client invents. A deferred name is therefore retried within a small number of seconds, rather than being pushed back for as long as the flood lasts at any size. The guarantee weakens once the deferred set exceeds what one second's budget can refresh: past that point a name that consistently arrives last in each second can still be pushed back, so **size the limit above your configured name count times the number of enabled key types** if you want the strong property. A deferred name that draws on the reserve is not charged twice, and the total per second never exceeds the configured limit. On a worker that is not at its budget the reserve is never reached, so the split has no effect. This retry-only split itself only holds when the limit can fit one whole batch beside the reserve — `limit >= (enabled key types) + reserve`, i.e. `limit >= 3` for a dual EC+RSA deployment (2 key types + 1-unit reserve). Below that threshold a single name's refresh batch does not fit in the general share alone, so it is admitted once per second charged against **both** pools regardless of retry status, and there is no fairness split at that limit. |
 | `autocert_profile <name>` | http | (none) | ACME issuance profile requested in the order (ACME Profiles draft). Let's Encrypt requires `shortlived` to issue an IP-address certificate. Omitted when unset (CA default profile). Restricted to `A-Z a-z 0-9 . _ -`. |
+| `autocert_pqc auto\|off\|require` | http, server | `auto` | Draft policy. |
+| `autocert_pqc_profile <url> <profile> ML-DSA-65` | http | (none) | Lab only. |
 | `autocert_resolver <addr> [addr…]` | http | falls back to core `resolver` | DNS resolver(s) used to reach the CA host. Same `address[:port] valid= ipv6=` syntax as core `resolver`. |
 | `autocert_resolver_timeout <time>` | http | `30s` | Timeout for that DNS resolution. Must be `<= 3600s` — rejected at config load rather than silently capped at runtime. |
 | `autocert_dns_hook_add <path>` | http | (none) | Absolute path to the executable that **publishes** the dns-01 TXT record. Required when challenge is `dns-01`. |
@@ -271,6 +273,33 @@ set an instance-wide default in `http{}` that each `server{}` may override.
   email → emerg (one CA URL = one trust bundle, one EAB, one account).
 - One `server_name` claimed by two vhosts pinned to different CAs → emerg
   (one name = one cert from one CA).
+
+**PQC policy in this draft:**
+
+A server setting overrides the `http` default. `autocert_pqc auto` records
+the effective policy and why the draft leaves nginx TLS settings and
+classical ACME issuance unchanged. `off` disables PQC policy for that server.
+At notice log level, the module reports configuration status per managed
+server and CA group, not the algorithms negotiated by a connection. It does
+not replace explicit TLS groups, switch CA directories, or change
+`autocert_profile` (the classical ACME profile).
+
+For local interoperability testing, `autocert_pqc_profile <directory-url>
+<profile> ML-DSA-65;` in `http` opts one exact HTTPS ACME directory into an
+independent leaf order. Configure it only after verifying that the CA accepts
+that algorithm for the profile, account and identifiers. The profile must
+differ from any explicit `autocert_profile`. The module needs a threaded build,
+a working ML-DSA-65 provider and an advertisement from the authenticated
+directory. It uses nginx's shared `default` thread pool for PQ key and CSR
+generation. It does not fetch the profile description. CA groups shared by
+`auto` and `off` servers, and dynamically requested names, stay classical.
+This draft stops the PQ order after finalize, without downloading or installing
+a PQ certificate. It has no built-in public CA mapping.
+
+`require` fails `nginx -t` for managed servers because this draft cannot enforce
+strict PQC on HTTPS and ACME. It never allows an autocert-managed fallback to
+a classical credential. The directive has no effect on servers with
+`autocert off`, including their static TLS certificates.
 
 ---
 
@@ -697,10 +726,12 @@ To compile the in-tree test directives and run the test suite, configure the bui
 with `AUTOCERT_TEST=1` set in the environment:
 
 ```sh
-AUTOCERT_TEST=1 ./configure --with-compat --with-http_ssl_module \
+AUTOCERT_TEST=1 ./configure --with-compat --with-debug --with-http_ssl_module \
     --add-dynamic-module=/path/to/nginx-autocert-module
 make
 ```
+
+The backoff end-to-end test reads retry deadlines from the debug log.
 
 `AUTOCERT_TEST=1` is consumed at configure time only (it bakes
 `-DNGX_AUTOCERT_TEST=1` into the generated Makefile), so it is set on `./configure`

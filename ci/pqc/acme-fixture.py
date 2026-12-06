@@ -58,9 +58,12 @@ class Authority:
             "database = index\nnew_certs_dir = newcerts\n"
             "serial = serial\nprivate_key = ca.key\ncertificate = ca.pem\n"
             "default_md = default\npolicy = policy\nunique_subject = no\n"
-            "[policy]\ncommonName = supplied\n"
+            "copy_extensions = copy\n"
+            "[policy]\ncommonName = optional\n"
             "[v3_ca]\nbasicConstraints = critical,CA:true\n"
-            "keyUsage = critical,keyCertSign,cRLSign\n",
+            "keyUsage = critical,keyCertSign,cRLSign\n"
+            "[v3_leaf]\nbasicConstraints = critical,CA:false\n"
+            "keyUsage = critical,digitalSignature\n",
             encoding="utf-8",
         )
         openssl("genpkey", "-algorithm", "ML-DSA-65", "-out", self.path / "ca.key")
@@ -99,14 +102,23 @@ class Authority:
     def issue(self, csr):
         csr_file = self.path / "leaf.csr"
         csr_file.write_bytes(csr)
-        description = openssl("req", "-in", csr_file, "-noout", "-text", "-verify")
-        if not has_algorithm(description, b"Public Key Algorithm"):
-            raise ValueError("CSR key must be ML-DSA-65")
+        # Retain the CLI fixture preflight, but accept the DER used by ACME.
+        encoding = "PEM" if csr.startswith(b"-----BEGIN ") else "DER"
+        description = openssl(
+            "req", "-inform", encoding, "-in", csr_file, "-noout", "-text", "-verify"
+        )
+        if not (
+            has_algorithm(description, b"Public Key Algorithm")
+            and has_algorithm(description, b"Signature Algorithm")
+        ):
+            raise ValueError("CSR key and signature must both be ML-DSA-65")
         openssl(
             "ca",
             "-batch",
             "-config",
             self.config,
+            "-inform",
+            encoding,
             "-in",
             csr_file,
             "-out",
@@ -115,6 +127,8 @@ class Authority:
             "20251201000000Z",
             "-enddate",
             "20270101000000Z",
+            "-extensions",
+            "v3_leaf",
             "-notext",
             cwd=self.path,
         )

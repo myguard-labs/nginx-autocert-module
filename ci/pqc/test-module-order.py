@@ -1,0 +1,1140 @@
+"""Exercise the module's actual account JWS, newOrder and finalize on loopback."""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import ExitStack, contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+NAME = "order.example.test"
+OTHER = "other.example.test"
+PQ = "test-mldsa65"
+DESCRIPTION = "data:text/plain,Fixture%20ML-DSA-65"
+CLASSIC = "test-classic"
+BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
+BAD_PROFILE = {"type": "urn:ietf:params:acme:error:invalidProfile"}
+ORDER_NOT_READY = {"type": "urn:ietf:params:acme:error:orderNotReady"}
+MALFORMED = {
+    "bad-percent": "data:,bad%2Q",
+    "short-percent": "data:,short%2",
+    "bad-byte": "https://description.example.test/<raw>",
+    "bad-fragment": "data:,double#one#two",
+    "bad-port": "https://description.example.test:abc/profile",
+    "bad-non-http-port": "ftp://description.example.test:abc/profile",
+    "bad-empty-http": "https:///profile",
+    "bad-userinfo": "https://user@@description.example.test/profile",
+    "bad-ipv6": "https://[2001:db8:::1]/profile",
+}
+
+
+def b64(value):
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def der_int(raw):
+    value = raw.lstrip(b"\0") or b"\0"
+    if value[0] & 128:
+        value = b"\0" + value
+    return bytes((2, len(value))) + value
+
+
+def openssl(*args, data=None):
+    result = subprocess.run(
+        [os.environ.get("PQC_OPENSSL", "openssl"), *map(str, args)],
+        input=data,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    return result.stdout, result.stderr
+
+
+class CA(HTTPServer):
+    timeout = 0.1
+
+    def __init__(self, path, scenario, cert, key, names):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.path = path
+        self.scenario = scenario
+        self.names = names
+        self.cert, self.key = cert, key
+        self.base = f"https://127.0.0.1:{self.server_port}"
+        self.pub = path / "account.der"
+        self.signature = path / "signature.der"
+        self.clock = 0
+        self.nonces = set()
+        self.fresh = set()
+        self.pq_posts = []
+        self.pq_names = []
+        self.hold_started = None
+        self.pq_started = None
+        self.classic_attempts = 0
+        self.reused_nonce = False
+        self.lost_nonce = None
+        self.failed_renonce = False
+        self.created = []
+        self.finalized = []
+        self.downloads = []
+        self.download_at = None
+        self.pq_order_polls = 0
+        self.pq_polls_after_hold = 0
+        self.pq_first_poll_after_hold = None
+        self.pq_first_poll_after_hold_wall = None
+        self.pq_invalid_sent = False
+        self.failures = []
+        self.orders = {}
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        self.socket = context.wrap_socket(
+            self.socket, server_side=True, do_handshake_on_connect=False
+        )
+
+    def get_request(self):
+        client, address = super().get_request()
+        client.settimeout(2)
+        return client, address
+
+    def handle_error(self, _request, _client_address):
+        import sys
+
+        self.failures.append(str(sys.exc_info()[1]))
+
+    def issue(self, index, csr, name, pq):
+        request = self.path / "request.der"
+        request.write_bytes(csr)
+        text, proof = openssl(
+            "req", "-in", request, "-inform", "DER", "-noout", "-text", "-verify"
+        )
+        assert b"self-signature verify OK" in text + proof, (text, proof)
+        assert re.search(
+            rb"^\s*DNS:" + re.escape(name.encode()) + rb"\s*$", text, re.MULTILINE
+        )
+        if pq:
+            assert b"Public Key Algorithm: ML-DSA-65" in text
+            assert b"Signature Algorithm: ML-DSA-65" in text
+        else:
+            assert b"ASN1 OID: secp384r1" in text
+            assert b"Signature Algorithm: ecdsa-with-SHA384" in text
+        leaf, _ = openssl(
+            "x509",
+            "-req",
+            "-in",
+            request,
+            "-inform",
+            "DER",
+            "-CA",
+            self.cert,
+            "-CAkey",
+            self.key,
+            "-set_serial",
+            index + 10,
+            "-days",
+            2,
+            "-copy_extensions",
+            "copy",
+        )
+        return leaf + self.cert.read_bytes()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def reply(self, status, value=None, location=None, fresh=False, retry_after=None):
+        ca = self.server
+        ca.clock += 1
+        nonce = f"loopback-{ca.server_port}-nonce-{ca.clock}"
+        ca.nonces.add(nonce)
+        if fresh:
+            ca.fresh.add(nonce)
+        body = value if isinstance(value, bytes) else json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Replay-Nonce", nonce)
+        if retry_after is not None:
+            self.send_header("Retry-After", str(retry_after))
+        if status >= 400:
+            self.send_header("Content-Type", "application/problem+json")
+        elif not isinstance(value, bytes):
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if location:
+            self.send_header("Location", ca.base + location)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def reply_headers_only(self, status, value, location):
+        ca = self.server
+        ca.clock += 1
+        nonce = f"loopback-{ca.server_port}-nonce-{ca.clock}"
+        ca.nonces.add(nonce)
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Replay-Nonce", nonce)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Location", ca.base + location)
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+
+    def do_GET(self):
+        ca = self.server
+        if self.path == "/nonce":
+            if (
+                ca.scenario == "bad-nonce-refresh-failure"
+                and ca.pq_names
+                and not ca.failed_renonce
+            ):
+                ca.failed_renonce = True
+                self.reply(500, {})
+                return
+            self.reply(204, b"", fresh=True)
+            return
+        assert self.path == "/directory", self.path
+        profiles = {PQ: DESCRIPTION}
+        if ca.scenario == "valid-uri":
+            profiles = {PQ: ca.base + "/description?escaped=%5B#details"}
+        if ca.scenario == "valid-ipv6":
+            profiles = {PQ: "https://[2001:db8::1]/profile"}
+        if ca.scenario == "valid-file-uri":
+            profiles = {PQ: "file:///tmp/ml-dsa-65.txt"}
+        if ca.scenario == "plain-description":
+            profiles = {PQ: "Test ML-DSA-65 X.509"}
+        if ca.scenario in MALFORMED:
+            profiles = {PQ: MALFORMED[ca.scenario]}
+        if ca.scenario == "unknown":
+            profiles = {"another-profile": DESCRIPTION}
+        if ca.scenario == "invalid":
+            profiles = {PQ: {"key_type": "ML-DSA-65"}}
+        if ca.scenario == "empty":
+            profiles = {PQ: ""}
+        value = {
+            "newNonce": ca.base + "/nonce",
+            "newAccount": ca.base + "/account",
+            "newOrder": ca.base + "/new-order",
+        }
+        if ca.scenario != "absent":
+            value["meta"] = {"profiles": profiles}
+        body = json.dumps(value).encode()
+        if ca.scenario == "duplicate":
+            body = body.replace(
+                b'"test-mldsa65":',
+                b'"test-mldsa65": "data:,duplicate", "test-mldsa65":',
+            )
+        if ca.scenario == "oversized":
+            body = body.replace(DESCRIPTION.encode(), b"data:," + b"a" * 2048)
+        self.reply(200, body)
+
+    def signed(self):
+        ca = self.server
+        assert self.headers["Content-Type"] == "application/jose+json"
+        length = int(self.headers["Content-Length"])
+        assert 0 < length < 65536
+        env = json.loads(self.rfile.read(length))
+        assert set(env) == {"protected", "payload", "signature"}
+        meta = json.loads(b64(env["protected"]))
+        assert meta["alg"] == "ES384" and meta["url"] == ca.base + self.path
+        ca.reused_nonce = meta["nonce"] not in ca.nonces
+        assert not ca.reused_nonce or (
+            ca.scenario == "lost-new-order-response" and meta["nonce"] == ca.lost_nonce
+        ), "nonce must be issued and single use"
+        if not ca.reused_nonce:
+            ca.nonces.remove(meta["nonce"])
+        if self.path == "/account":
+            assert set(meta) == {"jwk", "alg", "nonce", "url"}
+            assert not ca.pub.exists(), "one account per directory"
+            jwk = meta["jwk"]
+            assert set(jwk) == {"kty", "crv", "x", "y"}
+            assert (jwk["kty"], jwk["crv"]) == ("EC", "P-384")
+            point = b64(jwk["x"]) + b64(jwk["y"])
+            assert len(point) == 96
+            # DER SubjectPublicKeyInfo header for a P-384 uncompressed point.
+            ca.pub.write_bytes(
+                bytes.fromhex("3076301006072a8648ce3d020106052b8104002203620004")
+                + point
+            )
+        else:
+            assert set(meta) == {"kid", "alg", "nonce", "url"}
+            assert meta["kid"] == ca.base + "/account-id"
+        signature = b64(env["signature"])
+        assert len(signature) == 96
+        integers = der_int(signature[:48]) + der_int(signature[48:])
+        ca.signature.write_bytes(bytes((48, len(integers))) + integers)
+        openssl(
+            "dgst",
+            "-sha384",
+            "-keyform",
+            "DER",
+            "-verify",
+            ca.pub,
+            "-signature",
+            ca.signature,
+            data=f"{env['protected']}.{env['payload']}".encode(),
+        )
+        return b64(env["payload"]), meta["nonce"]
+
+    def do_POST(self):
+        ca = self.server
+        payload, nonce = self.signed()
+        data = json.loads(payload) if payload else None
+        if self.path == "/account":
+            assert data["termsOfServiceAgreed"] is True
+            self.reply(201, {}, location="/account-id")
+            return
+        if self.path == "/new-order":
+            identifiers = data["identifiers"]
+            name = identifiers[0]["value"]
+            assert name in ca.names
+            expected = {"identifiers": [{"type": "dns", "value": name}]}
+            profile = data.get("profile")
+            if profile == PQ:
+                expected["profile"] = PQ
+                assert data == expected
+                ca.pq_posts.append((payload, nonce))
+                ca.pq_names.append(name)
+                attempt = ca.pq_names.count(name)
+                if ca.scenario == "bad-nonce-refresh-failure" and attempt == 2:
+                    assert ca.failed_renonce, (
+                        "PQ retry preceded the failed nonce refresh"
+                    )
+                if (
+                    ca.scenario in {"bad-nonce", "bad-nonce-refresh-failure"}
+                    and attempt == 1
+                ):
+                    ca.fresh.clear()
+                    self.reply(400, BAD_NONCE, fresh=True)
+                    return
+                if ca.scenario == "bad-nonce":
+                    check_nonce_retry(ca.pq_posts[0], ca.pq_posts[-1], ca.fresh)
+                if ca.scenario == "lost-new-order-response" and ca.reused_nonce:
+                    ca.fresh.clear()
+                    self.reply(400, BAD_NONCE, fresh=True)
+                    return
+                if ca.scenario == "rejected":
+                    self.reply(400, BAD_PROFILE)
+                    return
+                if ca.scenario == "ambiguous-type" and attempt == 1:
+                    self.reply(
+                        400,
+                        b'{"type":"urn:ietf:params:acme:error:invalidProfile",'
+                        b'"type":"urn:ietf:params:acme:error:serverInternal"}',
+                    )
+                    return
+                if ca.scenario == "crossed-hold":
+                    if name == NAME and attempt == 2:
+                        self.reply(429, {}, retry_after=5)
+                        return
+                    if attempt == 1:
+                        self.reply(400, {})
+                        return
+                    if name == OTHER:
+                        assert ca.pq_names == [NAME, OTHER, NAME, OTHER], ca.pq_names
+                        # The second sweep's CA hold kept OTHER out until its
+                        # own first backoff elapsed. NAME is still backing off
+                        # when OTHER starts this order. Hold the serial slot
+                        # beyond that deadline before we let the sweep rearm.
+                        time.sleep(6)
+                if ca.scenario == "preallocation-hold":
+                    ca.pq_started = time.monotonic()
+                if ca.scenario == "retry-after-max":
+                    ca.pq_started = time.monotonic()
+                if ca.scenario in {
+                    "classical-crossed-hold",
+                    "alpn-crossed-hold",
+                    "alpn-crossed-error",
+                    "pq-resume-ca-hold",
+                }:
+                    ca.pq_started = time.monotonic()
+            elif ca.scenario != "baseline":
+                expected["profile"] = CLASSIC
+                ca.classic_attempts += 1
+                if (
+                    ca.scenario
+                    in {
+                        "classical-crossed-hold",
+                        "alpn-crossed-hold",
+                        "alpn-crossed-error",
+                        "pq-resume-ca-hold",
+                    }
+                    and ca.classic_attempts == 1
+                ):
+                    ca.hold_started = time.monotonic()
+                    self.reply(500, {})
+                    return
+                if ca.scenario == "pq-resume-ca-hold" and ca.classic_attempts == 2:
+                    ca.hold_started = time.monotonic()
+                    self.reply(429, {}, retry_after=12)
+                    return
+                if (
+                    ca.scenario in {"alpn-crossed-hold", "alpn-crossed-error"}
+                    and ca.classic_attempts == 2
+                ):
+                    assert PQ in ca.finalized or ca.pq_invalid_sent, (
+                        "classical order started during live PQ ALPN challenge"
+                    )
+            assert data == expected, data
+            index = len(ca.created)
+            ca.created.append(profile)
+            ca.orders[index] = {
+                "profile": profile,
+                "name": name,
+                "approved": False,
+                "leaf": None,
+                "finalize_attempts": 0,
+                "polls": 0,
+            }
+            if (
+                ca.scenario == "gateway-after-new-order"
+                and profile == PQ
+                and ca.pq_names.count(name) == 1
+            ):
+                self.reply(502, {})
+                return
+            if (
+                ca.scenario == "lost-new-order-response"
+                and profile == PQ
+                and ca.pq_names.count(name) == 1
+            ):
+                ca.lost_nonce = nonce
+                self.reply_headers_only(
+                    201,
+                    {
+                        "status": "pending",
+                        "profile": profile,
+                        "authorizations": [ca.base + f"/authz/{index}"],
+                        "finalize": ca.base + f"/finalize/{index}",
+                    },
+                    f"/order/{index}",
+                )
+                return
+            returned = (
+                CLASSIC if profile == PQ and ca.scenario == "mismatch" else profile
+            )
+            self.reply(
+                201,
+                {
+                    "status": "pending",
+                    "profile": returned,
+                    "authorizations": [ca.base + f"/authz/{index}"],
+                    "finalize": ca.base + f"/finalize/{index}",
+                },
+                location=f"/order/{index}",
+            )
+            return
+        action, raw = self.path[1:].split("/")
+        index = int(raw)
+        order = ca.orders[index]
+        if action == "authz":
+            assert payload == b""
+            pending_pq_alpn = (
+                ca.scenario in {"alpn-crossed-hold", "alpn-crossed-error"}
+                and order["profile"] == PQ
+                and time.monotonic() - ca.pq_started < 8
+            )
+            invalid_pq_alpn = (
+                ca.scenario == "alpn-crossed-error"
+                and order["profile"] == PQ
+                and order["approved"]
+                and not pending_pq_alpn
+            )
+            if invalid_pq_alpn:
+                ca.pq_invalid_sent = True
+            self.reply(
+                200,
+                {
+                    "identifier": {"type": "dns", "value": order["name"]},
+                    "status": (
+                        "invalid"
+                        if invalid_pq_alpn
+                        else "valid"
+                        if order["approved"] and not pending_pq_alpn
+                        else "pending"
+                    ),
+                    "challenges": [
+                        {
+                            "type": (
+                                "tls-alpn-01"
+                                if ca.scenario
+                                in {"alpn-crossed-hold", "alpn-crossed-error"}
+                                else "http-01"
+                            ),
+                            "url": ca.base + f"/challenge/{index}",
+                            "token": f"token-{index}",
+                        }
+                    ],
+                },
+            )
+        elif action == "challenge":
+            assert data == {}
+            order["approved"] = True
+            self.reply(200, {"status": "valid"})
+        elif action == "finalize":
+            assert order["approved"] and set(data) == {"csr"}
+            order["finalize_attempts"] += 1
+            if (
+                ca.scenario
+                in {
+                    "order-not-ready",
+                    "ambiguous-poll-status",
+                    "classical-crossed-hold",
+                    "pq-resume-ca-hold",
+                    "pq-poll-exhausted",
+                }
+                and order["profile"] == PQ
+                and order["finalize_attempts"] == 1
+            ):
+                self.reply(403, ORDER_NOT_READY)
+                return
+            assert order["leaf"] is None, "finalize must not be repeated"
+            pq = order["profile"] == PQ
+            order["leaf"] = ca.issue(index, b64(data["csr"]), order["name"], pq)
+            ca.finalized.append(order["profile"])
+            self.reply(
+                200,
+                {
+                    "status": "processing"
+                    if (
+                        ca.scenario in {"preallocation-hold", "retry-after-max"}
+                        and not pq
+                    )
+                    or (ca.scenario == "pq-processing" and pq)
+                    else "valid",
+                    "profile": order["profile"],
+                    "certificate": ca.base + f"/cert/{index}",
+                },
+            )
+        elif action == "order":
+            assert payload == b""
+            if order["profile"] == PQ:
+                ca.pq_order_polls += 1
+                if ca.scenario == "pq-resume-ca-hold" and ca.classic_attempts >= 2:
+                    ca.pq_polls_after_hold += 1
+                    if ca.pq_first_poll_after_hold is None:
+                        ca.pq_first_poll_after_hold = time.monotonic()
+                        ca.pq_first_poll_after_hold_wall = time.time()
+            assert not (ca.scenario == "pq-processing" and order["profile"] == PQ), (
+                "accepted PQ finalize must not poll the order"
+            )
+            if ca.scenario == "classical-long-hold" and order["profile"] != PQ:
+                ca.hold_started = time.monotonic()
+                self.reply(429, {}, retry_after=3600)
+                return
+            if (
+                ca.scenario
+                in {
+                    "order-not-ready",
+                    "ambiguous-poll-status",
+                    "classical-crossed-hold",
+                    "pq-resume-ca-hold",
+                    "pq-poll-exhausted",
+                }
+                and order["profile"] == PQ
+                and order["leaf"] is None
+            ):
+                if ca.scenario == "pq-poll-exhausted":
+                    order["polls"] += 1
+                    if order["polls"] == 180:
+                        ca.hold_started = time.monotonic()
+                        self.reply(429, {}, retry_after=3600)
+                    else:
+                        self.reply(200, {"status": "pending", "profile": PQ})
+                    return
+                if ca.scenario == "ambiguous-poll-status":
+                    self.reply(
+                        200,
+                        b'{"status":"ready","status":"invalid",'
+                        b'"profile":"test-mldsa65"}',
+                    )
+                    return
+                if (
+                    ca.scenario
+                    in {
+                        "classical-crossed-hold",
+                        "pq-resume-ca-hold",
+                    }
+                    and time.monotonic() - ca.pq_started < 6
+                ):
+                    self.reply(200, {"status": "pending", "profile": PQ})
+                    return
+                self.reply(200, {"status": "ready", "profile": PQ})
+                return
+            assert order["leaf"] is not None
+            if ca.scenario == "preallocation-hold" and ca.hold_started is None:
+                # A classical order survives one transient poll failure. This
+                # leaves a CA hold without either a classical backoff or a PQ
+                # attempt array to incidentally force a timely next sweep.
+                ca.hold_started = time.monotonic()
+                self.reply(429, {}, retry_after=10)
+                return
+            if ca.scenario == "retry-after-max" and order["profile"] != PQ:
+                order["polls"] += 1
+                if order["polls"] == 1:
+                    ca.hold_started = time.monotonic()
+                    self.reply(429, {}, retry_after=5)
+                    return
+                if order["polls"] == 2:
+                    assert time.monotonic() - ca.hold_started >= 4, (
+                        "order resource was polled before Retry-After elapsed"
+                    )
+                    self.reply(429, {}, retry_after=1)
+                    return
+            self.reply(
+                200, {"status": "valid", "certificate": ca.base + f"/cert/{index}"}
+            )
+        else:
+            assert action == "cert" and payload == b"" and order["profile"] != PQ
+            ca.downloads.append(order["profile"])
+            ca.download_at = time.monotonic()
+            if ca.scenario == "classical-download-hold":
+                ca.hold_started = ca.download_at
+                self.reply(429, {}, retry_after=3600)
+                return
+            self.reply(200, order["leaf"])
+
+
+def check_nonce_retry(first, retry, fresh):
+    assert retry[1] in fresh and retry[1] != first[1], "retry needs a fresh nonce"
+    assert retry[0] == first[0], "badNonce retry changed the signed payload"
+
+
+@contextmanager
+def running_ca(path, scenario, cert, key, names):
+    stopping = threading.Event()
+    with CA(path, scenario, cert, key, names) as ca:
+
+        def serve():
+            while not stopping.is_set():
+                ca.handle_request()
+
+        server = threading.Thread(target=serve, daemon=True)
+        server.start()
+        try:
+            yield ca
+        finally:
+            stopping.set()
+            server.join(timeout=10)
+            assert not server.is_alive(), "loopback CA did not stop"
+
+
+def stop_nginx(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def wait_for(predicate, proc, ca, log, explanation, timeout=14):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        assert proc.poll() is None, f"nginx exited: {log.read_text()[-2500:]}"
+        assert not ca.failures, ca.failures
+        if predicate():
+            return
+        time.sleep(0.05)
+    events = [line for line in log.read_text().splitlines() if "autocert:" in line]
+    raise AssertionError(f"{explanation}: {events[-14:]}")
+
+
+def run_case(nginx, root, cert, key, scenario):
+    path = root / scenario
+    path.mkdir()
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    log = path / "error.log"
+    log.touch()
+    with ExitStack() as cleanup:
+        names = (
+            (NAME, OTHER) if scenario in {"crossed-hold", "mixed-policy"} else (NAME,)
+        )
+        ca = cleanup.enter_context(running_ca(path, scenario, cert, key, names))
+        other = None
+        if scenario in {
+            "preallocation-hold",
+            "classical-long-hold",
+            "classical-download-hold",
+        }:
+            other_path = path / "unmapped-ca"
+            other_path.mkdir()
+            other = cleanup.enter_context(
+                running_ca(other_path, "unmapped", cert, key, (OTHER,))
+            )
+        exercise_case(nginx, path, cert, log, ca, other, cleanup)
+
+
+def exercise_case(nginx, path, cert, log, ca, other, cleanup):
+    scenario = ca.scenario
+    classic = None if scenario == "baseline" else CLASSIC
+    selected_directory = (
+        "/different-directory" if scenario == "other-ca" else "/directory"
+    )
+    config_profile = f"autocert_profile {classic};" if classic else ""
+    challenge = (
+        "autocert_challenge tls-alpn-01;"
+        if scenario in {"alpn-crossed-hold", "alpn-crossed-error"}
+        else ""
+    )
+    pqc_directory = (
+        "https:///directory"
+        if scenario == "invalid-config-directory"
+        else f"{ca.base}{selected_directory}"
+    )
+    mapping = f"autocert_pqc_profile {pqc_directory} {PQ} ML-DSA-65;" if classic else ""
+    mode = (
+        "autocert_pqc off;"
+        if scenario in {"off", "classical-long-hold", "classical-download-hold"}
+        else ""
+    )
+    # Hold regressions must wake on the PQ deadline, not the short test TTL.
+    ttl = (
+        "0"
+        if scenario
+        in {
+            "preallocation-hold",
+            "crossed-hold",
+            "retry-after-max",
+            "classical-crossed-hold",
+        }
+        else "1s"
+    )
+    listener = f"unix:{path}/nginx.sock"
+    config = path / "nginx.conf"
+    other_server = (
+        f"""
+    server {{ listen {listener} ssl;
+        server_name {OTHER}; autocert on;
+        autocert_ca {other.base}/directory;
+        autocert_ca_trusted_certificate {cert};
+        autocert_ca_issuance_certificate {cert};
+    }}
+"""
+        if other
+        else ""
+    )
+    shared_server = (
+        f"""
+    server {{ listen {listener} ssl;
+        server_name {OTHER}; autocert on; autocert_pqc off;
+    }}
+"""
+        if scenario == "mixed-policy"
+        else ""
+    )
+    primary_names = NAME if scenario == "mixed-policy" else " ".join(ca.names)
+    config.write_text(
+        f"""
+daemon off;
+master_process off;
+pid {path}/nginx.pid;
+error_log {log} debug;
+events {{ worker_connections 64; }}
+http {{
+    autocert_ca {ca.base}/directory;
+    autocert_ca_trusted_certificate {cert};
+    autocert_ca_issuance_certificate {cert};
+    autocert_store_path {path}/store;
+    autocert_renew_before 1h;
+    autocert_runtime_ttl {ttl};
+    {config_profile}
+    {challenge}
+    {mapping}
+    server {{ listen {listener} ssl;
+        server_name {primary_names}; autocert on; {mode}
+    }}
+    {shared_server}
+    {other_server}
+}}
+""",
+        encoding="ascii",
+    )
+    nginx_args = [nginx, "-p", str(path), "-c", str(config), "-e", str(log)]
+    if scenario == "invalid-config-directory":
+        checked = subprocess.run(
+            [*nginx_args, "-t"], capture_output=True, timeout=10, check=False
+        )
+        notes = checked.stderr.decode() + log.read_text()
+        assert checked.returncode != 0, "hostless PQ directory passed nginx -t"
+        assert "requires an exact HTTPS directory URL" in notes, notes
+        print("PASS invalid-config-directory: hostless PQ directory rejected")
+        return
+    if scenario == "unavailable":
+        checked = subprocess.run(
+            [*nginx_args, "-t"], capture_output=True, timeout=10, check=True
+        )
+        notes = checked.stderr.decode() + log.read_text()
+        assert "acme=classic(backend-algorithms-unavailable)" in notes, notes
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    if scenario in {"classical-long-hold", "classical-download-hold"}:
+        wait_for(
+            lambda: ca.hold_started is not None,
+            proc,
+            ca,
+            log,
+            "classical CA did not enter its long poll hold",
+        )
+        wait_for(
+            lambda: other.downloads == [CLASSIC],
+            proc,
+            ca,
+            log,
+            "other CA renewal remained blocked by the long poll hold",
+            timeout=8,
+        )
+        assert not other.failures, other.failures
+        assert other.download_at is not None
+        assert other.download_at > ca.hold_started
+        wait_for(
+            (path / "store" / OTHER / "fullchain.pem").is_file,
+            proc,
+            ca,
+            log,
+            "other CA downloaded but did not publish its certificate",
+        )
+        assert ca.created == ca.finalized == [CLASSIC]
+        assert ca.downloads == (
+            [CLASSIC] if scenario == "classical-download-hold" else []
+        )
+        assert "deferring classical retry" in log.read_text()
+        print(f"PASS {scenario}: other CA renewed during a 3600s hold")
+        return
+    if scenario == "pq-resume-ca-hold":
+        wait_for(
+            lambda: ca.classic_attempts == 2,
+            proc,
+            ca,
+            log,
+            "classical retry did not record the CA-wide hold",
+            timeout=15,
+        )
+        assert ca.pq_order_polls > 0, "PQ order never reached its pause timer"
+        wait_for(
+            lambda: log.read_text().count(f'ACME order failed for "{NAME}"') >= 2,
+            proc,
+            ca,
+            log,
+            "classical 429 was not completed into a CA-wide hold",
+        )
+        time.sleep(3)
+        assert ca.pq_polls_after_hold == 0, (
+            "paused PQ order contacted the CA during its hold"
+        )
+        wait_for(
+            lambda: "ML-DSA-65 order finalized (not published)" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "parked PQ order did not resume after the CA hold",
+            timeout=20,
+        )
+        assert ca.pq_polls_after_hold > 0
+        deadlines = [
+            int(match.group(1))
+            for match in re.finditer(
+                r"Retry-After holds name index \d+ until (\d+)", log.read_text()
+            )
+        ]
+        assert deadlines, "classical hold deadline was not recorded"
+        assert ca.pq_first_poll_after_hold_wall >= max(deadlines), (
+            "PQ order resumed before the effective CA deadline"
+        )
+        assert ca.pq_names == [NAME], ca.pq_names
+        assert ca.finalized == [PQ], ca.finalized
+        assert not ca.failures, ca.failures
+        print("PASS pq-resume-ca-hold: PQ resumed only after the CA hold")
+        return
+    names = (*ca.names, *other.names) if other else ca.names
+    hashes = {}
+    for name in names:
+        chain = path / "store" / name / "fullchain.pem"
+        wait_for(
+            chain.is_file,
+            proc,
+            ca,
+            log,
+            f"{name} was not published",
+            timeout=30 if scenario == "classical-crossed-hold" else 14,
+        )
+        hashes[chain] = hashlib.sha256(chain.read_bytes()).digest()
+        text, _ = openssl("x509", "-in", chain, "-text", "-noout")
+        assert b"ASN1 OID: secp384r1" in text
+    if scenario == "pq-poll-exhausted":
+        wait_for(
+            lambda: ca.hold_started is not None,
+            proc,
+            ca,
+            log,
+            "PQ order did not exhaust its poll budget",
+            timeout=200,
+        )
+        wait_for(
+            lambda: "ML-DSA-65 order failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "exhausted PQ order remained parked through Retry-After",
+            timeout=5,
+        )
+        assert ca.orders[1]["polls"] == 180, ca.orders[1]["polls"]
+        assert ca.pq_names == [NAME], ca.pq_names
+        print("PASS pq-poll-exhausted: final 429 released the paused order")
+        return
+    if scenario == "alpn-crossed-error":
+        assert ca.pq_invalid_sent, "PQ authorization did not fail"
+        assert "ML-DSA-65 order failed" in log.read_text()
+        assert ca.created == [PQ, CLASSIC], ca.created
+        assert ca.finalized == ca.downloads == [CLASSIC]
+        assert ca.classic_attempts == 2, ca.classic_attempts
+        assert len(ca.pq_posts) == 1, ca.pq_posts
+        assert not ca.failures, ca.failures
+        print("PASS alpn-crossed-error: classical retry followed PQ cleanup")
+        return
+    if scenario in {
+        "absent",
+        "duplicate",
+        "empty",
+        "invalid",
+        "unknown",
+    }:
+        wait_for(
+            lambda: ca.pq_posts or "ML-DSA-65 order not eligible" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "profile was not screened before order submission",
+        )
+        assert not ca.pq_posts, f"{scenario} advertisement caused a PQ POST"
+
+    pq_expected = {
+        "bad-nonce": 1,
+        "bad-nonce-refresh-failure": 1,
+        "plain-description": 1,
+        "valid-uri": 1,
+        "valid-ipv6": 1,
+        "valid-file-uri": 1,
+        "ambiguous-type": 1,
+        "preallocation-hold": 1,
+        "crossed-hold": 2,
+        "retry-after-max": 1,
+        "order-not-ready": 1,
+        "pq-processing": 1,
+        "classical-crossed-hold": 1,
+        "alpn-crossed-hold": 1,
+    }.get(scenario, 0)
+    if scenario in {*MALFORMED, "oversized"}:
+        pq_expected = 1
+    if pq_expected:
+        wait_for(
+            lambda: log.read_text().count("finalized (not published)") == pq_expected,
+            proc,
+            ca,
+            log,
+            f"{scenario}: expected signed ML-DSA-65 finalizes",
+            timeout=30
+            if scenario in {"crossed-hold", "classical-crossed-hold"}
+            else 14,
+        )
+    if scenario == "ambiguous-poll-status":
+        wait_for(
+            lambda: "ML-DSA-65 order failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "ambiguous poll status did not fail the PQ order",
+        )
+    completed = "scheduler sweep completed"
+    if scenario == "crossed-hold":
+        notes = log.read_text()
+        assert f'ML-DSA-65 name "{NAME}" held by backoff' in notes
+        assert "retry eligibility elapsed during sweep" in notes
+        assert ca.pq_names == [NAME, OTHER, NAME, OTHER, NAME], ca.pq_names
+        sweeps = 4
+    elif other:
+        assert not other.failures, other.failures
+        assert other.finalized == other.created == other.downloads == [CLASSIC]
+        assert not other.pq_posts
+        assert ca.pq_started - ca.hold_started >= 9, "mapped CA acted during its hold"
+        sweeps = 2
+    elif scenario == "retry-after-max":
+        assert ca.pq_started - ca.hold_started >= 4, (
+            "shorter Retry-After replaced the longer hold"
+        )
+        sweeps = 2
+    elif scenario == "classical-crossed-hold":
+        assert ca.pq_started - ca.hold_started < 5
+        sweeps = 2
+    else:
+        sweeps = (
+            3
+            if scenario
+            in {
+                "ambiguous-type",
+                "gateway-after-new-order",
+                "lost-new-order-response",
+            }
+            else 2
+        )
+    wait_for(
+        lambda: log.read_text().count(completed) >= sweeps,
+        proc,
+        ca,
+        log,
+        "scheduler did not complete and rearm the expected sweeps",
+    )
+    classics = [classic] * len(ca.names)
+    if scenario == "classical-crossed-hold":
+        assert ca.finalized == [CLASSIC, PQ], ca.finalized
+        assert ca.downloads == [CLASSIC], ca.downloads
+        assert ca.created == [PQ, CLASSIC], ca.created
+    elif scenario == "alpn-crossed-hold":
+        assert ca.finalized == [PQ, CLASSIC], ca.finalized
+        assert ca.downloads == [CLASSIC], ca.downloads
+        assert ca.created == [PQ, CLASSIC], ca.created
+        assert ca.classic_attempts == 2, ca.classic_attempts
+    else:
+        assert ca.finalized == [*classics, *([PQ] * pq_expected)], ca.finalized
+        assert ca.downloads == classics, ca.downloads
+        assert ca.created == [
+            *classics,
+            *(
+                [PQ]
+                * (
+                    1
+                    if scenario
+                    in {
+                        "mismatch",
+                        "ambiguous-poll-status",
+                        "gateway-after-new-order",
+                        "lost-new-order-response",
+                    }
+                    else pq_expected
+                )
+            ),
+        ], ca.created
+    count = {
+        "bad-nonce": 2,
+        "bad-nonce-refresh-failure": 2,
+        "mismatch": 1,
+        "rejected": 1,
+        "ambiguous-type": 2,
+        "valid-uri": 1,
+        "valid-ipv6": 1,
+        "valid-file-uri": 1,
+        "plain-description": 1,
+        "preallocation-hold": 1,
+        "crossed-hold": 5,
+        "retry-after-max": 1,
+        "order-not-ready": 1,
+        "ambiguous-poll-status": 1,
+        "gateway-after-new-order": 1,
+        "lost-new-order-response": 1,
+        "pq-processing": 1,
+        "classical-crossed-hold": 1,
+        "alpn-crossed-hold": 1,
+    }.get(scenario, 0)
+    if scenario in {*MALFORMED, "oversized"}:
+        count = 1
+    assert len(ca.pq_posts) == count, (scenario, len(ca.pq_posts))
+    if scenario == "mixed-policy":
+        assert ca.pq_names == [], ca.pq_names
+    assert all(
+        value == hashlib.sha256(chain.read_bytes()).digest()
+        for chain, value in hashes.items()
+    )
+    print(
+        f"PASS {scenario}: classical P-384 published once per name, PQ POSTs={count}",
+        flush=True,
+    )
+
+
+def main():
+    if not __debug__:
+        raise SystemExit("fixture requires assertions")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("nginx", type=lambda arg: str(Path(arg).resolve()))
+    parser.add_argument("scenarios", nargs="*")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(
+        prefix="pqc-module-order-", dir=os.environ.get("PQC_TMPDIR")
+    ) as temp:
+        root = Path(temp)
+        cert, key = root / "ca.pem", root / "ca.key"
+        openssl(
+            "req",
+            "-new",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-days",
+            2,
+            "-subj",
+            "/CN=Loopback CA",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,digitalSignature,keyCertSign,cRLSign",
+            "-keyout",
+            key,
+            "-out",
+            cert,
+        )
+        for scenario in args.scenarios or (
+            "baseline",
+            "bad-nonce",
+            "bad-nonce-refresh-failure",
+            "plain-description",
+            "valid-uri",
+            "valid-ipv6",
+            "valid-file-uri",
+            "invalid-config-directory",
+            "absent",
+            "empty",
+            "unknown",
+            "invalid",
+            "duplicate",
+            "oversized",
+            *MALFORMED,
+            "other-ca",
+            "off",
+            "mismatch",
+            "rejected",
+            "ambiguous-type",
+            "preallocation-hold",
+            "crossed-hold",
+            "retry-after-max",
+            "order-not-ready",
+            "ambiguous-poll-status",
+            "gateway-after-new-order",
+            "lost-new-order-response",
+            "pq-processing",
+            "classical-crossed-hold",
+            "alpn-crossed-hold",
+            "alpn-crossed-error",
+            "pq-resume-ca-hold",
+            "classical-long-hold",
+            "classical-download-hold",
+            "pq-poll-exhausted",
+            "mixed-policy",
+        ):
+            run_case(args.nginx, root, cert, key, scenario)
+
+
+if __name__ == "__main__":
+    main()

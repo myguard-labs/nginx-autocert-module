@@ -35,6 +35,7 @@
 #include "ngx_autocert_driver.h"
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_account.h" /* ngx_autocert_account_json_safe */
+#include "ngx_autocert_tls_caps.h"
 #include "ngx_autocert_timeconv.h" /* NGX_AUTOCERT_TIMECONV_CAP_SEC */
 
 
@@ -93,6 +94,8 @@ static char *ngx_http_autocert_uint_slot(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_challenge(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+static char *ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
 static char *ngx_http_autocert_resolver(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_wildcard(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -106,6 +109,13 @@ static ngx_int_t ngx_http_autocert_add_name(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf, ngx_autocert_ca_conf_t *cac,
     ngx_http_autocert_srv_conf_t *ascf, ngx_str_t name);
 
+static ngx_conf_enum_t ngx_http_autocert_pqc_modes[] = {
+    { ngx_string("auto"), NGX_AUTOCERT_PQC_AUTO },
+    { ngx_string("off"), NGX_AUTOCERT_PQC_OFF },
+    { ngx_string("require"), NGX_AUTOCERT_PQC_REQUIRE },
+    { ngx_null_string, 0 }
+};
+
 static ngx_command_t ngx_http_autocert_commands[] = {
 
     /*
@@ -117,6 +127,12 @@ static ngx_command_t ngx_http_autocert_commands[] = {
     { ngx_string( "autocert" ),
       NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
       ngx_http_autocert, NGX_HTTP_SRV_CONF_OFFSET, 0, NULL },
+
+    { ngx_string( "autocert_pqc" ),
+      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
+      ngx_conf_set_enum_slot, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof( ngx_http_autocert_srv_conf_t, pqc_mode ),
+      ngx_http_autocert_pqc_modes },
 
     /* ACME account contact email (was the optional 2nd arg of `autocert on`;
      * split out for clarity so `autocert on|off` is a plain switch). MAIN+SRV,
@@ -199,6 +215,10 @@ static ngx_command_t ngx_http_autocert_commands[] = {
     { ngx_string( "autocert_profile" ), NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
       ngx_conf_set_str_slot, NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, profile ), NULL },
+
+    { ngx_string( "autocert_pqc_profile" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE3, ngx_http_autocert_pqc_profile,
+      NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
 
     /* M4b: outbound ACME client transport knobs (http{}-global). */
 
@@ -395,11 +415,12 @@ ngx_module_t ngx_http_autocert_module = {
 
 /*
  * Compare with the running SSL module's directive table before parsing any
- * autocert directive: those can seed certificate arrays in its srv_conf.
+ * autocert directive: we seed certificate arrays and inspect group settings
+ * in its srv_conf.
  * Package builds may pin NGX_MODULE_SIGNATURE even when ngx_ssl_t grows, so
  * the loader signature alone does not protect these embedded field offsets.
  * Pointer plausibility cannot detect drift onto another valid pointer.
- * This checks the certificate-array layout, not arbitrary core ABI changes;
+ * This checks the directive-backed fields, not arbitrary core ABI changes;
  * modules must still be built against the binary's exact source tree.
  */
 static ngx_int_t
@@ -430,6 +451,20 @@ ngx_http_autocert_preconfig(ngx_conf_t *cf)
             offset = offsetof(ngx_http_ssl_srv_conf_t, certificate_keys);
             field = 2;
 
+        } else if (cmd->name.len == sizeof("ssl_ecdh_curve") - 1
+                   && ngx_strncmp(cmd->name.data, "ssl_ecdh_curve",
+                                  sizeof("ssl_ecdh_curve") - 1) == 0)
+        {
+            offset = offsetof(ngx_http_ssl_srv_conf_t, ecdh_curve);
+            field = 4;
+
+        } else if (cmd->name.len == sizeof("ssl_conf_command") - 1
+                   && ngx_strncmp(cmd->name.data, "ssl_conf_command",
+                                  sizeof("ssl_conf_command") - 1) == 0)
+        {
+            offset = offsetof(ngx_http_ssl_srv_conf_t, conf_commands);
+            field = 8;
+
         } else {
             continue;
         }
@@ -443,7 +478,7 @@ ngx_http_autocert_preconfig(ngx_conf_t *cf)
         found |= field;
     }
 
-    if (found == 3) {
+    if (found == 15) {
         return NGX_OK;
     }
 
@@ -581,6 +616,17 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
                 return NGX_CONF_ERROR;
             }
         }
+    }
+
+    if (amcf->pqc_profile.len != 0
+        && amcf->profile.len == amcf->pqc_profile.len
+        && ngx_memcmp(amcf->profile.data, amcf->pqc_profile.data,
+                      amcf->profile.len) == 0)
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "autocert_pqc_profile must differ from "
+                           "autocert_profile");
+        return NGX_CONF_ERROR;
     }
 
     if (amcf->key_types == NGX_CONF_UNSET_PTR) {
@@ -758,6 +804,7 @@ ngx_http_autocert_create_srv_conf(ngx_conf_t *cf)
 
     /* ascf->email is zeroed by pcalloc */
     ascf->enable = NGX_CONF_UNSET;
+    ascf->pqc_mode = NGX_CONF_UNSET_UINT;
 
     /* M1 prep: per-server CA knobs unset until M4 wires SRV-scope directives +
      * merge. ca_conf str fields are zeroed by pcalloc (= unset); only the flag
@@ -781,6 +828,8 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
     /* A server{} setting overrides the http{} global; otherwise inherit. */
     ngx_conf_merge_value(conf->enable, prev->enable, 0);
     ngx_conf_merge_str_value(conf->email, prev->email, "");
+    ngx_conf_merge_uint_value(conf->pqc_mode, prev->pqc_mode,
+                              NGX_AUTOCERT_PQC_AUTO);
 
     /*
      * M4 CA-config inheritance. The CA selector is the pair {autocert_ca,
@@ -931,6 +980,287 @@ ngx_http_autocert_effective_ca(ngx_http_autocert_main_conf_t *amcf,
     (void) amcf;
     return &ascf->ca_conf;
 }
+
+
+static const char *
+ngx_http_autocert_pqc_reason(ngx_autocert_pqc_status_e status)
+{
+    static const char *const  reasons[] = {
+        "disabled",
+        "no-tls-context",
+        "operator-groups",
+        "tls13-disabled",
+        "backend-algorithms-unavailable",
+        "backend-mtc-unavailable",
+        "custom-ca-unqualified",
+        "classic-profile",
+        "not-implemented",
+        "pq-order-configured"
+    };
+
+    return reasons[status];
+}
+
+
+static char *
+ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_autocert_main_conf_t  *amcf = conf;
+    ngx_str_t                    *value = cf->args->elts;
+    ngx_url_t                     url;
+    size_t                        n;
+    u_char                        ch;
+
+    (void) cmd;
+
+    if (amcf->pqc_directory.data != NULL) {
+        return "is duplicate";
+    }
+
+    if (value[1].len <= sizeof("https://") - 1
+        || ngx_memcmp(value[1].data, "https://", sizeof("https://") - 1) != 0)
+    {
+        return "requires an exact HTTPS directory URL";
+    }
+
+    ngx_memzero(&url, sizeof(ngx_url_t));
+    url.url.data = value[1].data + sizeof("https://") - 1;
+    url.url.len = value[1].len - (sizeof("https://") - 1);
+    url.default_port = 443;
+    url.uri_part = 1;
+    url.no_resolve = 1;
+
+    if (ngx_parse_url(cf->pool, &url) != NGX_OK
+        || (url.uri.len != 0 && url.uri.data[0] != '/'))
+    {
+        return "requires an exact HTTPS directory URL";
+    }
+
+    for (n = 0; n < value[1].len; n++) {
+        ch = value[1].data[n];
+        if (ch < 0x21 || ch == 0x7f) {
+            return "requires an exact HTTPS directory URL";
+        }
+    }
+
+    if (value[2].len == 0 || value[2].len > 64) {
+        return "requires a nonempty profile token of at most 64 bytes";
+    }
+
+    for (n = 0; n < value[2].len; n++) {
+        ch = value[2].data[n];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+              || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_'
+              || ch == '-'))
+        {
+            return "contains an invalid profile character";
+        }
+    }
+
+    if (value[3].len != sizeof("ML-DSA-65") - 1
+        || ngx_memcmp(value[3].data, "ML-DSA-65", value[3].len) != 0)
+    {
+        return "supports only ML-DSA-65";
+    }
+
+    amcf->pqc_directory = value[1];
+    amcf->pqc_profile = value[2];
+    return NGX_CONF_OK;
+}
+
+
+static ngx_flag_t
+ngx_http_autocert_pqc_operator_groups(ngx_http_ssl_srv_conf_t *sscf)
+{
+    ngx_keyval_t  *cmd;
+    ngx_uint_t     i;
+
+    if (sscf->ecdh_curve.len != sizeof("auto") - 1
+        || ngx_strncmp(sscf->ecdh_curve.data, "auto", sizeof("auto") - 1) != 0)
+    {
+        return 1;
+    }
+
+    if (sscf->conf_commands != NULL) {
+        cmd = sscf->conf_commands->elts;
+        for (i = 0; i < sscf->conf_commands->nelts; i++) {
+            if (ngx_strcasecmp(cmd[i].key.data, (u_char *) "Groups") == 0
+                || ngx_strcasecmp(cmd[i].key.data, (u_char *) "Curves") == 0)
+            {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+static ngx_autocert_pqc_status_e
+ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf,
+    const ngx_autocert_tls_caps_t *caps)
+{
+    SSL_CTX  *ctx;
+    long      min_version, max_version;
+
+    ctx = sscf->ssl.ctx;
+    if (ctx == NULL) {
+        return NGX_AUTOCERT_PQC_NO_TLS_CONTEXT;
+    }
+
+    if (ngx_http_autocert_pqc_operator_groups(sscf)) {
+        return NGX_AUTOCERT_PQC_OPERATOR_GROUPS;
+    }
+
+    min_version = SSL_CTX_get_min_proto_version(ctx);
+    max_version = SSL_CTX_get_max_proto_version(ctx);
+
+    if ((SSL_CTX_get_options(ctx) & SSL_OP_NO_TLSv1_3) != 0
+        || min_version > TLS1_3_VERSION
+        || (max_version != 0 && max_version < TLS1_3_VERSION))
+    {
+        return NGX_AUTOCERT_PQC_TLS13_DISABLED;
+    }
+
+    if (caps->mlkem == 0 || caps->mldsa == 0) {
+        return NGX_AUTOCERT_PQC_NO_ALGORITHMS;
+    }
+
+    if ((caps->available_apis & NGX_AUTOCERT_TLS_MTC_CREDENTIALS) == 0) {
+        return NGX_AUTOCERT_PQC_NO_MTC;
+    }
+
+    return NGX_AUTOCERT_PQC_NOT_IMPLEMENTED;
+}
+
+
+static ngx_autocert_pqc_status_e
+ngx_http_autocert_pqc_acme(ngx_http_autocert_main_conf_t *amcf,
+    ngx_autocert_ca_conf_t *cac, const ngx_autocert_tls_caps_t *caps)
+{
+    static const ngx_str_t  known[] = {
+        ngx_string(NGX_HTTP_AUTOCERT_DEFAULT_CA),
+        ngx_string(NGX_HTTP_AUTOCERT_STAGING_CA)
+    };
+    ngx_uint_t              i;
+
+    if (amcf->pqc_directory.len != 0 && amcf->pqc_directory.len == cac->ca.len
+        && ngx_memcmp(amcf->pqc_directory.data, cac->ca.data, cac->ca.len) == 0)
+    {
+#if (NGX_THREADS)
+        return (caps->mldsa & NGX_AUTOCERT_MLDSA_65) != 0
+               ? NGX_AUTOCERT_PQC_ORDER_CONFIGURED
+               : NGX_AUTOCERT_PQC_NO_ALGORITHMS;
+#else
+        return NGX_AUTOCERT_PQC_NOT_IMPLEMENTED;
+#endif
+    }
+
+    if (amcf->profile.len != 0) {
+        return NGX_AUTOCERT_PQC_CLASSIC_PROFILE;
+    }
+
+    for (i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        if (cac->ca.len == known[i].len
+            && ngx_strncmp(cac->ca.data, known[i].data, known[i].len) == 0)
+        {
+            /* A familiar directory is not proof of PQ-capable issuance. */
+            return (caps->mlkem == 0 || caps->mldsa == 0)
+                   ? NGX_AUTOCERT_PQC_NO_ALGORITHMS
+                   : NGX_AUTOCERT_PQC_NOT_IMPLEMENTED;
+        }
+    }
+
+    return NGX_AUTOCERT_PQC_CUSTOM_CA;
+}
+
+
+static ngx_int_t
+ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_http_autocert_srv_conf_t *ascf,
+    ngx_http_core_srv_conf_t *cscf, ngx_autocert_tls_caps_t *caps,
+    ngx_flag_t *probed)
+{
+    ngx_http_ssl_srv_conf_t  *sscf;
+
+    if (ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF) {
+        ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                      "autocert: pqc server \"%V\" mode=off tls=disabled "
+                      "acme=disabled", &cscf->server_name);
+        return NGX_OK;
+    }
+
+    if (!*probed) {
+        /* nginx and autocert use the default OpenSSL library context. Fetch
+         * using its existing provider policy without changing it. */
+        ngx_autocert_tls_probe(NULL, NULL, caps);
+        *probed = 1;
+    }
+
+    sscf = cscf->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
+    ascf->pqc_tls = ngx_http_autocert_pqc_tls(sscf, caps);
+    ascf->pqc_acme = ngx_http_autocert_pqc_acme(amcf, &ascf->ca_conf, caps);
+
+    if (ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE) {
+        /* Detecting algorithms and APIs cannot enforce either peer policy.
+         * In particular, do not let an inherited or shared TLS context, a
+         * static credential, or an ACME account admit a classical fallback. */
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "\"autocert_pqc require\" cannot be enforced for server \"%V\" "
+            "(TLS: %s, ACME: %s): strict PQC is not implemented",
+            &cscf->server_name, ngx_http_autocert_pqc_reason(ascf->pqc_tls),
+            ngx_http_autocert_pqc_reason(ascf->pqc_acme));
+        return NGX_ERROR;
+    }
+
+    ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                  "autocert: pqc server \"%V\" mode=auto tls=unchanged(%s) "
+                  "acme=%s(%s)", &cscf->server_name,
+                  ngx_http_autocert_pqc_reason(ascf->pqc_tls),
+                  ascf->pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
+                  ? "candidate" : "classic",
+                  ngx_http_autocert_pqc_reason(ascf->pqc_acme));
+
+    return NGX_OK;
+}
+
+
+static void
+ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
+{
+    ngx_http_core_srv_conf_t     **cscfp = servers->elts;
+    ngx_autocert_ca_entry_t       *entries = groups->elts;
+    ngx_http_autocert_srv_conf_t  *ascf;
+    ngx_str_t                     *url;
+    ngx_uint_t                     s, n;
+
+    /* Catch-all vhosts may add no name but still contribute policy to an
+     * existing group. Do not create a group or revalidate its account here. */
+    for (s = 0; s < servers->nelts; s++) {
+        ascf = cscfp[s]->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
+        if (ascf->enable != 1) {
+            continue;
+        }
+
+        url = &ascf->ca_conf.ca;
+        for (n = 0; n < groups->nelts; n++) {
+            if (entries[n].ca_conf.ca.len != url->len
+                || ngx_strncmp(entries[n].ca_conf.ca.data, url->data, url->len)
+                   != 0)
+            {
+                continue;
+            }
+
+            /* An off vhost must not hide the shared auto fallback reason. */
+            entries[n].pqc_modes |= ascf->pqc_mode;
+            if (ascf->pqc_mode == NGX_AUTOCERT_PQC_AUTO) {
+                entries[n].pqc_acme = ascf->pqc_acme;
+            }
+            break;
+        }
+    }
+}
+
 
 /*
  * M2: find (or create) the ca_list entry for a CA, keyed by its canonical
@@ -1379,6 +1709,8 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
 {
     ngx_str_t                       name;
     ngx_uint_t                      s, n;
+    ngx_flag_t                      pqc_probed = 0;
+    ngx_autocert_tls_caps_t          pqc_caps;
     ngx_http_server_name_t         *sn;
     ngx_http_autocert_srv_conf_t   *ascf;
     ngx_http_autocert_main_conf_t  *amcf;
@@ -1386,6 +1718,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
     ngx_http_core_main_conf_t      *cmcf;
     ngx_array_t                    *wc;
     ngx_autocert_ca_conf_t         *cac;
+    ngx_autocert_ca_entry_t        *entries;
 
     amcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_autocert_module);
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
@@ -1465,6 +1798,13 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         cac = ngx_http_autocert_effective_ca(amcf, ascf);
 
         if (ngx_http_autocert_resolve_ca_conf(cf, cac) != NGX_OK) {
+            return NGX_ERROR;
+        }
+
+        if (ngx_http_autocert_resolve_pqc(cf, amcf, ascf, cscf, &pqc_caps,
+                                         &pqc_probed)
+            != NGX_OK)
+        {
             return NGX_ERROR;
         }
 
@@ -1605,11 +1945,50 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         }
     }
 
+    ngx_http_autocert_pqc_group_policy(amcf->ca_list, &cmcf->servers);
+    entries = amcf->ca_list->elts;
+    for (n = 0; n < amcf->ca_list->nelts; n++) {
+        if (entries[n].pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
+            && entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO)
+        {
+            entries[n].pqc_profile = amcf->pqc_profile;
+            ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                          "autocert: pqc CA group %ui mode=auto "
+                          "acme=pq-order-configured", n + 1);
+
+        } else if (entries[n].pqc_modes == NGX_AUTOCERT_PQC_OFF) {
+            ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                          "autocert: pqc CA group %ui mode=off acme=disabled",
+                          n + 1);
+        } else {
+            ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                          "autocert: pqc CA group %ui mode=%s acme=classic(%s)",
+                          n + 1,
+                          entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO
+                          ? "auto" : "auto+off",
+                          entries[n].pqc_acme
+                          == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
+                          ? "mixed-policy"
+                          : ngx_http_autocert_pqc_reason(entries[n].pqc_acme));
+        }
+    }
+
     ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                   "autocert: %ui name(s) enabled for issuance across %ui CA(s)",
                   amcf->names->nelts, amcf->ca_list->nelts);
 
 #if (NGX_THREADS)
+    for (n = 0; n < amcf->ca_list->nelts; n++) {
+        if (entries[n].pqc_profile.len != 0 && entries[n].names != NULL
+            && entries[n].names->nelts != 0)
+        {
+            if (ngx_thread_pool_add(cf, NULL) == NULL) {
+                return NGX_ERROR;
+            }
+            break;
+        }
+    }
+
     /*
      * RSA leaf keygen runs on the thread pool (ngx_autocert_order.c) because a
      * prime search stalls the worker's event loop for 100s of ms. Reserve the

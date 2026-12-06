@@ -24,6 +24,8 @@
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 
+#include "ngx_autocert_tls_caps.h"
+
 
 /* Curve selector — values match ngx_http_autocert_key_type_e in the module. */
 typedef enum {
@@ -175,6 +177,26 @@ const char *ngx_http_autocert_jws_alg(EVP_PKEY *pkey);
  */
 ngx_int_t ngx_http_autocert_csr_der(ngx_pool_t *pool, EVP_PKEY *pkey,
     ngx_str_t *domain, ngx_str_t *out);
+
+/*
+ * ML-DSA-65 leaf operations for the fixture profile only, not account keys.
+ * Run off the event loop. Key generation requires the ML-DSA-65 signature
+ * capability from ngx_autocert_tls_probe() for this libctx/propq. Both
+ * operations can still fail if the backend cannot perform the operation.
+ * The caller keeps libctx alive until it frees the returned key with
+ * ngx_http_autocert_key_free(). NULL libctx/propq select OpenSSL's defaults.
+ *
+ * The CSR uses the same key for the public key and signature. It accepts a
+ * normalized DNS (optionally wildcard) or IP identifier and rejects other
+ * key types. On NGX_OK, out holds pool-owned DER. On NGX_ERROR, out is
+ * unchanged. No private-key serialization occurs in either operation.
+ */
+EVP_PKEY *ngx_http_autocert_mldsa65_key_generate(OSSL_LIB_CTX *libctx,
+    const char *propq, const ngx_autocert_tls_caps_t *caps);
+
+ngx_int_t ngx_http_autocert_mldsa65_csr_der(ngx_pool_t *pool,
+    OSSL_LIB_CTX *libctx, const char *propq, EVP_PKEY *pkey, ngx_str_t *domain,
+    ngx_str_t *out);
 
 
 /*

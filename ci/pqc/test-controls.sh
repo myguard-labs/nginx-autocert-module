@@ -15,14 +15,6 @@ if (cd "$scratch" && bash "$fetch" "$source_url" \
   exit 1
 fi
 grep -q 'sha256 MISMATCH' "$scratch/error"
-space_root="$scratch/checkout with spaces"
-mkdir -p "$space_root/ci/pqc"
-cp -- "$root/ci/pqc/run.sh" "$space_root/ci/pqc/run.sh"
-rc=0
-PQC_JOBS=1 bash "$space_root/ci/pqc/run.sh" >"$scratch/error" 2>&1 || rc=$?
-test "$rc" -eq 2
-grep -q 'PQC fixture requires a checkout path without whitespace' "$scratch/error"
-test -z "$(find "$space_root" -maxdepth 1 -name '.pqc-build*' -print -quit)"
 for jobs in 0 9 bad; do
   if PQC_JOBS="$jobs" bash "$root/ci/pqc/run.sh" >"$scratch/error" 2>&1; then
     echo "invalid PQC_JOBS accepted: $jobs" >&2
@@ -61,8 +53,9 @@ if grep -q 'downloading:' "$scratch/error"; then
   echo 'invalid offline inputs triggered a network fallback' >&2
   exit 1
 fi
-# Checkout punctuation and TMPDIR must not affect the build path or offline mode.
-offline_root="$scratch/checkout#café\\offline"
+# Checkout whitespace/punctuation and TMPDIR must not affect the build path or
+# offline mode.
+offline_root="$scratch/checkout #café\\offline"
 mkdir -p "$offline_root/ci/pqc" "$offline_root/.github/scripts" "$scratch/bin"
 cp "$root/ci/pqc/run.sh" "$offline_root/ci/pqc/run.sh"
 cp "$root/.github/versions.env" "$offline_root/.github/versions.env"
