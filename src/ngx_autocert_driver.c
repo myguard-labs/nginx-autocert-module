@@ -1163,6 +1163,21 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                     continue;
                 }
 
+                /* The ALPN store has one entry per domain. Leave this name
+                 * for a fresh scan after its paused PQ challenge completes;
+                 * other classical names can use the free order slot now. */
+                if (ngx_autocert_pqc_paused != NULL
+                    && ngx_autocert_pqc_paused->alpn_set
+                    && ngx_autocert_pqc_paused->domain.len == name->len
+                    && ngx_memcmp(ngx_autocert_pqc_paused->domain.data,
+                                  name->data, name->len) == 0)
+                {
+                    ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                                   "autocert: name \"%V\" awaits its PQ "
+                                   "ALPN challenge", name);
+                    continue;
+                }
+
                 ngx_autocert_sched_cur_ca = ngx_autocert_sched_ca;
                 ngx_autocert_sched_cur =
                     slot; /* (CA, name, keytype) in flight */
@@ -1762,6 +1777,8 @@ ngx_autocert_pqc_pause(ngx_autocert_order_t *order)
 static ngx_int_t
 ngx_autocert_pqc_resume(ngx_autocert_order_t *order)
 {
+    ngx_autocert_ca_state_t  *state;
+
     if (ngx_autocert_order == order) {
         return NGX_OK;
     }
@@ -1772,6 +1789,14 @@ ngx_autocert_pqc_resume(ngx_autocert_order_t *order)
         || ngx_autocert_pqc_paused_pool == NULL)
     {
         return NGX_ERROR;
+    }
+
+    state = order->account->data;
+    if (state->pqc_retry_after > ngx_time()) {
+        if (state->pqc_retry_after > order->retry_after) {
+            order->retry_after = state->pqc_retry_after;
+        }
+        return NGX_AGAIN;
     }
 
     ngx_autocert_order = order;

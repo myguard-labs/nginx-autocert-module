@@ -85,6 +85,11 @@ class CA(HTTPServer):
         self.finalized = []
         self.downloads = []
         self.download_at = None
+        self.pq_order_polls = 0
+        self.pq_polls_after_hold = 0
+        self.pq_first_poll_after_hold = None
+        self.pq_first_poll_after_hold_wall = None
+        self.pq_invalid_sent = False
         self.failures = []
         self.orders = {}
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -343,15 +348,40 @@ class Handler(BaseHTTPRequestHandler):
                     ca.pq_started = time.monotonic()
                 if ca.scenario == "retry-after-max":
                     ca.pq_started = time.monotonic()
-                if ca.scenario == "classical-crossed-hold":
+                if ca.scenario in {
+                    "classical-crossed-hold",
+                    "alpn-crossed-hold",
+                    "alpn-crossed-error",
+                    "pq-resume-ca-hold",
+                }:
                     ca.pq_started = time.monotonic()
             elif ca.scenario != "baseline":
                 expected["profile"] = CLASSIC
                 ca.classic_attempts += 1
-                if ca.scenario == "classical-crossed-hold" and ca.classic_attempts == 1:
+                if (
+                    ca.scenario
+                    in {
+                        "classical-crossed-hold",
+                        "alpn-crossed-hold",
+                        "alpn-crossed-error",
+                        "pq-resume-ca-hold",
+                    }
+                    and ca.classic_attempts == 1
+                ):
                     ca.hold_started = time.monotonic()
                     self.reply(500, {})
                     return
+                if ca.scenario == "pq-resume-ca-hold" and ca.classic_attempts == 2:
+                    ca.hold_started = time.monotonic()
+                    self.reply(429, {}, retry_after=12)
+                    return
+                if (
+                    ca.scenario in {"alpn-crossed-hold", "alpn-crossed-error"}
+                    and ca.classic_attempts == 2
+                ):
+                    assert PQ in ca.finalized or ca.pq_invalid_sent, (
+                        "classical order started during live PQ ALPN challenge"
+                    )
             assert data == expected, data
             index = len(ca.created)
             ca.created.append(profile)
@@ -406,14 +436,38 @@ class Handler(BaseHTTPRequestHandler):
         order = ca.orders[index]
         if action == "authz":
             assert payload == b""
+            pending_pq_alpn = (
+                ca.scenario in {"alpn-crossed-hold", "alpn-crossed-error"}
+                and order["profile"] == PQ
+                and time.monotonic() - ca.pq_started < 8
+            )
+            invalid_pq_alpn = (
+                ca.scenario == "alpn-crossed-error"
+                and order["profile"] == PQ
+                and order["approved"]
+                and not pending_pq_alpn
+            )
+            if invalid_pq_alpn:
+                ca.pq_invalid_sent = True
             self.reply(
                 200,
                 {
                     "identifier": {"type": "dns", "value": order["name"]},
-                    "status": "valid" if order["approved"] else "pending",
+                    "status": (
+                        "invalid"
+                        if invalid_pq_alpn
+                        else "valid"
+                        if order["approved"] and not pending_pq_alpn
+                        else "pending"
+                    ),
                     "challenges": [
                         {
-                            "type": "http-01",
+                            "type": (
+                                "tls-alpn-01"
+                                if ca.scenario
+                                in {"alpn-crossed-hold", "alpn-crossed-error"}
+                                else "http-01"
+                            ),
                             "url": ca.base + f"/challenge/{index}",
                             "token": f"token-{index}",
                         }
@@ -433,6 +487,7 @@ class Handler(BaseHTTPRequestHandler):
                     "order-not-ready",
                     "ambiguous-poll-status",
                     "classical-crossed-hold",
+                    "pq-resume-ca-hold",
                     "pq-poll-exhausted",
                 }
                 and order["profile"] == PQ
@@ -460,6 +515,13 @@ class Handler(BaseHTTPRequestHandler):
             )
         elif action == "order":
             assert payload == b""
+            if order["profile"] == PQ:
+                ca.pq_order_polls += 1
+                if ca.scenario == "pq-resume-ca-hold" and ca.classic_attempts >= 2:
+                    ca.pq_polls_after_hold += 1
+                    if ca.pq_first_poll_after_hold is None:
+                        ca.pq_first_poll_after_hold = time.monotonic()
+                        ca.pq_first_poll_after_hold_wall = time.time()
             assert not (ca.scenario == "pq-processing" and order["profile"] == PQ), (
                 "accepted PQ finalize must not poll the order"
             )
@@ -473,6 +535,7 @@ class Handler(BaseHTTPRequestHandler):
                     "order-not-ready",
                     "ambiguous-poll-status",
                     "classical-crossed-hold",
+                    "pq-resume-ca-hold",
                     "pq-poll-exhausted",
                 }
                 and order["profile"] == PQ
@@ -494,7 +557,11 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     return
                 if (
-                    ca.scenario == "classical-crossed-hold"
+                    ca.scenario
+                    in {
+                        "classical-crossed-hold",
+                        "pq-resume-ca-hold",
+                    }
                     and time.monotonic() - ca.pq_started < 6
                 ):
                     self.reply(200, {"status": "pending", "profile": PQ})
@@ -528,6 +595,10 @@ class Handler(BaseHTTPRequestHandler):
             assert action == "cert" and payload == b"" and order["profile"] != PQ
             ca.downloads.append(order["profile"])
             ca.download_at = time.monotonic()
+            if ca.scenario == "classical-download-hold":
+                ca.hold_started = ca.download_at
+                self.reply(429, {}, retry_after=3600)
+                return
             self.reply(200, order["leaf"])
 
 
@@ -590,7 +661,11 @@ def run_case(nginx, root, cert, key, scenario):
         )
         ca = cleanup.enter_context(running_ca(path, scenario, cert, key, names))
         other = None
-        if scenario in {"preallocation-hold", "classical-long-hold"}:
+        if scenario in {
+            "preallocation-hold",
+            "classical-long-hold",
+            "classical-download-hold",
+        }:
             other_path = path / "unmapped-ca"
             other_path.mkdir()
             other = cleanup.enter_context(
@@ -606,13 +681,22 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         "/different-directory" if scenario == "other-ca" else "/directory"
     )
     config_profile = f"autocert_profile {classic};" if classic else ""
+    challenge = (
+        "autocert_challenge tls-alpn-01;"
+        if scenario in {"alpn-crossed-hold", "alpn-crossed-error"}
+        else ""
+    )
     pqc_directory = (
         "https:///directory"
         if scenario == "invalid-config-directory"
         else f"{ca.base}{selected_directory}"
     )
     mapping = f"autocert_pqc_profile {pqc_directory} {PQ} ML-DSA-65;" if classic else ""
-    mode = "autocert_pqc off;" if scenario in {"off", "classical-long-hold"} else ""
+    mode = (
+        "autocert_pqc off;"
+        if scenario in {"off", "classical-long-hold", "classical-download-hold"}
+        else ""
+    )
     # Hold regressions must wake on the PQ deadline, not the short test TTL.
     ttl = (
         "0"
@@ -664,6 +748,7 @@ http {{
     autocert_renew_before 1h;
     autocert_runtime_ttl {ttl};
     {config_profile}
+    {challenge}
     {mapping}
     server {{ listen {listener} ssl;
         server_name {primary_names}; autocert on; {mode}
@@ -692,7 +777,7 @@ http {{
         assert "acme=classic(backend-algorithms-unavailable)" in notes, notes
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
-    if scenario == "classical-long-hold":
+    if scenario in {"classical-long-hold", "classical-download-hold"}:
         wait_for(
             lambda: ca.hold_started is not None,
             proc,
@@ -719,9 +804,56 @@ http {{
             "other CA downloaded but did not publish its certificate",
         )
         assert ca.created == ca.finalized == [CLASSIC]
-        assert ca.downloads == []
+        assert ca.downloads == (
+            [CLASSIC] if scenario == "classical-download-hold" else []
+        )
         assert "deferring classical retry" in log.read_text()
         print(f"PASS {scenario}: other CA renewed during a 3600s hold")
+        return
+    if scenario == "pq-resume-ca-hold":
+        wait_for(
+            lambda: ca.classic_attempts == 2,
+            proc,
+            ca,
+            log,
+            "classical retry did not record the CA-wide hold",
+            timeout=15,
+        )
+        assert ca.pq_order_polls > 0, "PQ order never reached its pause timer"
+        wait_for(
+            lambda: log.read_text().count(f'ACME order failed for "{NAME}"') >= 2,
+            proc,
+            ca,
+            log,
+            "classical 429 was not completed into a CA-wide hold",
+        )
+        time.sleep(3)
+        assert ca.pq_polls_after_hold == 0, (
+            "paused PQ order contacted the CA during its hold"
+        )
+        wait_for(
+            lambda: "ML-DSA-65 order finalized (not published)" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "parked PQ order did not resume after the CA hold",
+            timeout=20,
+        )
+        assert ca.pq_polls_after_hold > 0
+        deadlines = [
+            int(match.group(1))
+            for match in re.finditer(
+                r"Retry-After holds name index \d+ until (\d+)", log.read_text()
+            )
+        ]
+        assert deadlines, "classical hold deadline was not recorded"
+        assert ca.pq_first_poll_after_hold_wall >= max(deadlines), (
+            "PQ order resumed before the effective CA deadline"
+        )
+        assert ca.pq_names == [NAME], ca.pq_names
+        assert ca.finalized == [PQ], ca.finalized
+        assert not ca.failures, ca.failures
+        print("PASS pq-resume-ca-hold: PQ resumed only after the CA hold")
         return
     names = (*ca.names, *other.names) if other else ca.names
     hashes = {}
@@ -759,6 +891,16 @@ http {{
         assert ca.pq_names == [NAME], ca.pq_names
         print("PASS pq-poll-exhausted: final 429 released the paused order")
         return
+    if scenario == "alpn-crossed-error":
+        assert ca.pq_invalid_sent, "PQ authorization did not fail"
+        assert "ML-DSA-65 order failed" in log.read_text()
+        assert ca.created == [PQ, CLASSIC], ca.created
+        assert ca.finalized == ca.downloads == [CLASSIC]
+        assert ca.classic_attempts == 2, ca.classic_attempts
+        assert len(ca.pq_posts) == 1, ca.pq_posts
+        assert not ca.failures, ca.failures
+        print("PASS alpn-crossed-error: classical retry followed PQ cleanup")
+        return
     if scenario in {
         "absent",
         "duplicate",
@@ -789,6 +931,7 @@ http {{
         "order-not-ready": 1,
         "pq-processing": 1,
         "classical-crossed-hold": 1,
+        "alpn-crossed-hold": 1,
     }.get(scenario, 0)
     if scenario in {*MALFORMED, "oversized"}:
         pq_expected = 1
@@ -855,6 +998,11 @@ http {{
         assert ca.finalized == [CLASSIC, PQ], ca.finalized
         assert ca.downloads == [CLASSIC], ca.downloads
         assert ca.created == [PQ, CLASSIC], ca.created
+    elif scenario == "alpn-crossed-hold":
+        assert ca.finalized == [PQ, CLASSIC], ca.finalized
+        assert ca.downloads == [CLASSIC], ca.downloads
+        assert ca.created == [PQ, CLASSIC], ca.created
+        assert ca.classic_attempts == 2, ca.classic_attempts
     else:
         assert ca.finalized == [*classics, *([PQ] * pq_expected)], ca.finalized
         assert ca.downloads == classics, ca.downloads
@@ -894,6 +1042,7 @@ http {{
         "lost-new-order-response": 1,
         "pq-processing": 1,
         "classical-crossed-hold": 1,
+        "alpn-crossed-hold": 1,
     }.get(scenario, 0)
     if scenario in {*MALFORMED, "oversized"}:
         count = 1
@@ -976,7 +1125,11 @@ def main():
             "lost-new-order-response",
             "pq-processing",
             "classical-crossed-hold",
+            "alpn-crossed-hold",
+            "alpn-crossed-error",
+            "pq-resume-ca-hold",
             "classical-long-hold",
+            "classical-download-hold",
             "pq-poll-exhausted",
             "mixed-policy",
         ):

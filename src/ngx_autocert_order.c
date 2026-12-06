@@ -315,7 +315,8 @@ ngx_autocert_order_resume_timer(ngx_event_t *ev)
 
     rc = order->on_resume(order);
     if (rc == NGX_AGAIN) {
-        ngx_add_timer(ev, NGX_AUTOCERT_ORDER_RESUME_DELAY);
+        ngx_add_timer(ev, ngx_autocert_order_poll_delay(
+                              order, NGX_AUTOCERT_ORDER_RESUME_DELAY));
     } else if (rc != NGX_OK) {
         ngx_autocert_order_finish(order, NGX_ERROR);
     }
@@ -2185,6 +2186,9 @@ typedef struct {
 } ngx_autocert_keygen_t;
 
 static ngx_autocert_keygen_t  ngx_autocert_keygen;
+static ngx_log_t              ngx_autocert_pqc_pool_log;
+static ngx_open_file_t        ngx_autocert_pqc_pool_log_file;
+static ngx_uint_t             ngx_autocert_pqc_pool_log_ready;
 
 
 /*
@@ -2403,7 +2407,17 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t curve)
     }
 
     if (order->pqc) {
-        pqc_pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, ngx_cycle->log);
+        /* A standalone CSR pool can survive an in-process cycle reload.
+         * Its log must have process lifetime as well. Keep rare allocator
+         * errors on stderr, whose descriptor remains valid across cycles. */
+        if (!ngx_autocert_pqc_pool_log_ready) {
+            ngx_autocert_pqc_pool_log_file.fd = ngx_stderr;
+            ngx_autocert_pqc_pool_log.log_level = NGX_LOG_ERR;
+            ngx_autocert_pqc_pool_log.file = &ngx_autocert_pqc_pool_log_file;
+            ngx_autocert_pqc_pool_log_ready = 1;
+        }
+        pqc_pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE,
+                                   &ngx_autocert_pqc_pool_log);
         if (pqc_pool == NULL) {
             return NGX_ERROR;
         }
@@ -2425,9 +2439,11 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t curve)
     ngx_autocert_keygen.task->ctx = &ngx_autocert_keygen;
     ngx_autocert_keygen.task->event.data = &ngx_autocert_keygen;
     ngx_autocert_keygen.task->event.handler = ngx_autocert_keygen_completion;
-    /* ngx_cycle->log outlives order->log's pool, and the completion handler
-     * may run after the order is freed. */
-    ngx_autocert_keygen.task->event.log = ngx_cycle->log;
+    /* A PQ task may outlive its creating cycle in single-process mode;
+     * classical tasks only need to outlive the order pool. */
+    ngx_autocert_keygen.task->event.log = pqc_pool != NULL
+                                          ? &ngx_autocert_pqc_pool_log
+                                          : ngx_cycle->log;
 
     if (ngx_thread_task_post(tp, ngx_autocert_keygen.task) != NGX_OK) {
         /*
@@ -3204,6 +3220,15 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                           "\"%V\"; re-polling order, then retrying once",
                           req->status, &order->domain);
             ngx_destroy_pool(req->pool);
+
+            if (ngx_autocert_order_classic_hold_excessive(order)) {
+                ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                              "autocert: long certificate download hold for "
+                              "\"%V\"; deferring classical retry",
+                              &order->domain);
+                ngx_autocert_order_finish(order, NGX_ERROR);
+                return;
+            }
 
             /* The order poll counter is shared with the finalize->valid poll
              * that already ran; reset it so the recovery gets the full poll
