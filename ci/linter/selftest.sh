@@ -424,6 +424,37 @@ fi
 case_ 0 "lint-spelling is dispatched by run-all.sh" \
     bash -c 'ci/linter/run-all.sh --list | grep -q lint-spelling.sh'
 
+# A split CodeQL upgrade must fail before analysis; matching pins pass.
+pinroot="$(mktemp -d)"
+mkdir -p "$pinroot/.github/workflows"
+cat > "$pinroot/.github/workflows/codeql.yml" <<'EOF'
+jobs:
+  analyze:
+    steps:
+      - uses: github/codeql-action/init@new
+      - uses: github/codeql-action/analyze@old
+EOF
+case_ 1 "CodeQL mismatched pins fail" env "WORKFLOW_POLICY_ROOT=$pinroot" \
+    python3 ci/linter/workflow_policy.py cadence
+sed -i 's/analyze@old/analyze@new/' "$pinroot/.github/workflows/codeql.yml"
+case_ 0 "CodeQL matching pins pass" env "WORKFLOW_POLICY_ROOT=$pinroot" \
+    python3 ci/linter/workflow_policy.py cadence
+cat >> "$pinroot/.github/workflows/codeql.yml" <<'EOF'
+  second:
+    steps:
+      - uses: github/codeql-action/init@other
+      - uses: github/codeql-action/analyze@other
+  init-only:
+    steps:
+      - uses: github/codeql-action/init@first
+  analyze-only:
+    steps:
+      - uses: github/codeql-action/analyze@last
+EOF
+case_ 0 "CodeQL pins are compared within each job, including single-action jobs" \
+    env "WORKFLOW_POLICY_ROOT=$pinroot" python3 ci/linter/workflow_policy.py cadence
+rm -rf -- "${pinroot:?}"
+
 # Unparsable YAML is "could not run" (2), never "clean" -- GitHub may still
 # read a file this parser rejects, so a verdict over the rest of the tree would
 # be unsupported. Fixture is generated: a committed broken-YAML file would trip
