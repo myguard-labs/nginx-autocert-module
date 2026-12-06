@@ -1,4 +1,4 @@
-# sync-sha: a6077dca9163d9c55402ef96e31a112f56f95ca267ae35e4bfedfe2110b033ef
+# sync-sha: 354b185c3babaf0d845547440348c8481dde0bc81fd5f09d4a9188a943e3ee10
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -551,7 +551,7 @@ jobs:
         run: python3 ci/tests/unit/test_coverage_workload.py
 
       - name: Download nginx build
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: build-nginx
           path: ${{ needs.resolve.outputs.nginx_dir }}
@@ -585,7 +585,7 @@ jobs:
           packages: build-essential libssl-dev
 
       - name: Download nginx build
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: build-nginx
           path: ${{ needs.resolve.outputs.nginx_dir }}
@@ -661,7 +661,7 @@ jobs:
         run: python3 ci/tests/e2e/test-mock-ca-readiness.py
 
       - name: Download ${{ matrix.flavor }} build
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: build-${{ matrix.flavor }}
           path: ${{ matrix.dir }}
