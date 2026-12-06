@@ -71,6 +71,8 @@
 "Replay-Nonce:\x20"
 "Content-Type:\x20"
 "application/json"
+"http"
+"https"
 "https://"
 
 # --- base64url decode boundary tokens (fuzz_b64) ---

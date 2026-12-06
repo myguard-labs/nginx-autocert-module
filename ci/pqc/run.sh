@@ -13,12 +13,6 @@ case "$jobs" in
   ;;
 esac
 root=$(cd "$(dirname "$0")/../.." && pwd)
-case "$root" in
-*[[:space:]]*)
-  echo "PQC fixture requires a checkout path without whitespace for nginx's pinned OpenSSL build" >&2
-  exit 2
-  ;;
-esac
 # shellcheck source=.github/versions.env
 source "$root/.github/versions.env"
 openssl_commit=a6c30526dc4e019ec65cb4e33c2828ae725c99d6
@@ -27,6 +21,9 @@ ietf_commit=233135b0872380d610091585b63292229f5a295f
 ietf_sha=c357885578c96455b16bdf436005fed96a9ac80ee2f86a0745f8dff883788957
 scratch=$(mktemp -d /tmp/pqc-build.XXXXXXXX)
 trap 'rm -rf -- "$scratch"' EXIT
+# nginx writes the addon spelling into its Makefile. Keep the checkout path
+# (including spaces and make delimiters) out of those generated rules.
+ln -s -- "$root" "$scratch/addon"
 fetch="$root/.github/scripts/fetch-verify.sh"
 # Optional verified input directory makes subsequent runs independent of network.
 if [[ -n ${PQC_SOURCE_DIR:-} ]]; then
@@ -52,14 +49,24 @@ with open(sys.argv[1], encoding="utf-8") as source:
 PY
 rg -q 'plants-06' "$scratch/openssl/test/mtc/README.md"
 cd "$scratch/nginx"
-./configure --with-http_ssl_module --with-openssl="$scratch/openssl" --with-openssl-opt=no-tests
+./configure --with-debug --with-http_ssl_module --with-threads \
+  --with-cc-opt=-DNGX_AUTOCERT_TEST=1 --add-module="$scratch/addon" \
+  --with-ld-opt="-L$scratch/openssl/.openssl/lib" \
+  --with-openssl="$scratch/openssl" --with-openssl-opt=no-tests
 make -j "$jobs"
 openssl="$scratch/openssl/.openssl/bin/openssl"
 "$openssl" version
+dependencies=$(ldd ./objs/nginx)
+if grep -E 'lib(crypto|ssl)\.so' <<<"$dependencies" >/dev/null; then
+  echo 'pinned fixture must not load a system OpenSSL library' >&2
+  exit 1
+fi
 sha256sum "$openssl" ./objs/nginx
-"$openssl" list -providers -provider default | grep -q default
+providers=$("$openssl" list -providers -provider default)
+grep -F default <<<"$providers" >/dev/null
 sha256sum "$root/ci/pqc/acme-fixture.py"
 PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/acme-fixture.py"
+PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs/nginx"
 if "$openssl" list -providers -provider pqc-provider-does-not-exist >"$scratch/provider.log" 2>&1; then
   echo 'unavailable provider unexpectedly loaded' >&2
   exit 1

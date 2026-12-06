@@ -69,6 +69,8 @@ struct ngx_autocert_order_s {
     /* ACME Profiles: CA issuance profile emitted in newOrder ("shortlived" for
      * LE IP certs). "" = omit the field. */
     ngx_str_t                        profile;
+    ngx_uint_t                       pqc;            /* ML-DSA-65 order */
+    ngx_uint_t                       pqc_created;    /* CA accepted newOrder */
 
     /* M10c challenge selection: NGX_AUTOCERT_CHALLENGE_* (0 = http-01 default).
      * tls-alpn-01 publishes a challenge cert into alpn_zone instead of a token
@@ -138,6 +140,8 @@ struct ngx_autocert_order_s {
 
     /* M6b issuance state */
     EVP_PKEY                        *cert_key;        /* fresh cert key */
+    ngx_pool_t                      *pqc_csr_pool;    /* owns prebuilt CSR */
+    ngx_str_t                        pqc_csr;
     ngx_str_t                        cert_key_pem;     /* PEM of cert_key */
     ngx_str_t                        cert_url;         /* download URL */
     ngx_str_t                        cert_chain;       /* PEM fullchain */

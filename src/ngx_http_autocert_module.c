@@ -94,6 +94,8 @@ static char *ngx_http_autocert_uint_slot(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_challenge(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+static char *ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
 static char *ngx_http_autocert_resolver(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_wildcard(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -213,6 +215,10 @@ static ngx_command_t ngx_http_autocert_commands[] = {
     { ngx_string( "autocert_profile" ), NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
       ngx_conf_set_str_slot, NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, profile ), NULL },
+
+    { ngx_string( "autocert_pqc_profile" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE3, ngx_http_autocert_pqc_profile,
+      NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
 
     /* M4b: outbound ACME client transport knobs (http{}-global). */
 
@@ -612,6 +618,17 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
         }
     }
 
+    if (amcf->pqc_profile.len != 0
+        && amcf->profile.len == amcf->pqc_profile.len
+        && ngx_memcmp(amcf->profile.data, amcf->pqc_profile.data,
+                      amcf->profile.len) == 0)
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "autocert_pqc_profile must differ from "
+                           "autocert_profile");
+        return NGX_CONF_ERROR;
+    }
+
     if (amcf->key_types == NGX_CONF_UNSET_PTR) {
         ngx_uint_t  *kt;
 
@@ -977,10 +994,78 @@ ngx_http_autocert_pqc_reason(ngx_autocert_pqc_status_e status)
         "backend-mtc-unavailable",
         "custom-ca-unqualified",
         "classic-profile",
-        "not-implemented"
+        "not-implemented",
+        "pq-order-configured"
     };
 
     return reasons[status];
+}
+
+
+static char *
+ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_autocert_main_conf_t  *amcf = conf;
+    ngx_str_t                    *value = cf->args->elts;
+    ngx_url_t                     url;
+    size_t                        n;
+    u_char                        ch;
+
+    (void) cmd;
+
+    if (amcf->pqc_directory.data != NULL) {
+        return "is duplicate";
+    }
+
+    if (value[1].len <= sizeof("https://") - 1
+        || ngx_memcmp(value[1].data, "https://", sizeof("https://") - 1) != 0)
+    {
+        return "requires an exact HTTPS directory URL";
+    }
+
+    ngx_memzero(&url, sizeof(ngx_url_t));
+    url.url.data = value[1].data + sizeof("https://") - 1;
+    url.url.len = value[1].len - (sizeof("https://") - 1);
+    url.default_port = 443;
+    url.uri_part = 1;
+    url.no_resolve = 1;
+
+    if (ngx_parse_url(cf->pool, &url) != NGX_OK
+        || (url.uri.len != 0 && url.uri.data[0] != '/'))
+    {
+        return "requires an exact HTTPS directory URL";
+    }
+
+    for (n = 0; n < value[1].len; n++) {
+        ch = value[1].data[n];
+        if (ch < 0x21 || ch == 0x7f) {
+            return "requires an exact HTTPS directory URL";
+        }
+    }
+
+    if (value[2].len == 0 || value[2].len > 64) {
+        return "requires a nonempty profile token of at most 64 bytes";
+    }
+
+    for (n = 0; n < value[2].len; n++) {
+        ch = value[2].data[n];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+              || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_'
+              || ch == '-'))
+        {
+            return "contains an invalid profile character";
+        }
+    }
+
+    if (value[3].len != sizeof("ML-DSA-65") - 1
+        || ngx_memcmp(value[3].data, "ML-DSA-65", value[3].len) != 0)
+    {
+        return "supports only ML-DSA-65";
+    }
+
+    amcf->pqc_directory = value[1];
+    amcf->pqc_profile = value[2];
+    return NGX_CONF_OK;
 }
 
 
@@ -1059,6 +1144,18 @@ ngx_http_autocert_pqc_acme(ngx_http_autocert_main_conf_t *amcf,
     };
     ngx_uint_t              i;
 
+    if (amcf->pqc_directory.len != 0 && amcf->pqc_directory.len == cac->ca.len
+        && ngx_memcmp(amcf->pqc_directory.data, cac->ca.data, cac->ca.len) == 0)
+    {
+#if (NGX_THREADS)
+        return (caps->mldsa & NGX_AUTOCERT_MLDSA_65) != 0
+               ? NGX_AUTOCERT_PQC_ORDER_CONFIGURED
+               : NGX_AUTOCERT_PQC_NO_ALGORITHMS;
+#else
+        return NGX_AUTOCERT_PQC_NOT_IMPLEMENTED;
+#endif
+    }
+
     if (amcf->profile.len != 0) {
         return NGX_AUTOCERT_PQC_CLASSIC_PROFILE;
     }
@@ -1118,8 +1215,10 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
 
     ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                   "autocert: pqc server \"%V\" mode=auto tls=unchanged(%s) "
-                  "acme=classic(%s)", &cscf->server_name,
+                  "acme=%s(%s)", &cscf->server_name,
                   ngx_http_autocert_pqc_reason(ascf->pqc_tls),
+                  ascf->pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
+                  ? "candidate" : "classic",
                   ngx_http_autocert_pqc_reason(ascf->pqc_acme));
 
     return NGX_OK;
@@ -1849,7 +1948,15 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
     ngx_http_autocert_pqc_group_policy(amcf->ca_list, &cmcf->servers);
     entries = amcf->ca_list->elts;
     for (n = 0; n < amcf->ca_list->nelts; n++) {
-        if (entries[n].pqc_modes == NGX_AUTOCERT_PQC_OFF) {
+        if (entries[n].pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
+            && entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO)
+        {
+            entries[n].pqc_profile = amcf->pqc_profile;
+            ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                          "autocert: pqc CA group %ui mode=auto "
+                          "acme=pq-order-configured", n + 1);
+
+        } else if (entries[n].pqc_modes == NGX_AUTOCERT_PQC_OFF) {
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                           "autocert: pqc CA group %ui mode=off acme=disabled",
                           n + 1);
@@ -1859,7 +1966,10 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
                           n + 1,
                           entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO
                           ? "auto" : "auto+off",
-                          ngx_http_autocert_pqc_reason(entries[n].pqc_acme));
+                          entries[n].pqc_acme
+                          == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
+                          ? "mixed-policy"
+                          : ngx_http_autocert_pqc_reason(entries[n].pqc_acme));
         }
     }
 
@@ -1868,6 +1978,17 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
                   amcf->names->nelts, amcf->ca_list->nelts);
 
 #if (NGX_THREADS)
+    for (n = 0; n < amcf->ca_list->nelts; n++) {
+        if (entries[n].pqc_profile.len != 0 && entries[n].names != NULL
+            && entries[n].names->nelts != 0)
+        {
+            if (ngx_thread_pool_add(cf, NULL) == NULL) {
+                return NGX_ERROR;
+            }
+            break;
+        }
+    }
+
     /*
      * RSA leaf keygen runs on the thread pool (ngx_autocert_order.c) because a
      * prime search stalls the worker's event loop for 100s of ms. Reserve the

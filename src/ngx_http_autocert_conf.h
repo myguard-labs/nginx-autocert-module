@@ -66,7 +66,8 @@ typedef enum {
     NGX_AUTOCERT_PQC_NO_MTC,
     NGX_AUTOCERT_PQC_CUSTOM_CA,
     NGX_AUTOCERT_PQC_CLASSIC_PROFILE,
-    NGX_AUTOCERT_PQC_NOT_IMPLEMENTED
+    NGX_AUTOCERT_PQC_NOT_IMPLEMENTED,
+    NGX_AUTOCERT_PQC_ORDER_CONFIGURED
 } ngx_autocert_pqc_status_e;
 
 /*
@@ -119,6 +120,7 @@ typedef struct {
     ngx_str_t               email;
     ngx_uint_t              pqc_modes; /* bitwise union of AUTO and OFF */
     ngx_autocert_pqc_status_e pqc_acme;
+    ngx_str_t               pqc_profile; /* qualified ML-DSA-65 order profile */
 } ngx_autocert_ca_entry_t;
 
 
@@ -170,6 +172,8 @@ typedef struct {
      * profile for IP-address certs. "" = omit the field (CA default profile).
      */
     ngx_str_t    profile;
+    ngx_str_t    pqc_directory;
+    ngx_str_t    pqc_profile;
 
     /* M4b outbound-client knobs, read by the worker-0 ACME driver. */
     ngx_resolver_t  *resolver;      /* built at config time, NULL if unset */

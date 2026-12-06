@@ -82,6 +82,8 @@
 /* Order (finalize) poll: same budget. */
 #define NGX_AUTOCERT_ORDER_FIN_POLL_MAX 180
 #define NGX_AUTOCERT_ORDER_FIN_DELAY    1000    /* ms */
+#define NGX_AUTOCERT_ORDER_PROFILE_MEMBERS  64
+#define NGX_AUTOCERT_ORDER_PROFILE_URL_MAX  2048
 
 
 static void ngx_autocert_order_directory_done(
@@ -239,7 +241,10 @@ ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
             if (secs > RETRY_AFTER_MAX) {
                 secs = RETRY_AFTER_MAX;
             }
-            order->retry_after = now + secs;
+            when = now + secs;
+            if (when > order->retry_after) {
+                order->retry_after = when;
+            }
             ngx_log_error(NGX_LOG_WARN, order->log, 0,
                           "autocert: rate limited (429) for \"%V\", "
                           "honouring Retry-After %i s", &order->domain, secs);
@@ -252,7 +257,9 @@ ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
             if (when - now > RETRY_AFTER_MAX) {
                 when = now + RETRY_AFTER_MAX;
             }
-            order->retry_after = when;
+            if (when > order->retry_after) {
+                order->retry_after = when;
+            }
             ngx_log_error(NGX_LOG_WARN, order->log, 0,
                           "autocert: rate limited (429) for \"%V\", "
                           "honouring Retry-After until %T", &order->domain,
@@ -263,7 +270,10 @@ ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
 
     /* 429 with no usable hint: hold off 60s rather than retrying immediately.
      */
-    order->retry_after = ngx_time() + 60;
+    when = ngx_time() + 60;
+    if (when > order->retry_after) {
+        order->retry_after = when;
+    }
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: 429 with no usable Retry-After for \"%V\"",
                    &order->domain);
@@ -374,6 +384,260 @@ ngx_autocert_order_get(ngx_autocert_order_t *order, ngx_str_t *url,
 }
 
 
+/* A profile is a trust decision for the PQ path. Reject ambiguity without
+ * changing how the existing JSON consumers deal with duplicate members. */
+static ngx_autocert_json_value_t *
+ngx_autocert_order_unique_member(ngx_autocert_json_value_t *obj,
+    const ngx_str_t *name)
+{
+    ngx_autocert_json_member_t  *member;
+    ngx_autocert_json_value_t   *found = NULL;
+    ngx_uint_t                   n = 0;
+
+    if (obj == NULL || obj->type != NGX_AUTOCERT_JSON_OBJECT) {
+        return NULL;
+    }
+
+    for (member = obj->u.members; member != NULL; member = member->next) {
+        if (++n > NGX_AUTOCERT_ORDER_PROFILE_MEMBERS) {
+            return NULL;
+        }
+        if (member->name.len == name->len
+            && ngx_memcmp(member->name.data, name->data, name->len) == 0)
+        {
+            if (found != NULL) {
+                return NULL;
+            }
+            found = member->value;
+        }
+    }
+
+    return found;
+}
+
+
+static ngx_int_t
+ngx_autocert_order_unique_string(ngx_autocert_json_value_t *obj,
+    const ngx_str_t *name, ngx_str_t *value)
+{
+    ngx_autocert_json_value_t  *member;
+
+    member = ngx_autocert_order_unique_member(obj, name);
+    if (member == NULL || member->type != NGX_AUTOCERT_JSON_STRING) {
+        return NGX_DECLINED;
+    }
+
+    *value = member->u.string;
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_autocert_order_uri_alpha(u_char ch)
+{
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+}
+
+
+/* Bound the syntax without interpreting or requesting the locator. Allow
+ * opaque forms like data: and a conservative URI character set (literal
+ * brackets, for example, must be escaped). */
+static ngx_int_t
+ngx_autocert_order_locator_valid(const ngx_str_t *url)
+{
+    size_t      authority, authority_end, host, i, j, literal_end,
+                literal_start, port;
+    ngx_uint_t  fragment = 0, userinfo = 0, web = 0;
+    u_char      ch;
+#if (NGX_HAVE_INET6)
+    u_char      addr6[16];
+#endif
+
+    if (url->len == 0 || url->len > NGX_AUTOCERT_ORDER_PROFILE_URL_MAX
+        || !ngx_autocert_order_uri_alpha(url->data[0]))
+    {
+        return NGX_DECLINED;
+    }
+
+    for (i = 1; i < url->len && url->data[i] != ':'; i++) {
+        ch = url->data[i];
+        if (!ngx_autocert_order_uri_alpha(ch) && !(ch >= '0' && ch <= '9')
+            && ch != '+' && ch != '-' && ch != '.')
+        {
+            return NGX_DECLINED;
+        }
+    }
+
+    if (++i >= url->len) {
+        return NGX_DECLINED;
+    }
+
+    literal_start = url->len;
+    literal_end = url->len;
+
+    if ((i == sizeof("http")
+         && ngx_strncasecmp(url->data, (u_char *) "http", i - 1) == 0)
+        || (i == sizeof("https")
+            && ngx_strncasecmp(url->data, (u_char *) "https", i - 1) == 0))
+    {
+        web = 1;
+    }
+
+    if (web) {
+        if (url->len - i < 3 || url->data[i] != '/'
+            || url->data[i + 1] != '/')
+        {
+            return NGX_DECLINED;
+        }
+    }
+
+    if (url->len - i >= 2 && url->data[i] == '/'
+        && url->data[i + 1] == '/')
+    {
+        authority = i + 2;
+        for (authority_end = authority; authority_end < url->len;
+             authority_end++)
+        {
+            ch = url->data[authority_end];
+            if (ch == '/' || ch == '?' || ch == '#') {
+                break;
+            }
+        }
+
+        host = authority;
+        for (j = authority; j < authority_end; j++) {
+            if (url->data[j] == '@') {
+                if (userinfo || j == authority || j + 1 == authority_end) {
+                    return NGX_DECLINED;
+                }
+                userinfo = 1;
+                host = j + 1;
+            }
+        }
+
+        if (web && host >= authority_end) {
+            return NGX_DECLINED;
+        }
+
+        port = 0;
+        if (host < authority_end && url->data[host] == '[') {
+#if (NGX_HAVE_INET6)
+            literal_start = host;
+            for (j = host + 1;
+                 j < authority_end && url->data[j] != ']'; j++)
+            {
+                /* void */
+            }
+            if (j == authority_end || j == host + 1
+                || ngx_inet6_addr(&url->data[host + 1], j - host - 1, addr6)
+                   != NGX_OK)
+            {
+                return NGX_DECLINED;
+            }
+            literal_end = j;
+            if (j + 1 < authority_end) {
+                if (url->data[j + 1] != ':' || j + 2 == authority_end) {
+                    return NGX_DECLINED;
+                }
+                port = j + 2;
+            }
+#else
+            return NGX_DECLINED;
+#endif
+
+        } else if (host < authority_end) {
+            for (j = host; j < authority_end; j++) {
+                if (url->data[j] != ':') {
+                    continue;
+                }
+                if (port != 0) {
+                    return NGX_DECLINED;
+                }
+                port = j + 1;
+            }
+        }
+
+        if (port != 0 && (port - 1 <= host || port >= authority_end))
+        {
+            return NGX_DECLINED;
+        }
+        for (j = port; port != 0 && j < authority_end; j++) {
+            if (url->data[j] < '0' || url->data[j] > '9') {
+                return NGX_DECLINED;
+            }
+        }
+    }
+
+    for ( ; i < url->len; i++) {
+        ch = url->data[i];
+        if (ch == '%') {
+            if (url->len - i < 3
+                || ngx_hextoi(&url->data[i + 1], 2) == NGX_ERROR)
+            {
+                return NGX_DECLINED;
+            }
+            i += 2;
+
+        } else if (ch == '#') {
+            if (fragment) {
+                return NGX_DECLINED;
+            }
+            fragment = 1;
+
+        } else if (i == literal_start || i == literal_end) {
+            continue;
+
+        } else if (!ngx_autocert_order_uri_alpha(ch)
+                   && !(ch >= '0' && ch <= '9')
+                   && (ch == '\0'
+                       || ngx_strchr("-._~:/?@!$&'()*+,;=", ch) == NULL))
+        {
+            return NGX_DECLINED;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_autocert_order_profile_advertised(ngx_autocert_json_value_t *root,
+    const ngx_str_t *profile)
+{
+    static const ngx_str_t      meta = ngx_string("meta");
+    static const ngx_str_t      profiles = ngx_string("profiles");
+    static const ngx_str_t      new_order = ngx_string("newOrder");
+    ngx_autocert_json_value_t  *description;
+
+    if (ngx_autocert_order_unique_member(root, &new_order) == NULL) {
+        return NGX_DECLINED;
+    }
+    root = ngx_autocert_order_unique_member(root, &meta);
+    root = ngx_autocert_order_unique_member(root, &profiles);
+    description = ngx_autocert_order_unique_member(root, profile);
+    if (description == NULL || description->type != NGX_AUTOCERT_JSON_STRING) {
+        return NGX_DECLINED;
+    }
+
+    return ngx_autocert_order_locator_valid(&description->u.string);
+}
+
+
+static ngx_int_t
+ngx_autocert_order_pqc_profile_matches(ngx_autocert_json_value_t *root,
+    const ngx_str_t *expected)
+{
+    static const ngx_str_t      profile = ngx_string("profile");
+    ngx_autocert_json_value_t  *actual;
+
+    actual = ngx_autocert_order_unique_member(root, &profile);
+    return actual != NULL && actual->type == NGX_AUTOCERT_JSON_STRING
+           && actual->u.string.len == expected->len
+           && ngx_memcmp(actual->u.string.data, expected->data,
+                         expected->len) == 0;
+}
+
+
 static void
 ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
@@ -397,7 +661,9 @@ ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
             && ngx_autocert_order_dup(order, &order->new_order_url, &no)
                == NGX_OK)
         {
-            ok = NGX_OK;
+            ok = order->pqc
+                 ? ngx_autocert_order_profile_advertised(root, &order->profile)
+                 : NGX_OK;
             ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                            "autocert: discovered newOrder \"%V\"",
                            &order->new_order_url);
@@ -406,6 +672,11 @@ ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
 
     ngx_destroy_pool(req->pool);
 
+    if (ok == NGX_DECLINED) {
+        ngx_autocert_order_finish(order, NGX_DECLINED);
+        return;
+    }
+
     if (ok != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: ACME directory missing newOrder");
@@ -413,7 +684,17 @@ ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
         return;
     }
 
-    if (ngx_autocert_order_new_order(order) != NGX_OK) {
+    if (order->pqc) {
+#if (NGX_THREADS)
+        /* Don't consume an order until this worker can generate and sign
+         * with ML-DSA-65. The task owns its inputs even if we reload. */
+        if (ngx_autocert_keygen_post(order, 0) == NGX_AGAIN) {
+            return;
+        }
+#endif
+        ngx_autocert_order_finish(order, NGX_ERROR);
+
+    } else if (ngx_autocert_order_new_order(order) != NGX_OK) {
         ngx_autocert_order_finish(order, NGX_ERROR);
     }
 }
@@ -428,6 +709,7 @@ ngx_autocert_order_new_order(ngx_autocert_order_t *order)
     size_t     size;
     ngx_str_t  type;
     ngx_int_t  rc;
+    void       (*on_new_order)(ngx_autocert_order_t *) = order->on_new_order;
 
     /* An IP-address identifier (LE IP certs, RFC 8738) uses type "ip"; a dns
      * name uses "dns". The value is the literal in both cases. */
@@ -481,8 +763,8 @@ ngx_autocert_order_new_order(ngx_autocert_order_t *order)
      * against the CA budget. Count it exactly once (runtime orders only;
      * on_new_order is NULL for config orders). A later per-name/backoff failure
      * does not un-count it: the CA saw the request. */
-    if (rc == NGX_OK && order->on_new_order != NULL) {
-        order->on_new_order(order);
+    if (rc == NGX_OK && on_new_order != NULL) {
+        on_new_order(order);
     }
 
     return rc;
@@ -520,13 +802,29 @@ ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
                    "autocert: newOrder done rc:%i status:%ui", rc,
                    req->status);
 
+    /* Once a PQ newOrder has an ambiguous asynchronous outcome, the CA may
+     * have committed the order even when the response was lost or replaced by
+     * a gateway/server response. Consume that attempt so a later sweep cannot
+     * create a second order. An explicit 4xx rejection is safe to retry; a
+     * synchronous account_post() error never reaches this callback because
+     * the request was not accepted for sending. */
+    if (order->pqc
+        && (rc != NGX_OK || req->status < 400 || req->status >= 500))
+    {
+        order->pqc_created = 1;
+    }
+
     /* newOrder replies 201 Created with the order URL in Location. */
     if (rc == NGX_OK && req->status == 201) {
+        order->pqc_created = order->pqc;
         loc = ngx_autocert_acme_header(req, "Location");
         root = ngx_autocert_json_parse(req->pool, req->body_out.data,
                                        req->body_out.len);
 
         if (loc != NULL && loc->len > 0 && root != NULL
+            && (!order->pqc
+                || ngx_autocert_order_pqc_profile_matches(root,
+                                                          &order->profile))
             && ngx_autocert_json_object_str(root, "finalize", &fin) == NGX_OK)
         {
             authzs = ngx_autocert_json_object_get(root, "authorizations");
@@ -550,6 +848,23 @@ ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
     }
 
     if (ok != NGX_OK) {
+        static const ngx_str_t  invalid_profile =
+            ngx_string("urn:ietf:params:acme:error:invalidProfile");
+        static const ngx_str_t      type_key = ngx_string("type");
+        ngx_autocert_json_value_t  *type;
+
+        if (order->pqc && req->status == 400 && rc == NGX_OK) {
+            root = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                           req->body_out.len);
+            type = ngx_autocert_order_unique_member(root, &type_key);
+            if (type != NULL && type->type == NGX_AUTOCERT_JSON_STRING
+                && type->u.string.len == invalid_profile.len
+                && ngx_memcmp(type->u.string.data, invalid_profile.data,
+                              invalid_profile.len) == 0)
+            {
+                ok = NGX_DECLINED;
+            }
+        }
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: newOrder failed, status %ui", req->status);
     }
@@ -557,7 +872,7 @@ ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
     ngx_destroy_pool(req->pool);
 
     if (ok != NGX_OK) {
-        ngx_autocert_order_finish(order, NGX_ERROR);
+        ngx_autocert_order_finish(order, ok);
         return;
     }
 
@@ -1945,6 +2260,9 @@ typedef struct {
     EVP_PKEY                *key;    /* thread -> event loop */
     ngx_uint_t               failed; /* thread -> event loop */
     ngx_uint_t               busy;   /* task posted, completion pending */
+    ngx_pool_t              *pqc_pool; /* owns the task's inputs and CSR */
+    ngx_str_t                domain;
+    ngx_str_t                pqc_csr;
 } ngx_autocert_keygen_t;
 
 static ngx_autocert_keygen_t  ngx_autocert_keygen;
@@ -1970,8 +2288,19 @@ static void
 ngx_autocert_keygen_thread(void *data, ngx_log_t *log)
 {
     ngx_autocert_keygen_t  *kg = data;
+    ngx_autocert_tls_caps_t  caps;
 
     (void) log;
+
+    if (kg->pqc_pool != NULL) {
+        ngx_autocert_tls_probe(NULL, NULL, &caps);
+        kg->key = ngx_http_autocert_mldsa65_key_generate(NULL, NULL, &caps);
+        kg->failed = (kg->key == NULL
+                      || ngx_http_autocert_mldsa65_csr_der(kg->pqc_pool, NULL,
+                            NULL, kg->key, &kg->domain, &kg->pqc_csr)
+                         != NGX_OK);
+        return;
+    }
 
     kg->key = ngx_http_autocert_key_generate(kg->key_type);
     kg->failed = (kg->key == NULL);
@@ -1985,34 +2314,50 @@ ngx_autocert_keygen_completion(ngx_event_t *ev)
     ngx_autocert_keygen_t  *kg = ev->data;
     ngx_autocert_order_t   *order;
     EVP_PKEY               *key;
+    ngx_pool_t             *pqc_pool;
+    ngx_str_t               pqc_csr;
 
     order = kg->order;
     key = kg->key;
+    pqc_pool = kg->pqc_pool;
+    pqc_csr = kg->pqc_csr;
 
     /* Release the slot BEFORE re-entering the state machine: _finalize_csr()
      * can fail and finish the order, which runs the driver's completion and
      * may start the next order — which needs the slot free. */
     kg->order = NULL;
     kg->key = NULL;
+    kg->pqc_pool = NULL;
+    ngx_str_null(&kg->pqc_csr);
     kg->busy = 0;
 
-    if (order == NULL) {
+    if (order == NULL || kg->failed || key == NULL) {
         /* Reload/shutdown freed the order while the task was in flight. The
          * key belongs to nobody: free it rather than leak it. */
         ngx_http_autocert_key_free(key);
-        return;
-    }
+        if (pqc_pool != NULL) {
+            ngx_destroy_pool(pqc_pool);
+        }
 
-    if (kg->failed || key == NULL) {
-        ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: certificate key generation failed");
-        ngx_autocert_order_finish(order, NGX_ERROR);
+        if (order != NULL) {
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: certificate key or CSR preparation "
+                          "failed");
+            ngx_autocert_order_finish(order, NGX_ERROR);
+        }
         return;
     }
 
     order->cert_key = key;
 
-    if (ngx_autocert_order_finalize_csr(order) != NGX_OK) {
+    if (pqc_pool != NULL) {
+        order->pqc_csr_pool = pqc_pool;
+        order->pqc_csr = pqc_csr;
+        if (ngx_autocert_order_new_order(order) != NGX_OK) {
+            ngx_autocert_order_finish(order, NGX_ERROR);
+        }
+
+    } else if (ngx_autocert_order_finalize_csr(order) != NGX_OK) {
         ngx_autocert_order_finish(order, NGX_ERROR);
     }
 }
@@ -2047,6 +2392,12 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t curve)
 {
     ngx_thread_pool_t  *tp;
     ngx_str_t           name = ngx_string("default");
+    ngx_pool_t         *pqc_pool = NULL;
+
+    /* PQ crypto may not fall back to the event loop. */
+    if (order->pqc && ngx_autocert_keygen.busy) {
+        return NGX_ERROR;
+    }
 
     if (ngx_autocert_keygen.busy) {
         /*
@@ -2082,6 +2433,9 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t curve)
 
     tp = ngx_thread_pool_get((ngx_cycle_t *) ngx_cycle, &name);
     if (tp == NULL) {
+        if (order->pqc) {
+            return NGX_ERROR;
+        }
         /* No "default" thread pool configured in this build/cycle. Fall back
          * to generating inline: a stalled worker is bad, but failing issuance
          * outright is worse. */
@@ -2117,6 +2471,9 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t curve)
              * alone would park a stale order pointer in a process-lifetime
              * static. One line to make it true by construction. */
             ngx_autocert_keygen.order = NULL;
+            if (order->pqc) {
+                return NGX_ERROR;
+            }
             ngx_log_error(NGX_LOG_WARN, order->log, 0,
                           "autocert: could not allocate the certificate "
                           "keygen task; generating the RSA certificate key "
@@ -2126,7 +2483,21 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t curve)
         ngx_memzero(ngx_autocert_keygen.task, sizeof(ngx_thread_task_t));
     }
 
+    if (order->pqc) {
+        pqc_pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, ngx_cycle->log);
+        if (pqc_pool == NULL) {
+            return NGX_ERROR;
+        }
+        ngx_autocert_keygen.domain.data = ngx_pstrdup(pqc_pool, &order->domain);
+        if (ngx_autocert_keygen.domain.data == NULL) {
+            ngx_destroy_pool(pqc_pool);
+            return NGX_ERROR;
+        }
+        ngx_autocert_keygen.domain.len = order->domain.len;
+    }
+
     ngx_autocert_keygen.order = order;
+    ngx_autocert_keygen.pqc_pool = pqc_pool;
     ngx_autocert_keygen.key_type = curve;
     ngx_autocert_keygen.key = NULL;
     ngx_autocert_keygen.failed = 0;
@@ -2177,6 +2548,12 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t curve)
         }
         /* Otherwise reuse the task on the next call. */
 
+        if (pqc_pool != NULL) {
+            ngx_autocert_keygen.pqc_pool = NULL;
+            ngx_destroy_pool(pqc_pool);
+            return NGX_ERROR;
+        }
+
         /*
          * Then fall back inline like every other degraded path. The dominant
          * cause here is queue overflow, and this is nginx's SHARED "default"
@@ -2193,9 +2570,9 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t curve)
 
     ngx_autocert_keygen.busy = 1;
 
-    ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: RSA keygen (type %ui) offloaded for \"%V\"",
-                   curve, &order->domain);
+    ngx_log_debug3(NGX_LOG_DEBUG_CORE, order->log, 0,
+                   "autocert: %s keygen (type %ui) offloaded for \"%V\"",
+                   order->pqc ? "ML-DSA-65" : "RSA", curve, &order->domain);
 
     return NGX_AGAIN;
 }
@@ -2216,6 +2593,10 @@ ngx_autocert_order_finalize(ngx_autocert_order_t *order)
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: order has no finalize URL");
         return NGX_ERROR;
+    }
+
+    if (order->pqc) {
+        return ngx_autocert_order_finalize_csr(order);
     }
 
     /* conf key_type enum and crypto curve enum share identical ordering
@@ -2273,16 +2654,21 @@ ngx_autocert_order_finalize_csr(ngx_autocert_order_t *order)
 
     /* PEM now (in the order pool) — needed at store time, and the key handle is
      * freed in _free; capturing the PEM up front decouples the two. */
-    if (ngx_http_autocert_key_to_pem(order->pool, order->cert_key,
+    if (order->pqc) {
+        csr_der = order->pqc_csr;
+        if (csr_der.len == 0) {
+            return NGX_ERROR;
+        }
+
+    } else if (ngx_http_autocert_key_to_pem(order->pool, order->cert_key,
                                      &order->cert_key_pem)
         != NGX_OK)
     {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: certificate key PEM failed");
         return NGX_ERROR;
-    }
-
-    if (ngx_http_autocert_csr_der(order->pool, order->cert_key, &order->domain,
+    } else if (ngx_http_autocert_csr_der(order->pool, order->cert_key,
+                                  &order->domain,
                                   &csr_der)
         != NGX_OK)
     {
@@ -2335,43 +2721,61 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                    "autocert: finalize done rc:%i status:%ui", rc,
                    req->status);
 
+    /* A 400/403 here is recoverable: the CA can report a valid authorization
+     * before its order reaches "ready". Poll the same durable order and
+     * re-finalize its prepared CSR once, for both classical and PQ orders. */
+    if (rc == NGX_OK && (req->status == 400 || req->status == 403)
+        && !order->finalize_retried)
+    {
+        ngx_log_error(
+            NGX_LOG_WARN, order->log, 0,
+            "autocert: finalize got %ui for \"%V\"; polling order "
+            "until ready, then retrying",
+            req->status, &order->domain );
+        ngx_destroy_pool(req->pool);
+
+        ngx_memzero(&order->order_timer, sizeof(ngx_event_t));
+        order->order_timer.handler = ngx_autocert_order_poll_order_timer;
+        order->order_timer.data = order;
+        order->order_timer.log = order->log;
+        order->order_timer.cancelable = 1;
+        ngx_add_timer(&order->order_timer, NGX_AUTOCERT_ORDER_FIN_DELAY);
+        return;
+    }
+
+    if (order->pqc) {
+        static const ngx_str_t      status_key = ngx_string("status");
+        ngx_autocert_json_value_t  *root, *status;
+        ngx_int_t                   result = NGX_ERROR;
+
+        if (rc == NGX_OK && req->status == 200) {
+            root = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                           req->body_out.len);
+            status = ngx_autocert_order_unique_member(root, &status_key);
+            if (status != NULL && status->type == NGX_AUTOCERT_JSON_STRING
+                && ((status->u.string.len == sizeof("processing") - 1
+                     && ngx_memcmp(status->u.string.data, "processing",
+                                   sizeof("processing") - 1) == 0)
+                    || (status->u.string.len == sizeof("valid") - 1
+                        && ngx_memcmp(status->u.string.data, "valid",
+                                      sizeof("valid") - 1) == 0))
+                && ngx_autocert_order_pqc_profile_matches(root,
+                                                          &order->profile))
+            {
+                result = NGX_OK;
+            }
+        }
+
+        /* The signed CSR was accepted. Polling, certificate validation and
+         * publication belong to the separate PQ credential path, not here. */
+        ngx_destroy_pool(req->pool);
+        ngx_autocert_order_finish(order, result);
+        return;
+    }
+
     /* Finalize returns the order object (200). The order may already be
      * "valid" with a certificate URL, or still "processing" -> poll. */
     if (rc != NGX_OK || req->status != 200) {
-        /*
-         * A 400/403 here is recoverable: the CA flips the authorization to
-         * valid asynchronously and the ORDER only transitions pending->ready a
-         * moment later (RFC 8555 §7.4). Finalizing before the order is "ready"
-         * is rejected, but the order is not dead -- poll it and re-finalize
-         * once it reaches "ready" (poll_order_done routes ready->re-finalize,
-         * valid->download). Bound it to one such recovery so a CA that keeps
-         * 400ing finalize can't loop forever. Any other outcome stays terminal.
-         *
-         * We recover on any 400/403 rather than only the orderNotReady problem
-         * type (avoids parsing the body after its pool is gone): a genuinely
-         * terminal 400 (e.g. a bad CSR) is self-correcting here -- the order
-         * poll will report "invalid"/never reach "ready", so poll_order_done
-         * fails it after at most the bounded poll window, one wasted retry.
-         */
-        if (rc == NGX_OK && (req->status == 400 || req->status == 403)
-            && !order->finalize_retried)
-        {
-            ngx_log_error(
-                NGX_LOG_WARN, order->log, 0,
-                "autocert: finalize got %ui for \"%V\"; polling order "
-                "until ready, then retrying",
-                req->status, &order->domain );
-            ngx_destroy_pool(req->pool);
-
-            ngx_memzero(&order->order_timer, sizeof(ngx_event_t));
-            order->order_timer.handler = ngx_autocert_order_poll_order_timer;
-            order->order_timer.data = order;
-            order->order_timer.log = order->log;
-            order->order_timer.cancelable = 1; /* don't pin exiting worker 0 */
-            ngx_add_timer(&order->order_timer, NGX_AUTOCERT_ORDER_FIN_DELAY);
-            return;
-        }
-
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: finalize failed, status %ui", req->status);
         ngx_destroy_pool(req->pool);
@@ -2425,6 +2829,7 @@ static void
 ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
 {
+    static const ngx_str_t      status_key = ngx_string("status");
     ngx_autocert_order_t       *order;
     ngx_autocert_json_value_t  *root;
     ngx_str_t                   status, cert_url;
@@ -2451,16 +2856,23 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
         root = ngx_autocert_json_parse(req->pool, req->body_out.data,
                                        req->body_out.len);
         if (root != NULL
-            && ngx_autocert_json_object_str(root, "status", &status) == NGX_OK)
+            && (!order->pqc
+                || ngx_autocert_order_pqc_profile_matches(root,
+                                                          &order->profile))
+            && (order->pqc
+                ? ngx_autocert_order_unique_string(root, &status_key, &status)
+                : ngx_autocert_json_object_str(root, "status", &status))
+               == NGX_OK)
         {
             if (status.len == sizeof("valid") - 1
                 && ngx_strncmp(status.data, "valid", status.len) == 0)
             {
-                if (ngx_autocert_json_object_str(root, "certificate", &cert_url)
-                    == NGX_OK
-                    && cert_url.len != 0
-                    && ngx_autocert_order_dup(order, &order->cert_url,
-                                              &cert_url) == NGX_OK)
+                if (order->pqc
+                    || (ngx_autocert_json_object_str(root, "certificate",
+                                                     &cert_url) == NGX_OK
+                        && cert_url.len != 0
+                        && ngx_autocert_order_dup(order, &order->cert_url,
+                                                  &cert_url) == NGX_OK))
                 {
                     valid = 1;
                 }
@@ -2491,6 +2903,13 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
     ngx_destroy_pool(req->pool);
 
     if (valid) {
+        if (order->pqc) {
+            ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
+                           "autocert: PQ order valid for \"%V\"",
+                           &order->domain);
+            ngx_autocert_order_finish(order, NGX_OK);
+            return;
+        }
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                        "autocert: order valid, certificate URL \"%V\"",
                        &order->cert_url);
@@ -4383,6 +4802,10 @@ ngx_autocert_order_free(ngx_autocert_order_t *order)
     if (order->cert_key != NULL) {
         ngx_http_autocert_key_free(order->cert_key);
         order->cert_key = NULL;
+    }
+    if (order->pqc_csr_pool != NULL) {
+        ngx_destroy_pool(order->pqc_csr_pool);
+        order->pqc_csr_pool = NULL;
     }
 
     /*
