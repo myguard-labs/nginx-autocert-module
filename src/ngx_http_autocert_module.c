@@ -1078,6 +1078,31 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
+/* Probe the actual HTTP context without changing it. The standalone
+ * capability probe is also linked without libssl by the Windows tests. */
+static int
+ngx_http_autocert_has_hybrid_groups(SSL_CTX *ctx)
+{
+    SSL  *ssl;
+    int   marked, supported;
+
+    marked = ERR_set_mark();
+
+    ssl = SSL_new(ctx);
+    supported = ssl != NULL
+                && SSL_set1_groups_list(ssl, NGX_AUTOCERT_HYBRID_GROUPS) == 1;
+    SSL_free(ssl);
+
+    if (marked) {
+        ERR_pop_to_mark();
+    } else {
+        ERR_clear_error();
+    }
+
+    return supported;
+}
+
+
 static ngx_autocert_pqc_status_e
 ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf)
 {
@@ -1105,7 +1130,7 @@ ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf)
         return NGX_AUTOCERT_PQC_TLS13_DISABLED;
     }
 
-    if (!ngx_autocert_tls_has_hybrid_groups(ctx)) {
+    if (!ngx_http_autocert_has_hybrid_groups(ctx)) {
         return NGX_AUTOCERT_PQC_NO_ALGORITHMS;
     }
 

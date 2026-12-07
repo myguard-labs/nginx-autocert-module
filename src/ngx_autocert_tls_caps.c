@@ -251,26 +251,3 @@ ngx_autocert_tls_probe(OSSL_LIB_CTX *libctx, const char *propq,
         ERR_clear_error();
     }
 }
-
-
-int
-ngx_autocert_tls_has_hybrid_groups(SSL_CTX *ctx)
-{
-    SSL  *ssl;
-    int   marked, supported;
-
-    marked = ERR_set_mark();
-
-    ssl = SSL_new(ctx);
-    supported = ssl != NULL
-                && SSL_set1_groups_list(ssl, NGX_AUTOCERT_HYBRID_GROUPS) == 1;
-    SSL_free(ssl);
-
-    if (marked) {
-        ERR_pop_to_mark();
-    } else {
-        ERR_clear_error();
-    }
-
-    return supported;
-}

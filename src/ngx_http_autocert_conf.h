@@ -38,6 +38,10 @@
 #define NGX_AUTOCERT_HAVE_EARLY_SNI  1
 #endif
 
+/* A separate TLS 1.3 tuple prefers the hybrid even when the peer sends
+ * a classical key share. */
+#define NGX_AUTOCERT_HYBRID_GROUPS  "X25519MLKEM768/DEFAULT"
+
 
 /* Inspect the merged SSL settings, including any inherited HTTP policy. */
 static ngx_inline ngx_flag_t
