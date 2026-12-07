@@ -22,12 +22,54 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_http.h>
+#include <nginx.h>
 
 /* http-free identifier + store-segment helpers (ngx_autocert_str_is_ip,
  * ngx_autocert_cert_covers, ngx_autocert_fs_segment) and their constants.
  * Split out so the crypto/cert-expiry unit builds can reach them without
  * pulling <ngx_http.h>. */
 #include "ngx_autocert_ident.h"
+
+/* Use the native early SNI dispatcher on versions with its delegate slot.
+ * Earlier cores retain their original TLS settings. */
+#if defined(SSL_CLIENT_HELLO_SUCCESS)                                         \
+    && ((defined(angie_version) && angie_version >= 1012000)                   \
+        || (!defined(angie_version) && nginx_version >= 1029002))
+#define NGX_AUTOCERT_HAVE_EARLY_SNI  1
+#endif
+
+/* A separate TLS 1.3 tuple prefers the hybrid even when the peer sends
+ * a classical key share. */
+#define NGX_AUTOCERT_HYBRID_GROUPS  "X25519MLKEM768/DEFAULT"
+
+
+/* Inspect the merged SSL settings, including any inherited HTTP policy. */
+static ngx_inline ngx_flag_t
+ngx_http_autocert_pqc_operator_groups(const ngx_str_t *curve,
+    const ngx_array_t *commands)
+{
+    ngx_keyval_t  *cmd;
+    ngx_uint_t     i;
+
+    if (curve->len != sizeof("auto") - 1
+        || ngx_strncmp(curve->data, "auto", sizeof("auto") - 1) != 0)
+    {
+        return 1;
+    }
+
+    if (commands != NULL) {
+        cmd = commands->elts;
+        for (i = 0; i < commands->nelts; i++) {
+            if (ngx_strcasecmp(cmd[i].key.data, (u_char *) "Groups") == 0
+                || ngx_strcasecmp(cmd[i].key.data, (u_char *) "Curves") == 0)
+            {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
 
 
 typedef enum {
@@ -63,11 +105,13 @@ typedef enum {
     NGX_AUTOCERT_PQC_OPERATOR_GROUPS,
     NGX_AUTOCERT_PQC_TLS13_DISABLED,
     NGX_AUTOCERT_PQC_NO_ALGORITHMS,
-    NGX_AUTOCERT_PQC_NO_MTC,
+    NGX_AUTOCERT_PQC_NO_EARLY_SNI,
     NGX_AUTOCERT_PQC_CUSTOM_CA,
     NGX_AUTOCERT_PQC_CLASSIC_PROFILE,
     NGX_AUTOCERT_PQC_NOT_IMPLEMENTED,
-    NGX_AUTOCERT_PQC_ORDER_CONFIGURED
+    NGX_AUTOCERT_PQC_ORDER_CONFIGURED,
+    NGX_AUTOCERT_PQC_HYBRID_GROUPS,
+    NGX_AUTOCERT_PQC_HYBRID_OPT_IN_OFF
 } ngx_autocert_pqc_status_e;
 
 /*
@@ -129,6 +173,7 @@ typedef struct {
     ngx_flag_t   enable;    /* autocert on|off; NGX_CONF_UNSET until set */
     ngx_str_t    email;     /* optional ACME account contact, "" if absent */
     ngx_uint_t   pqc_mode;  /* ngx_autocert_pqc_mode_e */
+    ngx_flag_t   pqc_prefer_hybrid;
     ngx_autocert_pqc_status_e pqc_tls;
     ngx_autocert_pqc_status_e pqc_acme;
 
@@ -262,6 +307,8 @@ typedef struct {
      * (autocert_handshake_load_limit; 0 = unlimited). See
      * ngx_autocert_loadcap.h. */
     ngx_uint_t       handshake_load_limit;
+
+    ngx_flag_t       pqc_groups;    /* any vhost opts into hybrid TLS */
 } ngx_http_autocert_main_conf_t;
 
 

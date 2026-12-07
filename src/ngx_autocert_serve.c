@@ -12,6 +12,7 @@
 #include "ngx_http_autocert_crypto.h"
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_requests.h"
+#include "ngx_autocert_tls_caps.h"
 /* per-worker per-second handshake cert-load cap */
 #include "ngx_autocert_loadcap.h"
 
@@ -239,6 +240,128 @@ static int ngx_http_autocert_alpn_default(ngx_ssl_conn_t *ssl_conn,
 static int ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c,
     SSL *ssl_conn, ngx_autocert_serve_ctx_t *sctx, ngx_str_t *host);
 
+#if (NGX_AUTOCERT_HAVE_EARLY_SNI)
+
+typedef struct {
+    ngx_ssl_client_hello_arg  arg;
+    ngx_ssl_servername_pt     next;
+} ngx_autocert_client_hello_arg_t;
+
+
+static ngx_flag_t
+ngx_http_autocert_offers_tls13(SSL *ssl_conn)
+{
+    const unsigned char  *p;
+    size_t                len, i;
+
+    if (!SSL_client_hello_get0_ext(ssl_conn, TLSEXT_TYPE_supported_versions,
+                                   &p, &len)
+        || len < 3 || p[0] != len - 1 || (p[0] & 1) != 0)
+    {
+        return 0;
+    }
+
+    for (i = 1; i < len; i += 2) {
+        if (((p[i] << 8) | p[i + 1]) == TLS1_3_VERSION) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+static int
+ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
+{
+    ngx_connection_t                 *c;
+    ngx_http_connection_t            *hc;
+    ngx_http_autocert_srv_conf_t      *ascf;
+    ngx_autocert_client_hello_arg_t   *cb;
+    long                              min_version, max_version;
+    int                               rc;
+
+    c = ngx_ssl_get_connection(ssl_conn);
+    cb = SSL_CTX_get_ex_data(c->ssl->session_ctx,
+                             ngx_ssl_client_hello_arg_index);
+    rc = cb->next(ssl_conn, ad, host);
+    if (rc != SSL_TLSEXT_ERR_OK) {
+        return rc;
+    }
+
+    /* The native callback has selected the vhost, even if it did not switch
+     * SSL_CTX. SSL_new() copied group settings from the listener context,
+     * and SSL_set_SSL_CTX() cannot replace that per-SSL list. Read policy
+     * from the routed HTTP config and change only this SSL connection. */
+    hc = c->data;
+    ascf = ngx_http_get_module_srv_conf(hc->conf_ctx,
+                                       ngx_http_autocert_module);
+    if (ascf->pqc_tls != NGX_AUTOCERT_PQC_HYBRID_GROUPS
+        || !ngx_http_autocert_offers_tls13(ssl_conn))
+    {
+        return rc;
+    }
+
+    /* Version selection has not run yet. Leave TLS 1.2 group preferences
+     * alone, including when a TLS 1.3 client reaches a TLS 1.2-only socket. */
+    min_version = SSL_get_min_proto_version(ssl_conn);
+    max_version = SSL_get_max_proto_version(ssl_conn);
+    if ((SSL_get_options(ssl_conn) & SSL_OP_NO_TLSv1_3) != 0
+        || min_version > TLS1_3_VERSION
+        || (max_version != 0 && max_version < TLS1_3_VERSION))
+    {
+        return rc;
+    }
+
+    if (SSL_set1_groups_list(ssl_conn, NGX_AUTOCERT_HYBRID_GROUPS) != 1) {
+        ngx_ssl_error(NGX_LOG_INFO, c->log, 0,
+                      "autocert: failed to set per-connection hybrid groups");
+        *ad = SSL_AD_INTERNAL_ERROR;
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+
+    return rc;
+}
+
+
+static ngx_int_t
+ngx_http_autocert_chain_client_hello(ngx_conf_t *cf, SSL_CTX *ctx)
+{
+    ngx_ssl_client_hello_arg         *original;
+    ngx_autocert_client_hello_arg_t  *cb;
+
+    original = SSL_CTX_get_ex_data(ctx, ngx_ssl_client_hello_arg_index);
+    if (original == NULL || original->servername == NULL) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "autocert: missing early HTTP SNI callback");
+        return NGX_ERROR;
+    }
+
+    if (original->servername == ngx_http_autocert_client_hello) {
+        return NGX_OK;
+    }
+
+    /* Change only the dispatcher argument. Leave the native shared argument
+     * and OpenSSL's ClientHello, SNI, ALPN and cert callbacks intact. */
+    cb = ngx_palloc(cf->pool, sizeof(ngx_autocert_client_hello_arg_t));
+    if (cb == NULL) {
+        return NGX_ERROR;
+    }
+    cb->arg.servername = ngx_http_autocert_client_hello;
+    cb->next = original->servername;
+
+    if (SSL_CTX_set_ex_data(ctx, ngx_ssl_client_hello_arg_index, &cb->arg) != 1)
+    {
+        ngx_ssl_error(NGX_LOG_EMERG, cf->log, 0,
+                      "autocert: could not chain early HTTP SNI callback");
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+#endif
+
 
 ngx_int_t
 ngx_http_autocert_serve_init(ngx_conf_t *cf,
@@ -341,6 +464,21 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
 
         ascf = cscf->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
         sscf = cscf->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
+
+#if (NGX_AUTOCERT_HAVE_EARLY_SNI)
+        /* Any unrestricted context may start a connection routed to an
+         * opted-in vhost, including an unmanaged default. The native
+         * dispatcher uses the original listener context, so leave it
+         * unwrapped when its merged config sets an operator group policy. */
+        if (amcf->pqc_groups && sscf->ssl.ctx != NULL
+            && !ngx_http_autocert_pqc_operator_groups(&sscf->ecdh_curve,
+                                                      sscf->conf_commands)
+            && ngx_http_autocert_chain_client_hello(cf, sscf->ssl.ctx)
+               != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+#endif
 
         if (ascf->enable != 1) {
             /*

@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# Focused PQC handshakes. Run in an offline container, not on a shared host.
+# See ci/pqc/README.md for the exact candidate, baseline and legacy inputs.
+set -euo pipefail
+
+if (( $# < 2 || $# > 3 )); then
+    printf 'Usage: %s /abs/candidate /abs/unchanged-baseline [/abs/legacy-candidate]\n' "$0" >&2
+    exit 2
+fi
+
+candidate=$1
+baseline=$2
+legacy=${3:-}
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+prefix=$(mktemp -d "${TMPDIR:-/tmp}/ac-pqc-groups.XXXXXX")
+conf=$prefix/nginx.conf
+log=$prefix/error.log
+probe_log=$prefix/probe.log
+port_a=${PQC_GROUPS_PORT_A:-28443}
+port_b=${PQC_GROUPS_PORT_B:-28444}
+pid=
+
+stop() {
+    if [[ -n $pid ]]; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" || true
+        pid=
+    fi
+}
+
+cleanup() {
+    stop
+    rm -rf -- "${prefix:?}"
+}
+trap cleanup EXIT
+
+fail() {
+    printf 'FAIL %s\n' "$*" >&2
+    for file in "$probe_log" "$prefix/server.out" "$log"; do
+        if [[ -f $file ]]; then
+            tail -n 25 "$file" >&2
+        fi
+    done
+    exit 1
+}
+
+identify() {
+    local bin=$1 module=$2
+    [[ $bin = /* && -x $bin ]] || fail "expected an exact executable path ($bin)"
+    printf '\nserver artifact\n'
+    sha256sum -- "$bin"
+    "$bin" -V 2>&1
+    if [[ -n $module ]]; then
+        [[ $module = /* && -f $module ]] || fail "expected an exact module path ($module)"
+        sha256sum -- "$module"
+    fi
+}
+
+if ! [[ $port_a =~ ^[0-9]{1,5}$ && $port_b =~ ^[0-9]{1,5}$ ]] \
+    || (( 10#$port_a < 1 || 10#$port_a > 65535 || 10#$port_b < 1 \
+          || 10#$port_b > 65535 || 10#$port_a == 10#$port_b )); then
+    fail 'choose two distinct loopback ports between 1 and 65535'
+fi
+
+# Keep the backend default in the fixture, independent of nginx directives.
+# Leave the hybrid group implemented so the candidate can select it explicitly.
+cat > "$prefix/openssl.cnf" <<'EOF'
+openssl_conf = fixture
+config_diagnostics = 1
+[fixture]
+ssl_conf = ssl_fixture
+[ssl_fixture]
+system_default = server_defaults
+[server_defaults]
+Groups = P-256
+EOF
+
+mkdir -m 0700 "$prefix/store"
+for name in auto off unmanaged override tls12; do
+    OPENSSL_CONF=/dev/null openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$prefix/$name.key" -out "$prefix/$name.pem" -days 1 \
+        -subj "/CN=$name.example.test" > "$prefix/openssl.log" 2>&1
+done
+"${CC:-cc}" -std=c99 -Wall -Wextra -Werror "$here/pqc-groups-client.c" \
+    -o "$prefix/client" -lssl -lcrypto
+"${CC:-cc}" -std=c99 -Wall -Wextra -Werror -fPIC -shared -DPQC_GROUPS_NO_HYBRID \
+    "$here/pqc-groups-client.c" -o "$prefix/no-hybrid.so" -ldl
+OPENSSL_CONF=/dev/null openssl version
+
+begin_config() {
+    local module=$1 http_directives=$2
+    : > "$conf"
+    if [[ -n $module ]]; then
+        printf 'load_module "%s";\n' "$module" >> "$conf"
+    fi
+    cat >> "$conf" <<EOF
+daemon off;
+master_process off;
+pid "$prefix/nginx.pid";
+error_log "$log" info;
+events {}
+http {
+    access_log off;
+    autocert on;
+    autocert_store_path "$prefix/store";
+    autocert_profile shortlived;
+    # Prevent any account or provider call before ACME transport is created.
+    # In startup checks we require this trust-loading failure, not a timeout.
+    autocert_ca_trusted_certificate "$prefix/nonexistent-ca.pem";
+    autocert_challenge tls-alpn-01;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache off;
+    ssl_session_tickets off;
+    $http_directives
+EOF
+}
+
+vhost() {
+    local name=$1 listeners=$2 directives=${3:-}
+    cat >> "$conf" <<EOF
+    server {
+        $listeners
+        server_name $name.example.test;
+        ssl_certificate "$prefix/$name.pem";
+        ssl_certificate_key "$prefix/$name.key";
+        $directives
+    }
+EOF
+}
+
+mixed_config() {
+    begin_config "$1" "$2"
+    vhost unmanaged "listen 127.0.0.1:$port_a ssl default_server;
+                     listen 127.0.0.1:$port_b ssl;" 'autocert off;'
+    vhost auto "listen 127.0.0.1:$port_a ssl;
+                listen 127.0.0.1:$port_b ssl default_server;" "${3:-}"
+    vhost off "listen 127.0.0.1:$port_a ssl;
+               listen 127.0.0.1:$port_b ssl;" 'autocert_pqc off;'
+    if [[ -n ${4:-} ]]; then
+        vhost override "listen 127.0.0.1:$port_a ssl;
+                        listen 127.0.0.1:$port_b ssl;" "$4"
+    fi
+    printf '}\n' >> "$conf"
+}
+
+probe() {
+    local port=$1 sni=$2 version=$3 offers=$4 group=$5 leaf=$6 alpn=${7:--}
+    local -a keyauth_arg=()
+    if [[ $leaf != challenge ]]; then
+        leaf=$prefix/$leaf.pem
+    else
+        keyauth_arg=("${8:?expected synthetic key authorization}")
+    fi
+    OPENSSL_CONF=/dev/null timeout 5 "$prefix/client" "$port" "$sni" "$version" \
+        "$offers" "$group" "$leaf" "$alpn" "${keyauth_arg[@]}" > "$probe_log" 2>&1
+}
+
+check() {
+    local label=$1
+    shift
+    probe "$@" || fail "$label"
+    printf 'PASS %s (%s)\n' "$label" "$(<"$probe_log")"
+}
+
+start() {
+    local bin=$1 ready_leaf=$2 ready_group=$3 version=${4:-13} preload=${5:-}
+    local rc attempts
+    : > "$log"
+    OPENSSL_CONF="$prefix/openssl.cnf" LD_PRELOAD="$preload" \
+        "$bin" -p "$prefix/" -c "$conf" > "$prefix/server.out" 2>&1 &
+    pid=$!
+    for ((attempts=0; attempts<50; attempts++)); do
+        kill -0 "$pid" 2>/dev/null || fail "server exited during startup"
+        rc=0
+        probe "$port_a" - "$version" 'P-256:P-384:X25519' "$ready_group" "$ready_leaf" || rc=$?
+        if [[ $rc = 0 ]]; then
+            if grep -Fq 'autocert: failed to build ACME client' "$log"; then
+                grep -Fq "$prefix/nonexistent-ca.pem" "$log" \
+                    || fail "ACME client stopped for a reason other than fixture trust"
+                if grep -Fq 'autocert: registering ACME account' "$log"; then
+                    fail "unexpected ACME account activity"
+                fi
+                return
+            fi
+        elif [[ $rc != 2 ]]; then
+            fail "readiness could not prove the expected fixture leaf and group"
+        fi
+        sleep .1
+    done
+    fail "server or ACME isolation check did not become ready"
+}
+
+hybrid=X25519MLKEM768
+both=P-256:$hybrid
+classical=secp256r1
+candidate_so=${PQC_GROUPS_CANDIDATE_SO:-}
+baseline_so=${PQC_GROUPS_BASELINE_SO:-}
+legacy_so=${PQC_GROUPS_LEGACY_SO:-}
+keyauth=fixture-token.0123456789abcdef0123456789abcdef0123456789ab
+seed=
+if [[ ${PQC_GROUPS_TEST_ALPN:-0} = 1 ]]; then
+    seed="autocert_test_alpn auto.example.test $keyauth;"
+fi
+
+identify "$baseline" "$baseline_so"
+identify "$candidate" "$candidate_so"
+[[ $(sha256sum < "$candidate") != "$(sha256sum < "$baseline")" || \
+    ( -n $candidate_so && -n $baseline_so && \
+      $(sha256sum < "$candidate_so") != "$(sha256sum < "$baseline_so")" ) ]] \
+    || fail "candidate and baseline artifacts are identical"
+
+preferred() {
+    probe "$port_a" auto.example.test 13 "$both" "$hybrid" auto http/1.1
+}
+
+compare_classical() {
+    local run=$1
+    check "$run unmanaged default without SNI" "$port_a" - 13 "$both" "$classical" unmanaged
+    check "$run unmanaged SNI on auto-default listener" \
+        "$port_b" unmanaged.example.test 13 "$both" "$classical" unmanaged
+    check "$run off SNI on unmanaged-default listener" \
+        "$port_a" off.example.test 13 "$both" "$classical" off
+    check "$run off SNI on auto-default listener" \
+        "$port_b" off.example.test 13 "$both" "$classical" off
+    # Offer X25519 first. With TLS 1.2, the backend fixture must still win.
+    check "$run TLS 1.2 on auto SNI" \
+        "$port_a" auto.example.test 12 X25519:P-256 "$classical" auto
+    grep -Fq 'acme=classic(classic-profile)' "$log" "$prefix/server.out" || fail "$run classic profile status"
+}
+
+mixed_config "$baseline_so" ''
+start "$baseline" unmanaged "$classical"
+rc=0
+preferred || rc=$?
+if [[ $rc != 3 ]] || ! grep -Fxq \
+    "TLSv1.3 group-mismatch expected=$hybrid actual=$classical leaf=verified" "$probe_log"; then
+    fail "baseline did not fail the exact candidate assertion on group alone"
+fi
+printf 'PASS baseline negative control (%s)\n' "$(<"$probe_log")"
+check 'baseline hybrid-only fails at TLS' \
+    "$port_a" auto.example.test 13 "$hybrid" alert auto
+grep -Fq 'no suitable key share' "$log" || fail "baseline failure was not group negotiation"
+compare_classical baseline
+stop
+
+for policy in '' 'autocert_pqc auto;'; do
+    mixed_config "$candidate_so" '' "$policy"
+    start "$candidate" unmanaged "$classical"
+    check "candidate ${policy:-implicit auto} keeps OpenSSL groups with SNI" \
+        "$port_a" auto.example.test 13 "$both" "$classical" auto
+    check "candidate ${policy:-implicit auto} keeps OpenSSL groups without SNI" \
+        "$port_b" - 13 "$both" "$classical" auto
+    stop
+done
+
+opt_in='autocert_pqc_prefer_hybrid on;'
+mixed_config "$candidate_so" "$opt_in $seed" '' 'autocert_pqc_prefer_hybrid off;'
+start "$candidate" unmanaged "$classical"
+grep -Fq 'mode=auto tls=hybrid-groups-configured' "$log" "$prefix/server.out" || fail "candidate hybrid status"
+preferred || fail "candidate auto SNI on unmanaged-default listener"
+printf 'PASS candidate auto SNI on unmanaged-default listener (%s)\n' "$(<"$probe_log")"
+check 'candidate auto default without SNI' "$port_b" - 13 "$both" "$hybrid" auto
+check 'candidate auto SNI on auto-default listener' \
+    "$port_b" auto.example.test 13 "$both" "$hybrid" auto
+check 'candidate server opt-out on opted-in default listener' \
+    "$port_b" override.example.test 13 "$both" "$classical" override
+check 'candidate auto with classical-only client' \
+    "$port_a" auto.example.test 13 P-256 "$classical" auto
+check 'candidate auto with hybrid-only client' \
+    "$port_a" auto.example.test 13 "$hybrid" "$hybrid" auto
+check 'candidate disjoint groups fail at TLS' \
+    "$port_a" auto.example.test 13 brainpoolP256r1tls13 alert auto
+grep -Fq 'no suitable key share' "$log" || fail "candidate failure was not group negotiation"
+compare_classical candidate
+check 'candidate TLS 1.2 on auto default without SNI' \
+    "$port_b" - 12 X25519:P-256 "$classical" auto
+if [[ -n $seed ]]; then
+    check 'seeded ACME ALPN through auto SNI' \
+        "$port_a" auto.example.test 13 P-256 "$classical" challenge acme-tls/1 "$keyauth"
+    # Keep the handshake inputs identical and change only the expected digest.
+    rc=0
+    probe "$port_a" auto.example.test 13 P-256 "$classical" challenge acme-tls/1 \
+        "${keyauth%?}c" || rc=$?
+    if [[ $rc != 4 ]] || ! grep -Fxq \
+        "TLSv1.3 group=$classical leaf=challenge alpn=acme-tls/1 acmeIdentifier-mismatch" "$probe_log"; then
+        fail 'wrong key authorization did not fail on acmeIdentifier alone'
+    fi
+    printf 'PASS seeded ACME ALPN wrong-authorization control (%s)\n' "$(<"$probe_log")"
+    rc=0
+    probe "$port_a" auto.example.test 13 P-256 "$hybrid" challenge acme-tls/1 \
+        "${keyauth%?}c" || rc=$?
+    if [[ $rc != 1 ]] || ! grep -Fxq \
+        'invalid acmeIdentifier and unexpected TLS group' "$probe_log"; then
+        fail 'wrong group and authorization were not distinguished from a group-only mismatch'
+    fi
+    printf 'PASS seeded ACME ALPN wrong-group and wrong-authorization control\n'
+else
+    check 'unseeded ACME ALPN fails without an ordinary leaf' \
+        "$port_a" auto.example.test 13 P-256 internal auto acme-tls/1
+fi
+check 'ACME ALPN without SNI fails without an ordinary leaf' \
+    "$port_b" - 13 P-256 internal auto acme-tls/1
+stop
+
+for directive in 'ssl_ecdh_curve secp384r1;' 'ssl_conf_command Groups P-384;' \
+                 'ssl_conf_command Curves P-384;'; do
+    for scope in http server; do
+        if [[ $scope = http ]]; then
+            begin_config "$candidate_so" "$opt_in $directive"
+            vhost override "listen 127.0.0.1:$port_a ssl;"
+        else
+            begin_config "$candidate_so" "$opt_in"
+            vhost override "listen 127.0.0.1:$port_a ssl;" "$directive"
+        fi
+        printf '}\n' >> "$conf"
+        start "$candidate" override secp384r1
+        check "$scope $directive" \
+            "$port_a" override.example.test 13 "P-384:$hybrid" secp384r1 override
+        grep -Fq 'tls=unchanged(operator-groups)' "$log" "$prefix/server.out" || fail "$scope $directive status"
+        stop
+    done
+done
+
+begin_config "$candidate_so" "$opt_in"
+vhost tls12 "listen 127.0.0.1:$port_a ssl;" 'ssl_protocols TLSv1.2;'
+printf '}\n' >> "$conf"
+start "$candidate" tls12 "$classical" 12
+check 'TLS 1.2-only auto server' "$port_a" tls12.example.test 12 X25519:P-256 "$classical" tls12
+grep -Fq 'tls=unchanged(tls13-disabled)' "$log" "$prefix/server.out" || fail "TLS 1.2-only policy status"
+stop
+
+mixed_config "$candidate_so" 'autocert_pqc require;'
+if OPENSSL_CONF="$prefix/openssl.cnf" "$candidate" -t -p "$prefix/" -c "$conf" \
+    > "$prefix/server.out" 2>&1; then
+    fail 'require must reject configuration'
+fi
+grep -Fq '"autocert_pqc require" cannot be enforced for server "auto.example.test"' \
+    "$prefix/server.out" "$log" || fail 'require rejected for an unexpected reason'
+printf 'PASS strict require rejected at config time\n'
+
+unsupported() {
+    local run=$1
+    grep -Fq 'mode=auto tls=unchanged(backend-algorithms-unavailable)' "$log" "$prefix/server.out" \
+        || fail "$run did not report hybrid group unavailable"
+    check "$run auto falls back" "$port_a" auto.example.test 13 "$both" "$classical" auto
+    check "$run auto default without SNI falls back" "$port_b" - 13 "$both" "$classical" auto
+    check "$run hybrid-only fails at TLS" "$port_a" auto.example.test 13 "$hybrid" alert auto
+    grep -Fq 'no suitable key share' "$log" || fail "$run failure was not group negotiation"
+}
+
+mixed_config "$candidate_so" "$opt_in"
+start "$candidate" unmanaged "$classical" 13 "$prefix/no-hybrid.so"
+grep -Fq 'PQC fixture: backend rejected requested hybrid group list' "$prefix/server.out" \
+    || fail "simulated unsupported backend did not intercept the candidate probe"
+unsupported 'simulated unsupported backend'
+stop
+
+if [[ -n $legacy ]]; then
+    identify "$legacy" "$legacy_so"
+    mixed_config "$legacy_so" "$opt_in"
+    start "$legacy" unmanaged "$classical"
+    unsupported 'real legacy backend'
+    stop
+else
+    printf 'NOT RUN optional real legacy backend (no exact legacy binary supplied)\n'
+fi
