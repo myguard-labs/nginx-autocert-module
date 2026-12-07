@@ -134,6 +134,11 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       offsetof( ngx_http_autocert_srv_conf_t, pqc_mode ),
       ngx_http_autocert_pqc_modes },
 
+    { ngx_string( "autocert_pqc_prefer_hybrid" ),
+      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof( ngx_http_autocert_srv_conf_t, pqc_prefer_hybrid ), NULL },
+
     /* ACME account contact email (was the optional 2nd arg of `autocert on`;
      * split out for clarity so `autocert on|off` is a plain switch). MAIN+SRV,
      * per-CA: the first non-empty contact in a CA group supplies that CA's
@@ -805,6 +810,7 @@ ngx_http_autocert_create_srv_conf(ngx_conf_t *cf)
     /* ascf->email is zeroed by pcalloc */
     ascf->enable = NGX_CONF_UNSET;
     ascf->pqc_mode = NGX_CONF_UNSET_UINT;
+    ascf->pqc_prefer_hybrid = NGX_CONF_UNSET;
 
     /* M1 prep: per-server CA knobs unset until M4 wires SRV-scope directives +
      * merge. ca_conf str fields are zeroed by pcalloc (= unset); only the flag
@@ -830,6 +836,7 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_str_value(conf->email, prev->email, "");
     ngx_conf_merge_uint_value(conf->pqc_mode, prev->pqc_mode,
                               NGX_AUTOCERT_PQC_AUTO);
+    ngx_conf_merge_value(conf->pqc_prefer_hybrid, prev->pqc_prefer_hybrid, 0);
 
     /*
      * M4 CA-config inheritance. The CA selector is the pair {autocert_ca,
@@ -991,11 +998,13 @@ ngx_http_autocert_pqc_reason(ngx_autocert_pqc_status_e status)
         "operator-groups",
         "tls13-disabled",
         "backend-algorithms-unavailable",
-        "backend-mtc-unavailable",
+        "early-sni-hook-unavailable",
         "custom-ca-unqualified",
         "classic-profile",
         "not-implemented",
-        "pq-order-configured"
+        "pq-order-configured",
+        "hybrid-groups-configured",
+        "hybrid-opt-in-off"
     };
 
     return reasons[status];
@@ -1069,36 +1078,8 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
-static ngx_flag_t
-ngx_http_autocert_pqc_operator_groups(ngx_http_ssl_srv_conf_t *sscf)
-{
-    ngx_keyval_t  *cmd;
-    ngx_uint_t     i;
-
-    if (sscf->ecdh_curve.len != sizeof("auto") - 1
-        || ngx_strncmp(sscf->ecdh_curve.data, "auto", sizeof("auto") - 1) != 0)
-    {
-        return 1;
-    }
-
-    if (sscf->conf_commands != NULL) {
-        cmd = sscf->conf_commands->elts;
-        for (i = 0; i < sscf->conf_commands->nelts; i++) {
-            if (ngx_strcasecmp(cmd[i].key.data, (u_char *) "Groups") == 0
-                || ngx_strcasecmp(cmd[i].key.data, (u_char *) "Curves") == 0)
-            {
-                return 1;
-            }
-        }
-    }
-
-    return 0;
-}
-
-
 static ngx_autocert_pqc_status_e
-ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf,
-    const ngx_autocert_tls_caps_t *caps)
+ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf)
 {
     SSL_CTX  *ctx;
     long      min_version, max_version;
@@ -1108,7 +1089,9 @@ ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf,
         return NGX_AUTOCERT_PQC_NO_TLS_CONTEXT;
     }
 
-    if (ngx_http_autocert_pqc_operator_groups(sscf)) {
+    if (ngx_http_autocert_pqc_operator_groups(&sscf->ecdh_curve,
+                                              sscf->conf_commands))
+    {
         return NGX_AUTOCERT_PQC_OPERATOR_GROUPS;
     }
 
@@ -1122,15 +1105,15 @@ ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf,
         return NGX_AUTOCERT_PQC_TLS13_DISABLED;
     }
 
-    if (caps->mlkem == 0 || caps->mldsa == 0) {
+    if (!ngx_autocert_tls_has_hybrid_groups(ctx)) {
         return NGX_AUTOCERT_PQC_NO_ALGORITHMS;
     }
 
-    if ((caps->available_apis & NGX_AUTOCERT_TLS_MTC_CREDENTIALS) == 0) {
-        return NGX_AUTOCERT_PQC_NO_MTC;
-    }
-
-    return NGX_AUTOCERT_PQC_NOT_IMPLEMENTED;
+#if (NGX_AUTOCERT_HAVE_EARLY_SNI)
+    return NGX_AUTOCERT_PQC_HYBRID_GROUPS;
+#else
+    return NGX_AUTOCERT_PQC_NO_EARLY_SNI;
+#endif
 }
 
 
@@ -1198,7 +1181,12 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     }
 
     sscf = cscf->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
-    ascf->pqc_tls = ngx_http_autocert_pqc_tls(sscf, caps);
+    /* OpenSSL's system-wide group policy is not inspectable here. Only
+     * replace it when explicitly requested. Keep diagnostics for require. */
+    ascf->pqc_tls = ascf->pqc_mode == NGX_AUTOCERT_PQC_AUTO
+                    && !ascf->pqc_prefer_hybrid
+                    ? NGX_AUTOCERT_PQC_HYBRID_OPT_IN_OFF
+                    : ngx_http_autocert_pqc_tls(sscf);
     ascf->pqc_acme = ngx_http_autocert_pqc_acme(amcf, &ascf->ca_conf, caps);
 
     if (ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE) {
@@ -1213,10 +1201,15 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
         return NGX_ERROR;
     }
 
+    amcf->pqc_groups |= ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS;
+
     ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                  "autocert: pqc server \"%V\" mode=auto tls=unchanged(%s) "
+                  "autocert: pqc server \"%V\" mode=auto tls=%s%s%s "
                   "acme=%s(%s)", &cscf->server_name,
+                  ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS
+                  ? "" : "unchanged(",
                   ngx_http_autocert_pqc_reason(ascf->pqc_tls),
+                  ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS ? "" : ")",
                   ascf->pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
                   ? "candidate" : "classic",
                   ngx_http_autocert_pqc_reason(ascf->pqc_acme));

@@ -24,6 +24,10 @@
 #define NGX_AUTOCERT_TLS_OBS_CHAIN        0x040u
 #define NGX_AUTOCERT_TLS_OBS_TAI          0x080u
 
+/* Separate the hybrid into its own TLS 1.3 preference tuple. A single
+ * colon-separated list may prefer a classical key share sent by the peer. */
+#define NGX_AUTOCERT_HYBRID_GROUPS        "X25519MLKEM768/DEFAULT"
+
 typedef struct {
     unsigned  mlkem;          /* Fetchable EVP_KEM variants */
     unsigned  mldsa;          /* Fetchable EVP_SIGNATURE variants */
@@ -41,5 +45,8 @@ typedef struct {
  */
 void ngx_autocert_tls_probe(OSSL_LIB_CTX *libctx, const char *propq,
     ngx_autocert_tls_caps_t *caps);
+
+/* Test the actual HTTP server context's backend, without modifying it. */
+int ngx_autocert_tls_has_hybrid_groups(SSL_CTX *ctx);
 
 #endif /* _NGX_AUTOCERT_TLS_CAPS_H_INCLUDED_ */

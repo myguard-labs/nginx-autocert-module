@@ -4,8 +4,12 @@ set -euo pipefail
 
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
-HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
-test -f "$HTTP_SO"
+load_module=
+if [ "${PQC_POLICY_STATIC:-0}" != 1 ]; then
+    HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
+    test -f "$HTTP_SO"
+    load_module="load_module \"$HTTP_SO\";"
+fi
 
 PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/ac-pqc-policy.XXXXXX")
 trap 'rm -rf -- "$PREFIX"' EXIT
@@ -28,7 +32,7 @@ check() {
     checks_run=$((checks_run + 1))
     : > "$LOG"
     cat > "$CONF" <<EOF
-load_module $HTTP_SO;
+$load_module
 error_log $LOG notice;
 events {}
 http {
@@ -45,27 +49,55 @@ EOF
         exit 1
     fi
     for want in "$@"; do
-        if ! grep -Fq -- "$want" "$PREFIX/output" "$LOG"; then
-            printf 'FAIL %s: missing %s\n' "$label" "$want"
-            cat "$PREFIX/output" "$LOG"
-            exit 1
-        fi
+        case "$want" in
+            regex:*) grep -Eq -- "${want#regex:}" "$PREFIX/output" "$LOG" && continue ;;
+            *) grep -Fq -- "$want" "$PREFIX/output" "$LOG" && continue ;;
+        esac
+        printf 'FAIL %s: missing %s\n' "$label" "$want"
+        cat "$PREFIX/output" "$LOG"
+        exit 1
     done
     printf 'PASS %s (%s)\n' "$label" "$verdict"
 }
 
 static="ssl_certificate $PREFIX/cert.pem; ssl_certificate_key $PREFIX/key.pem;"
 managed="listen $PORT ssl; server_name managed.example.test;"
-tls_fallback='unchanged('
+tls_status='(hybrid-groups-configured|unchanged\((backend-algorithms-unavailable|early-sni-hook-unavailable)\))'
 acme_fallback='classic('
 if [ "${PQC_POLICY_LEGACY:-0}" = 1 ]; then
-    tls_fallback='unchanged(backend-algorithms-unavailable)'
+    tls_status='unchanged\(backend-algorithms-unavailable\)'
     acme_fallback='classic(backend-algorithms-unavailable)'
+elif [ "${PQC_POLICY_HYBRID:-0}" = 1 ]; then
+    tls_status='hybrid-groups-configured'
 fi
 
 check default-auto accept "$static server { $managed }" \
-    "pqc server \"managed.example.test\" mode=auto tls=$tls_fallback" \
+    'pqc server "managed.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme=' \
     "pqc CA group 1 mode=auto acme=$acme_fallback"
+check explicit-auto accept "$static server { $managed autocert_pqc auto; }" \
+    'pqc server "managed.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme='
+check server-hybrid-opt-in accept "$static autocert_pqc_prefer_hybrid off;
+    server { $managed autocert_pqc_prefer_hybrid on; }" \
+    "regex:pqc server \"managed[.]example[.]test\" mode=auto tls=$tls_status acme=" \
+    "pqc CA group 1 mode=auto acme=$acme_fallback"
+check inherited-hybrid-opt-in accept "$static autocert_pqc_prefer_hybrid on;
+    server { $managed }
+    server { listen $PORT ssl; server_name native.example.test;
+             autocert_pqc_prefer_hybrid off; }
+    server { listen $PORT ssl; server_name off.example.test; autocert_pqc off; }" \
+    "regex:pqc server \"managed[.]example[.]test\" mode=auto tls=$tls_status acme=" \
+    'pqc server "native.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme=' \
+    'pqc server "off.example.test" mode=off tls=disabled acme=disabled'
+check invalid-hybrid-flag reject 'autocert_pqc_prefer_hybrid auto;' \
+    'invalid value "auto" in "autocert_pqc_prefer_hybrid" directive'
+check missing-hybrid-flag reject 'autocert_pqc_prefer_hybrid;' \
+    'invalid number of arguments in "autocert_pqc_prefer_hybrid" directive'
+check duplicate-hybrid-flag reject \
+    'autocert_pqc_prefer_hybrid on; autocert_pqc_prefer_hybrid off;' \
+    '"autocert_pqc_prefer_hybrid" directive is duplicate'
+check location-hybrid-flag reject 'server {
+    location / { autocert_pqc_prefer_hybrid on; }
+}' '"autocert_pqc_prefer_hybrid" directive is not allowed here'
 check mixed-vhosts-and-cas accept "$static
     autocert_pqc off;
     server { listen $PORT ssl; server_name inherited.example.test; }
@@ -76,7 +108,7 @@ check mixed-vhosts-and-cas accept "$static
     server { listen $PORT ssl; server_name static.example.test; autocert off;
              autocert_pqc require; }" \
     'pqc server "inherited.example.test" mode=off tls=disabled acme=disabled' \
-    "pqc server \"override.example.test\" mode=auto tls=$tls_fallback" \
+    'pqc server "override.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme=' \
     'acme=classic(custom-ca-unqualified)' \
     'pqc CA group 1 mode=auto+off acme=classic(' \
     'pqc CA group 2 mode=auto acme=classic(custom-ca-unqualified)' \
@@ -107,6 +139,10 @@ check inherited-require-fails-closed reject "$static autocert_pqc require;
     server { $managed }" \
     '"autocert_pqc require" cannot be enforced for server "managed.example.test"' \
     'strict PQC is not implemented'
+check opted-in-require-fails-closed reject "$static autocert_pqc_prefer_hybrid on;
+    server { $managed autocert_pqc require; }" \
+    '"autocert_pqc require" cannot be enforced for server "managed.example.test"' \
+    'strict PQC is not implemented'
 check shared-listener-and-ca-require reject "$static
     server { $managed autocert_pqc off; }
     server { listen $PORT ssl; server_name strict.example.test; autocert_pqc require; }" \
@@ -122,14 +158,16 @@ check duplicate-mode reject 'autocert_pqc auto; autocert_pqc off;' \
 check no-tls-context reject "autocert_pqc require;
     server { listen $PORT; server_name plaintext.example.test; }" \
     'TLS: no-tls-context'
-check explicit-curves accept "$static ssl_ecdh_curve prime256v1;
+check explicit-curves accept "$static autocert_pqc_prefer_hybrid on;
+    ssl_ecdh_curve prime256v1;
     server { $managed }" 'tls=unchanged(operator-groups)'
 check explicit-groups-require reject "$static ssl_conf_command Groups P-256;
     server { $managed autocert_pqc require; }" 'TLS: operator-groups'
-check explicit-curves-alias accept "$static
+check explicit-curves-alias accept "$static autocert_pqc_prefer_hybrid on;
     server { $managed ssl_conf_command Curves P-256; }" \
     'tls=unchanged(operator-groups)'
-check tls12-only accept "$static server { $managed ssl_protocols TLSv1.2; }" \
+check tls12-only accept "$static autocert_pqc_prefer_hybrid on;
+    server { $managed ssl_protocols TLSv1.2; }" \
     'tls=unchanged(tls13-disabled)'
 check custom-ca-require reject "$static server { $managed autocert_pqc require;
     autocert_ca https://custom.example.test/directory; }" \

@@ -1,0 +1,280 @@
+/* Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Loopback-only handshake oracle for pqc-groups.sh. Keep connection/setup,
+ * incoming TLS alerts and a verified-but-wrong group distinguishable.
+ */
+
+#if defined(PQC_GROUPS_NO_HYBRID)
+
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <openssl/ssl.h>
+
+/* Fixture-only fault injection. Leave the backend's classical operations
+ * intact and give autocert the same group-list rejection as an older build. */
+long
+SSL_ctrl(SSL *ssl, int cmd, long value, void *arg)
+{
+    long (*next)(SSL *, int, long, void *);
+
+    if (cmd == SSL_CTRL_SET_GROUPS_LIST && arg != NULL
+        && strstr(arg, "X25519MLKEM768") != NULL)
+    {
+        fputs("PQC fixture: backend rejected requested hybrid group list\n", stderr);
+        return 0;
+    }
+
+    next = (long (*)(SSL *, int, long, void *)) dlsym(RTLD_NEXT, "SSL_ctrl");
+    if (next == NULL) {
+        abort();
+    }
+    return next(ssl, cmd, value, arg);
+}
+
+#else
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/sha.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+
+static int peer_alert;
+
+enum { CHALLENGE_DIGEST_MISMATCH = 4 };
+
+static int
+challenge_san_matches(X509 *leaf, const char *host)
+{
+    GENERAL_NAMES *names = X509_get_ext_d2i(leaf, NID_subject_alt_name, NULL, NULL);
+    const GENERAL_NAME *name;
+    int match = 0;
+
+    /* A challenge certificate has one exact DNS SAN, without wildcards. */
+    if (names != NULL && sk_GENERAL_NAME_num(names) == 1) {
+        name = sk_GENERAL_NAME_value(names, 0);
+        if (name != NULL && name->type == GEN_DNS) {
+            const ASN1_IA5STRING *dns = name->d.dNSName;
+            size_t len = strlen(host);
+
+            match = dns != NULL && ASN1_STRING_length(dns) > 0
+                    && (size_t) ASN1_STRING_length(dns) == len
+                    && OPENSSL_strncasecmp((const char *) ASN1_STRING_get0_data(dns),
+                                            host, len) == 0;
+        }
+    }
+    GENERAL_NAMES_free(names);
+    return match;
+}
+
+static int
+challenge_digest_matches(X509_EXTENSION *ext, const char *keyauth)
+{
+    const ASN1_OCTET_STRING *value = X509_EXTENSION_get_data(ext);
+    const unsigned char *der = ASN1_STRING_get0_data(value);
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+
+    /* extnValue contains the DER of a 32-byte OCTET STRING, not a raw digest. */
+    return ASN1_STRING_length(value) == 2 + SHA256_DIGEST_LENGTH
+           && der[0] == V_ASN1_OCTET_STRING && der[1] == SHA256_DIGEST_LENGTH
+           && SHA256((const unsigned char *) keyauth, strlen(keyauth), digest) != NULL
+           && memcmp(der + 2, digest, sizeof(digest)) == 0;
+}
+
+static void
+record_alert(const SSL *ssl, int event, int value)
+{
+    (void) ssl;
+
+    if (event == (SSL_CB_READ | SSL_CB_ALERT)) {
+        peer_alert = value & 255;
+    }
+}
+
+int
+main(int argc, char **argv)
+{
+    struct sockaddr_in addr = { .sin_family = AF_INET };
+    SSL_CTX *ctx = NULL;
+    SSL *ssl = NULL;
+    BIO *pem = NULL;
+    X509 *leaf = NULL, *expected = NULL;
+    ASN1_OBJECT *challenge_oid = NULL;
+    X509_EXTENSION *challenge_ext = NULL;
+    const unsigned char *alpn;
+    unsigned int alpn_len;
+    const char *group, *want_alpn;
+    unsigned char alpn_offer[256];
+    char *end;
+    long port;
+    int fd = -1, version, rc = 1, hs, ext, group_matches;
+
+    if (argc < 8 || argc > 9
+        || (strcmp(argv[6], "challenge") == 0
+            ? argc != 9 || argv[8][0] == '\0' || strcmp(argv[7], "acme-tls/1") != 0
+            : argc != 8))
+    {
+        fprintf(stderr, "usage: %s PORT SNI|- 12|13 GROUPS GROUP|alert|internal "
+                "LEAF|challenge ALPN|- [KEY_AUTHORIZATION for challenge]\n",
+                argv[0]);
+        return 1;
+    }
+
+    errno = 0;
+    port = strtol(argv[1], &end, 10);
+    if (errno || *end != '\0' || port < 1 || port > 65535) {
+        goto done;
+    }
+    addr.sin_port = htons((unsigned short) port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (strcmp(argv[3], "13") == 0) {
+        version = TLS1_3_VERSION;
+    } else if (strcmp(argv[3], "12") == 0) {
+        version = TLS1_2_VERSION;
+    } else {
+        goto done;
+    }
+
+    ctx = SSL_CTX_new(TLS_client_method());
+    if (ctx == NULL || !SSL_CTX_set_min_proto_version(ctx, version)
+        || !SSL_CTX_set_max_proto_version(ctx, version))
+    {
+        goto done;
+    }
+    SSL_CTX_set_info_callback(ctx, record_alert);
+
+    if (strcmp(argv[6], "challenge") != 0) {
+        pem = BIO_new_file(argv[6], "r");
+        if (pem == NULL || (expected = PEM_read_bio_X509(pem, NULL, NULL, NULL)) == NULL
+            || !X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), expected))
+        {
+            goto done;
+        }
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    }
+
+    ssl = SSL_new(ctx);
+    if (ssl == NULL || !SSL_set1_groups_list(ssl, argv[4])
+        || (strcmp(argv[2], "-") != 0 && !SSL_set_tlsext_host_name(ssl, argv[2])))
+    {
+        goto done;
+    }
+
+    want_alpn = argv[7];
+    if (strcmp(want_alpn, "-") != 0) {
+        size_t len = strlen(want_alpn);
+        if (len == 0 || len > 255) {
+            goto done;
+        }
+        alpn_offer[0] = (unsigned char) len;
+        memcpy(alpn_offer + 1, want_alpn, len);
+        if (SSL_set_alpn_protos(ssl, alpn_offer, (unsigned int) len + 1) != 0) {
+            goto done;
+        }
+    }
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0 || connect(fd, (const struct sockaddr *) &addr, sizeof(addr)) < 0) {
+        rc = errno == ECONNREFUSED ? 2 : 1;
+        perror("loopback connect");
+        goto done;
+    }
+    if (!SSL_set_fd(ssl, fd)) {
+        goto done;
+    }
+
+    hs = SSL_connect(ssl);
+    leaf = SSL_get1_peer_certificate(ssl);
+
+    if (strcmp(argv[5], "alert") == 0 || strcmp(argv[5], "internal") == 0) {
+        int want_alert = strcmp(argv[5], "alert") == 0 ? SSL_AD_HANDSHAKE_FAILURE
+                                                     : SSL_AD_INTERNAL_ERROR;
+        if (hs != 1 && peer_alert == want_alert && leaf == NULL) {
+            printf("peer-alert=%d no-peer-leaf\n", peer_alert);
+            rc = 0;
+        }
+        goto done;
+    }
+
+    if (hs != 1 || SSL_version(ssl) != version || leaf == NULL) {
+        goto done;
+    }
+
+    if (expected != NULL) {
+        if (SSL_get_verify_result(ssl) != X509_V_OK || X509_cmp(leaf, expected) != 0) {
+            fprintf(stderr, "unexpected TLS leaf\n");
+            goto done;
+        }
+    } else {
+        challenge_oid = OBJ_txt2obj("1.3.6.1.5.5.7.1.31", 1);
+        ext = challenge_oid == NULL ? -1 : X509_get_ext_by_OBJ(leaf, challenge_oid, -1);
+        challenge_ext = ext < 0 ? NULL : X509_get_ext(leaf, ext);
+        if (challenge_ext == NULL || !X509_EXTENSION_get_critical(challenge_ext)
+            || X509_get_ext_by_OBJ(leaf, challenge_oid, ext) != -1
+            || !challenge_san_matches(leaf, argv[2]))
+        {
+            fprintf(stderr, "invalid critical acmeIdentifier or acme-tls/1 SAN\n");
+            goto done;
+        }
+    }
+
+    SSL_get0_alpn_selected(ssl, &alpn, &alpn_len);
+    if (strcmp(want_alpn, "-") != 0
+        && (alpn_len != strlen(want_alpn) || memcmp(alpn, want_alpn, alpn_len) != 0))
+    {
+        fprintf(stderr, "unexpected ALPN\n");
+        goto done;
+    }
+
+    group = SSL_group_to_name(ssl, SSL_get_negotiated_group(ssl));
+    group_matches = group != NULL && strcmp(group, argv[5]) == 0;
+    if (challenge_ext != NULL && !challenge_digest_matches(challenge_ext, argv[8])) {
+        if (!group_matches) {
+            fprintf(stderr, "invalid acmeIdentifier and unexpected TLS group\n");
+            goto done;
+        }
+        fprintf(stderr, "%s group=%s leaf=challenge alpn=%s acmeIdentifier-mismatch\n",
+                SSL_get_version(ssl), group, want_alpn);
+        rc = CHALLENGE_DIGEST_MISMATCH;
+    } else if (!group_matches) {
+        fprintf(stderr, "%s group-mismatch expected=%s actual=%s leaf=%s\n",
+                SSL_get_version(ssl), argv[5], group != NULL ? group : "(none)",
+                challenge_ext != NULL ? "challenge" : "verified");
+        rc = 3;
+    } else {
+        printf("%s group=%s leaf=%s alpn=%s\n", SSL_get_version(ssl), group,
+               expected != NULL ? "verified" : "challenge", want_alpn);
+        rc = 0;
+    }
+
+done:
+    if (rc == 1) {
+        fprintf(stderr, "handshake assertion failed (peer alert %d)\n", peer_alert);
+        ERR_print_errors_fp(stderr);
+    }
+    ASN1_OBJECT_free(challenge_oid);
+    X509_free(expected);
+    X509_free(leaf);
+    BIO_free(pem);
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    if (fd >= 0) {
+        (void) close(fd);
+    }
+    return rc;
+}
+
+#endif

@@ -65,3 +65,43 @@ version 40.0.0 or later. It creates one classical order and checks the CSR key,
 DNS name and issuer signature. The control bypasses challenge validation and
 runs independently of the module. Its
 HTTPS certificate check is disabled solely for that loopback test server.
+
+## TLS groups on real vhosts
+
+Run the focused checks for each nginx/Angie flavor in a disposable Linux
+container with no network beyond loopback. Use a candidate and an unchanged
+baseline of the same flavor, built with the same server and OpenSSL versions.
+The fixture requires an OpenSSL 3.5+ client and a candidate using shared
+OpenSSL libraries, so the simulated unsupported-backend case can use
+`LD_PRELOAD`. The server and module can be statically or dynamically linked
+to one another.
+
+```bash
+SERVER_BIN=/abs/candidate PQC_POLICY_STATIC=1 PQC_POLICY_HYBRID=1 \
+    bash ci/tests/e2e/pqc-policy.sh
+bash ci/tests/e2e/pqc-groups.sh /abs/candidate /abs/unchanged-baseline
+```
+
+For dynamic modules, set `PQC_GROUPS_CANDIDATE_SO` and
+`PQC_GROUPS_BASELINE_SO` to their exact paths. For the config check, omit
+`PQC_POLICY_STATIC` and set `NGX_BUILD_DIR` to the tree holding the candidate
+module in `objs/`. If the candidate is built with `AUTOCERT_TEST=1`, set
+`PQC_GROUPS_TEST_ALPN=1` to check a seeded `acme-tls/1` challenge certificate.
+Otherwise the suite checks that an unseeded challenge cannot receive the
+ordinary leaf. Both modes also verify ordinary ALPN negotiation.
+
+The fixture logs artifact hashes and backend identities, uses distinct
+local leaves and blocks ACME client setup with an absent trust file before
+an account request can start. Its server-only OpenSSL config starts from
+P-256 without an nginx TLS group directive on either auto vhost. The exact
+hybrid assertion must fail against baseline with a verified leaf and an
+observed P-256 group, then pass against the candidate with `X25519MLKEM768`
+and `autocert_pqc_prefer_hybrid on`. The candidate keeps P-256 for implicit
+and explicit `auto` without that flag and for a server that overrides an
+inherited opt-in with `autocert_pqc_prefer_hybrid off`. A separate
+hybrid-only baseline check must fail at TLS key-share selection. The
+unsupported-backend simulation rejects hybrid group configuration on the
+candidate without changing its code or disabling classical TLS. Optionally
+pass a third exact candidate binary built against an independently identified
+older OpenSSL and, if dynamic, set `PQC_GROUPS_LEGACY_SO` for a real backend
+check as well.
