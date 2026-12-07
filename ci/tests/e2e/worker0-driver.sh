@@ -22,12 +22,15 @@
 # `wait_armed` / A1) catches it — RC=1, confirmed by an actual run, not reasoning.
 #
 # Usage: worker0-driver.sh   (env: NGX_BUILD_DIR, optional AC_TEST_PORT)
+# Build with AUTOCERT_TEST=1 for the idle-lock and test seed controls.
 set -euo pipefail
 
 N="${NGX_BUILD_DIR:?set NGX_BUILD_DIR to the built nginx/angie tree}"
 SRV=nginx; [ -x "$N/objs/angie" ] && SRV=angie
 HTTP_SO="$N/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
+
+python3 "$(dirname "${BASH_SOURCE[0]}")/driver-idle-lock.py" "$N/objs/$SRV" "$HTTP_SO"
 
 PORT="${AC_TEST_PORT:-${AC_PORT_18185:-18185}}"
 P=/tmp/ac-worker0
