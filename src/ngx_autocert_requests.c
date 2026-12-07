@@ -820,9 +820,9 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *shm_zone, time_t ttl,
 }
 
 
-ngx_int_t
-ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
-    ngx_uint_t state, time_t next_eligible)
+static ngx_int_t
+ngx_autocert_requests_transition(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
+    ngx_uint_t state, time_t next_eligible, ngx_uint_t reset_backoff)
 {
     ngx_slab_pool_t             *shpool;
     ngx_autocert_requests_sh_t  *sh;
@@ -868,7 +868,9 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     rn->state = state;
     if (state == NGX_AUTOCERT_REQ_ISSUED) {
         rn->available = 1;
-        rn->fail_count = 0;
+        if (reset_backoff) {
+            rn->fail_count = 0;
+        }
     } else if (state == NGX_AUTOCERT_REQ_DENIED) {
         rn->available = 0;
     }
@@ -905,4 +907,22 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
 
     ngx_shmtx_unlock(&shpool->mutex);
     return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
+    ngx_uint_t state, time_t next_eligible)
+{
+    return ngx_autocert_requests_transition(shm_zone, host, state,
+                                             next_eligible, 0);
+}
+
+
+ngx_int_t
+ngx_autocert_requests_record_issuance(ngx_shm_zone_t *shm_zone,
+    ngx_str_t *host, time_t next_eligible)
+{
+    return ngx_autocert_requests_transition(shm_zone, host,
+                NGX_AUTOCERT_REQ_ISSUED, next_eligible, 1);
 }

@@ -654,6 +654,7 @@ test_set_state(ngx_shm_zone_t *zone)
 {
     ngx_str_t  h = S("transition.example.com");
     ngx_str_t  absent = S("nope.example.com");
+    ngx_str_t  invalid = S("");
 
     CHECK(ngx_autocert_requests_ensure(zone, &h) == NGX_AUTOCERT_REQ_REQUESTED,
           "set_state: seed host");
@@ -695,11 +696,20 @@ test_set_state(ngx_shm_zone_t *zone)
           "set_state rejects UNKNOWN (0)");
     CHECK(ngx_autocert_requests_state(zone, &h) != NGX_AUTOCERT_REQ_UNKNOWN,
           "set_state(UNKNOWN) did not clobber the existing node to sentinel");
+
+    CHECK(ngx_autocert_requests_record_issuance(zone, &absent, 0) == NGX_OK
+          && ngx_autocert_requests_state(zone, &absent)
+             == NGX_AUTOCERT_REQ_UNKNOWN,
+          "record_issuance on an absent host is a no-op");
+    CHECK(ngx_autocert_requests_record_issuance(zone, &invalid, 0) == NGX_ERROR,
+          "record_issuance rejects an invalid host");
+    CHECK(ngx_autocert_requests_record_issuance(NULL, &h, 0) == NGX_ERROR,
+          "record_issuance rejects a missing zone");
 }
 
 
 static void
-test_issued_resets_backoff(void)
+test_issued_backoff(ngx_uint_t new_order)
 {
     ngx_shm_zone_t             *zone;
     ngx_autocert_requests_sh_t *sh;
@@ -707,6 +717,7 @@ test_issued_resets_backoff(void)
     ngx_str_t                   host = S("retry.example.com");
     time_t                      deadline, delay;
     ngx_uint_t                  i;
+    ngx_int_t                   rc;
 
     zone = ngx_autocert_test_zone_create();
     if (zone == NULL
@@ -719,6 +730,10 @@ test_issued_resets_backoff(void)
     }
     sh = ((ngx_slab_pool_t *) zone->shm.addr)->data;
     request = (ngx_autocert_request_t *) sh->rbtree.root;
+
+    CHECK(ngx_autocert_requests_set_state(zone, &host,
+              NGX_AUTOCERT_REQ_ISSUED, 0) == NGX_OK,
+          "retry streak starts with a published leaf");
 
     deadline = ngx_time() + 60;
     CHECK(ngx_autocert_requests_set_state(zone, &host,
@@ -738,7 +753,16 @@ test_issued_resets_backoff(void)
           "fifth consecutive failure backs off for 4800 seconds");
 
     CHECK(ngx_autocert_requests_set_state(zone, &host,
-              NGX_AUTOCERT_REQ_ISSUED, deadline) == NGX_OK
+              NGX_AUTOCERT_REQ_PENDING, 0) == NGX_OK,
+          "retry streak: claim after five failures");
+    if (new_order) {
+        rc = ngx_autocert_requests_record_issuance(zone, &host, deadline);
+    } else {
+        rc = ngx_autocert_requests_set_state(zone, &host,
+                 NGX_AUTOCERT_REQ_ISSUED, deadline);
+    }
+    CHECK(rc == NGX_OK
+          && ngx_autocert_requests_state(zone, &host) == NGX_AUTOCERT_REQ_ISSUED
           && request->next_eligible == deadline
           && ngx_autocert_requests_available(zone, &host),
           "issued preserves the explicit deadline and publishes availability");
@@ -747,9 +771,14 @@ test_issued_resets_backoff(void)
           && ngx_autocert_requests_available(zone, &host),
           "later failure retains published availability");
     delay = request->next_eligible - request->last_attempt;
-    fprintf(stderr, "retry delay after issuance: %lld seconds\n",
+    fprintf(stderr, "retry delay after %s: %lld seconds\n",
+            new_order ? "successful issuance" : "republication",
             (long long) delay);
-    CHECK(delay == 300, "first failure after issuance backs off for 300 seconds");
+    if (new_order) {
+        CHECK(delay == 300, "a successful order resets the streak");
+    } else {
+        CHECK(delay == 9600, "republication preserves the failure streak");
+    }
 
     ngx_autocert_test_zone_destroy();
 }
@@ -1288,7 +1317,8 @@ main(void)
     ngx_autocert_test_zone_destroy();
 
     /* suites that need a fresh (empty) zone */
-    test_issued_resets_backoff();
+    test_issued_backoff(0);
+    test_issued_backoff(1);
     test_cap();
     test_collision();
     test_version_mismatch_failsafe();
