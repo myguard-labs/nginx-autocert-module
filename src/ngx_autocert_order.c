@@ -1838,6 +1838,8 @@ ngx_autocert_order_dns_hook(ngx_autocert_order_t *order, ngx_str_t *hook,
 static ngx_int_t
 ngx_autocert_order_publish_dns(ngx_autocert_order_t *order)
 {
+    ngx_str_t  base;
+
     if (ngx_http_autocert_dns01_txt(order->pool, &order->keyauth,
                                     &order->dns_txt_value)
         != NGX_OK)
@@ -1848,10 +1850,17 @@ ngx_autocert_order_publish_dns(ngx_autocert_order_t *order)
         return NGX_ERROR;
     }
 
+    /* Report the same owner as the hook, without changing the identifier. */
+    base = order->domain;
+    if (base.len >= 2 && base.data[0] == '*' && base.data[1] == '.') {
+        base.data += 2;
+        base.len -= 2;
+    }
+
     ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                   "autocert: dns-01 challenge for \"%V\": publish TXT "
                   "_acme-challenge.%V = \"%V\"",
-                  &order->domain, &order->domain, &order->dns_txt_value);
+                  &order->domain, &base, &order->dns_txt_value);
 
     /*
      * D3: publish the TXT via the operator add-hook. Mark dns_set BEFORE the
