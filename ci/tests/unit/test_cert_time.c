@@ -736,6 +736,29 @@ test_cmp_current_time_zero_is_rejected(void)
 
 
 static void
+check_encrypted_pair(const char *cert_path, const char *key_path, EVP_PKEY *key)
+{
+    unsigned char  passphrase[] = "fixture-only";
+    time_t         out = 0;
+    FILE          *f;
+
+    f = fopen(key_path, "wb");
+    CHECK(f != NULL, "opened the matching key fixture for encryption");
+    if (f == NULL) {
+        return;
+    }
+
+    CHECK(PEM_write_PrivateKey(f, key, EVP_aes_256_cbc(), passphrase,
+                                sizeof(passphrase) - 1, NULL, NULL) == 1,
+          "wrote the encrypted matching private key");
+    CHECK(fclose(f) == 0, "closed the encrypted key fixture");
+    CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
+                                           key_path, &test_log) == NGX_ABORT,
+          "cert_not_after refuses the encrypted matching key");
+}
+
+
+static void
 test_cert_pair_check(void)
 {
     EVP_PKEY  *key = gen_ec_key();
@@ -913,6 +936,9 @@ test_cert_pair_check(void)
             unlink(link_p);
         }
     }
+
+    /* The same matching key must be refused when it needs a passphrase. */
+    check_encrypted_pair(cert_p, key_p, key);
 
 cleanup:
     /* Below the label so an early `goto cleanup` (failed keygen, failed leaf

@@ -261,12 +261,19 @@ ngx_autocert_requests_available(ngx_shm_zone_t *shm_zone, ngx_str_t *host);
 /*
  * Driver-side state transition (autocert only). Sets an existing node's state
  * and, for FAILED, bumps fail_count + stamps next_eligible = now + backoff.
+ * ISSUED publishes availability without clearing the failure streak.
  * No-op if the host is absent. Under the slab mutex. Returns NGX_OK / NGX_ERROR
  * (bad arg).
  */
 NGX_AUTOCERT_REQUESTS_API ngx_int_t
 ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone,
     ngx_str_t *host, ngx_uint_t state, time_t next_eligible);
+
+/* Successful runtime order only. Publishes ISSUED and clears the failure
+ * streak in one locked update. Uses the same deadline and return contract. */
+NGX_AUTOCERT_REQUESTS_API ngx_int_t
+ngx_autocert_requests_record_issuance(ngx_shm_zone_t *shm_zone,
+    ngx_str_t *host, time_t next_eligible);
 
 /*
  * Driver-side drain-and-claim (autocert worker-0 only). Under the slab mutex,
@@ -278,8 +285,8 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone,
  *
  * At most `max` hosts are claimed per call (0 = no limit); the rest stay
  * REQUESTED for the next tick. The caller MUST, for each returned host, either
- * drive an order to completion (then set_state ISSUED/FAILED) or, if it cannot
- * launch (e.g. global rate cap), release it with
+ * record successful issuance or set FAILED on order completion. If it cannot
+ * launch (e.g. global rate cap), it must release the node with
  * set_state(host, REQ_REQUESTED, 0) so it is retried — a PENDING node never
  * drained again would wedge forever.
  *

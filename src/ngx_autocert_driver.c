@@ -2346,42 +2346,38 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         /*
          * A3.3: this order was a runtime host drained from the requests shm
          * zone, not a config name. Its backoff lives on the shm node, so record
-         * the outcome there via set_state (which computes next_eligible on
-         * FAILED), NOT in a CA's per-config-name backoff array (no slot for
-         * it).
+         * the outcome there, NOT in a CA's per-config-name backoff array
+         * (no slot for it).
          */
         ngx_autocert_conf_t  acf;
 
         if (ngx_autocert_get_conf(cycle, &acf) == NGX_OK
             && acf.requests_zone != NULL)
         {
-            time_t  hold = (rc != NGX_OK && order->retry_after > 0)
-                         ? order->retry_after : 0;
+            time_t     hold = (rc != NGX_OK && order->retry_after > 0)
+                            ? order->retry_after : 0;
+            ngx_int_t  outcome;
 
-            /* A3.4: count a runtime failure against this host's fail window so
-             * a host that keeps failing is deferred once it trips the cap. */
-            if (rc != NGX_OK) {
-                ngx_autocert_rt_fail_record(&order->domain, ngx_time());
-            }
-
-            /* A6: on success, drop a marker beside the fullchain so a real
-             * process restart (fresh shm, cert survives on disk) can rebuild
-             * this node instead of losing the runtime request permanently. */
             if (rc == NGX_OK) {
+                /* A6: drop a marker beside the fullchain so a real process
+                 * restart can rebuild the runtime node in fresh shm. */
                 ngx_autocert_runtime_marker_write(cycle, &acf, &order->domain);
+                outcome = ngx_autocert_requests_record_issuance(
+                            acf.requests_zone, &order->domain, 0);
+            } else {
+                /* A3.4: count a runtime failure against this host's fail
+                 * window so repeated failures eventually defer the host. */
+                ngx_autocert_rt_fail_record(&order->domain, ngx_time());
+                outcome = ngx_autocert_requests_set_state(acf.requests_zone,
+                            &order->domain, NGX_AUTOCERT_REQ_FAILED, hold);
             }
 
             /*
-             * A3.3 MINOR (b): a failed set_state must not silently strand the
-             * node PENDING (it would wedge — never re-drained). Alert-log and
-             * best-effort release to REQUESTED so a later tick retries it.
+             * A3.3 MINOR (b): a failed update must not strand the node in
+             * PENDING. Alert-log and release to REQUESTED on a best-effort
+             * basis so a later tick retries it.
              */
-            if (ngx_autocert_requests_set_state(acf.requests_zone,
-                    &order->domain,
-                    rc == NGX_OK ? NGX_AUTOCERT_REQ_ISSUED
-                                 : NGX_AUTOCERT_REQ_FAILED,
-                    hold) != NGX_OK)
-            {
+            if (outcome != NGX_OK) {
                 ngx_log_error(NGX_LOG_ALERT, cycle->log, 0,
                     "autocert: failed to record runtime outcome for \"%V\"; "
                     "releasing to REQUESTED to avoid a wedged PENDING node",

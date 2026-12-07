@@ -23,7 +23,7 @@
 
 static void *allocations[64];
 static size_t allocation_count;
-static unsigned marker_calls, state_calls, failures;
+static unsigned marker_calls, state_calls, issuance_calls, failures;
 static ngx_uint_t last_state;
 static const char *fail_leaf;
 static unsigned write_faults, swap_faults;
@@ -126,6 +126,18 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *zone, ngx_str_t *host,
     return NGX_OK;
 }
 
+ngx_int_t
+ngx_autocert_requests_record_issuance(ngx_shm_zone_t *zone, ngx_str_t *host,
+    time_t hold)
+{
+    (void) zone;
+    (void) host;
+    (void) hold;
+    issuance_calls++;
+    last_state = NGX_AUTOCERT_REQ_ISSUED;
+    return NGX_OK;
+}
+
 static ngx_int_t ngx_autocert_order_fsync_dirfd(ngx_autocert_order_t *, int,
     const char *);
 static void ngx_autocert_order_rm_staging_at(int, const char *);
@@ -171,6 +183,7 @@ static void
 complete(ngx_autocert_order_t *order, ngx_int_t rc)
 {
     unsigned before = marker_calls, states = state_calls;
+    unsigned issuances = issuance_calls;
     time_t hold = ca_state.pqc_retry_after;
     time_t expected = order->retry_after > hold ? order->retry_after : hold;
     ngx_autocert_order_complete(order, rc);
@@ -179,8 +192,12 @@ complete(ngx_autocert_order_t *order, ngx_int_t rc)
     CHECK(marker_calls - before
           == (unsigned) (ngx_autocert_sched_runtime && rc == NGX_OK),
           "only successful runtime callback writes marker");
-    CHECK(state_calls - states == (unsigned) ngx_autocert_sched_runtime,
-          "runtime callback records one outcome");
+    CHECK(issuance_calls - issuances
+          == (unsigned) (ngx_autocert_sched_runtime && rc == NGX_OK),
+          "only successful runtime callback records issuance");
+    CHECK(state_calls - states
+          == (unsigned) (ngx_autocert_sched_runtime && rc != NGX_OK),
+          "only failed runtime callback records a generic transition");
     if (ngx_autocert_sched_runtime) {
         CHECK(last_state == (rc == NGX_OK ? NGX_AUTOCERT_REQ_ISSUED
                                          : NGX_AUTOCERT_REQ_FAILED),
