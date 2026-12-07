@@ -699,6 +699,63 @@ test_set_state(ngx_shm_zone_t *zone)
 
 
 static void
+test_issued_resets_backoff(void)
+{
+    ngx_shm_zone_t             *zone;
+    ngx_autocert_requests_sh_t *sh;
+    ngx_autocert_request_t     *request;
+    ngx_str_t                   host = S("retry.example.com");
+    time_t                      deadline, delay;
+    ngx_uint_t                  i;
+
+    zone = ngx_autocert_test_zone_create();
+    if (zone == NULL
+        || ngx_autocert_requests_init_zone(zone, NULL) != NGX_OK
+        || ngx_autocert_requests_ensure(zone, &host) != NGX_AUTOCERT_REQ_REQUESTED)
+    {
+        CHECK(0, "retry streak: seed host in a fresh zone");
+        ngx_autocert_test_zone_destroy();
+        return;
+    }
+    sh = ((ngx_slab_pool_t *) zone->shm.addr)->data;
+    request = (ngx_autocert_request_t *) sh->rbtree.root;
+
+    deadline = ngx_time() + 60;
+    CHECK(ngx_autocert_requests_set_state(zone, &host,
+              NGX_AUTOCERT_REQ_FAILED, deadline) == NGX_OK
+          && request->next_eligible == deadline,
+          "retry streak preserves the explicit failure deadline");
+
+    for (i = 1; i < 5; i++) {
+        CHECK(ngx_autocert_requests_set_state(zone, &host,
+                  NGX_AUTOCERT_REQ_PENDING, 0) == NGX_OK,
+              "retry streak: begin another attempt");
+        CHECK(ngx_autocert_requests_set_state(zone, &host,
+                  NGX_AUTOCERT_REQ_FAILED, 0) == NGX_OK,
+              "retry streak: record another failure");
+    }
+    CHECK(request->next_eligible - request->last_attempt == 4800,
+          "fifth consecutive failure backs off for 4800 seconds");
+
+    CHECK(ngx_autocert_requests_set_state(zone, &host,
+              NGX_AUTOCERT_REQ_ISSUED, deadline) == NGX_OK
+          && request->next_eligible == deadline
+          && ngx_autocert_requests_available(zone, &host),
+          "issued preserves the explicit deadline and publishes availability");
+    CHECK(ngx_autocert_requests_set_state(zone, &host,
+              NGX_AUTOCERT_REQ_FAILED, 0) == NGX_OK
+          && ngx_autocert_requests_available(zone, &host),
+          "later failure retains published availability");
+    delay = request->next_eligible - request->last_attempt;
+    fprintf(stderr, "retry delay after issuance: %lld seconds\n",
+            (long long) delay);
+    CHECK(delay == 300, "first failure after issuance backs off for 300 seconds");
+
+    ngx_autocert_test_zone_destroy();
+}
+
+
+static void
 test_collision(void)
 {
     ngx_shm_zone_t  *zone;
@@ -1231,6 +1288,7 @@ main(void)
     ngx_autocert_test_zone_destroy();
 
     /* suites that need a fresh (empty) zone */
+    test_issued_resets_backoff();
     test_cap();
     test_collision();
     test_version_mismatch_failsafe();

@@ -868,6 +868,7 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     rn->state = state;
     if (state == NGX_AUTOCERT_REQ_ISSUED) {
         rn->available = 1;
+        rn->fail_count = 0;
     } else if (state == NGX_AUTOCERT_REQ_DENIED) {
         rn->available = 0;
     }

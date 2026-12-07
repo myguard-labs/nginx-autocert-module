@@ -1322,21 +1322,6 @@ ngx_autocert_timegm(const struct tm *tm)
 }
 
 
-/*
- * Passphrase callback for the freshness path's private-key probe. Returning 0
- * means "no passphrase available", so an encrypted PEM fails immediately.
- * OpenSSL's DEFAULT callback (what PEM_read_bio_PrivateKey(bio,NULL,NULL,NULL)
- * installs) PROMPTS ON THE TERMINAL, which would block the master's renewal
- * sweep forever whenever a controlling terminal exists. Never pass NULL here.
- */
-static int
-ngx_http_autocert_no_passphrase(char *buf, int size, int rwflag, void *u)
-{
-    (void) buf; (void) size; (void) rwflag; (void) u;
-    return 0;
-}
-
-
 static ngx_int_t ngx_http_autocert_pem_read_transient(ngx_err_t read_errno);
 
 
@@ -1409,7 +1394,7 @@ ngx_http_autocert_key_pairs_with(const char *key_path, X509 *leaf,
 
     ERR_clear_error();
     errno = 0;
-    key = PEM_read_bio_PrivateKey(bio, NULL, ngx_http_autocert_no_passphrase,
+    key = PEM_read_bio_PrivateKey(bio, NULL, ngx_http_autocert_no_passphrase_cb,
                                   NULL);
     if (key == NULL) {
         ngx_int_t  rc = ngx_http_autocert_pem_read_transient(errno)
