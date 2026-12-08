@@ -166,15 +166,16 @@ typedef struct {
      * identity, time and key before binding it. ABI: added in version 3. */
     ngx_uint_t          available;
     time_t              first_seen;
-    time_t              last_attempt;
+    time_t              last_attempt; /* negative owner PID for a driver claim,
+                                        otherwise a driver activity timestamp */
     time_t              last_seen; /* idle-TTL marker: stamped on insert, on
                                       every ensure() hit (the consumer re-
                                       asserting the host is still wanted) and
                                       on every set_state() (driver activity:
                                       issuance outcome, renewal re-queue).
                                       gc() evicts nodes idle past the TTL.
-                                      NOT last_attempt, which tracks issuance
-                                      attempts only. ABI: added in version 2. */
+                                      Independent of the pending owner tag.
+                                      ABI: added in version 2. */
     time_t next_eligible; /* backoff gate: driver skips until now >= this */
     ngx_uint_t          fail_count;
     u_short             host_len;
@@ -277,18 +278,18 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *shm_zone,
 
 /*
  * Driver-side drain-and-claim (autocert worker-0 only). Under the slab mutex,
- * walks the tree and, for every REQUESTED node — or FAILED node whose backoff
- * has elapsed — whose next_eligible has passed (now >= next_eligible), flips it
- * to PENDING and appends a COPY of its host (allocated from `pool`) to `out`.
- * Claiming under the same lock that reads the node makes a concurrent re-drain
- * see PENDING, so a host is handed out once.
+ * claims eligible REQUESTED/FAILED nodes and PENDING nodes whose recorded
+ * owner has exited. It stamps PENDING with the claiming worker's PID and
+ * appends a COPY of the host (allocated from `pool`) to `out`. A live or
+ * unknown owner is never reclaimed here. Every claim honors next_eligible.
+ * The owner tag uses the existing last_attempt slot without changing layout.
  *
  * At most `max` hosts are claimed per call (0 = no limit); the rest stay
  * REQUESTED for the next tick. The caller MUST, for each returned host, either
  * record successful issuance or set FAILED on order completion. If it cannot
  * launch (e.g. global rate cap), it must release the node with
- * set_state(host, REQ_REQUESTED, 0) so it is retried — a PENDING node never
- * drained again would wedge forever.
+ * set_state(host, REQ_REQUESTED, 0) so it is retried — while the owner lives
+ * the node cannot be claimed again.
  *
  * Returns the number of hosts claimed (appended to `out`), or -1 on bad
  * zone/version or an allocation failure mid-walk (partial claims already in
@@ -298,6 +299,13 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *shm_zone,
 NGX_AUTOCERT_REQUESTS_API ngx_int_t
 ngx_autocert_requests_drain(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
     ngx_array_t *out, ngx_uint_t max);
+
+/* Private serial-driver entry point. Claims at most one node. The caller must
+ * have no live order or undisposed claim of its own. Only with that invariant
+ * can a PENDING node tagged with this PID be treated as abandoned. */
+NGX_AUTOCERT_REQUESTS_API ngx_int_t
+ngx_autocert_requests_drain_idle_driver(ngx_shm_zone_t *shm_zone,
+    ngx_pool_t *pool, ngx_array_t *out);
 
 /*
  * Driver-side renewal scan (autocert worker-0 only, A3.5). Under the slab

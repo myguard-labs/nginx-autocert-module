@@ -2185,12 +2185,20 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
             break;                      /* retiring: stop claiming new work */
         }
 
+        /* Both pump callers enter with the serial order slot empty. Check
+         * it at the claim too: this loop disposes of a claim before advancing,
+         * and completion writes its outcome before the slot is cleared. */
+        if (ngx_autocert_order != NULL) {
+            break;
+        }
+
         hosts = ngx_array_create(pool, 1, sizeof(ngx_str_t));
         if (hosts == NULL) {
             break;
         }
 
-        n = ngx_autocert_requests_drain(acf->requests_zone, pool, hosts, 1);
+        n = ngx_autocert_requests_drain_idle_driver(acf->requests_zone, pool,
+                                                   hosts);
         if (n <= 0) {
             break;                      /* 0: nothing eligible. <0: bad zone. */
         }
@@ -3721,11 +3729,10 @@ ngx_autocert_driver_drop_order(void)
          * A3.3 BLOCKER: if the order in flight is for a RUNTIME host, its shm
          * node was flipped to PENDING by the drain and its completion callback
          * will now never run (we free the order here on exit /
-         * master_process-off reload). Left PENDING, the node wedges forever —
-         * future drains skip it. Release it back to REQUESTED so the
-         * next-generation worker 0 (or this process after a reload re-arm)
-         * re-drains and retries it. Best-effort: if the zone is gone the module
-         * is being torn down and nothing reads it.
+         * master_process-off reload). Release it back to REQUESTED promptly:
+         * it is already known to be abandoned, including on a single-process
+         * reload where this owner stays alive. Best-effort: if the zone is gone
+         * the module is being torn down and nothing reads it.
          */
         if (ngx_autocert_sched_runtime && ngx_cycle != NULL) {
             ngx_autocert_conf_t  acf;

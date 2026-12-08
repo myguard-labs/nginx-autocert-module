@@ -156,7 +156,8 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 	"$WORKSPACE/ci/tests/unit/test_requests.c" \
 	-o test_requests_tu.o
 # shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_requests test_requests_tu.o requests.o $STORE_OBJS $SANITIZE_LIBS
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_requests test_requests_tu.o requests.o \
+	$STORE_OBJS $SANITIZE_LIBS -Wl,--wrap=ngx_log_error_core,--wrap=ngx_pnalloc
 ./test_requests
 
 # autolabel A3.4: pure rate-cap + wildcard-cover primitives

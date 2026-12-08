@@ -25,6 +25,7 @@
 
 #include "../../../src/ngx_autocert_requests.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 
 
@@ -1101,6 +1102,173 @@ gc_find(ngx_shm_zone_t *zone, ngx_str_t *host)
 }
 
 static void
+test_abandoned_claim(void)
+{
+    ngx_shm_zone_t          *zone;
+    ngx_pool_t              *pool;
+    ngx_array_t             *out;
+    ngx_autocert_request_t  *rn;
+    ngx_str_t                host = S("pending-renewal.example.com");
+    ngx_pid_t                owner;
+    time_t                   now;
+
+    zone = ngx_autocert_test_zone_create();
+    CHECK(zone != NULL, "recovery: create zone");
+    if (zone == NULL) {
+        return;
+    }
+    if (ngx_autocert_requests_init_zone(zone, NULL) != NGX_OK) {
+        CHECK(0, "recovery: initialize zone");
+        goto done;
+    }
+    pool = ngx_create_pool(4096, ngx_cycle->log);
+    if (pool == NULL) {
+        CHECK(0, "recovery: create pool");
+        goto done;
+    }
+    out = ngx_array_create(pool, 1, sizeof(ngx_str_t));
+    if (out == NULL) {
+        CHECK(0, "recovery: create drain output");
+        goto free_pool;
+    }
+
+    now = ngx_time();
+    (void) ngx_autocert_requests_ensure(zone, &host);
+    (void) ngx_autocert_requests_record_issuance(zone, &host, now);
+    (void) ngx_autocert_requests_set_state(zone, &host,
+                                          NGX_AUTOCERT_REQ_FAILED, now);
+    CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 1,
+          "recovery: claim a previously issued host with a failure streak");
+    rn = gc_find(zone, &host);
+    if (rn == NULL) {
+        CHECK(0, "recovery: find claimed host");
+        goto free_pool;
+    }
+
+    /* A reaped child represents an owner whose process no longer exists.
+     * This unit's slab is private, so install its claim tag in the parent. */
+    owner = fork();
+    if (owner == 0) {
+        _exit(0);
+    }
+    if (owner < 0 || waitpid(owner, NULL, 0) != owner) {
+        CHECK(0, "recovery: reap disposable owner");
+        goto free_pool;
+    }
+    rn->last_attempt = -(time_t) owner;
+    rn->last_seen = now - 60;
+    rn->next_eligible = now + 60;
+    CHECK(ngx_autocert_requests_ensure(zone, &host) == NGX_AUTOCERT_REQ_PENDING
+          && rn->last_seen == now && rn->last_attempt == -(time_t) owner,
+          "recovery: a consumer refreshes interest without changing the owner");
+
+    out->nelts = 0;
+    CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 0,
+          "recovery: an abandoned claim still honors a future deadline");
+    rn->next_eligible = now;
+    CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 1,
+          "recovery: a dead owner's claim is eligible at its deadline");
+    CHECK(ngx_autocert_requests_available(zone, &host) == 1
+          && rn->fail_count == 1 && rn->last_seen == now,
+          "recovery: preserves leaf availability, failure streak and heartbeat");
+    CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 0,
+          "recovery: the replacement's live claim cannot be handed out twice");
+
+free_pool:
+    ngx_destroy_pool(pool);
+done:
+    ngx_autocert_test_zone_destroy();
+}
+
+static void
+test_interrupted_claim(void)
+{
+    ngx_shm_zone_t          *zone;
+    ngx_pool_t              *pool;
+    ngx_array_t             *out;
+    ngx_autocert_request_t  *rn;
+    ngx_str_t                host = S("interrupted-claim.example.com");
+    ngx_uint_t               i;
+    ngx_uint_t               states[] = { NGX_AUTOCERT_REQ_REQUESTED,
+                                          NGX_AUTOCERT_REQ_FAILED };
+    time_t                   now = ngx_time();
+    time_t                   self = -(time_t) ngx_getpid();
+
+    zone = ngx_autocert_test_zone_create();
+    CHECK(zone != NULL, "interrupted claim: create zone");
+    if (zone == NULL) {
+        return;
+    }
+    if (ngx_autocert_requests_init_zone(zone, NULL) != NGX_OK) {
+        CHECK(0, "interrupted claim: initialize zone");
+        goto done;
+    }
+    pool = ngx_create_pool(4096, ngx_cycle->log);
+    if (pool == NULL) {
+        CHECK(0, "interrupted claim: create pool");
+        goto done;
+    }
+    out = ngx_array_create(pool, 1, sizeof(ngx_str_t));
+    (void) ngx_autocert_requests_ensure(zone, &host);
+    rn = gc_find(zone, &host);
+    if (out == NULL || rn == NULL) {
+        CHECK(0, "interrupted claim: prepare fixture");
+        goto free_pool;
+    }
+
+    for (i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        (void) ngx_autocert_requests_set_state(zone, &host, states[i], now);
+        /* Simulate interruption after the owner tag but before PENDING.
+         * REQUESTED and FAILED remain eligible regardless of this tag. */
+        rn->last_attempt = -(time_t) getppid();
+        out->nelts = 0;
+        CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 1
+              && rn->state == NGX_AUTOCERT_REQ_PENDING
+              && rn->last_attempt == self,
+              "interrupted claim: published tag alone does not strand a node");
+    }
+
+    /* With an occupied or unknown slot, the original drain must not hand
+     * the same PID's claim out again. Simulate identity reuse only for the
+     * idle driver, using the existing node, without changing any real PID. */
+    (void) ngx_autocert_requests_record_issuance(zone, &host, now);
+    (void) ngx_autocert_requests_set_state(zone, &host,
+                                          NGX_AUTOCERT_REQ_FAILED, now);
+    (void) ngx_autocert_requests_drain(zone, pool, out, 1);
+    out->nelts = 0;
+    CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 0,
+          "same PID: ordinary drain still protects the claim");
+
+    rn->next_eligible = now + 60;
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out) == 0,
+          "same PID: idle driver respects a future deadline");
+    rn->next_eligible = now;
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out) == 1
+          && out->nelts == 1,
+          "same PID: idle driver reclaims at the deadline");
+    CHECK(gc_find(zone, &host) == rn
+          && rn->state == NGX_AUTOCERT_REQ_PENDING && rn->last_attempt == self
+          && rn->available == 1 && rn->fail_count == 1 && rn->last_seen == now,
+          "same PID: identity, availability, failure streak and age survive");
+    out->nelts = 0;
+    CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 0,
+          "same PID: ordinary drain protects the reclaimed live claim");
+
+    rn->last_attempt = now;
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out) == 0,
+          "idle driver: unknown owner remains protected");
+    rn->last_attempt = -(time_t) getppid();
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out) == 0,
+          "idle driver: a different live owner remains protected");
+
+free_pool:
+    ngx_destroy_pool(pool);
+done:
+    ngx_autocert_test_zone_destroy();
+}
+
+
+static void
 test_gc(void)
 {
     ngx_shm_zone_t              *zone;
@@ -1236,6 +1404,174 @@ test_gc(void)
 }
 
 
+static ngx_shmtx_t   *gc_log_mutex;
+static ngx_str_t    *gc_log_host;
+static unsigned      gc_warnings, gc_notices;
+static int           gc_copies_before_failure = -1;
+
+
+void *__real_ngx_pnalloc(ngx_pool_t *pool, size_t size);
+
+void *
+__wrap_ngx_pnalloc(ngx_pool_t *pool, size_t size)
+{
+    if (gc_copies_before_failure == 0) {
+        return NULL;
+    }
+
+    if (gc_copies_before_failure > 0) {
+        gc_copies_before_failure--;
+    }
+
+    return __real_ngx_pnalloc(pool, size);
+}
+
+
+void
+__wrap_ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
+    const char *fmt, ...)
+{
+    va_list     args;
+    u_char      message[256], quoted[64];
+    ngx_uint_t  unlocked;
+
+    (void) log;
+    (void) err;
+
+    if (gc_log_mutex == NULL
+        || (level != NGX_LOG_WARN && level != NGX_LOG_NOTICE))
+    {
+        return;
+    }
+
+    unlocked = ngx_shmtx_trylock(gc_log_mutex);
+    if (unlocked) {
+        ngx_shmtx_unlock(gc_log_mutex);
+    }
+
+    va_start(args, fmt);
+    *ngx_vslprintf(message, message + sizeof(message) - 1, fmt, args) = '\0';
+    va_end(args);
+    (void) ngx_snprintf(quoted, sizeof(quoted), "\"%V\"%Z", gc_log_host);
+
+    CHECK(unlocked, "gc logs: log sink can acquire the slab mutex");
+    CHECK(ngx_strstr(message, quoted) != NULL,
+          "gc logs: record names only the evicted host");
+    if (level == NGX_LOG_WARN) {
+        gc_warnings++;
+        CHECK(ngx_strstr(message, "PENDING for 110 seconds") != NULL,
+              "gc logs: warning keeps the pending age");
+    } else {
+        gc_notices++;
+        CHECK(ngx_strstr(message, "idle > 100 s") != NULL,
+              "gc logs: notice keeps the TTL");
+    }
+}
+
+
+static void
+test_gc_logs(void)
+{
+    ngx_shm_zone_t              *zone;
+    ngx_slab_pool_t             *shpool;
+    ngx_pool_t                  *pool;
+    ngx_array_t                 *out;
+    ngx_str_t                   *hosts;
+    ngx_str_t                    a = S("gc-log-a.example.com");
+    ngx_str_t                    b = S("gc-log-b.example.com");
+    ngx_str_t                    boundary = S("gc-log-boundary.example.com");
+    ngx_str_t                   *first, *second;
+    const time_t                 ttl = 100;
+    ngx_int_t                    n;
+    ngx_uint_t                   old_log_level;
+
+    zone = ngx_autocert_test_zone_create();
+    CHECK(zone != NULL, "gc logs: zone create");
+    if (zone == NULL) {
+        return;
+    }
+
+    pool = ngx_create_pool(4096, ngx_cycle->log);
+    CHECK(pool != NULL, "gc logs: pool create");
+    if (pool == NULL) {
+        ngx_autocert_test_zone_destroy();
+        return;
+    }
+
+    out = ngx_array_create(pool, 1, sizeof(ngx_str_t));
+    if (out == NULL || ngx_autocert_requests_init_zone(zone, NULL) != NGX_OK) {
+        CHECK(0, "gc logs: output array and owner init");
+        ngx_destroy_pool(pool);
+        ngx_autocert_test_zone_destroy();
+        return;
+    }
+    shpool = (ngx_slab_pool_t *) zone->shm.addr;
+    (void) ngx_autocert_requests_ensure(zone, &a);
+    (void) ngx_autocert_requests_ensure(zone, &b);
+    (void) ngx_autocert_requests_ensure(zone, &boundary);
+    (void) ngx_autocert_requests_set_state(zone, &a,
+                                          NGX_AUTOCERT_REQ_PENDING, 0);
+    (void) ngx_autocert_requests_set_state(zone, &b,
+                                          NGX_AUTOCERT_REQ_PENDING, 0);
+    gc_find(zone, &a)->last_seen = ngx_time() - ttl - 10;
+    gc_find(zone, &b)->last_seen = ngx_time() - ttl - 10;
+    gc_find(zone, &boundary)->last_seen = ngx_time() - ttl;
+
+    /* A full, non-tail array makes GC relocate it on the first append. */
+    hosts = ngx_array_push(out);
+    if (hosts == NULL || ngx_palloc(pool, 32) == NULL) {
+        CHECK(0, "gc logs: prefill the array and occupy space after it");
+        ngx_destroy_pool(pool);
+        ngx_autocert_test_zone_destroy();
+        return;
+    }
+    *hosts = S("already-listed.example.com");
+
+    first = (ngx_crc32_long(a.data, a.len) < ngx_crc32_long(b.data, b.len))
+            ? &a : &b;
+    second = first == &a ? &b : &a;
+    old_log_level = zone->shm.log->log_level;
+    zone->shm.log->log_level = NGX_LOG_NOTICE;
+
+    gc_warnings = 0;
+    gc_notices = 0;
+    gc_log_host = first;
+    gc_log_mutex = &shpool->mutex;
+    gc_copies_before_failure = 1;
+    n = ngx_autocert_requests_gc(zone, ttl, pool, out);
+    gc_copies_before_failure = -1;
+    gc_log_mutex = NULL;
+    CHECK(n == 1 && out->nelts == 2,
+          "gc logs: copy failure returns one eviction");
+    CHECK(gc_warnings == 1 && gc_notices == 1,
+          "gc logs: partial sweep logs only the completed eviction");
+    CHECK(out->elts != hosts, "gc logs: output array relocated");
+    CHECK(ngx_autocert_requests_state(zone, first) == NGX_AUTOCERT_REQ_UNKNOWN
+          && ngx_autocert_requests_state(zone, second)
+             == NGX_AUTOCERT_REQ_PENDING,
+          "gc logs: failed copy leaves the other victim pending");
+
+    gc_warnings = 0;
+    gc_notices = 0;
+    gc_log_host = second;
+    gc_log_mutex = &shpool->mutex;
+    n = ngx_autocert_requests_gc(zone, ttl, pool, out);
+    gc_log_mutex = NULL;
+    CHECK(n == 1 && out->nelts == 3,
+          "gc logs: retry appends the remaining victim");
+    CHECK(gc_warnings == 1 && gc_notices == 1,
+          "gc logs: retry logs the remaining victim once per level");
+    CHECK(ngx_autocert_requests_state(zone, second) == NGX_AUTOCERT_REQ_UNKNOWN
+          && ngx_autocert_requests_state(zone, &boundary)
+             == NGX_AUTOCERT_REQ_REQUESTED,
+          "gc logs: exact-TTL boundary stays registered");
+
+    zone->shm.log->log_level = old_log_level;
+    ngx_destroy_pool(pool);
+    ngx_autocert_test_zone_destroy();
+}
+
+
 static void
 test_availability(ngx_shm_zone_t *zone)
 {
@@ -1324,7 +1660,10 @@ main(void)
     test_version_mismatch_failsafe();
     test_drain();
     test_list_issued();
+    test_abandoned_claim();
+    test_interrupted_claim();
     test_gc();
+    test_gc_logs();
     test_reload_preserves_tree();
     test_reload_stamp_transitions();
     test_reload_rejects_foreign_layout();

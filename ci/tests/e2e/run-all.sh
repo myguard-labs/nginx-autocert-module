@@ -115,6 +115,7 @@ SCRIPTS=(
   wildcard-issue.sh
   wildcard-shared.sh
   runtime-issue.sh
+  runtime-pending-recovery.sh
   runtime-renewal-serving.sh
   runtime-scheduler.sh
   runtime-zero-static-names.sh
