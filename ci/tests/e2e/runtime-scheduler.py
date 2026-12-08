@@ -20,7 +20,8 @@ from pathlib import Path
 FIRST = "first.example.invalid"
 SECOND = "second.example.invalid"
 RETRY = "retry.example.invalid"
-SWEEP = "scheduler sweep completed; next in 43200000 ms"
+SWEEP_DONE = "scheduler sweep completed; next in "
+SWEEP = SWEEP_DONE + "43200000 ms"
 BOUND = 8  # 5s timer, plus scheduling and loopback request headroom.
 
 
@@ -33,13 +34,17 @@ def wait_for(predicate, label, timeout=BOUND):
     raise AssertionError(f"{label} (within {timeout}s)")
 
 
-def enqueue(sock_path, host):
+def request(sock_path, message):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(1)
         sock.connect(str(sock_path))
-        sock.sendall(f"POST /enqueue?host={host} HTTP/1.0\r\n\r\n".encode())
+        sock.sendall(message)
         with sock.makefile("rb") as response:
             return response.readline().split()[1]
+
+
+def enqueue(sock_path, host):
+    return request(sock_path, f"POST /enqueue?host={host} HTTP/1.0\r\n\r\n".encode())
 
 
 def listening(sock_path):
@@ -202,6 +207,7 @@ http {{
         server_name {names};
         autocert {"off" if disabled else "on"};
         location /enqueue {{ runtime_scheduler_test_enqueue; }}
+        location = /completion-barrier {{ return 204; }}
     }}
     {secondary}
 }}
@@ -248,11 +254,21 @@ def post_idle(sock, log, release, orders, _retry_at, _retry_arrivals, _primary_r
     assert launches(log, FIRST) == 1 and launches(log, SECOND) == 0, "orders overlapped"
     release.set()
     wait_for(lambda: orders[SECOND] == 1, "second order did not get the released slot")
-    assert log().count("scheduler sweep starting") == 1, (
+    wait_for(
+        lambda: f'ACME order failed for "{SECOND}"' in log(),
+        "second order did not reach its completion callback",
+    )
+    # The failure line is written inside the callback. A new request on this
+    # single-process server cannot return until that callback has returned.
+    assert request(sock, b"GET /completion-barrier HTTP/1.0\r\n\r\n") == b"204"
+    snapshot = log()
+    assert snapshot.count("scheduler sweep starting") == 1, (
         "runtime poll restarted renewal"
     )
-    assert log().count(SWEEP) == 1, "runtime completion rearmed renewal"
-    assert "runtime scheduler armed in 5000 ms" in log(), "wrong runtime poll interval"
+    assert snapshot.count(SWEEP_DONE) == 1, "runtime completion rearmed renewal"
+    assert "runtime scheduler armed in 5000 ms" in snapshot, (
+        "wrong runtime poll interval"
+    )
     print("PASS serial slot and independent 12h renewal timer")
 
 
