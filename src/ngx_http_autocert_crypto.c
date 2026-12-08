@@ -1367,7 +1367,11 @@ ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path, ngx_str_t *out,
 
     fd = ngx_autocert_open_file_path(path, O_RDONLY | O_NONBLOCK);
     if (fd == -1) {
-        return (errno == ENOENT || errno == ENOTDIR || errno == ELOOP)
+        /* Missing and persistently inaccessible retained keys are invalid
+         * store entries; let the caller replace them. Other open failures
+         * may be transient and must remain retryable. */
+        return (errno == ENOENT || errno == ENOTDIR || errno == ELOOP
+                || errno == EACCES || errno == EPERM)
                ? NGX_ABORT : NGX_ERROR;
     }
 

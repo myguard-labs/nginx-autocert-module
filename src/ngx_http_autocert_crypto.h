@@ -259,9 +259,11 @@ typedef struct {
  * but otherwise perfectly valid chain; without this the chain reads as fresh
  * forever while the serve path refuses the mismatched pair on every handshake.
  * A missing, unparsable or mismatched key all report NGX_ABORT (=> reissue).
- * A transient open, BIO/system read, or allocation error on key_path reports
- * NGX_ERROR, like an unreadable chain. The scheduler backs off rather than
- * letting the chain's age force an ACME reissue. `log` is used to report that
+ * A persistent permission error while opening key_path reports NGX_ABORT so
+ * the scheduler can replace the unusable pair. Other transient open,
+ * BIO/system read, or allocation errors report NGX_ERROR, like an unreadable
+ * chain. The scheduler backs off rather than letting the chain's age force an
+ * ACME reissue. `log` is used to report that
  * failure; pass the caller's cycle/request log.
  */
 ngx_int_t ngx_http_autocert_cert_not_after(const char *path, time_t *out,
