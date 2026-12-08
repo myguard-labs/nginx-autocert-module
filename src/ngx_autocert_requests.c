@@ -518,9 +518,44 @@ ngx_autocert_requests_available(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
 }
 
 
-ngx_int_t
-ngx_autocert_requests_drain(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
-    ngx_array_t *out, ngx_uint_t max)
+/* A different store lock can be acquired on reload while the old driver
+ * still owns a claim in this zone. Only a definitely dead owner is safe to
+ * replace. Unknown owners and ambiguous liveness fail closed. */
+static ngx_int_t
+ngx_autocert_requests_owner_dead(time_t claim, ngx_pid_t self)
+{
+    ngx_pid_t  owner;
+#if (NGX_WIN32)
+    HANDLE     process;
+    DWORD      status;
+#endif
+
+    if (claim >= 0) {
+        return 0;
+    }
+
+    owner = (ngx_pid_t) -claim;
+    if (owner == self) {
+        return 0;
+    }
+
+#if (NGX_WIN32)
+    process = OpenProcess(SYNCHRONIZE, FALSE, owner);
+    if (process == NULL) {
+        return GetLastError() == ERROR_INVALID_PARAMETER;
+    }
+    status = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return status == WAIT_OBJECT_0;
+#else
+    return kill(owner, 0) == -1 && ngx_errno == NGX_ESRCH;
+#endif
+}
+
+
+static ngx_int_t
+ngx_autocert_requests_drain_claims(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
+    ngx_array_t *out, ngx_uint_t max, ngx_uint_t idle_driver, time_t ttl)
 {
     ngx_slab_pool_t             *shpool;
     ngx_autocert_requests_sh_t  *sh;
@@ -530,6 +565,7 @@ ngx_autocert_requests_drain(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
     u_char                      *data;
     time_t                       now;
     ngx_int_t                    claimed;
+    ngx_pid_t                    self;
 
     if (shm_zone == NULL || shm_zone->shm.addr == NULL
         || pool == NULL || out == NULL)
@@ -545,6 +581,7 @@ ngx_autocert_requests_drain(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
     }
 
     now = ngx_time();
+    self = ngx_getpid();
     claimed = 0;
 
     ngx_shmtx_lock(&shpool->mutex);
@@ -566,16 +603,26 @@ ngx_autocert_requests_drain(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
 
         rn = (ngx_autocert_request_t *) node;
 
-        /* Claim a node the driver should (re)order now: a fresh REQUESTED
-         * enqueue, or a FAILED node whose backoff has elapsed.
-         * set_state(FAILED,...) stamps next_eligible via the exponential
-         * backoff, so a runtime order that fails transiently (fresh request OR
-         * an A3.5 renewal re-queue) is retried once the window passes instead
-         * of being stranded FAILED forever. Both gate on next_eligible (0 =
-         * eligible immediately). */
-        if ((rn->state != NGX_AUTOCERT_REQ_REQUESTED
-             && rn->state != NGX_AUTOCERT_REQ_FAILED)
-            || (rn->next_eligible != 0 && now < rn->next_eligible))
+        if (rn->next_eligible != 0 && now < rn->next_eligible) {
+            continue;
+        }
+
+        /* Reclaim in place, preserving leaf availability and consumer age.
+         * Only the serial driver with an empty slot can vouch for a claim
+         * tagged with its own PID (which may have been reused). */
+        if (rn->state == NGX_AUTOCERT_REQ_PENDING) {
+            /* Use GC's idle boundary before probing an abandoned owner. */
+            if (ttl > 0 && now - rn->last_seen > ttl) {
+                continue;
+            }
+
+            if ((!idle_driver || rn->last_attempt != -(time_t) self)
+                && !ngx_autocert_requests_owner_dead(rn->last_attempt, self))
+            {
+                continue;
+            }
+        } else if (rn->state != NGX_AUTOCERT_REQ_REQUESTED
+                   && rn->state != NGX_AUTOCERT_REQ_FAILED)
         {
             continue;
         }
@@ -600,14 +647,36 @@ ngx_autocert_requests_drain(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
         host->data = data;
         host->len = rn->host_len;
 
-        /* Claim it: a concurrent drain now sees PENDING and skips it. */
+        /* A worker can die holding the mutex. Publish the owner first so an
+         * interrupted fresh claim never leaves an unowned PENDING node. */
+        rn->last_attempt = -(time_t) self;
+#if (NGX_WIN32)
+        MemoryBarrier(); /* nginx's Win32 ngx_memory_barrier() is empty */
+#else
+        ngx_memory_barrier();
+#endif
         rn->state = NGX_AUTOCERT_REQ_PENDING;
-        rn->last_attempt = now;
         claimed++;
     }
 
     ngx_shmtx_unlock(&shpool->mutex);
     return claimed;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_drain(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
+    ngx_array_t *out, ngx_uint_t max)
+{
+    return ngx_autocert_requests_drain_claims(shm_zone, pool, out, max, 0, 0);
+}
+
+
+ngx_int_t
+ngx_autocert_requests_drain_idle_driver(ngx_shm_zone_t *shm_zone,
+    ngx_pool_t *pool, ngx_array_t *out, time_t ttl)
+{
+    return ngx_autocert_requests_drain_claims(shm_zone, pool, out, 1, 1, ttl);
 }
 
 
@@ -695,13 +764,15 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *shm_zone, time_t ttl,
     ngx_slab_pool_t             *shpool;
     ngx_autocert_requests_sh_t  *sh;
     ngx_autocert_request_t      *rn;
-    ngx_autocert_request_t      *victims[NGX_AUTOCERT_REQUESTS_MAX];
     ngx_rbtree_node_t           *node, *sentinel;
     ngx_str_t                   *host;
     u_char                      *data;
     time_t                       now;
-    ngx_uint_t                   nvictims, i;
-    ngx_int_t                    evicted;
+    ngx_uint_t                   nvictims, evicted, i;
+    union {
+        ngx_autocert_request_t  *node;
+        time_t                   pending_age;
+    } victims[NGX_AUTOCERT_REQUESTS_MAX];
 
     if (shm_zone == NULL || shm_zone->shm.addr == NULL
         || pool == NULL || out == NULL)
@@ -766,20 +837,11 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *shm_zone, time_t ttl,
             continue;
         }
 
-        if (rn->state == NGX_AUTOCERT_REQ_PENDING) {
-            ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
-                          "autocert: evicting runtime request \"%*s\" stuck "
-                          "PENDING for %T seconds; its order completion was "
-                          "lost (graceful disable, or a worker died mid-order)",
-                          (size_t) rn->host_len, rn->host,
-                          (time_t) (now - rn->last_seen));
-        }
-
-        victims[nvictims++] = rn;
+        victims[nvictims++].node = rn;
     }
 
     for (i = 0; i < nvictims; i++) {
-        rn = victims[i];
+        rn = victims[i].node;
 
         /* Copy the host out FIRST: the caller must be able to clean up the
          * per-host residue (A6 marker). If the copy fails, keep the node —
@@ -799,6 +861,11 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *shm_zone, time_t ttl,
         host->data = data;
         host->len = rn->host_len;
 
+        /* Reuse the now-consumed victim slot for the warning's only datum
+         * not already in the caller's copy. No shared pointer reaches a log. */
+        victims[i].pending_age = (rn->state == NGX_AUTOCERT_REQ_PENDING)
+                                 ? now - rn->last_seen : 0;
+
         ngx_rbtree_delete(&sh->rbtree, &rn->node);
         ngx_slab_free_locked(shpool, rn);
 
@@ -807,15 +874,37 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *shm_zone, time_t ttl,
         }
 
         evicted++;
-
-        if (shm_zone->shm.log != NULL) {
-            ngx_log_error(NGX_LOG_NOTICE, shm_zone->shm.log, 0,
-                          "autocert: runtime request \"%V\" evicted "
-                          "(idle > %T s)", host, ttl);
-        }
     }
 
     ngx_shmtx_unlock(&shpool->mutex);
+
+    if (evicted == 0) {
+        return 0;
+    }
+
+    /* out may have grown or already contained hosts. Use its final buffer
+     * and just the suffix copied before deleting this sweep's victims. */
+    host = out->elts;
+    host += out->nelts - evicted;
+
+    for (i = 0; i < evicted; i++) {
+        if (victims[i].pending_age != 0) {
+            ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                          "autocert: evicting runtime request \"%V\" stuck "
+                          "PENDING for %T seconds; its order completion was "
+                          "lost (graceful disable, or a worker died mid-order)",
+                          &host[i], victims[i].pending_age);
+        }
+    }
+
+    if (shm_zone->shm.log != NULL) {
+        for (i = 0; i < evicted; i++) {
+            ngx_log_error(NGX_LOG_NOTICE, shm_zone->shm.log, 0,
+                          "autocert: runtime request \"%V\" evicted "
+                          "(idle > %T s)", &host[i], ttl);
+        }
+    }
+
     return evicted;
 }
 

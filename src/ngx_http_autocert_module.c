@@ -81,6 +81,8 @@ static char *ngx_http_autocert_test_alpn(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 static char *ngx_http_autocert_test_runtime_request(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
+static ngx_int_t ngx_http_autocert_test_runtime_ensure(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 #endif
 
 static char *ngx_http_autocert(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
@@ -435,6 +437,16 @@ ngx_http_autocert_preconfig(ngx_conf_t *cf)
     ngx_uint_t      found = 0;
     size_t          offset;
     ngx_uint_t      field;
+#if (NGX_AUTOCERT_TEST)
+    ngx_str_t             name = ngx_string("autocert_test_runtime_ensure");
+    ngx_http_variable_t  *var;
+
+    var = ngx_http_add_variable(cf, &name, NGX_HTTP_VAR_NOCACHEABLE);
+    if (var == NULL) {
+        return NGX_ERROR;
+    }
+    var->get_handler = ngx_http_autocert_test_runtime_ensure;
+#endif
 
     cmd = ngx_http_ssl_module.commands;
     if (cmd == NULL) {
@@ -2829,6 +2841,29 @@ ngx_http_autocert_test_runtime_request(ngx_conf_t *cf, ngx_command_t *cmd,
                        "should not be used in production configs");
 
     return NGX_CONF_OK;
+}
+
+/* A request to a fixture location can act as an independent consumer. */
+static ngx_int_t
+ngx_http_autocert_test_runtime_ensure(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_http_autocert_main_conf_t  *amcf;
+    ngx_uint_t                     state;
+
+    (void) data;
+    amcf = ngx_http_get_module_main_conf(r, ngx_http_autocert_module);
+    state = ngx_autocert_requests_ensure(amcf->requests_zone,
+                                        &r->headers_in.server);
+    if (state > NGX_AUTOCERT_REQ_DENIED) {
+        return NGX_ERROR;
+    }
+    v->data = (u_char *) "012345" + state;
+    v->len = 1;
+    v->valid = 1;
+    v->not_found = 0;
+    v->no_cacheable = 1;
+    return NGX_OK;
 }
 
 #endif /* NGX_AUTOCERT_TEST */
