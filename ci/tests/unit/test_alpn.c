@@ -7,6 +7,7 @@
  *   - set -> get round-trips both cert and key
  *   - set on an existing domain replaces both values
  *   - remove -> get returns NGX_DECLINED; remove of an absent domain is OK
+ *   - result allocation runs unlocked and rechecks the current pair
  *   - bounds: domain / cert / key each rejected at len 0 and len > MAX
  *   - three domains incl. a forced crc32 collision pair, all retrievable
  *
@@ -60,6 +61,137 @@ static int
 eq(ngx_str_t *s, ngx_str_t *lit)
 {
     return s->len == lit->len && ngx_memcmp(s->data, lit->data, s->len) == 0;
+}
+
+
+static struct {
+    ngx_shm_zone_t  *zone;
+    ngx_str_t       *domain;
+    ngx_str_t        cert[2];
+    ngx_str_t        key[2];
+    size_t           requested[2];
+    unsigned         replacements;
+    unsigned         fail_on;
+    unsigned         allocations;
+    unsigned         locks;
+    unsigned         remove;
+    unsigned         in_allocator;
+} alloc_probe;
+
+void *__real_ngx_pnalloc(ngx_pool_t *p, size_t size);
+void __real_ngx_shmtx_lock(ngx_shmtx_t *mtx);
+
+
+void
+__wrap_ngx_shmtx_lock(ngx_shmtx_t *mtx)
+{
+    if (alloc_probe.zone != NULL && !alloc_probe.in_allocator
+        && mtx == &((ngx_slab_pool_t *) alloc_probe.zone->shm.addr)->mutex)
+    {
+        alloc_probe.locks++;
+    }
+    __real_ngx_shmtx_lock(mtx);
+}
+
+
+void *
+__wrap_ngx_pnalloc(ngx_pool_t *p, size_t size)
+{
+    ngx_slab_pool_t  *shpool;
+    ngx_uint_t        unlocked;
+    unsigned         call;
+
+    if (alloc_probe.zone == NULL) {
+        return __real_ngx_pnalloc(p, size);
+    }
+
+    call = ++alloc_probe.allocations;
+    if (call <= 2) {
+        alloc_probe.requested[call - 1] = size;
+    }
+    shpool = (ngx_slab_pool_t *) alloc_probe.zone->shm.addr;
+    unlocked = ngx_shmtx_trylock(&shpool->mutex);
+    CHECK(unlocked, "pool allocation runs with the slab mutex free");
+    if (!unlocked) {
+        return NULL;  /* Do not reenter the store if the baseline holds it. */
+    }
+    ngx_shmtx_unlock(&shpool->mutex);
+
+    /* Substitute a writer at the allocation boundary without timing a race. */
+    alloc_probe.in_allocator = 1;
+    if (alloc_probe.remove && call == 1) {
+        CHECK(ngx_autocert_alpn_remove(alloc_probe.zone, alloc_probe.domain)
+              == NGX_OK, "remove during pool allocation");
+    } else if (call <= alloc_probe.replacements) {
+        CHECK(ngx_autocert_alpn_set(alloc_probe.zone, alloc_probe.domain,
+                                  &alloc_probe.cert[call - 1],
+                                  &alloc_probe.key[call - 1]) == NGX_OK,
+              "replace during pool allocation");
+    }
+    alloc_probe.in_allocator = 0;
+
+    return call == alloc_probe.fail_on ? NULL : __real_ngx_pnalloc(p, size);
+}
+
+
+static void
+test_allocation_boundary(ngx_shm_zone_t *zone, unsigned replacements,
+    unsigned remove, unsigned fail_on, unsigned allocations, ngx_int_t rc,
+    const char *name)
+{
+    static u_char  max_cert[NGX_AUTOCERT_ALPN_CERT_MAX];
+    static u_char  max_key[NGX_AUTOCERT_ALPN_KEY_MAX];
+    ngx_str_t  dom = S("allocation.example.com");
+    ngx_str_t  cert = S("old-cert"), key = S("old-key");
+    ngx_str_t  unset_cert = S("unchanged cert"), unset_key = S("unchanged key");
+    ngx_str_t  oc = unset_cert, ok = unset_key;
+    size_t     first_size = cert.len + key.len;
+
+    fprintf(stderr, "case: %s\n", name);
+    CHECK(ngx_autocert_alpn_set(zone, &dom, &cert, &key) == NGX_OK,
+          "seed the allocation fixture");
+    ngx_memzero(&alloc_probe, sizeof(alloc_probe));
+    alloc_probe.zone = zone;
+    alloc_probe.domain = &dom;
+    alloc_probe.replacements = replacements;
+    alloc_probe.remove = remove;
+    alloc_probe.fail_on = fail_on;
+    /* The one-replacement case changes the split without growing the sum. */
+    alloc_probe.cert[0] = S(replacements == 1 ? "cert" : "new cert, longer");
+    alloc_probe.key[0] = S(replacements == 1 ? "newer-key!!" : "new key");
+    if (replacements == 2) {
+        /* The fallback allocation must fit both maxima with the right split. */
+        ngx_memset(max_cert, 'c', sizeof(max_cert));
+        ngx_memset(max_key, 'k', sizeof(max_key));
+        alloc_probe.cert[1] = SL(max_cert, sizeof(max_cert));
+        alloc_probe.key[1] = SL(max_key, sizeof(max_key));
+    }
+
+    CHECK(ngx_autocert_alpn_get(zone, &dom, pool, &oc, &ok) == rc,
+          "get returns the expected status after allocation");
+    alloc_probe.zone = NULL;
+    CHECK(alloc_probe.allocations == allocations, "bounded allocation count");
+    CHECK(alloc_probe.requested[0] == first_size,
+          "first allocation requests exactly the original pair size");
+    if (allocations == 2) {
+        CHECK(alloc_probe.requested[1] == sizeof(max_cert) + sizeof(max_key),
+              "fallback allocation requests exactly the maximum pair size");
+    }
+    CHECK(alloc_probe.locks == allocations + 1U - (fail_on != 0),
+          "get takes a fresh slab lock after each successful allocation");
+
+    if (rc == NGX_OK) {
+        cert = alloc_probe.cert[replacements - 1];
+        key = alloc_probe.key[replacements - 1];
+        CHECK(eq(&oc, &cert) && eq(&ok, &key), "get copies the current pair");
+        CHECK(ok.data == oc.data + oc.len, "key follows the cert in the pool");
+    } else {
+        CHECK(oc.data == unset_cert.data && oc.len == unset_cert.len
+              && ok.data == unset_key.data && ok.len == unset_key.len,
+              "get leaves both outputs untouched on non-success");
+    }
+    CHECK(ngx_autocert_alpn_remove(zone, &dom) == NGX_OK,
+          "clear the allocation fixture");
 }
 
 
@@ -439,6 +571,14 @@ main(void)
     test_roundtrip(zone);
     test_replace(zone);
     test_remove(zone);
+    test_allocation_boundary(zone, 0, 0, 1, 1, NGX_ERROR,
+                             "first allocation fails");
+    test_allocation_boundary(zone, 1, 0, 0, 1, NGX_OK, "replacement fits");
+    test_allocation_boundary(zone, 2, 0, 0, 2, NGX_OK,
+                             "replacement grows twice to the size limits");
+    test_allocation_boundary(zone, 2, 0, 2, 2, NGX_ERROR,
+                             "growth allocation fails");
+    test_allocation_boundary(zone, 0, 1, 0, 1, NGX_DECLINED, "removal");
     test_bounds(zone);
     test_three_and_collision(zone);
     test_remove_wipes_key(zone);

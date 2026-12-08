@@ -318,11 +318,11 @@ ngx_int_t
 ngx_autocert_alpn_get(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
     ngx_pool_t *pool, ngx_str_t *cert, ngx_str_t *key)
 {
-    ngx_slab_pool_t           *shpool;
-    ngx_autocert_alpn_sh_t    *sh;
-    ngx_autocert_alpn_node_t  *an;
-    uint32_t                   hash;
-    u_char                    *cp, *kp;
+    ngx_slab_pool_t  *shpool;
+    uint32_t          hash;
+    ngx_uint_t        pass;
+    size_t            capacity, size, cert_len;
+    u_char           *cp;
 
     if (domain->len == 0 || domain->len > NGX_AUTOCERT_ALPN_DOMAIN_MAX) {
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
@@ -332,40 +332,62 @@ ngx_autocert_alpn_get(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
     }
 
     shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
-    sh = shpool->data;
     hash = ngx_crc32_long(domain->data, domain->len);
+    capacity = 0;
+    size = 0;
+    cert_len = 0;
+    cp = NULL;
 
-    ngx_shmtx_lock(&shpool->mutex);
+    /* Size the first allocation to the stored pair. If it grows before
+     * the copy, the store's size limits bound the second allocation even
+     * if it grows again. Each allocation is followed by a fresh lookup. */
+    for (pass = 0; pass < 3; pass++) {
+        if (pass != 0) {
+            capacity = (pass == 1) ? size
+                       : NGX_AUTOCERT_ALPN_CERT_MAX + NGX_AUTOCERT_ALPN_KEY_MAX;
+            cp = ngx_pnalloc(pool, capacity);
+            if (cp == NULL) {
+                return NGX_ERROR;
+            }
+        }
 
-    an = ngx_autocert_alpn_lookup(sh, domain, hash);
-    if (an == NULL) {
-        ngx_log_debug1(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
-                       "autocert: alpn get \"%V\" miss", domain);
+        ngx_shmtx_lock(&shpool->mutex);
+        {
+            ngx_autocert_alpn_node_t  *an;
+
+            an = ngx_autocert_alpn_lookup(shpool->data, domain, hash);
+            size = 0;
+            if (an != NULL) {
+                cert_len = an->cert.len;
+                size = cert_len + an->key.len;
+                if (cp != NULL && size <= capacity) {
+                    ngx_memcpy(cp, an->cert.data, cert_len);
+                    ngx_memcpy(cp + cert_len, an->key.data, an->key.len);
+                }
+            }
+        }
         ngx_shmtx_unlock(&shpool->mutex);
-        return NGX_DECLINED;
+
+        if (size == 0) {
+            ngx_log_debug1(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
+                           "autocert: alpn get \"%V\" miss", domain);
+            return NGX_DECLINED;
+        }
+
+        if (pass == 0) {
+            ngx_log_debug2(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
+                           "autocert: alpn get \"%V\" hit, cert %uz bytes",
+                           domain, cert_len);
+        }
+
+        if (size <= capacity) {
+            cert->data = cp;
+            cert->len = cert_len;
+            key->data = cp + cert_len;
+            key->len = size - cert_len;
+            return NGX_OK;
+        }
     }
 
-    ngx_log_debug2(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
-                   "autocert: alpn get \"%V\" hit, cert %uz bytes",
-                   domain, an->cert.len);
-
-    /* Copy both values out under the lock so they stay valid after we unlock.
-     * A single allocation holds both, cert first; key points into its tail. */
-    cp = ngx_pnalloc(pool, an->cert.len + an->key.len);
-    if (cp == NULL) {
-        ngx_shmtx_unlock(&shpool->mutex);
-        return NGX_ERROR;
-    }
-    kp = cp + an->cert.len;
-
-    ngx_memcpy(cp, an->cert.data, an->cert.len);
-    ngx_memcpy(kp, an->key.data, an->key.len);
-
-    cert->data = cp;
-    cert->len = an->cert.len;
-    key->data = kp;
-    key->len = an->key.len;
-
-    ngx_shmtx_unlock(&shpool->mutex);
-    return NGX_OK;
+    return NGX_ERROR;
 }
