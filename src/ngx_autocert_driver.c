@@ -1049,8 +1049,13 @@ ngx_autocert_runtime_poll(ngx_event_t *ev)
     if (ngx_autocert_order == NULL && ngx_autocert_sched_timer.timer_set
         && ngx_autocert_get_conf(cycle, &acf) == NGX_OK)
     {
+        /* Starting an order can run its completion inline. Publish its
+         * origin first so even that path leaves the renewal deadline alone. */
+        ngx_autocert_runtime_poll_order = 1;
         ngx_autocert_sched_pump_runtime(cycle, &acf, 0);
-        ngx_autocert_runtime_poll_order = (ngx_autocert_order != NULL);
+        if (ngx_autocert_order == NULL) {
+            ngx_autocert_runtime_poll_order = 0;
+        }
     }
 
     ngx_add_timer(ev, NGX_AUTOCERT_RUNTIME_POLL);
