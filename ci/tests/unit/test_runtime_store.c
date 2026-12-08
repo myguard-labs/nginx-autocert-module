@@ -95,7 +95,7 @@ test_renameat2(int oldfd, const char *old, int newfd, const char *new,
     ((void)(state), (void)(name), (void)(hold))
 #define ngx_autocert_order_free(order) ((void)(order))
 #define ngx_destroy_pool(pool) ((void)(pool))
-#define ngx_autocert_sched_pump(cycle) ((void)(cycle))
+#define ngx_autocert_sched_order_done(cycle) ((void)(cycle))
 typedef struct { time_t pqc_retry_after; } ngx_autocert_ca_state_t;
 static ngx_autocert_ca_state_t ca_state;
 static ngx_autocert_account_t account;

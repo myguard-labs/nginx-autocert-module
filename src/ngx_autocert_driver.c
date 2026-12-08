@@ -826,6 +826,8 @@ ngx_autocert_account_done(ngx_autocert_account_t *acct, ngx_int_t rc)
 #endif
 /* First scan shortly after startup (account is registered by then). */
 #define NGX_AUTOCERT_SCHED_INITIAL   (1000)                  /* 1s, ms */
+/* Check the runtime queue without accelerating full renewal/GC sweeps. */
+#define NGX_AUTOCERT_RUNTIME_POLL    (5000)                  /* 5s, ms */
 
 /*
  * Per-name failure backoff: after a failed order for a name, hold off
@@ -849,6 +851,8 @@ ngx_autocert_account_done(ngx_autocert_account_t *acct, ngx_int_t rc)
 #define NGX_AUTOCERT_BACKOFF_CAP     (60 * 60)   /* 1h ceiling, seconds */
 
 static ngx_event_t              ngx_autocert_sched_timer;
+static ngx_event_t              ngx_autocert_runtime_timer;
+static ngx_uint_t               ngx_autocert_runtime_poll_order;
 static ngx_uint_t               ngx_autocert_sched_ca;     /* next CA to scan */
 static ngx_uint_t ngx_autocert_sched_index;  /* next name in that CA */
 static ngx_uint_t ngx_autocert_sched_kt;     /* next keytype for that name */
@@ -923,7 +927,8 @@ static ngx_int_t ngx_autocert_pqc_resume(ngx_autocert_order_t *order);
 static void ngx_autocert_backoff_update(ngx_autocert_backoff_t *b,
     ngx_uint_t index, ngx_uint_t success);
 static void ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle,
-    ngx_autocert_conf_t *acf);
+    ngx_autocert_conf_t *acf, ngx_uint_t maintenance);
+static void ngx_autocert_runtime_poll(ngx_event_t *ev);
 static ngx_uint_t ngx_autocert_rt_order_at_cap(time_t now);
 static void ngx_autocert_rt_order_record(time_t now);
 static void ngx_autocert_rt_order_accounted(ngx_autocert_order_t *order);
@@ -945,6 +950,26 @@ static void ngx_autocert_backoff_hold(ngx_autocert_ca_state_t *state,
 static void
 ngx_autocert_start_order(ngx_cycle_t *cycle)
 {
+    ngx_autocert_conf_t  acf;
+
+    /* The primary issuer may recover after another CA armed renewal. */
+    if (ngx_autocert_runtime_timer.handler == NULL
+        && ngx_autocert_ca_states_n != 0
+        && ngx_autocert_ca_states[0].account_live
+        && ngx_autocert_get_conf(cycle, &acf) == NGX_OK
+        && acf.requests_zone != NULL)
+    {
+        ngx_memzero(&ngx_autocert_runtime_timer, sizeof(ngx_event_t));
+        ngx_autocert_runtime_timer.handler = ngx_autocert_runtime_poll;
+        ngx_autocert_runtime_timer.data = cycle;
+        ngx_autocert_runtime_timer.log = cycle->log;
+        ngx_autocert_runtime_timer.cancelable = 1;
+        ngx_add_timer(&ngx_autocert_runtime_timer, NGX_AUTOCERT_RUNTIME_POLL);
+        ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                       "autocert: runtime scheduler armed in %M ms",
+                       (ngx_msec_t) NGX_AUTOCERT_RUNTIME_POLL);
+    }
+
     if (ngx_autocert_sched_timer.handler != NULL) {
         ngx_log_debug0(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                        "autocert: renewal scheduler already armed");
@@ -983,6 +1008,10 @@ ngx_autocert_sched_handler(ngx_event_t *ev)
     }
 
     if (ngx_autocert_order != NULL) {
+        if (ngx_autocert_runtime_poll_order) {
+            /* The out-of-sweep order will run this now-due sweep on release. */
+            return;
+        }
         /* An order is still in flight from a previous tick; let its completion
          * drive the scan. Rearm so we don't lose the periodic beat. */
         ngx_log_debug0(NGX_LOG_DEBUG_CORE, cycle->log, 0,
@@ -1001,6 +1030,44 @@ ngx_autocert_sched_handler(ngx_event_t *ev)
         ngx_autocert_pqc_index = 0;
     }
     ngx_autocert_sched_sweep_start = ngx_time();
+    ngx_autocert_sched_pump(cycle);
+}
+
+
+static void
+ngx_autocert_runtime_poll(ngx_event_t *ev)
+{
+    ngx_cycle_t          *cycle = ev->data;
+    ngx_autocert_conf_t   acf;
+
+    if (ngx_quit || ngx_terminate || ngx_exiting) {
+        return;
+    }
+
+    /* A pending sweep timer means the serial sweep is idle. Leave both its
+     * cursors and its deadline alone when servicing runtime work. */
+    if (ngx_autocert_order == NULL && ngx_autocert_sched_timer.timer_set
+        && ngx_autocert_get_conf(cycle, &acf) == NGX_OK)
+    {
+        ngx_autocert_sched_pump_runtime(cycle, &acf, 0);
+        ngx_autocert_runtime_poll_order = (ngx_autocert_order != NULL);
+    }
+
+    ngx_add_timer(ev, NGX_AUTOCERT_RUNTIME_POLL);
+}
+
+
+static void
+ngx_autocert_sched_order_done(ngx_cycle_t *cycle)
+{
+    if (ngx_autocert_runtime_poll_order) {
+        ngx_autocert_runtime_poll_order = 0;
+        if (!ngx_autocert_sched_timer.timer_set) {
+            ngx_autocert_sched_handler(&ngx_autocert_sched_timer);
+        }
+        return;
+    }
+
     ngx_autocert_sched_pump(cycle);
 }
 
@@ -1207,7 +1274,7 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
      * runtime order launches, pump_runtime has set ngx_autocert_order and we
      * stop here; order_complete pumps again. Otherwise fall through to rearm.
      */
-    ngx_autocert_sched_pump_runtime(cycle, &acf);
+    ngx_autocert_sched_pump_runtime(cycle, &acf, 1);
     if (ngx_autocert_order != NULL) {
         return; /* runtime order launched; complete re-pumps */
     }
@@ -2065,7 +2132,8 @@ ngx_autocert_rt_fail_record(ngx_str_t *host, time_t now)
  * the sched pump until the REQUESTED set drains.
  */
 static void
-ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
+ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_uint_t maintenance)
 {
     ngx_pool_t               *pool;
     ngx_array_t              *hosts;
@@ -2230,6 +2298,13 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
          */
         (void) ngx_autocert_requests_set_state(acf->requests_zone, h,
                                                NGX_AUTOCERT_REQ_FAILED, 0);
+    }
+
+    /* Only the regular sweep checks issued certificates or collects idle
+     * rows. */
+    if (!maintenance) {
+        ngx_destroy_pool(pool);
+        return;
     }
 
     /*
@@ -2412,10 +2487,7 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         ngx_autocert_order_pool = NULL;
     }
 
-    /* Continue the current sweep with the next name (or rearm if done). A
-     * failed name is held off by its backoff slot; the next periodic tick
-     * retries it once next_eligible passes. */
-    ngx_autocert_sched_pump(cycle);
+    ngx_autocert_sched_order_done(cycle);
 }
 
 
@@ -3614,6 +3686,9 @@ ngx_autocert_driver_cancel_timers(void)
     if (ngx_autocert_sched_timer.timer_set) {
         ngx_del_timer(&ngx_autocert_sched_timer);
     }
+    if (ngx_autocert_runtime_timer.timer_set) {
+        ngx_del_timer(&ngx_autocert_runtime_timer);
+    }
     if (ngx_autocert_relock_timer.timer_set) {
         ngx_del_timer(&ngx_autocert_relock_timer);
     }
@@ -3845,7 +3920,9 @@ ngx_autocert_driver_reload(ngx_cycle_t *cycle)
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_cur_ca = 0;
     ngx_autocert_sched_cur = 0;
+    ngx_autocert_runtime_poll_order = 0;
     ngx_memzero(&ngx_autocert_sched_timer, sizeof(ngx_event_t));
+    ngx_memzero(&ngx_autocert_runtime_timer, sizeof(ngx_event_t));
     ngx_autocert_test_seeded = 0;
     ngx_autocert_test_alpn_seeded = 0;
     ngx_autocert_test_runtime_seeded = 0;
