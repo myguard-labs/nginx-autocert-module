@@ -69,6 +69,7 @@ static struct {
     ngx_str_t       *domain;
     ngx_str_t        cert[2];
     ngx_str_t        key[2];
+    size_t           requested[2];
     unsigned         replacements;
     unsigned         fail_on;
     unsigned         allocations;
@@ -105,6 +106,9 @@ __wrap_ngx_pnalloc(ngx_pool_t *p, size_t size)
     }
 
     call = ++alloc_probe.allocations;
+    if (call <= 2) {
+        alloc_probe.requested[call - 1] = size;
+    }
     shpool = (ngx_slab_pool_t *) alloc_probe.zone->shm.addr;
     unlocked = ngx_shmtx_trylock(&shpool->mutex);
     CHECK(unlocked, "pool allocation runs with the slab mutex free");
@@ -141,6 +145,7 @@ test_allocation_boundary(ngx_shm_zone_t *zone, unsigned replacements,
     ngx_str_t  cert = S("old-cert"), key = S("old-key");
     ngx_str_t  unset_cert = S("unchanged cert"), unset_key = S("unchanged key");
     ngx_str_t  oc = unset_cert, ok = unset_key;
+    size_t     first_size = cert.len + key.len;
 
     fprintf(stderr, "case: %s\n", name);
     CHECK(ngx_autocert_alpn_set(zone, &dom, &cert, &key) == NGX_OK,
@@ -166,6 +171,12 @@ test_allocation_boundary(ngx_shm_zone_t *zone, unsigned replacements,
           "get returns the expected status after allocation");
     alloc_probe.zone = NULL;
     CHECK(alloc_probe.allocations == allocations, "bounded allocation count");
+    CHECK(alloc_probe.requested[0] == first_size,
+          "first allocation requests exactly the original pair size");
+    if (allocations == 2) {
+        CHECK(alloc_probe.requested[1] == sizeof(max_cert) + sizeof(max_key),
+              "fallback allocation requests exactly the maximum pair size");
+    }
     CHECK(alloc_probe.locks == allocations + 1U - (fail_on != 0),
           "get takes a fresh slab lock after each successful allocation");
 
