@@ -23,6 +23,6 @@ done
 	-ffunction-sections -fdata-sections "${INC[@]}" \
 	"$ROOT/ci/tests/unit/test_worker_cache.c" \
 	"$ROOT/src/ngx_autocert_requests.c" "$ROOT/src/ngx_autocert_alpn.c" \
-	"$ROOT/src/ngx_http_autocert_crypto.c" "${OBJS[@]}" \
+	"${OBJS[@]}" \
 	-Wl,--gc-sections -lssl -lcrypto ${SANITIZE_LIBS:-} -o "$OUT/test_worker_cache"
 "$OUT/test_worker_cache"

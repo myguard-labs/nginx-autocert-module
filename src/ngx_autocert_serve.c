@@ -26,7 +26,6 @@
 
 #include <openssl/ssl.h>
 #include <openssl/pem.h>
-#include <openssl/err.h>
 #include <openssl/x509v3.h>
 
 #include <fcntl.h>
@@ -228,9 +227,6 @@ static ngx_int_t ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c,
     ngx_uint_t slot, ngx_str_t *host, ngx_str_t *verify,
     ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log);
 static ngx_int_t ngx_http_autocert_install_dummy(SSL_CTX *ctx, ngx_log_t *log);
-static ngx_int_t ngx_http_autocert_read_file(ngx_pool_t *pool,
-    u_char *path, ngx_str_t *out, time_t *mtime, ngx_uint_t check_owner,
-    ngx_log_t *log);
 static int ngx_http_autocert_alpn_select(ngx_ssl_conn_t *ssl_conn,
     const unsigned char **out, unsigned char *outlen, const unsigned char *in,
     unsigned int inlen, void *arg);
@@ -1367,14 +1363,14 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     ngx_autocert_stat_t st;
     int                 fd;
     BIO                *bio = NULL;
-    X509               *leaf = NULL, *x;
+    X509               *leaf = NULL;
     STACK_OF(X509)     *chain = NULL;
     EVP_PKEY           *key = NULL;
+    ngx_int_t           chain_rc;
     ngx_int_t           rc = NGX_ERROR;
     ngx_pool_t         *tmp;
 
-    /* Null so the cleanse at `done:` is safe on the read_file-failure path,
-     * where chain_pem was filled in but key_pem was not. */
+    /* Null so the cleanse at `done:` is safe if a PEM read fails. */
     ngx_str_null(&key_pem);
 
     /* Reject a host that could escape the store as a path segment. */
@@ -1430,8 +1426,8 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     p = ngx_cpymem(p, host->data, host->len);
     ngx_memcpy(p, key_leaf, key_leaf_len + 1);       /* incl NUL */
 
-    /* Pin every store-path component before inspecting the certificate. A plain
-     * stat(path) would still follow an attacker-planted ancestor symlink. */
+    /* Pin the store path once so freshness and PEM bytes describe the same
+     * file even when a renewal replaces the directory entry. */
     fd = ngx_autocert_open_file_path((const char *) chain_path, O_RDONLY);
     if (fd == -1) {
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, ngx_errno,
@@ -1443,8 +1439,6 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         ngx_autocert_close(fd);
         return NGX_ERROR;
     }
-    ngx_autocert_close(fd);
-
     /*
      * st_ino/st_mtime/st_size are read via ngx_autocert_slot_fresh() rather
      * than through the ngx_file_uniq()/ngx_file_mtime() macros directly:
@@ -1455,6 +1449,7 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
      * ngx_autocert_fstat) are the portable accessor for this call site.
      */
     if (ngx_autocert_slot_fresh(sl, &st)) {
+        ngx_autocert_close(fd);
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
                        "autocert: stored cert for \"%V\" unchanged", host);
         return NGX_OK;                    /* unchanged */
@@ -1467,13 +1462,16 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     /* Read both PEMs into a scratch pool we destroy before returning. */
     tmp = ngx_create_pool(4096, log);
     if (tmp == NULL) {
+        ngx_autocert_close(fd);
         return NGX_ERROR;
     }
 
-    if (ngx_http_autocert_read_file(tmp, chain_path, &chain_pem, NULL, 0, log)
-            != NGX_OK
-        || ngx_http_autocert_read_file(tmp, key_path, &key_pem, NULL, 1, log)
-            != NGX_OK)
+    chain_rc = ngx_http_autocert_read_pem(tmp, fd, st.st_size, &chain_pem);
+    ngx_autocert_close(fd);
+
+    if (chain_rc != NGX_OK
+        || ngx_http_autocert_read_key(tmp, (const char *) key_path,
+                                      &key_pem, log) != NGX_OK)
     {
         goto done;
     }
@@ -1496,33 +1494,15 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         goto done;
     }
 
-    while ((x = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
-        if (sk_X509_push(chain, x) == 0) {
-            X509_free(x);
-            goto done;
-        }
-    }
-
-    /*
-     * The loop ends on the first NULL. A clean end-of-data raises
-     * PEM_R_NO_START_LINE — tolerate ONLY that; any other error means a
-     * malformed intermediate, which must abort the reload (don't silently
-     * accept a truncated chain). Then clear the queue either way.
-     */
-    {
-        unsigned long err = ERR_peek_last_error();
-
-        if (ERR_GET_LIB(err) != ERR_LIB_PEM
-            || ERR_GET_REASON(err) != PEM_R_NO_START_LINE)
-        {
+    chain_rc = ngx_http_autocert_read_intermediates(bio, chain);
+    if (chain_rc != NGX_OK) {
+        if (chain_rc == NGX_ABORT) {
             ngx_log_error(NGX_LOG_ERR, log, 0,
                           "autocert: malformed certificate chain in \"%s\"",
                           chain_path);
-            ERR_clear_error();
-            goto done;
         }
+        goto done;
     }
-    ERR_clear_error();
 
     BIO_free(bio);
     bio = BIO_new_mem_buf(key_pem.data, (int) key_pem.len);
@@ -1648,82 +1628,6 @@ done:
     ngx_destroy_pool(tmp);
 
     return rc;
-}
-
-
-/*
- * Read a whole file into a pool buffer. Optionally returns its mtime.
- *
- * check_owner gates ngx_autocert_check_owner_mode() on the open fd before any
- * of it is trusted: the serving key (unlike the fullchain, which is meant to
- * be servable and carries no secret) must never be loaded from a
- * world/group-readable file or one owned by someone other than this worker's
- * euid — the same asymmetry the account key's load path already enforces
- * (ngx_autocert_account.c). Callers pass 0 for a non-secret path (the
- * fullchain) and 1 for the key.
- */
-static ngx_int_t
-ngx_http_autocert_read_file(ngx_pool_t *pool, u_char *path, ngx_str_t *out,
-    time_t *mtime, ngx_uint_t check_owner, ngx_log_t *log)
-{
-    int                  fd;
-    ngx_autocert_stat_t  st;
-    ssize_t              n;
-    off_t                fsize;
-    size_t               size;
-    u_char              *buf;
-
-    /* Pin every ancestor and the final leaf before reading. */
-    fd = ngx_autocert_open_file_path((const char *) path, O_RDONLY);
-    if (fd == -1) {
-        return NGX_ERROR;
-    }
-
-    if (ngx_autocert_fstat(fd, &st) == -1) {
-        ngx_autocert_close(fd);
-        return NGX_ERROR;
-    }
-
-    if (check_owner
-        && ngx_autocert_check_owner_mode(fd, log, "serving key", 1) != NGX_OK)
-    {
-        ngx_autocert_close(fd);
-        return NGX_ERROR;
-    }
-
-    /*
-     * Check the wide (off_t) size BEFORE narrowing to size_t — a large-file
-     * build could otherwise wrap a huge off_t below the cap. A PEM cert/key
-     * over ~1 MB is never legitimate.
-     */
-    fsize = st.st_size;
-    if (fsize <= 0 || fsize > 1024 * 1024) {
-        ngx_autocert_close(fd);
-        return NGX_ERROR;
-    }
-    size = (size_t) fsize;
-
-    buf = ngx_pnalloc(pool, size);
-    if (buf == NULL) {
-        ngx_autocert_close(fd);
-        return NGX_ERROR;
-    }
-
-    n = ngx_autocert_read(fd, buf, size);
-    ngx_autocert_close(fd);
-
-    if (n != (ssize_t) size) {
-        return NGX_ERROR;
-    }
-
-    out->data = buf;
-    out->len = size;
-
-    if (mtime != NULL) {
-        *mtime = st.st_mtime;
-    }
-
-    return NGX_OK;
 }
 
 

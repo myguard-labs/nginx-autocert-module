@@ -911,7 +911,8 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *shm_zone, time_t ttl,
 
 static ngx_int_t
 ngx_autocert_requests_transition(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
-    ngx_uint_t state, time_t next_eligible, ngx_uint_t reset_backoff)
+    ngx_uint_t state, time_t next_eligible, ngx_uint_t reset_backoff,
+    ngx_uint_t refresh_seen)
 {
     ngx_slab_pool_t             *shpool;
     ngx_autocert_requests_sh_t  *sh;
@@ -965,11 +966,11 @@ ngx_autocert_requests_transition(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     }
     rn->last_attempt = ngx_time();
 
-    /* Idle-TTL keep-alive: any driver-side transition (issuance outcome,
-     * renewal re-queue, rate-cap release) is activity — refresh last_seen so
-     * a live-but-low-traffic host is kept alive by its own renewal cycle,
-     * not only by consumer ensure() hits. */
-    rn->last_seen = rn->last_attempt;
+    /* A failed store reuse only schedules a retry. It does not show that a
+     * consumer still wants the host, so leave its idle age untouched. */
+    if (refresh_seen) {
+        rn->last_seen = rn->last_attempt;
+    }
 
     if (state == NGX_AUTOCERT_REQ_FAILED) {
         ngx_uint_t  n;
@@ -1004,7 +1005,16 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     ngx_uint_t state, time_t next_eligible)
 {
     return ngx_autocert_requests_transition(shm_zone, host, state,
-                                             next_eligible, 0);
+                                             next_eligible, 0, 1);
+}
+
+
+ngx_int_t
+ngx_autocert_requests_defer_reuse(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
+    time_t next_eligible)
+{
+    return ngx_autocert_requests_transition(shm_zone, host,
+                NGX_AUTOCERT_REQ_REQUESTED, next_eligible, 0, 0);
 }
 
 
@@ -1013,5 +1023,5 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *shm_zone,
     ngx_str_t *host, time_t next_eligible)
 {
     return ngx_autocert_requests_transition(shm_zone, host,
-                NGX_AUTOCERT_REQ_ISSUED, next_eligible, 1);
+                NGX_AUTOCERT_REQ_ISSUED, next_eligible, 1, 1);
 }

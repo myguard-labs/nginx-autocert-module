@@ -8,6 +8,7 @@
 #include <openssl/ssl.h>
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
+#include "../../../src/ngx_autocert_shared.h"
 #define CHECK(condition)                                                      \
     do {                                                                      \
         if (!(condition)) {                                                   \
@@ -25,6 +26,71 @@ ngx_int_t ngx_ncpu = 1;
 int ngx_ssl_connection_index;
 static int fail_alloc;
 static int fail_pool;
+
+static enum { CHAIN_OK, CHAIN_STAT_ERROR, CHAIN_SHORT, CHAIN_READ_ERROR }
+    chain_fault;
+static int track_chain, chain_fd = -1;
+static unsigned chain_opens, chain_stats, chain_reads, chain_closes;
+
+/* Observe only the ordinary fullchain fixture during focused reloads. */
+static int
+cache_open_file_path(const char *path, int flags)
+{
+    int fd = ngx_autocert_open_file_path(path, flags);
+
+    if (track_chain && fd != -1) {
+        const char *leaf_name = strrchr(path, '/');
+        if (leaf_name != NULL && strcmp(leaf_name, "/fullchain.pem") == 0) {
+            CHECK(chain_fd == -1);
+            chain_fd = fd;
+            chain_opens++;
+        }
+    }
+    return fd;
+}
+
+static int
+cache_fstat(int fd, ngx_autocert_stat_t *st)
+{
+    if (fd == chain_fd) {
+        chain_stats++;
+        if (chain_fault == CHAIN_STAT_ERROR) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return ngx_autocert_fstat(fd, st);
+}
+
+static ssize_t
+cache_read(int fd, void *buf, size_t size)
+{
+    if (fd == chain_fd) {
+        chain_reads++;
+        if (chain_fault == CHAIN_READ_ERROR) {
+            errno = EIO;
+            return -1;
+        }
+        if (chain_fault == CHAIN_SHORT) {
+            CHECK(size > 1);
+            size--;
+        }
+    }
+    return ngx_autocert_read(fd, buf, size);
+}
+
+static int
+cache_close(int fd)
+{
+    int rc = ngx_autocert_close(fd);
+
+    if (fd == chain_fd) {
+        CHECK(rc == 0);
+        chain_closes++;
+        chain_fd = -1;
+    }
+    return rc;
+}
 
 void ngx_debug_point(void) { abort(); }
 void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
@@ -49,7 +115,19 @@ cache_pool(size_t size, ngx_log_t *log)
 
 #define ngx_calloc cache_calloc
 #define ngx_create_pool cache_pool
+#define ngx_autocert_open_file_path cache_open_file_path
+#define ngx_autocert_fstat cache_fstat
+#undef ngx_autocert_read
+#undef ngx_autocert_close
+#define ngx_autocert_read cache_read
+#define ngx_autocert_close cache_close
+/* Keep the read fault and descriptor probes on the shared PEM reader. */
+#include "../../../src/ngx_http_autocert_crypto.c"
 #include "../../../src/ngx_autocert_serve.c"
+#undef ngx_autocert_close
+#undef ngx_autocert_read
+#undef ngx_autocert_fstat
+#undef ngx_autocert_open_file_path
 #undef ngx_calloc
 #undef ngx_create_pool
 
@@ -67,6 +145,17 @@ str(const char *s)
 }
 
 static void
+pad_chain(FILE *file)
+{
+    long length = ftell(file);
+
+    CHECK(length > 0 && length < 2048);
+    while (length++ < 2048) {
+        CHECK(fputc('\n', file) != EOF);
+    }
+}
+
+static void
 write_leaf(const char *host)
 {
     char path[512];
@@ -76,6 +165,7 @@ write_leaf(const char *host)
     snprintf(path, sizeof(path), "%s/%s/fullchain.pem", root, host);
     file = fopen(path, "w");
     CHECK(file != NULL && PEM_write_X509(file, leaf) == 1);
+    pad_chain(file);
     CHECK(fclose(file) == 0);
     snprintf(path, sizeof(path), "%s/%s/privkey.pem", root, host);
     file = fopen(path, "w");
@@ -121,6 +211,82 @@ lookup(const char *host)
     return (ngx_autocert_cert_t *) ngx_str_rbtree_lookup(
         &ngx_autocert_cache_rbtree, &name,
         ngx_crc32_short(name.data, name.len));
+}
+
+static void
+check_chain_reload(ngx_autocert_cert_t *cert, ngx_int_t expected,
+    unsigned reads)
+{
+    ngx_str_t name = str("config.example.com");
+    ngx_autocert_slot_t *slot = &cert->slots[0];
+    ngx_autocert_slot_t previous = *slot;
+    ngx_int_t rc;
+
+    chain_opens = chain_stats = chain_reads = chain_closes = 0;
+    track_chain = 1;
+    rc = ngx_http_autocert_cache_reload(cert, 0, &name, &name, &ctx,
+                                       &connection_log);
+    track_chain = 0;
+    CHECK(rc == expected);
+    if (chain_opens != 1) {
+        fprintf(stderr, "fullchain opens: expected 1, got %u\n", chain_opens);
+    }
+    CHECK(chain_opens == 1 && chain_stats == 1);
+    CHECK(chain_reads == reads);
+    CHECK(chain_closes == 1 && chain_fd == -1);
+    if (expected == NGX_ERROR || reads == 0) {
+        CHECK(slot->cert == previous.cert && slot->key == previous.key
+              && slot->chain == previous.chain && slot->uniq == previous.uniq
+              && slot->size == previous.size && slot->mtime == previous.mtime);
+    }
+}
+
+static void
+check_chain_replacement(ngx_autocert_cert_t *cert)
+{
+    ngx_autocert_slot_t *slot = &cert->slots[0];
+    X509 *renewed = X509_dup(leaf);
+    struct stat old_st, new_st;
+    struct timespec times[2];
+    char path[512], stage[512];
+    FILE *file;
+
+    check_chain_reload(cert, NGX_OK, 0); /* unchanged: no read */
+    snprintf(path, sizeof(path), "%s/config.example.com/fullchain.pem", root);
+    snprintf(stage, sizeof(stage), "%s/config.example.com/fullchain.new", root);
+    CHECK(stat(path, &old_st) == 0);
+    CHECK(renewed != NULL && ASN1_INTEGER_set(X509_get_serialNumber(renewed),
+                                             8) == 1);
+    CHECK(X509_sign(renewed, leaf_key, EVP_sha256()) > 0);
+    file = fopen(stage, "w");
+    CHECK(file != NULL && PEM_write_X509(file, renewed) == 1);
+    pad_chain(file);
+    CHECK(fclose(file) == 0);
+    times[0] = old_st.st_atim;
+    times[1] = old_st.st_mtim;
+    CHECK(utimensat(AT_FDCWD, stage, times, 0) == 0);
+    CHECK(rename(stage, path) == 0 && stat(path, &new_st) == 0);
+    CHECK(new_st.st_ino != old_st.st_ino && new_st.st_mtime == old_st.st_mtime
+          && new_st.st_size == old_st.st_size);
+
+    chain_fault = CHAIN_STAT_ERROR;
+    check_chain_reload(cert, NGX_ERROR, 0);
+    chain_fault = CHAIN_OK;
+    fail_pool = 1;
+    check_chain_reload(cert, NGX_ERROR, 0);
+    fail_pool = 0;
+    chain_fault = CHAIN_SHORT;
+    check_chain_reload(cert, NGX_ERROR, 1);
+    chain_fault = CHAIN_READ_ERROR;
+    check_chain_reload(cert, NGX_ERROR, 1);
+    chain_fault = CHAIN_OK;
+    check_chain_reload(cert, NGX_OK, 1);
+    CHECK(X509_cmp(slot->cert, renewed) == 0);
+    CHECK(slot->uniq == new_st.st_ino && slot->size == new_st.st_size
+          && slot->mtime == new_st.st_mtime);
+    check_chain_reload(cert, NGX_OK, 0);
+    X509_free(renewed);
+    puts("PASS fullchain replacement, stat/pool/short-read/EIO, close and cache retention");
 }
 
 static void
@@ -228,6 +394,8 @@ int main(void)
     SSL_free(serve("unissued.example.com", 0));
     CHECK(lookup("unissued.example.com") == NULL);
     saved = lookup("config.example.com");
+    CHECK(saved != NULL);
+    check_chain_replacement(saved);
     held = NULL;
     for (i = 0; i < total_hosts; i++) {
         snprintf(host, sizeof(host), "runtime%u.example.com", i);
