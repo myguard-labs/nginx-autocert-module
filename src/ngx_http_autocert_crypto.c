@@ -1580,10 +1580,11 @@ ngx_http_autocert_verify_reuse_chain(BIO *bio, X509 *leaf,
     int              err, purpose;
 
     ERR_clear_error();
+    errno = 0;
     purpose = X509_check_purpose(leaf, X509_PURPOSE_SSL_SERVER, 0);
     if (purpose != 1) {
         if (purpose < 0) {
-            rc = ngx_http_autocert_openssl_error_transient(0)
+            rc = ngx_http_autocert_openssl_error_transient(errno)
                  ? NGX_ERROR : NGX_ABORT;
             if (rc == NGX_ERROR) {
                 ngx_log_error(NGX_LOG_WARN, log, 0,

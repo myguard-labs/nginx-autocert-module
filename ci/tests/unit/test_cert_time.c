@@ -48,6 +48,10 @@ static int  test_cert_bio_fail_after;
 static int  test_cert_bio_gets_calls;
 static int  test_cert_alloc_fail_armed;
 static int  test_cert_alloc_fail_calls;
+static int  test_purpose_alloc_fail;
+static int  test_purpose_fail_calls;
+static int  test_purpose_alloc_in_progress;
+static int  test_purpose_invalid_only;
 
 static void *
 test_crypto_malloc(size_t size, const char *file, int line)
@@ -62,7 +66,9 @@ test_crypto_malloc(size_t size, const char *file, int line)
     {
         test_cert_alloc_fail_calls++;
         errno = ENOMEM;
-        ERR_raise(ERR_LIB_SYS, ENOMEM);
+        if (!test_purpose_alloc_in_progress) {
+            ERR_raise(ERR_LIB_SYS, ENOMEM);
+        }
         return NULL;
     }
     ptr = malloc(size);
@@ -85,7 +91,9 @@ test_crypto_realloc(void *ptr, size_t size, const char *file, int line)
     {
         test_cert_alloc_fail_calls++;
         errno = ENOMEM;
-        ERR_raise(ERR_LIB_SYS, ENOMEM);
+        if (!test_purpose_alloc_in_progress) {
+            ERR_raise(ERR_LIB_SYS, ENOMEM);
+        }
         return NULL;
     }
     new_ptr = realloc(ptr, size);
@@ -247,11 +255,44 @@ test_pem_read_bio_x509(BIO *bio, X509 **cert, pem_password_cb *cb, void *u)
     return PEM_read_bio_X509(bio, cert, cb, u);
 }
 
+static int
+test_x509_check_purpose(X509 *cert, int id, int ca)
+{
+    void  *probe;
+
+    if (!test_purpose_alloc_fail) {
+        return X509_check_purpose(cert, id, ca);
+    }
+
+    /* Model OpenSSL's error boundary when purpose-cache allocation fails:
+     * errno carries ENOMEM while the queue names only an invalid cert. */
+    test_purpose_alloc_fail = 0;
+    test_purpose_fail_calls++;
+    test_cert_alloc_fail_armed = 1;
+    test_purpose_alloc_in_progress = 1;
+    probe = OPENSSL_malloc(16);
+    test_purpose_alloc_in_progress = 0;
+    if (probe != NULL) {
+        OPENSSL_free(probe);
+    }
+    ERR_clear_error();
+    ERR_raise(ERR_LIB_X509V3, X509V3_R_INVALID_CERTIFICATE);
+    test_purpose_invalid_only = ERR_GET_LIB(ERR_peek_last_error())
+                                == ERR_LIB_X509V3
+                                && ERR_GET_REASON(ERR_peek_last_error())
+                                   == X509V3_R_INVALID_CERTIFICATE
+                                && ERR_peek_error() == ERR_peek_last_error();
+    errno = ENOMEM;
+    return -1;
+}
+
 /* Include-shim: pulls in the static ngx_autocert_timegm + the public
  * ngx_http_autocert_cert_not_after, compiled exactly as shipped. */
 #define BIO_new_fd         test_bio_new_fd
 #define PEM_read_bio_X509  test_pem_read_bio_x509
+#define X509_check_purpose test_x509_check_purpose
 #include "../../../src/ngx_http_autocert_crypto.c"
+#undef X509_check_purpose
 #undef PEM_read_bio_X509
 #undef BIO_new_fd
 
@@ -845,6 +886,21 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
                           "restored the server-compatible leaf")) {
         goto cleanup;
     }
+
+    test_cert_alloc_fail_calls = 0;
+    test_purpose_fail_calls = 0;
+    test_purpose_invalid_only = 0;
+    test_purpose_alloc_fail = 1;
+    CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out, NULL,
+                                                NULL, key_path, NULL, &test_log)
+              == NGX_ERROR,
+          "reuse defers a purpose-check allocation failure");
+    CHECK(test_purpose_fail_calls == 1 && test_cert_alloc_fail_calls == 1
+          && test_purpose_invalid_only,
+          "purpose check reached the allocation failure with invalid-only queue");
+    test_purpose_alloc_fail = 0;
+    test_cert_alloc_fail_armed = 0;
+    test_cert_alloc_fail_calls = 0;
 
     bad_extension_leaf = X509_dup(leaf);
     eku = X509V3_EXT_conf_nid(NULL, NULL, NID_ext_key_usage, "serverAuth");
