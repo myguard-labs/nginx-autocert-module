@@ -555,7 +555,7 @@ ngx_autocert_requests_owner_dead(time_t claim, ngx_pid_t self)
 
 static ngx_int_t
 ngx_autocert_requests_drain_claims(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
-    ngx_array_t *out, ngx_uint_t max, ngx_uint_t idle_driver)
+    ngx_array_t *out, ngx_uint_t max, ngx_uint_t idle_driver, time_t ttl)
 {
     ngx_slab_pool_t             *shpool;
     ngx_autocert_requests_sh_t  *sh;
@@ -611,6 +611,11 @@ ngx_autocert_requests_drain_claims(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
          * Only the serial driver with an empty slot can vouch for a claim
          * tagged with its own PID (which may have been reused). */
         if (rn->state == NGX_AUTOCERT_REQ_PENDING) {
+            /* Use GC's idle boundary before probing an abandoned owner. */
+            if (ttl > 0 && now - rn->last_seen > ttl) {
+                continue;
+            }
+
             if ((!idle_driver || rn->last_attempt != -(time_t) self)
                 && !ngx_autocert_requests_owner_dead(rn->last_attempt, self))
             {
@@ -663,15 +668,15 @@ ngx_int_t
 ngx_autocert_requests_drain(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
     ngx_array_t *out, ngx_uint_t max)
 {
-    return ngx_autocert_requests_drain_claims(shm_zone, pool, out, max, 0);
+    return ngx_autocert_requests_drain_claims(shm_zone, pool, out, max, 0, 0);
 }
 
 
 ngx_int_t
 ngx_autocert_requests_drain_idle_driver(ngx_shm_zone_t *shm_zone,
-    ngx_pool_t *pool, ngx_array_t *out)
+    ngx_pool_t *pool, ngx_array_t *out, time_t ttl)
 {
-    return ngx_autocert_requests_drain_claims(shm_zone, pool, out, 1, 1);
+    return ngx_autocert_requests_drain_claims(shm_zone, pool, out, 1, 1, ttl);
 }
 
 

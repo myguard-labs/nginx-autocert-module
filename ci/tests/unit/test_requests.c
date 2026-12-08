@@ -1166,8 +1166,35 @@ test_abandoned_claim(void)
     CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 0,
           "recovery: an abandoned claim still honors a future deadline");
     rn->next_eligible = now;
+    rn->last_seen = now - 61;
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out, 60) == 0
+          && out->nelts == 0 && rn->last_attempt == -(time_t) owner
+          && rn->state == NGX_AUTOCERT_REQ_PENDING,
+          "recovery: expired claim is left to GC, not handed to the driver");
+
+    out->nelts = 0;
+    rn->last_attempt = -(time_t) owner;
+    rn->last_seen = now - 60;
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out, 60) == 1
+          && out->nelts == 1 && rn->last_seen == now - 60,
+          "recovery: at the idle boundary the claim is still eligible");
+
+    out->nelts = 0;
+    rn->last_attempt = -(time_t) owner;
+    rn->last_seen = now - 61;
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out, 0) == 1
+          && out->nelts == 1 && rn->last_seen == now - 61,
+          "recovery: disabled idle GC does not prevent recovery");
+
+    out->nelts = 0;
+    rn->last_attempt = -(time_t) owner;
+    (void) ngx_autocert_requests_ensure(zone, &host);
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out, 60) == 1,
+          "recovery: a fresh dead owner's claim is eligible at its deadline");
+    out->nelts = 0;
+    rn->last_attempt = -(time_t) owner;
     CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 1,
-          "recovery: a dead owner's claim is eligible at its deadline");
+          "recovery: ordinary drain still reclaims a dead owner's claim");
     CHECK(ngx_autocert_requests_available(zone, &host) == 1
           && rn->fail_count == 1 && rn->last_seen == now,
           "recovery: preserves leaf availability, failure streak and heartbeat");
@@ -1239,11 +1266,18 @@ test_interrupted_claim(void)
     CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 0,
           "same PID: ordinary drain still protects the claim");
 
+    rn->last_seen = now - 61;
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out, 60) == 0
+          && out->nelts == 0 && rn->last_seen == now - 61,
+          "same PID: idle driver does not reclaim an expired claim");
+    out->nelts = 0;
+    rn->last_seen = now;
+
     rn->next_eligible = now + 60;
-    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out) == 0,
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out, 60) == 0,
           "same PID: idle driver respects a future deadline");
     rn->next_eligible = now;
-    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out) == 1
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out, 60) == 1
           && out->nelts == 1,
           "same PID: idle driver reclaims at the deadline");
     CHECK(gc_find(zone, &host) == rn
@@ -1255,10 +1289,10 @@ test_interrupted_claim(void)
           "same PID: ordinary drain protects the reclaimed live claim");
 
     rn->last_attempt = now;
-    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out) == 0,
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out, 60) == 0,
           "idle driver: unknown owner remains protected");
     rn->last_attempt = -(time_t) getppid();
-    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out) == 0,
+    CHECK(ngx_autocert_requests_drain_idle_driver(zone, pool, out, 60) == 0,
           "idle driver: a different live owner remains protected");
 
 free_pool:

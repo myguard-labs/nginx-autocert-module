@@ -302,10 +302,11 @@ ngx_autocert_requests_drain(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
 
 /* Private serial-driver entry point. Claims at most one node. The caller must
  * have no live order or undisposed claim of its own. Only with that invariant
- * can a PENDING node tagged with this PID be treated as abandoned. */
+ * can a PENDING node tagged with this PID be treated as abandoned.
+ * When ttl > 0, leave idle-expired PENDING nodes for GC. */
 NGX_AUTOCERT_REQUESTS_API ngx_int_t
 ngx_autocert_requests_drain_idle_driver(ngx_shm_zone_t *shm_zone,
-    ngx_pool_t *pool, ngx_array_t *out);
+    ngx_pool_t *pool, ngx_array_t *out, time_t ttl);
 
 /*
  * Driver-side renewal scan (autocert worker-0 only, A3.5). Under the slab

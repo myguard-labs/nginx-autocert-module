@@ -2198,7 +2198,7 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         }
 
         n = ngx_autocert_requests_drain_idle_driver(acf->requests_zone, pool,
-                                                   hosts);
+                                                   hosts, acf->runtime_ttl);
         if (n <= 0) {
             break;                      /* 0: nothing eligible. <0: bad zone. */
         }
@@ -2370,7 +2370,8 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
      * distinct runtime hosts wedges at the cap (ensure() => REQ_DENIED).
      * Live hosts never age out: the consumer's ensure() and every driver
      * set_state() (including the renewal re-queue above) refresh last_seen.
-     * PENDING nodes are skipped by gc() itself (order in flight).
+     * GC also evicts PENDING nodes once their idle age exceeds the TTL.
+     * The claim path leaves such nodes for GC instead of retrying them.
      *
      * For each evicted host, remove its A6 marker — otherwise the next true
      * restart's runtime_seed() would resurrect the node the GC just removed.

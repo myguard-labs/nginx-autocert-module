@@ -686,10 +686,11 @@ terminal).
    configured CA, applies the same global/per-host ACME rate caps as config
    issuance, flips state on completion, and renews `ISSUED` runtime certs on
    the normal `autocert_renew_before` schedule. If a driver exits mid-order,
-   another driver can retry the abandoned claim without waiting for the host
-   to become idle. Claims with an uncertain owner, including legacy claims
-   without owner information, are left alone. A consumer never touches certs,
-   paths, or PEM data — those stay entirely inside autocert.
+   another driver can retry the abandoned claim while the host is still
+   within its idle TTL, or at any age when idle eviction is off. Claims with
+   an uncertain owner, including legacy claims without owner information,
+   are left alone. A consumer never touches certs, paths, or PEM data — those
+   stay entirely inside autocert.
    With a live runtime issuer, worker 0 checks the bounded registry every
    five seconds between renewal sweeps. New requests and elapsed retries are
    picked up on that tick when the order slot is free. The idle cost is one
