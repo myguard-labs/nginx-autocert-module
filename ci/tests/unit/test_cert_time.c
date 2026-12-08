@@ -1,6 +1,6 @@
 /*
  * Unit tests for the crypto TU's certificate-expiry helpers (M8 renewal):
- *   - ngx_http_autocert_cert_not_after(path, &out, &key_id, verify_name,
+ *   - ngx_http_autocert_cert_not_after(path, &out, &info, verify_name,
  *     key_path, &test_log) — read a leaf PEM's notAfter as a Unix epoch;
  *     ENOENT/ENOTDIR -> NGX_DECLINED, a symlinked/malformed chain -> NGX_ABORT,
  *     transient resource failure -> NGX_ERROR; a non-NULL verify_name the leaf
@@ -233,10 +233,25 @@ test_bio_new_fd(int fd, int close_flag)
     return bio;
 }
 
+static ngx_uint_t  test_x509_read_fail_after;
+
+static X509 *
+test_pem_read_bio_x509(BIO *bio, X509 **cert, pem_password_cb *cb, void *u)
+{
+    if (test_x509_read_fail_after && --test_x509_read_fail_after == 0) {
+        ERR_raise(ERR_LIB_PEM, ERR_R_MALLOC_FAILURE);
+        return NULL;
+    }
+
+    return PEM_read_bio_X509(bio, cert, cb, u);
+}
+
 /* Include-shim: pulls in the static ngx_autocert_timegm + the public
  * ngx_http_autocert_cert_not_after, compiled exactly as shipped. */
-#define BIO_new_fd  test_bio_new_fd
+#define BIO_new_fd         test_bio_new_fd
+#define PEM_read_bio_X509  test_pem_read_bio_x509
 #include "../../../src/ngx_http_autocert_crypto.c"
+#undef PEM_read_bio_X509
 #undef BIO_new_fd
 
 #include <stdio.h>
@@ -452,7 +467,7 @@ test_pem_read_transient_queue_only(void)
     ERR_clear_error();
     errno = 0;
     ERR_raise(ERR_LIB_BIO, 1);
-    CHECK(ngx_http_autocert_pem_read_transient(errno) == 1,
+    CHECK(ngx_http_autocert_openssl_error_transient(errno) == 1,
           "BIO error queue entry is transient when errno is zero");
     CHECK(ERR_peek_error() == 0,
           "BIO queue-only classification consumes the error queue");
@@ -460,7 +475,7 @@ test_pem_read_transient_queue_only(void)
     ERR_clear_error();
     errno = 0;
     ERR_raise(ERR_LIB_PEM, ERR_R_MALLOC_FAILURE);
-    CHECK(ngx_http_autocert_pem_read_transient(errno) == 1,
+    CHECK(ngx_http_autocert_openssl_error_transient(errno) == 1,
           "malloc-failure reason is transient when errno is zero");
     CHECK(ERR_peek_error() == 0,
           "malloc queue-only classification consumes the error queue");
@@ -502,23 +517,23 @@ test_cert_bio_failures(void)
 static void
 test_cert_not_after(void)
 {
-    time_t  out = 0;
-    int     key_id = EVP_PKEY_NONE;
+    time_t                         out = 0;
+    ngx_http_autocert_leaf_info_t   info = {0};
 
-    CHECK(ngx_http_autocert_cert_not_after(FIXTURE_PATH, &out, &key_id, NULL, NULL, &test_log)
+    CHECK(ngx_http_autocert_cert_not_after(FIXTURE_PATH, &out, &info, NULL, NULL, &test_log)
               == NGX_OK
           && out == FIXTURE_EPOCH,
           "cert_not_after reads the fixture's exact notAfter epoch");
 
-    /* The fixture leaf is EC (id-ecPublicKey); the key_id out-param reports it. */
-    CHECK(key_id == EVP_PKEY_EC,
-          "cert_not_after reports the leaf key family (EC) via key_id");
+    CHECK(info.key_id == EVP_PKEY_EC,
+          "cert_not_after reports the leaf key family (EC)");
+    CHECK(info.started, "cert_not_after reports that the fixture is past notBefore");
 
-    /* key_id is optional: a NULL pointer must be accepted. */
+    /* Leaf info is optional: a NULL pointer must be accepted. */
     out = 0;
     CHECK(ngx_http_autocert_cert_not_after(FIXTURE_PATH, &out, NULL, NULL, NULL, &test_log) == NGX_OK
           && out == FIXTURE_EPOCH,
-          "cert_not_after accepts a NULL key_id out-param");
+          "cert_not_after accepts a NULL leaf info out-param");
 
     /* M2 SAN/identity check. The fixture has CN=fixture.example, no SAN;
      * X509_check_host falls back to the CN. A matching verify_name passes; a
@@ -759,6 +774,156 @@ check_encrypted_pair(const char *cert_path, const char *key_path, EVP_PKEY *key)
 
 
 static void
+write_reuse_leaf(const char *cert_path, X509 *leaf, const char *message)
+{
+    FILE  *f = fopen(cert_path, "wb");
+    int    written, closed;
+
+    CHECK(f != NULL, "opened the replacement reuse leaf");
+    if (f == NULL) {
+        return;
+    }
+    written = PEM_write_X509(f, leaf);
+    closed = fclose(f);
+    CHECK(written == 1 && closed == 0, message);
+}
+
+
+static void
+test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
+    EVP_PKEY *key)
+{
+    const char   invalid[] = "-----BEGIN CERTIFICATE-----\n"
+                             "MAEA\n-----END CERTIFICATE-----\n";
+    ngx_pool_t  *pool;
+    ngx_str_t    missing_anchor = ngx_string("ci/tests/unit/does-not-exist.pem");
+    time_t       out = 0;
+    FILE        *f;
+    int          fd;
+    X509        *client;
+    X509        *bad_extension_leaf;
+    X509_EXTENSION *eku;
+
+    pool = ngx_create_pool(4096, &test_log);
+    CHECK(pool != NULL, "created the reuse scratch pool");
+    if (pool == NULL) {
+        return;
+    }
+
+    CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out, NULL,
+                                                NULL, key_path, NULL, &test_log)
+              == NGX_OK && out > 0,
+          "reuse accepts a leaf-only chain with its worker-owned 0600 key");
+
+    client = X509_dup(leaf);
+    eku = X509V3_EXT_conf_nid(NULL, NULL, NID_ext_key_usage, "clientAuth");
+    CHECK(client != NULL && eku != NULL && X509_add_ext(client, eku, -1) == 1
+          && X509_sign(client, key, EVP_sha256()) > 0,
+          "created a matching leaf restricted to TLS client use");
+    X509_EXTENSION_free(eku);
+    write_reuse_leaf(cert_path, client, "stored the client-only leaf");
+    CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out, NULL,
+                                                NULL, key_path, NULL, &test_log)
+              == NGX_ABORT,
+          "reuse rejects a client-only leaf without an issuance anchor");
+    X509_free(client);
+    write_reuse_leaf(cert_path, leaf, "restored the server-compatible leaf");
+
+    bad_extension_leaf = X509_dup(leaf);
+    eku = X509V3_EXT_conf_nid(NULL, NULL, NID_ext_key_usage, "serverAuth");
+    CHECK(bad_extension_leaf != NULL && eku != NULL
+          && X509_add_ext(bad_extension_leaf, eku, -1) == 1
+          && X509_add_ext(bad_extension_leaf, eku, -1) == 1
+          && X509_sign(bad_extension_leaf, key, EVP_sha256()) > 0,
+          "created a leaf with duplicate extended-key-usage extensions");
+    X509_EXTENSION_free(eku);
+    CHECK(X509_check_purpose(bad_extension_leaf,
+                            X509_PURPOSE_SSL_SERVER, 0) < 0,
+          "duplicate extended-key-usage extensions fail the purpose cache");
+    write_reuse_leaf(cert_path, bad_extension_leaf,
+                     "stored the invalid-extension leaf");
+    CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out, NULL,
+                                                NULL, key_path, NULL, &test_log)
+              == NGX_ABORT,
+          "reuse treats an invalid extension as persistently invalid");
+    X509_free(bad_extension_leaf);
+    write_reuse_leaf(cert_path, leaf,
+                     "restored the valid leaf after the invalid extension");
+
+    CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out, NULL,
+                                                NULL, key_path, &missing_anchor,
+                                                &test_log) == NGX_ERROR,
+          "reuse defers when the configured issuance anchor is unavailable");
+
+    test_x509_read_fail_after = 2;  /* read the leaf, then fail in the tail */
+    CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out, NULL,
+                                                NULL, key_path, NULL, &test_log)
+              == NGX_ERROR && test_x509_read_fail_after == 0,
+          "reuse classifies intermediate resource failure as transient");
+    test_x509_read_fail_after = 0;
+
+    CHECK(chmod(key_path, 0644) == 0, "made the matching key permissive");
+    CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out, NULL,
+                                                NULL, key_path, NULL, &test_log)
+              == NGX_ABORT,
+          "reuse classifies a permissive matching key as persistently invalid");
+    CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
+                                           key_path, &test_log) == NGX_OK,
+          "ordinary renewal does not apply the reuse key-mode check");
+    CHECK(chmod(key_path, 0600) == 0, "restored the restrictive key mode");
+
+    fd = open(key_path, O_WRONLY);
+    CHECK(fd != -1, "opened the matching key for the size boundary");
+    if (fd != -1) {
+        off_t  size = lseek(fd, 0, SEEK_END);
+
+        CHECK(size > 0, "measured the original matching key");
+        if (size > 0) {
+            CHECK(ftruncate(fd, 1024 * 1024) == 0, "padded the key to the cap");
+            CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out,
+                                                NULL, NULL, key_path,
+                                                NULL, &test_log) == NGX_OK,
+                  "reuse allows a matching key at the serving size cap");
+            CHECK(ftruncate(fd, 1024 * 1024 + 1) == 0,
+                  "padded the key beyond the cap");
+            CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out,
+                                                NULL, NULL, key_path,
+                                                NULL, &test_log) != NGX_OK,
+                  "reuse rejects a key exceeding the serving size cap");
+            CHECK(ftruncate(fd, size) == 0, "restored the matching key size");
+        }
+        close(fd);
+    }
+
+    f = fopen(cert_path, "ab");
+    CHECK(f != NULL, "opened the leaf-only chain for an extra cert");
+    if (f != NULL) {
+        CHECK(PEM_write_X509(f, leaf) == 1, "appended a valid PEM cert");
+        CHECK(fclose(f) == 0, "flushed the complete PEM chain");
+        CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out,
+                                                NULL, NULL, key_path,
+                                                NULL, &test_log) == NGX_OK,
+              "reuse accepts a parseable chain with more than one cert");
+    }
+
+    f = fopen(cert_path, "ab");
+    CHECK(f != NULL, "opened the chain for an invalid trailing intermediate");
+    if (f != NULL) {
+        CHECK(fputs(invalid, f) != EOF, "appended a malformed certificate");
+        CHECK(fclose(f) == 0, "flushed the malformed trailing intermediate");
+        CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out, NULL,
+                                                NULL, key_path, NULL, &test_log)
+                  == NGX_ABORT,
+              "reuse rejects a malformed trailing intermediate");
+        CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
+                                               key_path, &test_log) == NGX_OK,
+              "ordinary renewal continues to read only the leaf");
+    }
+    ngx_destroy_pool(pool);
+}
+
+
+static void
 test_cert_pair_check(void)
 {
     EVP_PKEY  *key = gen_ec_key();
@@ -939,6 +1104,13 @@ test_cert_pair_check(void)
 
     /* The same matching key must be refused when it needs a passphrase. */
     check_encrypted_pair(cert_p, key_p, key);
+
+    /* Restore the plain key before running the independent reuse controls. */
+    if (write_pem_key(key_p, key)) {
+        test_cert_reuse(cert_p, key_p, leaf, key);
+    } else {
+        CHECK(0, "could not restore the matching plain key for reuse checks");
+    }
 
 cleanup:
     /* Below the label so an early `goto cleanup` (failed keygen, failed leaf

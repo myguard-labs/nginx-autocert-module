@@ -227,6 +227,12 @@ X509 *ngx_http_autocert_acme_tls_cert(EVP_PKEY *pkey, ngx_str_t *domain,
     ngx_str_t *keyauth);
 
 
+typedef struct {
+    int         key_id;
+    ngx_uint_t  started;
+} ngx_http_autocert_leaf_info_t;
+
+
 /*
  * Read the leaf certificate's notAfter from a PEM fullchain file at `path`
  * (NUL-terminated C string) and convert it to a Unix `time_t` in *out. The
@@ -238,8 +244,8 @@ X509 *ngx_http_autocert_acme_tls_cert(EVP_PKEY *pkey, ngx_str_t *domain,
  * scheduler (M8) to decide whether a stored cert is inside its renew window.
  * No nginx pool dependency.
  *
- * key_id (nullable): out-param set to the leaf public key's EVP_PKEY family
- * (EVP_PKEY_EC / EVP_PKEY_RSA), or EVP_PKEY_NONE if unreadable.
+ * info (nullable): on success, returns the leaf public key's EVP_PKEY family
+ * (EVP_PKEY_NONE if unreadable) and whether its validity period has started.
  *
  * verify_name (nullable): when non-NULL and non-empty, the stored leaf must
  * cover this host (X509_check_host) or the call returns NGX_ABORT — used by the
@@ -259,8 +265,28 @@ X509 *ngx_http_autocert_acme_tls_cert(EVP_PKEY *pkey, ngx_str_t *domain,
  * failure; pass the caller's cycle/request log.
  */
 ngx_int_t ngx_http_autocert_cert_not_after(const char *path, time_t *out,
-    int *key_id, const ngx_str_t *verify_name, const char *key_path,
-    ngx_log_t *log);
+    ngx_http_autocert_leaf_info_t *info, const ngx_str_t *verify_name,
+    const char *key_path, ngx_log_t *log);
+
+/* As above, but also check the full PEM chain, serving key policy, and the
+ * optional issuance anchor used when this CA originally accepted the order.
+ * The caller owns the scratch pool. Only for releasing retained certs. */
+ngx_int_t ngx_http_autocert_reuse_cert_not_after(ngx_pool_t *pool,
+    const char *path, time_t *out, ngx_http_autocert_leaf_info_t *info,
+    const ngx_str_t *verify_name, const char *key_path,
+    const ngx_str_t *anchor, ngx_log_t *log);
+
+/* Bounded PEM reads for serving and reuse. The caller owns the chain fd
+ * and must cleanse a successfully read private key buffer. */
+ngx_int_t ngx_http_autocert_read_pem(ngx_pool_t *pool, int fd, off_t fsize,
+    ngx_str_t *out);
+ngx_int_t ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path,
+    ngx_str_t *out, ngx_log_t *log);
+
+/* Check the PEM after the leaf; optionally retain intermediates in chain.
+ * The caller owns the BIO and any certificates added to the stack. */
+ngx_int_t ngx_http_autocert_read_intermediates(BIO *bio,
+    STACK_OF(X509) *chain);
 
 
 /*

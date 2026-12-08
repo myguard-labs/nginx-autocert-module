@@ -486,7 +486,7 @@ ngx_autocert_kick_handler(ngx_event_t *ev)
      * the full runtime-issuance lifecycle (drain/order -> serve -> persist)
      * without a real consumer. set_state() forces REQUESTED even if ensure()
      * found an existing node (e.g. re-seeded from the A6 disk marker on a
-     * fresh worker), so the test always gets a fresh order. */
+     * fresh worker), so the fixture can exercise explicit re-queues too. */
     if (!ngx_autocert_test_runtime_seeded
         && acf.requests_zone != NULL && acf.test_runtime_host.len != 0)
     {
@@ -1493,10 +1493,13 @@ ngx_autocert_cert_read_due(ngx_int_t rc)
  * read failures back off until a later sweep instead of launching a CA order.
  * If requested, availability is reported separately after pair/name/family
  * validation: a valid leaf remains available even when renewal is due.
+ * A reuse pool additionally enables the whole-chain and serving-key checks.
  */
 static ngx_int_t
 ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
-    ngx_str_t *name, ngx_uint_t key_type, ngx_uint_t *available)
+    ngx_str_t *name, ngx_uint_t key_type, ngx_uint_t *available,
+    ngx_pool_t *reuse_pool, const ngx_str_t *issuance_anchor,
+    ngx_int_t *read_result)
 {
     u_char      path[NGX_MAX_PATH];
     u_char      key_path[NGX_MAX_PATH];
@@ -1509,9 +1512,13 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t   chain;
     ngx_str_t   priv;
     ngx_str_t   verify, *verifyp;
+    ngx_http_autocert_leaf_info_t  info;
     u_char      seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
     u_char      verify_buf[256];
 
+    if (read_result != NULL) {
+        *read_result = NGX_OK;
+    }
     if (available != NULL) {
         *available = 0;
     }
@@ -1643,18 +1650,26 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
 
     {
-        int  stored_id = EVP_PKEY_NONE;
         int  want_id = (key_type == NGX_HTTP_AUTOCERT_KEY_RSA2048
                         || key_type == NGX_HTTP_AUTOCERT_KEY_RSA3072
                         || key_type == NGX_HTTP_AUTOCERT_KEY_RSA4096)
                            ? EVP_PKEY_RSA : EVP_PKEY_EC;
 
-        rc = ngx_http_autocert_cert_not_after((char *) path, &not_after,
-                                              &stored_id, verifyp,
-                                              (char *) key_path, cycle->log);
+        if (reuse_pool != NULL) {
+            rc = ngx_http_autocert_reuse_cert_not_after(reuse_pool,
+                     (char *) path, &not_after, &info, verifyp,
+                     (char *) key_path, issuance_anchor, cycle->log);
+        } else {
+            rc = ngx_http_autocert_cert_not_after((char *) path, &not_after,
+                     &info, verifyp, (char *) key_path, cycle->log);
+        }
 
         if (rc != NGX_OK) {
             ngx_int_t  due = ngx_autocert_cert_read_due(rc);
+
+            if (read_result != NULL) {
+                *read_result = rc;
+            }
 
             if (rc == NGX_DECLINED) {
                 ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
@@ -1667,8 +1682,8 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                               "the stored private key; reissuing", name);
             } else {
                 ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
-                              "autocert: cannot read stored key/chain \"%s\"; "
-                              "backing off until the next sweep", path);
+                              "autocert: cannot read stored key/chain \"%s\"",
+                              path);
             }
             return due;
         }
@@ -1682,7 +1697,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
          * correct keytype gets issued (its commit seeds-from-live, preserving
          * the other).
          */
-        if (stored_id != want_id) {
+        if (info.key_id != want_id) {
             ngx_log_error(
                 NGX_LOG_NOTICE, cycle->log, 0,
                 "autocert: \"%V\" stored cert is the wrong key family "
@@ -1693,7 +1708,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
 
     now = ngx_time();
-    if (available != NULL && now < not_after) {
+    if (available != NULL && info.started && now < not_after) {
         *available = 1;
     }
     if (now >= not_after - acf->renew_before) {
@@ -1714,7 +1729,8 @@ static ngx_int_t
 ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t *name, ngx_uint_t key_type)
 {
-    return ngx_autocert_name_check(cycle, acf, name, key_type, NULL);
+    return ngx_autocert_name_check(cycle, acf, name, key_type, NULL, NULL,
+                                   NULL, NULL);
 }
 
 
@@ -2118,23 +2134,67 @@ ngx_autocert_rt_fail_record(ngx_str_t *host, time_t now)
     ngx_autocert_rt_ring_push(e->ring, NGX_AUTOCERT_RT_FAIL_MAX, &e->head, now);
 }
 
+
+static ngx_int_t
+ngx_autocert_runtime_reuse(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *host, ngx_uint_t key_type)
+{
+    ngx_pool_t             *pool;
+    ngx_autocert_ca_entry_t *ca;
+    ngx_int_t               due;
+    ngx_int_t               read_result;
+    ngx_uint_t              available;
+
+    /* A request with availability already published is a renewal or retry.
+     * Leave it on the existing order path. Only an unserved request can
+     * recover a retained, usable pair outside the configured renewal window.
+     * Not due alone is insufficient: a read error can also return not due. */
+    if (ngx_autocert_requests_available(acf->requests_zone, host)) {
+        return NGX_DECLINED;
+    }
+    if (acf->ca_list == NULL || acf->ca_list->nelts == 0) {
+        return NGX_DECLINED;
+    }
+    ca = acf->ca_list->elts;
+
+    pool = ngx_create_pool(4096, cycle->log);
+    if (pool == NULL) {
+        return NGX_AGAIN;
+    }
+    due = ngx_autocert_name_check(cycle, acf, host, key_type, &available,
+                                 pool, &ca[0].ca_conf.issuance_certificate,
+                                 &read_result);
+    ngx_destroy_pool(pool);
+
+    if (read_result == NGX_ERROR) {
+        return NGX_AGAIN;
+    }
+
+    if (due || !available) {
+        return NGX_DECLINED;
+    }
+
+    if (ngx_autocert_requests_set_state(acf->requests_zone, host,
+                                       NGX_AUTOCERT_REQ_ISSUED, 0)
+        != NGX_OK)
+    {
+        return NGX_DECLINED;
+    }
+
+    ngx_autocert_runtime_marker_write(cycle, acf, host);
+    return NGX_OK;
+}
+
+
 /*
- * A3.3: service runtime certificate requests. Drains REQUESTED nodes from the
- * requests shm zone (each flipped to PENDING under the shm lock by the drain),
- * then for each drained host:
- *   - already a config name  => set_state(ISSUED): the config sweep owns it, no
- *     runtime order (dedupe). It is "issued" from the requester's point of
- * view.
- *   - genuinely runtime       => launch ONE ACME order under ca_list[0]; the
- * rest stay PENDING and are released back to REQUESTED so a later tick retries
- *     them (a PENDING node the caller never completes would wedge forever — the
- *     drain contract). order_complete records ISSUED/FAILED on the shm node.
+ * A3.3: claim eligible runtime certificate requests one at a time. The config
+ * sweep owns config-covered names. For other names, a retained fresh pair
+ * can satisfy an unserved request without starting an order.
  *
  * Only ca_list[0] issues runtime names (no per-name CA selection at runtime).
- * Requires that CA's account to be live; if it is not, every drained host is
- * released so nothing is lost. At most one order launches per call (the global
- * one-in-flight singleton); pump_runtime is re-entered from order_complete via
- * the sched pump until the REQUESTED set drains.
+ * Leave requests untouched until its account is live. At most one order
+ * launches per call. order_complete records ISSUED/FAILED and re-enters the
+ * sched pump to service the rest.
  */
 static void
 ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
@@ -2239,6 +2299,21 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
             }
             continue;
         }
+        }
+
+        {
+            ngx_int_t  reuse_rc;
+
+            reuse_rc = ngx_autocert_runtime_reuse(cycle, acf, h, key_type);
+            if (reuse_rc == NGX_OK) {
+                continue;               /* no CA order or rate budget needed */
+            }
+            if (reuse_rc == NGX_AGAIN) {
+                /* A transient store/anchor failure is not an issuance need. */
+                (void) ngx_autocert_requests_set_state(acf->requests_zone, h,
+                                    NGX_AUTOCERT_REQ_REQUESTED, ngx_time() + 5);
+                continue;
+            }
         }
 
         /*
@@ -3126,7 +3201,8 @@ ngx_autocert_seed_restore_entry(void *data, ngx_str_t *host)
     }
 
     (void) ngx_autocert_name_check(cycle, acf, host,
-                                  ngx_autocert_seed_key_type, &available);
+                                  ngx_autocert_seed_key_type, &available,
+                                  NULL, NULL, NULL);
     if (!available) {
         /* Cert missing/invalid/expired while the process was down. A valid
          * leaf inside the renewal window remains available. Nothing valid to
