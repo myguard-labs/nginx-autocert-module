@@ -9,6 +9,7 @@
  */
 #include <ngx_config.h>
 #include <ngx_core.h>
+#include <ngx_event.h>
 #include "ngx_autocert_order.h"
 #include "ngx_http_autocert_conf.h"
 #include "ngx_autocert_shared.h"
@@ -95,7 +96,11 @@ test_renameat2(int oldfd, const char *old, int newfd, const char *new,
     ((void)(state), (void)(name), (void)(hold))
 #define ngx_autocert_order_free(order) ((void)(order))
 #define ngx_destroy_pool(pool) ((void)(pool))
-#define ngx_autocert_sched_pump(cycle) ((void)(cycle))
+#undef ngx_add_timer
+#define ngx_add_timer(ev, delay) test_add_timer(ev, delay)
+#define ngx_quit 0
+#define ngx_terminate 0
+#define ngx_exiting 0
 typedef struct { time_t pqc_retry_after; } ngx_autocert_ca_state_t;
 static ngx_autocert_ca_state_t ca_state;
 static ngx_autocert_account_t account;
@@ -105,6 +110,51 @@ static ngx_uint_t ngx_autocert_sched_cur;
 static ngx_autocert_order_t *ngx_autocert_order;
 static ngx_pool_t *ngx_autocert_order_pool;
 static ngx_autocert_conf_t test_conf;
+static ngx_event_t ngx_autocert_sched_timer;
+static ngx_uint_t ngx_autocert_runtime_poll_order;
+static ngx_autocert_order_t poll_order;
+static unsigned poll_launches, poll_rearms, sweep_pumps, sweep_starts;
+static unsigned poll_mode;
+
+static void ngx_autocert_sched_order_done(ngx_cycle_t *cycle);
+
+static void
+test_add_timer(ngx_event_t *ev, ngx_msec_t delay)
+{
+    (void) ev;
+    (void) delay;
+    poll_rearms++;
+}
+
+static void
+ngx_autocert_sched_handler(ngx_event_t *ev)
+{
+    (void) ev;
+    sweep_starts++;
+}
+
+static void
+ngx_autocert_sched_pump(ngx_cycle_t *cycle)
+{
+    (void) cycle;
+    sweep_pumps++;
+}
+
+static void
+ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_uint_t maintenance)
+{
+    (void) acf;
+    CHECK(maintenance == 0, "poll launches runtime work without maintenance");
+    poll_launches++;
+    if (poll_mode != 0) {
+        ngx_autocert_order = &poll_order;
+    }
+    if (poll_mode == 1) {
+        ngx_autocert_order = NULL;
+        ngx_autocert_sched_order_done(cycle);
+    }
+}
 
 ngx_int_t
 ngx_autocert_get_conf(ngx_cycle_t *cycle, ngx_autocert_conf_t *out)
@@ -149,6 +199,46 @@ static ngx_int_t ngx_autocert_order_write_tmp_at(ngx_autocert_order_t *, int,
     const char *, ngx_str_t *, ngx_uint_t);
 
 #include "runtime_store.inc"
+
+static void
+test_poll_completion(ngx_cycle_t *cycle)
+{
+    ngx_event_t event = {0};
+    unsigned before = failures;
+
+    event.data = cycle;
+    ngx_autocert_sched_timer.timer_set = 1;
+
+    ngx_autocert_runtime_poll(&event);
+    CHECK(poll_launches == 1 && ngx_autocert_order == NULL
+          && !ngx_autocert_runtime_poll_order, "empty poll retains no owner");
+
+    poll_mode = 1;
+    ngx_autocert_runtime_poll(&event);
+    CHECK(poll_launches == 2 && ngx_autocert_order == NULL
+          && !ngx_autocert_runtime_poll_order, "inline completion releases owner");
+    CHECK(sweep_pumps == 0 && sweep_starts == 0,
+          "inline poll completion leaves the renewal sweep alone");
+
+    sweep_pumps = 0;
+    poll_mode = 2;
+    ngx_autocert_runtime_poll(&event);
+    CHECK(poll_launches == 3 && ngx_autocert_order == &poll_order
+          && ngx_autocert_runtime_poll_order, "async order retains poll owner");
+    ngx_autocert_runtime_poll(&event);
+    CHECK(poll_launches == 3 && poll_rearms == 4,
+          "busy tick rearms without starting another order");
+
+    ngx_autocert_order = NULL;
+    ngx_autocert_sched_timer.timer_set = 0;
+    ngx_autocert_sched_order_done(cycle);
+    CHECK(sweep_pumps == 0 && sweep_starts == 1 && !ngx_autocert_runtime_poll_order,
+          "async poll completion resumes the due sweep once");
+    ngx_autocert_sched_order_done(cycle);
+    CHECK(sweep_pumps == 1 && sweep_starts == 1,
+          "ordinary completion still resumes the regular pump");
+    printf("TEST runtime-poll-completion: %s\n", failures == before ? "PASS" : "FAIL");
+}
 
 static int
 exists(int fd, const char *leaf)
@@ -470,6 +560,7 @@ main(int argc, char **argv)
     ngx_log_t log = {0};
     ngx_cycle_t cycle = {0};
     cycle.log = &log;
+    test_poll_completion(&cycle);
     test_retry_after_holds(&cycle);
     char path[1024];
     int len;
@@ -487,6 +578,6 @@ main(int argc, char **argv)
     len = snprintf(path, sizeof(path), "%s/cleanup", argv[1]);
     assert(len >= 0 && len < (int) sizeof(path));
     test_cleanup(path);
-    printf("runtime-store: 10 cases, %u failures\n", failures);
+    printf("runtime-store: 11 cases, %u failures\n", failures);
     return failures ? 1 : 0;
 }

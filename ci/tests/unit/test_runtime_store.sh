@@ -30,7 +30,8 @@ for fn in order_domain_safe order_store order_fsync_dirfd order_rm_staging_at \
 	start=$(slice_find_start "$ORDER" "$name")
 	slice_function "$ORDER" "$start" "$name" >>"$BUILD/runtime_store.inc"
 done
-for fn in runtime_dir runtime_marker_write order_complete; do
+sed -n '/^#define NGX_AUTOCERT_RUNTIME_POLL[[:space:]]/p' "$DRIVER" >>"$BUILD/runtime_store.inc"
+for fn in sched_order_done runtime_poll runtime_dir runtime_marker_write order_complete; do
 	name="ngx_autocert_$fn"
 	if [[ $fn == order_complete ]]; then
 		# Count calls while forwarding to the actual marker writer.

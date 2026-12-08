@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Exercise the real idle scheduler with a loopback CA and shared-zone peer."""
+
+import base64
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import Counter
+from contextlib import contextmanager
+from email.utils import formatdate
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+FIRST = "first.example.invalid"
+SECOND = "second.example.invalid"
+RETRY = "retry.example.invalid"
+SWEEP_DONE = "scheduler sweep completed; next in "
+SWEEP = SWEEP_DONE + "43200000 ms"
+BOUND = 8  # 5s timer, plus scheduling and loopback request headroom.
+
+
+def wait_for(predicate, label, timeout=BOUND):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := predicate():
+            return result
+        time.sleep(0.05)
+    raise AssertionError(f"{label} (within {timeout}s)")
+
+
+def request(sock_path, message):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(1)
+        sock.connect(str(sock_path))
+        sock.sendall(message)
+        with sock.makefile("rb") as response:
+            return response.readline().split()[1]
+
+
+def enqueue(sock_path, host):
+    return request(sock_path, f"POST /enqueue?host={host} HTTP/1.0\r\n\r\n".encode())
+
+
+def listening(sock_path):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(0.2)
+        try:
+            sock.connect(str(sock_path))
+        except OSError:
+            return False
+        return True
+
+
+@contextmanager
+def mock_ca(root):
+    cert, key = root / "ca.pem", root / "ca.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            key,
+            "-out",
+            cert,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    release_first = threading.Event()
+    primary_ready = threading.Event()
+    orders = Counter()
+    lock = threading.Lock()
+    retry_at = []
+    retry_arrivals = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def reply(self, status, payload=None, **headers):
+            body = json.dumps(payload).encode() if payload is not None else b""
+            self.send_response(status)
+            self.send_header("Replay-Nonce", "local-nonce")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path in ("/dir", "/primary/dir", "/secondary/dir"):
+                issuer = base + self.path.removesuffix("/dir")
+                self.reply(
+                    200,
+                    {
+                        "newNonce": issuer + "/nonce",
+                        "newAccount": issuer + "/account",
+                        "newOrder": issuer + "/order",
+                    },
+                )
+            else:
+                self.reply(204)
+
+        do_HEAD = do_GET
+
+        def do_POST(self):
+            arrived = time.time()
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path in ("/account", "/primary/account", "/secondary/account"):
+                if self.path == "/primary/account" and not primary_ready.is_set():
+                    self.reply(400, {"type": "urn:ietf:params:acme:error:malformed"})
+                else:
+                    self.reply(
+                        201, {"status": "valid"}, Location=base + self.path + "/1"
+                    )
+                return
+            assert self.path in ("/order", "/primary/order", "/secondary/order")
+            payload = json.loads(body)["payload"]
+            order = json.loads(
+                base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+            )
+            host = order["identifiers"][0]["value"]
+            with lock:
+                if host == RETRY:
+                    retry_arrivals.append(arrived)
+                orders[host] += 1
+                if host == RETRY and orders[host] == 1:
+                    retry_at.append(int(time.time()) + 8)
+                    self.reply(
+                        429, **{"Retry-After": formatdate(retry_at[0], usegmt=True)}
+                    )
+                    return
+            if host == FIRST and not release_first.wait(25):
+                return
+            self.reply(400, {"type": "urn:ietf:params:acme:error:rejectedIdentifier"})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        base = f"https://127.0.0.1:{server.server_port}"
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield base, release_first, orders, retry_at, retry_arrivals, primary_ready
+        finally:
+            release_first.set()
+            server.shutdown()
+            thread.join()
+
+
+@contextmanager
+def instance(root, consumer, base, *, disabled=False, two_issuers=False):
+    binary = Path(os.environ["SERVER_BIN"]).resolve()
+    module = (
+        Path(os.environ["NGX_BUILD_DIR"]).resolve() / "objs/ngx_http_autocert_module.so"
+    )
+    sock, config, log = root / "http.sock", root / "nginx.conf", root / "error.log"
+    (root / "logs").mkdir()
+    (root / "store").mkdir(mode=0o700)
+    directory = f"{base}/primary/dir" if two_issuers else f"{base}/dir"
+    names = "primary.example.invalid" if two_issuers else "~^.+$"
+    secondary = (
+        f'server {{ listen "unix:{sock}"; server_name secondary.example.invalid; '
+        f"autocert_ca {base}/secondary/dir; "
+        f'autocert_ca_trusted_certificate "{root / "ca.pem"}"; return 204; }}'
+        if two_issuers
+        else ""
+    )
+    config.write_text(f"""
+load_module "{module}";
+load_module "{consumer}";
+daemon off;
+master_process off;
+error_log stderr debug;
+pid nginx.pid;
+events {{}}
+http {{
+    access_log off;
+    autocert on;
+    autocert_contact admin@example.invalid;
+    autocert_ca {directory};
+    autocert_ca_trusted_certificate "{root / "ca.pem"}";
+    autocert_store_path "{root / "store"}";
+    server {{
+        listen "unix:{sock}";
+        server_name {names};
+        autocert {"off" if disabled else "on"};
+        location /enqueue {{ runtime_scheduler_test_enqueue; }}
+        location = /completion-barrier {{ return 204; }}
+    }}
+    {secondary}
+}}
+""")
+    with (
+        log.open("wb") as stream,
+        subprocess.Popen([binary, "-p", root, "-c", config], stderr=stream) as proc,
+    ):
+        try:
+            wait_for(lambda: listening(sock), "local nginx listener did not start")
+            yield sock, log.read_text
+        except Exception:
+            print(
+                "\n".join(
+                    line
+                    for line in log.read_text().splitlines()
+                    if "autocert:" in line or "[emerg]" in line
+                )[-3200:]
+            )
+            raise
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    raise
+
+
+def launches(log, host):
+    return log().count(f'starting ACME order for "{host}" (runtime)')
+
+
+def post_idle(sock, log, release, orders, _retry_at, _retry_arrivals, _primary_ready):
+    wait_for(lambda: SWEEP in log(), "initial sweep did not arm the 12h renewal timer")
+    start = time.monotonic()
+    assert enqueue(sock, FIRST) == b"204"
+    wait_for(lambda: orders[FIRST] == 1, "post-idle enqueue did not reach newOrder")
+    print(f"PASS post-idle enqueue reached local CA in {time.monotonic() - start:.2f}s")
+    assert enqueue(sock, SECOND) == b"204"
+    time.sleep(5.25)  # Cover a full runtime tick while FIRST owns the slot.
+    assert launches(log, FIRST) == 1 and launches(log, SECOND) == 0, "orders overlapped"
+    release.set()
+    wait_for(lambda: orders[SECOND] == 1, "second order did not get the released slot")
+    wait_for(
+        lambda: f'ACME order failed for "{SECOND}"' in log(),
+        "second order did not reach its completion callback",
+    )
+    # The failure line is written inside the callback. A new request on this
+    # single-process server cannot return until that callback has returned.
+    assert request(sock, b"GET /completion-barrier HTTP/1.0\r\n\r\n") == b"204"
+    snapshot = log()
+    assert snapshot.count("scheduler sweep starting") == 1, (
+        "runtime poll restarted renewal"
+    )
+    assert snapshot.count(SWEEP_DONE) == 1, "runtime completion rearmed renewal"
+    assert "runtime scheduler armed in 5000 ms" in snapshot, (
+        "wrong runtime poll interval"
+    )
+    print("PASS serial slot and independent 12h renewal timer")
+
+
+def retry(sock, log, _release, _orders, retry_at, retry_arrivals, _primary_ready):
+    # Seed before the original sweep so this control reaches a real 429 on
+    # both the baseline and the repaired module, independent of post-idle enqueue.
+    assert enqueue(sock, RETRY) == b"204"
+    wait_for(
+        lambda: retry_at and SWEEP in log(),
+        "retry fixture did not reach idle after 429",
+    )
+    eligible = retry_at[0]
+    while time.time() < eligible:
+        assert launches(log, RETRY) == 1, "runtime retry ignored future Retry-After"
+        time.sleep(0.05)
+    wait_for(
+        lambda: len(retry_arrivals) == 2, "elapsed runtime retry did not reach newOrder"
+    )
+    delay = retry_arrivals[1] - eligible
+    assert delay >= 0, "mock CA received a runtime retry before Retry-After"
+    print("PASS no retry before the CA-supplied eligibility deadline")
+    print(f"PASS elapsed retry reached local CA {delay:.2f}s after eligibility")
+
+
+def disabled(sock, log, _release, orders, _retry_at, _retry_arrivals, _primary_ready):
+    assert enqueue(sock, FIRST) == b"409", "inactive registry accepted an enqueue"
+    time.sleep(5.25)
+    assert not orders and "scheduler armed" not in log(), (
+        "disabled runtime started a timer/order"
+    )
+    print("PASS disabled runtime rejected enqueue and did not arm scheduling")
+
+
+def late_issuer(sock, log, release, orders, _retry_at, _retry_arrivals, primary_ready):
+    renewal_armed = "renewal scheduler armed in "
+    runtime_armed = "runtime scheduler armed in "
+    wait_for(lambda: renewal_armed in log(), "secondary CA did not start renewal")
+    assert runtime_armed not in log(), "runtime polling started without primary CA"
+    primary_ready.set()
+    wait_for(
+        lambda: runtime_armed in log(),
+        "runtime polling did not arm after primary CA recovery",
+        timeout=40,
+    )
+    assert log().count(renewal_armed) == 1, "primary recovery restarted renewal"
+    assert log().count(runtime_armed) == 1, "runtime polling armed more than once"
+    release.set()
+    assert enqueue(sock, FIRST) == b"204"
+    wait_for(lambda: orders[FIRST] == 1, "recovered primary did not serve runtime")
+    print("PASS primary recovery armed runtime polling without restarting renewal")
+
+
+def main(consumer):
+    failed = []
+    for check in (post_idle, retry, disabled, late_issuer):
+        # Keep the UNIX socket below sun_path even with a long inherited TMPDIR.
+        with tempfile.TemporaryDirectory(prefix="ac-sched-", dir="/tmp") as directory:
+            root = Path(directory)
+            try:
+                with (
+                    mock_ca(root) as (base, release, orders, retry_at, arrivals, ready),
+                    instance(
+                        root,
+                        consumer,
+                        base,
+                        disabled=check is disabled,
+                        two_issuers=check is late_issuer,
+                    ) as (
+                        sock,
+                        log,
+                    ),
+                ):
+                    check(sock, log, release, orders, retry_at, arrivals, ready)
+            except AssertionError as error:
+                failed.append(f"{check.__name__}: {error}")
+    if failed:
+        raise SystemExit("\n".join(failed))
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("runtime-scheduler checks require Python assertions")
+    main(Path(sys.argv[1]).resolve())

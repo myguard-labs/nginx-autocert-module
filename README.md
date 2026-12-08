@@ -687,6 +687,12 @@ terminal).
    issuance, flips state on completion, and renews `ISSUED` runtime certs on
    the normal `autocert_renew_before` schedule. A consumer never touches
    certs, paths, or PEM data — those stay entirely inside autocert.
+   With a live runtime issuer, worker 0 checks the bounded registry every
+   five seconds between renewal sweeps. New requests and elapsed retries are
+   picked up on that tick when the order slot is free. The idle cost is one
+   timer wake and one registry scan of at most 64 entries per tick, with no
+   extra renewal or eviction scan. Without a runtime registry there is no
+   extra timer.
 4. **Keep-alive** — the registry is a bounded table (64 names), so idle nodes
    are evicted after `autocert_runtime_ttl` (default 7d). Each `ensure()` call
    refreshes the node's idle clock: a consumer that periodically re-asserts
