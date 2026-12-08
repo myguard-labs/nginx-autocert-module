@@ -2310,8 +2310,8 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
             }
             if (reuse_rc == NGX_AGAIN) {
                 /* A transient store/anchor failure is not an issuance need. */
-                (void) ngx_autocert_requests_set_state(acf->requests_zone, h,
-                                    NGX_AUTOCERT_REQ_REQUESTED, ngx_time() + 5);
+                (void) ngx_autocert_requests_defer_reuse(acf->requests_zone,
+                                                          h, ngx_time() + 5);
                 continue;
             }
         }

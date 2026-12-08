@@ -27,9 +27,9 @@ grep -qE "^${FN}\\(" "$OUT" || {
 # Windows maps a rejected reparse point to ELOOP too. Keep the persistent
 # symlink verdict platform-neutral instead of compiling it out on NGX_WIN32.
 cert_rtype=$(slice_find_start "$CRYPTO_SRC" \
-	"ngx_http_autocert_cert_not_after") || exit 1
+	"ngx_http_autocert_cert_check") || exit 1
 cert_body=$(slice_function "$CRYPTO_SRC" "$cert_rtype" \
-	"ngx_http_autocert_cert_not_after") || exit 1
+	"ngx_http_autocert_cert_check") || exit 1
 key_rtype=$(slice_find_start "$CRYPTO_SRC" \
 	"ngx_http_autocert_key_pairs_with") || exit 1
 key_body=$(slice_function "$CRYPTO_SRC" "$key_rtype" \
@@ -57,8 +57,9 @@ check_eloop_scope() {
 
 	if eloop_preprocess_status "$function_body"; then
 		return
+	else
+		probe_rc=$?
 	fi
-	probe_rc=$?
 	case $probe_rc in
 	1) echo "x $label excludes the ELOOP verdict on Windows" >&2 ;;
 	2) echo "x $label excludes the ELOOP verdict outside Windows" >&2 ;;
@@ -90,6 +91,19 @@ else
 		echo "x earlier-arm ELOOP negative control was malformed" >&2
 		exit 1
 	fi
+fi
+
+# The diagnostic wrapper must preserve the probe's failure status. An `if`
+# without an else returns success after a false condition in bash.
+if diagnostic=$(check_eloop_scope "diagnostic control" \
+	"$earlier_arm_control" 2>&1); then
+	echo "x ELOOP scope diagnostic accepted the negative control" >&2
+	exit 1
+fi
+if [ "$diagnostic" != \
+	"x diagnostic control excludes the ELOOP verdict on Windows" ]; then
+	echo "x ELOOP scope diagnostic lost the failing probe status" >&2
+	exit 1
 fi
 
 # Later-elif negative control: the undefined first condition reaches the

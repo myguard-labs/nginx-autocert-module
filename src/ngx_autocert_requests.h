@@ -171,8 +171,9 @@ typedef struct {
     time_t              last_seen; /* idle-TTL marker: stamped on insert, on
                                       every ensure() hit (the consumer re-
                                       asserting the host is still wanted) and
-                                      on every set_state() (driver activity:
+                                      on set_state() (driver activity:
                                       issuance outcome, renewal re-queue).
+                                      A failed reuse retry preserves this age.
                                       gc() evicts nodes idle past the TTL.
                                       Independent of the pending owner tag.
                                       ABI: added in version 2. */
@@ -269,6 +270,13 @@ ngx_autocert_requests_available(ngx_shm_zone_t *shm_zone, ngx_str_t *host);
 NGX_AUTOCERT_REQUESTS_API ngx_int_t
 ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone,
     ngx_str_t *host, ngx_uint_t state, time_t next_eligible);
+
+/* Release a claimed host after transient stored-pair validation failure.
+ * It becomes REQUESTED with a retry deadline, but keeps its idle-TTL age.
+ * An absent host is a no-op, as with set_state(). */
+NGX_AUTOCERT_REQUESTS_API ngx_int_t
+ngx_autocert_requests_defer_reuse(ngx_shm_zone_t *shm_zone,
+    ngx_str_t *host, time_t next_eligible);
 
 /* Successful runtime order only. Publishes ISSUED and clears the failure
  * streak in one locked update. Uses the same deadline and return contract. */

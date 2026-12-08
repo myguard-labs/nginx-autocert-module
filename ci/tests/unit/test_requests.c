@@ -1315,8 +1315,10 @@ test_gc(void)
     ngx_str_t                    idle_iss  = S("gc-idle-issued.example.com");
     ngx_str_t                    idle_pend = S("gc-idle-pending.example.com");
     ngx_str_t                    fresh     = S("gc-fresh.example.com");
+    ngx_str_t                    reuse_retry = S("gc-reuse-retry.example.com");
     ngx_int_t                    n;
     time_t                       ttl = 100;
+    time_t                       seen, deadline;
 
     zone = ngx_autocert_test_zone_create();
     if (zone == NULL
@@ -1433,6 +1435,51 @@ test_gc(void)
               == NGX_AUTOCERT_REQ_ISSUED,
           "gc: set_state() refreshes last_seen (node kept)");
 
+    /* A transient reuse retry releases PENDING without pretending that the
+     * consumer has called ensure() again. Its hold must not defeat idle GC. */
+    (void) ngx_autocert_requests_ensure(zone, &reuse_retry);
+    (void) ngx_autocert_requests_set_state(zone, &reuse_retry,
+              NGX_AUTOCERT_REQ_PENDING, 0);
+    rn = gc_find(zone, &reuse_retry);
+    CHECK(rn != NULL, "gc: reuse retry has a registry node");
+    if (rn == NULL) {
+        goto cleanup;
+    }
+    seen = ngx_time() - ttl + 3;
+    deadline = ngx_time() + 5;
+    rn->last_seen = seen;
+    CHECK(ngx_autocert_requests_defer_reuse(zone, &reuse_retry, deadline)
+              == NGX_OK
+          && rn->state == NGX_AUTOCERT_REQ_REQUESTED
+          && rn->next_eligible == deadline && rn->last_seen == seen,
+          "gc: transient reuse releases the claim without refreshing idle age");
+    out = ngx_array_create(pool, 8, sizeof(ngx_str_t));
+    CHECK(ngx_autocert_requests_gc(zone, ttl, pool, out) == 0,
+          "gc: reuse retry inside the TTL survives");
+    rn = gc_find(zone, &reuse_retry);
+    CHECK(rn != NULL, "gc: surviving reuse retry remains addressable");
+    if (rn == NULL) {
+        goto cleanup;
+    }
+    rn->last_seen = ngx_time() - ttl - 3;
+    CHECK(ngx_autocert_requests_defer_reuse(zone, &reuse_retry, deadline)
+              == NGX_OK && rn->last_seen < ngx_time() - ttl,
+          "gc: another retry still preserves the expired age");
+    out = ngx_array_create(pool, 8, sizeof(ngx_str_t));
+    CHECK(ngx_autocert_requests_gc(zone, ttl, pool, out) == 1
+          && ngx_autocert_requests_state(zone, &reuse_retry)
+              == NGX_AUTOCERT_REQ_UNKNOWN,
+          "gc: expired reuse retry frees its registry slot");
+    CHECK(ngx_autocert_requests_defer_reuse(zone, &reuse_retry, deadline)
+              == NGX_OK
+          && ngx_autocert_requests_state(zone, &reuse_retry)
+              == NGX_AUTOCERT_REQ_UNKNOWN,
+          "gc: retry on an absent host does not recreate it");
+    CHECK(ngx_autocert_requests_defer_reuse(NULL, &reuse_retry, deadline)
+              == NGX_ERROR,
+          "gc: retry rejects a missing zone");
+
+cleanup:
     ngx_destroy_pool(pool);
     ngx_autocert_test_zone_destroy();
 }

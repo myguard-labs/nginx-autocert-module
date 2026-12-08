@@ -26,6 +26,21 @@ HOST = "renewal.example.com"
 BIN = os.environ["SERVER_BIN"]
 BUILD = Path(os.environ.get("NGX_BUILD_DIR", str(Path(BIN).parent.parent)))
 MODULE = BUILD / "objs/ngx_http_autocert_module.so"
+REUSE_CASES = (
+    "fresh",
+    "complete-intermediate",
+    "missing-anchor",
+    "expired",
+    "future",
+    "wrong-name",
+    "wrong-key",
+    "missing-intermediate",
+    "bad-intermediate",
+    "client-auth-only",
+    "permissive-key",
+    "unreadable",
+    "renew-window",
+)
 
 
 def wait_for(predicate, label):
@@ -136,6 +151,10 @@ def sign_order(body, issuer):
 
 def run():
     """Use actual TLS, actual shared memory and a true master stop/start."""
+    selected_reuse_case = os.environ.get("AUTOCERT_REUSE_CASE")
+    if selected_reuse_case is not None and selected_reuse_case not in REUSE_CASES:
+        raise ValueError(f"unknown AUTOCERT_REUSE_CASE: {selected_reuse_case!r}")
+
     with tempfile.TemporaryDirectory(prefix="ac-renewal-serving-") as directory:
         root = Path(directory)
         (root / "logs").mkdir()
@@ -494,22 +513,8 @@ http {{
             provisioned = f'certificate provisioned for "{HOST}"'
             evicted = f'runtime request "{HOST}" evicted'
 
-            for case in (
-                "fresh",
-                "complete-intermediate",
-                "missing-anchor",
-                "expired",
-                "future",
-                "wrong-name",
-                "wrong-key",
-                "missing-intermediate",
-                "bad-intermediate",
-                "client-auth-only",
-                "permissive-key",
-                "unreadable",
-                "renew-window",
-            ):
-                if os.environ.get("AUTOCERT_REUSE_CASE") not in (None, case):
+            for case in REUSE_CASES:
+                if selected_reuse_case not in (None, case):
                     continue
                 # Start each scenario with actual issuance via the live driver.
                 for path in (marker, chain, key):

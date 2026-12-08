@@ -21,6 +21,7 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -773,7 +774,7 @@ check_encrypted_pair(const char *cert_path, const char *key_path, EVP_PKEY *key)
 }
 
 
-static void
+static int
 write_reuse_leaf(const char *cert_path, X509 *leaf, const char *message)
 {
     FILE  *f = fopen(cert_path, "wb");
@@ -781,11 +782,12 @@ write_reuse_leaf(const char *cert_path, X509 *leaf, const char *message)
 
     CHECK(f != NULL, "opened the replacement reuse leaf");
     if (f == NULL) {
-        return;
+        return 0;
     }
     written = PEM_write_X509(f, leaf);
     closed = fclose(f);
     CHECK(written == 1 && closed == 0, message);
+    return written == 1 && closed == 0;
 }
 
 
@@ -800,9 +802,12 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
     time_t       out = 0;
     FILE        *f;
     int          fd;
-    X509        *client;
-    X509        *bad_extension_leaf;
-    X509_EXTENSION *eku;
+    X509        *client = NULL;
+    X509        *bad_extension_leaf = NULL;
+    X509_EXTENSION *eku = NULL;
+    ngx_str_t    fifo_key = ngx_null_string;
+    char         fifo_path[] = "/tmp/autocert_reuse_fifo_XXXXXX";
+    int          fifo_fd, fifo_rc, prepared;
 
     pool = ngx_create_pool(4096, &test_log);
     CHECK(pool != NULL, "created the reuse scratch pool");
@@ -817,38 +822,60 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
 
     client = X509_dup(leaf);
     eku = X509V3_EXT_conf_nid(NULL, NULL, NID_ext_key_usage, "clientAuth");
-    CHECK(client != NULL && eku != NULL && X509_add_ext(client, eku, -1) == 1
-          && X509_sign(client, key, EVP_sha256()) > 0,
+    prepared = client != NULL && eku != NULL
+               && X509_add_ext(client, eku, -1) == 1
+               && X509_sign(client, key, EVP_sha256()) > 0;
+    CHECK(prepared,
           "created a matching leaf restricted to TLS client use");
+    if (!prepared) {
+        goto cleanup;
+    }
     X509_EXTENSION_free(eku);
-    write_reuse_leaf(cert_path, client, "stored the client-only leaf");
+    eku = NULL;
+    if (!write_reuse_leaf(cert_path, client, "stored the client-only leaf")) {
+        goto cleanup;
+    }
     CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out, NULL,
                                                 NULL, key_path, NULL, &test_log)
               == NGX_ABORT,
           "reuse rejects a client-only leaf without an issuance anchor");
     X509_free(client);
-    write_reuse_leaf(cert_path, leaf, "restored the server-compatible leaf");
+    client = NULL;
+    if (!write_reuse_leaf(cert_path, leaf,
+                          "restored the server-compatible leaf")) {
+        goto cleanup;
+    }
 
     bad_extension_leaf = X509_dup(leaf);
     eku = X509V3_EXT_conf_nid(NULL, NULL, NID_ext_key_usage, "serverAuth");
-    CHECK(bad_extension_leaf != NULL && eku != NULL
-          && X509_add_ext(bad_extension_leaf, eku, -1) == 1
-          && X509_add_ext(bad_extension_leaf, eku, -1) == 1
-          && X509_sign(bad_extension_leaf, key, EVP_sha256()) > 0,
+    prepared = bad_extension_leaf != NULL && eku != NULL
+               && X509_add_ext(bad_extension_leaf, eku, -1) == 1
+               && X509_add_ext(bad_extension_leaf, eku, -1) == 1
+               && X509_sign(bad_extension_leaf, key, EVP_sha256()) > 0;
+    CHECK(prepared,
           "created a leaf with duplicate extended-key-usage extensions");
+    if (!prepared) {
+        goto cleanup;
+    }
     X509_EXTENSION_free(eku);
+    eku = NULL;
     CHECK(X509_check_purpose(bad_extension_leaf,
                             X509_PURPOSE_SSL_SERVER, 0) < 0,
           "duplicate extended-key-usage extensions fail the purpose cache");
-    write_reuse_leaf(cert_path, bad_extension_leaf,
-                     "stored the invalid-extension leaf");
+    if (!write_reuse_leaf(cert_path, bad_extension_leaf,
+                          "stored the invalid-extension leaf")) {
+        goto cleanup;
+    }
     CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out, NULL,
                                                 NULL, key_path, NULL, &test_log)
               == NGX_ABORT,
           "reuse treats an invalid extension as persistently invalid");
     X509_free(bad_extension_leaf);
-    write_reuse_leaf(cert_path, leaf,
-                     "restored the valid leaf after the invalid extension");
+    bad_extension_leaf = NULL;
+    if (!write_reuse_leaf(cert_path, leaf,
+                          "restored valid leaf after the invalid extension")) {
+        goto cleanup;
+    }
 
     CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out, NULL,
                                                 NULL, key_path, &missing_anchor,
@@ -872,6 +899,37 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
           "ordinary renewal does not apply the reuse key-mode check");
     CHECK(chmod(key_path, 0600) == 0, "restored the restrictive key mode");
 
+    fifo_fd = mkstemp(fifo_path);
+    CHECK(fifo_fd != -1, "reserved a FIFO path for retained-key validation");
+    if (fifo_fd != -1) {
+        close(fifo_fd);
+        unlink(fifo_path);
+        fifo_rc = mkfifo(fifo_path, 0600);
+        CHECK(fifo_rc == 0,
+              "created a FIFO in place of the retained key");
+        if (fifo_rc == 0) {
+            alarm(20);
+            CHECK(ngx_http_autocert_read_key(pool, fifo_path, &fifo_key,
+                                             &test_log) == NGX_ABORT,
+                  "reuse rejects a FIFO key without blocking the driver");
+            alarm(0);
+            unlink(fifo_path);
+
+            fifo_rc = mkfifo(fifo_path, 0600);
+            CHECK(fifo_rc == 0,
+                  "created a FIFO in place of the retained chain");
+            if (fifo_rc == 0) {
+                alarm(20);
+                CHECK(ngx_http_autocert_reuse_cert_not_after(pool, fifo_path,
+                                  &out, NULL, NULL, key_path, NULL, &test_log)
+                          == NGX_ABORT,
+                      "reuse rejects a FIFO chain without blocking the driver");
+                alarm(0);
+                unlink(fifo_path);
+            }
+        }
+    }
+
     fd = open(key_path, O_WRONLY);
     CHECK(fd != -1, "opened the matching key for the size boundary");
     if (fd != -1) {
@@ -888,7 +946,7 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
                   "padded the key beyond the cap");
             CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out,
                                                 NULL, NULL, key_path,
-                                                NULL, &test_log) != NGX_OK,
+                                                NULL, &test_log) == NGX_ABORT,
                   "reuse rejects a key exceeding the serving size cap");
             CHECK(ftruncate(fd, size) == 0, "restored the matching key size");
         }
@@ -919,6 +977,10 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
                                                key_path, &test_log) == NGX_OK,
               "ordinary renewal continues to read only the leaf");
     }
+cleanup:
+    X509_EXTENSION_free(eku);
+    X509_free(client);
+    X509_free(bad_extension_leaf);
     ngx_destroy_pool(pool);
 }
 

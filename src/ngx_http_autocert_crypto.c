@@ -1365,7 +1365,7 @@ ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path, ngx_str_t *out,
     ngx_autocert_stat_t  st;
     ngx_int_t            rc = NGX_ERROR;
 
-    fd = ngx_autocert_open_file_path(path, O_RDONLY);
+    fd = ngx_autocert_open_file_path(path, O_RDONLY | O_NONBLOCK);
     if (fd == -1) {
         return (errno == ENOENT || errno == ENOTDIR || errno == ELOOP)
                ? NGX_ABORT : NGX_ERROR;
@@ -1374,7 +1374,12 @@ ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path, ngx_str_t *out,
     if (ngx_autocert_fstat(fd, &st) == 0) {
         /* Match the serving-key policy without a second fstat. A bad owner
          * or mode is persistent input; fstat/read failures are transient. */
-        if (st.st_mode & (S_IRWXG | S_IRWXO)) {
+        if (!S_ISREG(st.st_mode)) {
+            ngx_log_error(NGX_LOG_ERR, log, 0,
+                          "autocert: serving key is not a regular file "
+                          "(refusing to adopt it)");
+            rc = NGX_ABORT;
+        } else if (st.st_mode & (S_IRWXG | S_IRWXO)) {
             ngx_log_error(NGX_LOG_ERR, log, 0,
                           "autocert: serving key is accessible by group/other "
                           "(refusing to adopt it)");
@@ -1680,7 +1685,7 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, const char *path, time_t *out,
 
     /* Pin every ancestor and the final leaf; O_NOFOLLOW on open(path) alone
      * would still traverse a symlink in the store's parent chain. */
-    fd = ngx_autocert_open_file_path(path, O_RDONLY);
+    fd = ngx_autocert_open_file_path(path, O_RDONLY | O_NONBLOCK);
     if (fd == -1) {
         if (errno == ENOENT || errno == ENOTDIR) {
             return NGX_DECLINED;            /* no cert stored yet */
@@ -1692,12 +1697,14 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, const char *path, time_t *out,
     }
 
     if (pool != NULL) {
-        ngx_str_t            pem;
+        ngx_str_t            pem = ngx_null_string;
         ngx_autocert_stat_t  st;
 
         rc = NGX_ERROR;
         if (ngx_autocert_fstat(fd, &st) == 0) {
-            rc = ngx_http_autocert_read_pem(pool, fd, st.st_size, &pem);
+            rc = S_ISREG(st.st_mode)
+                 ? ngx_http_autocert_read_pem(pool, fd, st.st_size, &pem)
+                 : NGX_ABORT;
         }
         (void) ngx_autocert_close(fd);
         if (rc != NGX_OK) {
