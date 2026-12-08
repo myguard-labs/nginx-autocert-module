@@ -810,7 +810,6 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     ngx_autocert_order_t       *order;
     ngx_autocert_json_value_t  *root, *challenges, *ch;
     ngx_str_t                   thumb, token, type, url, keyauth, chstatus;
-    ngx_uint_t                  i, n;
     u_char                     *p;
     ngx_int_t                   ok = NGX_ERROR;
 
@@ -867,14 +866,20 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         challenges = (root != NULL)
                      ? ngx_autocert_json_object_get(root, "challenges") : NULL;
 
-        if (challenges != NULL) {
-            n = ngx_autocert_json_array_count(challenges);
-            ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
-                           "autocert: authz has %ui challenge(s), want \"%V\"",
-                           n, &want);
+        if (challenges != NULL && challenges->type == NGX_AUTOCERT_JSON_ARRAY)
+        {
+            ngx_autocert_json_element_t  *element;
 
-            for (i = 0; i < n; i++) {
-                ch = ngx_autocert_json_array_item(challenges, i);
+            ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
+                           "autocert: selecting authz challenge, want \"%V\"",
+                           &want);
+
+            /* Indexed lookups would restart at the list head each time. */
+            for (element = challenges->u.elements;
+                 element != NULL;
+                 element = element->next)
+            {
+                ch = element->value;
                 if (ch == NULL) {
                     continue;
                 }
@@ -906,7 +911,7 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                     ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
                                    "autocert: selected %V challenge token "
                                    "\"%V\"", &want, &order->token);
-                    break;          /* complete usable http-01 challenge */
+                    break;          /* first usable challenge */
                 }
                 /* malformed/unsafe challenge entry — keep scanning for a usable
                  * one (a hostile token never reaches the keyauth/store/cert).

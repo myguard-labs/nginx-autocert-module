@@ -212,6 +212,10 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_dns_notice.sh"
 
+# Exercise authorization challenge selection without a server or a CA.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_order_challenges.sh"
+
 # Store cert retrieval: ngx_autocert_open_file_path (ngx_autocert_shared.h)
 # is the fd-pinned open the serve path uses to read a leaf out of the
 # store at handshake. Plants real symlinks / traversal in a temp store
@@ -346,9 +350,11 @@ bash "$WORKSPACE/ci/tests/unit/assert_dns_hook_timeout_reset.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Werror $CORE_INC -c \
 	"$WORKSPACE/src/ngx_http_autocert_crypto.c" -o alpn_crypto.o
+# Wrap only the ALPN test binary to observe and interleave at allocation.
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_alpn test_alpn_tu.o alpn.o alpn_crypto.o \
-	$STORE_OBJS "$NGX/objs/src/core/ngx_inet.o" -lssl -lcrypto $SANITIZE_LIBS
+	$STORE_OBJS "$NGX/objs/src/core/ngx_inet.o" -lssl -lcrypto $SANITIZE_LIBS \
+	-Wl,--wrap=ngx_pnalloc -Wl,--wrap=ngx_shmtx_lock
 ./test_alpn
 
 # ngx_inet.o: crypto.c (include-shimmed here) now pulls
