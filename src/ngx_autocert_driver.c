@@ -3533,9 +3533,9 @@ ngx_autocert_relock_handler(ngx_event_t *ev)
 /*
  * Worker-0 entry point. Called from the http module's init_process, already
  * gated to worker 0 (or single-process mode), inside the worker's running event
- * loop. Take the interprocess singleton lock; if held by a retiring prior-
- * generation worker, retry on a timer. Once held, arm the kick timer;
- * everything else (client build, account bootstrap, renewal scheduler) chains
+ * loop. If there is driver work, take the interprocess singleton lock; if held
+ * by a retiring prior-generation worker, retry on a timer. Once held, arm the
+ * kick timer; client build, account bootstrap and renewal scheduling chain
  * from there. The worker already installed signal handlers, set up the event
  * engine, and kept its listening sockets (it serves the :80 / tls-alpn
  * challenge), so no helper-style process init is needed here.
@@ -3543,6 +3543,28 @@ ngx_autocert_relock_handler(ngx_event_t *ev)
 void
 ngx_autocert_driver_init_process(ngx_cycle_t *cycle)
 {
+    ngx_autocert_conf_t  acf;
+
+    if (ngx_autocert_get_conf(cycle, &acf) != NGX_OK || !acf.configured) {
+        return;
+    }
+
+    /*
+     * The kick handler uses CA groups, not static names, for issuance:
+     * runtime-only vhosts have a CA group even with no static names.
+     * Fixture seeds also need the driver when their zone exists.
+     */
+    if ((acf.ca_list == NULL || acf.ca_list->nelts == 0)
+        && (acf.challenge_zone == NULL || acf.test_token.len == 0)
+        && (acf.alpn_zone == NULL || acf.test_alpn_domain.len == 0)
+        && (acf.requests_zone == NULL || acf.test_runtime_host.len == 0))
+    {
+        ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                      "autocert: not enabled on any server; driver idle "
+                      "(no account)");
+        return;
+    }
+
     switch (ngx_autocert_driver_trylock(cycle)) {
 
     case NGX_OK:
