@@ -1,0 +1,72 @@
+# sync-sha: 1a507cdeee6d37fa5a59f2b801f9dc39c3aa932cf57ca7d6319986900568aa47
+name: Dependabot update verification
+
+'on':
+  schedule:
+    - cron: '13,43 * * * *'
+  workflow_dispatch: {}
+
+concurrency:
+  group: dependabot-automerge
+  cancel-in-progress: false
+
+permissions:
+  actions: read  # Inspect exact-head CI run attempts and jobs.
+  checks: read  # Verify the separate CodeQL status.
+  contents: read
+  pull-requests: read  # Inspect provenance and requested changes.
+
+jobs:
+  plan:
+    name: Verify Dependabot update
+    if: github.repository_id == '1272653477' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      pr_number: ${{ steps.plan.outputs.pr_number }}
+      head_sha: ${{ steps.plan.outputs.head_sha }}
+    steps:
+      - name: Check out trusted workflow code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find a verified action update
+        id: plan
+        env:
+          AUTOMERGE_READ_TOKEN: ${{ github.token }}
+          AUTOMERGE_APP_SLUG: ${{ vars.DEPENDABOT_AUTOMERGE_APP_SLUG }}
+        run: python3 ci/tools/dependabot_automerge.py
+
+  apply:
+    name: Repair verified workflow stamps
+    needs: plan
+    if: >-
+      github.repository_id == '1272653477' && github.ref == 'refs/heads/master' &&
+      needs.plan.outputs.head_sha != '' && vars.DEPENDABOT_AUTOMERGE_ENABLED == 'true'
+    environment: dependabot-automerge
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out trusted workflow code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Mint repository-scoped GitHub App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ vars.DEPENDABOT_AUTOMERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPENDABOT_AUTOMERGE_PRIVATE_KEY }}
+          owner: myguard-labs
+          repositories: nginx-autocert-module
+          permission-contents: write
+          permission-workflows: write
+      - name: Revalidate and apply one exact-head change
+        env:
+          AUTOMERGE_READ_TOKEN: ${{ github.token }}
+          AUTOMERGE_WRITE_TOKEN: ${{ steps.app.outputs.token }}
+          AUTOMERGE_APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          AUTOMERGE_EXPECTED_APP_SLUG: ${{ vars.DEPENDABOT_AUTOMERGE_APP_SLUG }}
+          AUTOMERGE_PR_NUMBER: ${{ needs.plan.outputs.pr_number }}
+          AUTOMERGE_HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
+        run: python3 ci/tools/dependabot_automerge.py --apply
