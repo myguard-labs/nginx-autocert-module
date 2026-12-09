@@ -1,4 +1,4 @@
-# sync-sha: d6a70406bf2e0f8a9c31b24c23444f4ee625db36a89ca512a2ca410cb3fe6587
+# sync-sha: a3a8611e52794bc4606a2f1894b5702f2827faed2fe1f94a3d03416e69cfc6fe
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -1935,7 +1935,7 @@ jobs:
       # defaults to true at this pin), so there is nothing to add here. update
       # is false, so the installed set stays pinned to this list.
       - name: Set up MSYS2
-        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         with:
           msystem: MINGW64
           update: false
