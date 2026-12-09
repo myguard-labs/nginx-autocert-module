@@ -836,27 +836,35 @@ for one run rather than several independent ones.
 | `codeql.yml` | PR (via `ci.yml`), monthly | CodeQL over the module TU |
 | `asan.yml` | weekly (Sun 03:45 UTC), manual | 30s ASan+UBSan request-storm soak. Two nginx-inherent checks are off: ODR (nginx generates `ngx_module_names` into both the binary and the `.so`) and LSan (worker shutdown orphans stock event arrays, while the self-hosted LXC runner blocks LSan's `ptrace`). Valgrind owns leak detection; UAF, overflow and all UBSan checks stay armed |
 | `ci-deep.yml` | monthly, manual | long fuzz, memcheck + helgrind soaks, security scanners, angie Pebble e2e |
-| `dependabot-automerge.yml` | schedule, manual | Gated action updates |
+| `dependabot-automerge.yml` | schedule, manual | Verify pins, repair stamps |
 | `windows-build.yml` | PR touching `src/`, `config`, the pins or the workflow itself; push to master; manual | native win32 build gate: MSVC x64 static link against the pinned nginx, then assert the module reached `objs/ngx_modules.c` and that `nginx -t` accepts `autocert_store_path` while rejecting a bogus directive. Then **starts `nginx.exe`** and verifies the HTTP-01 challenge-serve path (exact key authorization, 404s for unknown/nested tokens, `Content-Length`, and keepalive framing after a GET-with-body), the multi-worker singleton guarantee, and full RFC 8738 IPv4-literal ACME **issuance** against a native `pebble-windows-amd64` binary (no Docker), and a second-issuance **renewal** lane that reissues over an existing live generation and requires a changed certificate serial (win32 has no `RENAME_EXCHANGE`, so the renewal commit path differs from POSIX and needs its own coverage) |
 | `bump.yml` | weekly (Mon 04:00 UTC), manual | regenerate the nginx/angie version + sha256 pins in [`.github/versions.env`](.github/versions.env) and open a PR. Not a gate — it produces a reviewable change instead of letting builds drift onto a new upstream on their own |
 | `notify-scheduled-failure.yml` | on completion of a scheduled `build-test.yml` run | files or comments on a `ci-scheduled-failure`-labeled tracking issue when the scheduled run failed (not cancelled). Split out of `build-test.yml` (kept as its own workflow, `workflow_run`-triggered, rather than a job inside it) so its `issues: write` permission never widens the token every PR and push job in `build-test.yml` runs with |
 
-Dependabot auto-merge is read-only until `DEPENDABOT_AUTOMERGE_ENABLED` is
-set to `true`. To enable writes, install a dedicated GitHub App on this
+The Dependabot verification workflow never merges pull requests. GitHub's PR
+merge APIs can require an exact head commit, but cannot require the destination
+branch to still be `master` when the merge happens. A maintainer merges the
+verified update through the normal PR process.
+
+The workflow is read-only until `DEPENDABOT_AUTOMERGE_ENABLED` is set to
+`true`. To enable stamp repairs, install a dedicated GitHub App on this
 repository only, with Contents and Workflows write access and no bypass
 permissions. In a `dependabot-automerge` Actions environment restricted to
 the `master` branch only, add the App client ID as the variable
 `DEPENDABOT_AUTOMERGE_APP_CLIENT_ID` and its private key as the environment
 secret `DEPENDABOT_AUTOMERGE_PRIVATE_KEY`. Set the repository variable
-`DEPENDABOT_AUTOMERGE_APP_SLUG` to the installed App's slug, then set the
-enable variable. Do not put the private key in a repository-wide secret.
+`DEPENDABOT_AUTOMERGE_APP_SLUG` to the installed App's slug. Do not put the
+private key in a repository-wide secret. Before setting the enable variable,
+verify in a disposable repository that an App-created stamp commit has the
+matching bot author in REST and GraphQL and a verified GitHub `web-flow`
+signature. The next verification run holds a repair if that provenance
+does not match.
 
-Before enabling writes, use an active branch ruleset targeting `master` to
-require the GitHub Actions `Build&Test / Validation` check and an up-to-date
-PR branch. Keep the existing pull request requirement. The App must not
-bypass either rule. Allow merge commits and do not require linear history.
-GitHub's merge API pins the PR head but cannot separately pin the base or
-the review state.
+The readiness check requires an active `master` branch ruleset with the pull
+request rule, merge commits allowed, and strict `Build&Test / Validation`
+bound to the GitHub Actions App. Check the ruleset response for
+`integration_id: 15368` on that required check. A name match without the App
+binding is insufficient. The repair App must not bypass branch rules.
 
 The workflow handles only the admitted action pins and does not change the
 organization's action allowlist. It waits for fresh CI after a stamp repair,
@@ -866,6 +874,9 @@ If `master` moves after the App repairs a stamp, ask Dependabot to recreate
 the PR after verifying that it contains no contributor changes to preserve.
 If CI was retried with only failed jobs, rerun all jobs so the latest attempt
 contains the full job roster.
+Missing upstream release tags hold only the affected PR. Other API failures
+stop the scan because a status such as 403 or 503 does not establish that the
+failure is limited to one PR.
 
 **nginx and angie are pinned.** `.github/versions.env` is the single source of
 truth for both versions and their tarball sha256s; `resolve` in

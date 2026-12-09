@@ -123,6 +123,39 @@ class PinTest(unittest.TestCase):
         ):
             gate.verify_release("actions/cache", "v6.1.1", "2" * 40)
 
+    def test_upstream_lightweight_tag_resolves_to_pin(self):
+        sha = "2" * 40
+        with patch.object(
+            gate, "api", return_value={"object": {"type": "commit", "sha": sha}}
+        ) as read:
+            gate.verify_release("actions/cache", "v6.1.1", sha)
+        read.assert_called_once_with("repos/actions/cache/git/ref/tags/v6.1.1")
+
+    def test_upstream_annotated_tag_uses_target_commit(self):
+        sha, tag_sha = "2" * 40, "3" * 40
+        tag_ref = "repos/actions/cache/git/ref/tags/v6.1.1"
+        tag_object = f"repos/actions/cache/git/tags/{tag_sha}"
+        for pin in (sha, tag_sha):
+            with (
+                self.subTest(pin=pin),
+                patch.object(
+                    gate,
+                    "api",
+                    side_effect={
+                        tag_ref: {"object": {"type": "tag", "sha": tag_sha}},
+                        tag_object: {"object": {"type": "commit", "sha": sha}},
+                    }.__getitem__,
+                ) as read,
+            ):
+                if pin == sha:
+                    gate.verify_release("actions/cache", "v6.1.1", pin)
+                else:
+                    with self.assertRaisesRegex(gate.Hold, "upstream"):
+                        gate.verify_release("actions/cache", "v6.1.1", pin)
+            self.assertEqual(
+                [call.args for call in read.call_args_list], [(tag_ref,), (tag_object,)]
+            )
+
     def test_missing_tag_holds_only_this_update(self):
         for status, error in ((404, gate.Hold), (403, gate.GitHubError)):
             with (
@@ -331,6 +364,9 @@ class CheckTest(unittest.TestCase):
         rule["required_status_checks"][0]["integration_id"] = 1
         with self.assertRaisesRegex(gate.Hold, "strict"):
             gate.merge_gate(PR, {PATH})
+        del rule["required_status_checks"][0]["integration_id"]
+        with self.assertRaisesRegex(gate.Hold, "strict"):
+            gate.merge_gate(PR, {PATH})
         self.responses["rules/branches/master"] = [PR_RULE]
         with self.assertRaisesRegex(gate.Hold, "strict"):
             gate.merge_gate(PR, {PATH})
@@ -340,6 +376,40 @@ class CheckTest(unittest.TestCase):
 
 
 class MutationTest(unittest.TestCase):
+    def test_missing_release_holds_one_pr_but_ambiguous_api_failure_stops_scan(self):
+        later = {**PR, "number": PR["number"] + 1}
+        list_endpoint = "pulls?state=open&base=master&per_page=100"
+
+        def check(pr, *_):
+            if pr is PR:
+                gate.verify_release("actions/cache", "v6.1.1", HEAD)
+            return {PATH: gate.stamp(NEW)}
+
+        for status in (404, 403, 503):
+            with (
+                self.subTest(status=status),
+                patch.object(
+                    gate,
+                    "get",
+                    side_effect={
+                        list_endpoint: [PR, later],
+                        "pulls/339": PR,
+                        "pulls/340": later,
+                    }.__getitem__,
+                ),
+                patch.object(gate, "checked_candidate", side_effect=check) as checked,
+                patch.object(gate, "api", side_effect=gate.GitHubError("GET", status)),
+                patch.dict("os.environ", {}, clear=True),
+                redirect_stdout(io.StringIO()),
+            ):
+                if status == 404:
+                    gate.process_open_prs(BASE, APP)
+                    self.assertEqual(checked.call_count, 2)
+                else:
+                    with self.assertRaisesRegex(gate.GitHubError, f"HTTP {status}"):
+                        gate.process_open_prs(BASE, APP)
+                    checked.assert_called_once_with(PR, BASE, APP)
+
     def test_plan_skips_deleted_author_and_does_not_transfer_to_new_head(self):
         opener = [{"user": None}, {"user": {"id": gate.BOT_ID}, "number": PR["number"]}]
         with (
@@ -362,21 +432,43 @@ class MutationTest(unittest.TestCase):
             gate.apply_plan(BASE, APP)
         write.assert_not_called()
 
-    def test_change_request_arriving_after_ci_review_blocks_write(self):
-        late = {
-            "id": 12,
-            "user": {"id": 19},
-            "submitted_at": "2026-12-09T14:00:00Z",
-            "state": "CHANGES_REQUESTED",
-        }
+    def test_merge_ready_head_never_plans_or_performs_a_write(self):
         with (
-            patch.object(gate, "get", side_effect=[PR, [STRICT_RULE, PR_RULE], [late]]),
-            patch.object(gate, "default_head", return_value=BASE),
-            patch.object(gate, "api") as write,
-            self.assertRaisesRegex(gate.Hold, "review blocks merge"),
+            patch.object(gate, "get", side_effect=[[PR], PR]),
+            patch.object(gate, "checked_candidate", return_value={}),
+            patch.dict("os.environ", {"GITHUB_OUTPUT": "plan"}),
+            patch("builtins.open") as plan,
+            redirect_stdout(io.StringIO()) as out,
         ):
-            gate.apply(PR, BASE, APP, {})
+            gate.process_open_prs(BASE, APP)
+        self.assertIn("manual merge", out.getvalue())
+        plan.assert_not_called()
+
+        with (
+            patch.object(gate, "get") as read,
+            patch.object(gate, "api") as write,
+            self.assertRaisesRegex(gate.Hold, "automatic PR merging is disabled"),
+        ):
+            gate.apply(PR, BASE, {})
+        read.assert_not_called()
         write.assert_not_called()
+
+    def test_merge_ready_head_does_not_hide_later_repair(self):
+        later = {**PR, "number": PR["number"] + 1}
+        with (
+            patch.object(gate, "get", side_effect=[[PR, later], PR, later]),
+            patch.object(
+                gate, "checked_candidate", side_effect=[{}, {PATH: gate.stamp(NEW)}]
+            ),
+            patch.dict("os.environ", {"GITHUB_OUTPUT": "plan"}),
+            patch("builtins.open") as plan,
+            redirect_stdout(io.StringIO()),
+        ):
+            gate.process_open_prs(BASE, APP)
+        plan.assert_called_once_with("plan", "a", encoding="utf-8")
+        plan.return_value.__enter__.return_value.write.assert_called_once_with(
+            f"pr_number=340\nhead_sha={HEAD}\n"
+        )
 
     def test_stamp_write_is_compare_and_swap(self):
         response = {"data": {"createCommitOnBranch": {"commit": {"oid": MERGED}}}}
@@ -386,50 +478,25 @@ class MutationTest(unittest.TestCase):
             patch.object(gate, "api", return_value=response) as write,
             redirect_stdout(io.StringIO()),
         ):
-            gate.apply(PR, BASE, APP, {PATH: gate.stamp(NEW)})
+            gate.apply(PR, BASE, {PATH: gate.stamp(NEW)})
         payload = write.call_args.kwargs["body"]["variables"]["input"]
         self.assertEqual(payload["expectedHeadOid"], HEAD)
         self.assertEqual(payload["branch"]["branchName"], PR["head"]["ref"])
 
-    def test_head_move_blocks_request_and_merge_uses_exact_sha(self):
+    def test_head_move_and_retarget_block_stamp_repair(self):
         moved = copy.deepcopy(PR)
         moved["head"]["sha"] = BOT
-        with (
-            patch.object(gate, "get", return_value=moved),
-            patch.object(gate, "api") as write,
-        ):
-            with self.assertRaisesRegex(gate.Hold, "moved"):
-                gate.apply(PR, BASE, APP, {})
+        retargeted = copy.deepcopy(PR)
+        retargeted["base"]["ref"] = "other"
+        for changed, message in ((moved, "moved"), (retargeted, "not a current")):
+            with (
+                self.subTest(message=message),
+                patch.object(gate, "get", return_value=changed),
+                patch.object(gate, "api") as write,
+                self.assertRaisesRegex(gate.Hold, message),
+            ):
+                gate.apply(PR, BASE, {PATH: gate.stamp(NEW)})
             write.assert_not_called()
-        merged = {
-            "merged": True,
-            "merge_commit_sha": MERGED,
-            "merged_by": {"login": APP},
-        }
-        response = {"merged": True, "sha": MERGED}
-        with (
-            patch.object(
-                gate,
-                "get",
-                side_effect=[
-                    PR,
-                    [STRICT_RULE, PR_RULE],
-                    [],
-                    merged,
-                    commit(MERGED, [BASE, HEAD], APP),
-                ],
-            ),
-            patch.object(gate, "default_head", return_value=BASE),
-            patch.object(gate, "api", return_value=response) as write,
-            redirect_stdout(io.StringIO()),
-        ):
-            gate.apply(PR, BASE, APP, {})
-        write.assert_called_once_with(
-            f"repos/{gate.REPO}/pulls/339/merge",
-            method="PUT",
-            body={"sha": HEAD, "merge_method": "merge"},
-            write=True,
-        )
 
     def test_trusted_ref_and_matching_app_identity_required_for_writes(self):
         env = {

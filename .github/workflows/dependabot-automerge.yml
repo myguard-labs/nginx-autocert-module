@@ -1,5 +1,5 @@
-# sync-sha: 2341ce30b57c282d3d606f89d5c574bdca6760027ddb29cc44ec90a44b7752d8
-name: Dependabot auto-merge
+# sync-sha: 1a507cdeee6d37fa5a59f2b801f9dc39c3aa932cf57ca7d6319986900568aa47
+name: Dependabot update verification
 
 'on':
   schedule:
@@ -38,7 +38,7 @@ jobs:
         run: python3 ci/tools/dependabot_automerge.py
 
   apply:
-    name: Repair or merge verified head
+    name: Repair verified workflow stamps
     needs: plan
     if: >-
       github.repository_id == '1272653477' && github.ref == 'refs/heads/master' &&

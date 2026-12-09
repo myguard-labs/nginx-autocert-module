@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Thijs Eilander
 # SPDX-License-Identifier: BSD-2-Clause
-"""Reconcile Dependabot stamps and merge only an independently checked head."""
+"""Verify Dependabot updates and optionally repair their workflow stamps."""
 
 import argparse
 import base64
@@ -515,7 +515,9 @@ def default_head():
     return value
 
 
-def apply(pr, base, app_login, repairs):
+def apply(pr, base, repairs):
+    # GitHub can pin the PR head but not the destination branch at merge time.
+    require(repairs, "automatic PR merging is disabled; merge manually")
     head = pr["head"]["sha"]
     number = pr["number"]
     fresh = get(f"pulls/{number}")
@@ -524,58 +526,32 @@ def apply(pr, base, app_login, repairs):
         fresh["head"] == pr["head"] and default_head() == base,
         "PR or base moved during verification",
     )
-    if repairs:
-        additions = [
-            {"path": path, "contents": base64.b64encode(data).decode()}
-            for path, data in repairs.items()
-        ]
-        data = api(
-            "graphql",
-            method="POST",
-            body={
-                "query": COMMIT,
-                "variables": {
-                    "input": {
-                        "branch": {
-                            "repositoryNameWithOwner": REPO,
-                            "branchName": pr["head"]["ref"],
-                        },
-                        "expectedHeadOid": head,
-                        "message": {"headline": "ci: refresh Dependabot sync stamps"},
-                        "fileChanges": {"additions": additions},
-                    }
-                },
-            },
-            write=True,
-        )
-        repaired = data["data"]["createCommitOnBranch"]["commit"]["oid"]
-        require(SHA.fullmatch(repaired), "stamp repair did not return a commit")
-        print(
-            f"#{number}: requested signed stamp repair {repaired}; waiting for fresh CI"
-        )
-        return
-    require(fresh["mergeable_state"] == "clean", "not ready on GitHub")
-    server_merge_gate()
-    review_gate(number)
+    additions = [
+        {"path": path, "contents": base64.b64encode(data).decode()}
+        for path, data in repairs.items()
+    ]
     data = api(
-        f"repos/{REPO}/pulls/{number}/merge",
-        method="PUT",
-        body={"sha": head, "merge_method": "merge"},
+        "graphql",
+        method="POST",
+        body={
+            "query": COMMIT,
+            "variables": {
+                "input": {
+                    "branch": {
+                        "repositoryNameWithOwner": REPO,
+                        "branchName": pr["head"]["ref"],
+                    },
+                    "expectedHeadOid": head,
+                    "message": {"headline": "ci: refresh Dependabot sync stamps"},
+                    "fileChanges": {"additions": additions},
+                }
+            },
+        },
         write=True,
     )
-    if data.get("merged") is not True or not SHA.fullmatch(data.get("sha", "")):
-        raise RuntimeError("GitHub did not confirm the requested merge")
-    merged = get(f"pulls/{number}")
-    commit = get(f"commits/{data['sha']}")
-    if (
-        merged["merged"] is not True
-        or merged["merge_commit_sha"] != data["sha"]
-        or merged["merged_by"]["login"] != app_login
-        or parent_ids(commit) != [base, head]
-        or not verified(commit)
-    ):
-        raise RuntimeError("merge occurred but signed readback did not match")
-    print(f"#{number}: merged verified head {head} as {data['sha']}")
+    repaired = data["data"]["createCommitOnBranch"]["commit"]["oid"]
+    require(SHA.fullmatch(repaired), "stamp repair did not return a commit")
+    print(f"#{number}: requested signed stamp repair {repaired}; waiting for fresh CI")
 
 
 def checked_candidate(pr, base, app_login):
@@ -598,9 +574,11 @@ def process_open_prs(base, app_login):
         except Hold as exc:
             print(f"#{number}: held ({exc})")
             continue
-        action = "refresh stamps" if repairs else "merge"
         sha = pr["head"]["sha"]
-        print(f"#{number}: verified request to {action} for {sha} (read-only)")
+        if not repairs:
+            print(f"#{number}: verified head {sha}; manual merge only")
+            continue
+        print(f"#{number}: verified request to refresh stamps for {sha} (read-only)")
         output = os.getenv("GITHUB_OUTPUT")
         if output:
             with open(output, "a", encoding="utf-8") as file:
@@ -620,13 +598,13 @@ def apply_plan(base, app_login):
         pr["number"] == int(number) and pr["head"]["sha"] == sha,
         "planned PR head moved",
     )
-    apply(pr, base, app_login, checked_candidate(pr, base, app_login))
+    apply(pr, base, checked_candidate(pr, base, app_login))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--apply", action="store_true", help="allow one verified repair or merge"
+        "--apply", action="store_true", help="allow one verified stamp repair"
     )
     args = parser.parse_args()
     try:
