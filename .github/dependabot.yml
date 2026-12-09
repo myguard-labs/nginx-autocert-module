@@ -23,6 +23,16 @@ updates:
       default-days: 7
     assignees:
       - eilandert
+    groups:
+      # CodeQL init and analyze share versioned state within the same job.
+      codeql:
+        patterns:
+          - "github/codeql-action/*"
+      # Keep the workflow and build-module composite pins on the same release.
+      upload-artifact:
+        group-by: dependency-name
+        patterns:
+          - "actions/upload-artifact"
 
 # Not covered here: ruff, semgrep, actionlint (pinned in
 # ci/linter/install-linters.sh) and gitleaks (pinned in

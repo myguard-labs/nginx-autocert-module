@@ -1,4 +1,4 @@
-# sync-sha: 888cf32e1ab1552d638164cb10dea45421bdc6696a875c469cc92c955e75147f
+# sync-sha: d6a70406bf2e0f8a9c31b24c23444f4ee625db36a89ca512a2ca410cb3fe6587
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -1878,7 +1878,7 @@ jobs:
 
       - name: Upload nginx.exe
         if: success()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nginx-win32-msvc
           path: nginx-${{ env.NGINX_VERSION }}/objs/nginx.exe
@@ -2171,7 +2171,7 @@ jobs:
 
       - name: Upload nginx.exe
         if: success()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nginx-win32-mingw
           path: nginx-${{ env.NGINX_VERSION }}/objs/nginx.exe

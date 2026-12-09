@@ -1,4 +1,4 @@
-# sync-sha: e26d04d70df312104a24d5b3bff871a6019b72b9d6cb79c3132545f06d314981
+# sync-sha: b3029d10dcd312a56570412f0a1d90c364fbd1d9eb1a93a7b93730d36c266732
 name: Security scanners
 
 # Static / security scanners gate on every PR/push — flawfinder, clang-tidy
@@ -130,7 +130,7 @@ jobs:
           exit "${PIPESTATUS[0]}"
       - name: Upload reports
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: security-reports
           path: |
