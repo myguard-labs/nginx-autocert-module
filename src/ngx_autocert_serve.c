@@ -210,15 +210,24 @@ static ngx_uint_t           ngx_autocert_names_failed;    /* give up building */
  * falling back to our store lookup when it declines. Full contract in the
  * header.
  *
- * Read at HANDSHAKE time rather than copied into sctx at serve_init, so the
- * consumer's config phase may run either before or after ours: whichever order,
- * the handshake sees the final value. Stamped with the registering cycle so a
- * reload that drops the consumer cannot leave us calling a stale pointer into
- * an unloaded .so (a NULL/stale cycle simply means "no consumer this cycle").
+ * Registration is transactional because postconfiguration still runs against
+ * the old global ngx_cycle. preconfiguration opens one candidate transaction;
+ * register() writes only its pending callback and argument; init_module commits
+ * them with the successfully installed cycle as the final publication gate.
+ * Candidate-pool cleanup aborts a rejected transaction. A successful commit
+ * with no registration clears the live slot, covering a removed or inactive
+ * consumer. Old workers keep their forked live slot while they drain.
+ *
+ * The master and single-process event loop serialize these transitions; no
+ * handshake can observe a partially published tuple. Callback and argument
+ * remain owned by the same cycle pool named by the live cycle stamp.
  */
 static ngx_int_t ( *ngx_autocert_cert_cb_next )( SSL *ssl_conn, void *arg );
 static void                *ngx_autocert_cert_cb_next_arg;
 static ngx_cycle_t         *ngx_autocert_cert_cb_next_cycle;
+static ngx_int_t ( *ngx_autocert_cert_cb_pending )( SSL *ssl_conn, void *arg );
+static void                *ngx_autocert_cert_cb_pending_arg;
+static ngx_cycle_t         *ngx_autocert_cert_cb_pending_cycle;
 
 
 static int ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg);
@@ -791,6 +800,64 @@ ngx_autocert_serve_reload(void)
     ngx_autocert_names_failed = 0;
 }
 
+
+static void
+ngx_autocert_cert_cb_cycle_abort(void *data)
+{
+    ngx_cycle_t  *cycle = data;
+
+    if (ngx_autocert_cert_cb_pending_cycle != cycle) {
+        return;
+    }
+
+    ngx_autocert_cert_cb_pending = NULL;
+    ngx_autocert_cert_cb_pending_arg = NULL;
+    ngx_autocert_cert_cb_pending_cycle = NULL;
+}
+
+
+/* Start the cycle registration transaction before postconfiguration. */
+ngx_int_t
+ngx_autocert_cert_cb_cycle_begin(ngx_conf_t *cf)
+{
+    ngx_pool_cleanup_t  *cln;
+
+    cln = ngx_pool_cleanup_add(cf->pool, 0);
+    if (cln == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_autocert_cert_cb_pending = NULL;
+    ngx_autocert_cert_cb_pending_arg = NULL;
+    ngx_autocert_cert_cb_pending_cycle = cf->cycle;
+
+    cln->handler = ngx_autocert_cert_cb_cycle_abort;
+    cln->data = cf->cycle;
+
+    return NGX_OK;
+}
+
+
+/* Commit only the registration staged by the successfully installed cycle. */
+void
+ngx_autocert_cert_cb_cycle_publish(ngx_cycle_t *cycle)
+{
+    if (ngx_autocert_cert_cb_pending_cycle == cycle) {
+        ngx_autocert_cert_cb_next = ngx_autocert_cert_cb_pending;
+        ngx_autocert_cert_cb_next_arg = ngx_autocert_cert_cb_pending_arg;
+    } else {
+        ngx_autocert_cert_cb_next = NULL;
+        ngx_autocert_cert_cb_next_arg = NULL;
+    }
+
+    /* Publish the tuple only after its callback and argument are complete. */
+    ngx_autocert_cert_cb_next_cycle = cycle;
+
+    ngx_autocert_cert_cb_pending = NULL;
+    ngx_autocert_cert_cb_pending_arg = NULL;
+    ngx_autocert_cert_cb_pending_cycle = NULL;
+}
+
 /*
  * Register a consumer's cert callback. See the contract in
  * ngx_autocert_serve.h. Exported (default visibility) — the only symbol this
@@ -798,21 +865,19 @@ ngx_autocert_serve_reload(void)
  * autocert being absent is a NULL lookup rather than an unresolved symbol that
  * would stop nginx booting.
  *
- * Called from the consumer's config phase, once per cycle. Stamping ngx_cycle
- * here is what makes a dropped consumer safe across a reload: the handshake
- * compares against the live cycle and ignores anything older.
+ * Called from the consumer's postconfiguration, once per cycle. The callback
+ * is staged until init_module publishes the successfully installed cycle.
  */
 ngx_int_t
 ngx_autocert_cert_cb_register(ngx_int_t (*next)(SSL *ssl_conn, void *arg),
     void *arg)
 {
-    if (next == NULL) {
+    if (next == NULL || ngx_autocert_cert_cb_pending_cycle == NULL) {
         return NGX_ERROR;
     }
 
-    ngx_autocert_cert_cb_next       = next;
-    ngx_autocert_cert_cb_next_arg   = arg;
-    ngx_autocert_cert_cb_next_cycle = (ngx_cycle_t *) ngx_cycle;
+    ngx_autocert_cert_cb_pending = next;
+    ngx_autocert_cert_cb_pending_arg = arg;
 
     return NGX_OK;
 }
