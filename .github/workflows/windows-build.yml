@@ -1,4 +1,4 @@
-# sync-sha: d6a70406bf2e0f8a9c31b24c23444f4ee625db36a89ca512a2ca410cb3fe6587
+# sync-sha: a3a8611e52794bc4606a2f1894b5702f2827faed2fe1f94a3d03416e69cfc6fe
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
