@@ -1,4 +1,4 @@
-# sync-sha: 0974ebab0a877de27c5e11f9dddcbd10233546fa63eacded1b27ddd31bbf95f3
+# sync-sha: a4a1a101046b96abc8d3d2d71f2232e4f9549efc7059b120bac6dab64dd54b39
 name: Build module + load/serve tests
 description: >
   Fetch one flavor (nginx | angie), configure + build the autocert dynamic
@@ -326,7 +326,7 @@ runs:
     # Publish the built tree and module ordering helper so unit/integration jobs
     # link/run against it instead of recompiling.
     - name: Upload built tree
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: build-${{ inputs.flavor }}
         path: |

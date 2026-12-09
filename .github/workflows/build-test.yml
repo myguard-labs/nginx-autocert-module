@@ -1,4 +1,4 @@
-# sync-sha: 354b185c3babaf0d845547440348c8481dde0bc81fd5f09d4a9188a943e3ee10
+# sync-sha: 7c5d780f5c8049610646105ffe4eead2f796fec434ff64805fb170c6d9c72885
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -722,7 +722,7 @@ jobs:
       # slow script is often the one that failed.
       - name: Upload e2e timings
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-timings-${{ matrix.flavor }}
           path: e2e-timings-${{ matrix.flavor }}.tsv

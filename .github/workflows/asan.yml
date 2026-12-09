@@ -1,4 +1,4 @@
-# sync-sha: 46d835a12d6f3e4c68f710f46cb13b6e4c2289c7ac04111d9efbcf73c356bfae
+# sync-sha: 768e9bfdccddc8c8653180c9f9cf788306fd1fed1647ba8b9b11a94e0c794b36
 name: ASan
 
 # Manual ASan+UBSan soak — 30s mixed-load soak of the HTTP-01 serve path with an
@@ -76,7 +76,7 @@ jobs:
       # if: always() — the whole point is to capture the logs of a FAILED soak.
       - name: Upload soak logs (sanitizer reports, error.log)
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: asan-soak-logs
           path: soak-logs/

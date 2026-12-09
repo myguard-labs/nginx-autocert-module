@@ -1,4 +1,4 @@
-# sync-sha: c2374d4a306477dd5ce339b49404e7a3644f0bdb0393c3c83345bbbb817f2114
+# sync-sha: f89d7d504900dc1f96984dfb3948d204dbaaa9a639c417fb414ee5f89adcd414
 name: Fuzzing
 
 # Fast fuzz regression — 30s/target on the JSON + HTTP + base64url ACME parsers
@@ -92,7 +92,7 @@ jobs:
 
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-fast-crashes
           path: |
