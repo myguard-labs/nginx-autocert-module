@@ -1935,7 +1935,7 @@ jobs:
       # defaults to true at this pin), so there is nothing to add here. update
       # is false, so the installed set stays pinned to this list.
       - name: Set up MSYS2
-        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         with:
           msystem: MINGW64
           update: false
