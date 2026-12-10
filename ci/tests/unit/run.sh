@@ -8,6 +8,7 @@ set -euo pipefail
 # (with objs/src/core/*.o and other object files intact).
 #
 # Optional: WORKSPACE overrides the repo root (defaults to this script's parent dir).
+# --acme-ssl-cleanup runs only the ACME SSL cleanup checks, without a built nginx.
 
 # Derive workspace from script location if not set
 if [ -z "${WORKSPACE:-}" ]; then
@@ -38,7 +39,51 @@ fi
 # every compile/link invocation alongside SANITIZE_CFLAGS. Empty by default.
 EXTRA_CFLAGS="${EXTRA_CFLAGS:-}"
 
-# Require NGX_BUILD_DIR
+# This standalone unit uses real OpenSSL objects and models nginx event and
+# connection operations. Slice the shipped functions to avoid a copied body or
+# pulling in the rest of the ACME client. The private include and binary are
+# removed on success or failure.
+run_acme_ssl_cleanup() (
+	local build src fn start
+	build="$(mktemp -d)"
+	trap 'rm -rf -- "$build"' EXIT
+	# shellcheck source=ci/tests/unit/lib/slice.sh
+	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
+	src="$WORKSPACE/src/ngx_autocert_acme.c"
+	for fn in ngx_autocert_acme_connect ngx_autocert_acme_connect_handler \
+		ngx_autocert_acme_ssl_init ngx_autocert_acme_finalize; do
+		if ! start="$(slice_find_start "$src" "$fn")" ||
+			! slice_function "$src" "$start" "$fn"; then
+			echo "Could not slice $fn from $src" >&2
+			exit 1
+		fi
+		printf '\n'
+	done >"$build/extracted_functions.inc"
+
+	# shellcheck disable=SC2086
+	"$CC" -std=c11 -O2 -pedantic -Wall -Wextra -Werror $SANITIZE_CFLAGS $EXTRA_CFLAGS \
+		-I"$build" -o "$build/test_acme_ssl_cleanup" \
+		"$WORKSPACE/ci/tests/unit/test_acme_ssl_cleanup.c" -lssl -lcrypto $SANITIZE_LIBS
+	"$build/test_acme_ssl_cleanup"
+)
+
+# Both paths are embedded in compiler arguments. Resolve them before the
+# full suite changes its working directory. Report the input path on error.
+if ! _abs="$(cd "$WORKSPACE" 2>/dev/null && pwd)"; then
+	echo "✗ WORKSPACE is not a readable directory: ${WORKSPACE}" >&2
+	exit 2
+fi
+WORKSPACE="$_abs"
+
+if [ "${1:-}" = --acme-ssl-cleanup ]; then
+	if [ "$#" -ne 1 ]; then
+		echo "Usage: $0 --acme-ssl-cleanup" >&2
+		exit 2
+	fi
+	run_acme_ssl_cleanup
+	exit
+fi
+
 if [ -z "${NGX_BUILD_DIR:-}" ]; then
 	echo "Usage: NGX_BUILD_DIR=<built nginx tree> $0"
 	echo "  where <built nginx tree> is a path to a configured+built nginx source,"
@@ -46,26 +91,14 @@ if [ -z "${NGX_BUILD_DIR:-}" ]; then
 	exit 2
 fi
 
-# Both are baked into -I/-o/object arguments below, and this script cd's into
-# $BUILD_DIR before using them. A RELATIVE value would then re-resolve against
-# .build/unit and every path would miss -- so absolutize both here, while the
-# cwd is still the caller's. Failing loudly beats a confusing gcc error:
-# `NGX_BUILD_DIR=../nginx-1.31.3 ci/tests/unit/run.sh` is the natural local
-# invocation and used to break silently.
-# Assign via a temp: `X="$(cd "$X")" || echo "$X"` reports an EMPTY value,
-# because the failed substitution has already clobbered X by the time the
-# handler runs.
-if ! _abs="$(cd "$WORKSPACE" 2>/dev/null && pwd)"; then
-	echo "✗ WORKSPACE is not a readable directory: ${WORKSPACE}" >&2
-	exit 2
-fi
-WORKSPACE="$_abs"
 if ! _abs="$(cd "$NGX_BUILD_DIR" 2>/dev/null && pwd)"; then
 	echo "✗ NGX_BUILD_DIR is not a readable directory: ${NGX_BUILD_DIR}" >&2
 	exit 2
 fi
 NGX_BUILD_DIR="$_abs"
 unset _abs
+
+run_acme_ssl_cleanup
 
 # ABI guard runs before any SSL srv_conf access, using the real core types.
 env WORKSPACE="$WORKSPACE" NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" \
