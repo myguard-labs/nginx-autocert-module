@@ -52,6 +52,29 @@ ngx_int_t ngx_http_autocert_serve_init(ngx_conf_t *cf,
  */
 void ngx_autocert_serve_reload(void);
 
+
+/*
+ * Transactional lifecycle for the delegated cert_cb slot. HTTP
+ * preconfiguration starts a candidate-cycle registration window; init_module
+ * publishes that candidate only after nginx has accepted the whole cycle.
+ * These are internal cross-translation-unit helpers, not exported consumer API.
+ */
+#if (defined(__GNUC__) || defined(__clang__)) \
+    && !defined(_WIN32) && !defined(__CYGWIN__)
+#define NGX_AUTOCERT_SERVE_INTERNAL  __attribute__((visibility("hidden")))
+#else
+#define NGX_AUTOCERT_SERVE_INTERNAL
+#endif
+
+NGX_AUTOCERT_SERVE_INTERNAL ngx_int_t
+ngx_autocert_cert_cb_cycle_begin(ngx_conf_t *cf);
+
+NGX_AUTOCERT_SERVE_INTERNAL void
+ngx_autocert_cert_cb_cycle_publish(ngx_cycle_t *cycle);
+
+#undef NGX_AUTOCERT_SERVE_INTERNAL
+
+
 /*
  * ---------------------------------------------------------------------------
  * cert_cb delegation (autolabel B3) — the ONE exported symbol of this module.
@@ -123,16 +146,18 @@ void ngx_autocert_serve_reload(void);
  * autocert's serve_init. (Making this load-order dependent is exactly the trap
  * the shm-zone attach already had to dodge.)
  *
- * RELOAD-SAFE. The registration is stamped with the registering cycle; a
- * registration from a previous cycle is ignored, so a reload that drops the
- * consumer module cannot leave autocert calling into a stale function pointer.
- * The consumer re-registers from its config phase on every cycle.
+ * RELOAD-SAFE. Registration is staged during postconfiguration and published
+ * only from init_module after nginx accepts the complete candidate cycle. A
+ * rejected configuration leaves the live registration untouched. A successful
+ * cycle where the consumer is absent or does not register clears it. The
+ * consumer re-registers from postconfiguration on every cycle.
  *
  * The callback returns ngx_int_t (NOT int): the values above are ngx_int_t
  * constants and ngx_int_t is intptr_t, so declaring the slot `int` would
  * truncate on LP64 and mismatch the ABI across the .so boundary.
  *
- * Returns NGX_OK, or NGX_ERROR if `next` is NULL.
+ * Returns NGX_OK, or NGX_ERROR if `next` is NULL or the call is outside the
+ * postconfiguration registration window.
  */
 ngx_int_t ngx_autocert_cert_cb_register(
     ngx_int_t (*next)(SSL *ssl_conn, void *arg), void *arg);
