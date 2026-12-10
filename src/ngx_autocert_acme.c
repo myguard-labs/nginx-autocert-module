@@ -702,8 +702,15 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
         if (r == ngx_autocert_acme_inflight) {
             ngx_autocert_acme_inflight = NULL;
         }
-        if (r->peer.connection) {
-            ngx_close_connection(r->peer.connection);
+        c = r->peer.connection;
+        if (c) {
+            if (c->ssl) {
+                /* Dispose of TLS without arming another event. */
+                c->ssl->no_wait_shutdown = 1;
+                c->ssl->no_send_shutdown = 1;
+                (void) ngx_ssl_shutdown(c);
+            }
+            ngx_close_connection(c);
             r->peer.connection = NULL;
         }
         return NGX_ERROR;

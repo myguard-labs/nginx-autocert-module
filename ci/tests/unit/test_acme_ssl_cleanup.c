@@ -1,0 +1,582 @@
+/*
+ * Check ACME SSL ownership with the shipped function bodies and real OpenSSL
+ * objects. Fail one OpenSSL allocation only while setting the SNI hostname.
+ * An SSL ex-data callback independently observes SSL destruction.
+ *
+ * Peer connect, SO_ERROR, SSL wrapper creation and shutdown, timers, event
+ * dispatch, connection close and post-TLS callbacks are modeled. No socket
+ * or nginx backend is used. TLS success here means a pending handshake,
+ * and the test supplies host_is_ip without exercising address parsing.
+ */
+#include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+
+#include <stdint.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+
+typedef unsigned char u_char;
+typedef int ngx_int_t;
+typedef unsigned int ngx_uint_t;
+typedef unsigned long ngx_msec_t;
+
+#define NGX_OK 0
+#define NGX_ERROR (-1)
+#define NGX_AGAIN (-2)
+#define NGX_BUSY (-3)
+#define NGX_DECLINED (-4)
+#define NGX_ERROR_ERR 1
+#define NGX_LOG_ERR 3
+#define NGX_LOG_DEBUG_CORE 0
+#define NGX_SSL_BUFFER 1
+#define NGX_SSL_CLIENT 2
+
+#define ngx_log_error(...) ((void) 0)
+#define ngx_log_debug1(...) ((void) 0)
+
+typedef struct {
+    size_t len;
+    u_char *data;
+} ngx_str_t;
+
+typedef struct ngx_event_s ngx_event_t;
+typedef struct ngx_connection_s ngx_connection_t;
+typedef struct ngx_ssl_connection_s ngx_ssl_connection_t;
+typedef struct ngx_autocert_acme_request_s ngx_autocert_acme_request_t;
+
+struct ngx_event_s {
+    void *data;
+    void *log;
+    unsigned timedout : 1;
+    unsigned timer_set : 1;
+    void (*handler)(ngx_event_t *ev);
+};
+
+struct ngx_ssl_connection_s {
+    SSL *connection;
+    void (*handler)(ngx_connection_t *c);
+    unsigned no_wait_shutdown : 1;
+    unsigned no_send_shutdown : 1;
+};
+
+struct ngx_connection_s {
+    int fd;
+    void *data;
+    void *pool;
+    void *log;
+    ngx_event_t *read;
+    ngx_event_t *write;
+    ngx_ssl_connection_t *ssl;
+};
+
+typedef struct {
+    SSL_CTX *ctx;
+} ngx_ssl_t;
+
+typedef struct {
+    struct sockaddr *sockaddr;
+    socklen_t socklen;
+    ngx_str_t *name;
+    ngx_int_t (*get)(void *, void *);
+    void *log;
+    int log_error;
+    ngx_connection_t *connection;
+} ngx_peer_connection_t;
+
+typedef struct {
+    ngx_ssl_t ssl;
+    ngx_msec_t connect_timeout;
+    ngx_msec_t timeout;
+} ngx_autocert_acme_client_t;
+
+struct ngx_autocert_acme_request_s {
+    ngx_autocert_acme_client_t *client;
+    void *pool;
+    void *log;
+    ngx_str_t host;
+    ngx_uint_t host_is_ip;
+    ngx_peer_connection_t peer;
+    void *resolve;
+    ngx_uint_t done;
+    void (*handler)(ngx_autocert_acme_request_t *r, ngx_int_t rc);
+};
+
+enum scenario {
+    SCENARIO_SUCCESS,
+    SCENARIO_SNI_ALLOC_FAIL,
+    SCENARIO_CREATE_FAIL,
+};
+
+static enum scenario current_scenario;
+static ngx_int_t connect_result;
+static ngx_int_t handshake_result;
+static int fail_next_crypto_alloc;
+static int crypto_alloc_failures;
+static int ssl_new_calls;
+static int sni_calls;
+static int shutdown_calls;
+static int close_calls;
+static int live_ssl_objects;
+static int completion_calls;
+static int free_notifications;
+static int invalid_free_notifications;
+static int invalid_shutdown_state;
+static int invalid_close_state;
+static int invalid_completion_state;
+static int timer_arms;
+static int timer_deletes;
+static int allocation_index;
+static int allocation_marker;
+static ngx_int_t completion_rc;
+static ngx_connection_t connection;
+static ngx_event_t read_event;
+static ngx_event_t write_event;
+static ngx_autocert_acme_request_t *ngx_autocert_acme_inflight;
+
+static void *tracked_crypto_malloc(size_t bytes, const char *file, int line)
+{
+    (void) file;
+    (void) line;
+    if (fail_next_crypto_alloc) {
+        fail_next_crypto_alloc = 0;
+        crypto_alloc_failures++;
+        return NULL;
+    }
+    return malloc(bytes);
+}
+
+static void *tracked_crypto_realloc(void *ptr, size_t bytes, const char *file,
+                                    int line)
+{
+    (void) file;
+    (void) line;
+    if (fail_next_crypto_alloc) {
+        fail_next_crypto_alloc = 0;
+        crypto_alloc_failures++;
+        return NULL;
+    }
+    return realloc(ptr, bytes);
+}
+
+static void tracked_crypto_free(void *ptr, const char *file, int line)
+{
+    (void) file;
+    (void) line;
+    free(ptr);
+}
+
+static void observe_ssl_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+                             int index, long argl, void *argp)
+{
+    (void) parent;
+    (void) ad;
+    (void) index;
+    (void) argl;
+    (void) argp;
+    free_notifications++;
+    invalid_free_notifications += ptr != &allocation_marker;
+}
+
+static long test_set_tlsext_host_name(SSL *ssl, const char *name)
+{
+    long result;
+
+    sni_calls++;
+    fail_next_crypto_alloc = current_scenario == SCENARIO_SNI_ALLOC_FAIL;
+    result = SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                      TLSEXT_NAMETYPE_host_name, (void *) name);
+    fail_next_crypto_alloc = 0;
+    return result;
+}
+
+#undef SSL_set_tlsext_host_name
+#define SSL_set_tlsext_host_name(ssl, name) \
+    test_set_tlsext_host_name((ssl), (name))
+
+static ngx_int_t ngx_autocert_acme_ssl_init(ngx_autocert_acme_request_t *r);
+static void ngx_autocert_acme_finalize(ngx_autocert_acme_request_t *r,
+                                       ngx_int_t rc);
+static void ngx_autocert_acme_connect_handler(ngx_event_t *ev);
+
+static ngx_int_t ngx_event_get_peer(void *pc, void *data)
+{
+    (void) pc;
+    (void) data;
+    return NGX_OK;
+}
+
+static ngx_int_t ngx_event_connect_peer(ngx_peer_connection_t *peer)
+{
+    if (connect_result == NGX_ERROR || connect_result == NGX_BUSY
+        || connect_result == NGX_DECLINED)
+    {
+        return connect_result;
+    }
+    peer->connection = &connection;
+    return connect_result;
+}
+
+static void ngx_add_timer(ngx_event_t *event, ngx_msec_t timeout)
+{
+    event->timer_set = 1;
+    timer_arms++;
+    (void) timeout;
+}
+
+static int test_getsockopt(int fd, int level, int option, void *value,
+                           socklen_t *length)
+{
+    int zero = 0;
+
+    (void) fd;
+    (void) level;
+    (void) option;
+    if (*length >= sizeof(zero)) {
+        memcpy(value, &zero, sizeof(zero));
+        *length = sizeof(zero);
+        return 0;
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+#define getsockopt test_getsockopt
+#define ngx_socket_errno errno
+
+static ngx_int_t ngx_handle_write_event(ngx_event_t *event, unsigned flags)
+{
+    (void) event;
+    (void) flags;
+    return NGX_OK;
+}
+
+static void ngx_del_timer(ngx_event_t *event)
+{
+    event->timer_set = 0;
+    timer_deletes++;
+}
+
+static ngx_int_t ngx_ssl_create_connection(ngx_ssl_t *ssl,
+                                            ngx_connection_t *c,
+                                            unsigned flags)
+{
+    ngx_ssl_connection_t *sc;
+
+    (void) flags;
+    if (current_scenario == SCENARIO_CREATE_FAIL) {
+        return NGX_ERROR;
+    }
+    sc = calloc(1, sizeof(*sc));
+    if (sc == NULL) {
+        abort();
+    }
+    sc->connection = SSL_new(ssl->ctx);
+    ssl_new_calls++;
+    if (sc->connection == NULL) {
+        free(sc);
+        return NGX_ERROR;
+    }
+    if (!SSL_set_ex_data(sc->connection, allocation_index, &allocation_marker)) {
+        abort();
+    }
+    c->ssl = sc;
+    live_ssl_objects++;
+    return NGX_OK;
+}
+
+static ngx_int_t ngx_ssl_handshake(ngx_connection_t *c)
+{
+    (void) c;
+    return handshake_result;
+}
+
+static void ngx_autocert_acme_ssl_handshake_handler(ngx_connection_t *c)
+{
+    (void) c;
+}
+
+static ngx_int_t ngx_ssl_shutdown(ngx_connection_t *c)
+{
+    shutdown_calls++;
+    if (c->ssl != NULL) {
+        if (!c->ssl->no_wait_shutdown || !c->ssl->no_send_shutdown
+            || ngx_autocert_acme_inflight != NULL || close_calls != 0)
+        {
+            invalid_shutdown_state++;
+        }
+        SSL_free(c->ssl->connection);
+        free(c->ssl);
+        c->ssl = NULL;
+        live_ssl_objects--;
+    } else {
+        invalid_shutdown_state++;
+    }
+    return NGX_OK;
+}
+
+static void ngx_close_connection(ngx_connection_t *c)
+{
+    if (c->ssl != NULL || live_ssl_objects != 0 ||
+        ngx_autocert_acme_inflight != NULL || close_calls != 0)
+    {
+        invalid_close_state++;
+    }
+    /* Model event detachment on close. No nginx event backend is linked. */
+    c->read->handler = NULL;
+    c->write->handler = NULL;
+    c->read->timer_set = 0;
+    c->write->timer_set = 0;
+    close_calls++;
+}
+
+static void ngx_resolve_name_done(void *resolve)
+{
+    (void) resolve;
+}
+
+#include "extracted_functions.inc"
+
+static void completion_handler(ngx_autocert_acme_request_t *r, ngx_int_t rc)
+{
+    if (!r->done || r->peer.connection != NULL ||
+        ngx_autocert_acme_inflight != NULL || close_calls != 1)
+    {
+        invalid_completion_state++;
+    }
+    completion_calls++;
+    completion_rc = rc;
+}
+
+static void reset_case(ngx_autocert_acme_request_t *request,
+                       ngx_autocert_acme_client_t *client,
+                       const char *host)
+{
+    memset(&connection, 0, sizeof(connection));
+    memset(&read_event, 0, sizeof(read_event));
+    memset(&write_event, 0, sizeof(write_event));
+    memset(request, 0, sizeof(*request));
+    connection.read = &read_event;
+    connection.write = &write_event;
+    read_event.data = &connection;
+    write_event.data = &connection;
+    request->client = client;
+    request->host.data = (u_char *) host;
+    request->host.len = strlen(host);
+    request->handler = completion_handler;
+    connect_result = NGX_OK;
+    handshake_result = NGX_AGAIN;
+    fail_next_crypto_alloc = 0;
+    crypto_alloc_failures = 0;
+    ssl_new_calls = 0;
+    sni_calls = 0;
+    shutdown_calls = 0;
+    close_calls = 0;
+    live_ssl_objects = 0;
+    completion_calls = 0;
+    completion_rc = 999;
+    free_notifications = 0;
+    invalid_free_notifications = 0;
+    invalid_shutdown_state = 0;
+    invalid_close_state = 0;
+    invalid_completion_state = 0;
+    timer_arms = 0;
+    timer_deletes = 0;
+    ERR_clear_error();
+    ngx_autocert_acme_inflight = NULL;
+}
+
+struct expected_case {
+    const char *name;
+    int rc;
+    int ssl_new;
+    int sni;
+    int fault;
+    int shutdown;
+    int close;
+    int completion;
+    int callback_rc;
+    int arms;
+    int deletes;
+};
+
+static int inspect_end(const struct expected_case *expected,
+                       const ngx_autocert_acme_request_t *request,
+                       int rc, int prior_state_ok)
+{
+    int detached = request->peer.connection == NULL
+                   && ngx_autocert_acme_inflight == NULL
+                   && connection.ssl == NULL
+                   && read_event.handler == NULL
+                   && write_event.handler == NULL
+                   && !read_event.timer_set
+                   && !write_event.timer_set;
+    int invalid = invalid_free_notifications + invalid_shutdown_state
+                  + invalid_close_state + invalid_completion_state;
+    int pass = prior_state_ok && detached && invalid == 0
+               && rc == expected->rc && ssl_new_calls == expected->ssl_new
+               && sni_calls == expected->sni
+               && crypto_alloc_failures == expected->fault
+               && shutdown_calls == expected->shutdown
+               && free_notifications == expected->shutdown
+               && live_ssl_objects == 0 && close_calls == expected->close
+               && completion_calls == expected->completion
+               && completion_rc == expected->callback_rc
+               && request->done == (ngx_uint_t) expected->completion
+               && timer_arms == expected->arms
+               && timer_deletes == expected->deletes;
+
+    printf("CASE %s rc=%d ssl_new=%d sni=%d alloc_fail=%d shutdown=%d "
+           "openssl_free=%d close=%d live_ssl=%d completion=%d callback_rc=%d "
+           "timer_arms=%d timer_deletes=%d prior_ok=%d detached=%d "
+           "invalid_order_or_state=%d verdict=%s\n",
+           expected->name, rc, ssl_new_calls, sni_calls, crypto_alloc_failures,
+           shutdown_calls, free_notifications, close_calls, live_ssl_objects,
+           completion_calls, completion_rc, timer_arms, timer_deletes,
+           prior_state_ok, detached, invalid, pass ? "PASS" : "FAIL");
+    /* Restore only the test fixture, and only after recording the verdict. */
+    if (connection.ssl != NULL) {
+        SSL_free(connection.ssl->connection);
+        free(connection.ssl);
+        connection.ssl = NULL;
+    }
+    return !pass;
+}
+
+static int check_pending_connect(const ngx_autocert_acme_request_t *request,
+                                 int rc)
+{
+    return rc == NGX_OK && !request->done && ssl_new_calls == 0
+           && ngx_autocert_acme_inflight == request
+           && request->peer.connection == &connection
+           && read_event.handler == ngx_autocert_acme_connect_handler
+           && write_event.handler == ngx_autocert_acme_connect_handler
+           && write_event.timer_set && !read_event.timer_set
+           && timer_arms == 1 && completion_calls == 0 && close_calls == 0;
+}
+
+static int check_pending_tls(const ngx_autocert_acme_request_t *request,
+                             int rc, const char *expected_hostname)
+{
+    const char *hostname;
+
+    if (rc != NGX_OK || connection.ssl == NULL || request->done ||
+        ngx_autocert_acme_inflight != request ||
+        request->peer.connection != &connection || free_notifications != 0 ||
+        shutdown_calls != 0 || close_calls != 0 || completion_calls != 0 ||
+        connection.ssl->handler != ngx_autocert_acme_ssl_handshake_handler ||
+        !read_event.timer_set || write_event.timer_set || live_ssl_objects != 1)
+    {
+        return 0;
+    }
+
+    hostname = SSL_get_servername(connection.ssl->connection,
+                                  TLSEXT_NAMETYPE_host_name);
+    return expected_hostname == NULL ? hostname == NULL
+           : (hostname != NULL && strcmp(hostname, expected_hostname) == 0);
+}
+
+static int run_all(ngx_autocert_acme_client_t *client)
+{
+    static const struct expected_case checks[] = {
+        { "sync_sni_alloc_failure", NGX_ERROR, 1, 1, 1, 1, 1, 0, 999, 0, 0 },
+        { "async_sni_alloc_failure", NGX_OK, 1, 1, 1, 1, 1, 1, NGX_ERROR, 1, 1 },
+        { "ordinary_success_then_finalize_twice", NGX_OK, 1, 1, 0, 1, 1, 1, NGX_OK, 1, 0 },
+        { "ip_boundary_skips_sni", NGX_OK, 1, 0, 0, 1, 1, 1, NGX_OK, 1, 0 },
+        { "pre_ssl_new_failure", NGX_ERROR, 0, 0, 0, 0, 1, 0, 999, 0, 0 },
+        { "async_connect_timeout_before_tls", NGX_OK, 0, 0, 0, 0, 1, 1, NGX_ERROR, 1, 0 },
+        { "peer_declined_before_tls", NGX_ERROR, 0, 0, 0, 0, 0, 0, 999, 0, 0 },
+    };
+    ngx_autocert_acme_request_t request;
+    int rc, prior, failures = 0;
+
+    reset_case(&request, client, "ca.example");
+    current_scenario = SCENARIO_SNI_ALLOC_FAIL;
+    rc = ngx_autocert_acme_connect(&request, NULL, 0);
+    failures += inspect_end(&checks[0], &request, rc, 1);
+
+    reset_case(&request, client, "ca.example");
+    current_scenario = SCENARIO_SNI_ALLOC_FAIL;
+    connect_result = NGX_AGAIN;
+    rc = ngx_autocert_acme_connect(&request, NULL, 0);
+    prior = check_pending_connect(&request, rc);
+    if (prior) {
+        write_event.handler(&write_event);
+        ngx_autocert_acme_finalize(&request, NGX_OK);
+    }
+    failures += inspect_end(&checks[1], &request, rc, prior);
+
+    reset_case(&request, client, "ca.example");
+    current_scenario = SCENARIO_SUCCESS;
+    rc = ngx_autocert_acme_connect(&request, NULL, 0);
+    prior = check_pending_tls(&request, rc, "ca.example");
+    if (prior) {
+        ngx_autocert_acme_finalize(&request, NGX_OK);
+        ngx_autocert_acme_finalize(&request, NGX_ERROR);
+    }
+    failures += inspect_end(&checks[2], &request, rc, prior);
+
+    reset_case(&request, client, "127.0.0.1");
+    current_scenario = SCENARIO_SNI_ALLOC_FAIL;
+    request.host_is_ip = 1;
+    rc = ngx_autocert_acme_connect(&request, NULL, 0);
+    prior = check_pending_tls(&request, rc, NULL);
+    if (prior) {
+        ngx_autocert_acme_finalize(&request, NGX_OK);
+    }
+    failures += inspect_end(&checks[3], &request, rc, prior);
+
+    reset_case(&request, client, "ca.example");
+    current_scenario = SCENARIO_CREATE_FAIL;
+    rc = ngx_autocert_acme_connect(&request, NULL, 0);
+    failures += inspect_end(&checks[4], &request, rc, 1);
+
+    reset_case(&request, client, "ca.example");
+    current_scenario = SCENARIO_SUCCESS;
+    connect_result = NGX_AGAIN;
+    rc = ngx_autocert_acme_connect(&request, NULL, 0);
+    prior = check_pending_connect(&request, rc);
+    if (prior) {
+        write_event.timedout = 1;
+        write_event.handler(&write_event);
+    }
+    failures += inspect_end(&checks[5], &request, rc, prior);
+
+    reset_case(&request, client, "ca.example");
+    connect_result = NGX_DECLINED;
+    rc = ngx_autocert_acme_connect(&request, NULL, 0);
+    failures += inspect_end(&checks[6], &request, rc, 1);
+
+    printf("SUMMARY cases=%zu failures=%d\n", sizeof(checks) / sizeof(*checks),
+           failures);
+    return failures != 0;
+}
+
+int main(void)
+{
+    ngx_autocert_acme_client_t client = {0};
+    int rc;
+
+    if (!CRYPTO_set_mem_functions(tracked_crypto_malloc,
+                                  tracked_crypto_realloc,
+                                  tracked_crypto_free))
+    {
+        fprintf(stderr, "CRYPTO_set_mem_functions failed\n");
+        return 2;
+    }
+    printf("OPENSSL %s\n", OpenSSL_version(OPENSSL_VERSION));
+    allocation_index = SSL_get_ex_new_index(0, NULL, NULL, NULL,
+                                            observe_ssl_free);
+    client.ssl.ctx = SSL_CTX_new(TLS_client_method());
+    if (allocation_index < 0 || client.ssl.ctx == NULL) {
+        fprintf(stderr, "SSL ex-data index or context unavailable\n");
+        SSL_CTX_free(client.ssl.ctx);
+        return 2;
+    }
+    rc = run_all(&client);
+    SSL_CTX_free(client.ssl.ctx);
+    return rc;
+}
