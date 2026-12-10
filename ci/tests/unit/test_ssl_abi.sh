@@ -18,7 +18,7 @@ flags=(-O2 -g -Wall -Wextra -Werror)
 if [ -n "${SANITIZE:-}" ]; then
 	flags+=("-fsanitize=address,undefined" -fno-sanitize-recover=all)
 fi
-"${CC:-cc}" "${flags[@]}" -I"$BUILD" -I"$NGX_BUILD_DIR/objs" \
+"${CC:-cc}" "${flags[@]}" -I"$BUILD" -I"$WORKSPACE/src" -I"$NGX_BUILD_DIR/objs" \
 	-I"$NGX_BUILD_DIR/src/core" -I"$NGX_BUILD_DIR/src/event" \
 	-I"$NGX_BUILD_DIR/src/event/modules" -I"$NGX_BUILD_DIR/src/event/quic" \
 	-I"$NGX_BUILD_DIR/src/os/unix" \

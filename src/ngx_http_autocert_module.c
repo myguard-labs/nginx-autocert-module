@@ -349,6 +349,8 @@ static ngx_uint_t  ngx_http_autocert_single_started;
 static ngx_int_t
 ngx_http_autocert_init_module(ngx_cycle_t *cycle)
 {
+    ngx_autocert_cert_cb_cycle_publish(cycle);
+
     if (ngx_process == NGX_PROCESS_SINGLE
         && ngx_worker == 0
         && ngx_http_autocert_single_started)
@@ -447,6 +449,10 @@ ngx_http_autocert_preconfig(ngx_conf_t *cf)
     }
     var->get_handler = ngx_http_autocert_test_runtime_ensure;
 #endif
+
+    if (ngx_autocert_cert_cb_cycle_begin(cf) != NGX_OK) {
+        return NGX_ERROR;
+    }
 
     cmd = ngx_http_ssl_module.commands;
     if (cmd == NULL) {

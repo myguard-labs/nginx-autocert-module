@@ -118,6 +118,7 @@ SCRIPTS=(
   runtime-pending-recovery.sh
   runtime-renewal-serving.sh
   runtime-scheduler.sh
+  callback-cycle.sh
   runtime-zero-static-names.sh
   runtime-ttl-gc.sh
   multi-ca-grouping.sh

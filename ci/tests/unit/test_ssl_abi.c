@@ -9,10 +9,23 @@
 #include <ngx_http.h>
 #include <ngx_http_ssl_module.h>
 
+#include "ngx_autocert_serve.h"
+
 ngx_module_t ngx_http_ssl_module;
 static unsigned errors;
 static unsigned checks;
 static unsigned failures;
+static unsigned cycle_begins;
+static ngx_int_t cycle_begin_rc = NGX_OK;
+
+/* The slice links without the serving translation unit. */
+ngx_int_t
+ngx_autocert_cert_cb_cycle_begin(ngx_conf_t *cf)
+{
+    (void) cf;
+    cycle_begins++;
+    return cycle_begin_rc;
+}
 
 void
 ngx_conf_log_error(ngx_uint_t level, ngx_conf_t *cf, ngx_err_t err,
@@ -53,13 +66,18 @@ check(const char *label, ngx_int_t expected)
 {
     ngx_conf_t cf;
     ngx_int_t rc;
+    unsigned expected_errors;
 
     memset(&cf, 0, sizeof(cf));
     errors = 0;
+    cycle_begins = 0;
+    expected_errors = expected == NGX_ERROR && cycle_begin_rc == NGX_OK;
     rc = ngx_http_autocert_preconfig(&cf);
-    if (rc != expected || errors != (unsigned) (expected == NGX_ERROR)) {
-        fprintf(stderr, "FAIL %s: rc=%ld errors=%u (expected %ld)\n",
-                label, (long) rc, errors, (long) expected);
+    if (rc != expected || errors != expected_errors || cycle_begins != 1) {
+        fprintf(stderr, "FAIL %s: rc=%ld errors=%u cycle_begins=%u "
+                "(expected rc=%ld errors=%u one cycle begin)\n",
+                label, (long) rc, errors, cycle_begins, (long) expected,
+                expected_errors);
         failures++;
     } else {
         printf("PASS %s\n", label);
@@ -74,6 +92,9 @@ main(void)
 
     memcpy(saved, commands, sizeof(commands));
     ngx_http_ssl_module.commands = commands;
+    cycle_begin_rc = NGX_ERROR;
+    check("cycle begin failure", NGX_ERROR);
+    cycle_begin_rc = NGX_OK;
     check("matched layout", NGX_OK);
     commands[0].offset += 32;
     commands[1].offset += 32;
