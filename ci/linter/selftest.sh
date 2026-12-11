@@ -50,6 +50,48 @@ case_() {
     fi
 }
 
+# Exercise the real shell wrapper with a Git producer that can fail after output.
+discoveryroot="$(mktemp -d)" || exit 2
+mkdir -p "$discoveryroot/bin" "$discoveryroot/repo/ci/linter"
+cp ci/linter/lib.sh "$discoveryroot/repo/ci/linter/lib.sh"
+env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$discoveryroot/repo" init -q
+printf '#!/bin/sh\n' > "$discoveryroot/repo/space name.sh"
+env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$discoveryroot/repo" add 'space name.sh'
+realgit="$(command -v git)"
+cat > "$discoveryroot/bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ ${1:-} == ls-files || ${1:-} == diff ]] && [[ ${DISCOVERY_FAIL:-} != '' ]]; then
+    [[ $DISCOVERY_FAIL != partial ]] || printf '%s\n' 'space name.sh'
+    exit 1
+fi
+exec "$REAL_GIT" "$@"
+EOF
+cat > "$discoveryroot/bin/shellcheck" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$DISCOVERY_ARGS"
+EOF
+chmod +x "$discoveryroot/bin/git" "$discoveryroot/bin/shellcheck"
+discovery_case() {
+    local want="$1" desc="$2" mode="$3" fail="$4"; shift 4
+    rm -f "$discoveryroot/args"
+    case_ "$want" "$desc" env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR PATH="$discoveryroot/bin:$PATH" REAL_GIT="$realgit" \
+        DISCOVERY_ARGS="$discoveryroot/args" DISCOVERY_FAIL="$fail" LINT_MODE="$mode" \
+        bash -c 'cd "$1" && shift && bash "$@"' _ "$discoveryroot/repo" "$ROOT/ci/linter/lint-sh.sh" "$@"
+    if [[ $want == 2 || $desc == *empty* ]]; then
+        [[ ! -e "$discoveryroot/args" ]] || { echo "FAIL $desc: checker ran" >&2; rc=1; }
+    else
+        grep -Fxq 'space name.sh' "$discoveryroot/args" || { echo "FAIL $desc: selected path missing" >&2; rc=1; }
+    fi
+}
+discovery_case 2 'discovery zero error' all zero
+discovery_case 2 'discovery partial error' all partial
+discovery_case 2 'staged discovery partial error' staged partial
+discovery_case 0 'discovery ordinary' all ''
+discovery_case 0 'discovery staged' staged ''
+discovery_case 0 'discovery explicit' all '' 'space name.sh'
+discovery_case 0 'discovery empty' all '' absent.txt
+rm -rf "$discoveryroot"
+
 case_ 0 "tracked hook and CI use the same selector" \
     bash ci/linter/test-hook-parity.sh
 

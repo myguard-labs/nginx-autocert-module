@@ -54,7 +54,7 @@
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
 
-mapfile -t FILES < <(lint_files '\.py$' "$@")
+lint_collect '\.py$' "$@" || exit 2
 [ "${#FILES[@]}" -gt 0 ] || { echo "lint-python: no Python files to check"; exit 0; }
 
 echo "lint-python: ${#FILES[@]} file(s)"
