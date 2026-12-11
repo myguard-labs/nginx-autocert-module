@@ -50,7 +50,7 @@
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
 
-mapfile -t FILES < <(lint_files '\.ya?ml$' "$@")
+lint_collect '\.ya?ml$' "$@" || exit 2
 [ "${#FILES[@]}" -gt 0 ] || { echo "lint-yaml: no YAML files to check"; exit 0; }
 
 echo "lint-yaml: ${#FILES[@]} file(s)"

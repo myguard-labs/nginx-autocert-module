@@ -45,6 +45,18 @@ lint_files() {
     printf '%s\n' "$list" \
         | grep -Ev "$LINT_EXCLUDE_RE" \
         | grep -E "$match_re" \
-        | while read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done \
+        | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done \
         || true
+}
+
+# Collect only after the producer succeeds, so partial output is never accepted.
+lint_collect() {
+    local list
+    list="$(lint_files "$@")" || return 2
+    FILES=()
+    if [ -n "$list" ]; then
+        # FILES is consumed by the sourcing wrapper.
+        # shellcheck disable=SC2034
+        mapfile -t FILES <<< "$list"
+    fi
 }
