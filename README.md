@@ -500,6 +500,11 @@ On disk an IPv6 address is stored under a normalized, filesystem-safe segment
 (`2001:db8::10` → `_ip6_2001-0db8-0000-0000-0000-0000-0000-0010`); IPv4 is
 stored verbatim.
 
+For a direct TCP TLS connection without SNI, autocert looks up the connection's
+local IP in the default server for that address and port. Set `autocert on` and
+list the IP in that server's `server_name`. The listener uses its fallback
+certificate while a matching managed certificate is unavailable.
+
 ---
 
 ## Store layout

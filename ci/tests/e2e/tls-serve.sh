@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# M7 per-SNI certificate serving test (no network / no docker).
+# M7 certificate serving test (loopback only).
 #
 # A `listen ssl; autocert on;` server with NO ssl_certificate must:
 #   1. start (autocert seeds a bootstrap SSL_CTX so the listener comes up),
@@ -8,6 +8,7 @@
 #      yet on disk for the requested SNI,
 #   3. serve the real <store>/<sni>/fullchain.pem once it exists, picked by SNI,
 #   4. hot-reload a renewed cert (changed mtime) with NO config reload.
+#   5. select a local IP leaf for no-SNI clients of the owning default server.
 #
 # Real issuance against Pebble is covered by order-authz.sh; this test exercises
 # the serve path in isolation by dropping certs into the store directly.
@@ -30,38 +31,74 @@ bash "$(dirname "${BASH_SOURCE[0]}")/fallback-inheritance.sh"
 PREFIX="${PREFIX:-/tmp/ac-tls-serve}"
 PORT="${AC_TEST_PORT:-${AC_PORT_8443:-8443}}"
 DOMAIN="a.example.com"
+IP4=127.0.0.1
+IP6=::1
+# Configured spelling differs from the accepted socket's usual spelling.
+IP6_NAME=0:0:0:0:0:0:0:1
+IP6_SEGMENT=_ip6_0000-0000-0000-0000-0000-0000-0000-0001
+OTHER_VHOST_IP=127.0.0.2
+DISABLED_IP=127.0.0.3
+UNKNOWN_IP=127.0.0.4
+EXPLICIT_IP=127.0.0.5
+FALLBACK=fallback.example.com
+pid=
 
-cleanup() {
-    "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s stop 2>/dev/null || true
+stop_server() {
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" || true
+        pid=
+    fi
 }
-trap cleanup EXIT
+trap stop_server EXIT
 
-rm -rf "$PREFIX"
+rm -rf -- "${PREFIX:?}"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store/$DOMAIN"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
 chmod 0700 "$PREFIX/store"
 
-# A real (self-signed) leaf for the domain, in the SECURE store layout.
+# Self-signed DNS or IP leaf in the secure store layout.
 gen_cert() {
-    # $1 = subject CN / SAN domain ; writes fullchain.pem + privkey.pem
+    local name="$1" san="${2:-DNS:$1}" dir="$PREFIX/store/${3:-$1}"
+    mkdir -p "$dir"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-        -keyout "$PREFIX/store/$1/privkey.pem" \
-        -out    "$PREFIX/store/$1/fullchain.pem" \
-        -days 2 -subj "/CN=$1" -addext "subjectAltName=DNS:$1" >/dev/null 2>&1
-    chmod 600 "$PREFIX/store/$1/privkey.pem"
+        -keyout "$dir/privkey.pem" -out "$dir/fullchain.pem" \
+        -days 2 -subj "/CN=$name" -addext "subjectAltName=$san" >/dev/null 2>&1
+    chmod 600 "$dir/privkey.pem"
 }
 
+gen_cert "$FALLBACK"
 cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 error_log $PREFIX/logs/error.log notice;
 events {}
 http {
     autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:9/directory;
     server {
-        listen $PORT ssl;
-        server_name $DOMAIN;
+        listen 0.0.0.0:$PORT ssl default_server;
+        server_name $DOMAIN $IP4 $IP6_NAME $DISABLED_IP;
         autocert on;
+    }
+    server {
+        listen 0.0.0.0:$PORT ssl;
+        server_name $OTHER_VHOST_IP;
+        autocert on;
+    }
+    server {
+        listen $EXPLICIT_IP:$PORT ssl default_server;
+        server_name $EXPLICIT_IP;
+        autocert on;
+        ssl_certificate $PREFIX/store/$FALLBACK/fullchain.pem;
+        ssl_certificate_key $PREFIX/store/$FALLBACK/privkey.pem;
+    }
+    server {
+        listen $DISABLED_IP:$PORT ssl default_server;
+        server_name $FALLBACK;
+        autocert off;
+        ssl_certificate $PREFIX/store/$FALLBACK/fullchain.pem;
+        ssl_certificate_key $PREFIX/store/$FALLBACK/privkey.pem;
     }
 }
 EOF
@@ -77,7 +114,7 @@ expect_reject() {
     # nginx exit code doesn't mask a successful grep match.
     local out
     out="$("$SERVER_BIN" -t -p "$PREFIX" -c "$1" 2>&1 || true)"
-    if printf '%s\n' "$out" | grep -q "$2"; then
+    if grep -q "$2" <<< "$out"; then
         echo "✓ rejected: $2"
     else
         echo "::error::config not rejected as expected ($2)"
@@ -102,7 +139,7 @@ EOF
 echo "== reject: variable ssl_certificate + autocert on =="
 expect_reject "$PREFIX/conf/neg-var-cert.conf" 'variable .*ssl_certificate'
 
-# helper: subject CN served for a given SNI ("" = no SNI)
+# Read an attribute of the peer leaf (empty SNI means no SNI).
 #
 # s_client's exit code is unreliable here: with an empty request body the server
 # may close the connection without a TLS close_notify, so s_client reports
@@ -111,26 +148,39 @@ expect_reject "$PREFIX/conf/neg-var-cert.conf" 'variable .*ssl_certificate'
 # nonzero exit would abort the script mid-test. We only care about the served
 # leaf, so capture s_client's output tolerantly (|| true) and let the downstream
 # `openssl x509` decide success by whether it parsed a certificate.
+peer_cert() {
+    local endpoint="$1" sni="$2" out
+    local sni_arg=(-noservername)
+    shift 2
+    [ -z "$sni" ] || sni_arg=(-servername "$sni")
+    out=$(timeout 3 openssl s_client -connect "$endpoint" "${sni_arg[@]}" \
+              </dev/null 2>/dev/null || true)
+    printf '%s\n' "$out" | openssl x509 -noout "$@" 2>/dev/null
+}
 served_subject() {
-    local sni_arg=() out
-    [ -n "$1" ] && sni_arg=(-servername "$1")
-    out=$(echo | openssl s_client -connect "127.0.0.1:$PORT" "${sni_arg[@]}" \
-              2>/dev/null || true)
-    printf '%s\n' "$out" | openssl x509 -noout -subject 2>/dev/null || true
+    peer_cert "$IP4:$PORT" "$1" -subject
 }
 served_serial() {
-    local out
-    out=$(echo | openssl s_client -connect "127.0.0.1:$PORT" -servername "$1" \
-              2>/dev/null || true)
-    printf '%s\n' "$out" | openssl x509 -noout -serial 2>/dev/null || true
+    peer_cert "$IP4:$PORT" "$1" -serial
+}
+start_server() {
+    "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" \
+        -g 'daemon off;' >"$PREFIX/logs/start.out" 2>&1 &
+    pid=$!
+    for _ in $(seq 1 30); do
+        if served_subject "" >/dev/null; then
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    cat "$PREFIX/logs/start.out" "$PREFIX/logs/error.log" >&2
+    echo "::error::TLS listener did not become ready" >&2
+    return 1
 }
 
 echo "== start (no cert on disk yet) =="
-"$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
-for _ in $(seq 1 30); do
-    echo | openssl s_client -connect "127.0.0.1:$PORT" 2>/dev/null | grep -q CONNECTED && break
-    sleep 0.2
-done
+start_server
 
 echo "== bootstrap cert before issuance (expect CN=localhost) =="
 boot=$(served_subject "$DOMAIN")
@@ -149,12 +199,13 @@ case "$sub" in
     *) echo "::error::expected CN=$DOMAIN, got '$sub'"; exit 1;;
 esac
 
-echo "== no-SNI handshake still serves bootstrap (no store lookup) =="
+echo "== no-SNI handshake keeps bootstrap before the IP leaf exists =="
 nosni=$(served_subject "")
 case "$nosni" in
     *CN*=*localhost) echo "✓ no-SNI keeps bootstrap cert ($nosni)";;
     *) echo "::error::no-SNI expected CN=localhost, got '$nosni'"; exit 1;;
 esac
+bootstrap_fp=$(peer_cert "$IP4:$PORT" "" -sha256 -fingerprint)
 
 echo "== hot-reload on mtime change (no config reload) =="
 before=$(served_serial "$DOMAIN")
@@ -243,3 +294,95 @@ else
 fi
 
 echo "✓ M7 per-SNI certificate serving verified"
+
+fingerprint() {
+    openssl x509 -in "$PREFIX/store/$1/fullchain.pem" -noout -sha256 -fingerprint
+}
+expect_peer() {
+    local label="$1" endpoint="$2" sni="$3" expected="$4" got
+    got=$(peer_cert "$endpoint" "$sni" -sha256 -fingerprint) || {
+        echo "::error::$label: no TLS leaf received"
+        return 1
+    }
+    if [ "$got" != "$expected" ]; then
+        echo "::error::$label: expected $expected, got $got"
+        return 1
+    fi
+    echo "PASS $label ($got)"
+}
+
+for ip in "$IP4" "$OTHER_VHOST_IP" "$DISABLED_IP" "$UNKNOWN_IP"; do
+    gen_cert "$ip" "IP:$ip"
+done
+gen_cert "$IP6" "IP:$IP6" "$IP6_SEGMENT"
+ip4_fp=$(fingerprint "$IP4")
+ip6_fp=$(fingerprint "$IP6_SEGMENT")
+
+expect_peer 'native IPv4 without SNI' "$IP4:$PORT" "" "$ip4_fp"
+expect_peer 'unconfigured address uses bootstrap' "$UNKNOWN_IP:$PORT" "" "$bootstrap_fp"
+expect_peer 'non-default IP vhost keeps listener bootstrap' "$OTHER_VHOST_IP:$PORT" "" "$bootstrap_fp"
+expect_peer 'disabled address-specific default keeps its certificate' \
+    "$DISABLED_IP:$PORT" "" "$(fingerprint "$FALLBACK")"
+
+[ ! -e "$PREFIX/store/$EXPLICIT_IP/fullchain.pem" ] || {
+    echo "::error::explicit fallback test unexpectedly has a managed IP leaf"; exit 1; }
+expect_peer 'enabled IP default without managed leaf keeps explicit certificate' \
+    "$EXPLICIT_IP:$PORT" "" "$(fingerprint "$FALLBACK")"
+
+# Start IPv6 only after all IPv4 and SNI checks have run. Failure is fatal.
+stop_server
+cat > "$PREFIX/conf/nginx.conf" <<EOF
+load_module $HTTP_SO;
+error_log $PREFIX/logs/error.log notice;
+events {}
+http {
+    autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:9/directory;
+    server {
+        listen [$IP6]:$PORT ssl default_server;
+        server_name $IP6_NAME;
+        autocert on;
+    }
+}
+EOF
+echo "== start native IPv6 listener (required) =="
+"$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" || {
+    echo "::error::native IPv6 listener configuration failed"; exit 1; }
+"$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" \
+    -g 'daemon off;' >"$PREFIX/logs/start.out" 2>&1 &
+pid=$!
+for _ in $(seq 1 30); do
+    if peer_cert "[$IP6]:$PORT" "" -subject >/dev/null; then
+        break
+    fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+done
+expect_peer 'native IPv6 without SNI' "[$IP6]:$PORT" "" "$ip6_fp" || {
+    cat "$PREFIX/logs/start.out" "$PREFIX/logs/error.log" >&2
+    echo "::error::native IPv6 listener failed" >&2
+    exit 1
+}
+
+# Restore the working DNS fixture for the second listener configuration.
+cp "$PREFIX/store/$DOMAIN/fullchain.pem.bak" "$PREFIX/store/$DOMAIN/fullchain.pem"
+cp "$PREFIX/store/$DOMAIN/privkey.pem.bak" "$PREFIX/store/$DOMAIN/privkey.pem"
+stop_server
+cat > "$PREFIX/conf/nginx.conf" <<EOF
+load_module $HTTP_SO;
+error_log $PREFIX/logs/error.log notice;
+events {}
+http {
+    autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:9/directory;
+    server {
+        listen [::]:$PORT ssl ipv6only=off default_server;
+        server_name $DOMAIN $IP4 $IP6_NAME;
+        autocert on;
+    }
+}
+EOF
+start_server
+expect_peer 'IPv4 on a dual-stack listener' "$IP4:$PORT" "" "$ip4_fp"
+expect_peer 'IPv6 on a dual-stack listener' "[$IP6]:$PORT" "" "$ip6_fp"
+expect_peer 'DNS SNI on an IP destination' "$IP4:$PORT" "$DOMAIN" "$(fingerprint "$DOMAIN")"
