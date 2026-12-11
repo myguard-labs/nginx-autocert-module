@@ -159,10 +159,8 @@ typedef struct {
 
 
 /*
- * SSL-connection ex_data slot: set to (void *) 1 by our ALPN callback when it
- * selects "acme-tls/1", read by the cert callback to switch to the challenge
- * cert. An explicit flag (rather than SSL_get0_alpn_selected) makes the cert
- * callback independent of OpenSSL's callback ordering. Allocated once.
+ * SSL-connection ex_data slot: record the acme-tls/1 offer at ClientHello so
+ * both the certificate and ALPN callbacks can use it in either order.
  */
 static int  ngx_autocert_alpn_conn_index = -1;
 
@@ -245,11 +243,58 @@ static int ngx_http_autocert_alpn_default(ngx_ssl_conn_t *ssl_conn,
 static int ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c,
     SSL *ssl_conn, ngx_autocert_serve_ctx_t *sctx, ngx_str_t *host);
 
+
+static int
+ngx_http_autocert_record_acme_alpn(SSL *ssl_conn, int *ad, void *arg)
+{
+    const unsigned char  *p;
+    size_t                len, i, n;
+    void                 *flag = NULL;
+
+    (void) arg;
+
+    /* OpenSSL asks for a certificate before selecting ALPN in TLS 1.2.
+     * Read the length-prefixed ALPN extension before either callback runs.
+     * Leave malformed extension handling to OpenSSL. */
+    if (SSL_client_hello_get0_ext(
+            ssl_conn, TLSEXT_TYPE_application_layer_protocol_negotiation,
+            &p, &len)
+        && len > 2 && ((size_t) p[0] << 8) + p[1] == len - 2)
+    {
+        for (i = 2; i < len; i += n + 1) {
+            n = p[i];
+            if (n == 0 || n > len - i - 1) {
+                flag = NULL;
+                break;
+            }
+            if (n == NGX_AUTOCERT_ACME_TLS_ALPN_LEN
+                && ngx_memcmp(&p[i + 1], NGX_AUTOCERT_ACME_TLS_ALPN, n) == 0)
+            {
+                flag = (void *) 1;
+            }
+        }
+    }
+
+    /* Avoid allocating ex_data for ordinary handshakes, but clear any flag
+     * left by a previous ClientHello on this connection. */
+    if (flag != SSL_get_ex_data(ssl_conn, ngx_autocert_alpn_conn_index)
+        && SSL_set_ex_data(ssl_conn, ngx_autocert_alpn_conn_index, flag) != 1)
+    {
+        *ad = SSL_AD_INTERNAL_ERROR;
+        return SSL_CLIENT_HELLO_ERROR;
+    }
+
+    return SSL_CLIENT_HELLO_SUCCESS;
+}
+
+
 #if (NGX_AUTOCERT_HAVE_EARLY_SNI)
 
 typedef struct {
     ngx_ssl_client_hello_arg  arg;
     ngx_ssl_servername_pt     next;
+    ngx_flag_t                alpn;
+    ngx_flag_t                pqc;
 } ngx_autocert_client_hello_arg_t;
 
 
@@ -289,8 +334,15 @@ ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
     c = ngx_ssl_get_connection(ssl_conn);
     cb = SSL_CTX_get_ex_data(c->ssl->session_ctx,
                              ngx_ssl_client_hello_arg_index);
+    if (cb->alpn
+        && ngx_http_autocert_record_acme_alpn(ssl_conn, ad, NULL)
+           != SSL_CLIENT_HELLO_SUCCESS)
+    {
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+
     rc = cb->next(ssl_conn, ad, host);
-    if (rc != SSL_TLSEXT_ERR_OK) {
+    if (rc != SSL_TLSEXT_ERR_OK || !cb->pqc) {
         return rc;
     }
 
@@ -330,7 +382,8 @@ ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
 
 
 static ngx_int_t
-ngx_http_autocert_chain_client_hello(ngx_conf_t *cf, SSL_CTX *ctx)
+ngx_http_autocert_chain_client_hello(ngx_conf_t *cf, SSL_CTX *ctx,
+    ngx_flag_t alpn, ngx_flag_t pqc)
 {
     ngx_ssl_client_hello_arg         *original;
     ngx_autocert_client_hello_arg_t  *cb;
@@ -354,6 +407,8 @@ ngx_http_autocert_chain_client_hello(ngx_conf_t *cf, SSL_CTX *ctx)
     }
     cb->arg.servername = ngx_http_autocert_client_hello;
     cb->next = original->servername;
+    cb->alpn = alpn;
+    cb->pqc = pqc;
 
     if (SSL_CTX_set_ex_data(ctx, ngx_ssl_client_hello_arg_index, &cb->arg) != 1)
     {
@@ -378,6 +433,9 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     ngx_http_autocert_srv_conf_t  *ascf;
     ngx_http_ssl_srv_conf_t       *sscf;
     ngx_autocert_serve_ctx_t      *sctx;
+#if (NGX_AUTOCERT_HAVE_EARLY_SNI)
+    ngx_flag_t                     pqc;
+#endif
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
 
@@ -448,9 +506,8 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
                    sctx->alpn_zone != NULL);
 
     /*
-     * Allocate the per-connection ex_data slot the ALPN callback uses to flag
-     * an acme-tls/1 handshake for the cert callback. Once per process; -1 means
-     * "not yet allocated". Only needed when the tls-alpn-01 path is active.
+     * Allocate the per-connection ClientHello flag once per process, only
+     * when the tls-alpn-01 path is active.
      */
     if (sctx->alpn_zone != NULL && ngx_autocert_alpn_conn_index == -1) {
         ngx_autocert_alpn_conn_index =
@@ -470,20 +527,31 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
         ascf = cscf->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
         sscf = cscf->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
 
+        /* ClientHello runs on the initial context, which may be an unmanaged
+         * listener default for a managed SNI vhost. */
+        if (sscf->ssl.ctx != NULL) {
 #if (NGX_AUTOCERT_HAVE_EARLY_SNI)
-        /* Any unrestricted context may start a connection routed to an
-         * opted-in vhost, including an unmanaged default. The native
-         * dispatcher uses the original listener context, so leave it
-         * unwrapped when its merged config sets an operator group policy. */
-        if (amcf->pqc_groups && sscf->ssl.ctx != NULL
-            && !ngx_http_autocert_pqc_operator_groups(&sscf->ecdh_curve,
-                                                      sscf->conf_commands)
-            && ngx_http_autocert_chain_client_hello(cf, sscf->ssl.ctx)
-               != NGX_OK)
-        {
-            return NGX_ERROR;
-        }
+            /* Keep operator group policy on the initial listener, even when
+             * wrapping it for ALPN. */
+            pqc = amcf->pqc_groups
+                  && !ngx_http_autocert_pqc_operator_groups(
+                          &sscf->ecdh_curve, sscf->conf_commands);
+            if ((sctx->alpn_zone != NULL || pqc)
+                && ngx_http_autocert_chain_client_hello(cf, sscf->ssl.ctx,
+                                                        sctx->alpn_zone != NULL,
+                                                        pqc)
+                   != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+#else
+            if (sctx->alpn_zone != NULL) {
+                SSL_CTX_set_client_hello_cb(sscf->ssl.ctx,
+                                            ngx_http_autocert_record_acme_alpn,
+                                            NULL);
+            }
 #endif
+        }
 
         if (ascf->enable != 1) {
             /*
@@ -943,7 +1011,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                    servername ? servername : (const char *) "");
 
     /*
-     * M10b tls-alpn-01: our ALPN callback flagged this handshake as the CA's
+     * M10b tls-alpn-01: the ClientHello flagged this handshake as the CA's
      * "acme-tls/1" validation connection. Serve the challenge certificate for
      * the SNI instead of the real/bootstrap one. acme-tls/1 mandates SNI; a
      * missing or unknown name leaves nothing valid to present, so fail the
@@ -1698,48 +1766,29 @@ done:
 
 /*
  * ALPN selection callback (M10b). Installed on autocert-enabled SSL_CTXs in
- * place of nginx's. If the client offers "acme-tls/1" — which only an ACME CA's
- * tls-alpn-01 validation client does (RFC 8737) — select it and flag the
- * connection so the cert callback serves the challenge cert. Otherwise delegate
- * to a vendored copy of nginx's normal h2/http negotiation.
+ * place of nginx's. Use the same ClientHello decision as the cert callback.
+ * Otherwise delegate to a vendored copy of nginx's normal h2/http negotiation.
  */
 static int
 ngx_http_autocert_alpn_select(ngx_ssl_conn_t *ssl_conn,
     const unsigned char **out, unsigned char *outlen, const unsigned char *in,
     unsigned int inlen, void *arg)
 {
-    ngx_connection_t          *c;
-    unsigned int               i;
+    ngx_connection_t  *c;
 
     (void) arg;
 
-    /* Walk the length-prefixed protocol list looking for "acme-tls/1". */
-    for (i = 0; i < inlen; i += 1 + in[i]) {
-        if (in[i] == NGX_AUTOCERT_ACME_TLS_ALPN_LEN
-            && i + 1 + NGX_AUTOCERT_ACME_TLS_ALPN_LEN <= inlen
-            && ngx_memcmp(&in[i + 1], NGX_AUTOCERT_ACME_TLS_ALPN,
-                          NGX_AUTOCERT_ACME_TLS_ALPN_LEN) == 0)
-        {
-            *out = (const unsigned char *) NGX_AUTOCERT_ACME_TLS_ALPN;
-            *outlen = NGX_AUTOCERT_ACME_TLS_ALPN_LEN;
+    if (SSL_get_ex_data(ssl_conn, ngx_autocert_alpn_conn_index) != NULL) {
+        *out = (const unsigned char *) NGX_AUTOCERT_ACME_TLS_ALPN;
+        *outlen = NGX_AUTOCERT_ACME_TLS_ALPN_LEN;
 
-            c = ngx_ssl_get_connection(ssl_conn);
-            if (c != NULL) {
-                ngx_log_error(NGX_LOG_INFO, c->log, 0,
-                              "autocert: tls-alpn-01 validation handshake");
-            }
-
-            if (ngx_autocert_alpn_conn_index != -1) {
-                if (SSL_set_ex_data(ssl_conn,
-                                    ngx_autocert_alpn_conn_index,
-                                    (void *) 1) != 1)
-                {
-                    return SSL_TLSEXT_ERR_ALERT_FATAL;
-                }
-            }
-
-            return SSL_TLSEXT_ERR_OK;
+        c = ngx_ssl_get_connection(ssl_conn);
+        if (c != NULL) {
+            ngx_log_error(NGX_LOG_INFO, c->log, 0,
+                          "autocert: tls-alpn-01 validation handshake");
         }
+
+        return SSL_TLSEXT_ERR_OK;
     }
 
     return ngx_http_autocert_alpn_default(ssl_conn, out, outlen, in, inlen);
