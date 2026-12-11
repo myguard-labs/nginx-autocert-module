@@ -34,6 +34,15 @@
 #endif
 
 
+/* ALPN must preserve Angie's native ClientHello dispatcher from 1.11.
+ * The separate early SNI gate still controls per-vhost PQC group policy. */
+#if (NGX_AUTOCERT_HAVE_EARLY_SNI)                                            \
+    || (defined(SSL_CLIENT_HELLO_SUCCESS) && defined(angie_version)          \
+        && angie_version >= 1011000)
+#define NGX_AUTOCERT_HAVE_NATIVE_CLIENT_HELLO  1
+#endif
+
+
 /*
  * The RFC 8737 application protocol the ACME validation client negotiates. We
  * select it (in the ALPN callback) and detect it (in the cert callback) to
@@ -288,7 +297,7 @@ ngx_http_autocert_record_acme_alpn(SSL *ssl_conn, int *ad, void *arg)
 }
 
 
-#if (NGX_AUTOCERT_HAVE_EARLY_SNI)
+#if (NGX_AUTOCERT_HAVE_NATIVE_CLIENT_HELLO)
 
 typedef struct {
     ngx_ssl_client_hello_arg  arg;
@@ -297,6 +306,8 @@ typedef struct {
     ngx_flag_t                pqc;
 } ngx_autocert_client_hello_arg_t;
 
+
+#if (NGX_AUTOCERT_HAVE_EARLY_SNI)
 
 static ngx_flag_t
 ngx_http_autocert_offers_tls13(SSL *ssl_conn)
@@ -320,16 +331,20 @@ ngx_http_autocert_offers_tls13(SSL *ssl_conn)
     return 0;
 }
 
+#endif
+
 
 static int
 ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
 {
     ngx_connection_t                 *c;
+    ngx_autocert_client_hello_arg_t   *cb;
+#if (NGX_AUTOCERT_HAVE_EARLY_SNI)
     ngx_http_connection_t            *hc;
     ngx_http_autocert_srv_conf_t      *ascf;
-    ngx_autocert_client_hello_arg_t   *cb;
     long                              min_version, max_version;
     int                               rc;
+#endif
 
     c = ngx_ssl_get_connection(ssl_conn);
     cb = SSL_CTX_get_ex_data(c->ssl->session_ctx,
@@ -341,6 +356,7 @@ ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
         return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
 
+#if (NGX_AUTOCERT_HAVE_EARLY_SNI)
     rc = cb->next(ssl_conn, ad, host);
     if (rc != SSL_TLSEXT_ERR_OK || !cb->pqc) {
         return rc;
@@ -378,6 +394,9 @@ ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
     }
 
     return rc;
+#else
+    return cb->next(ssl_conn, ad, host);
+#endif
 }
 
 
@@ -433,7 +452,7 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     ngx_http_autocert_srv_conf_t  *ascf;
     ngx_http_ssl_srv_conf_t       *sscf;
     ngx_autocert_serve_ctx_t      *sctx;
-#if (NGX_AUTOCERT_HAVE_EARLY_SNI)
+#if (NGX_AUTOCERT_HAVE_NATIVE_CLIENT_HELLO)
     ngx_flag_t                     pqc;
 #endif
 
@@ -530,12 +549,16 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
         /* ClientHello runs on the initial context, which may be an unmanaged
          * listener default for a managed SNI vhost. */
         if (sscf->ssl.ctx != NULL) {
+#if (NGX_AUTOCERT_HAVE_NATIVE_CLIENT_HELLO)
 #if (NGX_AUTOCERT_HAVE_EARLY_SNI)
             /* Keep operator group policy on the initial listener, even when
              * wrapping it for ALPN. */
             pqc = amcf->pqc_groups
                   && !ngx_http_autocert_pqc_operator_groups(
                           &sscf->ecdh_curve, sscf->conf_commands);
+#else
+            pqc = 0;
+#endif
             if ((sctx->alpn_zone != NULL || pqc)
                 && ngx_http_autocert_chain_client_hello(cf, sscf->ssl.ctx,
                                                         sctx->alpn_zone != NULL,

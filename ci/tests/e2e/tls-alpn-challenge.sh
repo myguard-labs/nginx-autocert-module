@@ -69,8 +69,9 @@ for name in "$DEFAULT_DOMAIN" "$DOMAIN"; do
 done
 
 start_server() {
-    local challenge_config=${1:-}
+    local challenge_config=${1:-} default_protocols=${2:-TLSv1.2 TLSv1.3}
 
+    : > "$PREFIX/logs/error.log"
     cat > "$CONF" <<EOF
 load_module $HTTP_SO;
 pid $PID;
@@ -85,6 +86,7 @@ http {
     server {
         listen 127.0.0.1:$PORT ssl default_server;
         server_name $DEFAULT_DOMAIN;
+        ssl_protocols $default_protocols;
         ssl_certificate $PREFIX/$DEFAULT_DOMAIN.pem;
         ssl_certificate_key $PREFIX/$DEFAULT_DOMAIN.key;
     }
@@ -159,16 +161,25 @@ ordinary_cert() {
     echo "TLSv${version/_/.} $name verified http/1.1 and the ordinary certificate"
 }
 
-start_server "autocert_challenge tls-alpn-01;
-    autocert_test_alpn $DOMAIN $KEYAUTH;"
+wait_for_seed() {
+    for _ in $(seq 1 50); do
+        if grep -Fq "seeded test tls-alpn-01 cert" "$PREFIX/logs/error.log"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    if grep -Fq "seeded test tls-alpn-01 cert" "$PREFIX/logs/error.log"; then
+        return 0
+    fi
+    echo "::error::helper did not seed the challenge cert" >&2
+    cat "$PREFIX/logs/error.log" >&2
+    return 1
+}
 
-# Wait for the helper to seed the challenge cert into the shared store.
-for _ in $(seq 1 50); do
-    grep -q "seeded test tls-alpn-01 cert" "$PREFIX/logs/error.log" && break
-    sleep 0.1
-done
-grep -q "seeded test tls-alpn-01 cert" "$PREFIX/logs/error.log" \
-    || { echo "::error::helper did not seed the challenge cert"; cat "$PREFIX/logs/error.log"; exit 1; }
+alpn_config="autocert_challenge tls-alpn-01;
+    autocert_test_alpn $DOMAIN $KEYAUTH;"
+start_server "$alpn_config"
+wait_for_seed
 
 # Collect both protocol outcomes even when one is red on the base build.
 status=0
@@ -192,6 +203,28 @@ for version in 1_2 1_3; do
         echo "TLSv${version/_/.} rejected acme-tls/1 without tls-alpn-01 config"
     fi
 done
+
+# Angie 1.11 introduced native SNI routing before protocol selection. With
+# mixed policies the TLS 1.2 vhost must remain reachable when ALPN is enabled,
+# without allowing TLS 1.2 on the TLS 1.3-only default.
+server_version=$("$SERVER_BIN" -v 2>&1)
+if [[ $server_version =~ Angie/([0-9]+)\.([0-9]+)\. ]] \
+    && (( 10#${BASH_REMATCH[1]} > 1 || 10#${BASH_REMATCH[2]} >= 11 )); then
+    echo "Checking native SNI routing with a TLS 1.3-only default"
+    stop_server
+    start_server "$alpn_config" TLSv1.3
+    wait_for_seed
+    ordinary_cert "$DOMAIN" 1_2 || status=1
+    challenge_cert "$DOMAIN" 1_2 || status=1
+    ordinary_cert "$DEFAULT_DOMAIN" 1_3 || status=1
+    if reply=$(handshake "$DEFAULT_DOMAIN" 1_2 http/1.1 2>&1) \
+        || ! grep -Fqi 'alert protocol version' <<< "$reply"; then
+        echo "::error::TLS 1.3-only default did not reject TLS 1.2" >&2
+        status=1
+    else
+        echo "TLS 1.3-only default rejected TLS 1.2"
+    fi
+fi
 
 [ "$status" -eq 0 ]
 echo "ALL TLS-ALPN-01 SERVE-PATH CHECKS PASSED"
