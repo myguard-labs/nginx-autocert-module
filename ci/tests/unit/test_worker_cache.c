@@ -92,6 +92,14 @@ cache_close(int fd)
     return rc;
 }
 
+/* This fixture supplies SNI on every connection; local-IP lookup is unexpected. */
+ngx_int_t
+ngx_connection_local_sockaddr(ngx_connection_t *c, ngx_str_t *s, ngx_uint_t port)
+{
+    (void) c; (void) s; (void) port;
+    abort();
+}
+
 void ngx_debug_point(void) { abort(); }
 void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...)
@@ -135,6 +143,7 @@ static EVP_PKEY *leaf_key;
 static X509 *leaf;
 static SSL_CTX *ssl_ctx;
 static ngx_autocert_serve_ctx_t ctx;
+static ngx_autocert_serve_vhost_t vhost = { .serve = &ctx };
 static char root[] = "/tmp/ac-worker-cache-XXXXXX";
 
 static ngx_str_t
@@ -184,7 +193,7 @@ serve(const char *host, int installed)
     ngx_memzero(&connection, sizeof(connection));
     connection.log = &connection_log;
     CHECK(SSL_set_ex_data(ssl, ngx_ssl_connection_index, &connection) == 1);
-    CHECK(ngx_http_autocert_cert_cb(ssl, &ctx) == 1);
+    CHECK(ngx_http_autocert_cert_cb(ssl, &vhost) == 1);
     CHECK((SSL_get_certificate(ssl) != NULL) == installed);
     CHECK(SSL_set_ex_data(ssl, ngx_ssl_connection_index, NULL) == 1);
     return ssl;
