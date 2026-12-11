@@ -167,6 +167,21 @@ typedef struct {
 } ngx_autocert_serve_ctx_t;
 
 
+typedef struct {
+    ngx_str_node_t  node;
+    ngx_str_t       name;
+    u_char          address[sizeof(struct in6_addr)];
+} ngx_autocert_serve_ip_t;
+
+
+typedef struct {
+    ngx_autocert_serve_ctx_t   *serve;
+    ngx_http_core_srv_conf_t   *owner;
+    ngx_rbtree_t                ips;
+    ngx_rbtree_node_t           sentinel;
+} ngx_autocert_serve_vhost_t;
+
+
 /*
  * SSL-connection ex_data slot: record the acme-tls/1 offer at ClientHello so
  * both the certificate and ALPN callbacks can use it in either order.
@@ -442,6 +457,76 @@ ngx_http_autocert_chain_client_hello(ngx_conf_t *cf, SSL_CTX *ctx,
 #endif
 
 
+/*
+ * Index only the IP literals declared on this vhost. The binary key matches
+ * equivalent IPv6 spellings, and the original name follows the existing
+ * configured-name, store layout and certificate identity checks.
+ */
+static ngx_autocert_serve_vhost_t *
+ngx_http_autocert_serve_vhost(ngx_conf_t *cf, ngx_http_core_srv_conf_t *cscf,
+    ngx_autocert_serve_vhost_t *shared)
+{
+    ngx_int_t                   family;
+    ngx_uint_t                  i;
+    ngx_str_t                  *name, address;
+    in_addr_t                   v4;
+    struct in6_addr             v6;
+    ngx_http_server_name_t     *names;
+    ngx_autocert_serve_ip_t     *ip;
+    ngx_autocert_serve_vhost_t  *vhost;
+
+    vhost = shared;
+    names = cscf->server_names.elts;
+
+    for (i = 0; i < cscf->server_names.nelts; i++) {
+#if (NGX_PCRE)
+        if (names[i].regex != NULL) {
+            continue;
+        }
+#endif
+        name = &names[i].name;
+        family = ngx_autocert_str_is_ip(name, &v6);
+        if (family == 0) {
+            continue;
+        }
+
+        if (family == AF_INET) {
+            v4 = ngx_inet_addr(name->data, name->len);
+            address.data = (u_char *) &v4;
+            address.len = sizeof(v4);
+        } else {
+            address.data = v6.s6_addr;
+            address.len = sizeof(v6.s6_addr);
+        }
+
+        if (vhost == shared) {
+            vhost = ngx_palloc(cf->pool, sizeof(ngx_autocert_serve_vhost_t));
+            if (vhost == NULL) {
+                return NULL;
+            }
+            vhost->serve = shared->serve;
+            vhost->owner = cscf;
+            ngx_rbtree_init(&vhost->ips, &vhost->sentinel,
+                            ngx_str_rbtree_insert_value);
+        }
+
+        ip = ngx_palloc(cf->pool, sizeof(ngx_autocert_serve_ip_t));
+        if (ip == NULL) {
+            return NULL;
+        }
+
+        ip->name = *name;
+        ip->node.str.data = ip->address;
+        ip->node.str.len = address.len;
+        ngx_memcpy(ip->address, address.data, address.len);
+        ip->node.node.key = ngx_crc32_short(ip->address, address.len);
+        ngx_rbtree_insert(&vhost->ips, &ip->node.node);
+    }
+
+    return vhost;
+}
+
+
 ngx_int_t
 ngx_http_autocert_serve_init(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf)
@@ -452,6 +537,7 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     ngx_http_autocert_srv_conf_t  *ascf;
     ngx_http_ssl_srv_conf_t       *sscf;
     ngx_autocert_serve_ctx_t      *sctx;
+    ngx_autocert_serve_vhost_t    *shared, *vhost;
 #if (NGX_AUTOCERT_HAVE_NATIVE_CLIENT_HELLO)
     ngx_flag_t                     pqc;
 #endif
@@ -470,6 +556,12 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     sctx->requests_zone =
         amcf->requests_zone; /* A4: NULL unless autolabel wired */
     sctx->load_limit = amcf->handshake_load_limit;
+
+    shared = ngx_pcalloc(cf->pool, sizeof(ngx_autocert_serve_vhost_t));
+    if (shared == NULL) {
+        return NGX_ERROR;
+    }
+    shared->serve = sctx;
 
     /*
      * Build the enabled-slot mask from the configured key_type list so serving
@@ -630,7 +722,7 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
          * No real cert configured (empty certificates array, nothing on the
          * ctx): seed a self-signed bootstrap cert so the handshake completes
          * before the first issuance. A server with a real ssl_certificate keeps
-         * it as the fallback; we only override per-SNI.
+         * it as the fallback for connections without an available managed leaf.
          */
         if (sscf->certificates != NULL
             && sscf->certificates->nelts == 0
@@ -646,9 +738,12 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
                            &cscf->server_name);
         }
 
-        /* Install the per-SNI cert callback (overrides whatever is on the ctx).
-         */
-        SSL_CTX_set_cert_cb(sscf->ssl.ctx, ngx_http_autocert_cert_cb, sctx);
+        vhost = ngx_http_autocert_serve_vhost(cf, cscf, shared);
+        if (vhost == NULL) {
+            return NGX_ERROR;
+        }
+
+        SSL_CTX_set_cert_cb(sscf->ssl.ctx, ngx_http_autocert_cert_cb, vhost);
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, cf->log, 0,
                        "autocert: installed cert_cb for \"%V\"",
                        &cscf->server_name);
@@ -1009,10 +1104,77 @@ ngx_http_autocert_cert_cb_delegate(SSL *ssl_conn, ngx_connection_t *c)
 }
 
 
+static ngx_int_t
+ngx_http_autocert_local_ip(ngx_connection_t *c,
+    ngx_autocert_serve_vhost_t *vhost, ngx_str_t *host)
+{
+    ngx_str_t                 address;
+    struct sockaddr          *sa;
+    struct sockaddr_in       *sin;
+#if (NGX_HAVE_INET6)
+    struct in6_addr          *v6;
+#endif
+    ngx_str_node_t           *node;
+    ngx_http_connection_t    *hc;
+
+    if (vhost->owner == NULL || c->listening->type != SOCK_STREAM) {
+        return NGX_DECLINED;
+    }
+
+    /* Core chooses this default from the accepted socket's address and port.
+     * The cert callback must belong to that same server. */
+    hc = c->data;
+    if (hc == NULL || hc->addr_conf->default_server != vhost->owner
+        || hc->conf_ctx != vhost->owner->ctx
+        || ngx_connection_local_sockaddr(c, NULL, 0) != NGX_OK)
+    {
+        return NGX_DECLINED;
+    }
+
+    sa = c->local_sockaddr;
+    switch (sa->sa_family) {
+
+    case AF_INET:
+        sin = (struct sockaddr_in *) sa;
+        address.data = (u_char *) &sin->sin_addr.s_addr;
+        address.len = sizeof(sin->sin_addr.s_addr);
+        break;
+
+#if (NGX_HAVE_INET6)
+    case AF_INET6:
+        v6 = &((struct sockaddr_in6 *) sa)->sin6_addr;
+        address.data = v6->s6_addr;
+        address.len = sizeof(v6->s6_addr);
+
+        /* An IPv4 connection accepted on a dual-stack socket needs an
+         * IPv4 SAN. Keep the listener identity core selected above. */
+        if (IN6_IS_ADDR_V4MAPPED(v6)) {
+            address.len = sizeof(in_addr_t);
+            address.data += sizeof(v6->s6_addr) - address.len;
+        }
+        break;
+#endif
+
+    default:
+        return NGX_DECLINED;
+    }
+
+    node = ngx_str_rbtree_lookup(&vhost->ips, &address,
+                                ngx_crc32_short(address.data, address.len));
+    if (node == NULL) {
+        return NGX_DECLINED;
+    }
+
+    *host = ((ngx_autocert_serve_ip_t *) node)->name;
+    return NGX_OK;
+}
+
+
 static int
 ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 {
-    ngx_autocert_serve_ctx_t  *sctx = arg;
+    ngx_autocert_serve_vhost_t *vhost = arg;
+    ngx_autocert_serve_ctx_t   *sctx = vhost->serve;
     ngx_connection_t          *c;
     ngx_autocert_cert_t       *cert;
     ngx_str_t                  host, store;
@@ -1076,9 +1238,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      *
      * A consumer installs no cert_cb of its own (OpenSSL would replace ours),
      * so this call is the only way its per-container certs reach the handshake.
-     * It runs even when there is no SNI: that is our "keep the bootstrap cert"
-     * case, but a consumer may still legitimately decline it, and passing it
-     * through keeps the one entry point uniform.
+     * It also runs when there is no SNI, before looking for a local IP leaf.
      */
     switch (ngx_http_autocert_cert_cb_delegate(ssl_conn, c)) {
 
@@ -1093,22 +1253,25 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     }
 
     if (servername == NULL) {
-        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
-                       "autocert: no SNI, keeping bootstrap cert");
-        return 1;                         /* no SNI -> keep bootstrap cert */
-    }
+        if (sctx->names == NULL
+            || ngx_http_autocert_local_ip(c, vhost, &host) != NGX_OK)
+        {
+            return 1;                     /* keep listener fallback */
+        }
 
-    host.data = (u_char *) servername;
-    host.len = ngx_strlen(servername);
+    } else {
+        host.data = (u_char *) servername;
+        host.len = ngx_strlen(servername);
 
-    if (host.len == 0 || host.len > 255) {
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
-                       "autocert: SNI length %uz out of range, "
-                       "keeping bootstrap cert", host.len);
-        return 1;
+        if (host.len == 0 || host.len > 255) {
+            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
+                           "autocert: SNI length %uz out of range, "
+                           "keeping bootstrap cert", host.len);
+            return 1;
+        }
+        ngx_strlow(host_buf, host.data, host.len);
+        host.data = host_buf;
     }
-    ngx_strlow(host_buf, host.data, host.len);
-    host.data = host_buf;
 
     /*
      * Lazily create the per-worker cache pool on first handshake. Done here
@@ -1180,7 +1343,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     hash = ngx_crc32_short(host.data, host.len);
 
     /*
-     * Resolve the SNI to a store key. By default the key is the SNI itself.
+     * Resolve the selected identifier to a store key.
      *
      * Gate: only serve names this instance is configured to issue for. Bounds
      * the per-worker cache to the config-sized name set, so an SNI flood cannot
@@ -1198,7 +1361,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     store_hash = hash;
 
     /*
-     * By default the store key is the SNI verbatim — an identity map for a dns
+     * By default the store key is the name verbatim — an identity map for a dns
      * name. An IP identifier, however, is stored under its fs_segment form
      * (IPv6 -> "_ip6_..." since ':' is not a legal path segment), so an IP SNI
      * must be mapped the same way the driver mapped it at issuance or the store
@@ -1218,6 +1381,10 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
          !ngx_autocert_serve_name_match( sctx, &host, hash ) ) {
         ngx_int_t   matched = 0;
         u_char     *dot;
+
+        if (servername == NULL) {
+            return 1;                     /* local IP needs an exact name */
+        }
 
         dot = ngx_strlchr(host.data, host.data + host.len, '.');
 
