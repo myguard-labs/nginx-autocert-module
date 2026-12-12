@@ -383,11 +383,11 @@ bash "$WORKSPACE/ci/tests/unit/assert_dns_hook_timeout_reset.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Werror $CORE_INC -c \
 	"$WORKSPACE/src/ngx_http_autocert_crypto.c" -o alpn_crypto.o
-# Wrap only the ALPN test binary to observe and interleave at allocation.
+# Wrap only the ALPN test binary for allocation and owner-liveness controls.
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_alpn test_alpn_tu.o alpn.o alpn_crypto.o \
 	$STORE_OBJS "$NGX/objs/src/core/ngx_inet.o" -lssl -lcrypto $SANITIZE_LIBS \
-	-Wl,--wrap=ngx_pnalloc -Wl,--wrap=ngx_shmtx_lock
+	-Wl,--wrap=ngx_pnalloc -Wl,--wrap=ngx_shmtx_lock -Wl,--wrap=kill
 ./test_alpn
 
 # ngx_inet.o: crypto.c (include-shimmed here) now pulls

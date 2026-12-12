@@ -5,11 +5,11 @@
 # Like order-authz.sh, but the order is driven with `autocert_challenge
 # tls-alpn-01;`. The helper builds the RFC 8737 challenge certificate, publishes
 # it into the ALPN store (M10b), and the worker serves it at the TLS handshake
-# when Pebble's VA connects with ALPN "acme-tls/1" + SNI=<domain>. Pebble is told
-# to validate tls-alpn-01 on a high `tlsPort` (no :80 listener anywhere), proving
-# the port-80-free path. We then assert the authorization reaches valid, the
-# certificate is provisioned and stored, and the helper actually served the
-# challenge cert over the ALPN path.
+# when Pebble's VA connects with ALPN "acme-tls/1". DNS uses the order name
+# as SNI, and IP addresses use their RFC 8738 reverse names. Pebble validates
+# on a high `tlsPort` with no :80 listener. Verify that each expected SNI was
+# served, each authorization reached valid, and each issued certificate has
+# the requested SAN and matches its stored private key.
 #
 # Inputs (env):
 #   SERVER_BIN   - path to the built nginx/angie binary (required)
@@ -27,6 +27,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-tls-alpn-issue}"
+RUN_LABEL="${AC_E2E_RUN_TAG:-local}-tls-alpn-$$"
 NET_NAME="acalpn-net-$$"
 PEBBLE_NAME="acalpn-pebble-$$"
 DNS_NAME="acalpn-dns-$$"
@@ -46,21 +47,28 @@ mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 # group/other-writable store, and mkdir's mode is umask-filtered).
 chmod 0700 "$PREFIX/store"
 
-docker network create "$NET_NAME" >/dev/null
-HOST_IP=$(docker network inspect "$NET_NAME" \
-    -f '{{ (index .IPAM.Config 0).Gateway }}')
-echo "== host IP reachable from containers: $HOST_IP =="
+docker network create --ipv6 --label "myguard.run=$RUN_LABEL" "$NET_NAME"
+gateways=$(docker network inspect "$NET_NAME" \
+    -f '{{range .IPAM.Config}}{{println .Gateway}}{{end}}')
+HOST_IP=$(awk '/\./ {print; exit}' <<< "$gateways")
+HOST_IP6=$(awk '/:/ {print; exit}' <<< "$gateways")
+if [ -z "$HOST_IP" ] || [ -z "$HOST_IP6" ]; then
+    echo "::error::fixture network lacks an IPv4 or IPv6 gateway"
+    exit 1
+fi
+echo "== host IPs reachable from containers: $HOST_IP and $HOST_IP6 =="
 
 echo "== starting challtestsrv (pebble -> 127.0.0.1 for the helper; order domain -> host) =="
 DNS_PORT="${DNS_PORT:-${AC_PORT_15453:-15453}}"
 MGMT_PORT=$((DNS_PORT + 1))
-docker run -d --name "$DNS_NAME" --network "$NET_NAME" \
-    -p "${DNS_PORT}":53/udp -p "${DNS_PORT}":53/tcp \
-    -p "${MGMT_PORT}":8055 \
+docker run -d --name "$DNS_NAME" --label "myguard.run=$RUN_LABEL" \
+    --network "$NET_NAME" \
+    -p "127.0.0.1:${DNS_PORT}":53/udp -p "127.0.0.1:${DNS_PORT}":53/tcp \
+    -p "127.0.0.1:${MGMT_PORT}":8055 \
     "$CHALLTESTSRV_IMAGE" \
     -dnsserver :53 -management :8055 \
     -http01 "" -https01 "" -tlsalpn01 "" -doh "" \
-    -defaultIPv4 "" -defaultIPv6 "" >/dev/null
+    -defaultIPv4 "" -defaultIPv6 ""
 DNS_CONTAINER_IP=$(docker inspect -f \
     '{{ (index .NetworkSettings.Networks "'"$NET_NAME"'").IPAddress }}' "$DNS_NAME")
 
@@ -94,14 +102,14 @@ cat > "$PREFIX/pebble-config.json" <<EOF
 EOF
 
 echo "== starting Pebble (VA -> tls-alpn-01 on :${ALPN_PORT} at the order domain) =="
-docker run -d --name "$PEBBLE_NAME" --network "$NET_NAME" \
-    -p "${AC_PORT_14000:-14000}":14000 -p "${AC_PORT_15000:-15000}":15000 \
+docker run -d --name "$PEBBLE_NAME" --label "myguard.run=$RUN_LABEL" \
+    --network "$NET_NAME" -p "127.0.0.1:${AC_PORT_14000:-14000}":14000 \
     -e PEBBLE_VA_NOSLEEP=1 \
     -e PEBBLE_WFE_NONCEREJECT=0 \
     -v "$PREFIX/pebble-config.json:/test/config/pebble-config.json:ro" \
     "$PEBBLE_IMAGE" \
     -config /test/config/pebble-config.json \
-    -dnsserver "${DNS_CONTAINER_IP}:53" -strict >/dev/null
+    -dnsserver "${DNS_CONTAINER_IP}:53" -strict
 
 for i in $(seq 1 30); do
     if curl -ksf "https://127.0.0.1:${AC_PORT_14000:-14000}/dir" >/dev/null 2>&1; then break; fi
@@ -111,7 +119,8 @@ done
 
 docker cp "$PEBBLE_NAME:/test/certs/pebble.minica.pem" "$PREFIX/ca.pem"
 
-# NOTE: NO `listen 80` anywhere — the ssl listener on ${ALPN_PORT} is the only one.
+# Restrict the fixture listeners to the two bridge addresses and exercise both
+# supported TLS versions across the challenge handshakes.
 cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 user root;   # worker-0 ACME driver writes the store; keep worker uid able to
@@ -126,8 +135,15 @@ http {
     autocert_store_path $PREFIX/store;
     autocert_challenge tls-alpn-01;
     server {
-        listen ${ALPN_PORT} ssl;
-        server_name ${ORDER_DOMAIN};
+        listen ${HOST_IP}:${ALPN_PORT} ssl;
+        ssl_protocols TLSv1.3;
+        server_name ${ORDER_DOMAIN} ${HOST_IP};
+        autocert on;
+    }
+    server {
+        listen [${HOST_IP6}]:${ALPN_PORT} ssl;
+        ssl_protocols TLSv1.2;
+        server_name ${HOST_IP6};
         autocert on;
     }
 }
@@ -136,69 +152,66 @@ EOF
 echo "== config test =="
 "$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
 
-echo "== start: register account, then run tls-alpn-01 order for ${ORDER_DOMAIN} =="
+echo "== start: register account, then order DNS, IPv4 and IPv6 certificates =="
 "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
 
-ok=
-for i in $(seq 1 60); do
-    if grep -q 'autocert: authorization for .* is valid' "$PREFIX/logs/error.log"; then
-        ok=1; break
+check_issued() {
+    local identifier=$1 sni=$2 segment=$3 verify_name=$4
+    local log="$PREFIX/logs/error.log"
+    local key="$PREFIX/store/$segment/privkey.pem"
+    local chain="$PREFIX/store/$segment/fullchain.pem"
+    local i cert_pub key_pub san
+
+    for i in $(seq 1 120); do
+        if grep -Fq "autocert: certificate provisioned for \"$identifier\"" "$log"; then
+            break
+        fi
+        if grep -Eq 'autocert: (ACME order failed|authorization poll timed out|authorization did not become valid|finalize failed|order poll timed out|order did not become valid|certificate download failed)' "$log" \
+            || [ "$i" = 120 ]; then
+            echo "::error::certificate was not provisioned for $identifier"
+            grep autocert "$log" || true
+            docker logs "$PEBBLE_NAME" 2>&1 | tail -40 || true
+            return 1
+        fi
+        sleep 0.5
+    done
+    grep -Fq "autocert: authorization for \"$identifier\" is valid" "$log" \
+        || { echo "::error::authorization did not reach valid for $identifier"; return 1; }
+    grep -Fq "autocert: served tls-alpn-01 challenge cert for \"$sni\"" "$log" \
+        || { echo "::error::worker did not serve a tls-alpn-01 challenge cert for $sni"; return 1; }
+    if [ ! -f "$key" ] || [ ! -f "$chain" ]; then
+        echo "::error::missing issued certificate or key for $identifier"
+        return 1
     fi
-    if grep -Eq 'autocert: ACME order failed|authorization poll timed out|authorization did not become valid' \
-            "$PREFIX/logs/error.log"; then
-        break
+
+    # Trust the exact issued leaf here to check that its SAN covers this
+    # identifier. Pebble separately checks the SAN on the challenge cert.
+    openssl verify -partial_chain -trusted "$chain" "$verify_name" "$identifier" "$chain"
+    san=$(openssl x509 -in "$chain" -noout -ext subjectAltName)
+    if [[ "$verify_name" == -verify_ip && "$san" == *DNS:* ]]; then
+        echo "::error::IP certificate for $identifier contains a DNS SAN"
+        return 1
     fi
-    sleep 0.5
-done
-
-echo "== helper log =="
-grep autocert "$PREFIX/logs/error.log" || true
-
-if [ -z "$ok" ]; then
-    echo "::error::authorization did not reach valid"
-    echo "== pebble log =="
-    docker logs "$PEBBLE_NAME" 2>&1 | tail -40 || true
-    exit 1
-fi
-echo "✓ authorization reached valid (tls-alpn-01 served, VA used :${ALPN_PORT})"
-
-# The ALPN serve path must have actually fired (M10b worker log line).
-grep -q 'served tls-alpn-01 challenge cert' "$PREFIX/logs/error.log" \
-    || { echo "::error::worker never served a tls-alpn-01 challenge cert"; exit 1; }
-echo "✓ worker served the tls-alpn-01 challenge cert at the handshake"
-
-issued=
-for i in $(seq 1 60); do
-    if grep -q 'autocert: certificate provisioned for' "$PREFIX/logs/error.log"; then
-        issued=1; break
+    if [[ "$verify_name" == -verify_hostname && "$san" != *"DNS:$identifier"* ]]; then
+        echo "::error::DNS certificate does not list $identifier in its SAN"
+        return 1
     fi
-    if grep -Eq 'autocert: (finalize failed|order poll timed out|order did not become valid|certificate download failed|ACME order failed)' \
-            "$PREFIX/logs/error.log"; then
-        break
-    fi
-    sleep 0.5
-done
+    cert_pub=$(openssl x509 -in "$chain" -noout -pubkey)
+    key_pub=$(openssl pkey -in "$key" -pubout)
+    [ "$cert_pub" = "$key_pub" ] \
+        || { echo "::error::cert pubkey does not match stored privkey for $identifier"; return 1; }
+    echo "✓ authorized and issued $identifier using tls-alpn-01 SNI $sni"
+}
 
-if [ -z "$issued" ]; then
-    echo "::error::certificate was not provisioned"
-    docker logs "$PEBBLE_NAME" 2>&1 | tail -40 || true
-    exit 1
-fi
-echo "✓ certificate provisioned (finalize -> poll -> download -> store)"
+reverse_name() {
+    python3 -c 'from ipaddress import ip_address; import sys; print(ip_address(sys.argv[1]).reverse_pointer)' "$1"
+}
 
-KEY="$PREFIX/store/${ORDER_DOMAIN}/privkey.pem"
-CHAIN="$PREFIX/store/${ORDER_DOMAIN}/fullchain.pem"
-[ -f "$KEY" ]   || { echo "::error::missing $KEY"; exit 1; }
-[ -f "$CHAIN" ] || { echo "::error::missing $CHAIN"; exit 1; }
+SNI4=$(reverse_name "$HOST_IP")
+SNI6=$(reverse_name "$HOST_IP6")
+SEG6=$(python3 -c 'from ipaddress import IPv6Address; import sys; print("_ip6_" + IPv6Address(sys.argv[1]).exploded.replace(":", "-"))' "$HOST_IP6")
+check_issued "$ORDER_DOMAIN" "$ORDER_DOMAIN" "$ORDER_DOMAIN" -verify_hostname
+check_issued "$HOST_IP" "$SNI4" "$HOST_IP" -verify_ip
+check_issued "$HOST_IP6" "$SNI6" "$SEG6" -verify_ip
 
-openssl x509 -in "$CHAIN" -noout -ext subjectAltName 2>/dev/null \
-    | grep -q "DNS:${ORDER_DOMAIN}" \
-    || { echo "::error::issued cert SAN does not list ${ORDER_DOMAIN}"; exit 1; }
-echo "✓ issued fullchain.pem certifies ${ORDER_DOMAIN}"
-
-CERT_PUB=$(openssl x509 -in "$CHAIN" -noout -pubkey 2>/dev/null | openssl md5)
-KEY_PUB=$(openssl pkey -in "$KEY" -pubout 2>/dev/null | openssl md5)
-[ "$CERT_PUB" = "$KEY_PUB" ] || { echo "::error::cert pubkey != stored privkey"; exit 1; }
-echo "✓ issued certificate public key matches the stored private key"
-
-echo "✓✓ full tls-alpn-01 issuance verified end-to-end (no port 80)"
+echo "✓✓ full DNS, IPv4 and IPv6 tls-alpn-01 issuance verified (no port 80)"

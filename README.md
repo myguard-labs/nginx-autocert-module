@@ -486,7 +486,10 @@ Constraints, all enforced at config load or issuance:
 
 - **Challenge:** `http-01` or `tls-alpn-01` only. `dns-01` is meaningless for an
   address (no zone, no CAA) and is **rejected at config load** for an IP
-  `server_name`. This is also why an IP cannot be a wildcard.
+  `server_name`. This is also why an IP cannot be a wildcard. For
+  `tls-alpn-01`, the CA sends the address's `in-addr.arpa` or `ip6.arpa`
+  reverse name as SNI. The challenge certificate identifies the original
+  address in its `iPAddress` SAN.
 - **Profile:** Let's Encrypt only issues IP certs under its `shortlived`
   profile, so set `autocert_profile shortlived;`. The profile is sent in the
   ACME `newOrder` (ACME Profiles draft); leave it unset for CAs that don't

@@ -1137,6 +1137,21 @@ ngx_autocert_pqc_has_names(const ngx_autocert_ca_state_t *state)
 }
 
 
+/* A paused order can keep its challenge published across authz polls. The
+ * shared ALPN store holds only one pair for each wire SNI. */
+static ngx_uint_t
+ngx_autocert_pqc_alpn_busy(const ngx_autocert_conf_t *acf,
+    const ngx_str_t *name)
+{
+    ngx_autocert_order_t  *paused = ngx_autocert_pqc_paused;
+
+    return paused != NULL && paused->alpn_publication != 0
+           && acf->challenge == NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01
+           && acf->alpn_zone == paused->alpn_zone
+           && ngx_autocert_alpn_name_equal(&paused->domain, name);
+}
+
+
 /*
  * Advance the (CA, name) cursor from (sched_ca, sched_index), launching an
  * order for the first due name under a live CA engine. One order in flight
@@ -1235,15 +1250,7 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                     continue;
                 }
 
-                /* The ALPN store has one entry per domain. Leave this name
-                 * for a fresh scan after its paused PQ challenge completes;
-                 * other classical names can use the free order slot now. */
-                if (ngx_autocert_pqc_paused != NULL
-                    && ngx_autocert_pqc_paused->alpn_set
-                    && ngx_autocert_pqc_paused->domain.len == name->len
-                    && ngx_memcmp(ngx_autocert_pqc_paused->domain.data,
-                                  name->data, name->len) == 0)
-                {
+                if (ngx_autocert_pqc_alpn_busy(&acf, name)) {
                     ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                                    "autocert: name \"%V\" awaits its PQ "
                                    "ALPN challenge", name);
@@ -1259,9 +1266,8 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                 {
                     return;             /* order_complete will pump again */
                 }
-                /* Launch failed (transient: pool/OOM) — treat as a failure for
-                 * the backoff so we don't spin on it, then try the next
-                 * variant. */
+                /* The launch failed or another driver owns the key. Back off
+                 * this variant and try the next. */
                 ngx_autocert_backoff_record(state, slot, 0);
             }
 
@@ -1737,9 +1743,9 @@ ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 /*
  * Launch the M6a/M6b order flow for one name under a given CA engine, reusing
  * that CA's live account as the ACME session and its directory URL. Returns
- * NGX_OK if the order started (ngx_autocert_order set); NGX_ERROR otherwise
- * (caller moves on to the next name). EAB is on the account (set at register),
- * so the order needs none.
+ * NGX_OK if the order started (ngx_autocert_order set), NGX_BUSY if its ALPN
+ * name already has a live publication, or NGX_ERROR on startup failure. EAB
+ * is on the account (set at register), so the order needs none.
  */
 static ngx_int_t
 ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
@@ -1748,9 +1754,20 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 {
     ngx_pool_t            *pool;
     ngx_autocert_order_t  *order;
+    ngx_str_t              alpn_name;
+    u_char                 reverse[NGX_AUTOCERT_ALPN_REVERSE_MAX];
 
     if (ngx_autocert_order != NULL) {
         return NGX_ERROR;               /* already running */
+    }
+
+    if (acf->challenge == NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01
+        && acf->alpn_zone != NULL)
+    {
+        alpn_name = ngx_autocert_alpn_name(name, reverse);
+        if (ngx_autocert_alpn_busy(acf->alpn_zone, &alpn_name)) {
+            return NGX_BUSY;
+        }
     }
 
     pool = ngx_create_pool(NGX_MIN_POOL_SIZE, cycle->log);
@@ -2204,7 +2221,7 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_array_t              *hosts;
     ngx_str_t                *h;
     ngx_autocert_ca_state_t  *state;
-    ngx_int_t                 n;
+    ngx_int_t                 n, start_rc;
     ngx_uint_t                key_type;
 
     if (acf->requests_zone == NULL || ngx_autocert_ca_states_n == 0) {
@@ -2308,8 +2325,10 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
             if (reuse_rc == NGX_OK) {
                 continue;               /* no CA order or rate budget needed */
             }
-            if (reuse_rc == NGX_AGAIN) {
-                /* A transient store/anchor failure is not an issuance need. */
+            if (reuse_rc == NGX_AGAIN || ngx_autocert_pqc_alpn_busy(acf, h)) {
+                /* Retry before launching another order if reuse could not be
+                 * checked or the paused PQ order still owns the SNI key.
+                 * Release the claim without refreshing its idle age. */
                 (void) ngx_autocert_requests_defer_reuse(acf->requests_zone,
                                                           h, ngx_time() + 5);
                 continue;
@@ -2371,10 +2390,15 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
          * launches directory discovery; the real ACME newOrder POST is counted
          * later via ngx_autocert_rt_order_account() from the order flow, so a
          * pre-newOrder failure never consumes budget (Codex A3.4 MAJOR). */
-        if (ngx_autocert_start_order_for(cycle, acf, state, h, key_type, 1, 0)
-            == NGX_OK)
-        {
+        start_rc = ngx_autocert_start_order_for(cycle, acf, state, h,
+                                                 key_type, 1, 0);
+        if (start_rc == NGX_OK) {
             break; /* singleton consumed; complete re-pumps */
+        }
+        if (start_rc == NGX_BUSY) {
+            (void) ngx_autocert_requests_defer_reuse(acf->requests_zone,
+                                                      h, ngx_time() + 5);
+            continue;
         }
 
         /*

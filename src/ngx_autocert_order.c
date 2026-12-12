@@ -360,7 +360,7 @@ ngx_autocert_order_start(ngx_autocert_order_t *order)
 {
     order->done = 0;
     order->challenge_set = 0;
-    order->alpn_set = 0;
+    order->alpn_publication = 0;
     order->dns_set = 0;
     order->dns_hook_timed_out = 0;
     order->dns_hook_cleanup = 0;
@@ -1016,8 +1016,9 @@ ngx_autocert_order_publish_alpn(ngx_autocert_order_t *order)
     EVP_PKEY    *key;
     X509        *cert;
     ngx_pool_t  *tmp;
-    ngx_str_t    cert_pem, key_pem;
+    ngx_str_t    name, cert_pem, key_pem;
     ngx_int_t    rc = NGX_ERROR;
+    u_char       reverse[NGX_AUTOCERT_ALPN_REVERSE_MAX];
 
     /* Null so the cleanse at `done:` is safe on the paths that jump there
      * before key_to_pem has filled it in. */
@@ -1056,22 +1057,29 @@ ngx_autocert_order_publish_alpn(ngx_autocert_order_t *order)
     }
 
     if (ngx_http_autocert_cert_to_pem(tmp, cert, &cert_pem) != NGX_OK
-        || ngx_http_autocert_key_to_pem(tmp, key, &key_pem) != NGX_OK
-        || ngx_autocert_alpn_set(order->alpn_zone, &order->domain,
-                                 &cert_pem, &key_pem) != NGX_OK)
+        || ngx_http_autocert_key_to_pem(tmp, key, &key_pem) != NGX_OK)
     {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: could not publish tls-alpn-01 challenge cert");
+                      "autocert: could not encode tls-alpn-01 challenge cert");
         X509_free(cert);
         goto done_key;
     }
 
-    order->alpn_set = 1;
-    rc = NGX_OK;
-
-    ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: published tls-alpn-01 challenge for \"%V\"",
-                   &order->domain);
+    name = ngx_autocert_alpn_name(&order->domain, reverse);
+    rc = ngx_autocert_alpn_publish(order->alpn_zone, &name, &cert_pem, &key_pem,
+                                   &order->alpn_publication);
+    if (rc == NGX_OK) {
+        ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
+                       "autocert: published tls-alpn-01 challenge for \"%V\"",
+                       &order->domain);
+    } else if (rc == NGX_BUSY) {
+        ngx_log_error(NGX_LOG_INFO, order->log, 0,
+                      "autocert: tls-alpn-01 challenge for \"%V\" already live",
+                      &order->domain);
+    } else {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: could not publish tls-alpn-01 challenge cert");
+    }
 
     X509_free(cert);
 
@@ -4408,6 +4416,9 @@ ngx_autocert_order_write_tmp_at(ngx_autocert_order_t *order, int sfd,
 static void
 ngx_autocert_order_unpublish(ngx_autocert_order_t *order)
 {
+    ngx_str_t  name;
+    u_char     reverse[NGX_AUTOCERT_ALPN_REVERSE_MAX];
+
     if (order->challenge_set && order->challenge_zone != NULL
         && order->token.len != 0)
     {
@@ -4416,11 +4427,13 @@ ngx_autocert_order_unpublish(ngx_autocert_order_t *order)
         order->challenge_set = 0;
     }
 
-    if (order->alpn_set && order->alpn_zone != NULL
+    if (order->alpn_publication != 0 && order->alpn_zone != NULL
         && order->domain.len != 0)
     {
-        (void) ngx_autocert_alpn_remove(order->alpn_zone, &order->domain);
-        order->alpn_set = 0;
+        name = ngx_autocert_alpn_name(&order->domain, reverse);
+        (void) ngx_autocert_alpn_release(order->alpn_zone, &name,
+                                         order->alpn_publication);
+        order->alpn_publication = 0;
     }
 
     /* The terminal path below owns asynchronous remove-hook launch and waits
