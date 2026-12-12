@@ -17,11 +17,67 @@
 #include <ngx_config.h>
 
 #include "ngx_autocert_alpn.h"
+#include "ngx_autocert_ident.h"
 #include "ngx_http_autocert_crypto.h"
 
 
 static ngx_autocert_alpn_node_t *ngx_autocert_alpn_lookup(
     ngx_autocert_alpn_sh_t *sh, ngx_str_t *domain, uint32_t hash);
+
+
+ngx_str_t
+ngx_autocert_alpn_name(const ngx_str_t *identifier, u_char *buf)
+{
+    static const u_char  hex[] = "0123456789abcdef";
+
+    struct in6_addr  v6;
+    uint32_t         v4;
+    ngx_uint_t       i;
+    u_char          *p, byte;
+    ngx_str_t        name;
+
+    switch (ngx_autocert_str_is_ip(identifier, &v6)) {
+    case AF_INET:
+        v4 = ntohl(ngx_inet_addr(identifier->data, identifier->len));
+        p = ngx_sprintf(buf, "%ud.%ud.%ud.%ud.in-addr.arpa", v4 & 0xff,
+                        (v4 >> 8) & 0xff, (v4 >> 16) & 0xff, v4 >> 24);
+        break;
+
+    case AF_INET6:
+        p = buf;
+        for (i = sizeof(v6.s6_addr); i > 0; i--) {
+            byte = v6.s6_addr[i - 1];
+            *p++ = hex[byte & 0x0f];
+            *p++ = '.';
+            *p++ = hex[byte >> 4];
+            *p++ = '.';
+        }
+        p = ngx_cpymem(p, "ip6.arpa", sizeof("ip6.arpa") - 1);
+        break;
+
+    default:
+        return *identifier;
+    }
+
+    name.data = buf;
+    name.len = p - buf;
+    return name;
+}
+
+
+ngx_uint_t
+ngx_autocert_alpn_name_equal(const ngx_str_t *a, const ngx_str_t *b)
+{
+    ngx_str_t  a_name, b_name;
+    u_char     a_reverse[NGX_AUTOCERT_ALPN_REVERSE_MAX];
+    u_char     b_reverse[NGX_AUTOCERT_ALPN_REVERSE_MAX];
+
+    a_name = ngx_autocert_alpn_name(a, a_reverse);
+    b_name = ngx_autocert_alpn_name(b, b_reverse);
+
+    return a_name.len == b_name.len
+           && ngx_memcmp(a_name.data, b_name.data, a_name.len) == 0;
+}
 
 
 /*
@@ -110,6 +166,7 @@ ngx_autocert_alpn_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     }
 
     shpool->data = sh;
+    sh->last_publication = 0;
 
     ngx_rbtree_init(&sh->rbtree, &sh->sentinel,
                     ngx_autocert_alpn_insert_value);
@@ -161,9 +218,64 @@ ngx_autocert_alpn_lookup(ngx_autocert_alpn_sh_t *sh, ngx_str_t *domain,
 }
 
 
-ngx_int_t
-ngx_autocert_alpn_set(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
-    ngx_str_t *cert, ngx_str_t *key)
+/* A different certificate store lock on reload can let two drivers share
+ * this zone. Keep a published pair whenever its owner might still need it. */
+static ngx_uint_t
+ngx_autocert_alpn_owner_busy(ngx_pid_t owner)
+{
+#if (NGX_WIN32)
+    HANDLE  process;
+    DWORD   status;
+#endif
+
+    if (owner == 0) {
+        return 0;
+    }
+    if (owner == ngx_pid) {
+        return 1;
+    }
+
+#if (NGX_WIN32)
+    process = OpenProcess(SYNCHRONIZE, FALSE, owner);
+    if (process == NULL) {
+        return GetLastError() != ERROR_INVALID_PARAMETER;
+    }
+    status = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return status != WAIT_OBJECT_0;
+#else
+    return owner < 0 || kill(owner, 0) == 0 || ngx_errno != NGX_ESRCH;
+#endif
+}
+
+
+ngx_uint_t
+ngx_autocert_alpn_busy(ngx_shm_zone_t *shm_zone, ngx_str_t *domain)
+{
+    ngx_slab_pool_t          *shpool;
+    ngx_autocert_alpn_node_t  *an;
+    ngx_pid_t                owner;
+    uint32_t                 hash;
+
+    if (domain->len == 0 || domain->len > NGX_AUTOCERT_ALPN_DOMAIN_MAX) {
+        return 0;
+    }
+
+    shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
+    hash = ngx_crc32_long(domain->data, domain->len);
+
+    ngx_shmtx_lock(&shpool->mutex);
+    an = ngx_autocert_alpn_lookup(shpool->data, domain, hash);
+    owner = an == NULL ? 0 : an->owner_pid;
+    ngx_shmtx_unlock(&shpool->mutex);
+
+    return ngx_autocert_alpn_owner_busy(owner);
+}
+
+
+static ngx_int_t
+ngx_autocert_alpn_store(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
+    ngx_str_t *cert, ngx_str_t *key, uint64_t *publication)
 {
     ngx_slab_pool_t           *shpool;
     ngx_autocert_alpn_sh_t    *sh;
@@ -193,6 +305,14 @@ ngx_autocert_alpn_set(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
     ngx_shmtx_lock(&shpool->mutex);
 
     an = ngx_autocert_alpn_lookup(sh, domain, hash);
+    if (an != NULL && ngx_autocert_alpn_owner_busy(an->owner_pid)) {
+        ngx_shmtx_unlock(&shpool->mutex);
+        return NGX_BUSY;
+    }
+    if (publication != NULL && sh->last_publication == UINT64_MAX) {
+        ngx_shmtx_unlock(&shpool->mutex);
+        return NGX_ERROR;
+    }
 
     if (an != NULL) {
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
@@ -224,8 +344,7 @@ ngx_autocert_alpn_set(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
         an->cert.len = cert->len;
         an->key.data = kp;
         an->key.len = key->len;
-        ngx_shmtx_unlock(&shpool->mutex);
-        return NGX_OK;
+        goto published;
     }
 
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
@@ -266,25 +385,50 @@ ngx_autocert_alpn_set(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
 
     ngx_rbtree_insert(&sh->rbtree, &an->node);
 
+published:
+
+    if (publication == NULL) {
+        an->owner_pid = 0;
+        an->publication = 0;
+    } else {
+        an->owner_pid = ngx_pid;
+        an->publication = ++sh->last_publication;
+        *publication = an->publication;
+    }
+
     ngx_shmtx_unlock(&shpool->mutex);
     return NGX_OK;
 }
 
 
 ngx_int_t
-ngx_autocert_alpn_remove(ngx_shm_zone_t *shm_zone, ngx_str_t *domain)
+ngx_autocert_alpn_set(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
+    ngx_str_t *cert, ngx_str_t *key)
+{
+    return ngx_autocert_alpn_store(shm_zone, domain, cert, key, NULL);
+}
+
+
+ngx_int_t
+ngx_autocert_alpn_publish(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
+    ngx_str_t *cert, ngx_str_t *key, uint64_t *publication)
+{
+    if (publication == NULL) {
+        return NGX_ERROR;
+    }
+
+    return ngx_autocert_alpn_store(shm_zone, domain, cert, key, publication);
+}
+
+
+static ngx_int_t
+ngx_autocert_alpn_delete(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
+    uint64_t publication)
 {
     ngx_slab_pool_t           *shpool;
     ngx_autocert_alpn_sh_t    *sh;
     ngx_autocert_alpn_node_t  *an;
     uint32_t                   hash;
-
-    if (domain->len == 0 || domain->len > NGX_AUTOCERT_ALPN_DOMAIN_MAX) {
-        ngx_log_debug1(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
-                       "autocert: alpn remove rejected bounds domain len %uz",
-                       domain->len);
-        return NGX_OK;
-    }
 
     shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
     sh = shpool->data;
@@ -293,24 +437,49 @@ ngx_autocert_alpn_remove(ngx_shm_zone_t *shm_zone, ngx_str_t *domain)
     ngx_shmtx_lock(&shpool->mutex);
 
     an = ngx_autocert_alpn_lookup(sh, domain, hash);
-    if (an != NULL) {
-        ngx_log_debug1(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
-                       "autocert: alpn remove \"%V\" found, deleting", domain);
-        ngx_rbtree_delete(&sh->rbtree, &an->node);
-        ngx_slab_free_locked(shpool, an->cert.data);
-        /* Same reasoning as the replace path: the challenge key must not go
-         * back to the slab readable. */
-        ngx_http_autocert_cleanse(&an->key);
-        ngx_slab_free_locked(shpool, an->key.data);
-        ngx_slab_free_locked(shpool, an);
-
-    } else {
-        ngx_log_debug1(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
-                       "autocert: alpn remove \"%V\" absent", domain);
+    if (an == NULL || an->publication != publication
+        || (publication != 0 && an->owner_pid != ngx_pid))
+    {
+        ngx_shmtx_unlock(&shpool->mutex);
+        return NGX_DECLINED;
     }
+
+    ngx_log_debug1(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
+                   "autocert: alpn remove \"%V\" found, deleting", domain);
+    ngx_rbtree_delete(&sh->rbtree, &an->node);
+    ngx_slab_free_locked(shpool, an->cert.data);
+    /* The challenge key must not go back to the slab readable. */
+    ngx_http_autocert_cleanse(&an->key);
+    ngx_slab_free_locked(shpool, an->key.data);
+    ngx_slab_free_locked(shpool, an);
 
     ngx_shmtx_unlock(&shpool->mutex);
     return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_autocert_alpn_remove(ngx_shm_zone_t *shm_zone, ngx_str_t *domain)
+{
+    if (domain->len != 0 && domain->len <= NGX_AUTOCERT_ALPN_DOMAIN_MAX) {
+        (void) ngx_autocert_alpn_delete(shm_zone, domain, 0);
+    }
+
+    return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_autocert_alpn_release(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
+    uint64_t publication)
+{
+    if (domain->len == 0 || domain->len > NGX_AUTOCERT_ALPN_DOMAIN_MAX
+        || publication == 0)
+    {
+        return NGX_ERROR;
+    }
+
+    return ngx_autocert_alpn_delete(shm_zone, domain, publication);
 }
 
 

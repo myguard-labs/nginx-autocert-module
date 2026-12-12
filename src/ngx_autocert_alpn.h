@@ -28,11 +28,10 @@
  * the writer and reader MUST agree on casing. This store does NOT lowercase
  * internally — callers must pass an already NORMALIZED (lowercased) DNS name.
  * The production paths honour this: server_name is lowercased by nginx at
- * config time (so the helper inserts a lowercased name) and the worker
- * lowercases the SNI before ngx_autocert_alpn_get(). The one exception is the
- * test-only `autocert_test_alpn` directive, which seeds its argument verbatim;
- * a mixed-case test domain therefore won't be found and must be given in lower
- * case.
+ * config time and the worker lowercases the SNI before ngx_autocert_alpn_get().
+ * For an IP identifier the helper uses the lowercase RFC 8738 reverse name.
+ * The test-only `autocert_test_alpn` directive seeds its argument verbatim;
+ * a test domain must be given in lower case.
  */
 
 #ifndef _NGX_AUTOCERT_ALPN_H_INCLUDED_
@@ -59,6 +58,9 @@
 #define NGX_AUTOCERT_ALPN_CERT_MAX     8192
 #define NGX_AUTOCERT_ALPN_KEY_MAX      8192
 
+/* IPv6: 32 nibbles, a dot after each, then the ip6.arpa suffix. */
+#define NGX_AUTOCERT_ALPN_REVERSE_MAX  (32 * 2 + sizeof("ip6.arpa") - 1)
+
 
 /* One entry in the slab rbtree: domain is the key, {cert,key} PEM the value.
  * The domain bytes follow the node inline (str rbtree node convention); cert
@@ -67,6 +69,8 @@ typedef struct {
     ngx_rbtree_node_t   node;        /* node.key = ngx_crc32 of the domain */
     ngx_str_t           cert;        /* slab-allocated leaf cert PEM */
     ngx_str_t           key;         /* slab-allocated private key PEM */
+    uint64_t            publication; /* nonzero for an order-owned pair */
+    ngx_pid_t           owner_pid;
     u_short             domain_len;
     u_char              domain[1];   /* domain_len bytes, inline */
 } ngx_autocert_alpn_node_t;
@@ -76,6 +80,7 @@ typedef struct {
 typedef struct {
     ngx_rbtree_t        rbtree;
     ngx_rbtree_node_t   sentinel;
+    uint64_t            last_publication;
 } ngx_autocert_alpn_sh_t;
 
 
@@ -88,20 +93,46 @@ ngx_int_t ngx_autocert_alpn_init_zone(ngx_shm_zone_t *shm_zone, void *data);
 
 
 /*
- * Insert or replace domain->{cert,key} in the zone (worker-0 driver side).
- * Copies all three into slab memory under the slab mutex. Returns NGX_OK or
- * NGX_ERROR on a bad argument / slab OOM. Re-inserting an existing domain
- * replaces its value.
+ * Return the wire SNI key for an issuance identifier. For an IP address,
+ * write the RFC 8738 reverse name into buf[NGX_AUTOCERT_ALPN_REVERSE_MAX].
+ * DNS identifiers already contain the normalized name and are returned
+ * unchanged. The returned bytes borrow either buf or identifier->data.
+ */
+ngx_str_t ngx_autocert_alpn_name(const ngx_str_t *identifier, u_char *buf);
+
+
+/* Whether two issuance identifiers use the same byte-exact SNI key. */
+ngx_uint_t ngx_autocert_alpn_name_equal(const ngx_str_t *a, const ngx_str_t *b);
+
+
+/*
+ * Insert or replace an unowned pair for test seeding. An order-owned pair
+ * with a live or unknown owner yields NGX_BUSY. Copies all three strings into
+ * the slab. Returns NGX_OK or NGX_ERROR on a bad argument / slab OOM.
  */
 ngx_int_t ngx_autocert_alpn_set(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
     ngx_str_t *cert, ngx_str_t *key);
 
 
 /*
- * Remove a domain (worker-0 driver side, after authorization validation).
- * Returns NGX_OK whether or not it was present.
+ * Remove an unowned pair. Returns NGX_OK whether or not it was present.
  */
 ngx_int_t ngx_autocert_alpn_remove(ngx_shm_zone_t *shm_zone, ngx_str_t *domain);
+
+/* Advisory check before starting an order. Publication checks again after
+ * preparation, with the same lock as insertion or replacement. */
+ngx_uint_t ngx_autocert_alpn_busy(ngx_shm_zone_t *shm_zone, ngx_str_t *domain);
+
+/* Publish for the current process. Returns the new zone-local publication ID
+ * on NGX_OK and leaves it untouched on NGX_BUSY or NGX_ERROR. A live or
+ * unknown owner keeps its pair. A definitely dead owner's pair is reusable. */
+ngx_int_t ngx_autocert_alpn_publish(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
+    ngx_str_t *cert, ngx_str_t *key, uint64_t *publication);
+
+/* Remove the pair for this process and publication ID. Returns NGX_DECLINED
+ * for an absent or different publication, NGX_ERROR for invalid input. */
+ngx_int_t ngx_autocert_alpn_release(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
+    uint64_t publication);
 
 /*
  * Look up a domain and copy its cert+key PEM into the *cert and *key outputs,
