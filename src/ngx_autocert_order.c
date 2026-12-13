@@ -82,6 +82,8 @@
 /* Order (finalize) poll: same budget. */
 #define NGX_AUTOCERT_ORDER_FIN_POLL_MAX 180
 #define NGX_AUTOCERT_ORDER_FIN_DELAY    1000    /* ms */
+/* Merkle Tree Certificate proof signature algorithm (PLANTS draft) */
+#define NGX_AUTOCERT_MTC_PROOF_OID      "1.3.6.1.5.5.7.6.67"
 #define NGX_AUTOCERT_ORDER_RESUME_DELAY 100     /* ms */
 #define NGX_AUTOCERT_CLASSIC_HOLD_MAX   10      /* seconds */
 #define NGX_AUTOCERT_ORDER_PROFILE_MEMBERS  64
@@ -2726,24 +2728,28 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             }
         }
 
-        /* The signed CSR was accepted. Polling, certificate validation and
-         * publication belong to the separate PQ credential path, not here. */
         ngx_destroy_pool(req->pool);
-        ngx_autocert_order_finish(order, result);
-        return;
-    }
 
-    /* Finalize returns the order object (200). The order may already be
-     * "valid" with a certificate URL, or still "processing" -> poll. */
-    if (rc != NGX_OK || req->status != 200) {
+        if (result != NGX_OK) {
+            ngx_autocert_order_finish(order, NGX_ERROR);
+            return;
+        }
+
+        /* The signed CSR was accepted. Fall through to the bounded order poll
+         * shared with the classical path; publication stays separate. */
+
+    } else if (rc != NGX_OK || req->status != 200) {
+        /* Finalize returns the order object (200). The order may already be
+         * "valid" with a certificate URL, or still "processing" -> poll. */
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: finalize failed, status %ui", req->status);
         ngx_destroy_pool(req->pool);
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
-    }
 
-    ngx_destroy_pool(req->pool);
+    } else {
+        ngx_destroy_pool(req->pool);
+    }
 
     /* Begin polling the order resource for "valid" + certificate URL. */
     ngx_memzero(&order->order_timer, sizeof(ngx_event_t));
@@ -2797,6 +2803,7 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
 {
     static const ngx_str_t      status_key = ngx_string("status");
+    static const ngx_str_t      certificate_key = ngx_string("certificate");
     ngx_autocert_order_t       *order;
     ngx_autocert_json_value_t  *root;
     ngx_str_t                   status, cert_url;
@@ -2834,12 +2841,16 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
             if (status.len == sizeof("valid") - 1
                 && ngx_strncmp(status.data, "valid", status.len) == 0)
             {
-                if (order->pqc
-                    || (ngx_autocert_json_object_str(root, "certificate",
-                                                     &cert_url) == NGX_OK
-                        && cert_url.len != 0
-                        && ngx_autocert_order_dup(order, &order->cert_url,
-                                                  &cert_url) == NGX_OK))
+                /* A PQ order needs exactly one certificate URL, as it
+                 * needs exactly one status. */
+                if ((order->pqc
+                     ? ngx_autocert_order_unique_string(root, &certificate_key,
+                                                        &cert_url)
+                     : ngx_autocert_json_object_str(root, "certificate",
+                                                    &cert_url)) == NGX_OK
+                    && cert_url.len != 0
+                    && ngx_autocert_order_dup(order, &order->cert_url,
+                                              &cert_url) == NGX_OK)
                 {
                     valid = 1;
                 }
@@ -2880,13 +2891,6 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
     }
 
     if (valid) {
-        if (order->pqc) {
-            ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                           "autocert: PQ order valid for \"%V\"",
-                           &order->domain);
-            ngx_autocert_order_finish(order, NGX_OK);
-            return;
-        }
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                        "autocert: order valid, certificate URL \"%V\"",
                        &order->cert_url);
@@ -2985,6 +2989,45 @@ ngx_autocert_order_download(ngx_autocert_order_t *order)
 
 
 /*
+ * A Merkle Tree Certificate carries an inclusion proof where a CA signature
+ * would be. Recognise it by the signature algorithm in either field: the
+ * draft OID, or the experimental NID of a backend that names one.
+ */
+static ngx_uint_t
+ngx_autocert_order_leaf_is_mtc(X509 *leaf)
+{
+    const X509_ALGOR   *algs[2];
+    const ASN1_OBJECT  *obj;
+    char                text[32];
+    int                 n;
+    ngx_uint_t          i;
+
+    X509_get0_signature(NULL, &algs[0], leaf);
+    algs[1] = X509_get0_tbs_sigalg(leaf);
+
+    for (i = 0; i < 2; i++) {
+        if (algs[i] == NULL) {
+            continue;
+        }
+        X509_ALGOR_get0(&obj, NULL, NULL, algs[i]);
+#if defined(NID_mtcProof_draft_experimental)
+        if (OBJ_obj2nid(obj) == NID_mtcProof_draft_experimental) {
+            return 1;
+        }
+#endif
+        n = OBJ_obj2txt(text, sizeof(text), obj, 1);
+        if (n > 0 && (size_t) n < sizeof(text)
+            && ngx_strcmp(text, NGX_AUTOCERT_MTC_PROOF_OID) == 0)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
  * Sanity-check the freshly-downloaded pair before it can overwrite the live
  * cert: the fullchain must parse to at least a leaf X509, any further certs
  * must be well-formed (no truncated/garbage intermediate), and the leaf's
@@ -3004,7 +3047,9 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order)
     STACK_OF(X509)   *untrusted;
     ngx_int_t         rc = NGX_ERROR;
     ngx_str_t         verify;
+    ngx_uint_t        mtc;
     u_char            verify_buf[256];
+    ngx_autocert_tls_caps_t  caps;
 
     leaf = NULL;
     key = NULL;
@@ -3061,15 +3106,43 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order)
     }
     ERR_clear_error();
 
-    /* Leaf public key must match the private key minted for this order. */
-    BIO_free(bio);
-    bio = BIO_new_mem_buf(order->cert_key_pem.data,
-                          (int) order->cert_key_pem.len);
-    if (bio == NULL) {
-        goto done;
+    /*
+     * Operator policy for a PQ Merkle Tree Certificate: a TLS library that can
+     * verify MTC proofs must verify this one, so fail closed while no MTC CA
+     * anchor is configured. A library that cannot verify them gets the other
+     * checks below and an upgrade warning.
+     */
+    mtc = order->pqc && ngx_autocert_order_leaf_is_mtc(leaf);
+    if (mtc) {
+        ngx_autocert_tls_probe(NULL, NULL, &caps);
+        if (caps.available_apis & NGX_AUTOCERT_TLS_MTC_TRUST) {
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: PQ certificate for \"%V\" carries an "
+                          "MTC proof that %s could verify, but no MTC CA "
+                          "anchor is configured",
+                          &order->domain, OpenSSL_version(OPENSSL_VERSION));
+            goto done;
+        }
     }
-    key = PEM_read_bio_PrivateKey(bio, NULL,
-                                   ngx_http_autocert_no_passphrase_cb, NULL);
+
+    /* Leaf public key must match the private key minted for this order. The
+     * PQ key is checked in place, without a PEM copy of the secret. */
+    BIO_free(bio);
+    bio = NULL;
+    if (order->pqc) {
+        if (order->cert_key != NULL && EVP_PKEY_up_ref(order->cert_key) == 1) {
+            key = order->cert_key;
+        }
+
+    } else {
+        bio = BIO_new_mem_buf(order->cert_key_pem.data,
+                              (int) order->cert_key_pem.len);
+        if (bio == NULL) {
+            goto done;
+        }
+        key = PEM_read_bio_PrivateKey(bio, NULL,
+                                      ngx_http_autocert_no_passphrase_cb, NULL);
+    }
     if (key == NULL) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: order private key did not parse");
@@ -3178,6 +3251,14 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order)
                           err, X509_verify_cert_error_string(err));
             goto done;
         }
+    }
+
+    if (mtc) {
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: %s cannot verify MTC proofs; accepting the "
+                      "PQ certificate for \"%V\" without proof verification. "
+                      "Upgrade to a TLS library that can verify MTC proofs",
+                      OpenSSL_version(OPENSSL_VERSION), &order->domain);
     }
 
     rc = NGX_OK;
@@ -3304,6 +3385,13 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             "keeping the existing cert and deferring renewal",
             &order->domain );
         ngx_autocert_order_finish(order, NGX_ERROR);
+        return;
+    }
+
+    /* A validated PQ certificate stays an in-memory candidate. Publishing it
+     * is a separate step with its own serving checks. */
+    if (order->pqc) {
+        ngx_autocert_order_finish(order, NGX_OK);
         return;
     }
 

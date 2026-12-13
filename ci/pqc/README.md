@@ -51,7 +51,13 @@ independent of this scenario.
 The CA independently verifies ES384 JWS, account ID, URL and single-use nonces,
 and the leaf algorithm, identifier and self-signature of each finalize CSR.
 It observes one accepted PQ order after a real `badNonce` retry and multiple
-completed sweeps, no PQ publication, and unchanged classical issuance. It
+completed sweeps, a polled, downloaded and validated PQ certificate with no
+PQ publication, and unchanged classical issuance. It rejects a PQ download
+with a truncated chain, an oversized body, a SAN or key mismatch, an expired
+leaf or an untrusted issuer, and fails a valid PQ order without exactly
+one certificate URL. An MTC-shaped leaf fails on a backend that can
+verify MTC proofs (`PQC_EXPECT_MTC=verify`, the pinned lane) and is accepted
+with an upgrade warning on one that cannot (`PQC_EXPECT_MTC=fail-open`). It
 blocks PQ newOrder for absent, unknown or malformed advertisements and checks
 CA and mode isolation, rejection of a mismatched response profile, and retry
 after an ambiguous problem type. Two hold controls cover a configured CA

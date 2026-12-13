@@ -23,6 +23,21 @@ CLASSIC = "test-classic"
 BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
 BAD_PROFILE = {"type": "urn:ietf:params:acme:error:invalidProfile"}
 ORDER_NOT_READY = {"type": "urn:ietf:params:acme:error:orderNotReady"}
+# PQ certificate downloads the module must reject, with the logged reason.
+PQ_REJECTED = {
+    "pq-truncated": "downloaded chain has a malformed certificate",
+    "pq-oversized": "too large",
+    "pq-san-mismatch": f'downloaded leaf does not cover "{NAME}"',
+    "pq-key-mismatch": "downloaded leaf does not match the order key",
+    "pq-expired": "is not currently valid",
+    "pq-anchor-mismatch": "does not verify against",
+    # A valid PQ order needs exactly one certificate URL.
+    "pq-cert-missing": "order did not become valid",
+    "pq-cert-duplicate": "order did not become valid",
+}
+# ecdsa-with-SHA256 and the MTC proof OID 1.3.6.1.5.5.7.6.67 share a length.
+ECDSA_SHA256_OID = bytes.fromhex("06082a8648ce3d040302")
+MTC_PROOF_OID = bytes.fromhex("06082b06010505070643")
 MALFORMED = {
     "bad-percent": "data:,bad%2Q",
     "short-percent": "data:,short%2",
@@ -45,6 +60,20 @@ def der_int(raw):
     if value[0] & 128:
         value = b"\0" + value
     return bytes((2, len(value))) + value
+
+
+def pem_der(pem):
+    body = re.search(
+        rb"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem, re.DOTALL
+    )
+    assert body, pem
+    return base64.b64decode(body.group(1))
+
+
+def der_pem(der):
+    lines = base64.encodebytes(der).replace(b"\n", b"")
+    lines = b"\n".join(lines[i : i + 64] for i in range(0, len(lines), 64))
+    return b"-----BEGIN CERTIFICATE-----\n" + lines + b"\n-----END CERTIFICATE-----\n"
 
 
 def openssl(*args, data=None):
@@ -124,6 +153,65 @@ class CA(HTTPServer):
         else:
             assert b"ASN1 OID: secp384r1" in text
             assert b"Signature Algorithm: ecdsa-with-SHA384" in text
+        scenario = self.scenario if pq else None
+        issuer, issuer_key = self.cert, self.key
+        validity = ["-days", 2]
+        extensions = ["-copy_extensions", "copy"]
+        if scenario == "pq-key-mismatch":
+            # A well-formed ML-DSA-65 request for the same name, another key.
+            openssl(
+                "req",
+                "-new",
+                "-newkey",
+                "ML-DSA-65",
+                "-nodes",
+                "-subj",
+                "/CN=other",
+                "-addext",
+                f"subjectAltName=DNS:{name}",
+                "-keyout",
+                self.path / "other.key",
+                "-outform",
+                "DER",
+                "-out",
+                request,
+            )
+        if scenario == "pq-san-mismatch":
+            (self.path / "san.ext").write_text(
+                "subjectAltName=DNS:wrong.example.test\n"
+            )
+            extensions = ["-extfile", self.path / "san.ext"]
+        if scenario == "pq-expired":
+            validity = [
+                "-not_before",
+                "20200101000000Z",
+                "-not_after",
+                "20200102000000Z",
+            ]
+        if scenario == "pq-anchor-mismatch":
+            issuer, issuer_key = self.path / "wrong-ca.pem", self.path / "wrong-ca.key"
+            openssl(
+                "req",
+                "-new",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-nodes",
+                "-days",
+                2,
+                "-subj",
+                "/CN=Wrong CA",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout",
+                issuer_key,
+                "-out",
+                issuer,
+            )
         leaf, _ = openssl(
             "x509",
             "-req",
@@ -132,17 +220,21 @@ class CA(HTTPServer):
             "-inform",
             "DER",
             "-CA",
-            self.cert,
+            issuer,
             "-CAkey",
-            self.key,
+            issuer_key,
             "-set_serial",
             index + 10,
-            "-days",
-            2,
-            "-copy_extensions",
-            "copy",
+            *validity,
+            *extensions,
         )
-        return leaf + self.cert.read_bytes()
+        if scenario == "pq-mtc":
+            # Only the signature algorithm changes: an MTC-shaped leaf whose
+            # key, name and validity are otherwise exactly right.
+            der = pem_der(leaf)
+            assert der.count(ECDSA_SHA256_OID) == 2, der.hex()
+            leaf = der_pem(der.replace(ECDSA_SHA256_OID, MTC_PROOF_OID))
+        return leaf + issuer.read_bytes()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -522,9 +614,6 @@ class Handler(BaseHTTPRequestHandler):
                     if ca.pq_first_poll_after_hold is None:
                         ca.pq_first_poll_after_hold = time.monotonic()
                         ca.pq_first_poll_after_hold_wall = time.time()
-            assert not (ca.scenario == "pq-processing" and order["profile"] == PQ), (
-                "accepted PQ finalize must not poll the order"
-            )
             if ca.scenario == "classical-long-hold" and order["profile"] != PQ:
                 ca.hold_started = time.monotonic()
                 self.reply(429, {}, retry_after=3600)
@@ -588,18 +677,76 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     self.reply(429, {}, retry_after=1)
                     return
-            self.reply(
-                200, {"status": "valid", "certificate": ca.base + f"/cert/{index}"}
-            )
+            valid = {"status": "valid", "certificate": ca.base + f"/cert/{index}"}
+            if order["profile"] == PQ:
+                valid["profile"] = PQ
+                if ca.scenario == "pq-cert-missing":
+                    del valid["certificate"]
+                elif ca.scenario == "pq-cert-duplicate":
+                    body = json.dumps(valid).encode()
+                    url = json.dumps(valid["certificate"]).encode()
+                    self.reply(200, body[:-1] + b', "certificate": ' + url + b"}")
+                    return
+            self.reply(200, valid)
         else:
-            assert action == "cert" and payload == b"" and order["profile"] != PQ
+            assert action == "cert" and payload == b""
             ca.downloads.append(order["profile"])
             ca.download_at = time.monotonic()
             if ca.scenario == "classical-download-hold":
                 ca.hold_started = ca.download_at
                 self.reply(429, {}, retry_after=3600)
                 return
-            self.reply(200, order["leaf"])
+            body = order["leaf"]
+            if order["profile"] == PQ and ca.scenario == "pq-truncated":
+                # A complete leaf followed by an intermediate cut mid-base64.
+                issuer = ca.cert.read_bytes()
+                body = body[: len(body) - len(issuer) // 2]
+            if order["profile"] == PQ and ca.scenario == "pq-oversized":
+                body += b"#" * (300 * 1024)
+            self.reply(200, body)
+
+
+def check_pq_download(scenario, log, proc, ca, hashes):
+    """One PQ download per order; a rejected one never replaces anything."""
+    expect = os.environ.get("PQC_EXPECT_MTC")
+    accepted = scenario == "pq-mtc" and expect == "fail-open"
+    if scenario == "pq-mtc":
+        assert expect in {"verify", "fail-open"}, "set PQC_EXPECT_MTC"
+    outcome = "validated (not published)" if accepted else "ML-DSA-65 order failed"
+    wait_for(
+        lambda: outcome in log.read_text(),
+        proc,
+        ca,
+        log,
+        f"{scenario}: PQ order did not reach '{outcome}'",
+    )
+    notes = log.read_text()
+    if scenario == "pq-mtc":
+        verifier = "carries an MTC proof that"
+        warning = "cannot verify MTC proofs; accepting the PQ certificate"
+        assert (warning if accepted else verifier) in notes, notes[-2500:]
+        assert (verifier if accepted else warning) not in notes
+        if accepted:
+            assert "Upgrade to a TLS library that can verify MTC proofs" in notes
+    else:
+        assert PQ_REJECTED[scenario] in notes, notes[-2500:]
+        assert "validated (not published)" not in notes
+    # A transport failure re-polls the durable order and downloads once more.
+    # A valid order without exactly one certificate URL downloads nothing.
+    pq_downloads = {
+        "pq-oversized": 2,
+        "pq-cert-missing": 0,
+        "pq-cert-duplicate": 0,
+    }.get(scenario, 1)
+    assert ca.created == ca.finalized == [CLASSIC, PQ], (ca.created, ca.finalized)
+    assert ca.downloads == [CLASSIC, *([PQ] * pq_downloads)], ca.downloads
+    assert len(ca.pq_posts) == 1, ca.pq_posts
+    assert all(
+        value == hashlib.sha256(chain.read_bytes()).digest()
+        for chain, value in hashes.items()
+    ), "a PQ download replaced the published classical certificate"
+    assert not ca.failures, ca.failures
+    print(f"PASS {scenario}: {'accepted with warning' if accepted else 'rejected'}")
 
 
 def check_nonce_retry(first, retry, fresh):
@@ -709,6 +856,10 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         }
         else "1s"
     )
+    # An MTC proof is not an X.509 signature, so a chain anchor cannot pass it.
+    issuance = (
+        "" if scenario == "pq-mtc" else f"autocert_ca_issuance_certificate {cert};"
+    )
     listener = f"unix:{path}/nginx.sock"
     config = path / "nginx.conf"
     other_server = (
@@ -743,7 +894,7 @@ events {{ worker_connections 64; }}
 http {{
     autocert_ca {ca.base}/directory;
     autocert_ca_trusted_certificate {cert};
-    autocert_ca_issuance_certificate {cert};
+    {issuance}
     autocert_store_path {path}/store;
     autocert_renew_before 1h;
     autocert_runtime_ttl {ttl};
@@ -832,7 +983,7 @@ http {{
             "paused PQ order contacted the CA during its hold"
         )
         wait_for(
-            lambda: "ML-DSA-65 order finalized (not published)" in log.read_text(),
+            lambda: "ML-DSA-65 order validated (not published)" in log.read_text(),
             proc,
             ca,
             log,
@@ -851,7 +1002,8 @@ http {{
             "PQ order resumed before the effective CA deadline"
         )
         assert ca.pq_names == [NAME], ca.pq_names
-        assert ca.finalized == [PQ], ca.finalized
+        # The classical retry may also finalize while the PQ order downloads.
+        assert ca.finalized.count(PQ) == 1, ca.finalized
         assert not ca.failures, ca.failures
         print("PASS pq-resume-ca-hold: PQ resumed only after the CA hold")
         return
@@ -890,6 +1042,9 @@ http {{
         assert ca.orders[1]["polls"] == 180, ca.orders[1]["polls"]
         assert ca.pq_names == [NAME], ca.pq_names
         print("PASS pq-poll-exhausted: final 429 released the paused order")
+        return
+    if scenario in {*PQ_REJECTED, "pq-mtc"}:
+        check_pq_download(scenario, log, proc, ca, hashes)
         return
     if scenario == "alpn-crossed-error":
         assert ca.pq_invalid_sent, "PQ authorization did not fail"
@@ -937,7 +1092,7 @@ http {{
         pq_expected = 1
     if pq_expected:
         wait_for(
-            lambda: log.read_text().count("finalized (not published)") == pq_expected,
+            lambda: log.read_text().count("validated (not published)") == pq_expected,
             proc,
             ca,
             log,
@@ -996,16 +1151,17 @@ http {{
     classics = [classic] * len(ca.names)
     if scenario == "classical-crossed-hold":
         assert ca.finalized == [CLASSIC, PQ], ca.finalized
-        assert ca.downloads == [CLASSIC], ca.downloads
+        assert ca.downloads == [CLASSIC, PQ], ca.downloads
         assert ca.created == [PQ, CLASSIC], ca.created
     elif scenario == "alpn-crossed-hold":
         assert ca.finalized == [PQ, CLASSIC], ca.finalized
-        assert ca.downloads == [CLASSIC], ca.downloads
+        # The parked PQ poll lets the classical order download first or last.
+        assert sorted(ca.downloads) == sorted([PQ, CLASSIC]), ca.downloads
         assert ca.created == [PQ, CLASSIC], ca.created
         assert ca.classic_attempts == 2, ca.classic_attempts
     else:
         assert ca.finalized == [*classics, *([PQ] * pq_expected)], ca.finalized
-        assert ca.downloads == classics, ca.downloads
+        assert ca.downloads == [*classics, *([PQ] * pq_expected)], ca.downloads
         assert ca.created == [
             *classics,
             *(
@@ -1132,6 +1288,8 @@ def main():
             "classical-download-hold",
             "pq-poll-exhausted",
             "mixed-policy",
+            *PQ_REJECTED,
+            "pq-mtc",
         ):
             run_case(args.nginx, root, cert, key, scenario)
 

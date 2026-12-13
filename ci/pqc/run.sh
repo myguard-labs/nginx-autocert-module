@@ -66,7 +66,8 @@ providers=$("$openssl" list -providers -provider default)
 grep -F default <<<"$providers" >/dev/null
 sha256sum "$root/ci/pqc/acme-fixture.py"
 PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/acme-fixture.py"
-PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs/nginx"
+# The pinned backend can verify MTC proofs, so an unanchored proof fails closed.
+PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs/nginx"
 if "$openssl" list -providers -provider pqc-provider-does-not-exist >"$scratch/provider.log" 2>&1; then
   echo 'unavailable provider unexpectedly loaded' >&2
   exit 1

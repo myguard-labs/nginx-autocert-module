@@ -2632,7 +2632,7 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
 
     ngx_log_error((rc == NGX_ERROR ? NGX_LOG_WARN : NGX_LOG_NOTICE),
                   order->log, 0, "autocert: ML-DSA-65 order %s for \"%V\"",
-                  rc == NGX_OK ? "finalized (not published)"
+                  rc == NGX_OK ? "validated (not published)"
                   : rc == NGX_DECLINED ? "not eligible" : "failed",
                   &order->domain);
 
