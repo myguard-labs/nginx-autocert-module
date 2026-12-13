@@ -191,6 +191,16 @@ ngx_autocert_acme_client_set_origin( ngx_autocert_acme_client_t *client,
                                      ngx_pool_t *pool, ngx_str_t *dir_url );
 
 /*
+ * Return 1 when both URLs are absolute https:// URLs with the same host
+ * (case-insensitive), port and IPv6-literal form, else 0. Parsing copies the
+ * hosts into pool.
+ */
+ngx_uint_t ngx_autocert_acme_same_origin(ngx_pool_t *pool, ngx_str_t *a,
+    ngx_str_t *b);
+ngx_uint_t ngx_autocert_acme_same_resource(ngx_pool_t *pool, ngx_str_t *a,
+    ngx_str_t *b);
+
+/*
  * Cancel the single in-flight request (if any) WITHOUT calling its handler:
  * detach its pending resolver/socket event so it can't fire on memory the
  * caller is about to free. For the `master_process off` reload teardown. No-op

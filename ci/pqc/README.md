@@ -1,10 +1,10 @@
 # Experimental local PQC fixture
 
 Run `bash ci/pqc/run.sh` on Linux with a C toolchain, Perl, make, curl,
-Python 3, ripgrep, PCRE2 and zlib development headers. The build uses an addon
-alias in a private directory under `/tmp` so checkout spaces and punctuation
-do not enter nginx's generated Makefile. Downloads are bounded and SHA-256
-checked. The script builds a standalone nginx against the pinned
+Python 3.10 or later, ripgrep, PCRE2 and zlib development headers. The build
+uses an addon alias in a private directory under `/tmp` so checkout spaces and
+punctuation do not enter nginx's generated Makefile. Downloads are bounded and
+SHA-256 checked. The script builds a standalone nginx against the pinned
 OpenSSL source and creates a short-lived local test CA and server certificate
 in a private temporary directory. It verifies the certificate and nginx
 configuration, checks that a nonexistent provider is rejected, and performs
@@ -57,7 +57,24 @@ with a truncated chain, an oversized body, a SAN or key mismatch, an expired
 leaf or an untrusted issuer, and fails a valid PQ order without exactly
 one certificate URL. An MTC-shaped leaf fails on a backend that can
 verify MTC proofs (`PQC_EXPECT_MTC=verify`, the pinned lane) and is accepted
-with an upgrade warning on one that cannot (`PQC_EXPECT_MTC=fail-open`). It
+with an upgrade warning on one that cannot (`PQC_EXPECT_MTC=fail-open`).
+Thirteen `pq-alt-*` scenarios cover certificate alternates from the `Link`
+header. They check that the standalone candidate is reported before the first
+alternate poll and that `202` polls honour `Retry-After`. Links outside the CA
+origin, other relations, anchored links and a malformed field are never
+fetched, and alternates past the limit of two are ignored. Targets with a
+fragment, a dot segment or an invalid percent escape are refused, and other
+spellings of a URL already seen take no slot. A query-only alternate URL is
+fetched as `/?query` and signed as the CA wrote it; a `..` in its query is not
+a dot segment, and a certificate URL with a query still resolves `/path` links
+against its origin. A `rel` value with quoted-pair escapes is unescaped before
+it is matched. An invalid `Retry-After`, an HTTP-date with a zone other than
+`GMT`, a SAN mismatch, a `404` and a `429` are quarantined. All three HTTP-date
+forms of `Retry-After` are honoured, and a quarantining `429` still holds the
+other alternate's next poll. The six-poll budget and a wait
+beyond an hour abandon an alternate. A classical renewal completes while an
+alternate is pending. An allocation failure while collecting alternates,
+forced by a test-build hook, keeps the standalone candidate. It
 blocks PQ newOrder for absent, unknown or malformed advertisements and checks
 CA and mode isolation, rejection of a mismatched response profile, and retry
 after an ambiguous problem type. Two hold controls cover a configured CA

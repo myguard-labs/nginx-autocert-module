@@ -88,6 +88,24 @@
 #define NGX_AUTOCERT_CLASSIC_HOLD_MAX   10      /* seconds */
 #define NGX_AUTOCERT_ORDER_PROFILE_MEMBERS  64
 
+/* PQC-08b alternate polling. Each alternate has its own budget: a 202 waits
+ * for its Retry-After (or the default), plus up to 10% jitter. A single wait
+ * beyond ALT_WAIT_MAX abandons that alternate instead of polling it early. */
+#define NGX_AUTOCERT_ALT_POLL_MAX       6
+#define NGX_AUTOCERT_ALT_DEFAULT_DELAY  5       /* s, 202 without Retry-After */
+#define NGX_AUTOCERT_ALT_WAIT_MAX       3600    /* s */
+#define NGX_AUTOCERT_ALT_URL_MAX        2048
+
+/* Test builds only: an alternate link whose target starts with "/alt-nomem/"
+ * fails its allocation, so the e2e suite can drive the out-of-memory path. */
+#if (NGX_AUTOCERT_TEST)
+#define NGX_AUTOCERT_TEST_ALT_NOMEM(uri, len)                                 \
+    ((len) > sizeof("/alt-nomem/") - 1                                        \
+     && ngx_strncmp((uri), "/alt-nomem/", sizeof("/alt-nomem/") - 1) == 0)
+#else
+#define NGX_AUTOCERT_TEST_ALT_NOMEM(uri, len)  0
+#endif
+
 
 static void ngx_autocert_order_directory_done(
     ngx_autocert_acme_request_t *req, ngx_int_t rc);
@@ -125,6 +143,15 @@ static void ngx_autocert_order_poll_order_timer(ngx_event_t *ev);
 static void ngx_autocert_order_poll_order_done(
     ngx_autocert_acme_request_t *req, ngx_int_t rc);
 static ngx_int_t ngx_autocert_order_download(ngx_autocert_order_t *order);
+static ngx_int_t ngx_autocert_order_validate_cert(ngx_autocert_order_t *order,
+    ngx_str_t *chain);
+static ngx_int_t ngx_autocert_order_alt_collect(ngx_autocert_order_t *order,
+    ngx_autocert_acme_request_t *req);
+static ngx_msec_t ngx_autocert_order_alt_jitter(ngx_msec_t base);
+static void ngx_autocert_order_alt_next(ngx_autocert_order_t *order);
+static void ngx_autocert_order_alt_timer(ngx_event_t *ev);
+static void ngx_autocert_order_alt_done(ngx_autocert_acme_request_t *req,
+    ngx_int_t rc);
 static void ngx_autocert_order_download_done(
     ngx_autocert_acme_request_t *req, ngx_int_t rc);
 static ngx_int_t ngx_autocert_order_store(ngx_autocert_order_t *order);
@@ -373,6 +400,8 @@ ngx_autocert_order_start(ngx_autocert_order_t *order)
     order->finalize_retried = 0;
     order->download_retried = 0;
     order->retry_after = 0;
+    order->alt_n = 0;
+    order->alt_cur = 0;
     ngx_str_null(&order->order_url);
     ngx_str_null(&order->finalize_url);
     ngx_str_null(&order->new_order_url);
@@ -3037,7 +3066,7 @@ ngx_autocert_order_leaf_is_mtc(X509 *leaf)
  * Returns NGX_OK if usable, NGX_ERROR otherwise.
  */
 static ngx_int_t
-ngx_autocert_order_validate_cert(ngx_autocert_order_t *order)
+ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain)
 {
     BIO              *bio;
     X509             *leaf, *x;
@@ -3057,7 +3086,7 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order)
     ctx = NULL;
     untrusted = NULL;
 
-    bio = BIO_new_mem_buf(order->cert_chain.data, (int) order->cert_chain.len);
+    bio = BIO_new_mem_buf(chain->data, (int) chain->len);
     if (bio == NULL) {
         return NGX_ERROR;
     }
@@ -3368,8 +3397,6 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         return;
     }
 
-    ngx_destroy_pool(req->pool);
-
     /*
      * Validate the downloaded pair BEFORE it can replace a good on-disk cert.
      * A buggy/malicious ACME server can return a 200 with a body that is not a
@@ -3378,7 +3405,8 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
      * the renewal backoff, so workers would fail to load on the next reload/
      * restart. Reject here instead: the live cert stays, renewal retries.
      */
-    if (ngx_autocert_order_validate_cert(order) != NGX_OK) {
+    if (ngx_autocert_order_validate_cert(order, &order->cert_chain) != NGX_OK) {
+        ngx_destroy_pool(req->pool);
         ngx_log_error(
             NGX_LOG_ERR, order->log, 0,
             "autocert: downloaded certificate for \"%V\" is not usable; "
@@ -3388,12 +3416,40 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         return;
     }
 
-    /* A validated PQ certificate stays an in-memory candidate. Publishing it
-     * is a separate step with its own serving checks. */
+    /*
+     * A validated PQ certificate stays an in-memory candidate. Publishing it
+     * is a separate step with its own serving checks. The standalone
+     * candidate is reported first; alternates named by the response's Link
+     * header are then polled while the order is paused, so neither this
+     * candidate nor classical renewal waits for them.
+     */
     if (order->pqc) {
-        ngx_autocert_order_finish(order, NGX_OK);
+        ngx_uint_t  i;
+
+        if (ngx_autocert_order_alt_collect(order, req) != NGX_OK) {
+            /* Alternates are optional; never lose the validated candidate. */
+            order->alt_n = 0;
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: could not collect PQ alternates for "
+                          "\"%V\"; keeping the standalone candidate",
+                          &order->domain);
+        }
+        ngx_destroy_pool(req->pool);
+
+        if (order->on_candidate != NULL) {
+            order->on_candidate(order, 0);
+        }
+
+        for (i = 0; i < order->alt_n; i++) {
+            order->alt[i].due = ngx_current_msec
+                                + ngx_autocert_order_alt_jitter(
+                                      NGX_AUTOCERT_ORDER_FIN_DELAY);
+        }
+        ngx_autocert_order_alt_next(order);
         return;
     }
+
+    ngx_destroy_pool(req->pool);
 
     /* M6b step 10: persist to disk. */
     if (ngx_autocert_order_store(order) != NGX_OK) {
@@ -3405,6 +3461,765 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                   "autocert: certificate issued and stored for \"%V\"",
                   &order->domain);
     ngx_autocert_order_finish(order, NGX_OK);
+}
+
+
+/*
+ * PQC-08b: certificate alternates.
+ *
+ * RFC 8555 section 7.4.2 lets the certificate response name other variants
+ * with `Link: <url>;rel="alternate"`. A landmark-relative MTC is one such
+ * variant: it may not exist yet, so the CA answers 202 with a Retry-After
+ * until it does. Each accepted alternate is polled on its own bounded,
+ * jittered schedule over the same authenticated POST-as-GET path, validated
+ * like the standalone certificate, and quarantined on any defect. A bad or
+ * missing alternate never replaces or delays the standalone candidate.
+ */
+
+/* RFC 9110 tchar */
+static ngx_uint_t
+ngx_autocert_order_tchar(u_char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')
+           || (c >= 'a' && c <= 'z')
+           || (c != '\0' && ngx_strchr("!#$%&'*+-.^_`|~", c) != NULL);
+}
+
+
+/*
+ * A rel value is a space-separated list of relation types (RFC 8288 3.3).
+ * The value may come from a quoted-string, so a quoted-pair ("\x") stands
+ * for the character after the backslash. The caller checked that no value
+ * ends in a lone backslash, and a token value cannot contain one.
+ */
+static ngx_uint_t
+ngx_autocert_order_rel_alternate(u_char *p, u_char *last)
+{
+    static u_char  alternate[] = "alternate";
+    u_char         c;
+    size_t         n;
+    ngx_uint_t     end, match;
+
+    n = 0;
+    match = 1;
+
+    for ( ;; ) {
+        end = (p == last);
+        c = ' ';
+        if (!end) {
+            c = *p++;
+            if (c == '\\' && p < last) {
+                c = *p++;
+            }
+        }
+
+        if (c == ' ' || c == '\t') {
+            if (match && n == sizeof(alternate) - 1) {
+                return 1;
+            }
+            if (end) {
+                return 0;
+            }
+            n = 0;
+            match = 1;
+            continue;
+        }
+
+        if (n >= sizeof(alternate) - 1 || ngx_tolower(c) != alternate[n]) {
+            match = 0;
+        }
+        n++;
+    }
+}
+
+
+/* The end of an https URL's authority: its first '/' or '?', or its end. */
+static u_char *
+ngx_autocert_order_url_target(ngx_str_t *url)
+{
+    u_char  *p, *last;
+
+    last = url->data + url->len;
+
+    for (p = url->data + sizeof("https://") - 1; p < last; p++) {
+        if (*p == '/' || *p == '?') {
+            break;
+        }
+    }
+
+    return p;
+}
+
+
+/*
+ * Whether an https URL's target is free of fragments and of dot segments
+ * ("." or "..", in any escaped spelling), which would make two spellings of
+ * one resource compare unequal (RFC 3986 6.2.2.3). The query is not checked.
+ */
+static ngx_uint_t
+ngx_autocert_order_alt_url_normal(ngx_str_t *url)
+{
+    u_char      *p, *last;
+    ngx_uint_t   dots, other;
+
+    last = url->data + url->len;
+
+    if (ngx_strlchr(url->data, last, '#') != NULL) {
+        return 0;
+    }
+
+    p = ngx_autocert_order_url_target(url);
+
+    while (p < last && *p == '/') {
+        dots = 0;
+        other = 0;
+
+        for (p++; p < last && *p != '/' && *p != '?'; p++) {
+            if (*p == '.') {
+                dots++;
+
+            } else if (last - p >= 3 && p[0] == '%' && p[1] == '2'
+                       && (p[2] == 'e' || p[2] == 'E'))
+            {
+                dots++;
+                p += 2;
+
+            } else {
+                other = 1;
+            }
+        }
+
+        if (!other && (dots == 1 || dots == 2)) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
+/*
+ * Accept one alternate target if it is usable. An absolute-path reference
+ * ("/path") resolves against the certificate URL's origin; every other
+ * relative form is refused. The result must be an https URL in the CA
+ * directory's origin, without a fragment or dot segment, distinct from the
+ * certificate URL and earlier alternates, and within the per-order limit.
+ * Returns NGX_ERROR only on allocation failure; a refused target is logged
+ * and skipped.
+ */
+static ngx_int_t
+ngx_autocert_order_alt_add(ngx_autocert_order_t *order, u_char *uri,
+    size_t len, ngx_uint_t n)
+{
+    ngx_autocert_order_alt_t  *alt;
+    ngx_str_t                  url;
+    size_t                     authority;
+    ngx_uint_t                 i;
+
+    if (len == 0 || len > NGX_AUTOCERT_ALT_URL_MAX) {
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: PQ alternate link %ui for \"%V\" is empty "
+                      "or too long; ignoring it", n, &order->domain);
+        return NGX_OK;
+    }
+
+    /* A '%' must start an escape. The target is kept as written; only the
+     * comparison below decodes escapes. */
+    for (i = 0; i < len; i++) {
+        if (uri[i] == '%'
+            && (len - i < 3 || ngx_hextoi(&uri[i + 1], 2) == NGX_ERROR))
+        {
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: PQ alternate link %ui for \"%V\" has an "
+                          "invalid percent escape; ignoring it",
+                          n, &order->domain);
+            return NGX_OK;
+        }
+    }
+
+    authority = 0;
+    if (uri[0] == '/' && (len == 1 || uri[1] != '/')) {
+        /* cert_url passed the client's URL parser, so it is https://... */
+        if (order->cert_url.len > sizeof("https://") - 1) {
+            authority = ngx_autocert_order_url_target(&order->cert_url)
+                        - order->cert_url.data;
+        }
+        if (authority == 0) {
+            return NGX_OK;
+        }
+    }
+
+    url.len = authority + len;
+    url.data = ngx_pnalloc(order->pool, url.len);
+    if (url.data == NULL || NGX_AUTOCERT_TEST_ALT_NOMEM(uri, len)) {
+        return NGX_ERROR;
+    }
+    ngx_memcpy(url.data, order->cert_url.data, authority);
+    ngx_memcpy(url.data + authority, uri, len);
+
+    if (!ngx_autocert_acme_same_origin(order->pool, &order->directory_url,
+                                       &url))
+    {
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: PQ alternate link %ui for \"%V\" is not an "
+                      "https URL in the CA directory origin; ignoring it",
+                      n, &order->domain);
+        return NGX_OK;
+    }
+
+    if (!ngx_autocert_order_alt_url_normal(&url)) {
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: PQ alternate link %ui for \"%V\" has a "
+                      "fragment or dot segment; ignoring it",
+                      n, &order->domain);
+        return NGX_OK;
+    }
+
+    /* Compare parsed URLs, so another spelling cannot take a second slot. */
+    if (ngx_autocert_acme_same_resource(order->pool, &url, &order->cert_url)) {
+        return NGX_OK;
+    }
+    for (i = 0; i < order->alt_n; i++) {
+        if (ngx_autocert_acme_same_resource(order->pool, &url,
+                                            &order->alt[i].url))
+        {
+            return NGX_OK;
+        }
+    }
+
+    if (order->alt_n == NGX_AUTOCERT_ORDER_ALT_MAX) {
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: PQ alternate link %ui for \"%V\" exceeds "
+                      "the limit of %d alternates; ignoring it",
+                      n, &order->domain, NGX_AUTOCERT_ORDER_ALT_MAX);
+        return NGX_OK;
+    }
+
+    alt = &order->alt[order->alt_n++];
+    ngx_memzero(alt, sizeof(ngx_autocert_order_alt_t));
+    alt->url = url;
+    alt->state = NGX_AUTOCERT_ALT_PENDING;
+
+    return NGX_OK;
+}
+
+
+/*
+ * Collect rel="alternate" targets from one Link field value (RFC 8288 3):
+ *   link-value = "<" URI-Reference ">" *( OWS ";" OWS link-param )
+ *   link-param = token BWS [ "=" BWS ( token / quoted-string ) ]
+ * Only a link's first rel parameter counts. A link with an anchor parameter
+ * describes some other context than this response (RFC 8288 3.2), so it is
+ * skipped, as the RFC allows. Returns NGX_OK, NGX_DECLINED for
+ * a malformed value (the caller discards the whole field), or NGX_ERROR on
+ * allocation failure.
+ */
+static ngx_int_t
+ngx_autocert_order_alt_field(ngx_autocert_order_t *order, ngx_str_t *value,
+    ngx_uint_t *seen)
+{
+    u_char      *p, *last, *uri, *uri_end, *name, *name_end, *v, *v_end;
+    ngx_uint_t   alternate, anchored, rel_seen;
+
+    p = value->data;
+    last = p + value->len;
+
+    for ( ;; ) {
+        while (p < last && (*p == ' ' || *p == '\t' || *p == ',')) {
+            p++;
+        }
+        if (p == last) {
+            return NGX_OK;
+        }
+        if (*p != '<') {
+            return NGX_DECLINED;
+        }
+
+        uri = ++p;
+        while (p < last && *p != '>') {
+            p++;
+        }
+        if (p == last) {
+            return NGX_DECLINED;
+        }
+        uri_end = p++;
+
+        alternate = 0;
+        anchored = 0;
+        rel_seen = 0;
+
+        for ( ;; ) {
+            while (p < last && (*p == ' ' || *p == '\t')) {
+                p++;
+            }
+            if (p == last || *p == ',') {
+                break;
+            }
+            if (*p++ != ';') {
+                return NGX_DECLINED;
+            }
+            while (p < last && (*p == ' ' || *p == '\t')) {
+                p++;
+            }
+
+            name = p;
+            while (p < last && ngx_autocert_order_tchar(*p)) {
+                p++;
+            }
+            if (p == name) {
+                return NGX_DECLINED;
+            }
+            name_end = p;
+
+            while (p < last && (*p == ' ' || *p == '\t')) {
+                p++;
+            }
+
+            v = NULL;
+            v_end = NULL;
+            if (p < last && *p == '=') {
+                p++;
+                while (p < last && (*p == ' ' || *p == '\t')) {
+                    p++;
+                }
+                if (p < last && *p == '"') {
+                    v = ++p;
+                    while (p < last && *p != '"') {
+                        if (*p == '\\' && ++p == last) {
+                            return NGX_DECLINED;
+                        }
+                        p++;
+                    }
+                    if (p == last) {
+                        return NGX_DECLINED;
+                    }
+                    v_end = p++;
+
+                } else {
+                    v = p;
+                    while (p < last && ngx_autocert_order_tchar(*p)) {
+                        p++;
+                    }
+                    if (p == v) {
+                        return NGX_DECLINED;
+                    }
+                    v_end = p;
+                }
+            }
+
+            if (!rel_seen && name_end - name == 3
+                && ngx_strncasecmp(name, (u_char *) "rel", 3) == 0)
+            {
+                rel_seen = 1;
+                alternate = v != NULL
+                            && ngx_autocert_order_rel_alternate(v, v_end);
+
+            } else if (name_end - name == 6
+                       && ngx_strncasecmp(name, (u_char *) "anchor", 6) == 0)
+            {
+                anchored = 1;
+            }
+        }
+
+        if (alternate && !anchored) {
+            (*seen)++;
+            if (ngx_autocert_order_alt_add(order, uri, uri_end - uri, *seen)
+                != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+}
+
+
+static ngx_int_t
+ngx_autocert_order_alt_collect(ngx_autocert_order_t *order,
+    ngx_autocert_acme_request_t *req)
+{
+    ngx_autocert_acme_header_t  *h;
+    ngx_uint_t                   i, n, seen;
+    ngx_int_t                    rc;
+
+    order->alt_n = 0;
+    if (req->headers == NULL) {
+        return NGX_OK;
+    }
+
+    seen = 0;
+    h = req->headers->elts;
+    for (i = 0; i < req->headers->nelts; i++) {
+        if (h[i].name.len != sizeof("Link") - 1
+            || ngx_strncasecmp(h[i].name.data, (u_char *) "Link",
+                               sizeof("Link") - 1) != 0)
+        {
+            continue;
+        }
+
+        n = order->alt_n;
+        rc = ngx_autocert_order_alt_field(order, &h[i].value, &seen);
+        if (rc == NGX_ERROR) {
+            return NGX_ERROR;
+        }
+        if (rc == NGX_DECLINED) {
+            order->alt_n = n;
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: malformed Link header in the PQ "
+                          "certificate response for \"%V\"; ignoring it",
+                          &order->domain);
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Match p..last against a date template: 'd' is a digit, '_' a digit or SP,
+ * 'm' a month name, anything else itself.
+ */
+static ngx_uint_t
+ngx_autocert_order_date_shape(u_char *p, u_char *last, const char *shape)
+{
+    static const char  months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    ngx_uint_t         m;
+
+    for ( ; *shape != '\0'; shape++) {
+        if (p == last) {
+            return 0;
+        }
+
+        switch (*shape) {
+
+        case 'd':
+            if (*p < '0' || *p > '9') {
+                return 0;
+            }
+            p++;
+            break;
+
+        case '_':
+            if (*p != ' ' && (*p < '0' || *p > '9')) {
+                return 0;
+            }
+            p++;
+            break;
+
+        case 'm':
+            if (last - p < 3) {
+                return 0;
+            }
+            for (m = 0; m < 12; m++) {
+                if (ngx_strncmp(p, &months[m * 3], 3) == 0) {
+                    break;
+                }
+            }
+            if (m == 12) {
+                return 0;
+            }
+            p += 3;
+            break;
+
+        default:
+            if (*p != (u_char) *shape) {
+                return 0;
+            }
+            p++;
+        }
+    }
+
+    return p == last;
+}
+
+
+/*
+ * Whether a value is exactly an HTTP-date (RFC 9110 5.6.7): an IMF-fixdate
+ * "Sun, 06 Nov 1994 08:49:37 GMT", an rfc850-date
+ * "Sunday, 06-Nov-94 08:49:37 GMT" or an asctime-date
+ * "Sun Nov  6 08:49:37 1994". ngx_parse_http_time() reads the fields but not
+ * the zone or anything after the seconds, so a value must pass this first.
+ */
+static ngx_uint_t
+ngx_autocert_order_http_date(ngx_str_t *value)
+{
+    static const char  *days[] = {
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+        "Sunday"
+    };
+    u_char             *p, *last;
+    size_t              n;
+    ngx_uint_t          i;
+
+    p = value->data;
+    last = p + value->len;
+
+    for (n = 0; p + n < last && p[n] != ',' && p[n] != ' '; n++) {
+        /* the day name */
+    }
+
+    for (i = 0; i < sizeof(days) / sizeof(days[0]); i++) {
+        if (n == 3 && ngx_strncmp(p, days[i], 3) == 0) {
+            return ngx_autocert_order_date_shape(p + 3, last,
+                                                 ", dd m dddd dd:dd:dd GMT")
+                   || ngx_autocert_order_date_shape(p + 3, last,
+                                                    " m _d dd:dd:dd dddd");
+        }
+
+        if (n > 3 && n == ngx_strlen(days[i])
+            && ngx_strncmp(p, days[i], n) == 0)
+        {
+            return ngx_autocert_order_date_shape(p + n, last,
+                                                 ", dd-m-dd dd:dd:dd GMT");
+        }
+    }
+
+    return 0;
+}
+
+
+/* Spread polls of several alternates and orders: add up to 10% of base. */
+static ngx_msec_t
+ngx_autocert_order_alt_jitter(ngx_msec_t base)
+{
+    return base + (ngx_msec_t) ngx_random() % (base / 10 + 1);
+}
+
+
+/* Schedule another poll of a pending alternate, or abandon it once its own
+ * poll budget is spent. delay is a lower bound; jitter only adds to it. */
+static void
+ngx_autocert_order_alt_retry(ngx_autocert_order_t *order,
+    ngx_autocert_order_alt_t *alt, ngx_msec_t delay)
+{
+    if (alt->tries >= NGX_AUTOCERT_ALT_POLL_MAX) {
+        alt->state = NGX_AUTOCERT_ALT_ABANDONED;
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: PQ alternate %ui for \"%V\" not ready after "
+                      "%ui polls; abandoned", (ngx_uint_t) (alt - order->alt)
+                      + 1, &order->domain, alt->tries);
+        return;
+    }
+
+    if (delay < NGX_AUTOCERT_ORDER_FIN_DELAY) {
+        delay = NGX_AUTOCERT_ORDER_FIN_DELAY;
+    }
+    alt->due = ngx_current_msec + ngx_autocert_order_alt_jitter(delay);
+}
+
+
+/* Arm the timer for the earliest pending alternate, or finish the order. */
+static void
+ngx_autocert_order_alt_next(ngx_autocert_order_t *order)
+{
+    ngx_msec_int_t  wait, best;
+    ngx_uint_t      i, found, valid;
+
+    found = 0;
+    valid = 0;
+    best = 0;
+    for (i = 0; i < order->alt_n; i++) {
+        if (order->alt[i].state == NGX_AUTOCERT_ALT_VALID) {
+            valid++;
+        }
+        if (order->alt[i].state != NGX_AUTOCERT_ALT_PENDING) {
+            continue;
+        }
+        wait = (ngx_msec_int_t) (order->alt[i].due - ngx_current_msec);
+        if (!found || wait < best) {
+            best = wait;
+            found = 1;
+        }
+    }
+
+    if (!found) {
+        if (order->alt_n != 0) {
+            ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                          "autocert: PQ alternates for \"%V\" settled, %ui "
+                          "of %ui valid", &order->domain, valid,
+                          order->alt_n);
+        }
+        ngx_autocert_order_finish(order, NGX_OK);
+        return;
+    }
+
+    ngx_memzero(&order->order_timer, sizeof(ngx_event_t));
+    order->order_timer.handler = ngx_autocert_order_alt_timer;
+    order->order_timer.data = order;
+    order->order_timer.log = order->log;
+    order->order_timer.cancelable = 1;
+    ngx_add_timer(&order->order_timer,
+                  ngx_autocert_order_poll_delay(
+                      order, best > 0 ? (ngx_msec_t) best : 0));
+    ngx_autocert_order_pause(order);
+}
+
+
+static void
+ngx_autocert_order_alt_timer(ngx_event_t *ev)
+{
+    ngx_autocert_order_t      *order = ev->data;
+    ngx_autocert_order_alt_t  *alt;
+    ngx_str_t                  empty = ngx_null_string;
+    ngx_msec_int_t             wait, best;
+    ngx_uint_t                 i, pick;
+
+    if (ngx_autocert_order_resume_timer(ev) != NGX_OK) {
+        return;
+    }
+
+    pick = order->alt_n;
+    best = 0;
+    for (i = 0; i < order->alt_n; i++) {
+        if (order->alt[i].state != NGX_AUTOCERT_ALT_PENDING) {
+            continue;
+        }
+        wait = (ngx_msec_int_t) (order->alt[i].due - ngx_current_msec);
+        if (pick == order->alt_n || wait < best) {
+            best = wait;
+            pick = i;
+        }
+    }
+
+    if (pick == order->alt_n || best > 0) {
+        ngx_autocert_order_alt_next(order);
+        return;
+    }
+
+    order->alt_cur = pick;
+    alt = &order->alt[pick];
+    alt->tries++;
+
+    ngx_log_debug3(NGX_LOG_DEBUG_CORE, order->log, 0,
+                   "autocert: PQ alternate %ui poll %ui for \"%V\"",
+                   pick + 1, alt->tries, &order->domain);
+
+    if (ngx_autocert_account_post(order->account, &alt->url, &empty,
+                                  ngx_autocert_order_alt_done, order)
+        != NGX_OK)
+    {
+        ngx_autocert_order_alt_retry(order, alt, NGX_AUTOCERT_ORDER_FIN_DELAY);
+        ngx_autocert_order_alt_next(order);
+    }
+}
+
+
+static void
+ngx_autocert_order_alt_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
+{
+    ngx_autocert_order_t      *order;
+    ngx_autocert_order_alt_t  *alt;
+    ngx_str_t                 *ra;
+    ngx_uint_t                 status, variant;
+    ngx_int_t                  secs;
+    time_t                     when, now;
+
+    if (req == NULL) {
+        return;
+    }
+
+    order = req->data;
+    ngx_autocert_order_note_retry_after(order, req);
+    alt = &order->alt[order->alt_cur];
+    variant = order->alt_cur + 1;
+    status = req->status;
+
+    ngx_log_debug3(NGX_LOG_DEBUG_CORE, order->log, 0,
+                   "autocert: PQ alternate %ui done rc:%i status:%ui",
+                   variant, rc, status);
+
+    if (rc == NGX_OK && status == 200) {
+        if (req->body_out.len == 0
+            || ngx_autocert_order_dup(order, &alt->chain, &req->body_out)
+               != NGX_OK
+            || ngx_autocert_order_validate_cert(order, &alt->chain) != NGX_OK)
+        {
+            alt->state = NGX_AUTOCERT_ALT_QUARANTINED;
+            ngx_str_null(&alt->chain);
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: PQ alternate %ui for \"%V\" is not "
+                          "usable; quarantined, the standalone candidate "
+                          "stays", variant, &order->domain);
+
+        } else {
+            alt->state = NGX_AUTOCERT_ALT_VALID;
+            ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                          "autocert: PQ alternate %ui for \"%V\" validated",
+                          variant, &order->domain);
+        }
+        ngx_destroy_pool(req->pool);
+
+        if (alt->state == NGX_AUTOCERT_ALT_VALID
+            && order->on_candidate != NULL)
+        {
+            order->on_candidate(order, variant);
+        }
+        ngx_autocert_order_alt_next(order);
+        return;
+    }
+
+    if (rc == NGX_OK && status == 202) {
+        /* Retry-After is delta-seconds or an HTTP-date. A value that is
+         * neither is a defective response, not a hint to ignore. */
+        secs = NGX_AUTOCERT_ALT_DEFAULT_DELAY;
+        ra = ngx_autocert_acme_header(req, "Retry-After");
+        if (ra != NULL) {
+            secs = ngx_atoi(ra->data, ra->len);
+            if (secs == NGX_ERROR && ngx_autocert_order_http_date(ra)) {
+                now = ngx_time();
+                when = ngx_parse_http_time(ra->data, ra->len);
+                if (when != NGX_ERROR) {
+                    secs = when - now > NGX_AUTOCERT_ALT_WAIT_MAX
+                           ? NGX_AUTOCERT_ALT_WAIT_MAX + 1
+                           : when > now ? (ngx_int_t) (when - now) : 0;
+                }
+            }
+        }
+        ngx_destroy_pool(req->pool);
+
+        if (secs == NGX_ERROR) {
+            alt->state = NGX_AUTOCERT_ALT_QUARANTINED;
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: PQ alternate %ui for \"%V\" sent an "
+                          "invalid Retry-After; quarantined",
+                          variant, &order->domain);
+
+        } else if (secs > NGX_AUTOCERT_ALT_WAIT_MAX) {
+            alt->state = NGX_AUTOCERT_ALT_ABANDONED;
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: PQ alternate %ui for \"%V\" asks to wait "
+                          "longer than %d s; abandoned",
+                          variant, &order->domain, NGX_AUTOCERT_ALT_WAIT_MAX);
+
+        } else {
+            ngx_autocert_order_alt_retry(order, alt, (ngx_msec_t) secs * 1000);
+        }
+
+        ngx_autocert_order_alt_next(order);
+        return;
+    }
+
+    ngx_destroy_pool(req->pool);
+
+    if (rc == NGX_OK && status >= 400 && status < 500) {
+        /* A 429 too: the alternate is optional, so it is not polled again.
+         * The CA's hold still reaches other work through order->retry_after,
+         * recorded above. */
+        alt->state = NGX_AUTOCERT_ALT_QUARANTINED;
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: PQ alternate %ui for \"%V\" answered %ui; "
+                      "quarantined", variant, &order->domain, status);
+
+    } else {
+        /* Transport failure, 5xx or an unexpected success status: retry
+         * within this alternate's budget. */
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: PQ alternate %ui for \"%V\" got no usable "
+                      "response (rc:%i status:%ui); re-polling",
+                      variant, &order->domain, rc, status);
+        ngx_autocert_order_alt_retry(order, alt, NGX_AUTOCERT_ORDER_FIN_DELAY);
+    }
+
+    ngx_autocert_order_alt_next(order);
 }
 
 
