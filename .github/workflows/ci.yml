@@ -1,4 +1,4 @@
-# sync-sha: 52ed035172265155674b55363ee8a1f856c6858d9884edc87082dc493358961c
+# sync-sha: fd4112ab1cdaf6d1e389e8f1aaaf91b3eb6746b93ce29037ca7caee137f3f9b9
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
