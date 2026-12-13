@@ -113,3 +113,35 @@ jobs:
         run: bash ci/pqc/test-controls.sh
       - name: Build and verify local fixture
         run: bash ci/pqc/run.sh
+
+  # PQC-08c-3: the fixture job above builds a pinned OpenSSL that can verify
+  # MTC proofs. The module ships against the packaged libssl-nginx 4.1.1,
+  # which cannot; this job builds against those exact packaged debs and runs
+  # the fail-open `pq-mtc` acceptance plus its verify negative control (see
+  # the ci/pqc/packaged-mtc.sh header). resolute provides the OpenSSL 3.5 CLI
+  # the ML-DSA-65 fixture CA needs, hence the digest-pinned container.
+  pqc-packaged-mtc:
+    name: Experimental PQC packaged fail-open
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+    defaults:
+      run:
+        # Container steps default to sh; the install step needs pipefail.
+        shell: bash
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential libpcre2-dev zlib1g-dev perl python3 curl \
+            ca-certificates openssl dpkg-dev libbrotli1 libzstd1 git
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build against packaged OpenSSL and run fail-open MTC acceptance
+        run: bash ci/pqc/packaged-mtc.sh
