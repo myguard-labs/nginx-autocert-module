@@ -1022,7 +1022,8 @@ ngx_http_autocert_pqc_reason(ngx_autocert_pqc_status_e status)
         "not-implemented",
         "pq-order-configured",
         "hybrid-groups-configured",
-        "hybrid-opt-in-off"
+        "hybrid-opt-in-off",
+        "require-groups-enforced"
     };
 
     return reasons[status];
@@ -1099,7 +1100,7 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 /* Probe the actual HTTP context without changing it. The standalone
  * capability probe is also linked without libssl by the Windows tests. */
 static int
-ngx_http_autocert_has_hybrid_groups(SSL_CTX *ctx)
+ngx_http_autocert_has_groups(SSL_CTX *ctx, const char *groups)
 {
     SSL  *ssl;
     int   marked, supported;
@@ -1108,7 +1109,7 @@ ngx_http_autocert_has_hybrid_groups(SSL_CTX *ctx)
 
     ssl = SSL_new(ctx);
     supported = ssl != NULL
-                && SSL_set1_groups_list(ssl, NGX_AUTOCERT_HYBRID_GROUPS) == 1;
+                && SSL_set1_groups_list(ssl, groups) == 1;
     SSL_free(ssl);
 
     if (marked) {
@@ -1122,7 +1123,7 @@ ngx_http_autocert_has_hybrid_groups(SSL_CTX *ctx)
 
 
 static ngx_autocert_pqc_status_e
-ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf)
+ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf, const char *groups)
 {
     SSL_CTX  *ctx;
     long      min_version, max_version;
@@ -1148,7 +1149,7 @@ ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf)
         return NGX_AUTOCERT_PQC_TLS13_DISABLED;
     }
 
-    if (!ngx_http_autocert_has_hybrid_groups(ctx)) {
+    if (!ngx_http_autocert_has_groups(ctx, groups)) {
         return NGX_AUTOCERT_PQC_NO_ALGORITHMS;
     }
 
@@ -1229,10 +1230,28 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     ascf->pqc_tls = ascf->pqc_mode == NGX_AUTOCERT_PQC_AUTO
                     && !ascf->pqc_prefer_hybrid
                     ? NGX_AUTOCERT_PQC_HYBRID_OPT_IN_OFF
-                    : ngx_http_autocert_pqc_tls(sscf);
+                    : ngx_http_autocert_pqc_tls(sscf,
+                          ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE
+                          ? NGX_AUTOCERT_REQUIRE_GROUPS
+                          : NGX_AUTOCERT_HYBRID_GROUPS);
     ascf->pqc_acme = ngx_http_autocert_pqc_acme(amcf, &ascf->ca_conf, caps);
 
     if (ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE) {
+#if (NGX_AUTOCERT_REQUIRE_KEX_ONLY)
+        if (ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS) {
+            /* The ClientHello callback limits each connection routed here
+             * to TLS 1.3 and the strict hybrid groups. */
+            ascf->pqc_tls = NGX_AUTOCERT_PQC_REQUIRE_GROUPS;
+            amcf->pqc_require = 1;
+            ngx_log_error(NGX_LOG_WARN, cf->log, 0,
+                          "autocert: pqc server \"%V\" mode=require tls=%s "
+                          "acme=classic(%s): test build enforces key "
+                          "exchange only", &cscf->server_name,
+                          ngx_http_autocert_pqc_reason(ascf->pqc_tls),
+                          ngx_http_autocert_pqc_reason(ascf->pqc_acme));
+            return NGX_OK;
+        }
+#endif
         /* Detecting algorithms and APIs cannot enforce either peer policy.
          * In particular, do not let an inherited or shared TLS context, a
          * static credential, or an ACME account admit a classical fallback. */
@@ -2001,7 +2020,11 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
                           "autocert: pqc CA group %ui mode=%s acme=classic(%s)",
                           n + 1,
                           entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO
-                          ? "auto" : "auto+off",
+                          ? "auto"
+                          : entries[n].pqc_modes == NGX_AUTOCERT_PQC_REQUIRE
+                          ? "require"
+                          : (entries[n].pqc_modes & NGX_AUTOCERT_PQC_REQUIRE)
+                          ? "mixed+require" : "auto+off",
                           entries[n].pqc_acme
                           == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
                           ? "mixed-policy"

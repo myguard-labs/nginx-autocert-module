@@ -355,6 +355,203 @@ grep -Fq 'PQC fixture: backend rejected requested hybrid group list' "$prefix/se
 unsupported 'simulated unsupported backend'
 stop
 
+# Key-exchange-only require needs a build configured with AUTOCERT_TEST=1 and
+# AUTOCERT_TEST_PQC_REQUIRE=1. The candidate above must still reject it.
+require_so=${PQC_GROUPS_REQUIRE_SO:-}
+require_bin=${PQC_GROUPS_REQUIRE_BIN:-}
+strict_rejected() {
+    local label=$1 reason=$2
+    : > "$log"
+    if OPENSSL_CONF="$prefix/openssl.cnf" LD_PRELOAD="${3:-}" "$require_bin" -t \
+        -p "$prefix/" -c "$conf" > "$prefix/server.out" 2>&1; then
+        fail "$label must reject configuration"
+    fi
+    grep -Fq "\"autocert_pqc require\" cannot be enforced for server \"auto.example.test\" (TLS: $reason," \
+        "$prefix/server.out" "$log" || fail "$label rejected for an unexpected reason"
+    printf 'PASS %s rejected (%s)\n' "$label" "$reason"
+}
+
+if [[ -n $require_bin ]]; then
+    identify "$require_bin" "$require_so"
+    strict='autocert_pqc require;'
+    mixed_config "$require_so" '' "$strict" 'autocert_pqc auto;'
+    start "$require_bin" unmanaged "$classical"
+    grep -Fq 'mode=require tls=require-groups-enforced' "$log" "$prefix/server.out" \
+        || fail 'require test build status'
+    # The client sends only a P-256 share first; require the HelloRetryRequest.
+    PQC_GROUPS_EXPECT_HRR=1 check 'require SNI on unmanaged-default listener via HRR' \
+        "$port_a" auto.example.test 13 "$both" "$hybrid" auto
+    check 'require hybrid share first needs no HRR' \
+        "$port_a" auto.example.test 13 "$hybrid:P-256" "$hybrid" auto
+    rc=0
+    PQC_GROUPS_EXPECT_HRR=1 probe "$port_a" auto.example.test 13 "$hybrid:P-256" "$hybrid" auto || rc=$?
+    if [[ $rc != 1 ]] || ! grep -Fq "group=$hybrid without HelloRetryRequest" "$probe_log"; then
+        fail 'HRR assertion accepted a handshake without a retry'
+    fi
+    printf 'PASS HRR assertion negative control\n'
+    check 'require default without SNI' "$port_b" - 13 "$both" "$hybrid" auto
+    check 'require SNI on require-default listener' \
+        "$port_b" auto.example.test 13 "$both" "$hybrid" auto
+    check 'require hybrid-only client' "$port_a" auto.example.test 13 "$hybrid" "$hybrid" auto
+    check 'require classical-only client fails at TLS' \
+        "$port_a" auto.example.test 13 P-256:X25519 alert auto
+    check 'require classical-only client without SNI fails at TLS' \
+        "$port_b" - 13 P-256:X25519 alert auto
+    check 'require TLS 1.2 client fails' "$port_a" auto.example.test 12 X25519:P-256 protocol auto
+    check 'require TLS 1.2 client without SNI fails' "$port_b" - 12 X25519:P-256 protocol auto
+    check 'require leaves unmanaged default classical' "$port_a" - 13 "$both" "$classical" unmanaged
+    check 'require leaves unmanaged SNI classical' \
+        "$port_b" unmanaged.example.test 13 "$both" "$classical" unmanaged
+    check 'require leaves off vhost classical' "$port_a" off.example.test 13 "$both" "$classical" off
+    check 'require leaves auto vhost classical' \
+        "$port_b" override.example.test 13 "$both" "$classical" override
+    check 'require leaves classical-only client on off vhost' \
+        "$port_a" off.example.test 13 P-256 "$classical" off
+    check 'require leaves TLS 1.2 on off vhost' "$port_b" off.example.test 12 X25519:P-256 "$classical" off
+    stop
+
+    # Operator groups on the listener default must not bypass a strict vhost.
+    begin_config "$require_so" ''
+    vhost unmanaged "listen 127.0.0.1:$port_a ssl default_server;" \
+        'autocert off; ssl_ecdh_curve secp384r1;'
+    vhost auto "listen 127.0.0.1:$port_a ssl;" "$strict"
+    printf '}\n' >> "$conf"
+    start "$require_bin" unmanaged secp384r1
+    check 'require SNI behind operator-groups default' \
+        "$port_a" auto.example.test 13 "P-384:$hybrid" "$hybrid" auto
+    check 'require classical-only client behind operator-groups default fails' \
+        "$port_a" auto.example.test 13 P-384 alert auto
+    check 'operator-groups default keeps its groups' "$port_a" - 13 "P-384:$hybrid" secp384r1 unmanaged
+    stop
+
+    # A TLS 1.2-only listener default switches to the strict vhost's protocols.
+    begin_config "$require_so" ''
+    vhost tls12 "listen 127.0.0.1:$port_a ssl default_server;" 'autocert off; ssl_protocols TLSv1.2;'
+    vhost auto "listen 127.0.0.1:$port_a ssl;" "$strict"
+    printf '}\n' >> "$conf"
+    start "$require_bin" tls12 "$classical" 12
+    check 'require SNI behind TLS 1.2-only default' \
+        "$port_a" auto.example.test 13 "$both" "$hybrid" auto
+    check 'TLS 1.2-only default unchanged' "$port_a" - 12 X25519:P-256 "$classical" tls12
+    stop
+
+    # A listener-level maximum below TLS 1.3 fails closed with protocol_version.
+    begin_config "$require_so" ''
+    vhost unmanaged "listen 127.0.0.1:$port_a ssl default_server;" \
+        'autocert off; ssl_conf_command MaxProtocol TLSv1.2;'
+    vhost auto "listen 127.0.0.1:$port_a ssl;" "$strict"
+    printf '}\n' >> "$conf"
+    start "$require_bin" unmanaged "$classical" 12
+    check 'require SNI behind TLS 1.2-capped default fails' \
+        "$port_a" auto.example.test 13 "$both" protocol auto
+    grep -Fq 'strict PQ key exchange needs TLS 1.3' "$log" || fail 'capped listener reason'
+    stop
+
+    # An operator enabling PSK-only resumption must not skip key exchange.
+    begin_config "$require_so" ''
+    vhost off "listen 127.0.0.1:$port_a ssl default_server;" \
+        'autocert_pqc off; ssl_session_tickets on; ssl_conf_command Options AllowNoDHEKEX,PreferNoDHEKEX;'
+    vhost auto "listen 127.0.0.1:$port_a ssl;
+                listen 127.0.0.1:$port_b ssl default_server;" \
+        "$strict ssl_session_tickets on; ssl_conf_command Options AllowNoDHEKEX,PreferNoDHEKEX;"
+    printf '}\n' >> "$conf"
+    start "$require_bin" off "$classical"
+    PQC_GROUPS_RESUME=1 check 'require resumption keeps hybrid key exchange' \
+        "$port_b" auto.example.test 13 "$both" "$hybrid" auto
+    PQC_GROUPS_RESUME=1 check 'require SNI resumption behind PSK-only off default' \
+        "$port_a" auto.example.test 13 "$both" "$hybrid" auto
+    # Control: the same options resume without key exchange on an off vhost.
+    rc=0
+    PQC_GROUPS_RESUME=1 probe "$port_a" off.example.test 13 "$both" "$classical" off || rc=$?
+    if [[ $rc != 5 ]] || ! grep -Fxq \
+        "resumed group-mismatch expected=$classical actual=(none)" "$probe_log"; then
+        fail 'PSK-only resumption control did not skip key exchange'
+    fi
+    printf 'PASS PSK-only resumption control on off vhost (%s)\n' "$(<"$probe_log")"
+    stop
+
+    # 0-RTT data would precede the fresh hybrid key exchange.
+    begin_config "$require_so" ''
+    vhost off "listen 127.0.0.1:$port_a ssl default_server;" \
+        'autocert_pqc off; ssl_session_tickets on; ssl_early_data on;'
+    vhost auto "listen 127.0.0.1:$port_a ssl;
+                listen 127.0.0.1:$port_b ssl default_server;" \
+        "$strict ssl_session_tickets on; ssl_early_data on;"
+    printf '}\n' >> "$conf"
+    start "$require_bin" off "$classical"
+    PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 probe "$port_a" off.example.test 13 \
+        "$both" "$classical" off || fail 'early data control on off vhost'
+    grep -Fq 'early-data=accepted' "$probe_log" || fail 'off vhost did not accept early data'
+    printf 'PASS early data control on off vhost (%s)\n' "$(<"$probe_log")"
+    # Offer the hybrid share first: an HRR would reject 0-RTT on its own.
+    PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 probe "$port_b" auto.example.test 13 \
+        "$hybrid:P-256" "$hybrid" auto || fail 'require resumption with early data'
+    grep -Eq "group=$hybrid early-data=(rejected|not-offered)\$" "$probe_log" \
+        || fail 'require vhost accepted early data'
+    printf 'PASS require rejects early data (%s)\n' "$(<"$probe_log")"
+    # Behind the off default, the connection starts with its 0-RTT settings.
+    PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 probe "$port_a" auto.example.test 13 \
+        "$hybrid:P-256" "$hybrid" auto || fail 'require SNI resumption with early data'
+    grep -Eq "group=$hybrid early-data=(rejected|not-offered)\$" "$probe_log" \
+        || fail 'require SNI vhost behind off default accepted early data'
+    printf 'PASS require SNI behind early-data default rejects early data (%s)\n' \
+        "$(tail -n 1 "$probe_log")"
+    stop
+
+    # A ticket that permits 0-RTT can outlive a policy change. The client must
+    # offer early data and the strict vhost must reject it on resumption.
+    head -c 80 /dev/urandom > "$prefix/ticket.key"
+    ticket=$prefix/early-ticket.pem
+    early_config() {
+        begin_config "$require_so" "ssl_session_ticket_key \"$prefix/ticket.key\";"
+        vhost off "listen 127.0.0.1:$port_a ssl default_server;" \
+            'autocert_pqc off; ssl_session_tickets on; ssl_early_data on;'
+        vhost auto "listen 127.0.0.1:$port_a ssl;
+                    listen 127.0.0.1:$port_b ssl default_server;" \
+            "$1 ssl_session_tickets on; ssl_early_data on;"
+        printf '}\n' >> "$conf"
+    }
+    early_config 'autocert_pqc off;'
+    start "$require_bin" off "$classical"
+    PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 PQC_GROUPS_SESSION_OUT=$ticket \
+        probe "$port_b" auto.example.test 13 "$both" "$classical" auto \
+        || fail 'early data ticket before the policy change'
+    grep -Fq 'early-data=accepted' "$probe_log" \
+        || fail 'vhost did not accept early data before the policy change'
+    printf 'PASS early data ticket before the policy change (%s)\n' "$(<"$probe_log")"
+    stop
+    early_config "$strict"
+    start "$require_bin" off "$classical"
+    for port in "$port_b" "$port_a"; do
+        PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 PQC_GROUPS_SESSION_IN=$ticket \
+            probe "$port" auto.example.test 13 "$hybrid:P-256" "$hybrid" auto \
+            || fail "require resumption of an early data ticket on $port"
+        grep -Fxq "resumed=1 group=$hybrid early-data=rejected" "$probe_log" \
+            || fail "require vhost did not reject offered early data on $port"
+        printf 'PASS require rejects offered early data after the policy change on %s (%s)\n' \
+            "$port" "$(tail -n 1 "$probe_log")"
+    done
+    stop
+
+    for directive in 'ssl_ecdh_curve X25519MLKEM768;' 'ssl_conf_command Groups X25519MLKEM768;'; do
+        begin_config "$require_so" ''
+        vhost auto "listen 127.0.0.1:$port_a ssl;" "$strict $directive"
+        printf '}\n' >> "$conf"
+        strict_rejected "require with $directive" operator-groups
+    done
+
+    begin_config "$require_so" ''
+    vhost auto "listen 127.0.0.1:$port_a ssl;" "$strict ssl_protocols TLSv1.2;"
+    printf '}\n' >> "$conf"
+    strict_rejected 'require on a TLS 1.2-only server' tls13-disabled
+
+    mixed_config "$require_so" '' "$strict"
+    strict_rejected 'require with an unsupported backend' backend-algorithms-unavailable \
+        "$prefix/no-hybrid.so"
+else
+    printf 'NOT RUN key-exchange-only require (no PQC_GROUPS_REQUIRE_BIN supplied)\n'
+fi
+
 if [[ -n $legacy ]]; then
     identify "$legacy" "$legacy_so"
     mixed_config "$legacy_so" "$opt_in"

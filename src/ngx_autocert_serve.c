@@ -319,6 +319,7 @@ typedef struct {
     ngx_ssl_servername_pt     next;
     ngx_flag_t                alpn;
     ngx_flag_t                pqc;
+    ngx_flag_t                require;
 } ngx_autocert_client_hello_arg_t;
 
 
@@ -373,7 +374,7 @@ ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
 
 #if (NGX_AUTOCERT_HAVE_EARLY_SNI)
     rc = cb->next(ssl_conn, ad, host);
-    if (rc != SSL_TLSEXT_ERR_OK || !cb->pqc) {
+    if (rc != SSL_TLSEXT_ERR_OK || !(cb->pqc || cb->require)) {
         return rc;
     }
 
@@ -384,7 +385,50 @@ ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
     hc = c->data;
     ascf = ngx_http_get_module_srv_conf(hc->conf_ctx,
                                        ngx_http_autocert_module);
-    if (ascf->pqc_tls != NGX_AUTOCERT_PQC_HYBRID_GROUPS
+
+    if (ascf->pqc_tls == NGX_AUTOCERT_PQC_REQUIRE_GROUPS) {
+        /* Fail closed: refuse TLS 1.2 and classical-only key shares. A
+         * client offering a listed hybrid without its share gets an HRR. */
+        if (!ngx_http_autocert_offers_tls13(ssl_conn)) {
+            *ad = SSL_AD_PROTOCOL_VERSION;
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+
+        /* The routed vhost resolved with TLS 1.3, but a listener-level cap
+         * can still exclude it from this connection. */
+        max_version = SSL_get_max_proto_version(ssl_conn);
+        if ((SSL_get_options(ssl_conn) & SSL_OP_NO_TLSv1_3) != 0
+            || (max_version != 0 && max_version < TLS1_3_VERSION))
+        {
+            ngx_log_error(NGX_LOG_INFO, c->log, 0,
+                          "autocert: strict PQ key exchange needs TLS 1.3, "
+                          "which this connection excludes");
+            *ad = SSL_AD_PROTOCOL_VERSION;
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+
+        /* PSK-only resumption would skip the key exchange entirely, and
+         * 0-RTT data would precede it. */
+        SSL_clear_options(ssl_conn, SSL_OP_ALLOW_NO_DHE_KEX);
+        if (SSL_set_max_early_data(ssl_conn, 0) != 1) {
+            *ad = SSL_AD_INTERNAL_ERROR;
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+
+        if (SSL_set_min_proto_version(ssl_conn, TLS1_3_VERSION) != 1
+            || SSL_set1_groups_list(ssl_conn, NGX_AUTOCERT_REQUIRE_GROUPS)
+               != 1)
+        {
+            ngx_ssl_error(NGX_LOG_INFO, c->log, 0,
+                          "autocert: failed to set strict PQ key exchange");
+            *ad = SSL_AD_INTERNAL_ERROR;
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+
+        return rc;
+    }
+
+    if (!cb->pqc || ascf->pqc_tls != NGX_AUTOCERT_PQC_HYBRID_GROUPS
         || !ngx_http_autocert_offers_tls13(ssl_conn))
     {
         return rc;
@@ -417,7 +461,7 @@ ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
 
 static ngx_int_t
 ngx_http_autocert_chain_client_hello(ngx_conf_t *cf, SSL_CTX *ctx,
-    ngx_flag_t alpn, ngx_flag_t pqc)
+    ngx_flag_t alpn, ngx_flag_t pqc, ngx_flag_t require)
 {
     ngx_ssl_client_hello_arg         *original;
     ngx_autocert_client_hello_arg_t  *cb;
@@ -443,6 +487,7 @@ ngx_http_autocert_chain_client_hello(ngx_conf_t *cf, SSL_CTX *ctx,
     cb->next = original->servername;
     cb->alpn = alpn;
     cb->pqc = pqc;
+    cb->require = require;
 
     if (SSL_CTX_set_ex_data(ctx, ngx_ssl_client_hello_arg_index, &cb->arg) != 1)
     {
@@ -539,7 +584,7 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     ngx_autocert_serve_ctx_t      *sctx;
     ngx_autocert_serve_vhost_t    *shared, *vhost;
 #if (NGX_AUTOCERT_HAVE_NATIVE_CLIENT_HELLO)
-    ngx_flag_t                     pqc;
+    ngx_flag_t                     pqc, require;
 #endif
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
@@ -648,13 +693,17 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
             pqc = amcf->pqc_groups
                   && !ngx_http_autocert_pqc_operator_groups(
                           &sscf->ecdh_curve, sscf->conf_commands);
+            /* A strict vhost is enforced on every initial listener context,
+             * including one whose default server sets operator groups. */
+            require = amcf->pqc_require;
 #else
             pqc = 0;
+            require = 0;
 #endif
-            if ((sctx->alpn_zone != NULL || pqc)
+            if ((sctx->alpn_zone != NULL || pqc || require)
                 && ngx_http_autocert_chain_client_hello(cf, sscf->ssl.ctx,
                                                         sctx->alpn_zone != NULL,
-                                                        pqc)
+                                                        pqc, require)
                    != NGX_OK)
             {
                 return NGX_ERROR;

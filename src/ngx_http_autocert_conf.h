@@ -42,6 +42,17 @@
  * a classical key share. */
 #define NGX_AUTOCERT_HYBRID_GROUPS  "X25519MLKEM768/DEFAULT"
 
+/* Strict key exchange admits only the RFC 10024 hybrids. Each optional
+ * entry is skipped when the backend lacks it; X25519MLKEM768 is mandatory. */
+#define NGX_AUTOCERT_REQUIRE_GROUPS                                            \
+    "X25519MLKEM768:?SecP256r1MLKEM768:?SecP384r1MLKEM1024"
+
+/* Accept "autocert_pqc require" with key exchange enforcement only. This
+ * does not enforce PQ credentials or ACME policy, so it stays test-only. */
+#if (NGX_AUTOCERT_TEST && NGX_AUTOCERT_TEST_PQC_REQUIRE)
+#define NGX_AUTOCERT_REQUIRE_KEX_ONLY  1
+#endif
+
 
 /* Inspect the merged SSL settings, including any inherited HTTP policy. */
 static ngx_inline ngx_flag_t
@@ -111,7 +122,8 @@ typedef enum {
     NGX_AUTOCERT_PQC_NOT_IMPLEMENTED,
     NGX_AUTOCERT_PQC_ORDER_CONFIGURED,
     NGX_AUTOCERT_PQC_HYBRID_GROUPS,
-    NGX_AUTOCERT_PQC_HYBRID_OPT_IN_OFF
+    NGX_AUTOCERT_PQC_HYBRID_OPT_IN_OFF,
+    NGX_AUTOCERT_PQC_REQUIRE_GROUPS
 } ngx_autocert_pqc_status_e;
 
 /*
@@ -309,6 +321,7 @@ typedef struct {
     ngx_uint_t       handshake_load_limit;
 
     ngx_flag_t       pqc_groups;    /* any vhost opts into hybrid TLS */
+    ngx_flag_t       pqc_require;   /* any vhost enforces PQ key exchange */
 } ngx_http_autocert_main_conf_t;
 
 
