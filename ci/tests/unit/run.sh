@@ -486,6 +486,17 @@ bash "$WORKSPACE/ci/tests/unit/extract_slotfresh.sh"
 	"$WORKSPACE/ci/tests/unit/test_slot_fresh.c" -lssl -lcrypto $SANITIZE_LIBS
 "$BUILD_DIR/test_slot_fresh"
 
+# Retry-After HTTP-date shape (PQ alternates): ngx_parse_http_time ignores the
+# zone and trailing text, so the order checks the exact RFC 9110 forms first.
+# Slices the two pure checks from the shipped ngx_autocert_order.c.
+bash "$WORKSPACE/ci/tests/unit/extract_http_date.sh"
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -Ici/tests/unit \
+	$CORE_INC \
+	-o "$BUILD_DIR/test_http_date" \
+	"$WORKSPACE/ci/tests/unit/test_http_date.c" $SANITIZE_LIBS
+"$BUILD_DIR/test_http_date"
+
 # Actual cert callback + runtime TTL/GC churn, allocation faults and SSL refs.
 env NGX_BUILD_DIR="$NGX" CC="$CC" SANITIZE_CFLAGS="$SANITIZE_CFLAGS" \
     SANITIZE_LIBS="$SANITIZE_LIBS" EXTRA_CFLAGS="$EXTRA_CFLAGS" \

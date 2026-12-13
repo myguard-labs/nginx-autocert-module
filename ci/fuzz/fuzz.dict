@@ -75,6 +75,18 @@
 "https"
 "https://"
 
+# --- Link header tokens (PQC-08b certificate alternates) ---
+# Link: <url>;rel="alternate" parsing in ngx_autocert_order.c; anchor= links
+# are skipped. "/alt-nomem/" is the test-build allocation-failure hook prefix,
+# carried so the drift gate stays exact.
+"Link"
+"Link:\x20"
+"rel"
+"rel=\x22alternate\x22"
+"alternate"
+"anchor"
+"/alt-nomem/"
+
 # --- base64url decode boundary tokens (fuzz_b64) ---
 # ngx_http_autocert_base64url_decode enforces a strict RFC 4648 §5 alphabet
 # with no literal string comparisons, so the useful "tokens" here are the
