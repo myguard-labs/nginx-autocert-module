@@ -118,7 +118,12 @@ class MockCA(HTTPServer):
                 context = self.later
             tls = context.wrap_socket(raw, server_side=True)
         except (OSError, ssl.SSLError) as error:
-            self.record(event="handshake", ok=False, error=str(error)[:200])
+            self.record(
+                event="handshake",
+                ok=False,
+                errtype=type(error).__name__,
+                error=str(error)[:200],
+            )
             raw.close()
             raise
         self.record(
@@ -475,6 +480,22 @@ class Nginx:
                 self.proc.wait(timeout=5)
 
 
+def handshake_reached(ca):
+    """A TLS handshake completed at the mock, or nginx closed right after it.
+
+    nginx refuses after the client handshake and closes the socket, which can
+    reset the mock while it is still writing session tickets. That surfaces as
+    BrokenPipeError/ConnectionResetError, not as a failed handshake. A TLS
+    alert, timeout or other SSLError stays a failure.
+    """
+    shakes = ca.handshakes()
+    assert shakes, "no TLS handshake reached the mock"
+    assert any(
+        h["ok"] or h.get("errtype") in ("BrokenPipeError", "ConnectionResetError")
+        for h in shakes
+    ), shakes
+
+
 def refused(nginx, ca, needle):
     """The handshake completed, the module refused, and no request was sent."""
     nginx.wait(lambda: needle in nginx.text(), f"{ca.label}: no refusal {needle!r}")
@@ -482,7 +503,7 @@ def refused(nginx, ca, needle):
     # visible within the same log read.
     time.sleep(0.5)
     assert ca.received() == [], ca.received()
-    assert any(h["ok"] for h in ca.handshakes()), ca.handshakes()
+    handshake_reached(ca)
 
 
 def account_created(nginx, ca):
@@ -622,7 +643,7 @@ def run(binary, root, pki, scenario):
                 "bootstrap chain did not finish",
             )
             assert mixed_ca.received() == [], mixed_ca.received()
-            assert any(h["ok"] for h in mixed_ca.handshakes())
+            handshake_reached(mixed_ca)
             assert n.text().count(REFUSAL) >= 1
             print(
                 "PASS multi-ca: require CA over PQ, auto and off CAs classical, "
