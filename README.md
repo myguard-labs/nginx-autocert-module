@@ -312,8 +312,9 @@ After finalize, the PQ order polls the order and downloads the certificate
 over the same authenticated CA connection. It then checks the certificate
 like a classical one: the leaf key matches the ML-DSA-65 order key, the leaf
 covers the name and is currently valid, and the chain verifies against
-`autocert_ca_issuance_certificate` when one is configured. The draft keeps a
-passing certificate in memory only and never installs it. For a Merkle Tree
+`autocert_ca_issuance_certificate` when one is configured. The draft never
+stores or installs a passing certificate; it is discarded when the order
+ends, and keeping it for publication is a later step. For a Merkle Tree
 Certificate, a TLS library that can verify MTC proofs fails the order,
 because no MTC CA anchor can be configured yet. A library that cannot verify
 them accepts the certificate after the other checks and logs a warning to
