@@ -498,6 +498,41 @@ if [[ -n $require_bin ]]; then
         "$(tail -n 1 "$probe_log")"
     stop
 
+    # A ticket that permits 0-RTT can outlive a policy change. The client must
+    # offer early data and the strict vhost must reject it on resumption.
+    head -c 80 /dev/urandom > "$prefix/ticket.key"
+    ticket=$prefix/early-ticket.pem
+    early_config() {
+        begin_config "$require_so" "ssl_session_ticket_key \"$prefix/ticket.key\";"
+        vhost off "listen 127.0.0.1:$port_a ssl default_server;" \
+            'autocert_pqc off; ssl_session_tickets on; ssl_early_data on;'
+        vhost auto "listen 127.0.0.1:$port_a ssl;
+                    listen 127.0.0.1:$port_b ssl default_server;" \
+            "$1 ssl_session_tickets on; ssl_early_data on;"
+        printf '}\n' >> "$conf"
+    }
+    early_config 'autocert_pqc off;'
+    start "$require_bin" off "$classical"
+    PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 PQC_GROUPS_SESSION_OUT=$ticket \
+        probe "$port_b" auto.example.test 13 "$both" "$classical" auto \
+        || fail 'early data ticket before the policy change'
+    grep -Fq 'early-data=accepted' "$probe_log" \
+        || fail 'vhost did not accept early data before the policy change'
+    printf 'PASS early data ticket before the policy change (%s)\n' "$(<"$probe_log")"
+    stop
+    early_config "$strict"
+    start "$require_bin" off "$classical"
+    for port in "$port_b" "$port_a"; do
+        PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 PQC_GROUPS_SESSION_IN=$ticket \
+            probe "$port" auto.example.test 13 "$hybrid:P-256" "$hybrid" auto \
+            || fail "require resumption of an early data ticket on $port"
+        grep -Fxq "resumed=1 group=$hybrid early-data=rejected" "$probe_log" \
+            || fail "require vhost did not reject offered early data on $port"
+        printf 'PASS require rejects offered early data after the policy change on %s (%s)\n' \
+            "$port" "$(tail -n 1 "$probe_log")"
+    done
+    stop
+
     for directive in 'ssl_ecdh_curve X25519MLKEM768;' 'ssl_conf_command Groups X25519MLKEM768;'; do
         begin_config "$require_so" ''
         vhost auto "listen 127.0.0.1:$port_a ssl;" "$strict $directive"

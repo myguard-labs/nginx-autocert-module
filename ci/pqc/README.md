@@ -122,6 +122,9 @@ server still sends a hybrid key share on resumption, which the client checks
 in the ServerHello. An `off` server with the same options serves as the
 control and resumes without one. With `ssl_early_data on`, a strict server
 never accepts 0-RTT data, which would precede the fresh key exchange. An
-`off` server with the same setting accepts it as the control. Operator groups, a TLS 1.2-only server and an unsupported
+`off` server with the same setting accepts it as the control. A ticket that
+permits 0-RTT, issued before a restart that makes the server strict, still
+resumes with a hybrid key share; the client offers early data and the server
+rejects it. Operator groups, a TLS 1.2-only server and an unsupported
 backend are rejected at configuration time. PQ credential and trust-path
 selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.

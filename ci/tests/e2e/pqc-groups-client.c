@@ -119,16 +119,45 @@ record_server_hello(int write_p, int version, int content_type, const void *buf,
     }
 }
 
+static SSL_SESSION *
+load_session(const char *path)
+{
+    SSL_SESSION *session = NULL;
+    FILE        *file = fopen(path, "r");
+
+    if (file != NULL) {
+        session = PEM_read_SSL_SESSION(file, NULL, NULL, NULL);
+        (void) fclose(file);
+    }
+    return session;
+}
+
+static int
+save_session(const char *path, SSL_SESSION *session)
+{
+    FILE *file = fopen(path, "w");
+    int   ok;
+
+    if (file == NULL) {
+        return 0;
+    }
+    ok = PEM_write_SSL_SESSION(file, session) == 1;
+    return fclose(file) == 0 && ok;
+}
+
 /* PQC_GROUPS_RESUME=1: read a ticket, then resume offering psk_ke as well as
- * psk_dhe_ke. Report the resumed connection's key exchange group. */
+ * psk_dhe_ke. Report the resumed connection's key exchange group.
+ * PQC_GROUPS_SESSION_OUT=<file> saves that ticket after the resumption check;
+ * PQC_GROUPS_SESSION_IN=<file> resumes a saved ticket instead, so a ticket can
+ * outlive a server restart under a different policy. */
 static int
 resume_check(SSL_CTX *ctx, SSL *first, int fd, const struct sockaddr_in *addr,
     const char *sni, const char *groups, const char *want_group)
 {
     static const char  request[] = "GET / HTTP/1.0\r\n\r\n";
     char               buf[512];
-    const char        *group;
-    SSL_SESSION       *session;
+    const char        *group, *session_in, *session_out;
+    SSL_SESSION       *session = NULL;
     SSL               *ssl = NULL;
     int                rc = 1, next = -1, early, early_accepted = 0;
 
@@ -142,7 +171,9 @@ resume_check(SSL_CTX *ctx, SSL *first, int fd, const struct sockaddr_in *addr,
     }
     (void) fd;
 
-    session = SSL_get1_session(first);
+    session_in = getenv("PQC_GROUPS_SESSION_IN");
+    session_out = getenv("PQC_GROUPS_SESSION_OUT");
+    session = session_in != NULL ? load_session(session_in) : SSL_get1_session(first);
     if (session == NULL || !SSL_SESSION_is_resumable(session)) {
         fprintf(stderr, "no resumable session ticket\n");
         goto done;
@@ -198,6 +229,10 @@ resume_check(SSL_CTX *ctx, SSL *first, int fd, const struct sockaddr_in *addr,
                early == 2 ? "not-offered" : early_accepted ? "accepted" : "rejected");
     } else {
         printf("resumed=1 group=%s\n", group);
+    }
+    if (session_out != NULL && !save_session(session_out, session)) {
+        fprintf(stderr, "could not save session ticket\n");
+        goto done;
     }
     rc = 0;
 
