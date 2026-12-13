@@ -1480,8 +1480,11 @@ ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 
     /* Refresh the account nonce from any response that carries one (success or
      * error — ACME returns a fresh nonce on most replies). Stored in the
-     * resettable nonce pool so nonces don't accumulate. */
-    if (rc == NGX_OK) {
+     * resettable nonce pool so nonces don't accumulate. A transport failure
+     * after the full header block (e.g. a body over the receive cap) still
+     * spent the old nonce at the CA, so take the fresh one from those headers
+     * too instead of replaying the spent nonce on the next POST. */
+    if (rc == NGX_OK || req->headers_done) {
         nonce = ngx_autocert_acme_header(req, "Replay-Nonce");
         if (nonce != NULL && nonce->len > 0) {
             (void) ngx_autocert_account_set_nonce(acct, nonce);
