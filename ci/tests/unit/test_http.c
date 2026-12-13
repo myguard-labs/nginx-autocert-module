@@ -122,6 +122,22 @@ test_parse_url(void)
     url_ok("https://[2001:db8::1]:8443/p", "2001:db8::1", 8443, "/p", 1);
     url_ok("https://h/a/b?c=d&e=f", "h", 443, "/a/b?c=d&e=f", 0);
 
+    /* an empty path before a query is sent as "/" (RFC 3986 6.2.3) */
+    url_ok("https://h?v=2", "h", 443, "/?v=2", 0);
+    url_ok("https://h:443?v=2", "h", 443, "/?v=2", 0);
+    url_ok("https://h:8443?", "h", 8443, "/?", 0);
+    url_ok("https://[2001:db8::1]?v", "2001:db8::1", 443, "/?v", 1);
+    url_ok("https://h?a/b", "h", 443, "/?a/b", 0);
+    url_bad("https://?v=2");                    /* empty host */
+    url_bad("https://h:?v=2");                  /* empty port */
+    url_bad("https://h:44a?v=2");               /* non-numeric port */
+    url_bad("https://[2001:db8::1]x?v");        /* junk after the literal */
+    {
+        static const u_char ctrl_query[] = "https://h?a\x01b";
+        url_bad_n(ctrl_query, sizeof(ctrl_query) - 1,
+                  "parse_url reject ctrl in query-only uri");
+    }
+
     /* scheme is case-insensitive */
     url_ok("HTTPS://h/x", "h", 443, "/x", 0);
 

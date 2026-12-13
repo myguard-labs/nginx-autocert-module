@@ -104,6 +104,36 @@ ALT_EXPECT = {
             "settled": 0,
         },
     },
+    "pq-alt-query": {
+        "polls": {1: 1, 2: 1},
+        "valid": {1, 2},
+        "logs": {
+            "has an invalid percent escape": 2,
+            "is not an https URL in the CA directory origin": 0,
+            "has a fragment or dot segment": 0,
+            "settled, 2 of 2 valid": 1,
+            "exceeds the limit": 0,
+        },
+    },
+    "pq-alt-date": {
+        "polls": {1: 4, 2: 1},
+        "valid": {1},
+        "logs": {
+            "sent an invalid Retry-After; quarantined": 1,
+            "settled, 1 of 2 valid": 1,
+        },
+        # Each HTTP-date is two or three seconds away when it is received,
+        # beyond the one-second floor between polls.
+        "gaps": {1: 2},
+    },
+    "pq-alt-rate-limit": {
+        "valid": {2},
+        "logs": {
+            "answered 429; quarantined": 1,
+            "re-polling": 0,
+            "settled, 1 of 2 valid": 1,
+        },
+    },
     "pq-alt-exhausted": {
         "polls": {1: 6, 2: 2},
         "valid": set(),
@@ -196,6 +226,7 @@ class CA(HTTPServer):
         self.download_at = None
         self.classic_download_at = None
         self.alt_polls = {}
+        self.alt_urls = {}
         self.alt_standalone_first = None
         self.pq_order_polls = 0
         self.pq_polls_after_hold = 0
@@ -219,6 +250,12 @@ class CA(HTTPServer):
         import sys
 
         self.failures.append(str(sys.exc_info()[1]))
+
+    def cert_url(self, index):
+        # pq-alt-query: a certificate URL whose query holds the only "/".
+        if self.scenario == "pq-alt-query":
+            return self.base + f"?cert/{index}"
+        return self.base + f"/cert/{index}"
 
     def issue(self, index, csr, name, pq, variant=None):
         request = self.path / "request.der"
@@ -428,7 +465,12 @@ class Handler(BaseHTTPRequestHandler):
         env = json.loads(self.rfile.read(length))
         assert set(env) == {"protected", "payload", "signature"}
         meta = json.loads(b64(env["protected"]))
-        assert meta["alg"] == "ES384" and meta["url"] == ca.base + self.path
+        # A query-only URL is requested as "/?query" but signed as given.
+        urls = {ca.base + self.path}
+        if self.path.startswith("/?"):
+            urls.add(ca.base + self.path[1:])
+        assert meta["alg"] == "ES384" and meta["url"] in urls, meta["url"]
+        self.signed_url = meta["url"]
         ca.reused_nonce = meta["nonce"] not in ca.nonces
         assert not ca.reused_nonce or (
             ca.scenario == "lost-new-order-response" and meta["nonce"] == ca.lost_nonce
@@ -618,7 +660,11 @@ class Handler(BaseHTTPRequestHandler):
                 location=f"/order/{index}",
             )
             return
-        action, raw = self.path[1:].split("/")
+        if self.path.startswith("/?"):
+            # A query-only URL routes on the query's last two segments.
+            action, raw = self.path[2:].split("/")[-2:]
+        else:
+            action, raw = self.path[1:].split("/")
         index = int(raw)
         order = ca.orders[index]
         if action == "authz":
@@ -698,7 +744,7 @@ class Handler(BaseHTTPRequestHandler):
                     or (ca.scenario == "pq-processing" and pq)
                     else "valid",
                     "profile": order["profile"],
-                    "certificate": ca.base + f"/cert/{index}",
+                    "certificate": ca.cert_url(index),
                 },
             )
         elif action == "order":
@@ -773,7 +819,7 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     self.reply(429, {}, retry_after=1)
                     return
-            valid = {"status": "valid", "certificate": ca.base + f"/cert/{index}"}
+            valid = {"status": "valid", "certificate": ca.cert_url(index)}
             if order["profile"] == PQ:
                 valid["profile"] = PQ
                 if ca.scenario == "pq-cert-missing":
@@ -791,6 +837,7 @@ class Handler(BaseHTTPRequestHandler):
                 notes = (ca.path / "error.log").read_text()
                 ca.alt_standalone_first = "standalone candidate ready" in notes
             variant = int(action[4:])
+            ca.alt_urls.setdefault(variant, []).append(self.signed_url)
             polls = ca.alt_polls.setdefault(variant, [])
             polls.append(time.monotonic())
             self.alternate(order, index, variant, len(polls))
@@ -845,6 +892,35 @@ class Handler(BaseHTTPRequestHandler):
                 return
             assert variant == 2, variant
             self.reply(404, {})
+        elif scenario == "pq-alt-query":
+            assert variant in {1, 2}, f"alternate {variant} should not be polled"
+            self.reply(200, leaf)
+        elif scenario == "pq-alt-date":
+            if variant == 2:
+                # The date fields parse, but the zone is not GMT.
+                self.reply(202, b"", retry_after="Sun, 06 Nov 1994 08:49:37 XYZ")
+                return
+            # Each HTTP-date form waits; then the alternate is ready.
+            when = time.gmtime(time.time() + 3)
+            forms = (
+                time.asctime(when),
+                time.strftime("%A, %d-%b-%y %H:%M:%S GMT", when),
+                time.strftime("%a, %d %b %Y %H:%M:%S GMT", when),
+            )
+            if poll <= len(forms):
+                self.reply(202, b"", retry_after=forms[poll - 1])
+                return
+            self.reply(200, leaf)
+        elif scenario == "pq-alt-rate-limit":
+            if variant == 1:
+                self.reply(429, {}, retry_after=3)
+                return
+            assert variant == 2, variant
+            if 1 not in ca.alt_polls:
+                # Polled first: wait one second, less than the 429 hold.
+                self.reply(202, b"", retry_after=1)
+                return
+            self.reply(200, leaf)
         elif scenario == "pq-alt-exhausted":
             if variant == 1:
                 self.reply(202, b"", retry_after=1)
@@ -915,6 +991,17 @@ def alt_links(ca, index):
         value += f"</alt-4/{index}>;rel=alternate;Anchor, "
         value += f'</alt-1/{index}>;rel="alternate"'
         return [("Link", value), ("Link", f'</alt-2/{index}>;rel="alternate"')]
+    if scenario == "pq-alt-query":
+        # Invalid escapes take no slot. A query-only URL is valid and its
+        # query is not a path; with an empty path spelled "/" it is the same
+        # resource. The certificate URL has a query too, so "/alt-2" must
+        # resolve against the authority before its "?".
+        value = f'</alt%ZZ/{index}>;rel="alternate", '
+        value += f'</alt-%2/{index}>;rel="alternate", '
+        value += f'<{ca.base}?x/../alt-1/{index}>;rel="alternate", '
+        value += f'<{ca.base}/?x/../alt-1/{index}>;rel="alternate", '
+        value += f'</alt-2/{index}>;rel="alternate"'
+        return [("Link", value)]
     if scenario == "pq-alt-nomem":
         # A test build fails the allocation for this target (out of memory).
         nomem = f'</alt-nomem/{index}>;rel="alternate"'
@@ -997,6 +1084,19 @@ def check_pq_alternates(scenario, log, proc, ca, hashes):
         times = ca.alt_polls[variant]
         gaps = [later - earlier for earlier, later in itertools.pairwise(times)]
         assert gaps and min(gaps) >= seconds - 0.1, (variant, gaps)
+    if scenario == "pq-alt-query":
+        # The query-only spelling came first and was signed as given; the
+        # absolute-path link resolved against the certificate URL's origin.
+        (index,) = (i for i, order in ca.orders.items() if order["profile"] == PQ)
+        assert ca.alt_urls[1] == [f"{ca.base}?x/../alt-1/{index}"], ca.alt_urls
+        assert ca.alt_urls[2][0].startswith(f"{ca.base}/alt-2/"), ca.alt_urls
+    if scenario == "pq-alt-rate-limit":
+        # Either alternate may be polled first. The quarantined one's
+        # Retry-After: 3 still holds the other's next poll.
+        (rate_limited,) = ca.alt_polls[1]
+        later = [t for t in ca.alt_polls[2] if t > rate_limited]
+        assert len(ca.alt_polls[2]) <= 2 and later, ca.alt_polls
+        assert later[0] - rate_limited >= 2.9, ca.alt_polls
     if scenario == "pq-alt-classical":
         # The classical renewal completed while the alternate was pending.
         times = ca.alt_polls[1]

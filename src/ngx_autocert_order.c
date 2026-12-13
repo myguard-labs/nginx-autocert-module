@@ -3533,6 +3533,24 @@ ngx_autocert_order_rel_alternate(u_char *p, u_char *last)
 }
 
 
+/* The end of an https URL's authority: its first '/' or '?', or its end. */
+static u_char *
+ngx_autocert_order_url_target(ngx_str_t *url)
+{
+    u_char  *p, *last;
+
+    last = url->data + url->len;
+
+    for (p = url->data + sizeof("https://") - 1; p < last; p++) {
+        if (*p == '/' || *p == '?') {
+            break;
+        }
+    }
+
+    return p;
+}
+
+
 /*
  * Whether an https URL's target is free of fragments and of dot segments
  * ("." or "..", in any escaped spelling), which would make two spellings of
@@ -3550,10 +3568,7 @@ ngx_autocert_order_alt_url_normal(ngx_str_t *url)
         return 0;
     }
 
-    p = ngx_strlchr(url->data + sizeof("https://") - 1, last, '/');
-    if (p == NULL) {
-        return 1;
-    }
+    p = ngx_autocert_order_url_target(url);
 
     while (p < last && *p == '/') {
         dots = 0;
@@ -3598,7 +3613,6 @@ ngx_autocert_order_alt_add(ngx_autocert_order_t *order, u_char *uri,
 {
     ngx_autocert_order_alt_t  *alt;
     ngx_str_t                  url;
-    u_char                    *path;
     size_t                     authority;
     ngx_uint_t                 i;
 
@@ -3609,15 +3623,25 @@ ngx_autocert_order_alt_add(ngx_autocert_order_t *order, u_char *uri,
         return NGX_OK;
     }
 
+    /* A '%' must start an escape. The target is kept as written; only the
+     * comparison below decodes escapes. */
+    for (i = 0; i < len; i++) {
+        if (uri[i] == '%'
+            && (len - i < 3 || ngx_hextoi(&uri[i + 1], 2) == NGX_ERROR))
+        {
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: PQ alternate link %ui for \"%V\" has an "
+                          "invalid percent escape; ignoring it",
+                          n, &order->domain);
+            return NGX_OK;
+        }
+    }
+
     authority = 0;
     if (uri[0] == '/' && (len == 1 || uri[1] != '/')) {
         /* cert_url passed the client's URL parser, so it is https://... */
         if (order->cert_url.len > sizeof("https://") - 1) {
-            path = ngx_strlchr(order->cert_url.data + sizeof("https://") - 1,
-                               order->cert_url.data + order->cert_url.len,
-                               '/');
-            authority = (path != NULL ? path
-                         : order->cert_url.data + order->cert_url.len)
+            authority = ngx_autocert_order_url_target(&order->cert_url)
                         - order->cert_url.data;
         }
         if (authority == 0) {
@@ -3850,6 +3874,109 @@ ngx_autocert_order_alt_collect(ngx_autocert_order_t *order,
 }
 
 
+/*
+ * Match p..last against a date template: 'd' is a digit, '_' a digit or SP,
+ * 'm' a month name, anything else itself.
+ */
+static ngx_uint_t
+ngx_autocert_order_date_shape(u_char *p, u_char *last, const char *shape)
+{
+    static const char  months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    ngx_uint_t         m;
+
+    for ( ; *shape != '\0'; shape++) {
+        if (p == last) {
+            return 0;
+        }
+
+        switch (*shape) {
+
+        case 'd':
+            if (*p < '0' || *p > '9') {
+                return 0;
+            }
+            p++;
+            break;
+
+        case '_':
+            if (*p != ' ' && (*p < '0' || *p > '9')) {
+                return 0;
+            }
+            p++;
+            break;
+
+        case 'm':
+            if (last - p < 3) {
+                return 0;
+            }
+            for (m = 0; m < 12; m++) {
+                if (ngx_strncmp(p, &months[m * 3], 3) == 0) {
+                    break;
+                }
+            }
+            if (m == 12) {
+                return 0;
+            }
+            p += 3;
+            break;
+
+        default:
+            if (*p != (u_char) *shape) {
+                return 0;
+            }
+            p++;
+        }
+    }
+
+    return p == last;
+}
+
+
+/*
+ * Whether a value is exactly an HTTP-date (RFC 9110 5.6.7): an IMF-fixdate
+ * "Sun, 06 Nov 1994 08:49:37 GMT", an rfc850-date
+ * "Sunday, 06-Nov-94 08:49:37 GMT" or an asctime-date
+ * "Sun Nov  6 08:49:37 1994". ngx_parse_http_time() reads the fields but not
+ * the zone or anything after the seconds, so a value must pass this first.
+ */
+static ngx_uint_t
+ngx_autocert_order_http_date(ngx_str_t *value)
+{
+    static const char  *days[] = {
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+        "Sunday"
+    };
+    u_char             *p, *last;
+    size_t              n;
+    ngx_uint_t          i;
+
+    p = value->data;
+    last = p + value->len;
+
+    for (n = 0; p + n < last && p[n] != ',' && p[n] != ' '; n++) {
+        /* the day name */
+    }
+
+    for (i = 0; i < sizeof(days) / sizeof(days[0]); i++) {
+        if (n == 3 && ngx_strncmp(p, days[i], 3) == 0) {
+            return ngx_autocert_order_date_shape(p + 3, last,
+                                                 ", dd m dddd dd:dd:dd GMT")
+                   || ngx_autocert_order_date_shape(p + 3, last,
+                                                    " m _d dd:dd:dd dddd");
+        }
+
+        if (n > 3 && n == ngx_strlen(days[i])
+            && ngx_strncmp(p, days[i], n) == 0)
+        {
+            return ngx_autocert_order_date_shape(p + n, last,
+                                                 ", dd-m-dd dd:dd:dd GMT");
+        }
+    }
+
+    return 0;
+}
+
+
 /* Spread polls of several alternates and orders: add up to 10% of base. */
 static ngx_msec_t
 ngx_autocert_order_alt_jitter(ngx_msec_t base)
@@ -4037,7 +4164,7 @@ ngx_autocert_order_alt_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         ra = ngx_autocert_acme_header(req, "Retry-After");
         if (ra != NULL) {
             secs = ngx_atoi(ra->data, ra->len);
-            if (secs == NGX_ERROR) {
+            if (secs == NGX_ERROR && ngx_autocert_order_http_date(ra)) {
                 now = ngx_time();
                 when = ngx_parse_http_time(ra->data, ra->len);
                 if (when != NGX_ERROR) {
@@ -4073,16 +4200,18 @@ ngx_autocert_order_alt_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 
     ngx_destroy_pool(req->pool);
 
-    if (rc == NGX_OK && status >= 400 && status < 500 && status != 429) {
+    if (rc == NGX_OK && status >= 400 && status < 500) {
+        /* A 429 too: the alternate is optional, so it is not polled again.
+         * The CA's hold still reaches other work through order->retry_after,
+         * recorded above. */
         alt->state = NGX_AUTOCERT_ALT_QUARANTINED;
         ngx_log_error(NGX_LOG_WARN, order->log, 0,
                       "autocert: PQ alternate %ui for \"%V\" answered %ui; "
                       "quarantined", variant, &order->domain, status);
 
     } else {
-        /* Transport failure, 5xx, 429 or an unexpected success status: retry
-         * within this alternate's budget. A 429 hold also applies through
-         * order->retry_after when the timer is armed. */
+        /* Transport failure, 5xx or an unexpected success status: retry
+         * within this alternate's budget. */
         ngx_log_error(NGX_LOG_WARN, order->log, 0,
                       "autocert: PQ alternate %ui for \"%V\" got no usable "
                       "response (rc:%i status:%ui); re-polling",

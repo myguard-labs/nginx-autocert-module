@@ -500,7 +500,8 @@ ngx_autocert_acme_url_part_safe(ngx_str_t *s)
 /*
  * Parse an absolute https:// URL into host/port/uri. Only https is accepted —
  * ACME is TLS-only. IPv6 literals in [..] are supported. Defaults: port 443,
- * uri "/".
+ * uri "/". The authority ends at '/' or '?'; an empty path before a query is
+ * sent as "/" (RFC 3986 6.2.3), so "https://h?q" requests "/?q".
  */
 static ngx_int_t
 ngx_autocert_acme_parse_url(ngx_autocert_acme_request_t *r)
@@ -534,13 +535,15 @@ ngx_autocert_acme_parse_url(ngx_autocert_acme_request_t *r)
         if (host_end == NULL) {
             return NGX_ERROR;
         }
-        p = host_end + 1;       /* may point at ':' (port) or '/' or end */
+        p = host_end + 1;       /* may point at ':', '/', '?' or end */
         colon = (p < last && *p == ':') ? p : NULL;
 
     } else {
-        /* host runs until ':' (port) or '/' (path) or end */
+        /* host runs until ':' (port), '/' (path), '?' (query) or end */
         host_end = p;
-        while (host_end < last && *host_end != ':' && *host_end != '/') {
+        while (host_end < last && *host_end != ':' && *host_end != '/'
+               && *host_end != '?')
+        {
             host_end++;
         }
         colon = (host_end < last && *host_end == ':') ? host_end : NULL;
@@ -560,7 +563,7 @@ ngx_autocert_acme_parse_url(ngx_autocert_acme_request_t *r)
         u_char     *pe = colon + 1;
         ngx_int_t   n;
 
-        while (pe < last && *pe != '/') {
+        while (pe < last && *pe != '/' && *pe != '?') {
             pe++;
         }
         if (pe == colon + 1) {
@@ -574,12 +577,20 @@ ngx_autocert_acme_parse_url(ngx_autocert_acme_request_t *r)
         p = pe;
     }
 
-    /* uri = remainder, or "/" */
+    /* uri = remainder, "/" before a bare query, or "/" */
     if (p < last && *p == '/') {
         r->uri.data = p;
         r->uri.len = last - p;
     } else if (p == last) {
         ngx_str_set(&r->uri, "/");
+    } else if (*p == '?') {
+        r->uri.len = last - p + 1;
+        r->uri.data = ngx_pnalloc(r->pool, r->uri.len);
+        if (r->uri.data == NULL) {
+            return NGX_ERROR;
+        }
+        r->uri.data[0] = '/';
+        ngx_memcpy(r->uri.data + 1, p, last - p);
     } else {
         return NGX_ERROR;
     }
