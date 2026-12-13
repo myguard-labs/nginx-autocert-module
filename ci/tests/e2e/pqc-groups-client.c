@@ -53,7 +53,162 @@ SSL_ctrl(SSL *ssl, int cmd, long value, void *arg)
 
 static int peer_alert;
 
-enum { CHALLENGE_DIGEST_MISMATCH = 4 };
+enum { CHALLENGE_DIGEST_MISMATCH = 4, RESUME_GROUP_MISMATCH = 5 };
+
+static int
+env_flag(const char *name)
+{
+    const char *value = getenv(name);
+
+    return value != NULL && strcmp(value, "1") == 0;
+}
+
+/* A resumed session reports its original group even after psk_ke. Record
+ * whether the final ServerHello carried a key_share extension instead. */
+static int server_key_share = -1;
+static int saw_hrr;
+
+static void
+record_server_hello(int write_p, int version, int content_type, const void *buf,
+    size_t len, SSL *ssl, void *arg)
+{
+    static const unsigned char hrr_random[32] = {
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02,
+        0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+        0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c
+    };
+    const unsigned char *p = buf, *end = p + len;
+    size_t               n;
+
+    (void) version;
+    (void) ssl;
+    (void) arg;
+    if (write_p || content_type != SSL3_RT_HANDSHAKE || len < 4
+        || p[0] != SSL3_MT_SERVER_HELLO)
+    {
+        return;
+    }
+
+    server_key_share = 0;
+    if (len < 4 + 2 + 32 + 1) {
+        return;
+    }
+    if (memcmp(p + 6, hrr_random, sizeof(hrr_random)) == 0) {
+        saw_hrr = 1;
+    }
+    p += 4 + 2 + 32;                       /* header, legacy_version, random */
+    if ((size_t) (end - p) < 1u + p[0] + 2 + 1 + 2) {
+        return;
+    }
+    p += 1 + p[0] + 2 + 1;                 /* session id, suite, compression */
+    n = ((size_t) p[0] << 8) | p[1];
+    p += 2;
+    if ((size_t) (end - p) < n) {
+        return;
+    }
+    end = p + n;
+    while (end - p >= 4) {
+        n = ((size_t) p[2] << 8) | p[3];
+        if ((size_t) (end - p - 4) < n) {
+            return;
+        }
+        if (((p[0] << 8) | p[1]) == TLSEXT_TYPE_key_share) {
+            server_key_share = 1;
+        }
+        p += 4 + n;
+    }
+}
+
+/* PQC_GROUPS_RESUME=1: read a ticket, then resume offering psk_ke as well as
+ * psk_dhe_ke. Report the resumed connection's key exchange group. */
+static int
+resume_check(SSL_CTX *ctx, SSL *first, int fd, const struct sockaddr_in *addr,
+    const char *sni, const char *groups, const char *want_group)
+{
+    static const char  request[] = "GET / HTTP/1.0\r\n\r\n";
+    char               buf[512];
+    const char        *group;
+    SSL_SESSION       *session;
+    SSL               *ssl = NULL;
+    int                rc = 1, next = -1, early, early_accepted = 0;
+
+    early = env_flag("PQC_GROUPS_EARLY_DATA");
+
+    if (SSL_write(first, request, (int) sizeof(request) - 1) <= 0) {
+        return 1;
+    }
+    while (SSL_read(first, buf, sizeof(buf)) > 0) {
+        /* Drain the response; tickets are processed along the way. */
+    }
+    (void) fd;
+
+    session = SSL_get1_session(first);
+    if (session == NULL || !SSL_SESSION_is_resumable(session)) {
+        fprintf(stderr, "no resumable session ticket\n");
+        goto done;
+    }
+
+    SSL_CTX_set_options(ctx, SSL_OP_ALLOW_NO_DHE_KEX);
+    ssl = SSL_new(ctx);
+    if (ssl == NULL || !SSL_set1_groups_list(ssl, groups)
+        || (strcmp(sni, "-") != 0 && !SSL_set_tlsext_host_name(ssl, sni))
+        || !SSL_set_session(ssl, session))
+    {
+        goto done;
+    }
+    SSL_set_msg_callback(ssl, record_server_hello);
+    next = socket(AF_INET, SOCK_STREAM, 0);
+    if (next < 0 || connect(next, (const struct sockaddr *) addr, sizeof(*addr)) < 0
+        || !SSL_set_fd(ssl, next))
+    {
+        goto done;
+    }
+    if (early) {
+        size_t written;
+
+        if (SSL_SESSION_get_max_early_data(session) == 0) {
+            early = 2;                     /* the ticket forbids 0-RTT */
+        } else if (!SSL_write_early_data(ssl, request, sizeof(request) - 1,
+                                         &written))
+        {
+            goto done;
+        }
+    }
+    if (SSL_connect(ssl) != 1) {
+        goto done;
+    }
+    if (early == 1) {
+        early_accepted = SSL_get_early_data_status(ssl) == SSL_EARLY_DATA_ACCEPTED;
+    }
+    if (!SSL_session_reused(ssl)) {
+        fprintf(stderr, "session was not resumed\n");
+        goto done;
+    }
+
+    group = server_key_share == 1
+            ? SSL_group_to_name(ssl, SSL_get_negotiated_group(ssl)) : NULL;
+    if (group == NULL || strcmp(group, want_group) != 0) {
+        fprintf(stderr, "resumed group-mismatch expected=%s actual=%s\n",
+                want_group, group != NULL ? group : "(none)");
+        rc = RESUME_GROUP_MISMATCH;
+        goto done;
+    }
+    if (early) {
+        printf("resumed=1 group=%s early-data=%s\n", group,
+               early == 2 ? "not-offered" : early_accepted ? "accepted" : "rejected");
+    } else {
+        printf("resumed=1 group=%s\n", group);
+    }
+    rc = 0;
+
+done:
+    SSL_SESSION_free(session);
+    SSL_free(ssl);
+    if (next >= 0) {
+        (void) close(next);
+    }
+    return rc;
+}
 
 static int
 challenge_san_matches(X509 *leaf, const char *host)
@@ -126,7 +281,7 @@ main(int argc, char **argv)
             ? argc != 9 || argv[8][0] == '\0' || strcmp(argv[7], "acme-tls/1") != 0
             : argc != 8))
     {
-        fprintf(stderr, "usage: %s PORT SNI|- 12|13 GROUPS GROUP|alert|internal "
+        fprintf(stderr, "usage: %s PORT SNI|- 12|13 GROUPS GROUP|alert|internal|protocol "
                 "LEAF|challenge ALPN|- [KEY_AUTHORIZATION for challenge]\n",
                 argv[0]);
         return 1;
@@ -167,6 +322,9 @@ main(int argc, char **argv)
     }
 
     ssl = SSL_new(ctx);
+    if (ssl != NULL) {
+        SSL_set_msg_callback(ssl, record_server_hello);
+    }
     if (ssl == NULL || !SSL_set1_groups_list(ssl, argv[4])
         || (strcmp(argv[2], "-") != 0 && !SSL_set_tlsext_host_name(ssl, argv[2])))
     {
@@ -199,9 +357,12 @@ main(int argc, char **argv)
     hs = SSL_connect(ssl);
     leaf = SSL_get1_peer_certificate(ssl);
 
-    if (strcmp(argv[5], "alert") == 0 || strcmp(argv[5], "internal") == 0) {
+    if (strcmp(argv[5], "alert") == 0 || strcmp(argv[5], "internal") == 0
+        || strcmp(argv[5], "protocol") == 0)
+    {
         int want_alert = strcmp(argv[5], "alert") == 0 ? SSL_AD_HANDSHAKE_FAILURE
-                                                     : SSL_AD_INTERNAL_ERROR;
+                         : strcmp(argv[5], "protocol") == 0 ? SSL_AD_PROTOCOL_VERSION
+                         : SSL_AD_INTERNAL_ERROR;
         if (hs != 1 && peer_alert == want_alert && leaf == NULL) {
             printf("peer-alert=%d no-peer-leaf\n", peer_alert);
             rc = 0;
@@ -254,10 +415,16 @@ main(int argc, char **argv)
                 SSL_get_version(ssl), argv[5], group != NULL ? group : "(none)",
                 challenge_ext != NULL ? "challenge" : "verified");
         rc = 3;
+    } else if (env_flag("PQC_GROUPS_EXPECT_HRR") && !saw_hrr) {
+        fprintf(stderr, "%s group=%s without HelloRetryRequest\n",
+                SSL_get_version(ssl), group);
     } else {
         printf("%s group=%s leaf=%s alpn=%s\n", SSL_get_version(ssl), group,
                expected != NULL ? "verified" : "challenge", want_alpn);
         rc = 0;
+        if (env_flag("PQC_GROUPS_RESUME")) {
+            rc = resume_check(ctx, ssl, fd, &addr, argv[2], argv[4], argv[5]);
+        }
     }
 
 done:

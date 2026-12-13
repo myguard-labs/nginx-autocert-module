@@ -105,3 +105,23 @@ candidate without changing its code or disabling classical TLS. Optionally
 pass a third exact candidate binary built against an independently identified
 older OpenSSL and, if dynamic, set `PQC_GROUPS_LEGACY_SO` for a real backend
 check as well.
+
+The candidate must keep rejecting `autocert_pqc require`. To check the strict
+key exchange path, also build the module with `AUTOCERT_TEST=1` and
+`AUTOCERT_TEST_PQC_REQUIRE=1`. Pass that server as `PQC_GROUPS_REQUIRE_BIN`
+and, if dynamic, its module as `PQC_GROUPS_REQUIRE_SO`. Only that test build
+accepts `require`, and it enforces key exchange only. Each connection routed
+to a strict server is limited to TLS 1.3 and the hybrid groups in
+`NGX_AUTOCERT_REQUIRE_GROUPS`. The suite verifies hybrid negotiation, with
+and without SNI and through a HelloRetryRequest. It checks a handshake
+failure for a classical-only client and a `protocol_version` alert for
+TLS 1.2. Unmanaged, `off` and `auto` servers on the same listeners stay
+classical. A strict server behind a listener default with operator groups is
+still enforced. With operator options for PSK-only resumption, a strict
+server still sends a hybrid key share on resumption, which the client checks
+in the ServerHello. An `off` server with the same options serves as the
+control and resumes without one. With `ssl_early_data on`, a strict server
+never accepts 0-RTT data, which would precede the fresh key exchange. An
+`off` server with the same setting accepts it as the control. Operator groups, a TLS 1.2-only server and an unsupported
+backend are rejected at configuration time. PQ credential and trust-path
+selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
