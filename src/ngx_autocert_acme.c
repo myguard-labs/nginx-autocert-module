@@ -42,8 +42,8 @@
 
 static ngx_int_t ngx_autocert_acme_parse_url(ngx_autocert_acme_request_t *r);
 static ngx_int_t ngx_autocert_acme_check_origin(ngx_autocert_acme_request_t *r);
-static ngx_int_t ngx_autocert_acme_url_part_safe(ngx_str_t *s);
 static ngx_str_t ngx_autocert_acme_log_safe(ngx_pool_t *pool, ngx_str_t *src);
+static ngx_int_t ngx_autocert_acme_url_part_safe(ngx_str_t *s);
 static void ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx);
 static ngx_int_t ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
     struct sockaddr *sockaddr, socklen_t socklen);
@@ -185,6 +185,114 @@ ngx_autocert_acme_client_set_origin(ngx_autocert_acme_client_t *client,
     client->origin_pinned = 1;
 
     return NGX_OK;
+}
+
+
+/*
+ * One character of a request target after RFC 3986 6.2.2.1-2 normalization:
+ * an encoded unreserved character is its literal; any other escape is its
+ * octet value with bit 8 set, whatever the case of its hex digits.
+ */
+static ngx_uint_t
+ngx_autocert_acme_uri_unit(u_char **pos, u_char *last)
+{
+    u_char     *p, c;
+    ngx_int_t   n;
+
+    p = *pos;
+
+    if (*p == '%' && last - p >= 3) {
+        n = ngx_hextoi(p + 1, 2);
+        if (n != NGX_ERROR) {
+            *pos = p + 3;
+            c = (u_char) n;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == '-' || c == '.' || c == '_' || c == '~')
+            {
+                return c;
+            }
+            return 0x100 | c;
+        }
+    }
+
+    *pos = p + 1;
+
+    return *p;
+}
+
+
+static ngx_uint_t
+ngx_autocert_acme_uri_equal(ngx_str_t *a, ngx_str_t *b)
+{
+    u_char  *pa, *pb, *la, *lb;
+
+    pa = a->data;
+    la = pa + a->len;
+    pb = b->data;
+    lb = pb + b->len;
+
+    while (pa < la && pb < lb) {
+        if (ngx_autocert_acme_uri_unit(&pa, la)
+            != ngx_autocert_acme_uri_unit(&pb, lb))
+        {
+            return 0;
+        }
+    }
+
+    return pa == la && pb == lb;
+}
+
+
+static ngx_uint_t
+ngx_autocert_acme_compare_url(ngx_pool_t *pool, ngx_str_t *a, ngx_str_t *b,
+    ngx_uint_t resource)
+{
+    ngx_autocert_acme_request_t  pa, pb;
+
+    /* parse_url accepts only https://, so the scheme matches by construction.
+     * Host is compared case-insensitively, like the client origin pin. */
+    ngx_memzero(&pa, sizeof(ngx_autocert_acme_request_t));
+    ngx_memzero(&pb, sizeof(ngx_autocert_acme_request_t));
+    pa.pool = pool;
+    pa.url = *a;
+    pb.pool = pool;
+    pb.url = *b;
+
+    if (ngx_autocert_acme_parse_url(&pa) != NGX_OK
+        || ngx_autocert_acme_parse_url(&pb) != NGX_OK)
+    {
+        return 0;
+    }
+
+    if (pa.port != pb.port || pa.host_is_ipv6 != pb.host_is_ipv6
+        || pa.host.len != pb.host.len
+        || ngx_strncasecmp(pa.host.data, pb.host.data, pa.host.len) != 0)
+    {
+        return 0;
+    }
+
+    return !resource || ngx_autocert_acme_uri_equal(&pa.uri, &pb.uri);
+}
+
+
+ngx_uint_t
+ngx_autocert_acme_same_origin(ngx_pool_t *pool, ngx_str_t *a, ngx_str_t *b)
+{
+    return ngx_autocert_acme_compare_url(pool, a, b, 0);
+}
+
+
+/*
+ * Same origin and the same path and query: two spellings of one resource,
+ * such as a host in another case, an explicit default port, or an escaped
+ * unreserved character. Dot segments are not removed; callers that must
+ * catch them refuse such URLs instead.
+ */
+ngx_uint_t
+ngx_autocert_acme_same_resource(ngx_pool_t *pool, ngx_str_t *a, ngx_str_t *b)
+{
+    return ngx_autocert_acme_compare_url(pool, a, b, 1);
 }
 
 

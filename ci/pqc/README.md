@@ -57,7 +57,19 @@ with a truncated chain, an oversized body, a SAN or key mismatch, an expired
 leaf or an untrusted issuer, and fails a valid PQ order without exactly
 one certificate URL. An MTC-shaped leaf fails on a backend that can
 verify MTC proofs (`PQC_EXPECT_MTC=verify`, the pinned lane) and is accepted
-with an upgrade warning on one that cannot (`PQC_EXPECT_MTC=fail-open`). It
+with an upgrade warning on one that cannot (`PQC_EXPECT_MTC=fail-open`).
+Ten `pq-alt-*` scenarios cover certificate alternates from the `Link`
+header. They check that the standalone candidate is reported before the
+first alternate poll and that `202` polls honour `Retry-After`. Links outside
+the CA origin, other relations, anchored links and a malformed field are
+never fetched, and alternates past the limit of two are ignored. Targets
+with a fragment or dot segment are refused, and other spellings of a URL
+already seen take no slot. A `rel`
+value with quoted-pair escapes is unescaped before it is matched. An invalid `Retry-After`, a
+SAN mismatch and a `404` are quarantined. The six-poll budget and a wait
+beyond an hour abandon an alternate. A classical renewal completes while an
+alternate is pending. An allocation failure while collecting alternates,
+forced by a test-build hook, keeps the standalone candidate. It
 blocks PQ newOrder for absent, unknown or malformed advertisements and checks
 CA and mode isolation, rejection of a mismatched response profile, and retry
 after an ambiguous problem type. Two hold controls cover a configured CA

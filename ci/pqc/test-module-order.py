@@ -3,6 +3,7 @@
 import argparse
 import base64
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -34,6 +35,85 @@ PQ_REJECTED = {
     # A valid PQ order needs exactly one certificate URL.
     "pq-cert-missing": "order did not become valid",
     "pq-cert-duplicate": "order did not become valid",
+}
+# PQC-08b alternates: polls per alternate, which validate, and log counts.
+ALT_EXPECT = {
+    "pq-alt-valid": {
+        "polls": {1: 2, 2: 1},
+        "valid": {1, 2},
+        "gaps": {1: 2},
+        "logs": {"settled, 2 of 2 valid": 1},
+    },
+    "pq-alt-classical": {
+        "valid": {1},
+        "gaps": {1: 2},
+        "logs": {"settled, 1 of 1 valid": 1},
+    },
+    "pq-alt-refused": {
+        "polls": {},
+        "valid": set(),
+        "logs": {
+            "is not an https URL in the CA directory origin": 4,
+            "malformed Link header": 1,
+            "alternates for": 0,
+        },
+    },
+    "pq-alt-limit": {
+        "polls": {1: 1, 2: 1},
+        "valid": {1, 2},
+        "logs": {
+            "exceeds the limit of 2 alternates": 2,
+            "has a fragment or dot segment": 4,
+            "settled, 2 of 2 valid": 1,
+        },
+    },
+    "pq-alt-bad-retry": {
+        "polls": {1: 1, 2: 1},
+        "valid": set(),
+        "logs": {
+            "sent an invalid Retry-After; quarantined": 2,
+            "settled, 0 of 2 valid": 1,
+        },
+    },
+    "pq-alt-bad-chain": {
+        "polls": {1: 1, 2: 1},
+        "valid": set(),
+        "logs": {
+            "is not usable; quarantined": 1,
+            "answered 404; quarantined": 1,
+            f'downloaded leaf does not cover "{NAME}"': 1,
+            "settled, 0 of 2 valid": 1,
+        },
+    },
+    "pq-alt-escaped": {
+        "polls": {1: 1, 2: 1},
+        "valid": {1, 2},
+        "logs": {"settled, 2 of 2 valid": 1, "exceeds the limit": 0},
+    },
+    "pq-alt-anchor": {
+        "polls": {1: 1, 2: 1},
+        "valid": {1, 2},
+        "logs": {"settled, 2 of 2 valid": 1, "exceeds the limit": 0},
+    },
+    "pq-alt-nomem": {
+        "polls": {},
+        "valid": set(),
+        "logs": {
+            "could not collect PQ alternates": 1,
+            "keeping the standalone candidate": 1,
+            "settled": 0,
+        },
+    },
+    "pq-alt-exhausted": {
+        "polls": {1: 6, 2: 2},
+        "valid": set(),
+        "gaps": {1: 1, 2: 5},
+        "logs": {
+            "not ready after 6 polls; abandoned": 1,
+            "asks to wait longer than 3600 s; abandoned": 1,
+            "settled, 0 of 2 valid": 1,
+        },
+    },
 }
 # ecdsa-with-SHA256 and the MTC proof OID 1.3.6.1.5.5.7.6.67 share a length.
 ECDSA_SHA256_OID = bytes.fromhex("06082a8648ce3d040302")
@@ -114,6 +194,9 @@ class CA(HTTPServer):
         self.finalized = []
         self.downloads = []
         self.download_at = None
+        self.classic_download_at = None
+        self.alt_polls = {}
+        self.alt_standalone_first = None
         self.pq_order_polls = 0
         self.pq_polls_after_hold = 0
         self.pq_first_poll_after_hold = None
@@ -137,7 +220,7 @@ class CA(HTTPServer):
 
         self.failures.append(str(sys.exc_info()[1]))
 
-    def issue(self, index, csr, name, pq):
+    def issue(self, index, csr, name, pq, variant=None):
         request = self.path / "request.der"
         request.write_bytes(csr)
         text, proof = openssl(
@@ -153,7 +236,7 @@ class CA(HTTPServer):
         else:
             assert b"ASN1 OID: secp384r1" in text
             assert b"Signature Algorithm: ecdsa-with-SHA384" in text
-        scenario = self.scenario if pq else None
+        scenario = (variant or self.scenario) if pq else None
         issuer, issuer_key = self.cert, self.key
         validity = ["-days", 2]
         extensions = ["-copy_extensions", "copy"]
@@ -241,7 +324,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-    def reply(self, status, value=None, location=None, fresh=False, retry_after=None):
+    def reply(
+        self,
+        status,
+        value=None,
+        location=None,
+        fresh=False,
+        retry_after=None,
+        headers=(),
+    ):
         ca = self.server
         ca.clock += 1
         nonce = f"loopback-{ca.server_port}-nonce-{ca.clock}"
@@ -260,6 +351,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if location:
             self.send_header("Location", ca.base + location)
+        for name, header in headers:
+            self.send_header(name, header)
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -445,6 +538,7 @@ class Handler(BaseHTTPRequestHandler):
                     "alpn-crossed-hold",
                     "alpn-crossed-error",
                     "pq-resume-ca-hold",
+                    "pq-alt-classical",
                 }:
                     ca.pq_started = time.monotonic()
             elif ca.scenario != "baseline":
@@ -457,6 +551,7 @@ class Handler(BaseHTTPRequestHandler):
                         "alpn-crossed-hold",
                         "alpn-crossed-error",
                         "pq-resume-ca-hold",
+                        "pq-alt-classical",
                     }
                     and ca.classic_attempts == 1
                 ):
@@ -589,7 +684,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             assert order["leaf"] is None, "finalize must not be repeated"
             pq = order["profile"] == PQ
-            order["leaf"] = ca.issue(index, b64(data["csr"]), order["name"], pq)
+            order["csr"] = b64(data["csr"])
+            order["leaf"] = ca.issue(index, order["csr"], order["name"], pq)
             ca.finalized.append(order["profile"])
             self.reply(
                 200,
@@ -688,10 +784,22 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(200, body[:-1] + b', "certificate": ' + url + b"}")
                     return
             self.reply(200, valid)
+        elif action.startswith("alt-"):
+            assert payload == b"" and order["profile"] == PQ, action
+            assert ca.scenario in ALT_EXPECT and order["leaf"] is not None
+            if ca.alt_standalone_first is None:
+                notes = (ca.path / "error.log").read_text()
+                ca.alt_standalone_first = "standalone candidate ready" in notes
+            variant = int(action[4:])
+            polls = ca.alt_polls.setdefault(variant, [])
+            polls.append(time.monotonic())
+            self.alternate(order, index, variant, len(polls))
         else:
             assert action == "cert" and payload == b""
             ca.downloads.append(order["profile"])
             ca.download_at = time.monotonic()
+            if order["profile"] != PQ:
+                ca.classic_download_at = ca.download_at
             if ca.scenario == "classical-download-hold":
                 ca.hold_started = ca.download_at
                 self.reply(429, {}, retry_after=3600)
@@ -703,7 +811,117 @@ class Handler(BaseHTTPRequestHandler):
                 body = body[: len(body) - len(issuer) // 2]
             if order["profile"] == PQ and ca.scenario == "pq-oversized":
                 body += b"#" * (300 * 1024)
-            self.reply(200, body)
+            links = alt_links(ca, index) if order["profile"] == PQ else ()
+            self.reply(200, body, headers=links)
+
+    def alternate(self, order, index, variant, poll):
+        ca = self.server
+        scenario = ca.scenario
+        leaf = order["leaf"]
+        if scenario == "pq-alt-valid":
+            if variant == 1 and poll == 1:
+                self.reply(202, b"", retry_after=2)
+                return
+            assert variant in {1, 2}, variant
+            self.reply(200, leaf)
+        elif scenario == "pq-alt-classical":
+            assert variant == 1, variant
+            if ca.classic_download_at is None:
+                self.reply(202, b"", retry_after=2)
+                return
+            self.reply(200, leaf)
+        elif scenario in {"pq-alt-limit", "pq-alt-escaped", "pq-alt-anchor"}:
+            assert variant in {1, 2}, f"alternate {variant} should not be polled"
+            self.reply(200, leaf)
+        elif scenario == "pq-alt-bad-retry":
+            retry = {1: "soon", 2: "Thu, 99 Dec 2026 25:61:00 GMT"}[variant]
+            self.reply(202, b"", retry_after=retry)
+        elif scenario == "pq-alt-bad-chain":
+            if variant == 1:
+                name = order["name"]
+                self.reply(
+                    200, ca.issue(index, order["csr"], name, True, "pq-san-mismatch")
+                )
+                return
+            assert variant == 2, variant
+            self.reply(404, {})
+        elif scenario == "pq-alt-exhausted":
+            if variant == 1:
+                self.reply(202, b"", retry_after=1)
+            elif poll == 1:
+                self.reply(202, b"")
+            else:
+                self.reply(202, b"", retry_after=7200)
+        else:
+            raise AssertionError(f"{scenario}: alternate {variant} was polled")
+
+
+def alt_links(ca, index):
+    """Link headers naming alternates in the PQ certificate response."""
+    scenario = ca.scenario
+    two = f'</alt-1/{index}>;rel="alternate", </alt-2/{index}>;rel="alternate"'
+    if scenario == "pq-alt-valid":
+        # One absolute URL; one absolute path with another relation type.
+        value = f'<{ca.base}/alt-1/{index}>;rel="alternate", '
+        value += f'</alt-2/{index}> ; rel="up alternate"; title="landmark"'
+        return [("Link", value)]
+    if scenario == "pq-alt-classical":
+        return [("Link", f"<{ca.base}/alt-1/{index}>; rel=alternate")]
+    if scenario == "pq-alt-refused":
+        port = ca.server_port
+        refused = ", ".join(
+            f'<{url}>;rel="alternate"'
+            for url in (
+                f"https://127.0.0.2:{port}/alt-1/{index}",
+                f"http://127.0.0.1:{port}/alt-1/{index}",
+                f"alt-1/{index}",
+                f"//127.0.0.1:{port}/alt-1/{index}",
+                f"{ca.base}/cert/{index}",
+            )
+        )
+        # Another relation, and a rel that only counts the first time.
+        refused += f', </alt-2/{index}>;rel="up"'
+        refused += f', </alt-2/{index}>;rel=next;rel="alternate"'
+        # A malformed field is dropped whole, even its valid alternate.
+        return [("Link", refused), ("Link", f'</alt-2/{index}>;rel="alternate", x')]
+    if scenario == "pq-alt-limit":
+        dup = f'</alt-1/{index}>;rel="alternate", '
+        # Another spelling of alt-1 and of the certificate URL takes no slot.
+        padded = f"https://127.0.0.1:0{ca.server_port}"
+        dup += f'<{padded}/alt-1/{index}>;rel="alternate", '
+        dup += f'<{padded}/cert/{index}>;rel="alternate", '
+        # Escaped unreserved characters are another spelling too.
+        dup += f'</%63ert/{index}>;rel="alternate", '
+        dup += f'</alt%2d1/{index}>;rel="alternate", '
+        # A dot segment or fragment is refused, whatever it resolves to.
+        for target in ("/cert/./", "/alt-1/../cert/", "/x/%2E%2e/cert/"):
+            dup += f'<{target}{index}>;rel="alternate", '
+        dup += f'<{ca.base}/cert/{index}#f>;rel="alternate", '
+        extra = f', </alt-3/{index}>;rel="alternate"'
+        return [
+            ("Link", dup + two + extra),
+            ("Link", f'</alt-4/{index}>;rel="alternate"'),
+        ]
+    if scenario == "pq-alt-escaped":
+        # Quoted-pairs unescape before matching: "alternate\s" is another
+        # relation; "altern\ate" and a list after an escaped quote match.
+        value = f'</alt-3/{index}>;rel="alternate\\s", '
+        value += f'</alt-1/{index}>;rel="altern\\ate", '
+        value += f'</alt-2/{index}>;rel="x\\"y alternate"'
+        return [("Link", value)]
+    if scenario == "pq-alt-anchor":
+        # Anchored links describe another context and take no slot.
+        value = f'</alt-3/{index}>;anchor="#x";rel="alternate", '
+        value += f"</alt-4/{index}>;rel=alternate;Anchor, "
+        value += f'</alt-1/{index}>;rel="alternate"'
+        return [("Link", value), ("Link", f'</alt-2/{index}>;rel="alternate"')]
+    if scenario == "pq-alt-nomem":
+        # A test build fails the allocation for this target (out of memory).
+        nomem = f'</alt-nomem/{index}>;rel="alternate"'
+        return [("Link", f"{two}, {nomem}")]
+    if scenario in ALT_EXPECT:
+        return [("Link", two)]
+    return ()
 
 
 def check_pq_download(scenario, log, proc, ca, hashes):
@@ -747,6 +965,57 @@ def check_pq_download(scenario, log, proc, ca, hashes):
     ), "a PQ download replaced the published classical certificate"
     assert not ca.failures, ca.failures
     print(f"PASS {scenario}: {'accepted with warning' if accepted else 'rejected'}")
+
+
+def check_pq_alternates(scenario, log, proc, ca, hashes):
+    """The standalone candidate stands; each alternate is bounded and isolated."""
+    expect = ALT_EXPECT[scenario]
+    wait_for(
+        lambda: "ML-DSA-65 order validated (not published)" in log.read_text(),
+        proc,
+        ca,
+        log,
+        f"{scenario}: PQ order did not complete",
+        timeout=40,
+    )
+    notes = log.read_text()
+    assert notes.count("ML-DSA-65 standalone candidate ready") == 1, notes[-2500:]
+    standalone = notes.index("ML-DSA-65 standalone candidate ready")
+    polls = {n: len(times) for n, times in ca.alt_polls.items()}
+    if "polls" in expect:
+        assert polls == expect["polls"], polls
+    if ca.alt_polls:
+        assert ca.alt_standalone_first, "alternate polled before the standalone"
+    for text, count in expect["logs"].items():
+        assert notes.count(text) == count, (text, notes.count(text), notes[-3000:])
+    for variant in (1, 2):
+        line = f"ML-DSA-65 alternate {variant} candidate ready"
+        assert (line in notes) == (variant in expect["valid"]), (line, notes[-2500:])
+        if line in notes:
+            assert notes.index(line) > standalone
+    for variant, seconds in expect.get("gaps", {}).items():
+        times = ca.alt_polls[variant]
+        gaps = [later - earlier for earlier, later in itertools.pairwise(times)]
+        assert gaps and min(gaps) >= seconds - 0.1, (variant, gaps)
+    if scenario == "pq-alt-classical":
+        # The classical renewal completed while the alternate was pending.
+        times = ca.alt_polls[1]
+        assert times[0] < ca.classic_download_at < times[-1], (
+            times,
+            ca.classic_download_at,
+        )
+        assert ca.created == ca.finalized == [PQ, CLASSIC], ca.created
+        assert ca.downloads == [PQ, CLASSIC], ca.downloads
+    else:
+        assert ca.created == ca.finalized == [CLASSIC, PQ], ca.created
+        assert ca.downloads == [CLASSIC, PQ], ca.downloads
+    assert len(ca.pq_posts) == 1, ca.pq_posts
+    assert all(
+        value == hashlib.sha256(chain.read_bytes()).digest()
+        for chain, value in hashes.items()
+    ), "a PQ alternate replaced the published classical certificate"
+    assert not ca.failures, ca.failures
+    print(f"PASS {scenario}: alternates {polls}, valid {sorted(expect['valid'])}")
 
 
 def check_nonce_retry(first, retry, fresh):
@@ -853,6 +1122,7 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
             "crossed-hold",
             "retry-after-max",
             "classical-crossed-hold",
+            "pq-alt-classical",
         }
         else "1s"
     )
@@ -1017,7 +1287,9 @@ http {{
             ca,
             log,
             f"{name} was not published",
-            timeout=30 if scenario == "classical-crossed-hold" else 14,
+            timeout=30
+            if scenario in {"classical-crossed-hold", "pq-alt-classical"}
+            else 14,
         )
         hashes[chain] = hashlib.sha256(chain.read_bytes()).digest()
         text, _ = openssl("x509", "-in", chain, "-text", "-noout")
@@ -1045,6 +1317,9 @@ http {{
         return
     if scenario in {*PQ_REJECTED, "pq-mtc"}:
         check_pq_download(scenario, log, proc, ca, hashes)
+        return
+    if scenario in ALT_EXPECT:
+        check_pq_alternates(scenario, log, proc, ca, hashes)
         return
     if scenario == "alpn-crossed-error":
         assert ca.pq_invalid_sent, "PQ authorization did not fail"
@@ -1290,6 +1565,7 @@ def main():
             "mixed-policy",
             *PQ_REJECTED,
             "pq-mtc",
+            *ALT_EXPECT,
         ):
             run_case(args.nginx, root, cert, key, scenario)
 

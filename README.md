@@ -312,7 +312,24 @@ After finalize, the PQ order polls the order and downloads the certificate
 over the same authenticated CA connection. It then checks the certificate
 like a classical one: the leaf key matches the ML-DSA-65 order key, the leaf
 covers the name and is currently valid, and the chain verifies against
-`autocert_ca_issuance_certificate` when one is configured. The draft never
+`autocert_ca_issuance_certificate` when one is configured. If the
+certificate response names alternates with `Link: <url>;rel="alternate"`, the
+order fetches at most two of them after the standalone certificate passes.
+An alternate must be an `https` URL on the CA directory's host and port; an
+absolute path such as `</cert/1/alt>` resolves against the certificate URL.
+A link with an `anchor` parameter describes another resource and is
+skipped. A target with a fragment or a `.` or `..` path segment is ignored.
+Another spelling of the certificate URL or of an earlier alternate, such as an
+escaped unreserved character, takes no slot.
+Each alternate has its own poll budget of six requests. A `202` waits for its
+`Retry-After`, or five seconds without one, plus up to 10% jitter. An invalid
+`Retry-After`, a `4xx` answer or a certificate that fails the same checks
+quarantines that alternate. A wait longer than an hour, or a spent budget,
+abandons it. Neither outcome affects the standalone certificate, which is
+reported before any alternate is polled. If memory runs out while the links
+are read, the order skips alternates and keeps the standalone certificate.
+Between polls the order releases
+the shared slot, so classical renewals keep running. The draft never
 stores or installs a passing certificate; it is discarded when the order
 ends, and keeping it for publication is a later step. For a Merkle Tree
 Certificate, a TLS library that can verify MTC proofs fails the order,

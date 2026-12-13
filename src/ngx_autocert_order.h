@@ -48,6 +48,26 @@
 
 typedef struct ngx_autocert_order_s  ngx_autocert_order_t;
 
+/* PQC-08b: at most this many `Link: <...>;rel="alternate"` certificate
+ * variants are fetched per PQ order. */
+#define NGX_AUTOCERT_ORDER_ALT_MAX  2
+
+typedef enum {
+    NGX_AUTOCERT_ALT_PENDING = 0,  /* still being polled */
+    NGX_AUTOCERT_ALT_VALID,        /* downloaded and validated */
+    NGX_AUTOCERT_ALT_QUARANTINED,  /* bad response or certificate */
+    NGX_AUTOCERT_ALT_ABANDONED     /* not ready within the poll bound */
+} ngx_autocert_alt_state_e;
+
+/* One alternate certificate variant. Everything lives in the order pool. */
+typedef struct {
+    ngx_str_t                        url;   /* same origin as directory_url */
+    ngx_str_t                        chain; /* PEM chain once validated */
+    ngx_msec_t                       due;   /* next poll, ngx_current_msec */
+    ngx_uint_t                       tries; /* polls sent */
+    ngx_uint_t                       state; /* ngx_autocert_alt_state_e */
+} ngx_autocert_order_alt_t;
+
 typedef void (*ngx_autocert_order_handler_pt)(ngx_autocert_order_t *order,
     ngx_int_t rc);
 
@@ -101,6 +121,14 @@ struct ngx_autocert_order_s {
     void                           (*on_pause)(ngx_autocert_order_t *order);
     ngx_int_t                     (*on_resume)(ngx_autocert_order_t *order);
 
+    /* PQ orders only: called once per validated certificate variant, the
+     * standalone one first (variant 0), then each alternate (1..ALT_MAX) as
+     * it validates. The standalone candidate is reported before any
+     * alternate is polled, so a slow alternate never delays it. NULL = not
+     * reported. */
+    void                           (*on_candidate)(ngx_autocert_order_t *order,
+                                                   ngx_uint_t variant);
+
     /* outputs (valid on handler NGX_OK) */
     ngx_str_t                        order_url;      /* order resource URL */
     ngx_str_t                        finalize_url;   /* finalize endpoint */
@@ -152,6 +180,11 @@ struct ngx_autocert_order_s {
     ngx_str_t                        cert_key_pem;     /* PEM of cert_key */
     ngx_str_t                        cert_url;         /* download URL */
     ngx_str_t                        cert_chain;       /* PEM fullchain */
+
+    /* PQC-08b alternates, polled after the standalone candidate validates */
+    ngx_autocert_order_alt_t         alt[NGX_AUTOCERT_ORDER_ALT_MAX];
+    ngx_uint_t                       alt_n;   /* accepted alternates */
+    ngx_uint_t                       alt_cur; /* alternate being polled */
 };
 
 

@@ -923,6 +923,8 @@ static void ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle,
 static void ngx_autocert_pqc_complete(ngx_autocert_order_t *order,
     ngx_int_t rc);
 static void ngx_autocert_pqc_pause(ngx_autocert_order_t *order);
+static void ngx_autocert_pqc_candidate(ngx_autocert_order_t *order,
+    ngx_uint_t variant);
 static ngx_int_t ngx_autocert_pqc_resume(ngx_autocert_order_t *order);
 static void ngx_autocert_backoff_update(ngx_autocert_backoff_t *b,
     ngx_uint_t index, ngx_uint_t success);
@@ -1832,6 +1834,7 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     order->on_new_order = runtime ? ngx_autocert_rt_order_accounted : NULL;
     order->on_pause = pqc ? ngx_autocert_pqc_pause : NULL;
     order->on_resume = pqc ? ngx_autocert_pqc_resume : NULL;
+    order->on_candidate = pqc ? ngx_autocert_pqc_candidate : NULL;
 
     ngx_autocert_order = order;
     ngx_autocert_order_pool = pool;
@@ -2601,6 +2604,25 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
     }
 
     ngx_autocert_sched_order_done(cycle);
+}
+
+
+/* A validated PQ certificate variant. It stays in the order's memory: there
+ * is no PQ publication yet. Variant 0 is the standalone certificate, which is
+ * reported before any alternate is polled. */
+static void
+ngx_autocert_pqc_candidate(ngx_autocert_order_t *order, ngx_uint_t variant)
+{
+    if (variant == 0) {
+        ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                      "autocert: ML-DSA-65 standalone candidate ready for "
+                      "\"%V\" (not published)", &order->domain);
+        return;
+    }
+
+    ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                  "autocert: ML-DSA-65 alternate %ui candidate ready for "
+                  "\"%V\" (not published)", variant, &order->domain);
 }
 
 
