@@ -327,14 +327,13 @@ Each alternate has its own poll budget of six requests. A `202` waits for its
 `Retry-After`, or five seconds without one, plus up to 10% jitter. An invalid
 `Retry-After`, a `4xx` answer including `429` or a certificate that fails the
 same checks quarantines that alternate. A wait longer than an hour, or a spent
-budget, abandons it. Neither outcome affects the standalone certificate, which
-is reported before any alternate is polled. If memory runs out while the links
-are read, the order skips alternates and keeps the standalone certificate.
-Between polls the order releases
-the shared slot, so classical renewals keep running. The draft never
-stores or installs a passing certificate; it is discarded when the order
-ends, and keeping it for publication is a later step. It has no built-in
-public CA mapping.
+budget, abandons it. The module publishes the validated standalone certificate
+to a private snapshot before polling any alternate. A publication failure stops
+that order's alternate polls. If memory runs out while
+the links are read, the order skips alternates and keeps the standalone
+certificate. The order releases the shared slot between polls so classical
+renewals keep running. Serving still uses the classical store. Alternates
+remain in memory for the order's lifetime. Configure the CA mapping explicitly.
 
 A Merkle Tree Certificate (MTC) is checked against the MTC CA anchors in
 `autocert_pqc_mtc_ca <file>;`. The file holds one or more PEM `CERTIFICATE`
@@ -650,6 +649,31 @@ stored alongside it with a `.rsa.` infix — `privkey.rsa.pem` / `fullchain.rsa.
 directory. A single `autocert_key_type rsa…;` writes only the `.rsa.` files; a dual
 EC+RSA config writes both sets side by side. The suffix is keyed on the key type,
 not on single-vs-dual.
+
+**Standalone PQ snapshots.** Both layouts use
+`<path>/.pqc/<domain>/standalone` (`0600`, inside `0700` directories), under
+the existing store singleton lock. The private file contains a versioned
+header, the downloaded PEM chain with any embedded proof, and its matching
+PKCS#8 private key. The header records the leaf's UTC validity interval,
+the ACME profile, the configured challenge and whether the CA reused an
+authorization. A challenge rejected as already valid records `unknown`, since
+the recovery poll cannot establish when the CA accepted it. SHA-256 digests
+identify the directory, order and certificate
+URLs without storing their text.
+
+The trust record distinguishes ACME-only delivery, an X.509 issuance anchor
+(the verified chain terminator's DER SHA-256), and successful MTC proof
+verification (SHA-256 of the loaded MTC CA bundle and, when loaded, the
+landmark and subtree files). A backend that accepts an MTC proof without
+verifying it records that fact separately from the issuance trust result.
+
+The writer flushes the file before publishing it with a single rename. A
+failure before the rename keeps the previous snapshot, and the next writer
+discards any private staging file left after an interruption. The writer
+rechecks both validity bounds immediately before the rename. On POSIX, it
+also flushes the containing directories; a post-rename flush error reports
+an installed snapshot whose crash durability is uncertain. Windows uses the
+store's file flush and atomic NTFS file replacement.
 
 **Account keys** (per CA, both layouts):
 

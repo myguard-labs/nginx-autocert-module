@@ -48,6 +48,8 @@
 
 typedef struct ngx_autocert_order_s  ngx_autocert_order_t;
 
+typedef struct ngx_autocert_pqc_validation_s  ngx_autocert_pqc_validation_t;
+
 /* PQC-08b: at most this many `Link: <...>;rel="alternate"` certificate
  * variants are fetched per PQ order. */
 #define NGX_AUTOCERT_ORDER_ALT_MAX  2
@@ -96,6 +98,8 @@ struct ngx_autocert_order_s {
     ngx_str_t                        profile;
     ngx_uint_t                       pqc;            /* ML-DSA-65 order */
     ngx_uint_t                       pqc_created;    /* CA accepted newOrder */
+    ngx_uint_t                       authz_reused;   /* CA already said valid */
+    ngx_uint_t                       authz_uncertain; /* recovery poll valid */
 
     /* M10c challenge selection: NGX_AUTOCERT_CHALLENGE_* (0 = http-01 default).
      * tls-alpn-01 publishes a challenge cert into alpn_zone instead of a token
@@ -130,9 +134,9 @@ struct ngx_autocert_order_s {
      * standalone one first (variant 0), then each alternate (1..ALT_MAX) as
      * it validates. The standalone candidate is reported before any
      * alternate is polled, so a slow alternate never delays it. NULL = not
-     * reported. */
-    void                           (*on_candidate)(ngx_autocert_order_t *order,
-                                                   ngx_uint_t variant);
+     * reported. Only standalone callbacks borrow validation provenance. */
+    ngx_int_t                      (*on_candidate)(ngx_autocert_order_t *order,
+        ngx_uint_t variant, const ngx_autocert_pqc_validation_t *validation);
 
     /* outputs (valid on handler NGX_OK) */
     ngx_str_t                        order_url;      /* order resource URL */
@@ -201,6 +205,11 @@ struct ngx_autocert_order_s {
  * ngx_autocert_order_free().
  */
 ngx_int_t ngx_autocert_order_start(ngx_autocert_order_t *order);
+
+
+/* Publish the validated standalone candidate while holding the driver lock. */
+ngx_int_t ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
+    const ngx_autocert_pqc_validation_t *validation);
 
 /*
  * Config-time check of MTC anchors and optional landmark trust files.
