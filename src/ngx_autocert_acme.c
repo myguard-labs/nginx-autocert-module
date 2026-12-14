@@ -14,8 +14,11 @@
  */
 
 #include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_http.h>
 
 #include "ngx_autocert_acme.h"
+#include "ngx_http_autocert_conf.h"
 
 #include <openssl/x509v3.h>
 
@@ -39,6 +42,14 @@
 #define NGX_AUTOCERT_READ_TOTAL  (60 * 1000)   /* ms */
 #endif
 
+/* "autocert_pqc require" needs the OpenSSL 3.5 peer signature getter (an
+ * SSL_ctrl macro) plus the 3.0 group and verified-chain getters. A CA group
+ * that requires PQ transport refuses to start on any other backend. */
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined LIBRESSL_VERSION_NUMBER \
+     && defined SSL_get0_peer_signature_name)
+#define NGX_AUTOCERT_ACME_PQC_VERIFY  1
+#endif
+
 
 static ngx_int_t ngx_autocert_acme_parse_url(ngx_autocert_acme_request_t *r);
 static ngx_int_t ngx_autocert_acme_check_origin(ngx_autocert_acme_request_t *r);
@@ -50,6 +61,12 @@ static ngx_int_t ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
 static void ngx_autocert_acme_connect_handler(ngx_event_t *ev);
 static ngx_int_t ngx_autocert_acme_ssl_init(ngx_autocert_acme_request_t *r);
 static void ngx_autocert_acme_ssl_handshake_handler(ngx_connection_t *c);
+static ngx_uint_t ngx_autocert_acme_ca_requires_pqc(ngx_cycle_t *cycle,
+    ngx_str_t *dir_url);
+#if (NGX_AUTOCERT_ACME_PQC_VERIFY)
+static ngx_int_t ngx_autocert_acme_verify_pqc(ngx_autocert_acme_request_t *r,
+    SSL *ssl);
+#endif
 static ngx_int_t
 ngx_autocert_acme_build_request( ngx_autocert_acme_request_t *r );
 static void ngx_autocert_acme_write_handler(ngx_event_t *ev);
@@ -149,11 +166,13 @@ ngx_autocert_acme_client_create(ngx_autocert_acme_client_t *client,
     client->connect_timeout = timeout;
     client->timeout = timeout;
     client->log = cycle->log;
+    client->cycle = cycle;
 
     ngx_str_null(&client->origin_host);
     client->origin_port = 0;
     client->origin_is_ipv6 = 0;
     client->origin_pinned = 0;
+    client->pqc_require = 0;
 
     return NGX_OK;
 }
@@ -183,6 +202,19 @@ ngx_autocert_acme_client_set_origin(ngx_autocert_acme_client_t *client,
     client->origin_port = probe.port;
     client->origin_is_ipv6 = probe.host_is_ipv6 ? 1 : 0;
     client->origin_pinned = 1;
+
+    client->pqc_require =
+        ngx_autocert_acme_ca_requires_pqc(client->cycle, dir_url) ? 1 : 0;
+
+#if !(NGX_AUTOCERT_ACME_PQC_VERIFY)
+    if (client->pqc_require) {
+        ngx_log_error(NGX_LOG_EMERG, client->log, 0,
+                      "autocert: CA \"%V\" requires PQ transport, but this "
+                      "TLS backend cannot report the negotiated group and "
+                      "peer signature", dir_url);
+        return NGX_ERROR;
+    }
+#endif
 
     return NGX_OK;
 }
@@ -293,6 +325,44 @@ ngx_uint_t
 ngx_autocert_acme_same_resource(ngx_pool_t *pool, ngx_str_t *a, ngx_str_t *b)
 {
     return ngx_autocert_acme_compare_url(pool, a, b, 1);
+}
+
+
+/*
+ * The CA groups are keyed by their exact directory URL (see
+ * ngx_http_autocert_ca_entry()), so the URL the driver pins names exactly one
+ * group. Its pqc_modes is the union over the group's vhosts: one "require"
+ * vhost makes every request to this CA prove PQ transport, because the
+ * account and orders of that vhost travel over it.
+ *
+ * This is the ACME client's one read of HTTP module state: it couples the
+ * client to ngx_http_autocert_main_conf_t, so client->cycle must be the cycle
+ * whose configuration built ca_list (the driver passes the running cycle). A
+ * cycle without an http{} block or CA list yields "not required".
+ */
+static ngx_uint_t
+ngx_autocert_acme_ca_requires_pqc(ngx_cycle_t *cycle, ngx_str_t *dir_url)
+{
+    ngx_http_autocert_main_conf_t  *amcf;
+    ngx_autocert_ca_entry_t        *entry;
+    ngx_uint_t                      i;
+
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+    if (amcf == NULL || amcf->ca_list == NULL) {
+        return 0;
+    }
+
+    entry = amcf->ca_list->elts;
+    for (i = 0; i < amcf->ca_list->nelts; i++) {
+        if (entry[i].ca_conf.ca.len == dir_url->len
+            && ngx_strncmp(entry[i].ca_conf.ca.data, dir_url->data,
+                           dir_url->len) == 0)
+        {
+            return (entry[i].pqc_modes & NGX_AUTOCERT_PQC_REQUIRE) != 0;
+        }
+    }
+
+    return 0;
 }
 
 
@@ -1003,6 +1073,17 @@ ngx_autocert_acme_ssl_handshake_handler(ngx_connection_t *c)
         return;
     }
 
+#if (NGX_AUTOCERT_ACME_PQC_VERIFY)
+    /* Nothing is written, so no directory is read and no JWS is sent, until
+     * a "require" CA has proven PQ transport on this connection. */
+    if (r->client->pqc_require
+        && ngx_autocert_acme_verify_pqc(r, c->ssl->connection) != NGX_OK)
+    {
+        ngx_autocert_acme_finalize(r, NGX_ERROR);
+        return;
+    }
+#endif
+
     if (c->read->timer_set) {
         ngx_del_timer(c->read);
     }
@@ -1017,6 +1098,110 @@ ngx_autocert_acme_ssl_handshake_handler(ngx_connection_t *c)
 
     ngx_autocert_acme_write_handler(c->write);
 }
+
+
+#if (NGX_AUTOCERT_ACME_PQC_VERIFY)
+
+static ngx_uint_t
+ngx_autocert_acme_pqc_name(const char *name, const char *const *list,
+    ngx_uint_t n)
+{
+    ngx_uint_t  i;
+
+    for (i = 0; name != NULL && i < n; i++) {
+        if (ngx_strcmp(name, list[i]) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * "autocert_pqc require": prove PQ transport after chain verification and the
+ * host check passed, before this connection carries a request.
+ *
+ *  - Key exchange is one of the strict hybrid groups of
+ *    NGX_AUTOCERT_REQUIRE_GROUPS.
+ *  - CertificateVerify is ML-DSA. OpenSSL accepts a peer signature algorithm
+ *    only when it matches the leaf key, so this also proves an ML-DSA leaf.
+ *    A resumed session carries no CertificateVerify and fails here; the
+ *    client never offers one anyway.
+ *  - Every issuer in the verified path, through the trust anchor, holds an
+ *    ML-DSA key, so every certificate signature in the path is ML-DSA. The
+ *    path is the one OpenSSL built to a configured anchor, never the
+ *    certificates the server merely sent.
+ */
+static ngx_int_t
+ngx_autocert_acme_verify_pqc(ngx_autocert_acme_request_t *r, SSL *ssl)
+{
+    static const char *const  groups[] = {
+        "X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024"
+    };
+    static const char *const  sigalgs[] = { "mldsa44", "mldsa65", "mldsa87" };
+    static const char *const  keys[] = {
+        "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"
+    };
+
+    int              i, n;
+    EVP_PKEY        *pkey;
+    ngx_uint_t       k;
+    const char      *name;
+    STACK_OF(X509)  *chain;
+
+    name = SSL_group_to_name(ssl, SSL_get_negotiated_group(ssl));
+    if (!ngx_autocert_acme_pqc_name(name, groups, 3)) {
+        ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                      "autocert: ACME server \"%V\" negotiated key exchange "
+                      "\"%s\", not a PQ hybrid; refusing (autocert_pqc "
+                      "require)", &r->host, name != NULL ? name : "unknown");
+        return NGX_ERROR;
+    }
+
+    name = NULL;
+    if (SSL_get0_peer_signature_name(ssl, &name) != 1
+        || !ngx_autocert_acme_pqc_name(name, sigalgs, 3))
+    {
+        ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                      "autocert: ACME server \"%V\" signed the handshake with "
+                      "\"%s\", not ML-DSA; refusing (autocert_pqc require)",
+                      &r->host, name != NULL ? name : "none");
+        return NGX_ERROR;
+    }
+
+    chain = SSL_get0_verified_chain(ssl);
+    n = chain != NULL ? sk_X509_num(chain) : 0;
+    if (n <= 0) {
+        ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                      "autocert: ACME server \"%V\" has no verified "
+                      "certificate path; refusing (autocert_pqc require)",
+                      &r->host);
+        return NGX_ERROR;
+    }
+
+    for (i = 1; i < n; i++) {
+        pkey = X509_get0_pubkey(sk_X509_value(chain, i));
+
+        for (k = 0; pkey != NULL && k < 3; k++) {
+            if (EVP_PKEY_is_a(pkey, keys[k])) {
+                break;
+            }
+        }
+
+        if (pkey == NULL || k == 3) {
+            ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                          "autocert: ACME server \"%V\" certificate path "
+                          "has a classical issuer key at depth %d; refusing "
+                          "(autocert_pqc require)", &r->host, i);
+            return NGX_ERROR;
+        }
+    }
+
+    return NGX_OK;
+}
+
+#endif
 
 
 static ngx_int_t
