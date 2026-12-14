@@ -304,12 +304,28 @@ ngx_autocert_prepare_account_key(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return NULL;
     }
 
+    if (ngx_autocert_check_owner_mode(accfd, cycle->log,
+                                      "accounts directory", 0) != NGX_OK)
+    {
+        (void) ngx_autocert_close(accfd);
+        (void) ngx_autocert_close(bfd);
+        return NULL;
+    }
+
     ngx_memcpy(hash, ca->ca_hash, NGX_AUTOCERT_CA_HASH_HEX);
     hash[NGX_AUTOCERT_CA_HASH_HEX] = '\0';
 
     cafd = ngx_autocert_mkdirat_secure(cycle, accfd, hash);
     (void) ngx_autocert_close(accfd);
     if (cafd == -1) {
+        (void) ngx_autocert_close(bfd);
+        return NULL;
+    }
+
+    if (ngx_autocert_check_owner_mode(cafd, cycle->log,
+                                      "per-CA account directory", 0) != NGX_OK)
+    {
+        (void) ngx_autocert_close(cafd);
         (void) ngx_autocert_close(bfd);
         return NULL;
     }
@@ -321,6 +337,26 @@ ngx_autocert_prepare_account_key(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         (void) ngx_autocert_close(cafd);
         (void) ngx_autocert_close(bfd);
         return key_path;
+    }
+
+    /*
+     * A pending per-CA key makes recovery authoritative even if account.key
+     * is missing. In that case bootstrap must fail rather than let an
+     * unrelated legacy flat key fill the gap. A flat .next is never migrated.
+     */
+    if (ngx_autocert_fstatat(cafd, NGX_AUTOCERT_ACCOUNT_KEY_NEXT, &st,
+                            AT_SYMLINK_NOFOLLOW) == 0) {
+        (void) ngx_autocert_close(cafd);
+        (void) ngx_autocert_close(bfd);
+        return key_path;
+    }
+    if (ngx_errno != NGX_ENOENT) {
+        ngx_log_error(NGX_LOG_ERR, cycle->log, ngx_errno,
+                      "autocert: stat pending account key failed; "
+                      "refusing migration");
+        (void) ngx_autocert_close(cafd);
+        (void) ngx_autocert_close(bfd);
+        return NULL;
     }
 
     /* Migrate <path>/account.key -> <path>/accounts/<ca_hash>/account.key,
