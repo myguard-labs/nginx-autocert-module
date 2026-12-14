@@ -8,6 +8,7 @@ import json
 import os
 import re
 import ssl
+import stat
 import subprocess
 import tempfile
 import threading
@@ -167,6 +168,7 @@ MTC_EXPECT = {
     "pq-mtc-wrong-ca": "No trusted Merkle Tree Certificate CA for the issuer",
     "pq-mtc-serial-range": "Merkle Tree Certificate serial number is revoked",
     "pq-mtc-no-anchor": "carries an MTC proof that",
+    "pq-mtc-anchor-fifo": 'mtc-ca.pem" is not a regular file',
 }
 # autocert_pqc_mtc_ca load failures and their notes. {path} is the anchor.
 MTC_CONFIG = {
@@ -174,6 +176,7 @@ MTC_CONFIG = {
     "mtc-ca-unreadable": 'autocert: cannot read the MTC CA anchor "{path}"',
     "mtc-ca-malformed": 'MTC CA anchor "{path}" has a malformed PEM block',
     "mtc-ca-directory": 'MTC CA anchor "{path}" is not a regular file',
+    "mtc-ca-fifo": 'MTC CA anchor "{path}" is not a regular file',
     "mtc-ca-not-mtc": 'MTC CA anchor "{path}" block 2 is not an MTC CA certificate',
     "mtc-ca-reserved": (
         '"landmarks={path}" is reserved for landmark-relative MTC proofs, '
@@ -497,6 +500,13 @@ class CA(HTTPServer):
             assert b"ASN1 OID: secp384r1" in text
             assert b"Signature Algorithm: ecdsa-with-SHA384" in text
         scenario = (variant or self.scenario) if pq else None
+        if scenario == "pq-mtc-anchor-fifo" and pq:
+            # Startup loaded a regular anchor; validation reopens it per order.
+            # Swap in a FIFO without a writer before the PQ download.
+            anchor = self.path / "mtc-ca.pem"
+            if not stat.S_ISFIFO(anchor.lstat().st_mode):
+                anchor.unlink()
+                os.mkfifo(anchor)
         if scenario in MTC_EXPECT:
             # The anchored CA proves a certificate naming another CA.
             other = scenario == "pq-mtc-wrong-ca"
@@ -1267,6 +1277,9 @@ def mtc_anchor(ca, anchor, cert):
     if scenario == "mtc-ca-directory":
         # Opening a directory succeeds; only the read fails with EISDIR.
         anchor.mkdir()
+    elif scenario == "mtc-ca-fifo":
+        # No writer ever opens it: a blocking open would hang nginx -t.
+        os.mkfifo(anchor)
     elif scenario != "mtc-ca-unreadable":
         anchor.write_bytes(blocks.get(scenario, issuer.anchor)())
     reserved = f" landmarks={anchor}" if scenario == "mtc-ca-reserved" else ""
@@ -1323,8 +1336,8 @@ def check_pq_download(scenario, log, proc, ca, hashes):
     if not mtc:
         assert PQ_REJECTED[scenario] in notes, notes[-2500:]
     elif not verify:
-        # The missing-proof control: a corrupt, wrong-CA, out-of-range or
-        # unanchored proof passes unverified, with the upgrade warning.
+        # The no-MTC control: a corrupt, wrong-CA, out-of-range, unanchored
+        # or FIFO-anchored proof passes unverified, with the upgrade warning.
         assert verified not in notes and verifier not in notes, notes[-2500:]
         if accepted:
             assert warning in notes, notes[-2500:]
@@ -1338,7 +1351,7 @@ def check_pq_download(scenario, log, proc, ca, hashes):
     else:
         assert MTC_EXPECT.get(scenario, verifier) in notes, notes[-2500:]
         assert verified not in notes and warning not in notes
-        if scenario not in {"pq-mtc", "pq-mtc-no-anchor"}:
+        if scenario not in {"pq-mtc", "pq-mtc-no-anchor", "pq-mtc-anchor-fifo"}:
             assert unverified in notes, notes[-2500:]
     # A transport failure re-polls the durable order and downloads once more.
     # A valid order without exactly one certificate URL downloads nothing.

@@ -103,14 +103,18 @@ under its id-pe OID (`pq-mtc-good-id-pe`). The pinned lane rejects a corrupted c
 (`pq-mtc-corrupt`), a certificate that names another CA than the anchor holds
 (`pq-mtc-wrong-ca`), a serial below the CA's serial range
 (`pq-mtc-serial-range`) and a missing anchor (`pq-mtc-no-anchor`). Each
-rejection must log the OpenSSL verify error it expects. On a backend without
-the proof API (`PQC_EXPECT_MTC=fail-open`) the same scenarios run as the
-missing-proof control: every certificate is accepted unverified with the
-upgrade warning, and only the issuance anchor still rejects it.
+rejection must log the OpenSSL verify error it expects. The pinned lane also
+rejects an anchor that is replaced by a FIFO without a writer after startup
+(`pq-mtc-anchor-fifo`): the order fails as "not a regular file" instead of
+stalling the worker in the per-order open. On a backend that has neither the
+MTC CA trust API nor the proof API (`PQC_EXPECT_MTC=fail-open`), the same
+scenarios run as the no-MTC control: every certificate is accepted unverified
+with the upgrade warning, and only the issuance anchor still rejects it.
 
 The `mtc-ca-*` scenarios check that `nginx -t` rejects the directive without
 `autocert_pqc_profile`, an unreadable file, a path that is not a regular file
-(`mtc-ca-directory`), a malformed PEM block, a second
+(`mtc-ca-directory`, and `mtc-ca-fifo`, a FIFO without a writer that `nginx -t`
+must reject without blocking), a malformed PEM block, a second
 block that is not an MTC CA certificate and the reserved `landmarks=`
 parameter, each with its exact log text. `mtc-ca-bad-id` (a valid MTC CA
 followed by one with an invalid CA ID) fails only on a backend that parses MTC

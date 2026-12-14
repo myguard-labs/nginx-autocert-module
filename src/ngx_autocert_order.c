@@ -3077,6 +3077,99 @@ ngx_autocert_order_mtc_policy(void)
 
 
 /*
+ * Open the MTC CA anchor once and read it only through that descriptor, so the
+ * regular-file test and every later read see the same file, never a path that
+ * was swapped after the test. O_NONBLOCK keeps a FIFO without a writer from
+ * stalling the open, and O_NOCTTY keeps a terminal from becoming the
+ * controlling one. The descriptor is wrapped in a stdio stream, so the PEM
+ * reader's line reads are buffered rather than one read(2) per byte. The
+ * returned BIO owns the stream and so the descriptor; NULL is logged at level.
+ */
+static BIO *
+ngx_autocert_order_mtc_ca_open(ngx_log_t *log, ngx_uint_t level,
+    ngx_str_t *path)
+{
+    BIO              *bio;
+    ngx_file_info_t   fi;
+#if !(NGX_WIN32)
+    FILE             *fp;
+    ngx_fd_t          fd;
+
+    fd = open((const char *) path->data,
+              O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(level, log, ngx_errno,
+                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
+        return NULL;
+    }
+
+    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR) {
+        ngx_log_error(level, log, ngx_errno,
+                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
+        goto failed;
+    }
+
+    if (!ngx_is_file(&fi)) {
+        ngx_log_error(level, log, 0,
+                      "autocert: MTC CA anchor \"%V\" is not a regular file",
+                      path);
+        goto failed;
+    }
+
+    fp = fdopen(fd, "r");
+    if (fp == NULL) {
+        ngx_log_error(level, log, ngx_errno,
+                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
+        goto failed;
+    }
+
+    /* from here the stream owns the descriptor: fclose() closes it */
+
+    bio = BIO_new_fp(fp, BIO_CLOSE);
+    if (bio != NULL) {
+        return bio;
+    }
+
+    ngx_log_error(level, log, 0,
+                  "autocert: cannot read the MTC CA anchor \"%V\"", path);
+    (void) fclose(fp);
+    return NULL;
+
+failed:
+
+    (void) ngx_close_file(fd);
+    return NULL;
+
+#else
+    /*
+     * No FIFO can sit at a win32 file path, and a CRT fd of nginx need not
+     * be valid in the CRT OpenSSL links, so keep the open by path here.
+     */
+    if (ngx_file_info(path->data, &fi) == NGX_FILE_ERROR) {
+        ngx_log_error(level, log, ngx_errno,
+                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
+        return NULL;
+    }
+
+    if (!ngx_is_file(&fi)) {
+        ngx_log_error(level, log, 0,
+                      "autocert: MTC CA anchor \"%V\" is not a regular file",
+                      path);
+        return NULL;
+    }
+
+    bio = BIO_new_file((char *) path->data, "r");
+    if (bio == NULL) {
+        ngx_log_error(level, log, 0,
+                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
+    }
+
+    return bio;
+#endif
+}
+
+
+/*
  * Every PEM block of an MTC CA anchor file must be a certificate that carries
  * the critical MTC CA extension, under its experimental or id-pe OID (the
  * pinned MTC backend accepts both). This needs no MTC-aware backend, so a
@@ -3096,31 +3189,13 @@ ngx_autocert_order_mtc_ca_shape(ngx_log_t *log, ngx_str_t *path)
     ASN1_OBJECT      *oid, *id_pe;
     const u_char     *p;
     unsigned long     err;
-    ngx_file_info_t   fi;
 
     rc = NGX_ERROR;
     oid = NULL;
     id_pe = NULL;
-    bio = NULL;
 
-    /* A directory or FIFO is no anchor file; do not open or read it. */
-    if (ngx_file_info(path->data, &fi) == NGX_FILE_ERROR) {
-        ngx_log_error(NGX_LOG_EMERG, log, ngx_errno,
-                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
-        goto done;
-    }
-
-    if (!ngx_is_file(&fi)) {
-        ngx_log_error(NGX_LOG_EMERG, log, 0,
-                      "autocert: MTC CA anchor \"%V\" is not a regular file",
-                      path);
-        goto done;
-    }
-
-    bio = BIO_new_file((char *) path->data, "r");
+    bio = ngx_autocert_order_mtc_ca_open(log, NGX_LOG_EMERG, path);
     if (bio == NULL) {
-        ngx_log_error(NGX_LOG_EMERG, log, 0,
-                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
         goto done;
     }
 
@@ -3223,8 +3298,12 @@ ngx_autocert_order_mtc_trust(ngx_log_t *log, ngx_uint_t level,
     store = NULL;
     *cas = sk_OSSL_MTC_CA_new_null();
 
-    bio = BIO_new_file((char *) path->data, "r");
-    if (*cas == NULL || bio == NULL) {
+    bio = ngx_autocert_order_mtc_ca_open(log, level, path);
+    if (bio == NULL) {
+        goto failed;
+    }
+
+    if (*cas == NULL) {
         ngx_log_error(level, log, 0,
                       "autocert: cannot read the MTC CA anchor \"%V\"", path);
         goto failed;
