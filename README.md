@@ -341,13 +341,16 @@ A Merkle Tree Certificate (MTC) is checked against the MTC CA anchors in
 blocks, each an MTC CA certificate that carries the critical MTC CA
 extension, under its experimental OID `1.3.6.1.4.1.44363.47.4` or its id-pe OID
 `1.3.6.1.5.5.7.1.38`. `nginx -t` rejects the directive without `autocert_pqc_profile`, and
-rejects a file that is unreadable, holds no certificate, holds a malformed
-block or holds a block that is not an MTC CA certificate. The worker re-reads
-the file for every PQ order, so the nginx worker user must be able to read it.
+rejects a file that is unreadable, is not a regular file, holds no certificate,
+holds a malformed block or holds a block that is not an MTC CA certificate.
+The module recognizes the draft proof signature algorithm OID
+`1.3.6.1.5.5.7.6.67` and the experimental OID `1.3.6.1.4.1.44363.47.0`.
 When the TLS library can verify standalone MTC proofs (the experimental
 OpenSSL MTC branch with `OSSL_PROOF_verify`), `nginx -t` also loads every CA
 as a trusted MTC CA, and an MTC certificate is accepted only when its proof
-verifies against one of them. A verified proof replaces the
+verifies against one of them. For each such verification, the worker re-reads
+the anchor and checks its shape before loading the CAs from the same bytes;
+the nginx worker user must be able to read the file. A verified proof replaces the
 `autocert_ca_issuance_certificate` chain check, because an MTC is not signed
 by an issuing certificate. Without `autocert_pqc_mtc_ca`, or with a proof that
 does not verify, that library fails the order. A library with the MTC CA
