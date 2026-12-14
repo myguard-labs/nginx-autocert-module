@@ -1,5 +1,17 @@
 Changes unreleased
 
+    *) Feature: an existing ML-DSA-65 account key is used as the ACME
+       account (RFC 9964). When the per-CA account.key holds an ML-DSA-65
+       key, newAccount carries its AKP public JWK and every request is signed
+       with alg "ML-DSA-65"; the External Account Binding MAC covers that
+       JWK, and challenge key authorizations use its RFC 9964 thumbprint. The
+       module never generates such a key: a missing account.key is still
+       created as P-384, and P-256/P-384 accounts behave as before. Any other
+       ML-DSA parameter set or key type is a load error, and the file is
+       never overwritten. If the CA returns badSignatureAlgorithm for the
+       ML-DSA-65 key, the worker stops registering with that CA until reload
+       and leaves the account file as it is.
+
     *) Bugfix: the handshake certificate-load budget no longer lets a flood of
        distinct SNI names starve a deferred one. autocert_handshake_load_limit
        bounded the synchronous loads a worker performs per second, but the

@@ -13,14 +13,15 @@
  *   3. POST <newAccount> (JWS)     — register; the account URL ("kid") comes
  * back in the Location response header
  *
- * The account key (ECDSA, curve from autocert_key_type) is loaded from
- * <autocert_path>/account.key if present, else generated and persisted there
- * with 0600 perms. After a successful register, the account holds the key and
- * the kid that every later ACME POST (newOrder, finalize, …) signs with.
+ * Load the account key from its account.key file. Existing P-256, P-384, and
+ * ML-DSA-65 keys select their own JWS algorithm. Generate and persist a P-384
+ * key with mode 0600 when the file is absent. The registered account holds
+ * the key and kid used to sign subsequent ACME POST requests.
  *
  * Single in-flight account bootstrap per helper; the steps chain through the
  * client's completion callbacks on the helper event loop. The caller is
- * notified once via the handler with NGX_OK (acct->kid valid) or NGX_ERROR.
+ * notified once via the handler with NGX_OK (acct->kid valid), NGX_DECLINED
+ * (the CA rejected ML-DSA-65 at newAccount), or NGX_ERROR (other failures).
  */
 
 #ifndef _NGX_AUTOCERT_ACCOUNT_H_INCLUDED_

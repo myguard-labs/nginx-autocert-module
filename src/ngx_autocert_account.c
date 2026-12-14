@@ -42,10 +42,16 @@ static void ngx_autocert_account_register_renonce_done(
     ngx_autocert_acme_request_t *req, ngx_int_t rc);
 static ngx_uint_t ngx_autocert_account_is_bad_nonce(
     ngx_autocert_acme_request_t *req);
+static ngx_str_t ngx_autocert_account_problem_type(
+    ngx_autocert_acme_request_t *req);
 static ngx_int_t ngx_autocert_account_set_nonce(ngx_autocert_account_t *acct,
     ngx_str_t *nonce);
 static ngx_str_t ngx_autocert_account_log_safe(ngx_str_t *src, u_char *buf,
     size_t buf_size);
+static ngx_str_t ngx_autocert_account_kid_log_safe(ngx_str_t *src,
+    u_char *buf, size_t buf_size);
+static void ngx_autocert_account_log_problem_type(ngx_autocert_account_t *acct,
+    ngx_str_t *type);
 static ngx_int_t ngx_autocert_account_build_eab(ngx_autocert_account_t *acct,
     ngx_str_t *jwk, ngx_str_t *out);
 static void ngx_autocert_account_finish(ngx_autocert_account_t *acct,
@@ -373,12 +379,19 @@ ngx_autocert_account_load_key(ngx_autocert_account_t *acct)
     }
 
     /*
-     * L1: the account key (the JWS signer) is always generated P-384; that is
-     * the invariant the rest of the module assumes. key_from_pem already
-     * rejects anything but a P-256/P-384 EC key, so a non-NULL curve name that
-     * is not "P-384" can only be a legacy P-256 account.key — grandfather it
-     * (it still signs valid ES256 JWS) but warn so the operator can rotate to
-     * P-384.
+     * L1: a generated account key (the JWS signer) is always P-384.
+     * key_from_pem accepts only P-256, P-384 and ML-DSA-65 keys, and the
+     * JWS/JWK helpers derive alg, jwk and thumbprint from the key itself, so
+     * a loaded account.key is one of:
+     *  - P-384: canonical (ES384), silent;
+     *  - P-256: a legacy account.key; grandfathered (it still signs valid
+     *    ES256 JWS) with a warning so the operator can rotate to P-384;
+     *  - ML-DSA-65: an existing RFC 9964 account (alg "ML-DSA-65", AKP jwk),
+     *    accepted silently. Its curve name is NULL.
+     * Any other key type, curve or ML-DSA parameter set already failed the
+     * parse above as a hard error that leaves the file untouched: an
+     * account.key is never overwritten or regenerated because of its
+     * algorithm.
      */
     {
         const char  *curve = ngx_http_autocert_key_curve_name(acct->key);
@@ -939,7 +952,7 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
 {
     ngx_autocert_account_t  *acct = req->data;
     ngx_str_t               *loc;
-    ngx_int_t                ok = NGX_ERROR;
+    ngx_int_t                result = NGX_ERROR;
 
     /* 201 Created (new) or 200 OK (existing account, returnExisting). The kid
      * is the account URL in the Location header. */
@@ -959,7 +972,7 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
                 (void) ngx_autocert_account_set_nonce(acct, nonce);
             }
 
-            ok = NGX_OK;
+            result = NGX_OK;
         }
     }
 
@@ -970,7 +983,7 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
      * re-fetch newNonce and re-POST newAccount once. (This is why CI previously
      * needed PEBBLE_WFE_NONCEREJECT=0.)
      */
-    if (ok != NGX_OK && !acct->register_retried
+    if (result != NGX_OK && !acct->register_retried
         && ngx_autocert_account_is_bad_nonce(req))
     {
         ngx_str_t  get = ngx_string("GET");
@@ -991,7 +1004,7 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
         return;
     }
 
-    if (ok != NGX_OK) {
+    if (result != NGX_OK) {
         /* Surface the ACME problem document (RFC 8555 §6.7) so a CA-side
          * rejection — e.g. badNonce, malformed JWS, rejectedIdentifier — is
          * diagnosable from the log instead of an opaque status code. Bound
@@ -1000,14 +1013,26 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
         ngx_str_t  safe_body = ngx_autocert_account_log_safe(
                                     &req->body_out, safe_buf,
                                     sizeof(safe_buf));
+        ngx_str_t  type = ngx_autocert_account_problem_type(req);
+        static const ngx_str_t  bad_algorithm =
+            ngx_string("urn:ietf:params:acme:error:badSignatureAlgorithm");
 
         ngx_log_error( NGX_LOG_ERR, acct->log, 0,
                        "autocert: newAccount failed, status %ui: %V",
                        req->status, &safe_body );
+        ngx_autocert_account_log_problem_type(acct, &type);
+
+        if (rc == NGX_OK && req->status >= 400 && req->status < 500
+            && type.len == bad_algorithm.len
+            && ngx_memcmp(type.data, bad_algorithm.data, type.len) == 0
+            && EVP_PKEY_is_a(acct->key, "ML-DSA-65"))
+        {
+            result = NGX_DECLINED;
+        }
     }
 
     ngx_destroy_pool(req->pool);
-    ngx_autocert_account_finish(acct, ok);
+    ngx_autocert_account_finish(acct, result);
 }
 
 
@@ -1392,26 +1417,33 @@ ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
 }
 
 
+static ngx_str_t
+ngx_autocert_account_problem_type(ngx_autocert_acme_request_t *req)
+{
+    ngx_autocert_json_value_t  *root;
+    ngx_str_t                   type = ngx_null_string;
+
+    if (req->status < 400 || req->body_out.len == 0) {
+        return type;
+    }
+
+    root = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                   req->body_out.len);
+    if (root != NULL) {
+        (void) ngx_autocert_json_object_str(root, "type", &type);
+    }
+
+    return type;
+}
+
+
 /* True if the response is an ACME badNonce error (type ends with
  * ":badNonce"). ACME errors are 4xx with a problem+json body. */
 static ngx_uint_t
 ngx_autocert_account_is_bad_nonce(ngx_autocert_acme_request_t *req)
 {
-    ngx_autocert_json_value_t  *root;
-    ngx_str_t                   type;
-    static const u_char         suffix[] = ":badNonce";
-
-    if (req->status < 400 || req->body_out.len == 0) {
-        return 0;
-    }
-
-    root = ngx_autocert_json_parse(req->pool, req->body_out.data,
-                                   req->body_out.len);
-    if (root == NULL
-        || ngx_autocert_json_object_str(root, "type", &type) != NGX_OK)
-    {
-        return 0;
-    }
+    ngx_str_t             type = ngx_autocert_account_problem_type(req);
+    static const u_char   suffix[] = ":badNonce";
 
     if (type.len < sizeof(suffix) - 1) {
         return 0;
@@ -1419,6 +1451,30 @@ ngx_autocert_account_is_bad_nonce(ngx_autocert_acme_request_t *req)
 
     return ngx_strncmp(type.data + type.len - (sizeof(suffix) - 1),
                        suffix, sizeof(suffix) - 1) == 0;
+}
+
+
+/*
+ * The capped body logged on a newAccount failure keeps only its first few
+ * dozen bytes, which can cut the problem type short. Log the whole "type"
+ * member (RFC 8555 s6.7) on its own line, escaped and bounded, so a
+ * rejection such as badSignatureAlgorithm for the account key is
+ * identifiable. Nothing is logged when the body has no string "type".
+ */
+static void
+ngx_autocert_account_log_problem_type(ngx_autocert_account_t *acct,
+    ngx_str_t *type)
+{
+    ngx_str_t  safe;
+    u_char     buf[128];
+
+    if (type->len == 0) {
+        return;
+    }
+
+    safe = ngx_autocert_account_kid_log_safe(type, buf, sizeof(buf));
+    ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                  "autocert: newAccount problem type \"%V\"", &safe);
 }
 
 
