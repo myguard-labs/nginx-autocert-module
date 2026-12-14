@@ -126,9 +126,8 @@ must reject without blocking), a read error (`mtc-ca-read-error`, a symlink to
 `/proc/self/mem`, whose first read fails with EIO), a file that returns more
 bytes than its size (`mtc-ca-grown`, a symlink to `/proc/self/status`), a
 file too large for the PEM parsers' int length (`mtc-ca-oversized`, a sparse
-2 GiB file), a malformed PEM block, a second
-block that is not an MTC CA certificate and the reserved `landmarks=`
-parameter, each with its exact log text. `mtc-ca-bad-id` (a valid MTC CA
+2 GiB file), a malformed PEM block and a second block without a valid MTC
+CA certificate, each with its exact log text. `mtc-ca-bad-id` (a valid MTC CA
 followed by one with an invalid CA ID) fails only on a backend that parses MTC
 CAs; elsewhere the shape check passes. `test-capabilities.sh` checks the MTC
 leaf policy: a backend with the MTC CA trust API but without the proof API
@@ -137,6 +136,18 @@ unverified.
 Negative controls for this suite are run by hand: skipping the module's proof
 verification, the backend's CA-ID match or its serial-range check must each
 turn at least one scenario red.
+
+`pq-mtc-landmark-good` issues a landmark-relative certificate from the
+module's CSR. The test CA makes its subtree available before the module
+downloads the certificate. `pq-mtc-landmark-other-subtree` issues the same
+kind of valid proof but configures a different subtree that belongs to a
+separately issued certificate in the same log. OpenSSL rejects the proof.
+`pq-mtc-landmark-standalone` verifies a cosigned standalone proof with that
+landmark configuration. The config tests cover option pairing, duplicate and
+empty values, plus unreadable, oversized and invalid trust files. The distro
+OpenSSL lane checks that `nginx -t` refuses the landmark options when the
+backend lacks the APIs. `test-capabilities.sh` verifies the landmark
+capability requires both the landmark and subtree loaders.
 
 A module built against headers that provide the MTC and proof API calls those
 functions directly. It must run with the libcrypto it was built against, the

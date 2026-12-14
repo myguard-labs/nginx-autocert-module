@@ -183,7 +183,9 @@ ngx_autocert_tls_probe_apis(ngx_autocert_tls_caps_t *caps)
         && ngx_autocert_tls_crypto_symbol(OSSL_MTC_CA_free))
     {
         caps->available_apis |= NGX_AUTOCERT_TLS_MTC_TRUST;
-        if (ngx_autocert_tls_crypto_symbol(OSSL_MTC_CA_load_landmarks)) {
+        if (ngx_autocert_tls_crypto_symbol(OSSL_MTC_CA_load_landmarks)
+            && ngx_autocert_tls_crypto_symbol(OSSL_MTC_CA_add_subtree_hash))
+        {
             caps->available_apis |= NGX_AUTOCERT_TLS_MTC_LANDMARKS;
         }
     }

@@ -178,6 +178,8 @@ typedef struct {
     ngx_autocert_pqc_status_e pqc_acme;
     ngx_str_t               pqc_profile; /* qualified ML-DSA-65 order profile */
     ngx_str_t               pqc_mtc_ca;  /* MTC CA anchor file, "" = none */
+    ngx_str_t               pqc_mtc_landmarks;
+    ngx_str_t               pqc_mtc_subtrees;
 } ngx_autocert_ca_entry_t;
 
 
@@ -235,6 +237,8 @@ typedef struct {
     /* autocert_pqc_mtc_ca: PEM MTC CA anchors that verify the MTC proof of
      * a PQ certificate. "" = none (fail closed on a verifying backend). */
     ngx_str_t    pqc_mtc_ca;
+    ngx_str_t    pqc_mtc_landmarks;
+    ngx_str_t    pqc_mtc_subtrees;
 
     /* M4b outbound-client knobs, read by the worker-0 ACME driver. */
     ngx_resolver_t  *resolver;      /* built at config time, NULL if unset */

@@ -11,7 +11,7 @@
 #include <openssl/x509_vfy.h>
 
 /*
- * The experimental MTC backend verifies standalone proofs through
+ * The experimental MTC backend verifies proofs through
  * <openssl/proof.h>; the same branch adds the MTC proof verify errors. A
  * backend that names the MTC NID without them cannot verify proofs, so it
  * takes the unverified (fail-open) path.
@@ -36,7 +36,7 @@
 #define NGX_AUTOCERT_TLS_OBS_SIGNATURE    0x020u
 #define NGX_AUTOCERT_TLS_OBS_CHAIN        0x040u
 #define NGX_AUTOCERT_TLS_OBS_TAI          0x080u
-/* OSSL_PROOF_verify and its trust/output helpers (standalone MTC proofs). */
+/* OSSL_PROOF_verify and its trust/output helpers. */
 #define NGX_AUTOCERT_TLS_MTC_PROOF        0x100u
 
 typedef struct {

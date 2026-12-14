@@ -19,6 +19,7 @@ EXPORTS = {
         "X509_STORE_trust_mtc_ca",
         "OSSL_MTC_CA_free",
         "OSSL_MTC_CA_load_landmarks",
+        "OSSL_MTC_CA_add_subtree_hash",
     ),
 }
 REQUIRED = {

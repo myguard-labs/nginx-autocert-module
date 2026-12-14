@@ -163,6 +163,11 @@ MTC_CA_ID = "32473.1"
 MTC_OTHER_CA_ID = "32473.2"
 MTC_LOG = 1
 MTC_MIN_SERIAL = 1 << 48
+MTC_LANDMARK = {
+    "pq-mtc-landmark-good": None,
+    "pq-mtc-landmark-other-subtree": "Merkle Tree Certificate subtree is not trusted",
+    "pq-mtc-landmark-standalone": None,
+}
 # Real MTC orders: None = accepted by a verifying backend, else its rejection.
 MTC_EXPECT = {
     "pq-mtc-good": None,
@@ -176,6 +181,22 @@ MTC_EXPECT = {
     "pq-mtc-no-anchor": "carries an MTC proof that",
     "pq-mtc-anchor-fifo": 'mtc-ca.pem" is not a regular file',
     "pq-mtc-anchor-junk": 'mtc-ca.pem" block 1 is not an MTC CA certificate',
+    **MTC_LANDMARK,
+}
+# Ordinary configuration errors in subtree records.
+MTC_BAD_SUBTREE_FIELDS = {
+    "mtc-ca-subtrees-other-ca": (0, MTC_OTHER_CA_ID),
+    "mtc-ca-subtrees-log-overflow": (1, "65536"),
+    "mtc-ca-subtrees-inactive": (2, "1"),
+    "mtc-ca-subtrees-format": (4, "bad-base64"),
+}
+MTC_BAD_SUBTREES = {
+    "mtc-ca-subtrees-empty-file",
+    "mtc-ca-subtrees-missing-field",
+    "mtc-ca-subtrees-missing-lf",
+    "mtc-ca-subtrees-mixed-log",
+    "mtc-ca-subtrees-unpadded",
+    *MTC_BAD_SUBTREE_FIELDS,
 }
 # autocert_pqc_mtc_ca load failures and their notes. {path} is the anchor.
 MTC_CONFIG = {
@@ -185,10 +206,14 @@ MTC_CONFIG = {
     "mtc-ca-directory": 'MTC CA anchor "{path}" is not a regular file',
     "mtc-ca-fifo": 'MTC CA anchor "{path}" is not a regular file',
     "mtc-ca-not-mtc": 'MTC CA anchor "{path}" block 2 is not an MTC CA certificate',
-    "mtc-ca-reserved": (
-        '"landmarks={path}" is reserved for landmark-relative MTC proofs, '
-        "not supported yet"
-    ),
+    "mtc-ca-landmarks-unpaired": "requires landmarks= and subtrees= together",
+    "mtc-ca-landmarks-duplicate": 'duplicate or empty parameter "landmarks=',
+    "mtc-ca-subtrees-empty": 'duplicate or empty parameter "subtrees="',
+    "mtc-ca-landmarks-missing": 'cannot read the MTC landmark file "',
+    "mtc-ca-subtrees-directory": 'mtc-subtrees.txt" is not a regular file',
+    "mtc-ca-subtrees-oversized": 'mtc-subtrees.txt" is too large',
+    "mtc-ca-landmarks-format": 'invalid MTC landmark file "',
+    **dict.fromkeys(sorted(MTC_BAD_SUBTREES), 'invalid MTC subtree file "'),
     "mtc-ca-bad-id": 'MTC CA anchor "{path}" holds no valid MTC CA certificate',
     "mtc-ca-read-error": (
         'autocert: cannot read the MTC CA anchor "{path}" (5: Input/output error)'
@@ -198,6 +223,17 @@ MTC_CONFIG = {
 }
 # Only a backend with the MTC API parses the CA ID; others check the shape.
 MTC_CONFIG_SHAPE_ONLY = {"mtc-ca-bad-id"}
+MTC_LANDMARK_BACKEND = (
+    "landmark-relative MTC proofs require a TLS library with the "
+    "MTC proof and landmark trust APIs"
+)
+MTC_LANDMARK_FILES = {
+    "mtc-ca-landmarks-missing",
+    "mtc-ca-subtrees-directory",
+    "mtc-ca-subtrees-oversized",
+    "mtc-ca-landmarks-format",
+    *MTC_BAD_SUBTREES,
+}
 MALFORMED = {
     "bad-percent": "data:,bad%2Q",
     "short-percent": "data:,short%2",
@@ -357,8 +393,10 @@ class MTCIssuer:
         cosigner=MTC_CA_ID,
         corrupt=False,
         proof_oid=MTC_PROOF_OID,
+        landmark=None,
     ):
-        """The MTC for the request's key and extensions, proved by cosigner."""
+        """Issue the request's key and extensions with a cosigned or landmark proof."""
+        index, end = landmark or (0, 2)
         request = der_items(der_items(der_items(csr)[0][2])[0][2])
         subject, spki = request[1][1], request[2][1]
         extensions = b""
@@ -370,7 +408,7 @@ class MTCIssuer:
         algorithm = der_seq(proof_oid)
         tbs = der_seq(
             der_tlv(0xA0, der_uint(2)),
-            der_uint(MTC_LOG << 48),
+            der_uint((MTC_LOG << 48) | index),
             algorithm,
             self.name(self.ident(issuer)),
             der_validity(),
@@ -395,8 +433,24 @@ class MTCIssuer:
             + hashlib.sha256(spki).digest()
             + rest
         ).digest()
-        sibling = hashlib.sha256(b"\0unrelated log entry").digest()
-        root = hashlib.sha256(b"\1" + entry + sibling).digest()
+        sibling = b""
+        root = entry
+        if end - index == 2:
+            sibling = hashlib.sha256(b"\0unrelated log entry").digest()
+            root = hashlib.sha256(b"\1" + entry + sibling).digest()
+        cosignature = b"" if landmark else self.cosignature(cosigner, root, corrupt)
+        proof = (
+            u(2, 0)
+            + u(6, index)
+            + u(6, end)
+            + u(2, len(sibling))
+            + sibling
+            + u(3, len(cosignature))
+            + cosignature
+        )
+        return der_pem(der_seq(tbs, algorithm, der_tlv(3, b"\0" + proof))), root
+
+    def cosignature(self, cosigner, root, corrupt):
         prefix = b"oid/1.3.6.1.4.1."
         origin = prefix + f"{cosigner}.0.{MTC_LOG}".encode()
         message = (
@@ -415,17 +469,43 @@ class MTCIssuer:
         if corrupt:
             signature[-1] ^= 1
         ident = self.ident(cosigner)
-        cosignature = u(1, len(ident)) + ident + u(2, len(signature)) + signature
-        proof = (
-            u(2, 0)
-            + u(6, 0)
-            + u(6, 2)
-            + u(2, len(sibling))
-            + sibling
-            + u(3, len(cosignature))
-            + cosignature
+        return u(1, len(ident)) + ident + u(2, len(signature)) + signature
+
+    def landmark_files(self):
+        """Start with a genuine subtree for the certificate at index 2."""
+        landmarks = self.path / "mtc-landmarks.txt"
+        expiry = int(time.time()) + 86400
+        # A landmark covering [0, 3) has subtrees [0, 2) and [2, 3).
+        landmarks.write_text(f"1\n3 {expiry}\n0 0\n", encoding="ascii")
+        csr, _ = openssl(
+            "req",
+            "-new",
+            "-newkey",
+            "ML-DSA-65",
+            "-nodes",
+            "-keyout",
+            self.path / "mtc-other-leaf.key",
+            "-subj",
+            f"/CN={NAME}",
+            "-addext",
+            f"subjectAltName=DNS:{NAME}",
+            "-outform",
+            "DER",
         )
-        return der_pem(der_seq(tbs, algorithm, der_tlv(3, b"\0" + proof)))
+        _, root = self.leaf(csr, landmark=(2, 3))
+        self.add_subtree(2, 3, root)
+
+    def add_subtree(self, start, end, root):
+        subtrees = self.path / "mtc-subtrees.txt"
+        previous = subtrees.read_text(encoding="ascii") if subtrees.exists() else ""
+        replacement = subtrees.with_suffix(".new")
+        replacement.write_text(
+            previous
+            + f"{MTC_CA_ID} {MTC_LOG} {start} {end} "
+            + f"{base64.b64encode(root).decode('ascii')}\n",
+            encoding="ascii",
+        )
+        replacement.replace(subtrees)
 
 
 def openssl(*args, data=None):
@@ -535,7 +615,7 @@ class CA(HTTPServer):
         if scenario in MTC_EXPECT:
             # The anchored CA proves a certificate naming another CA.
             other = scenario == "pq-mtc-wrong-ca"
-            return self.mtc.leaf(
+            leaf, root = self.mtc.leaf(
                 csr,
                 cosigner=MTC_OTHER_CA_ID if other else MTC_CA_ID,
                 corrupt=scenario == "pq-mtc-corrupt",
@@ -544,7 +624,19 @@ class CA(HTTPServer):
                     if scenario == "pq-mtc-good-exp-oid"
                     else MTC_PROOF_OID
                 ),
+                landmark=(
+                    (0, 2)
+                    if scenario
+                    in {
+                        "pq-mtc-landmark-good",
+                        "pq-mtc-landmark-other-subtree",
+                    }
+                    else None
+                ),
             )
+            if scenario == "pq-mtc-landmark-good":
+                self.mtc.add_subtree(0, 2, root)
+            return leaf
         issuer, issuer_key = self.cert, self.key
         validity = ["-days", 2]
         extensions = ["-copy_extensions", "copy"]
@@ -1307,6 +1399,9 @@ def mtc_anchor(ca, anchor, cert):
         "pq-mtc-good-second-ca": lambda: (
             issuer.anchor(MTC_OTHER_CA_ID) + issuer.anchor()
         ),
+        "pq-mtc-landmark-good": lambda: (
+            issuer.anchor(MTC_OTHER_CA_ID) + issuer.anchor()
+        ),
     }
     if scenario == "mtc-ca-directory":
         # Opening a directory succeeds; only the read fails with EISDIR.
@@ -1326,14 +1421,59 @@ def mtc_anchor(ca, anchor, cert):
         os.truncate(anchor, (1 << 31) - 1)
     elif scenario != "mtc-ca-unreadable":
         anchor.write_bytes(blocks.get(scenario, issuer.anchor)())
-    reserved = f" landmarks={anchor}" if scenario == "mtc-ca-reserved" else ""
-    return f"autocert_pqc_mtc_ca {anchor}{reserved};"
+    extra = ""
+    if scenario == "mtc-ca-landmarks-unpaired":
+        extra = " landmarks=mtc-landmarks.txt"
+    elif scenario == "mtc-ca-landmarks-duplicate":
+        extra = " landmarks=mtc-landmarks.txt landmarks=another.txt"
+    elif scenario == "mtc-ca-subtrees-empty":
+        extra = " landmarks=mtc-landmarks.txt subtrees="
+    elif scenario in MTC_LANDMARK or scenario in MTC_LANDMARK_FILES:
+        issuer.landmark_files()
+        landmarks = anchor.with_name("mtc-landmarks.txt")
+        subtrees = anchor.with_name("mtc-subtrees.txt")
+        if scenario == "mtc-ca-landmarks-missing":
+            landmarks.unlink()
+        elif scenario == "mtc-ca-subtrees-directory":
+            subtrees.unlink()
+            subtrees.mkdir()
+        elif scenario == "mtc-ca-subtrees-oversized":
+            os.truncate(subtrees, 1024 * 1024)
+        elif scenario == "mtc-ca-landmarks-format":
+            landmarks.write_text("invalid\n", encoding="ascii")
+        elif scenario == "mtc-ca-subtrees-empty-file":
+            subtrees.write_text("", encoding="ascii")
+        elif scenario == "mtc-ca-subtrees-missing-field":
+            fields = subtrees.read_text(encoding="ascii").split()
+            subtrees.write_text(" ".join(fields[:-1]) + "\n", encoding="ascii")
+        elif scenario == "mtc-ca-subtrees-missing-lf":
+            row = subtrees.read_text(encoding="ascii")
+            subtrees.write_text(row.removesuffix("\n"), encoding="ascii")
+        elif scenario == "mtc-ca-subtrees-unpadded":
+            row = subtrees.read_text(encoding="ascii")
+            assert row.endswith("=\n")
+            subtrees.write_text(row.removesuffix("=\n") + "\n", encoding="ascii")
+        elif scenario == "mtc-ca-subtrees-mixed-log":
+            row = subtrees.read_text(encoding="ascii")
+            fields = row.split()
+            fields[1] = str(MTC_LOG + 1)
+            subtrees.write_text(row + " ".join(fields) + "\n", encoding="ascii")
+        elif scenario in MTC_BAD_SUBTREE_FIELDS:
+            fields = subtrees.read_text(encoding="ascii").split()
+            column, value = MTC_BAD_SUBTREE_FIELDS[scenario]
+            fields[column] = value
+            subtrees.write_text(" ".join(fields) + "\n", encoding="ascii")
+        extra = " subtrees=mtc-subtrees.txt landmarks=mtc-landmarks.txt"
+    return f"autocert_pqc_mtc_ca {anchor}{extra};"
 
 
 def check_mtc_config(scenario, nginx_args, log, anchor):
-    expected = MTC_CONFIG[scenario]
-    if mtc_expect() == "fail-open" and scenario in MTC_CONFIG_SHAPE_ONLY:
-        expected = None
+    expected = MTC_CONFIG.get(scenario)
+    if mtc_expect() == "fail-open":
+        if scenario in MTC_CONFIG_SHAPE_ONLY:
+            expected = None
+        elif scenario in MTC_LANDMARK or scenario in MTC_LANDMARK_FILES:
+            expected = MTC_LANDMARK_BACKEND
     checked = subprocess.run(
         [*nginx_args, "-t"], capture_output=True, timeout=10, check=False
     )
@@ -2196,7 +2336,9 @@ http {{
         assert "requires an exact HTTPS directory URL" in notes, notes
         print("PASS invalid-config-directory: hostless PQ directory rejected")
         return
-    if scenario in MTC_CONFIG:
+    if scenario in MTC_CONFIG or (
+        scenario in MTC_LANDMARK and mtc_expect() == "fail-open"
+    ):
         check_mtc_config(scenario, nginx_args, log, anchor)
         return
     if scenario == "unavailable":

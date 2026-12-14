@@ -83,6 +83,8 @@ struct ngx_autocert_order_s {
     /* PEM MTC CA anchors for a PQ Merkle Tree Certificate
      * (autocert_pqc_mtc_ca); "" = none. Set only on PQ orders. */
     ngx_str_t                        pqc_mtc_ca;
+    ngx_str_t                        pqc_mtc_landmarks;
+    ngx_str_t                        pqc_mtc_subtrees;
     ngx_str_t                        domain;         /* identifier (one) */
     ngx_shm_zone_t                  *challenge_zone; /* M5 token store */
     ngx_uint_t                       key_type;       /* cert key curve (M6b) */
@@ -201,11 +203,11 @@ struct ngx_autocert_order_s {
 ngx_int_t ngx_autocert_order_start(ngx_autocert_order_t *order);
 
 /*
- * Config-time check of an autocert_pqc_mtc_ca file (NUL-terminated path):
- * every PEM block must be an MTC CA certificate. A backend that verifies MTC
- * proofs must also load each one as a trusted MTC CA. Logs the reason.
+ * Config-time check of MTC anchors and optional landmark trust files.
+ * The paths are NUL-terminated. Logs any configuration or load error.
  */
-ngx_int_t ngx_autocert_order_mtc_ca_check(ngx_log_t *log, ngx_str_t *path);
+ngx_int_t ngx_autocert_order_mtc_ca_check(ngx_log_t *log, ngx_str_t *path,
+    ngx_str_t *landmarks, ngx_str_t *subtrees);
 
 void ngx_autocert_order_free(ngx_autocert_order_t *order);
 
