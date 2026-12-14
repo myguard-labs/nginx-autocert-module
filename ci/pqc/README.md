@@ -151,3 +151,45 @@ resumes with a hybrid key share; the client offers early data and the server
 rejects it. Operator groups, a TLS 1.2-only server and an unsupported
 backend are rejected at configuration time. PQ credential and trust-path
 selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
+
+## ACME transport under `autocert_pqc require`
+
+`test-acme-transport.py` checks the outbound connection to the ACME CA
+(PQC-16). A CA group with a `require` vhost must prove PQ transport on every
+connection after chain and host verification and before the client writes a
+request byte: a hybrid ML-KEM group from `NGX_AUTOCERT_REQUIRE_GROUPS`, an
+ML-DSA CertificateVerify and an ML-DSA issuer key at every depth of the
+verified path through the configured trust anchor. Each scenario runs the
+module against loopback mock CAs that log every handshake and request:
+
+- `pq-valid`: the account POST is sent, and every connection is a full
+  handshake even though the CA issues session tickets.
+- `group-missing`, `classical-leaf`, `classical-chain`, `classical-root`:
+  a classical group, CertificateVerify or issuer at depth 1 or 2 is refused
+  before any request.
+- `wrong-san`, `partial-chain`: the existing host check and chain verification
+  still refuse.
+- `downgrade-later`: the first connection is PQ and reads the directory; a
+  later connection with a classical leaf is refused and no account POST is
+  sent.
+- `redirect`, `cross-origin`: a second origin is never contacted and no JWS
+  is sent.
+- `multi-ca`: the `require` CA uses PQ transport while `auto` and `off` CAs
+  stay classical, and a group with `require` and `auto` vhosts on a classical
+  CA is refused.
+
+`autocert_pqc require` is rejected in configuration until PQC-18, so the test
+needs the key-exchange-only test build and an OpenSSL 3.5+ CLI and Python
+`ssl` module:
+
+```bash
+AUTOCERT_TEST=1 AUTOCERT_TEST_PQC_REQUIRE=1 ./configure \
+    --with-http_ssl_module --with-threads --add-module=/abs/module
+make
+PQC_OPENSSL=/abs/openssl PQC_TMPDIR=/abs/scratch \
+    python3 ci/pqc/test-acme-transport.py objs/nginx [scenario ...]
+```
+
+`run.sh` builds that second tree against the pinned OpenSSL and runs every
+scenario. On a backend without the OpenSSL 3.5 peer signature getter, the
+driver skips a CA group that requires PQ transport and never contacts it.

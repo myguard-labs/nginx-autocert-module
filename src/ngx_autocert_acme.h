@@ -67,6 +67,14 @@ typedef struct {
      */
     unsigned         origin_is_ipv6:1;
     unsigned         origin_pinned:1;
+    /*
+     * A vhost of this CA group runs "autocert_pqc require" (test builds
+     * only until PQC-18). Each handshake must then prove a hybrid ML-KEM
+     * group, an ML-DSA CertificateVerify and an ML-DSA issuer path before
+     * any request byte is written. Set by ..._client_set_origin().
+     */
+    unsigned         pqc_require:1;
+    ngx_cycle_t     *cycle;          /* holds the CA group's PQ policy */
 } ngx_autocert_acme_client_t;
 
 
@@ -185,6 +193,13 @@ void ngx_autocert_acme_client_destroy(ngx_autocert_acme_client_t *client);
  * dir_url is not a parseable https:// URL (caller should fail startup). Passing
  * this is optional: a client with no origin set accepts any https:// URL (the
  * pre-pin behavior), which is what an explicit multi-origin opt-out selects.
+ *
+ * The directory URL also keys the CA group, so this records the group's PQ
+ * transport policy too. A group with a "require" vhost fails here when the
+ * TLS backend cannot report the negotiated group and peer signature. A client
+ * that skips this call therefore carries no PQ policy either: the driver
+ * always calls it and skips the CA when it fails, and any future unpinned
+ * opt-out must load the group's policy itself before sending a request.
  */
 ngx_int_t
 ngx_autocert_acme_client_set_origin( ngx_autocert_acme_client_t *client,
