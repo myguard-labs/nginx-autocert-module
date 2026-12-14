@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import datetime
 import hashlib
 import itertools
 import json
@@ -30,6 +31,7 @@ STORE_CASES = {
     "pq-store-recovery",
     "pq-store-first-crash",
     "pq-store-chain-expiry",
+    "pq-store-chain-notyet",
 }
 PQ_VALIDATED = "ML-DSA-65 order validated"
 BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
@@ -682,9 +684,28 @@ class CA(HTTPServer):
                 "-not_after",
                 "20200102000000Z",
             ]
-        if scenario == "pq-store-chain-expiry" and pq:
+        if scenario in {"pq-store-chain-expiry", "pq-store-chain-notyet"} and pq:
             issuer = self.path / "short-intermediate.pem"
             issuer_key = self.path / "short-intermediate.key"
+            if scenario == "pq-store-chain-notyet":
+                root_dates, _ = openssl(
+                    "x509",
+                    "-in",
+                    self.cert,
+                    "-noout",
+                    "-startdate",
+                    "-dateopt",
+                    "iso_8601",
+                )
+                root_start = datetime.datetime.fromisoformat(
+                    root_dates.decode().strip().split("=", 1)[1].replace("Z", "+00:00")
+                )
+                validity = [
+                    "-not_before",
+                    root_start.strftime("%Y%m%d%H%M%SZ"),
+                    "-days",
+                    2,
+                ]
             if not issuer.is_file():
                 signing_request = self.path / "short-intermediate.csr"
                 extensions_file = self.path / "short-intermediate.ext"
@@ -707,6 +728,19 @@ class CA(HTTPServer):
                     "-out",
                     signing_request,
                 )
+                issuer_start = []
+                if scenario == "pq-store-chain-notyet":
+                    intermediate_start = root_start + datetime.timedelta(seconds=1)
+                    delay = (
+                        intermediate_start
+                        - datetime.datetime.now(datetime.timezone.utc)
+                    ).total_seconds()
+                    if delay >= 0:
+                        time.sleep(delay + 0.1)
+                    issuer_start = [
+                        "-not_before",
+                        intermediate_start.strftime("%Y%m%d%H%M%SZ"),
+                    ]
                 openssl(
                     "x509",
                     "-req",
@@ -720,6 +754,7 @@ class CA(HTTPServer):
                     9001,
                     "-days",
                     1,
+                    *issuer_start,
                     "-extfile",
                     extensions_file,
                     "-out",
@@ -772,7 +807,7 @@ class CA(HTTPServer):
             assert der.count(ECDSA_SHA256_OID) == 2, der.hex()
             leaf = der_pem(der.replace(ECDSA_SHA256_OID, MTC_PROOF_OID))
         chain = leaf + issuer.read_bytes()
-        if scenario == "pq-store-chain-expiry" and pq:
+        if scenario in {"pq-store-chain-expiry", "pq-store-chain-notyet"} and pq:
             chain += self.cert.read_bytes()
         return chain
 
@@ -1683,7 +1718,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
 
     prior = verify_publication(proc, path / "error.log", 1)
     assert not stage.exists()
-    if ca.scenario == "pq-store-chain-expiry":
+    if ca.scenario in {"pq-store-chain-expiry", "pq-store-chain-notyet"}:
         interposer = path / "standalone-crash.so"
         subprocess.run(
             [
@@ -1702,20 +1737,30 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
             timeout=15,
         )
         stop_nginx(proc)
-        expired, expired_log, _ = start(
-            "expired-chain",
+        chain_notyet = ca.scenario == "pq-store-chain-notyet"
+        if chain_notyet:
+            # A missing classical chain queues exactly one fresh order so the
+            # second PQ candidate reaches the post-stage clock boundary.
+            (path / "store" / NAME / "fullchain.pem").unlink()
+        rejected, rejected_log, _ = start(
+            "notyet-chain" if chain_notyet else "expired-chain",
             os.environ
-            | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "chainexpire"},
+            | {
+                "LD_PRELOAD": str(interposer),
+                "PQC_FIXTURE_CRASH": "atstart" if chain_notyet else "chainexpire",
+            },
         )
-        wait_log(expired, expired_log, "ML-DSA-65 order failed")
+        wait_log(rejected, rejected_log, "ML-DSA-65 order failed")
         assert (
             "PQ candidate not currently valid before publication"
-            in expired_log.read_text()
+            in rejected_log.read_text()
         )
-        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+        expected = [CLASSIC, PQ, CLASSIC, PQ] if chain_notyet else [CLASSIC, PQ, PQ]
+        assert ca.created == ca.finalized == ca.downloads == expected
         assert sha256(snapshot.read_bytes()) == prior and not stage.exists()
         assert not ca.failures, ca.failures
-        print("PASS pq-store-chain-expiry: expired intermediate kept prior snapshot")
+        reason = "not-yet-valid" if chain_notyet else "expired"
+        print(f"PASS {ca.scenario}: {reason} intermediate kept prior snapshot")
         return
     classic = path / "store"
     if ca.scenario == "pq-store-certbot":
@@ -1872,7 +1917,7 @@ def check_pq_first_crash(path, ca, nginx_args, proc, cleanup):
     cleanup.callback(stop_nginx, recovered)
     log = path / "error.log"
     wait_for(
-        lambda: "standalone candidate ready" in log.read_text(),
+        lambda: PQ_VALIDATED in log.read_text(),
         recovered,
         ca,
         log,
@@ -3193,6 +3238,7 @@ def main():
             "pq-store-recovery",
             "pq-store-first-crash",
             "pq-store-chain-expiry",
+            "pq-store-chain-notyet",
             *PQ_REJECTED,
             "pq-mtc",
             *MTC_EXPECT,
