@@ -149,6 +149,10 @@ ALT_EXPECT = {
 # ecdsa-with-SHA256 and the MTC proof OID 1.3.6.1.5.5.7.6.67 share a length.
 ECDSA_SHA256_OID = bytes.fromhex("06082a8648ce3d040302")
 MTC_PROOF_OID = bytes.fromhex("06082b06010505070643")
+# The same proof under the experimental arc, 1.3.6.1.4.1.44363.47.0, which
+# the pinned backend also accepts and a backend without MTC support has no
+# name for.
+MTC_PROOF_EXP_OID = bytes.fromhex("060a2b0601040182da4b2f00")
 # Experimental PLANTS arcs of the pinned MTC backend: the trust anchor ID name
 # attribute and the critical MTC CA extension of an anchor certificate.
 MTC_TAID_ATTR = "1.3.6.1.4.1.44363.47.3"
@@ -164,11 +168,14 @@ MTC_EXPECT = {
     "pq-mtc-good": None,
     "pq-mtc-good-issuance": None,
     "pq-mtc-good-id-pe": None,
+    "pq-mtc-good-exp-oid": None,
+    "pq-mtc-good-second-ca": None,
     "pq-mtc-corrupt": "Merkle Tree Certificate subtree is not trusted",
     "pq-mtc-wrong-ca": "No trusted Merkle Tree Certificate CA for the issuer",
     "pq-mtc-serial-range": "Merkle Tree Certificate serial number is revoked",
     "pq-mtc-no-anchor": "carries an MTC proof that",
     "pq-mtc-anchor-fifo": 'mtc-ca.pem" is not a regular file',
+    "pq-mtc-anchor-junk": 'mtc-ca.pem" block 1 is not an MTC CA certificate',
 }
 # autocert_pqc_mtc_ca load failures and their notes. {path} is the anchor.
 MTC_CONFIG = {
@@ -183,6 +190,11 @@ MTC_CONFIG = {
         "not supported yet"
     ),
     "mtc-ca-bad-id": 'MTC CA anchor "{path}" holds no valid MTC CA certificate',
+    "mtc-ca-read-error": (
+        'autocert: cannot read the MTC CA anchor "{path}" (5: Input/output error)'
+    ),
+    "mtc-ca-grown": 'MTC CA anchor "{path}" grew while it was read',
+    "mtc-ca-oversized": 'MTC CA anchor "{path}" is too large',
 }
 # Only a backend with the MTC API parses the CA ID; others check the shape.
 MTC_CONFIG_SHAPE_ONLY = {"mtc-ca-bad-id"}
@@ -338,7 +350,14 @@ class MTCIssuer:
         )
         return der_pem(der_seq(tbs, ed25519, der_tlv(3, b"\0" + self.sign(tbs))))
 
-    def leaf(self, csr, issuer=MTC_CA_ID, cosigner=MTC_CA_ID, corrupt=False):
+    def leaf(
+        self,
+        csr,
+        issuer=MTC_CA_ID,
+        cosigner=MTC_CA_ID,
+        corrupt=False,
+        proof_oid=MTC_PROOF_OID,
+    ):
         """The MTC for the request's key and extensions, proved by cosigner."""
         request = der_items(der_items(der_items(csr)[0][2])[0][2])
         subject, spki = request[1][1], request[2][1]
@@ -348,7 +367,7 @@ class MTCIssuer:
             if oid[1] == der_oid("1.2.840.113549.1.9.14"):
                 extensions = der_tlv(0xA3, values[2])
         assert extensions, "request carries no extensionRequest"
-        algorithm = der_seq(MTC_PROOF_OID)
+        algorithm = der_seq(proof_oid)
         tbs = der_seq(
             der_tlv(0xA0, der_uint(2)),
             der_uint(MTC_LOG << 48),
@@ -507,6 +526,12 @@ class CA(HTTPServer):
             if not stat.S_ISFIFO(anchor.lstat().st_mode):
                 anchor.unlink()
                 os.mkfifo(anchor)
+        if scenario == "pq-mtc-anchor-junk" and pq:
+            # nginx -t accepted a clean anchor. Append a byte to the DER of
+            # its certificate inside the PEM payload before the PQ download:
+            # a DER parser that ignores trailing bytes still reads the CA.
+            anchor = self.path / "mtc-ca.pem"
+            anchor.write_bytes(der_pem(pem_der(self.mtc.anchor()) + b"\0"))
         if scenario in MTC_EXPECT:
             # The anchored CA proves a certificate naming another CA.
             other = scenario == "pq-mtc-wrong-ca"
@@ -514,6 +539,11 @@ class CA(HTTPServer):
                 csr,
                 cosigner=MTC_OTHER_CA_ID if other else MTC_CA_ID,
                 corrupt=scenario == "pq-mtc-corrupt",
+                proof_oid=(
+                    MTC_PROOF_EXP_OID
+                    if scenario == "pq-mtc-good-exp-oid"
+                    else MTC_PROOF_OID
+                ),
             )
         issuer, issuer_key = self.cert, self.key
         validity = ["-days", 2]
@@ -1273,6 +1303,10 @@ def mtc_anchor(ca, anchor, cert):
         # A valid CA, then one whose CA ID component starts with a 0x80
         # continuation byte: one bad CA fails the whole bundle.
         "mtc-ca-bad-id": lambda: issuer.anchor() + issuer.anchor(ident=b"\x80\x01"),
+        # Two CAs with distinct IDs; the certificate names the second one.
+        "pq-mtc-good-second-ca": lambda: (
+            issuer.anchor(MTC_OTHER_CA_ID) + issuer.anchor()
+        ),
     }
     if scenario == "mtc-ca-directory":
         # Opening a directory succeeds; only the read fails with EISDIR.
@@ -1280,6 +1314,16 @@ def mtc_anchor(ca, anchor, cert):
     elif scenario == "mtc-ca-fifo":
         # No writer ever opens it: a blocking open would hang nginx -t.
         os.mkfifo(anchor)
+    elif scenario == "mtc-ca-read-error":
+        # A regular file whose first read fails: address 0 of nginx itself.
+        anchor.symlink_to("/proc/self/mem")
+    elif scenario == "mtc-ca-grown":
+        # A regular file of size 0 that still returns bytes.
+        anchor.symlink_to("/proc/self/status")
+    elif scenario == "mtc-ca-oversized":
+        # The smallest size refused: the PEM parsers take an int length.
+        anchor.write_bytes(issuer.anchor())
+        os.truncate(anchor, (1 << 31) - 1)
     elif scenario != "mtc-ca-unreadable":
         anchor.write_bytes(blocks.get(scenario, issuer.anchor)())
     reserved = f" landmarks={anchor}" if scenario == "mtc-ca-reserved" else ""
@@ -1351,7 +1395,12 @@ def check_pq_download(scenario, log, proc, ca, hashes):
     else:
         assert MTC_EXPECT.get(scenario, verifier) in notes, notes[-2500:]
         assert verified not in notes and warning not in notes
-        if scenario not in {"pq-mtc", "pq-mtc-no-anchor", "pq-mtc-anchor-fifo"}:
+        if scenario not in {
+            "pq-mtc",
+            "pq-mtc-no-anchor",
+            "pq-mtc-anchor-fifo",
+            "pq-mtc-anchor-junk",
+        }:
             assert unverified in notes, notes[-2500:]
     # A transport failure re-polls the durable order and downloads once more.
     # A valid order without exactly one certificate URL downloads nothing.
