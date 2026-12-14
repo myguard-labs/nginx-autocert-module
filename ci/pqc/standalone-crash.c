@@ -14,7 +14,7 @@
 
 
 static int  crash_before, crash_after, crash_stage, fail_flush;
-static int  expire_clock, notyet_clock, atstart_clock;
+static int  expire_clock, chainexpire_clock, notyet_clock, atstart_clock;
 static int  installed, stage_synced;
 static int  installed_fd = -1;
 static time_t  atstart_time;
@@ -32,6 +32,7 @@ read_crash_point(void)
     crash_stage = point != NULL && strcmp(point, "stage") == 0;
     fail_flush = point != NULL && strcmp(point, "flush") == 0;
     expire_clock = point != NULL && strcmp(point, "expire") == 0;
+    chainexpire_clock = point != NULL && strcmp(point, "chainexpire") == 0;
     notyet_clock = point != NULL && strcmp(point, "notyet") == 0;
     atstart_clock = point != NULL && strcmp(point, "atstart") == 0;
 }
@@ -105,7 +106,7 @@ fsync(int fd)
         if (crash_stage) {
             _exit(73);
         }
-        if (expire_clock || notyet_clock || atstart_clock) {
+        if (expire_clock || chainexpire_clock || notyet_clock || atstart_clock) {
             stage_synced = 1;
         }
     }
@@ -124,11 +125,13 @@ time(time_t *value)
         _exit(72);
     }
     result = next(NULL);
-    if ((expire_clock || notyet_clock || atstart_clock) && stage_synced
+    if ((expire_clock || chainexpire_clock || notyet_clock || atstart_clock)
+        && stage_synced
         && result != (time_t) -1)
     {
         result = atstart_clock ? atstart_time
-                 : result + (expire_clock ? 3 : -3) * 24 * 60 * 60;
+                 : result + (chainexpire_clock ? 36 : expire_clock ? 72 : -72)
+                            * 60 * 60;
     }
     if (value != NULL) {
         *value = result;

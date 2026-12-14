@@ -121,6 +121,8 @@
 struct ngx_autocert_pqc_validation_s {
     struct tm   not_before;
     struct tm   not_after;
+    struct tm   chain_not_before;
+    struct tm   chain_not_after;
     u_char      anchor[SHA256_DIGEST_LENGTH];
     u_char      landmarks[SHA256_DIGEST_LENGTH];
     u_char      subtrees[SHA256_DIGEST_LENGTH];
@@ -4033,7 +4035,8 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
 
         if (validation != NULL) {
             STACK_OF(X509)  *verified;
-            int              n;
+            const ASN1_TIME *before, *after;
+            int              n, i, cmp;
 
             /* The verified chain ends at the certificate OpenSSL trusted,
              * including when a configured intermediate terminated the path. */
@@ -4046,6 +4049,44 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
             {
                 validation->recordable = 0;
                 ERR_clear_error();
+            }
+
+            if (n > 0) {
+                before = X509_get0_notBefore(sk_X509_value(verified, 0));
+                after = X509_get0_notAfter(sk_X509_value(verified, 0));
+                for (i = 1; i < n; i++) {
+                    const ASN1_TIME *candidate;
+
+                    candidate = X509_get0_notBefore(sk_X509_value(verified, i));
+                    cmp = ASN1_TIME_compare(candidate, before);
+                    if (cmp == -2) {
+                        validation->recordable = 0;
+                        ERR_clear_error();
+                        break;
+                    }
+                    if (cmp > 0) {
+                        before = candidate;
+                    }
+                    candidate = X509_get0_notAfter(sk_X509_value(verified, i));
+                    cmp = ASN1_TIME_compare(candidate, after);
+                    if (cmp == -2) {
+                        validation->recordable = 0;
+                        ERR_clear_error();
+                        break;
+                    }
+                    if (cmp < 0) {
+                        after = candidate;
+                    }
+                }
+                if (validation->recordable
+                    && (ASN1_TIME_to_tm(before,
+                                         &validation->chain_not_before) != 1
+                        || ASN1_TIME_to_tm(after,
+                                           &validation->chain_not_after) != 1))
+                {
+                    validation->recordable = 0;
+                    ERR_clear_error();
+                }
             }
         }
     }
@@ -5191,6 +5232,59 @@ static const char *ngx_autocert_store_files[] = {
 #define NGX_AUTOCERT_PQ_STANDALONE  "standalone"
 #define NGX_AUTOCERT_PQ_STAGING     "standalone.tmp"
 
+#if (NGX_WIN32)
+/* The win32 stat shim has no UID. Compare the real object owner on its
+ * pinned handle with the worker's user and kernel-assigned default owner. */
+static ngx_int_t
+ngx_autocert_order_pq_owner(int fd, ngx_log_t *log, const char *what)
+{
+    PSID                  owner;
+    PSECURITY_DESCRIPTOR  sd;
+    BYTE                  user[SECURITY_MAX_SID_SIZE];
+    BYTE                  default_owner[SECURITY_MAX_SID_SIZE];
+    DWORD                 err;
+    ngx_int_t             match;
+
+    owner = NULL;
+    sd = NULL;
+    err = GetSecurityInfo(ngx_autocert_fd_handle(fd), SE_FILE_OBJECT,
+                          OWNER_SECURITY_INFORMATION, &owner, NULL, NULL,
+                          NULL, &sd);
+    if (err == ERROR_SUCCESS) {
+        if (owner == NULL || !IsValidSid(owner)) {
+            err = ERROR_INVALID_OWNER;
+        } else {
+            err = ngx_autocert_win32_token_sid(TokenUser, user, sizeof(user));
+            if (err == ERROR_SUCCESS) {
+                err = ngx_autocert_win32_token_sid(TokenOwner, default_owner,
+                                                   sizeof(default_owner));
+            }
+        }
+    }
+
+    match = err == ERROR_SUCCESS
+            && (EqualSid(owner, (PSID) user)
+                || EqualSid(owner, (PSID) default_owner));
+    if (sd != NULL) {
+        LocalFree(sd);
+    }
+    if (err != ERROR_SUCCESS) {
+        SetLastError(err);
+        errno = ngx_autocert_win32_errno(err);
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                      "autocert: cannot inspect owner of %s", what);
+        return NGX_ERROR;
+    }
+    if (!match) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: %s is not owned by the worker "
+                      "(refusing to adopt it)", what);
+        return NGX_ERROR;
+    }
+    return NGX_OK;
+}
+#endif
+
 
 static int
 ngx_autocert_order_pq_dir(ngx_autocert_order_t *order, int parent,
@@ -5214,7 +5308,11 @@ ngx_autocert_order_pq_dir(ngx_autocert_order_t *order, int parent,
         return -1;
     }
 
-    if (ngx_autocert_check_owner_mode(fd, order->log, name, 1) != NGX_OK) {
+    if (ngx_autocert_check_owner_mode(fd, order->log, name, 1) != NGX_OK
+#if (NGX_WIN32)
+        || ngx_autocert_order_pq_owner(fd, order->log, name) != NGX_OK
+#endif
+       ) {
         (void) ngx_autocert_close(fd);
         return -1;
     }
@@ -5229,6 +5327,31 @@ ngx_autocert_order_pq_file(ngx_autocert_order_t *order, int dir,
     const char *name)
 {
     ngx_autocert_stat_t  st;
+#if (NGX_WIN32)
+    int                 fd;
+
+    fd = ngx_autocert_openat(dir, name,
+                            O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd == -1) {
+        if (ngx_errno == NGX_ENOENT) {
+            return NGX_DECLINED;
+        }
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: open PQ file \"%s\" failed", name);
+        return NGX_ERROR;
+    }
+    if (ngx_autocert_fstat(fd, &st) == -1) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: stat PQ file \"%s\" failed", name);
+        (void) ngx_autocert_close(fd);
+        return NGX_ERROR;
+    }
+    if (ngx_autocert_order_pq_owner(fd, order->log, name) != NGX_OK) {
+        (void) ngx_autocert_close(fd);
+        return NGX_ERROR;
+    }
+    (void) ngx_autocert_close(fd);
+#else
 
     if (ngx_autocert_fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) == -1) {
         if (ngx_errno == NGX_ENOENT) {
@@ -5239,6 +5362,7 @@ ngx_autocert_order_pq_file(ngx_autocert_order_t *order, int dir,
                       "autocert: stat PQ file \"%s\" failed", name);
         return NGX_ERROR;
     }
+#endif
 
     if (!S_ISREG(st.st_mode) || st.st_nlink != 1
         || st.st_uid != ngx_autocert_geteuid()
@@ -5428,7 +5552,12 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
     ngx_str_null(&chunks[2]);
 
     if (ngx_autocert_check_owner_mode(bfd, order->log, "store directory", 0)
-        != NGX_OK)
+        != NGX_OK
+#if (NGX_WIN32)
+        || ngx_autocert_order_pq_owner(bfd, order->log, "store directory")
+           != NGX_OK
+#endif
+       )
     {
         goto done;
     }
@@ -5480,8 +5609,11 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
         goto done;
     }
 
-    if (ngx_autocert_order_pq_still_valid(&validation->not_before,
-                                          &validation->not_after) != NGX_OK)
+    if (ngx_autocert_order_pq_still_valid(
+            validation->x509_verified ? &validation->chain_not_before
+                                      : &validation->not_before,
+            validation->x509_verified ? &validation->chain_not_after
+                                      : &validation->not_after) != NGX_OK)
     {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: PQ candidate not currently valid "

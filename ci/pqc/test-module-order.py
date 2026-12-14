@@ -29,6 +29,7 @@ STORE_CASES = {
     "pq-store-unanchored",
     "pq-store-recovery",
     "pq-store-first-crash",
+    "pq-store-chain-expiry",
 }
 PQ_VALIDATED = "ML-DSA-65 order validated"
 BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
@@ -681,6 +682,49 @@ class CA(HTTPServer):
                 "-not_after",
                 "20200102000000Z",
             ]
+        if scenario == "pq-store-chain-expiry" and pq:
+            issuer = self.path / "short-intermediate.pem"
+            issuer_key = self.path / "short-intermediate.key"
+            if not issuer.is_file():
+                signing_request = self.path / "short-intermediate.csr"
+                extensions_file = self.path / "short-intermediate.ext"
+                extensions_file.write_text(
+                    "basicConstraints=critical,CA:TRUE\n"
+                    "keyUsage=critical,keyCertSign,cRLSign\n"
+                )
+                openssl(
+                    "req",
+                    "-new",
+                    "-newkey",
+                    "ec",
+                    "-nodes",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:P-256",
+                    "-subj",
+                    "/CN=Short intermediate",
+                    "-keyout",
+                    issuer_key,
+                    "-out",
+                    signing_request,
+                )
+                openssl(
+                    "x509",
+                    "-req",
+                    "-in",
+                    signing_request,
+                    "-CA",
+                    self.cert,
+                    "-CAkey",
+                    self.key,
+                    "-set_serial",
+                    9001,
+                    "-days",
+                    1,
+                    "-extfile",
+                    extensions_file,
+                    "-out",
+                    issuer,
+                )
         if scenario == "pq-anchor-mismatch":
             issuer, issuer_key = self.path / "wrong-ca.pem", self.path / "wrong-ca.key"
             openssl(
@@ -727,7 +771,10 @@ class CA(HTTPServer):
             der = pem_der(leaf)
             assert der.count(ECDSA_SHA256_OID) == 2, der.hex()
             leaf = der_pem(der.replace(ECDSA_SHA256_OID, MTC_PROOF_OID))
-        return leaf + issuer.read_bytes()
+        chain = leaf + issuer.read_bytes()
+        if scenario == "pq-store-chain-expiry" and pq:
+            chain += self.cert.read_bytes()
+        return chain
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1254,7 +1301,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(202, b"", retry_after=2)
                 return
             assert variant in {1, 2}, variant
-            self.reply(200, leaf)
+            if variant == 1:
+                alternate = ca.issue(index + 100, order["csr"], order["name"], True)
+                assert alternate != leaf
+                self.reply(200, alternate)
+            else:
+                self.reply(200, leaf)
         elif scenario == "pq-alt-classical":
             assert variant == 1, variant
             if ca.classic_download_at is None:
@@ -1631,6 +1683,40 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
 
     prior = verify_publication(proc, path / "error.log", 1)
     assert not stage.exists()
+    if ca.scenario == "pq-store-chain-expiry":
+        interposer = path / "standalone-crash.so"
+        subprocess.run(
+            [
+                "cc",
+                "-shared",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-o",
+                interposer,
+                Path(__file__).with_name("standalone-crash.c"),
+                "-ldl",
+            ],
+            check=True,
+            timeout=15,
+        )
+        stop_nginx(proc)
+        expired, expired_log, _ = start(
+            "expired-chain",
+            os.environ
+            | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "chainexpire"},
+        )
+        wait_log(expired, expired_log, "ML-DSA-65 order failed")
+        assert (
+            "PQ candidate not currently valid before publication"
+            in expired_log.read_text()
+        )
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+        assert sha256(snapshot.read_bytes()) == prior and not stage.exists()
+        assert not ca.failures, ca.failures
+        print("PASS pq-store-chain-expiry: expired intermediate kept prior snapshot")
+        return
     classic = path / "store"
     if ca.scenario == "pq-store-certbot":
         classic /= "live"
@@ -1947,6 +2033,14 @@ def check_pq_alternates(scenario, log, proc, ca, hashes):
         value == hashlib.sha256(chain.read_bytes()).digest()
         for chain, value in hashes.items()
     ), "a PQ alternate replaced the published classical certificate"
+    (index,) = (i for i, order in ca.orders.items() if order["profile"] == PQ)
+    check_pq_snapshot(
+        ca,
+        pq_snapshot(ca.path),
+        index,
+        "x509",
+        sha256(pem_der(ca.cert.read_bytes())),
+    )
     assert not ca.failures, ca.failures
     print(f"PASS {scenario}: alternates {polls}, valid {sorted(expect['valid'])}")
 
@@ -3098,6 +3192,7 @@ def main():
             "pq-store-unanchored",
             "pq-store-recovery",
             "pq-store-first-crash",
+            "pq-store-chain-expiry",
             *PQ_REJECTED,
             "pq-mtc",
             *MTC_EXPECT,
