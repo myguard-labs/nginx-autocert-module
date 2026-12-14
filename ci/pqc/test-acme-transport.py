@@ -536,10 +536,23 @@ def run(binary, root, pki, scenario):
             assert len(shakes) >= 3 and all(h["ok"] for h in shakes), shakes
             assert all(h["version"] == "TLSv1.3" for h in shakes), shakes
             assert not any(h["reused"] for h in shakes), shakes
-            paths = [e["path"] for e in mock.requests()]
+            # One snapshot of the live log: nginx may send more requests
+            # while the assertions run. The mock records "bytes" before the
+            # matching "request", so the prefix through the first newAccount
+            # POST holds complete pairs only; later events are ignored.
+            events = mock.log()
+            end = next(
+                i
+                for i, e in enumerate(events)
+                if e["event"] == "request"
+                and e["method"] == "POST"
+                and e["path"] == "/account"
+            )
+            prefix = events[: end + 1]
+            paths = [e["path"] for e in prefix if e["event"] == "request"]
             assert paths[0] == "/directory", paths
             # The raw byte receipt that the refusal scenarios rely on works.
-            seen = [e for e in mock.received() if e["event"] == "bytes"]
+            seen = [e for e in prefix if e["event"] == "bytes"]
             assert len(seen) == len(paths) and all(e["size"] > 0 for e in seen), seen
             print(
                 f"PASS pq-valid: {len(shakes)} full TLS 1.3 handshakes, "
