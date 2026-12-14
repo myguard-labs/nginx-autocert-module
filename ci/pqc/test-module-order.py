@@ -2676,7 +2676,8 @@ http {{
         assert "acme=classic(backend-algorithms-unavailable)" in notes, notes
     if scenario == "pq-alt-publish-fail":
         reserved = pq_snapshot(path).with_name("standalone.tmp")
-        reserved.parent.mkdir(parents=True, mode=0o700)
+        reserved.parent.parent.mkdir(mode=0o700)
+        reserved.parent.mkdir(mode=0o700)
         target = path / "reserved-target"
         target.write_bytes(b"fixture data")
         reserved.symlink_to(target)
@@ -2722,6 +2723,7 @@ http {{
         assert not pq_snapshot(path).exists()
         assert reserved.is_symlink() and target.read_bytes() == b"fixture data"
         assert not ca.alt_polls, "alternate polled after standalone failure"
+        assert 'refusing reserved PQ file "standalone.tmp"' in log.read_text()
         assert "publication failed" in log.read_text()
         print("PASS pq-alt-publish-fail: no alternate poll without publication")
         return

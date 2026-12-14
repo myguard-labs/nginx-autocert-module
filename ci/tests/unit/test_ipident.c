@@ -57,6 +57,31 @@ seg_is(ngx_str_t *name, const char *want)
 }
 
 
+static X509 *
+leaf_with_dns_san(const char *san)
+{
+    X509            *leaf;
+    X509_EXTENSION  *ext;
+    char             spec[256];
+
+    leaf = X509_new();
+    if (leaf == NULL || snprintf(spec, sizeof(spec), "DNS:%s", san)
+                        >= (int) sizeof(spec))
+    {
+        X509_free(leaf);
+        return NULL;
+    }
+    ext = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name, spec);
+    if (ext == NULL || X509_add_ext(leaf, ext, -1) != 1) {
+        X509_EXTENSION_free(ext);
+        X509_free(leaf);
+        return NULL;
+    }
+    X509_EXTENSION_free(ext);
+    return leaf;
+}
+
+
 #define STR(s)  { sizeof(s) - 1, (u_char *) (s) }
 
 
@@ -88,6 +113,58 @@ main(void)
 
     /* --- fs_segment: wildcard map --- */
     CHECK(seg_is(&wild, "_wildcard_.example.com"), "wildcard map");
+
+    /* A PQ wildcard snapshot needs its literal dNSName SAN. An ordinary
+     * x.example.com SAN must never pass through the concrete-name probe. */
+    {
+        ngx_str_t  exact = STR("*.example.com");
+        ngx_str_t  upper = STR("*.EXAMPLE.COM");
+        ngx_str_t  wrong_shape = STR("x.example.com");
+        X509      *leaf;
+        X509_NAME *subject;
+
+        leaf = leaf_with_dns_san("*.example.com");
+        CHECK(leaf != NULL, "wildcard SAN fixture parses");
+        if (leaf != NULL) {
+            CHECK(ngx_autocert_pq_wildcard_covers(leaf, &exact),
+                  "PQ wildcard SAN covers the exact wildcard");
+            CHECK(ngx_autocert_pq_wildcard_covers(leaf, &upper),
+                  "PQ wildcard SAN comparison ignores DNS case");
+            CHECK(!ngx_autocert_pq_wildcard_covers(leaf, &wrong_shape),
+                  "PQ wildcard matcher rejects a non-wildcard reference");
+            X509_free(leaf);
+        }
+
+        leaf = leaf_with_dns_san("x.example.com");
+        CHECK(leaf != NULL, "concrete SAN fixture parses");
+        if (leaf != NULL) {
+            CHECK(!ngx_autocert_pq_wildcard_covers(leaf, &exact),
+                  "concrete SAN cannot replace a wildcard snapshot");
+            X509_free(leaf);
+        }
+
+        leaf = leaf_with_dns_san("*.other.com");
+        CHECK(leaf != NULL, "other wildcard SAN fixture parses");
+        if (leaf != NULL) {
+            CHECK(!ngx_autocert_pq_wildcard_covers(leaf, &exact),
+                  "different wildcard SAN cannot replace the snapshot");
+            X509_free(leaf);
+        }
+
+        leaf = X509_new();
+        subject = X509_NAME_new();
+        CHECK(leaf != NULL && subject != NULL, "CN-only fixture allocates");
+        if (leaf != NULL && subject != NULL) {
+            CHECK(X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                  (u_char *) "*.example.com", -1, -1, 0)
+                  && X509_set_subject_name(leaf, subject),
+                  "CN-only fixture names the wildcard");
+            CHECK(!ngx_autocert_pq_wildcard_covers(leaf, &exact),
+                  "CN without wildcard SAN cannot replace the snapshot");
+        }
+        X509_NAME_free(subject);
+        X509_free(leaf);
+    }
 
     /* --- fs_segment: IPv6 normalized full-hex --- */
     CHECK(seg_is(&v6,

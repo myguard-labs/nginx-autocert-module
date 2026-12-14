@@ -194,6 +194,23 @@ ngx_autocert_cert_covers(X509 *leaf, const ngx_str_t *id)
     return X509_check_host(leaf, (char *) id->data, id->len, 0, NULL) == 1;
 }
 
+
+/* A PQ wildcard snapshot must carry the wildcard SAN itself. Checking a
+ * concrete probe such as x.example.com also accepts an exact x.example.com
+ * SAN, which would publish a certificate for the wrong identifier. */
+static ngx_inline int
+ngx_autocert_pq_wildcard_covers(X509 *leaf, const ngx_str_t *id)
+{
+    if (id->len <= 2 || id->data[0] != '*' || id->data[1] != '.') {
+        return 0;
+    }
+
+    return X509_check_host(leaf, (char *) id->data, id->len,
+                           X509_CHECK_FLAG_NO_WILDCARDS
+                           | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, NULL) == 1;
+}
+
+
 static ngx_inline size_t
 ngx_autocert_fs_segment(u_char *buf, size_t cap, ngx_str_t *name)
 {

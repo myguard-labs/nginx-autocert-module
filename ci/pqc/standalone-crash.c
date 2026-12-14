@@ -16,6 +16,7 @@
 static int  crash_before, crash_after, crash_stage, fail_flush;
 static int  expire_clock, notyet_clock, atstart_clock;
 static int  installed, stage_synced;
+static int  installed_fd = -1;
 static time_t  atstart_time;
 
 
@@ -92,7 +93,7 @@ fsync(int fd)
     if (next == NULL) {
         _exit(72);
     }
-    if (installed && fail_flush) {
+    if (installed && fail_flush && fd == installed_fd) {
         fail_flush = 0;
         errno = EIO;
         return -1;
@@ -160,6 +161,7 @@ renameat(int oldfd, const char *oldpath, int newfd, const char *newpath)
 
     if (rc == 0 && standalone) {
         installed = 1;
+        installed_fd = newfd;
     }
 
     if (rc == 0 && standalone && crash_after) {

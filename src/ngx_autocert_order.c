@@ -3789,6 +3789,7 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
     ngx_str_t         verify;
     ngx_uint_t        mtc, mtc_verify;
     unsigned          mtc_policy;
+    int               covers;
     u_char            verify_buf[256];
 
     leaf = NULL;
@@ -3909,23 +3910,30 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
      * sign the CSR key into another DNS name, or return an unusable validity
      * window. Reject it before it can replace the last known-good certificate.
      *
-     * For a wildcard "*.rest" domain we cannot ask X509_check_host about the
-     * literal "*." (the wildcard lives in the leaf's SAN, not the query name),
-     * so probe with a concrete sub-label "x.rest" — default wildcard matching
-     * then answers whether the leaf's "*.rest" SAN covers it. Mirrors the
-     * driver/serve/crypto paths, which all rewrite the same way. */
+     * The PQ snapshot is stored under the requested identifier, so require
+     * its wildcard SAN exactly. A concrete probe also matches an ordinary
+     * x.rest SAN and could publish that certificate as *.rest. Retain the
+     * existing concrete probe for classical storage. */
     verify = order->domain;
-    if (verify.len > 2 && verify.len < sizeof(verify_buf)
+    if (order->pqc && verify.len > 2
         && verify.data[0] == '*' && verify.data[1] == '.')
     {
-        verify_buf[0] = 'x';
-        ngx_memcpy(verify_buf + 1, verify.data + 1, verify.len - 1);
-        verify.data = verify_buf;       /* '*' -> 'x', same length */
-    }
+        covers = ngx_autocert_pq_wildcard_covers(leaf, &verify);
 
-    /* An IP identifier is verified against the leaf's iPAddress SAN;
-     * ngx_autocert_cert_covers dispatches by identifier type. */
-    if (!ngx_autocert_cert_covers(leaf, &verify)) {
+    } else {
+        if (verify.len > 2 && verify.len < sizeof(verify_buf)
+            && verify.data[0] == '*' && verify.data[1] == '.')
+        {
+            verify_buf[0] = 'x';
+            ngx_memcpy(verify_buf + 1, verify.data + 1, verify.len - 1);
+            verify.data = verify_buf;       /* '*' -> 'x', same length */
+        }
+
+        /* An IP identifier is verified against the leaf's iPAddress SAN;
+         * ngx_autocert_cert_covers dispatches by identifier type. */
+        covers = ngx_autocert_cert_covers(leaf, &verify);
+    }
+    if (!covers) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: downloaded leaf does not cover \"%V\"",
                       &order->domain);
