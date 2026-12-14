@@ -1,4 +1,4 @@
-# sync-sha: 52ed035172265155674b55363ee8a1f856c6858d9884edc87082dc493358961c
+# sync-sha: e430b650be5ea5c73b91ac8c66aec89bea9e7f952fb8e5e2dc0a3bc31f3f1934
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
@@ -113,3 +113,21 @@ jobs:
         run: bash ci/pqc/test-controls.sh
       - name: Build and verify local fixture
         run: bash ci/pqc/run.sh
+
+  pqc-distro:
+    name: PQC distro OpenSSL policy
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+    timeout-minutes: 20
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential libpcre2-dev zlib1g-dev \
+            libssl-dev openssl python3 curl ca-certificates git
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check distro MTC policy
+        run: bash ci/pqc/run-distro.sh
