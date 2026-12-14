@@ -191,8 +191,13 @@ main(int argc, char **argv)
     REQUIRE(pool != NULL, "allocate fixture output pool");
     key = ngx_http_autocert_mldsa65_key_generate(ctx, NULL, &caps);
     REQUIRE(key != NULL, "module ML-DSA-65 key generation");
-    REQUIRE(ngx_http_autocert_jws_alg(key) == NULL,
-            "ML-DSA leaf must not become a classical JWS account key");
+    {
+        const char *jws_alg = ngx_http_autocert_jws_alg(key);
+
+        REQUIRE(jws_alg != NULL && strcmp(jws_alg, "ML-DSA-65") == 0,
+                "ML-DSA-65 key must map to the RFC 9964 JWS alg ML-DSA-65, "
+                "never a classical ES256/ES384 signer");
+    }
 
     if (argc == 1) {
         check_failures(pool, ctx, &caps, key);
