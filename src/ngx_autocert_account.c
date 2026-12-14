@@ -238,7 +238,7 @@ ngx_autocert_account_load_key(ngx_autocert_account_t *acct)
     int                              flags = O_RDONLY | O_NOFOLLOW
                                             | O_NONBLOCK | O_CLOEXEC;
     const char                      *leaf;
-    ngx_file_uniq_t                  key_ino;
+    ngx_file_uniq_t                  key_ino = 0;
     ngx_int_t                        rc = NGX_ERROR;
     ngx_autocert_account_recovery_t  *recovery;
     char                             norm[NGX_MAX_PATH];
