@@ -9,6 +9,9 @@
  *   - JWK member order is the RFC 7638 canonical {crv,kty,x,y}
  *   - generated keys (P-256 and P-384) produce a JWS whose ECDSA R||S
  *     signature verifies against the public key and matches the curve's alg
+ *   - ML-DSA-65 (RFC 9964): AKP JWK and the Appendix A thumbprint KAT, raw
+ *     3309-byte pure ML-DSA JWS signature, ML-DSA-44/87 rejected. The JWS is
+ *     also written out for run.sh to verify with the openssl CLI.
  *
  * Exit 0 = all pass; non-zero on first failure (prints which).
  *
@@ -47,6 +50,47 @@ static const char *VEC_P256_JWK =
 static const char *VEC_P256_THUMB =
     "gnTD3ejYaoM85Ny1R7N27cQZUxVlGCgTreiBm94DP6Y";
 
+/*
+ * RFC 9964 Appendix A: ML-DSA-65 key from the all-zero 32-byte seed, as a
+ * seed-only PKCS#8 PEM (openssl genpkey -algorithm ML-DSA-65 -pkeyopt
+ * hexseed:00..00 -provparam ml-dsa.output_formats=seed-only). The 44 and 87
+ * keys use the same seed and are negative controls.
+ */
+static const char *VEC_MLDSA65_PEM =
+    "-----BEGIN PRIVATE KEY-----\n"
+    "MDQCAQAwCwYJYIZIAWUDBAMSBCKAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+    "AAAAAAAA\n"
+    "-----END PRIVATE KEY-----\n";
+
+static const char *VEC_MLDSA44_PEM =
+    "-----BEGIN PRIVATE KEY-----\n"
+    "MDQCAQAwCwYJYIZIAWUDBAMRBCKAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+    "AAAAAAAA\n"
+    "-----END PRIVATE KEY-----\n";
+
+static const char *VEC_MLDSA87_PEM =
+    "-----BEGIN PRIVATE KEY-----\n"
+    "MDQCAQAwCwYJYIZIAWUDBAMTBCKAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+    "AAAAAAAA\n"
+    "-----END PRIVATE KEY-----\n";
+
+/* RFC 9964 Appendix A, Figure 4: the thumbprint (kid) of that key. */
+static const char *VEC_MLDSA65_THUMB =
+    "Suiu29qbfuaBaR4Ats-c6XQBePB_OpAxAwcTR_0KXVM";
+
+/* ML-DSA-65 SubjectPublicKeyInfo DER header; the 1952-byte key follows. */
+static const u_char MLDSA65_SPKI_HDR[] = {
+    0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48,
+    0x01, 0x65, 0x03, 0x04, 0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0x00
+};
+
+#define MLDSA65_PUB_LEN  1952
+#define MLDSA65_SIG_LEN  3309
+#define MLDSA65_JWK_PREFIX  "{\"alg\":\"ML-DSA-65\",\"kty\":\"AKP\",\"pub\":\""
+/* The same members in a non-canonical order (n4 control). */
+#define MLDSA65_JWK_REORDERED \
+    "{\"kty\":\"AKP\",\"alg\":\"ML-DSA-65\",\"pub\":\""
+
 
 static int failures;
 static ngx_pool_t *pool;
@@ -56,6 +100,7 @@ static ngx_log_t   test_log;
 
 extern ngx_uint_t  ngx_http_autocert_test_fail_pnalloc;
 extern ngx_uint_t  ngx_http_autocert_test_fail_md_ctx_new;
+extern ngx_uint_t  ngx_http_autocert_test_short_mldsa_pub;
 
 #define CHECK(cond, msg)                                                      \
     do {                                                                      \
@@ -450,6 +495,346 @@ test_jws_mdctx_alloc_failure(void)
 }
 
 
+/* Parse a PEM private key directly, bypassing key_from_pem's type filter. */
+static EVP_PKEY *
+raw_pem_key(const char *pem)
+{
+    BIO       *bio;
+    EVP_PKEY  *pkey;
+
+    bio = BIO_new_mem_buf(pem, -1);
+    if (bio == NULL) {
+        return NULL;
+    }
+    pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    BIO_free(bio);
+    return pkey;
+}
+
+
+static int
+write_file(const char *path, const u_char *data, size_t len)
+{
+    FILE  *f;
+    int    ok;
+
+    f = fopen(path, "wb");
+    if (f == NULL) {
+        return 0;
+    }
+    ok = fwrite(data, 1, len, f) == len;
+    return (fclose(f) == 0) && ok;
+}
+
+
+/* Rebuild the JWS signing input (protected_b64 "." payload_b64) from a
+ * flattened JWS. */
+static ngx_int_t
+jws_signing_input(ngx_str_t *jws, ngx_str_t *out)
+{
+    u_char  *pb, *pe, *yb, *ye, *p, *end;
+
+    /* jws->data is not NUL-terminated: every scan is bounded by jws->len. */
+    end = jws->data + jws->len;
+    pb = ngx_strnstr(jws->data, "\"protected\":\"", jws->len);
+    yb = ngx_strnstr(jws->data, "\"payload\":\"", jws->len);
+    if (pb == NULL || yb == NULL) {
+        return NGX_ERROR;
+    }
+    pb += sizeof("\"protected\":\"") - 1;
+    yb += sizeof("\"payload\":\"") - 1;
+    pe = ngx_strlchr(pb, end, '"');
+    ye = ngx_strlchr(yb, end, '"');
+    if (pe == NULL || ye == NULL) {
+        return NGX_ERROR;
+    }
+
+    out->len = (pe - pb) + 1 + (ye - yb);
+    out->data = ngx_pnalloc(pool, out->len);
+    if (out->data == NULL) {
+        return NGX_ERROR;
+    }
+    p = ngx_cpymem(out->data, pb, pe - pb);
+    *p++ = '.';
+    ngx_memcpy(p, yb, ye - yb);
+    return NGX_OK;
+}
+
+
+/* Pure ML-DSA verify with an empty context, as RFC 9964 s5 requires. */
+static int
+mldsa_verify(EVP_PKEY *pkey, ngx_str_t *sig, ngx_str_t *msg)
+{
+    EVP_MD_CTX  *mdctx;
+    int          ok;
+
+    mdctx = EVP_MD_CTX_new();
+    if (mdctx == NULL) {
+        return 0;
+    }
+    ok = EVP_DigestVerifyInit(mdctx, NULL, NULL, NULL, pkey) == 1
+         && EVP_DigestVerify(mdctx, sig->data, sig->len,
+                             msg->data, msg->len) == 1;
+    EVP_MD_CTX_free(mdctx);
+    return ok;
+}
+
+
+/* RFC 9964: AKP JWK, Appendix A thumbprint KAT and canonical member order. */
+static void
+test_mldsa65_jwk(EVP_PKEY *pkey)
+{
+    ngx_str_t  jwk, thumb, b64, pub, digest, enc;
+    u_char     md[SHA256_DIGEST_LENGTH], *spki, *p;
+    size_t     plen;
+    int        spki_len;
+
+    ngx_str_null(&jwk);
+
+    CHECK(ngx_http_autocert_jwk_thumbprint(pool, pkey, &thumb) == NGX_OK
+          && streq(&thumb, VEC_MLDSA65_THUMB),
+          "ML-DSA-65 thumbprint matches RFC 9964 Appendix A KAT");
+
+    CHECK(ngx_http_autocert_jwk_public(pool, pkey, &jwk) == NGX_OK,
+          "ML-DSA-65 jwk_public succeeds");
+    if (jwk.data == NULL) {
+        return;
+    }
+
+    plen = sizeof(MLDSA65_JWK_PREFIX) - 1;
+    CHECK(jwk.len == plen + 2603 + 2
+          && ngx_strncmp(jwk.data, MLDSA65_JWK_PREFIX, plen) == 0
+          && jwk.data[jwk.len - 2] == '"' && jwk.data[jwk.len - 1] == '}',
+          "ML-DSA-65 JWK is exactly {alg,kty,pub} in canonical order");
+    CHECK(ngx_strlchr(jwk.data, jwk.data + jwk.len, ' ') == NULL
+          && ngx_strnstr(jwk.data, "priv", jwk.len) == NULL
+          && ngx_strnstr(jwk.data, "crv", jwk.len) == NULL,
+          "ML-DSA-65 JWK has no whitespace, priv or EC members");
+
+    /* pub is the raw key: equal to the SPKI payload OpenSSL encodes. */
+    b64.data = jwk.data + plen;
+    b64.len = jwk.len - plen - 2;
+    spki = NULL;
+    spki_len = i2d_PUBKEY(pkey, &spki);
+    CHECK(ngx_http_autocert_base64url_decode(pool, &b64, &pub) == NGX_OK
+          && pub.len == MLDSA65_PUB_LEN
+          && spki_len == (int) (sizeof(MLDSA65_SPKI_HDR) + MLDSA65_PUB_LEN)
+          && memcmp(spki, MLDSA65_SPKI_HDR, sizeof(MLDSA65_SPKI_HDR)) == 0
+          && memcmp(spki + sizeof(MLDSA65_SPKI_HDR), pub.data,
+                    MLDSA65_PUB_LEN) == 0,
+          "ML-DSA-65 JWK pub is the 1952-byte raw public key");
+    OPENSSL_free(spki);
+
+    /* n4: the same members in another order hash to a different value, so
+     * the KAT pins the canonical order. */
+    digest.len = sizeof(MLDSA65_JWK_REORDERED) - 1 + b64.len + 2;
+    digest.data = ngx_pnalloc(pool, digest.len);
+    if (digest.data != NULL) {
+        p = ngx_cpymem(digest.data, MLDSA65_JWK_REORDERED,
+                       sizeof(MLDSA65_JWK_REORDERED) - 1);
+        p = ngx_cpymem(p, b64.data, b64.len);
+        *p++ = '"';
+        *p = '}';
+        SHA256(digest.data, digest.len, md);
+        digest.data = md;
+        digest.len = sizeof(md);
+        CHECK(ngx_http_autocert_base64url_encode(pool, &digest, &enc) == NGX_OK
+              && !streq(&enc, VEC_MLDSA65_THUMB),
+              "reordered ML-DSA-65 JWK members do not match the KAT");
+    }
+}
+
+
+/* Pure ML-DSA-65 JWS; artifacts go to the cwd for run.sh's CLI verify. */
+static void
+test_mldsa65_jws(EVP_PKEY *pkey)
+{
+    ngx_str_t    prot, payload, jws, prot_raw, pay_raw, sig, tbs, jwk, pub;
+    ngx_str_t    b64;
+    const char  *alg;
+    u_char      *spki;
+    size_t       plen;
+
+    ngx_str_null(&jws);
+    ngx_str_null(&jwk);
+    ngx_str_null(&sig);
+    ngx_str_null(&tbs);
+    ngx_str_null(&pub);
+
+    alg = ngx_http_autocert_jws_alg(pkey);
+    CHECK(alg != NULL && strcmp(alg, "ML-DSA-65") == 0,
+          "jws_alg(ML-DSA-65 key) == \"ML-DSA-65\"");
+
+    prot = S("{\"alg\":\"ML-DSA-65\",\"nonce\":\"abc\","
+             "\"url\":\"https://ca/acct\"}");
+    payload = S("{\"termsOfServiceAgreed\":true}");
+    CHECK(ngx_http_autocert_jws_sign(pool, pkey, &prot, &payload, &jws)
+              == NGX_OK,
+          "ML-DSA-65 jws_sign produces flattened JSON");
+    if (jws.data == NULL) {
+        return;
+    }
+
+    CHECK(json_b64_field(&jws, "protected", &prot_raw) == NGX_OK
+          && prot_raw.len == prot.len
+          && ngx_memcmp(prot_raw.data, prot.data, prot.len) == 0
+          && json_b64_field(&jws, "payload", &pay_raw) == NGX_OK
+          && pay_raw.len == payload.len
+          && ngx_memcmp(pay_raw.data, payload.data, payload.len) == 0,
+          "ML-DSA-65 jws protected/payload decode to input");
+    CHECK(json_b64_field(&jws, "signature", &sig) == NGX_OK
+          && sig.len == MLDSA65_SIG_LEN,
+          "ML-DSA-65 signature is the raw 3309-byte value");
+    CHECK(jws_signing_input(&jws, &tbs) == NGX_OK,
+          "ML-DSA-65 signing input rebuilt");
+    if (sig.len != MLDSA65_SIG_LEN || tbs.data == NULL) {
+        return;
+    }
+
+    CHECK(mldsa_verify(pkey, &sig, &tbs),
+          "ML-DSA-65 JWS verifies (pure, empty context)");
+    sig.data[sig.len / 2] ^= 0x01;
+    CHECK(!mldsa_verify(pkey, &sig, &tbs),
+          "ML-DSA-65 JWS with a flipped byte fails to verify");
+    sig.data[sig.len / 2] ^= 0x01;
+
+    /* The CLI verifier gets SPKI = fixed header || the JWK pub, so it checks
+     * the JWK this module would send, not OpenSSL's own encoding. */
+    CHECK(ngx_http_autocert_jwk_public(pool, pkey, &jwk) == NGX_OK,
+          "ML-DSA-65 JWK for the CLI verify");
+    plen = sizeof(MLDSA65_JWK_PREFIX) - 1;
+    if (jwk.len < plen + 2) {
+        return;
+    }
+    b64.data = jwk.data + plen;
+    b64.len = jwk.len - plen - 2;
+    spki = ngx_pnalloc(pool, sizeof(MLDSA65_SPKI_HDR) + MLDSA65_PUB_LEN);
+    CHECK(spki != NULL
+          && ngx_http_autocert_base64url_decode(pool, &b64, &pub) == NGX_OK
+          && pub.len == MLDSA65_PUB_LEN,
+          "ML-DSA-65 JWK pub decodes for the CLI verify");
+    if (spki == NULL || pub.len != MLDSA65_PUB_LEN) {
+        return;
+    }
+    ngx_memcpy(spki, MLDSA65_SPKI_HDR, sizeof(MLDSA65_SPKI_HDR));
+    ngx_memcpy(spki + sizeof(MLDSA65_SPKI_HDR), pub.data, pub.len);
+
+    CHECK(write_file("mldsa65-jws.spki.der", spki,
+                     sizeof(MLDSA65_SPKI_HDR) + MLDSA65_PUB_LEN)
+          && write_file("mldsa65-jws.tbs", tbs.data, tbs.len)
+          && write_file("mldsa65-jws.sig", sig.data, sig.len),
+          "ML-DSA-65 JWS artifacts written for the CLI verify");
+}
+
+
+/* n2: ML-DSA-44/87 are not admitted anywhere in the JOSE primitives. */
+static void
+test_mldsa_other_sets(const char *pem, const char *name)
+{
+    EVP_PKEY   *pkey, *out;
+    ngx_str_t   s, jwk, thumb, jws, prot, payload, sentinel;
+    char        msg[96];
+
+    s = S(pem);
+    out = NULL;
+    (void) snprintf(msg, sizeof(msg), "key_from_pem rejects %s", name);
+    CHECK(ngx_http_autocert_key_from_pem(&s, &out) == NGX_ERROR
+          && out == NULL, msg);
+
+    pkey = raw_pem_key(pem);
+    (void) snprintf(msg, sizeof(msg), "parse %s control key", name);
+    CHECK(pkey != NULL, msg);
+    if (pkey == NULL) {
+        return;
+    }
+
+    sentinel = S("mldsa sentinel");
+    jwk = sentinel;
+    thumb = sentinel;
+    jws = sentinel;
+    prot = S("{\"alg\":\"ML-DSA-65\"}");
+    payload = S("{}");
+    (void) snprintf(msg, sizeof(msg), "jwk/thumbprint/alg/sign reject %s",
+                    name);
+    CHECK(ngx_http_autocert_jwk_public(pool, pkey, &jwk) == NGX_ERROR
+          && jwk.data == sentinel.data
+          && ngx_http_autocert_jwk_thumbprint(pool, pkey, &thumb) == NGX_ERROR
+          && thumb.data == sentinel.data
+          && ngx_http_autocert_jws_alg(pkey) == NULL
+          && ngx_http_autocert_jws_sign(pool, pkey, &prot, &payload, &jws)
+             == NGX_ERROR
+          && jws.data == sentinel.data,
+          msg);
+    EVP_PKEY_free(pkey);
+}
+
+
+static void
+test_mldsa65(void)
+{
+    EVP_PKEY   *pkey, *raw, *again;
+    ngx_str_t   pem, jwk, thumb, sentinel, out_pem;
+
+    if (OpenSSL_version_num() < 0x30500000L) {
+        (void) fprintf(stderr,
+                       "skip: ML-DSA tests need OpenSSL >= 3.5, have %s\n",
+                       OpenSSL_version(OPENSSL_VERSION));
+        return;
+    }
+
+    pem = S(VEC_MLDSA65_PEM);
+    pkey = NULL;
+    CHECK(ngx_http_autocert_key_from_pem(&pem, &pkey) == NGX_OK
+          && pkey != NULL,
+          "key_from_pem admits the ML-DSA-65 KAT key");
+    if (pkey == NULL) {
+        return;
+    }
+    CHECK(ngx_http_autocert_key_curve_name(pkey) == NULL,
+          "key_curve_name(ML-DSA-65 key) is NULL");
+
+    test_mldsa65_jwk(pkey);
+    test_mldsa65_jws(pkey);
+
+    /* key_to_pem output (OpenSSL's default ML-DSA PKCS#8) loads back to the
+     * same key. */
+    again = NULL;
+    ngx_str_null(&out_pem);
+    CHECK(ngx_http_autocert_key_to_pem(pool, pkey, &out_pem) == NGX_OK
+          && ngx_http_autocert_key_from_pem(&out_pem, &again) == NGX_OK
+          && ngx_http_autocert_jwk_thumbprint(pool, again, &thumb) == NGX_OK
+          && streq(&thumb, VEC_MLDSA65_THUMB),
+          "ML-DSA-65 key_to_pem round-trips through key_from_pem");
+    ngx_http_autocert_cleanse(&out_pem);
+    ngx_http_autocert_key_free(again);
+    ngx_http_autocert_key_free(pkey);
+
+    /* n3: a public key shorter than 1952 bytes is rejected at load and when
+     * building the JWK, and no output is published. */
+    raw = raw_pem_key(VEC_MLDSA65_PEM);
+    CHECK(raw != NULL, "parse ML-DSA-65 key for the short-pub control");
+    ngx_http_autocert_test_short_mldsa_pub = 1;
+    pkey = NULL;
+    CHECK(ngx_http_autocert_key_from_pem(&pem, &pkey) == NGX_ERROR
+          && pkey == NULL,
+          "key_from_pem rejects a truncated ML-DSA-65 pub");
+    sentinel = S("short pub sentinel");
+    jwk = sentinel;
+    thumb = sentinel;
+    CHECK(raw != NULL
+          && ngx_http_autocert_jwk_public(pool, raw, &jwk) == NGX_ERROR
+          && jwk.data == sentinel.data && jwk.len == sentinel.len
+          && ngx_http_autocert_jwk_thumbprint(pool, raw, &thumb) == NGX_ERROR
+          && thumb.data == sentinel.data,
+          "jwk_public/thumbprint reject a truncated ML-DSA-65 pub");
+    ngx_http_autocert_test_short_mldsa_pub = 0;
+    EVP_PKEY_free(raw);
+
+    test_mldsa_other_sets(VEC_MLDSA44_PEM, "ML-DSA-44");
+    test_mldsa_other_sets(VEC_MLDSA87_PEM, "ML-DSA-87");
+}
+
+
 /* Minimal ngx_log stub so the crypto TU links without the full nginx core. */
 volatile ngx_cycle_t  *ngx_cycle;
 
@@ -781,6 +1166,7 @@ main(void)
     test_jws_sign_verify(NGX_HTTP_AUTOCERT_CRYPTO_P256, "ES256");
     test_jws_sign_verify(NGX_HTTP_AUTOCERT_CRYPTO_P384, "ES384");
     test_jws_mdctx_alloc_failure();
+    test_mldsa65();
     test_csr(NGX_HTTP_AUTOCERT_CRYPTO_P256, "le.example.com");
     test_csr(NGX_HTTP_AUTOCERT_CRYPTO_P384, "example.org");
     test_csr(NGX_HTTP_AUTOCERT_CRYPTO_RSA2048, "rsa.example.org");
