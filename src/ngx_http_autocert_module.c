@@ -33,6 +33,7 @@
 #include "ngx_autocert_requests.h"
 #include "ngx_autocert_serve.h"
 #include "ngx_autocert_driver.h"
+#include "ngx_autocert_order.h" /* ngx_autocert_order_mtc_ca_check */
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_account.h" /* ngx_autocert_account_json_safe */
 #include "ngx_autocert_tls_caps.h"
@@ -97,6 +98,8 @@ static char *ngx_http_autocert_uint_slot(ngx_conf_t *cf, ngx_command_t *cmd,
 static char *ngx_http_autocert_challenge(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_http_autocert_pqc_mtc_ca(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_resolver(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
@@ -225,6 +228,10 @@ static ngx_command_t ngx_http_autocert_commands[] = {
 
     { ngx_string( "autocert_pqc_profile" ),
       NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE3, ngx_http_autocert_pqc_profile,
+      NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
+
+    { ngx_string( "autocert_pqc_mtc_ca" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_1MORE, ngx_http_autocert_pqc_mtc_ca,
       NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
 
     /* M4b: outbound ACME client transport knobs (http{}-global). */
@@ -650,6 +657,30 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
                            "autocert_pqc_profile must differ from "
                            "autocert_profile");
         return NGX_CONF_ERROR;
+    }
+
+    /*
+     * The MTC CA anchor verifies the proof of a PQ Merkle Tree Certificate,
+     * so it means nothing without a PQ order profile. Check the file now so
+     * a bad anchor fails the load instead of every renewal.
+     */
+    if (amcf->pqc_mtc_ca.len != 0) {
+        if (amcf->pqc_profile.len == 0) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "autocert_pqc_mtc_ca requires "
+                               "autocert_pqc_profile");
+            return NGX_CONF_ERROR;
+        }
+
+        if (ngx_conf_full_name(cf->cycle, &amcf->pqc_mtc_ca, 1) != NGX_OK) {
+            return NGX_CONF_ERROR;
+        }
+
+        if (ngx_autocert_order_mtc_ca_check(cf->log, &amcf->pqc_mtc_ca)
+            != NGX_OK)
+        {
+            return NGX_CONF_ERROR;
+        }
     }
 
     if (amcf->key_types == NGX_CONF_UNSET_PTR) {
@@ -1093,6 +1124,52 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     amcf->pqc_directory = value[1];
     amcf->pqc_profile = value[2];
+    return NGX_CONF_OK;
+}
+
+
+/*
+ * autocert_pqc_mtc_ca <file>: PEM MTC CA anchors for the standalone proof of
+ * a PQ Merkle Tree Certificate. landmarks= and subtrees= are reserved for
+ * landmark-relative proofs; init_main_conf checks the file itself.
+ */
+static char *
+ngx_http_autocert_pqc_mtc_ca(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_autocert_main_conf_t  *amcf = conf;
+    ngx_str_t                    *value = cf->args->elts;
+    ngx_uint_t                    i;
+
+    (void) cmd;
+
+    if (amcf->pqc_mtc_ca.data != NULL) {
+        return "is duplicate";
+    }
+
+    if (value[1].len == 0) {
+        return "requires a nonempty file name";
+    }
+
+    for (i = 2; i < cf->args->nelts; i++) {
+        if ((value[i].len >= sizeof("landmarks=") - 1
+             && ngx_strncmp(value[i].data, "landmarks=",
+                            sizeof("landmarks=") - 1) == 0)
+            || (value[i].len >= sizeof("subtrees=") - 1
+                && ngx_strncmp(value[i].data, "subtrees=",
+                               sizeof("subtrees=") - 1) == 0))
+        {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "\"%V\" is reserved for landmark-relative MTC "
+                               "proofs, not supported yet", &value[i]);
+            return NGX_CONF_ERROR;
+        }
+
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "invalid parameter \"%V\"", &value[i]);
+        return NGX_CONF_ERROR;
+    }
+
+    amcf->pqc_mtc_ca = value[1];
     return NGX_CONF_OK;
 }
 
@@ -2007,6 +2084,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
             && entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO)
         {
             entries[n].pqc_profile = amcf->pqc_profile;
+            entries[n].pqc_mtc_ca = amcf->pqc_mtc_ca;
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                           "autocert: pqc CA group %ui mode=auto "
                           "acme=pq-order-configured", n + 1);

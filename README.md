@@ -255,6 +255,7 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert_pqc auto\|off\|require` | http, server | `auto` | Draft policy. |
 | `autocert_pqc_prefer_hybrid on\|off` | http, server | `off` | TLS opt-in. |
 | `autocert_pqc_profile <url> <profile> ML-DSA-65` | http | (none) | Lab only. |
+| `autocert_pqc_mtc_ca <file>` | http | (none) | Lab only. MTC CA anchors that verify a PQ Merkle Tree Certificate proof. Requires `autocert_pqc_profile`. Built with the MTC API, the module needs the same libcrypto at run time. |
 | `autocert_resolver <addr> [addr…]` | http | falls back to core `resolver` | DNS resolver(s) used to reach the CA host. Same `address[:port] valid= ipv6=` syntax as core `resolver`. |
 | `autocert_resolver_timeout <time>` | http | `30s` | Timeout for that DNS resolution. Must be `<= 3600s` — rejected at config load rather than silently capped at runtime. |
 | `autocert_dns_hook_add <path>` | http | (none) | Absolute path to the executable that **publishes** the dns-01 TXT record. Required when challenge is `dns-01`. |
@@ -332,11 +333,42 @@ are read, the order skips alternates and keeps the standalone certificate.
 Between polls the order releases
 the shared slot, so classical renewals keep running. The draft never
 stores or installs a passing certificate; it is discarded when the order
-ends, and keeping it for publication is a later step. For a Merkle Tree
-Certificate, a TLS library that can verify MTC proofs fails the order,
-because no MTC CA anchor can be configured yet. A library that cannot verify
-them accepts the certificate after the other checks and logs a warning to
-upgrade it. It has no built-in public CA mapping.
+ends, and keeping it for publication is a later step. It has no built-in
+public CA mapping.
+
+A Merkle Tree Certificate (MTC) is checked against the MTC CA anchors in
+`autocert_pqc_mtc_ca <file>;`. The file holds one or more PEM `CERTIFICATE`
+blocks, each an MTC CA certificate that carries the critical MTC CA
+extension, under its experimental OID `1.3.6.1.4.1.44363.47.4` or its id-pe OID
+`1.3.6.1.5.5.7.1.38`. `nginx -t` rejects the directive without `autocert_pqc_profile`, and
+rejects a file that is unreadable, holds no certificate, holds a malformed
+block or holds a block that is not an MTC CA certificate. The worker re-reads
+the file for every PQ order, so the nginx worker user must be able to read it.
+When the TLS library can verify standalone MTC proofs (the experimental
+OpenSSL MTC branch with `OSSL_PROOF_verify`), `nginx -t` also loads every CA
+as a trusted MTC CA, and an MTC certificate is accepted only when its proof
+verifies against one of them. A verified proof replaces the
+`autocert_ca_issuance_certificate` chain check, because an MTC is not signed
+by an issuing certificate. Without `autocert_pqc_mtc_ca`, or with a proof that
+does not verify, that library fails the order. A library with the MTC CA
+trust API but without the proof API cannot verify the proof either, so it
+fails the order too. A library without MTC support, such as OpenSSL 4.1.1,
+accepts the certificate after the other checks and logs a warning to upgrade
+it; a configured
+`autocert_ca_issuance_certificate` still rejects it, because an MTC has no
+issuing chain. The parameters `landmarks=` and `subtrees=` are reserved for
+landmark-relative proofs and fail the configuration. BoringSSL verifies MTCs
+inside `X509_verify_cert` but exports no proof API, and this module does not
+support BoringSSL, so it cannot verify MTC proofs there.
+
+A module built against headers that provide the MTC and proof API
+(`<openssl/mtc.h>` and `<openssl/proof.h>`) calls those functions directly, so
+it must run with the libcrypto it was built against, the same one as the nginx
+binary. Loading such a dynamic module with a libcrypto that lacks them fails at
+load time with an unresolved symbol; it does not fall back to the unverified
+path. A module built against headers without the proof API never calls it: it
+fails the order when the library has the MTC CA trust API, and otherwise takes
+the unverified path above.
 
 `require` fails `nginx -t` for managed servers because this draft cannot enforce
 strict PQC on HTTPS and ACME. It never allows an autocert-managed fallback to
