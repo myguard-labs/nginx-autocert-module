@@ -255,7 +255,7 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert_pqc auto\|off\|require` | http, server | `auto` | Draft policy. |
 | `autocert_pqc_prefer_hybrid on\|off` | http, server | `off` | TLS opt-in. |
 | `autocert_pqc_profile <url> <profile> ML-DSA-65` | http | (none) | Lab only. |
-| `autocert_pqc_mtc_ca <file>` | http | (none) | Lab only. MTC CA anchors that verify a PQ Merkle Tree Certificate proof. Requires `autocert_pqc_profile`. Built with the MTC API, the module needs the same libcrypto at run time. |
+| `autocert_pqc_mtc_ca <file> [landmarks=<file> subtrees=<file>]` | http | (none) | Lab only. MTC CA anchors and optional landmark trust for a PQ Merkle Tree Certificate proof. Requires `autocert_pqc_profile`. Built with the MTC API, the module needs the same libcrypto at run time. |
 | `autocert_resolver <addr> [addr…]` | http | falls back to core `resolver` | DNS resolver(s) used to reach the CA host. Same `address[:port] valid= ipv6=` syntax as core `resolver`. |
 | `autocert_resolver_timeout <time>` | http | `30s` | Timeout for that DNS resolution. Must be `<= 3600s` — rejected at config load rather than silently capped at runtime. |
 | `autocert_dns_hook_add <path>` | http | (none) | Absolute path to the executable that **publishes** the dns-01 TXT record. Required when challenge is `dns-01`. |
@@ -345,7 +345,7 @@ rejects a file that is unreadable, is not a regular file, holds no certificate,
 holds a malformed block or holds a block that is not an MTC CA certificate.
 The module recognizes the draft proof signature algorithm OID
 `1.3.6.1.5.5.7.6.67` and the experimental OID `1.3.6.1.4.1.44363.47.0`.
-When the TLS library can verify standalone MTC proofs (the experimental
+When the TLS library can verify MTC proofs (the experimental
 OpenSSL MTC branch with `OSSL_PROOF_verify`), `nginx -t` also loads every CA
 as a trusted MTC CA, and an MTC certificate is accepted only when its proof
 verifies against one of them. For each such verification, the worker re-reads
@@ -359,10 +359,33 @@ fails the order too. A library without MTC support, such as OpenSSL 4.1.1,
 accepts the certificate after the other checks and logs a warning to upgrade
 it; a configured
 `autocert_ca_issuance_certificate` still rejects it, because an MTC has no
-issuing chain. The parameters `landmarks=` and `subtrees=` are reserved for
-landmark-relative proofs and fail the configuration. BoringSSL verifies MTCs
+issuing chain. BoringSSL verifies MTCs
 inside `X509_verify_cert` but exports no proof API, and this module does not
 support BoringSSL, so it cannot verify MTC proofs there.
+
+Landmark-relative proofs require vetted landmark and subtree files for one
+MTC CA and issuance log. Set both options on the same directive.
+
+```nginx
+autocert_pqc_mtc_ca mtc-ca.pem landmarks=mtc-landmarks.txt subtrees=mtc-subtrees.txt;
+```
+
+- `landmarks=` takes the OpenSSL PLANTS landmark description. The first
+  line is the latest landmark number. The following lines hold a tree
+  size and Unix expiry time, newest first, separated by a space. The
+  older tree size bounds each landmark's interval. OpenSSL applies the
+  current time when it loads the active window.
+- `subtrees=` takes one row per trusted subtree with five space-separated
+  fields in order. Supply the CA's relative dotted OID, log number, inclusive
+  start index, exclusive end index, and standard padded Base64 hash. Every row
+  must name the same CA and log, and its range must be a subtree of the active
+  landmark window. The CA must be present in the PEM anchor file.
+
+Use newline-terminated text files smaller than 1 MiB. Relative paths resolve
+from the nginx configuration directory. `nginx -t` checks the pair and
+requires the OpenSSL MTC proof and landmark trust APIs. The worker re-reads both
+files for each MTC verification, so its user needs read access. When updating
+the files, keep the subtree rows within the active landmark window.
 
 A module built against headers that provide the MTC and proof API
 (`<openssl/mtc.h>` and `<openssl/proof.h>`) calls those functions directly, so

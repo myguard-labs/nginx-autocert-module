@@ -3077,15 +3077,15 @@ ngx_autocert_order_mtc_policy(void)
 
 
 /*
- * Open the MTC CA anchor once and test that descriptor, so the regular-file
+ * Open an MTC trust file once and test that descriptor, so the regular-file
  * test and the later read see the same file, never a path that was swapped
  * after the test. O_NONBLOCK keeps a FIFO without a writer from stalling the
  * open, and O_NOCTTY keeps a terminal from becoming the controlling one.
  * NGX_INVALID_FILE is logged at level.
  */
 static ngx_fd_t
-ngx_autocert_order_mtc_ca_open(ngx_log_t *log, ngx_uint_t level,
-    ngx_str_t *path, ngx_file_info_t *fi)
+ngx_autocert_order_mtc_open(ngx_log_t *log, ngx_uint_t level,
+    const char *kind, ngx_str_t *path, ngx_file_info_t *fi)
 {
     ngx_fd_t  fd;
 
@@ -3097,20 +3097,20 @@ ngx_autocert_order_mtc_ca_open(ngx_log_t *log, ngx_uint_t level,
 #endif
     if (fd == NGX_INVALID_FILE) {
         ngx_log_error(level, log, ngx_errno,
-                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
+                      "autocert: cannot read the MTC %s \"%V\"", kind, path);
         return NGX_INVALID_FILE;
     }
 
     if (ngx_fd_info(fd, fi) == NGX_FILE_ERROR) {
         ngx_log_error(level, log, ngx_errno,
-                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
+                      "autocert: cannot read the MTC %s \"%V\"", kind, path);
         goto failed;
     }
 
     if (!ngx_is_file(fi)) {
         ngx_log_error(level, log, 0,
-                      "autocert: MTC CA anchor \"%V\" is not a regular file",
-                      path);
+                      "autocert: MTC %s \"%V\" is not a regular file",
+                      kind, path);
         goto failed;
     }
 
@@ -3124,15 +3124,12 @@ failed:
 
 
 /*
- * Read the whole MTC CA anchor into memory, so a read error fails here
- * instead of looking like the end of the file to the PEM reader, and the
- * shape check and the trust loader parse the same bytes. The read is bounded
- * by the size of the opened file: one spare byte detects a file that grew
- * meanwhile. The caller frees pem->data with ngx_free().
+ * Keep read failures separate from parser EOF. One spare byte detects growth
+ * past the size of the opened file. The caller frees contents->data.
  */
 static ngx_int_t
-ngx_autocert_order_mtc_ca_read(ngx_log_t *log, ngx_uint_t level,
-    ngx_str_t *path, ngx_str_t *pem)
+ngx_autocert_order_mtc_read(ngx_log_t *log, ngx_uint_t level, const char *kind,
+    ngx_str_t *path, off_t limit, ngx_str_t *contents)
 {
     off_t             size;
     size_t            len;
@@ -3142,7 +3139,7 @@ ngx_autocert_order_mtc_ca_read(ngx_log_t *log, ngx_uint_t level,
     ngx_int_t         rc;
     ngx_file_info_t   fi;
 
-    fd = ngx_autocert_order_mtc_ca_open(log, level, path, &fi);
+    fd = ngx_autocert_order_mtc_open(log, level, kind, path, &fi);
     if (fd == NGX_INVALID_FILE) {
         return NGX_ERROR;
     }
@@ -3150,11 +3147,10 @@ ngx_autocert_order_mtc_ca_read(ngx_log_t *log, ngx_uint_t level,
     rc = NGX_ERROR;
     buf = NULL;
 
-    /* The PEM parsers take an int length. */
     size = ngx_file_size(&fi);
-    if (size < 0 || size >= (off_t) NGX_MAX_INT32_VALUE) {
+    if (size < 0 || size >= limit) {
         ngx_log_error(level, log, 0,
-                      "autocert: MTC CA anchor \"%V\" is too large", path);
+                      "autocert: MTC %s \"%V\" is too large", kind, path);
         goto done;
     }
 
@@ -3168,8 +3164,8 @@ ngx_autocert_order_mtc_ca_read(ngx_log_t *log, ngx_uint_t level,
 
         if (n == -1) {
             ngx_log_error(level, log, ngx_errno,
-                          "autocert: cannot read the MTC CA anchor \"%V\"",
-                          path);
+                          "autocert: cannot read the MTC %s \"%V\"",
+                          kind, path);
             goto done;
         }
 
@@ -3179,14 +3175,14 @@ ngx_autocert_order_mtc_ca_read(ngx_log_t *log, ngx_uint_t level,
 
         if ((size_t) n > (size_t) size - len) {
             ngx_log_error(level, log, 0,
-                          "autocert: MTC CA anchor \"%V\" grew while it was "
-                          "read", path);
+                          "autocert: MTC %s \"%V\" grew while it was read",
+                          kind, path);
             goto done;
         }
     }
 
-    pem->data = buf;
-    pem->len = len;
+    contents->data = buf;
+    contents->len = len;
     buf = NULL;
     rc = NGX_OK;
 
@@ -3313,7 +3309,7 @@ ngx_autocert_order_mtc_trust_free(X509_STORE *store,
 
 
 /*
- * Load every MTC CA of an anchor read by ngx_autocert_order_mtc_ca_read()
+ * Load every MTC CA of an anchor read by ngx_autocert_order_mtc_read()
  * into a fresh store. The caller frees the returned store and *cas with
  * ngx_autocert_order_mtc_trust_free().
  */
@@ -3374,21 +3370,216 @@ failed:
 }
 
 
+/* The subtree file names the CA by the suffix of its enterprise OID. */
+static OSSL_MTC_CA *
+ngx_autocert_order_mtc_landmark_ca(STACK_OF(OSSL_MTC_CA) *cas, ngx_str_t *id)
+{
+    static const char    prefix[] = "1.3.6.1.4.1.";
+    static const u_char  prefix_der[] = { 0x2b, 6, 1, 4, 1 };
+    int                  i;
+    u_char               oid[512];
+    OSSL_MTC_CA         *ca;
+    ASN1_OBJECT         *obj;
+    const u_char        *der, *ca_id;
+    size_t               len, ca_id_len;
+
+    if (id->len > sizeof(oid) - sizeof(prefix)) {
+        return NULL;
+    }
+
+    (void) ngx_snprintf(oid, sizeof(oid), "%s%V%Z", prefix, id);
+    obj = OBJ_txt2obj((char *) oid, 1);
+    if (obj == NULL) {
+        return NULL;
+    }
+
+    der = OBJ_get0_data(obj);
+    len = OBJ_length(obj);
+    ca = NULL;
+
+    if (len > sizeof(prefix_der)
+        && ngx_memcmp(der, prefix_der, sizeof(prefix_der)) == 0)
+    {
+        der += sizeof(prefix_der);
+        len -= sizeof(prefix_der);
+
+        for (i = 0; i < sk_OSSL_MTC_CA_num(cas); i++) {
+            ca = sk_OSSL_MTC_CA_value(cas, i);
+            if (OSSL_MTC_CA_get0_id(ca, &ca_id, &ca_id_len) == 1
+                && ca_id_len == len
+                && ngx_memcmp(ca_id, der, len) == 0)
+            {
+                break;
+            }
+            ca = NULL;
+        }
+    }
+
+    ASN1_OBJECT_free(obj);
+    return ca;
+}
+
+
+/* Bound the synchronous reads of operator-supplied landmark trust. */
+#define NGX_AUTOCERT_MTC_TRUST_FILE_LIMIT  (1024 * 1024)
+
+static ngx_int_t
+ngx_autocert_order_mtc_load_landmarks(ngx_log_t *log, ngx_uint_t level,
+    ngx_str_t *landmarks, ngx_str_t *subtrees, STACK_OF(OSSL_MTC_CA) *cas)
+{
+    BIO          *bio;
+    off_t         number, log_number, start, end;
+    u_char       *p, *last, *line, *field;
+    u_char        decoded[ngx_base64_decoded_length(
+                              ngx_base64_encoded_length(EVP_MAX_MD_SIZE))];
+    u_char        encoded[ngx_base64_encoded_length(EVP_MAX_MD_SIZE)];
+    ngx_int_t     rc;
+    ngx_str_t     window, rows, ca_id, values[5], hash, base64;
+    ngx_uint_t    i;
+    OSSL_MTC_CA  *ca;
+
+    if (ngx_autocert_order_mtc_read(log, level, "landmark file", landmarks,
+                                   NGX_AUTOCERT_MTC_TRUST_FILE_LIMIT, &window)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    rc = NGX_ERROR;
+    bio = NULL;
+    rows.data = NULL;
+
+    if (ngx_autocert_order_mtc_read(log, level, "subtree file", subtrees,
+                                   NGX_AUTOCERT_MTC_TRUST_FILE_LIMIT, &rows)
+        != NGX_OK)
+    {
+        goto done;
+    }
+
+    p = rows.data;
+    last = p + rows.len;
+    if (p == last || ngx_strlchr(p, last, '\0') != NULL) {
+        goto invalid_subtree;
+    }
+
+    ca = NULL;
+    log_number = 0;
+    ngx_str_null(&ca_id);
+
+    while (p < last) {
+        line = ngx_strlchr(p, last, '\n');
+        if (line == NULL) {
+            goto invalid_subtree;
+        }
+
+        for (i = 0; i < 4; i++) {
+            field = ngx_strlchr(p, line, ' ');
+            if (field == NULL || field == p) {
+                goto invalid_subtree;
+            }
+            values[i].data = p;
+            values[i].len = field - p;
+            p = field + 1;
+        }
+        values[4].data = p;
+        values[4].len = line - p;
+        p = line + 1;
+
+        number = ngx_atoof(values[1].data, values[1].len);
+        start = ngx_atoof(values[2].data, values[2].len);
+        end = ngx_atoof(values[3].data, values[3].len);
+        if (number <= 0 || number > UINT16_MAX || start < 0 || end <= start
+            || (uint64_t) end >= (UINT64_C(1) << 48)
+            || values[4].len == 0 || values[4].len > sizeof(encoded))
+        {
+            goto invalid_subtree;
+        }
+
+        hash.data = decoded;
+        base64.data = encoded;
+        if (ngx_decode_base64(&hash, &values[4]) != NGX_OK
+            || hash.len > EVP_MAX_MD_SIZE)
+        {
+            goto invalid_subtree;
+        }
+        ngx_encode_base64(&base64, &hash);
+        if (base64.len != values[4].len
+            || ngx_memcmp(base64.data, values[4].data, base64.len) != 0)
+        {
+            goto invalid_subtree;
+        }
+
+        if (ca == NULL) {
+            ca_id = values[0];
+            log_number = number;
+            ca = ngx_autocert_order_mtc_landmark_ca(cas, &ca_id);
+            if (ca == NULL) {
+                goto invalid_subtree;
+            }
+
+            bio = BIO_new_mem_buf(window.data, (int) window.len);
+            if (bio == NULL
+                || ngx_strlchr(window.data, window.data + window.len, '\0')
+                   != NULL
+                || OSSL_MTC_CA_load_landmarks(ca, (uint64_t) log_number, bio,
+                                              (int64_t) ngx_time()) != 1)
+            {
+                ngx_log_error(level, log, 0,
+                              "autocert: invalid MTC landmark file \"%V\"",
+                              landmarks);
+                goto done;
+            }
+
+        } else if (number != log_number || values[0].len != ca_id.len
+                   || ngx_memcmp(values[0].data, ca_id.data, ca_id.len) != 0)
+        {
+            goto invalid_subtree;
+        }
+
+        if (OSSL_MTC_CA_add_subtree_hash(ca, (uint64_t) number,
+                                        (uint64_t) start, (uint64_t) end,
+                                        hash.data, hash.len) != 1)
+        {
+            goto invalid_subtree;
+        }
+    }
+
+    rc = NGX_OK;
+    goto done;
+
+invalid_subtree:
+
+    ngx_log_error(level, log, 0, "autocert: invalid MTC subtree file \"%V\"",
+                  subtrees);
+
+done:
+
+    BIO_free(bio);
+    ngx_free(rows.data);
+    ngx_free(window.data);
+    ERR_clear_error();
+    return rc;
+}
+
+
 /*
  * Read the anchor once, check its shape and load its CAs from those same
- * bytes, the checks nginx -t applies, so a replaced anchor cannot pass here
- * with bytes that nginx -t would reject.
+ * bytes. Apply the same landmark checks at startup and when verifying.
  */
 static X509_STORE *
 ngx_autocert_order_mtc_load(ngx_log_t *log, ngx_uint_t level,
-    ngx_str_t *path, STACK_OF(OSSL_MTC_CA) **cas)
+    ngx_str_t *path, ngx_str_t *landmarks, ngx_str_t *subtrees,
+    STACK_OF(OSSL_MTC_CA) **cas)
 {
     ngx_str_t    pem;
     X509_STORE  *store;
 
     *cas = NULL;
 
-    if (ngx_autocert_order_mtc_ca_read(log, level, path, &pem) != NGX_OK) {
+    /* BIO_new_mem_buf() takes an int length. */
+    if (ngx_autocert_order_mtc_read(log, level, "CA anchor", path,
+                                   NGX_MAX_INT32_VALUE, &pem) != NGX_OK)
+    {
         return NULL;
     }
 
@@ -3398,12 +3589,22 @@ ngx_autocert_order_mtc_load(ngx_log_t *log, ngx_uint_t level,
     }
 
     ngx_free(pem.data);
+
+    if (store != NULL && landmarks->len != 0
+        && ngx_autocert_order_mtc_load_landmarks(log, level, landmarks,
+                                                subtrees, *cas) != NGX_OK)
+    {
+        ngx_autocert_order_mtc_trust_free(store, *cas);
+        *cas = NULL;
+        return NULL;
+    }
+
     return store;
 }
 
 
 /*
- * Verify a standalone MTC proof against the configured MTC CA anchors. A
+ * Verify an MTC proof against the configured CA and landmark trust. A
  * verified proof replaces the X.509 issuance-chain check: the certificate is
  * its own path, proved to the CA rather than signed by a certificate.
  */
@@ -3424,7 +3625,9 @@ ngx_autocert_order_verify_mtc(ngx_autocert_order_t *order, X509 *leaf)
     output = NULL;
 
     store = ngx_autocert_order_mtc_load(order->log, NGX_LOG_ERR,
-                                        &order->pqc_mtc_ca, &cas);
+                                        &order->pqc_mtc_ca,
+                                        &order->pqc_mtc_landmarks,
+                                        &order->pqc_mtc_subtrees, &cas);
     if (store == NULL) {
         return NGX_ERROR;
     }
@@ -3472,37 +3675,49 @@ done:
 
 
 ngx_int_t
-ngx_autocert_order_mtc_ca_check(ngx_log_t *log, ngx_str_t *path)
+ngx_autocert_order_mtc_ca_check(ngx_log_t *log, ngx_str_t *path,
+    ngx_str_t *landmarks, ngx_str_t *subtrees)
 {
     ngx_int_t               rc;
     ngx_str_t               pem;
 #if (NGX_AUTOCERT_TLS_HAVE_PROOF)
     X509_STORE             *store;
     STACK_OF(OSSL_MTC_CA)  *cas;
+    ngx_autocert_tls_caps_t  caps;
+
+    ngx_autocert_tls_probe(NULL, NULL, &caps);
+    if (ngx_autocert_tls_mtc_policy(caps.available_apis)
+        == NGX_AUTOCERT_TLS_MTC_VERIFY
+        && (landmarks->len == 0
+            || (caps.available_apis & NGX_AUTOCERT_TLS_MTC_LANDMARKS)))
+    {
+        store = ngx_autocert_order_mtc_load(log, NGX_LOG_EMERG, path,
+                                             landmarks, subtrees, &cas);
+        if (store == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_autocert_order_mtc_trust_free(store, cas);
+        return NGX_OK;
+    }
+#else
+    (void) subtrees;
 #endif
 
-    if (ngx_autocert_order_mtc_ca_read(log, NGX_LOG_EMERG, path, &pem)
-        != NGX_OK)
+    if (landmarks->len != 0) {
+        ngx_log_error(NGX_LOG_EMERG, log, 0,
+                      "autocert: landmark-relative MTC proofs require a TLS "
+                      "library with the MTC proof and landmark trust APIs");
+        return NGX_ERROR;
+    }
+
+    if (ngx_autocert_order_mtc_read(log, NGX_LOG_EMERG, "CA anchor", path,
+                                   NGX_MAX_INT32_VALUE, &pem) != NGX_OK)
     {
         return NGX_ERROR;
     }
 
     rc = ngx_autocert_order_mtc_ca_shape(log, NGX_LOG_EMERG, path, &pem);
-
-#if (NGX_AUTOCERT_TLS_HAVE_PROOF)
-    if (rc == NGX_OK
-        && ngx_autocert_order_mtc_policy() == NGX_AUTOCERT_TLS_MTC_VERIFY)
-    {
-        store = ngx_autocert_order_mtc_trust(log, NGX_LOG_EMERG, path, &pem,
-                                             &cas);
-        if (store == NULL) {
-            rc = NGX_ERROR;
-
-        } else {
-            ngx_autocert_order_mtc_trust_free(store, cas);
-        }
-    }
-#endif
 
     ngx_free(pem.data);
     return rc;

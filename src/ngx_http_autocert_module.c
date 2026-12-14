@@ -672,11 +672,19 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
             return NGX_CONF_ERROR;
         }
 
-        if (ngx_conf_full_name(cf->cycle, &amcf->pqc_mtc_ca, 1) != NGX_OK) {
+        if (ngx_conf_full_name(cf->cycle, &amcf->pqc_mtc_ca, 1) != NGX_OK
+            || (amcf->pqc_mtc_landmarks.len != 0
+                && (ngx_conf_full_name(cf->cycle, &amcf->pqc_mtc_landmarks, 1)
+                    != NGX_OK
+                    || ngx_conf_full_name(cf->cycle, &amcf->pqc_mtc_subtrees, 1)
+                       != NGX_OK)))
+        {
             return NGX_CONF_ERROR;
         }
 
-        if (ngx_autocert_order_mtc_ca_check(cf->log, &amcf->pqc_mtc_ca)
+        if (ngx_autocert_order_mtc_ca_check(cf->log, &amcf->pqc_mtc_ca,
+                                           &amcf->pqc_mtc_landmarks,
+                                           &amcf->pqc_mtc_subtrees)
             != NGX_OK)
         {
             return NGX_CONF_ERROR;
@@ -1129,15 +1137,16 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 
 /*
- * autocert_pqc_mtc_ca <file>: PEM MTC CA anchors for the standalone proof of
- * a PQ Merkle Tree Certificate. landmarks= and subtrees= are reserved for
- * landmark-relative proofs; init_main_conf checks the file itself.
+ * autocert_pqc_mtc_ca <file> [landmarks=<file> subtrees=<file>]:
+ * MTC CA anchors and optional landmark trust for a PQ Merkle Tree Certificate.
  */
 static char *
 ngx_http_autocert_pqc_mtc_ca(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_autocert_main_conf_t  *amcf = conf;
     ngx_str_t                    *value = cf->args->elts;
+    ngx_str_t                    *path;
+    size_t                        prefix;
     ngx_uint_t                    i;
 
     (void) cmd;
@@ -1151,22 +1160,39 @@ ngx_http_autocert_pqc_mtc_ca(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     for (i = 2; i < cf->args->nelts; i++) {
-        if ((value[i].len >= sizeof("landmarks=") - 1
-             && ngx_strncmp(value[i].data, "landmarks=",
-                            sizeof("landmarks=") - 1) == 0)
-            || (value[i].len >= sizeof("subtrees=") - 1
-                && ngx_strncmp(value[i].data, "subtrees=",
-                               sizeof("subtrees=") - 1) == 0))
+        if (ngx_strncmp(value[i].data, "landmarks=",
+                        sizeof("landmarks=") - 1) == 0)
         {
+            path = &amcf->pqc_mtc_landmarks;
+            prefix = sizeof("landmarks=") - 1;
+
+        } else if (ngx_strncmp(value[i].data, "subtrees=",
+                               sizeof("subtrees=") - 1) == 0)
+        {
+            path = &amcf->pqc_mtc_subtrees;
+            prefix = sizeof("subtrees=") - 1;
+
+        } else {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "\"%V\" is reserved for landmark-relative MTC "
-                               "proofs, not supported yet", &value[i]);
+                               "invalid parameter \"%V\"", &value[i]);
             return NGX_CONF_ERROR;
         }
 
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                           "invalid parameter \"%V\"", &value[i]);
-        return NGX_CONF_ERROR;
+        if (path->data != NULL || value[i].len == prefix) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "duplicate or empty parameter \"%V\"",
+                               &value[i]);
+            return NGX_CONF_ERROR;
+        }
+
+        path->data = value[i].data + prefix;
+        path->len = value[i].len - prefix;
+    }
+
+    if ((amcf->pqc_mtc_landmarks.len == 0)
+        != (amcf->pqc_mtc_subtrees.len == 0))
+    {
+        return "requires landmarks= and subtrees= together";
     }
 
     amcf->pqc_mtc_ca = value[1];
@@ -2085,6 +2111,8 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         {
             entries[n].pqc_profile = amcf->pqc_profile;
             entries[n].pqc_mtc_ca = amcf->pqc_mtc_ca;
+            entries[n].pqc_mtc_landmarks = amcf->pqc_mtc_landmarks;
+            entries[n].pqc_mtc_subtrees = amcf->pqc_mtc_subtrees;
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                           "autocert: pqc CA group %ui mode=auto "
                           "acme=pq-order-configured", n + 1);
