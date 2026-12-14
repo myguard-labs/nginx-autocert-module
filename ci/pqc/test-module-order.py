@@ -1682,6 +1682,7 @@ RECOVERY = (
     "recovery-bad-nonce-invalid",
     "recovery-deactivated",
     "recovery-bad-alg",
+    "recovery-current-bad-alg",
     "recovery-bad-alg-ec",
     "recovery-next-rejected",
     "recovery-bad-nonce",
@@ -2061,6 +2062,7 @@ class RecoveryHandler(MldsaHandler):
             assert data == {"onlyReturnExisting": True}, (
                 "plain newAccount sent while account.key.next exists"
             )
+            assert data["onlyReturnExisting"] is True
         else:
             assert ca.scenario in {
                 "recovery-rename-crash",
@@ -2071,6 +2073,7 @@ class RecoveryHandler(MldsaHandler):
             if ca.scenario == "recovery-register-contact":
                 expected["contact"] = ["mailto:fixture@example.test"]
             assert data == expected, "newAccount did not send the configured payload"
+            assert data["termsOfServiceAgreed"] is True
             assert key == ca.active_key, "restart used a different account key"
 
         if ca.scenario in RECOVERY_NONCE_ERRORS:
@@ -2123,7 +2126,7 @@ class RecoveryHandler(MldsaHandler):
             ca.account = self.account_key
             self.reply(
                 200,
-                {"x": 1, "statux": "valid", "status": "valid"},
+                {"x": 1, "statux": "invalid", "status": "valid"},
                 location="/account-id",
             )
         elif ca.scenario == "recovery-status-nonstring":
@@ -2193,7 +2196,7 @@ class RecoveryHandler(MldsaHandler):
             ca.pending.write_bytes(ca.changed_pending)
             ca.account = self.account_key
             self.reply(200, {"status": "valid"}, location="/account-id")
-        elif (
+        elif (ca.scenario == "recovery-current-bad-alg" and ca.keys[key] == "old") or (
             ca.scenario in {"recovery-bad-alg", "recovery-bad-alg-ec"}
             and ca.keys[key] == "next"
         ):
@@ -2514,11 +2517,21 @@ def run_recovery_case(nginx, root, cert, tls_key, scenario):
         ca = cleanup.enter_context(
             running_ca(path, scenario, cert, tls_key, (NAME,), factory=RecoveryCA)
         )
-        key = plant_account_key(path, ca, "ES256" if quiet else "ES384")
+        key = plant_account_key(
+            path,
+            ca,
+            "ML-DSA-65"
+            if scenario == "recovery-current-bad-alg"
+            else "ES256"
+            if quiet
+            else "ES384",
+        )
         pending = plant_account_key(
             path,
             ca,
-            "ES384" if scenario == "recovery-bad-alg-ec" else "ML-DSA-65",
+            "ES384"
+            if scenario in {"recovery-bad-alg-ec", "recovery-current-bad-alg"}
+            else "ML-DSA-65",
             "account.key.next",
         )
         pending_inode = pending.stat().st_ino
@@ -2667,6 +2680,7 @@ daemon off;
 master_process off;
 env RECOVERY_CONNECT_TRIGGER;
 env RECOVERY_STAT_TRIGGER;
+env AUTOCERT_TEST_BOOTSTRAP_COMPLETED;
 pid {path}/nginx.pid;
 error_log {log} {log_level};
 events {{ worker_connections 64; }}
@@ -2692,6 +2706,9 @@ http {{
             if fault is not None
             else None
         )
+        if filtered:
+            env = {**(env if env is not None else os.environ)}
+            env["AUTOCERT_TEST_BOOTSTRAP_COMPLETED"] = "1"
         proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, env=env)
         cleanup.callback(stop_nginx, proc)
 
@@ -2711,6 +2728,13 @@ http {{
                 log,
                 "filtered recovery reached its probe",
             )
+            wait_for(
+                lambda: "autocert: test bootstrap pass completed" in log.read_text(),
+                proc,
+                ca,
+                log,
+                "filtered recovery completed its failure path",
+            )
             if scenario == "recovery-sync-error":
                 deadline = time.monotonic() + 31.5
                 while time.monotonic() < deadline:
@@ -2720,8 +2744,6 @@ http {{
                     )
                     assert not ca.failures, ca.failures
                     time.sleep(0.1)
-            else:
-                time.sleep(1.5 if posts == 0 else 0.3)
             stop_nginx(proc)
             assert len(ca.account_posts) == posts, ca.account_posts
             assert not ca.orders, "filtered failure issued an order"
@@ -2797,6 +2819,7 @@ http {{
             "recovery-bad-nonce-invalid": "account key recovery failed, status 400",
             "recovery-deactivated": "account key recovery failed, status 200",
             "recovery-bad-alg": "account key recovery failed, status 400",
+            "recovery-current-bad-alg": "account key recovery failed, status 400",
             "recovery-bad-alg-ec": "account key recovery failed, status 400",
             "recovery-next-rejected": "account key recovery failed, status 400",
             "recovery-bad-nonce-twice": "account key recovery failed, status 400",
@@ -2911,9 +2934,13 @@ http {{
             retrying = "retrying bootstrap for the dead CA(s)"
             if scenario == "recovery-rename-error":
                 wait_for(lambda: retrying in log.read_text(), proc, ca, log, retrying)
-            elif scenario == "recovery-bad-alg":
+            elif scenario in {"recovery-bad-alg", "recovery-current-bad-alg"}:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    assert proc.poll() is None, "nginx exited before retry observation"
+                    assert retrying not in log.read_text(), "rejected key type retried"
+                    time.sleep(0.1)
                 stop_nginx(proc)
-                assert retrying not in log.read_text(), "rejected key type retried"
             elif scenario == "recovery-sync-error":
                 stop_nginx(proc)
                 assert retrying not in log.read_text(), "failed directory sync retried"
@@ -2972,6 +2999,7 @@ http {{
             "recovery-bad-nonce-invalid": ["old"],
             "recovery-deactivated": ["old"],
             "recovery-bad-alg": ["old", "next"],
+            "recovery-current-bad-alg": ["old"],
             "recovery-bad-alg-ec": ["old", "next"],
             "recovery-next-rejected": ["old", "next"],
             "recovery-bad-nonce": ["old", "old"],
@@ -3008,7 +3036,9 @@ http {{
         }:
             assert ca.account_posts[1][2] == ca.bad_nonce_response
         if crash:
-            assert json.loads(ca.account_posts[-1][1]) == {"termsOfServiceAgreed": True}
+            restart_data = json.loads(ca.account_posts[-1][1])
+            assert restart_data == {"termsOfServiceAgreed": True}
+            assert restart_data["termsOfServiceAgreed"] is True
         if orphaned:
             assert not key.exists() and legacy.read_bytes() == old
         elif scenario == "recovery-key-create-error":

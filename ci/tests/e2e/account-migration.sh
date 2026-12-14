@@ -37,7 +37,8 @@ chmod 600 "$PREFIX/store/account.key"
 
 # A flat pending file has no per-CA rollover meaning and stays in place.
 LEGACY_NEXT_CONTENT="LEGACY-PENDING-KEY-$$"
-printf '%s\n' "$LEGACY_NEXT_CONTENT" > "$PREFIX/store/account.key.next"
+printf '%s\n' "$LEGACY_NEXT_CONTENT" > "$PREFIX/expected-account-key.next"
+cp "$PREFIX/expected-account-key.next" "$PREFIX/store/account.key.next"
 chmod 600 "$PREFIX/store/account.key.next"
 
 cat > "$PREFIX/conf/nginx.conf" <<EOF
@@ -94,9 +95,9 @@ perms=$(stat -c '%a' "$new_key")
 [ "$perms" = "600" ] || { echo "::error::migrated key perms $perms, expected 600"; exit 1; }
 echo "✓ legacy key moved to $new_key (content + 0600 preserved)"
 
-[ "$(cat "$PREFIX/store/account.key.next")" = "$LEGACY_NEXT_CONTENT" ] \
+cmp -s "$PREFIX/expected-account-key.next" "$PREFIX/store/account.key.next" \
     || { echo "::error::flat account.key.next changed"; exit 1; }
-[ ! -e "$new_key.next" ] \
+[ ! -e "$new_key.next" ] && [ ! -L "$new_key.next" ] \
     || { echo "::error::flat account.key.next moved into per-CA store"; exit 1; }
 
 dperms=$(stat -c '%a' "$(dirname "$new_key")")

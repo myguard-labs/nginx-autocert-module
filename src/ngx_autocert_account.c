@@ -1256,10 +1256,10 @@ ngx_autocert_account_recover_done(ngx_autocert_acme_request_t *req,
                 return;
             }
 
-        } else if (acct->recovery->probe_next
-                   && EVP_PKEY_is_a(acct->recovery->next_key, "ML-DSA-65")
-                   && ngx_autocert_account_recovery_member(root, "type",
-                       "urn:ietf:params:acme:error:badSignatureAlgorithm"))
+        } else if (ngx_autocert_account_recovery_member(root, "type",
+                       "urn:ietf:params:acme:error:badSignatureAlgorithm")
+                   && EVP_PKEY_is_a(acct->recovery->probe_next
+                       ? acct->recovery->next_key : acct->key, "ML-DSA-65"))
         {
             result = NGX_DECLINED;
         }

@@ -781,6 +781,15 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
                                : "no ACME account came up");
         ngx_add_timer(&ngx_autocert_kick_timer, NGX_AUTOCERT_KICK_RETRY);
     }
+
+#if (NGX_AUTOCERT_TEST)
+    /* This emerg marker leaves lower-severity errors filtered.
+     * Configured logs are at least NGX_LOG_EMERG; skip is unreachable. */
+    if (getenv("AUTOCERT_TEST_BOOTSTRAP_COMPLETED") != NULL) {
+        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                      "autocert: test bootstrap pass completed");
+    }
+#endif
 }
 
 /*
