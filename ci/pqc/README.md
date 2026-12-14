@@ -89,6 +89,44 @@ DNS name and issuer signature. The control bypasses challenge validation and
 runs independently of the module. Its
 HTTPS certificate check is disabled solely for that loopback test server.
 
+## MTC proof verification
+
+`test-module-order.py` also contains a test MTC CA: an Ed25519 CA cosigner
+that proves each PQ certificate as entry 0 of the two-entry subtree `[0, 2)`
+of log 1. It builds the certificate from the module's ML-DSA-65 CSR with the
+experimental PLANTS encodings of the pinned OpenSSL branch, and writes the
+matching MTC CA certificate for `autocert_pqc_mtc_ca`. On the pinned lane
+(`PQC_EXPECT_MTC=verify`) `pq-mtc-good` is accepted only after the module logs
+the verified proof, also when `autocert_ca_issuance_certificate` is set
+(`pq-mtc-good-issuance`) and when the anchor carries the MTC CA extension
+under its id-pe OID (`pq-mtc-good-id-pe`). The pinned lane rejects a corrupted cosignature
+(`pq-mtc-corrupt`), a certificate that names another CA than the anchor holds
+(`pq-mtc-wrong-ca`), a serial below the CA's serial range
+(`pq-mtc-serial-range`) and a missing anchor (`pq-mtc-no-anchor`). Each
+rejection must log the OpenSSL verify error it expects. On a backend without
+the proof API (`PQC_EXPECT_MTC=fail-open`) the same scenarios run as the
+missing-proof control: every certificate is accepted unverified with the
+upgrade warning, and only the issuance anchor still rejects it.
+
+The `mtc-ca-*` scenarios check that `nginx -t` rejects the directive without
+`autocert_pqc_profile`, an unreadable file, a path that is not a regular file
+(`mtc-ca-directory`), a malformed PEM block, a second
+block that is not an MTC CA certificate and the reserved `landmarks=`
+parameter, each with its exact log text. `mtc-ca-bad-id` (a valid MTC CA
+followed by one with an invalid CA ID) fails only on a backend that parses MTC
+CAs; elsewhere the shape check passes. `test-capabilities.sh` checks the MTC
+leaf policy: a backend with the MTC CA trust API but without the proof API
+(the `missing-proof` control) must reject an MTC certificate, not accept it
+unverified.
+Negative controls for this suite are run by hand: skipping the module's proof
+verification, the backend's CA-ID match or its serial-range check must each
+turn at least one scenario red.
+
+A module built against headers that provide the MTC and proof API calls those
+functions directly. It must run with the libcrypto it was built against, the
+same one as the nginx binary. Loading it with a libcrypto that lacks them
+fails at load time; it does not fall back to the unverified path.
+
 ## TLS groups on real vhosts
 
 Run the focused checks for each nginx/Angie flavor in a disposable Linux

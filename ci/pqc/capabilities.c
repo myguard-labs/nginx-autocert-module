@@ -32,6 +32,7 @@ main(int argc, char **argv)
     static const unsigned fixture = NGX_AUTOCERT_TLS_MTC_CREDENTIALS
                                     | NGX_AUTOCERT_TLS_MTC_TRUST
                                     | NGX_AUTOCERT_TLS_MTC_LANDMARKS
+                                    | NGX_AUTOCERT_TLS_MTC_PROOF
                                     | NGX_AUTOCERT_TLS_TAI
                                     | NGX_AUTOCERT_TLS_OBS_GROUP
                                     | NGX_AUTOCERT_TLS_OBS_SIGNATURE
@@ -41,7 +42,9 @@ main(int argc, char **argv)
                                 | NGX_AUTOCERT_MLKEM_1024;
     static const unsigned sigs = NGX_AUTOCERT_MLDSA_44 | NGX_AUTOCERT_MLDSA_65
                                 | NGX_AUTOCERT_MLDSA_87;
-    unsigned                 compiled, available, kem, sig;
+    static const unsigned trust = NGX_AUTOCERT_TLS_MTC_TRUST;
+    static const unsigned proof = NGX_AUTOCERT_TLS_MTC_PROOF;
+    unsigned                 compiled, available, kem, sig, policy;
     unsigned long            original_error;
     ngx_autocert_tls_caps_t  caps;
     OSSL_LIB_CTX            *libctx;
@@ -54,12 +57,32 @@ main(int argc, char **argv)
 
     kem = kems;
     sig = sigs;
+    policy = NGX_AUTOCERT_TLS_MTC_UNVERIFIED;
+
+    /* An MTC-aware backend without both APIs must reject an MTC leaf. */
+    expect("MTC policy: trust and proof",
+           ngx_autocert_tls_mtc_policy(classic | trust | proof),
+           NGX_AUTOCERT_TLS_MTC_VERIFY);
+    expect("MTC policy: trust without proof",
+           ngx_autocert_tls_mtc_policy(classic | trust),
+           NGX_AUTOCERT_TLS_MTC_REJECT);
+    expect("MTC policy: proof without trust",
+           ngx_autocert_tls_mtc_policy(classic | proof),
+           NGX_AUTOCERT_TLS_MTC_REJECT);
+    expect("MTC policy: neither", ngx_autocert_tls_mtc_policy(classic),
+           NGX_AUTOCERT_TLS_MTC_UNVERIFIED);
 
     if (strcmp(argv[1], "fixture") == 0) {
         compiled = available = fixture;
+        policy = NGX_AUTOCERT_TLS_MTC_VERIFY;
     } else if (strcmp(argv[1], "missing-landmark") == 0) {
         compiled = fixture;
         available = fixture & ~NGX_AUTOCERT_TLS_MTC_LANDMARKS;
+        policy = NGX_AUTOCERT_TLS_MTC_VERIFY;
+    } else if (strcmp(argv[1], "missing-proof") == 0) {
+        compiled = fixture;
+        available = fixture & ~NGX_AUTOCERT_TLS_MTC_PROOF;
+        policy = NGX_AUTOCERT_TLS_MTC_REJECT;
     } else if (strcmp(argv[1], "partial") == 0) {
         compiled = available = classic | NGX_AUTOCERT_TLS_OBS_SIGNATURE;
     } else if (strcmp(argv[1], "older") == 0) {
@@ -92,6 +115,8 @@ main(int argc, char **argv)
     expect("default-provider ML-DSA variants", caps.mldsa, sig);
     expect("compiled APIs", caps.compiled_apis, compiled);
     expect("available APIs", caps.available_apis, available);
+    expect("MTC leaf policy", ngx_autocert_tls_mtc_policy(caps.available_apis),
+           policy);
     if (ERR_peek_error() != 0) {
         (void) fprintf(stderr, "algorithm discovery leaked an OpenSSL error\n");
         return EXIT_FAILURE;
@@ -139,8 +164,8 @@ main(int argc, char **argv)
     OSSL_PROVIDER_unload(null_provider);
     OSSL_LIB_CTX_free(libctx);
 
-    printf("%s: %s, ML-KEM=0x%x ML-DSA=0x%x compiled=0x%x available=0x%x\n",
-           argv[1], OpenSSL_version(OPENSSL_VERSION), kem, sig, compiled,
-           available);
+    printf("%s: %s, ML-KEM=0x%x ML-DSA=0x%x compiled=0x%x available=0x%x "
+           "mtc-policy=%u\n", argv[1], OpenSSL_version(OPENSSL_VERSION), kem,
+           sig, compiled, available, policy);
     return EXIT_SUCCESS;
 }
