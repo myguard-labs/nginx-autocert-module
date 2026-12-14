@@ -17,15 +17,19 @@ DRIVER="$ROOT/src/ngx_autocert_driver.c"
 # intentionally cleanup-only, never a member of the seed-from-live list.
 start=$(awk '/^#define ngx_autocert_keytype_is_rsa\(/ { print NR }' "$ORDER")
 [[ $start =~ ^[0-9]+$ ]]
-end=$(slice_find_start "$ORDER" ngx_autocert_order_store)
+# The standalone PQ publisher sits between the legacy file list and store().
+# Keep this fixture's source slice limited to the legacy store constants.
+end=$(awk '/^#define NGX_AUTOCERT_PQ_DIR[[:space:]]/ { print NR; exit }' "$ORDER")
+[[ $end =~ ^[0-9]+$ && $end -gt $start ]]
 sed -n "${start},$((end - 1))p" "$ORDER" >"$BUILD/runtime_store.inc"
 
 # split_chain has its return type and name on the same line.
 start=$(awk '/^static ngx_int_t ngx_autocert_order_split_chain\(/ { print NR }' "$ORDER")
 [[ $start =~ ^[0-9]+$ ]]
 slice_function "$ORDER" "$start" 'static ngx_int_t ngx_autocert_order_split_chain' >>"$BUILD/runtime_store.inc"
-for fn in order_domain_safe order_store order_fsync_dirfd order_rm_staging_at \
-	order_seed_staging_at order_swap_dirs_at order_write_tmp_at; do
+for fn in keytype_pem_names order_domain_safe order_store order_fsync_dirfd \
+	order_rm_staging_at order_seed_staging_at order_swap_dirs_at \
+	order_write_chunks_at order_write_tmp_at; do
 	name="ngx_autocert_$fn"
 	start=$(slice_find_start "$ORDER" "$name")
 	slice_function "$ORDER" "$start" "$name" >>"$BUILD/runtime_store.inc"
