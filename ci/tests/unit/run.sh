@@ -9,6 +9,11 @@ set -euo pipefail
 #
 # Optional: WORKSPACE overrides the repo root (defaults to this script's parent dir).
 # --acme-ssl-cleanup runs only the ACME SSL cleanup checks, without a built nginx.
+#
+# ML-DSA-65 JWS check: when test_crypto links an OpenSSL >= 3.5 libcrypto it
+# writes an ML-DSA-65 JWS, which the `openssl` CLI on PATH then verifies. That
+# needs an OpenSSL 3.5+ CLI matching the ML-DSA-capable libcrypto; an older CLI
+# fails the run early with an explicit message (never a skip).
 
 # Derive workspace from script location if not set
 if [ -z "${WORKSPACE:-}" ]; then
@@ -133,7 +138,38 @@ STORE_OBJS="$BASE_OBJS $NGX/objs/src/core/ngx_slab.o \
 	"$WORKSPACE/ci/tests/unit/test_crypto.c" \
 	"$WORKSPACE/src/ngx_http_autocert_crypto.c" \
 	$INET_OBJS -lssl -lcrypto $SANITIZE_LIBS
+rm -f mldsa65-jws.spki.der mldsa65-jws.tbs mldsa65-jws.sig mldsa65-jws.bad
 ./test_crypto
+
+# test_crypto writes its ML-DSA-65 JWS (RFC 9964) only when libcrypto has
+# ML-DSA (OpenSSL >= 3.5). The openssl CLI verifies it independently over
+# SPKI = fixed header || the JWK pub; a flipped signature byte must fail.
+if [ -f mldsa65-jws.sig ]; then
+	# Probe into a variable: a `grep -q` pipe could SIGPIPE openssl under pipefail.
+	cli_sigalgs="$(OPENSSL_CONF=/dev/null openssl list -signature-algorithms 2>/dev/null || true)"
+	if ! grep -q 'ML-DSA-65' <<<"$cli_sigalgs"; then
+		echo "✗ ML-DSA-65 JWS was written (libcrypto has ML-DSA) but the openssl CLI on PATH lacks ML-DSA-65; an OpenSSL 3.5+ CLI matching the libcrypto is required" >&2
+		exit 1
+	fi
+	mldsa_verify() {
+		OPENSSL_CONF=/dev/null openssl pkeyutl -verify -rawin -pubin \
+			-keyform DER -inkey mldsa65-jws.spki.der -in mldsa65-jws.tbs \
+			-sigfile "$1" >/dev/null 2>&1
+	}
+	mldsa_verify mldsa65-jws.sig || {
+		echo "✗ openssl CLI rejects the ML-DSA-65 JWS signature" >&2
+		exit 1
+	}
+	python3 -c 'import sys
+b = bytearray(open(sys.argv[1], "rb").read())
+b[len(b) // 2] ^= 1
+open(sys.argv[2], "wb").write(b)' mldsa65-jws.sig mldsa65-jws.bad
+	if mldsa_verify mldsa65-jws.bad; then
+		echo "✗ openssl CLI accepts a flipped ML-DSA-65 JWS signature" >&2
+		exit 1
+	fi
+	echo "✓ ML-DSA-65 JWS verified by the openssl CLI (flipped byte rejected)"
+fi
 
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -o test_json \
