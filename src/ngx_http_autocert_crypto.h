@@ -5,7 +5,8 @@
  *
  * Self-contained on top of OpenSSL: ECDSA account-key generation (P-256 /
  * P-384), PEM (de)serialisation, base64url, the public JWK and its RFC 7638
- * thumbprint, and ES256/ES384 JWS flattened-JSON signing. No nginx HTTP
+ * thumbprint, and ES256/ES384 JWS flattened-JSON signing. The JWK, thumbprint
+ * and JWS primitives also accept an ML-DSA-65 key (RFC 9964). No nginx HTTP
  * dependency — only <ngx_core.h> for the pool/str/log types — so it can be
  * unit-tested against known vectors outside a running server.
  *
@@ -74,6 +75,12 @@ ngx_int_t ngx_http_autocert_cert_to_pem(ngx_pool_t *pool, X509 *cert,
 
 ngx_int_t ngx_http_autocert_key_to_pem(ngx_pool_t *pool, EVP_PKEY *pkey,
     ngx_str_t *out);
+
+/*
+ * Parse an unencrypted PEM private key. Only P-256, P-384 and ML-DSA-65 keys
+ * are accepted; every other type, curve or ML-DSA parameter set fails with
+ * NGX_ERROR and *out unchanged.
+ */
 ngx_int_t ngx_http_autocert_key_from_pem(ngx_str_t *pem, EVP_PKEY **out);
 
 
@@ -104,8 +111,9 @@ ngx_int_t ngx_http_autocert_base64url_decode(ngx_pool_t *pool, ngx_str_t *in,
 
 
 /*
- * Build the public JWK JSON for an EC key:
+ * Build the public JWK JSON for an EC or ML-DSA-65 key:
  *   {"crv":"P-256","kty":"EC","x":"…","y":"…"}
+ *   {"alg":"ML-DSA-65","kty":"AKP","pub":"…"}      (RFC 9964, no "priv")
  * The member order is the RFC 7638 canonical order (lexicographic keys), so
  * this same string is what the thumbprint hashes — see below. *out is
  * pool-allocated.
@@ -152,8 +160,11 @@ ngx_int_t ngx_http_autocert_hmac_sha256(ngx_pool_t *pool, ngx_str_t *key,
  * `payload` is the raw request body (already JSON, or empty for POST-as-GET).
  * The ECDSA signature is emitted as the fixed-width R||S concatenation that
  * JOSE requires (RFC 7518 §3.4), NOT the DER form OpenSSL signs natively.
- * The JWS "alg" must match the curve (ES256↔P-256, ES384↔P-384); the caller
- * is responsible for putting the matching alg in protected_json.
+ * An ML-DSA-65 key signs pure ML-DSA (no pre-hash, empty context) and emits
+ * the raw 3309-byte signature (RFC 9964 §5).
+ * The JWS "alg" must match the key (ES256↔P-256, ES384↔P-384,
+ * ML-DSA-65↔ML-DSA-65); the caller is responsible for putting the matching
+ * alg in protected_json.
  *
  * *out is the pool-allocated flattened-JSON string.
  */
@@ -163,7 +174,7 @@ ngx_int_t ngx_http_autocert_jws_sign(ngx_pool_t *pool, EVP_PKEY *pkey,
 
 /*
  * Helper exposed for the JWS caller and tests: the JOSE "alg" string
- * ("ES256"/"ES384") for a key's curve, or NULL if unsupported.
+ * ("ES256"/"ES384"/"ML-DSA-65") for a key, or NULL if unsupported.
  */
 const char *ngx_http_autocert_jws_alg(EVP_PKEY *pkey);
 
@@ -179,9 +190,11 @@ ngx_int_t ngx_http_autocert_csr_der(ngx_pool_t *pool, EVP_PKEY *pkey,
     ngx_str_t *domain, ngx_str_t *out);
 
 /*
- * ML-DSA-65 leaf operations for the fixture profile only, not account keys.
- * Run off the event loop. Key generation requires the ML-DSA-65 signature
- * capability from ngx_autocert_tls_probe() for this libctx/propq. Both
+ * ML-DSA-65 leaf operations for the fixture profile. These do not generate
+ * or persist account keys; the JWK and JWS primitives above only sign with
+ * an ML-DSA-65 key the caller already holds. Run off the event loop. Key
+ * generation requires the ML-DSA-65 signature capability from
+ * ngx_autocert_tls_probe() for this libctx/propq. Both
  * operations can still fail if the backend cannot perform the operation.
  * The caller keeps libctx alive until it frees the returned key with
  * ngx_http_autocert_key_free(). NULL libctx/propq select OpenSSL's defaults.

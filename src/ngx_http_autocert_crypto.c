@@ -41,9 +41,13 @@
 #if (NGX_AUTOCERT_TEST_FAULTS)
 ngx_uint_t  ngx_http_autocert_test_fail_pnalloc;
 ngx_uint_t  ngx_http_autocert_test_fail_md_ctx_new;
+ngx_uint_t  ngx_http_autocert_test_short_mldsa_pub;
 #endif
 
 #define NGX_HTTP_AUTOCERT_MLDSA65_NAME  "ML-DSA-65"
+/* FIPS 204 Table 2 / RFC 9964 s5: ML-DSA-65 public key and signature sizes. */
+#define NGX_HTTP_AUTOCERT_MLDSA65_PUB_LEN  1952
+#define NGX_HTTP_AUTOCERT_MLDSA65_SIG_LEN  3309
 
 
 /* Per-curve facts: OpenSSL group NID, coordinate width, JOSE crv/alg names. */
@@ -122,6 +126,41 @@ ngx_http_autocert_key_curve_name(EVP_PKEY *pkey)
 
     c = ngx_http_autocert_curve_of(pkey);
     return (c != NULL) ? c->jwk_crv : NULL;
+}
+
+
+/* ML-DSA-65 is the only ML-DSA parameter set the JOSE primitives accept. */
+static ngx_uint_t
+ngx_http_autocert_is_mldsa65(EVP_PKEY *pkey)
+{
+    return pkey != NULL && EVP_PKEY_is_a(pkey, NGX_HTTP_AUTOCERT_MLDSA65_NAME);
+}
+
+
+/*
+ * Copy the raw ML-DSA-65 public key into pub, which holds exactly
+ * NGX_HTTP_AUTOCERT_MLDSA65_PUB_LEN bytes. A longer key does not fit and
+ * fails in OpenSSL; a shorter one is rejected here.
+ */
+static ngx_int_t
+ngx_http_autocert_mldsa65_pub(EVP_PKEY *pkey, u_char *pub)
+{
+    size_t  len = 0;
+
+    if (EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub,
+                                        NGX_HTTP_AUTOCERT_MLDSA65_PUB_LEN,
+                                        &len) != 1)
+    {
+        return NGX_ERROR;
+    }
+
+#if (NGX_AUTOCERT_TEST_FAULTS)
+    if (ngx_http_autocert_test_short_mldsa_pub && len > 0) {
+        len--;
+    }
+#endif
+
+    return (len == NGX_HTTP_AUTOCERT_MLDSA65_PUB_LEN) ? NGX_OK : NGX_ERROR;
 }
 
 
@@ -394,7 +433,15 @@ ngx_http_autocert_key_from_pem(ngx_str_t *pem, EVP_PKEY **out)
         return NGX_ERROR;
     }
 
-    if (ngx_http_autocert_curve_of(pkey) == NULL) {
+    if (ngx_http_autocert_is_mldsa65(pkey)) {
+        u_char  pub[NGX_HTTP_AUTOCERT_MLDSA65_PUB_LEN];
+
+        if (ngx_http_autocert_mldsa65_pub(pkey, pub) != NGX_OK) {
+            EVP_PKEY_free(pkey);
+            return NGX_ERROR;
+        }
+
+    } else if (ngx_http_autocert_curve_of(pkey) == NULL) {
         EVP_PKEY_free(pkey);
         return NGX_ERROR;
     }
@@ -528,6 +575,56 @@ done:
 
 
 /*
+ * RFC 9964 s3/s6 AKP public JWK for an ML-DSA-65 key. The members alg, kty
+ * and pub are emitted in lexicographic order with no whitespace, so the same
+ * string is the RFC 7638 thumbprint input. priv is never emitted.
+ */
+static ngx_int_t
+ngx_http_autocert_jwk_akp(ngx_pool_t *pool, EVP_PKEY *pkey, ngx_str_t *out)
+{
+    u_char     pub[NGX_HTTP_AUTOCERT_MLDSA65_PUB_LEN];
+    u_char    *p;
+    size_t     size;
+    ngx_str_t  raw, b64;
+
+    if (ngx_http_autocert_mldsa65_pub(pkey, pub) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    raw.data = pub;
+    raw.len = sizeof(pub);
+    if (ngx_http_autocert_base64url_encode(pool, &raw, &b64) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    /* {"alg":"ML-DSA-65","kty":"AKP","pub":"…"} */
+    size = sizeof("{\"alg\":\"" NGX_HTTP_AUTOCERT_MLDSA65_NAME
+                  "\",\"kty\":\"AKP\",\"pub\":\"\"}") - 1
+           + b64.len;
+
+    p = ngx_pnalloc(pool, size);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    out->data = p;
+    p = ngx_cpymem(p, "{\"alg\":\"" NGX_HTTP_AUTOCERT_MLDSA65_NAME
+                   "\",\"kty\":\"AKP\",\"pub\":\"",
+                   sizeof("{\"alg\":\"" NGX_HTTP_AUTOCERT_MLDSA65_NAME
+                          "\",\"kty\":\"AKP\",\"pub\":\"") - 1);
+    p = ngx_cpymem(p, b64.data, b64.len);
+    *p++ = '"';
+    *p++ = '}';
+
+    out->len = p - out->data;
+
+    ngx_log_debug1(NGX_LOG_DEBUG_CORE, pool->log, 0,
+                   "autocert: public AKP JWK built, %uz bytes", out->len);
+    return NGX_OK;
+}
+
+
+/*
  * Build the canonical public JWK string. RFC 7638 §3.3 requires, for an EC
  * key, exactly the members crv, kty, x, y in lexicographic order with no
  * whitespace — which is what the thumbprint hashes, so we always emit that
@@ -540,6 +637,10 @@ ngx_http_autocert_jwk_public(ngx_pool_t *pool, EVP_PKEY *pkey, ngx_str_t *out)
     ngx_str_t   x, y, xb64, yb64;
     u_char     *p;
     size_t      size;
+
+    if (ngx_http_autocert_is_mldsa65(pkey)) {
+        return ngx_http_autocert_jwk_akp(pool, pkey, out);
+    }
 
     c = ngx_http_autocert_curve_of(pkey);
     if (c == NULL) {
@@ -666,8 +767,46 @@ ngx_http_autocert_jws_alg(EVP_PKEY *pkey)
 {
     const ngx_http_autocert_curve_t  *c;
 
+    if (ngx_http_autocert_is_mldsa65(pkey)) {
+        return NGX_HTTP_AUTOCERT_MLDSA65_NAME;
+    }
+
     c = ngx_http_autocert_curve_of(pkey);
     return c ? c->jws_alg : NULL;
+}
+
+
+/*
+ * Pure ML-DSA-65 signature (RFC 9964 s5, FIPS 204 Algorithm 2): no digest
+ * and OpenSSL's default empty context string. JOSE carries the raw
+ * signature, so there is no DER conversion.
+ */
+static ngx_int_t
+ngx_http_autocert_mldsa65_sign(ngx_pool_t *pool, EVP_MD_CTX *mdctx,
+    EVP_PKEY *pkey, ngx_str_t *tbs, ngx_str_t *sig)
+{
+    u_char  *buf;
+    size_t   len;
+
+    buf = ngx_pnalloc(pool, NGX_HTTP_AUTOCERT_MLDSA65_SIG_LEN);
+    if (buf == NULL) {
+        return NGX_ERROR;
+    }
+
+    if (EVP_DigestSignInit(mdctx, NULL, NULL, NULL, pkey) != 1) {
+        return NGX_ERROR;
+    }
+
+    len = NGX_HTTP_AUTOCERT_MLDSA65_SIG_LEN;
+    if (EVP_DigestSign(mdctx, buf, &len, tbs->data, tbs->len) != 1
+        || len != NGX_HTTP_AUTOCERT_MLDSA65_SIG_LEN)
+    {
+        return NGX_ERROR;
+    }
+
+    sig->data = buf;
+    sig->len = len;
+    return NGX_OK;
 }
 
 
@@ -717,9 +856,11 @@ ngx_http_autocert_jws_sign(ngx_pool_t *pool, EVP_PKEY *pkey,
     u_char      *der = NULL, *p, *jose;
     size_t       derlen, max_der;
     ngx_int_t    rc = NGX_ERROR;
+    ngx_uint_t   mldsa;
 
-    c = ngx_http_autocert_curve_of(pkey);
-    if (c == NULL) {
+    mldsa = ngx_http_autocert_is_mldsa65(pkey);
+    c = mldsa ? NULL : ngx_http_autocert_curve_of(pkey);
+    if (c == NULL && !mldsa) {
         return NGX_ERROR;
     }
 
@@ -753,35 +894,45 @@ ngx_http_autocert_jws_sign(ngx_pool_t *pool, EVP_PKEY *pkey,
         return NGX_ERROR;
     }
 
-    /* Worst-case DER size for two coord_len ints: tag/len overhead per int. */
-    max_der = 2 * (c->coord_len + 1) + 8;
-    der = ngx_pnalloc(pool, max_der);
-    if (der == NULL) {
-        goto done;
-    }
+    if (mldsa) {
+        if (ngx_http_autocert_mldsa65_sign(pool, mdctx, pkey, &signing_input,
+                                           &raw_sig)
+            != NGX_OK)
+        {
+            goto done;
+        }
 
-    if (EVP_DigestSignInit(mdctx, NULL, c->md(), NULL, pkey) != 1) {
-        goto done;
-    }
+    } else {
+        /* Worst-case DER size for two coord_len ints: tag/len per int. */
+        max_der = 2 * (c->coord_len + 1) + 8;
+        der = ngx_pnalloc(pool, max_der);
+        if (der == NULL) {
+            goto done;
+        }
 
-    derlen = max_der;
-    if (EVP_DigestSign(mdctx, der, &derlen,
-                       signing_input.data, signing_input.len) != 1)
-    {
-        goto done;
-    }
+        if (EVP_DigestSignInit(mdctx, NULL, c->md(), NULL, pkey) != 1) {
+            goto done;
+        }
 
-    jose = ngx_pnalloc(pool, 2 * c->coord_len);
-    if (jose == NULL) {
-        goto done;
-    }
+        derlen = max_der;
+        if (EVP_DigestSign(mdctx, der, &derlen,
+                           signing_input.data, signing_input.len) != 1)
+        {
+            goto done;
+        }
 
-    if (ngx_http_autocert_der_to_jose(c, der, derlen, jose) != NGX_OK) {
-        goto done;
-    }
+        jose = ngx_pnalloc(pool, 2 * c->coord_len);
+        if (jose == NULL) {
+            goto done;
+        }
 
-    raw_sig.data = jose;
-    raw_sig.len = 2 * c->coord_len;
+        if (ngx_http_autocert_der_to_jose(c, der, derlen, jose) != NGX_OK) {
+            goto done;
+        }
+
+        raw_sig.data = jose;
+        raw_sig.len = 2 * c->coord_len;
+    }
 
     if (ngx_http_autocert_base64url_encode(pool, &raw_sig, &sig_b64)
         != NGX_OK)
