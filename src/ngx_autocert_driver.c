@@ -1825,6 +1825,11 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     order->store_path = acf->path;
     order->pqc = pqc;
     order->profile = pqc ? state->entry->pqc_profile : acf->profile;
+    if (pqc) {
+        order->pqc_mtc_ca = state->entry->pqc_mtc_ca;
+    } else {
+        ngx_str_null(&order->pqc_mtc_ca);
+    }
     order->handler = pqc ? ngx_autocert_pqc_complete
                          : ngx_autocert_order_complete;
     order->data = cycle;

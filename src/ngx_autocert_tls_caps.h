@@ -6,7 +6,20 @@
 #ifndef _NGX_AUTOCERT_TLS_CAPS_H_INCLUDED_
 #define _NGX_AUTOCERT_TLS_CAPS_H_INCLUDED_
 
+#include <openssl/obj_mac.h>
 #include <openssl/types.h>
+#include <openssl/x509_vfy.h>
+
+/*
+ * The experimental MTC backend verifies standalone proofs through
+ * <openssl/proof.h>; the same branch adds the MTC proof verify errors. A
+ * backend that names the MTC NID without them cannot verify proofs, so it
+ * takes the unverified (fail-open) path.
+ */
+#if defined(NID_mtcProof_draft_experimental)                                   \
+    && defined(X509_V_ERR_MTC_BAD_PROOF)
+#define NGX_AUTOCERT_TLS_HAVE_PROOF       1
+#endif
 
 #define NGX_AUTOCERT_MLKEM_512            0x01u
 #define NGX_AUTOCERT_MLKEM_768            0x02u
@@ -23,6 +36,8 @@
 #define NGX_AUTOCERT_TLS_OBS_SIGNATURE    0x020u
 #define NGX_AUTOCERT_TLS_OBS_CHAIN        0x040u
 #define NGX_AUTOCERT_TLS_OBS_TAI          0x080u
+/* OSSL_PROOF_verify and its trust/output helpers (standalone MTC proofs). */
+#define NGX_AUTOCERT_TLS_MTC_PROOF        0x100u
 
 typedef struct {
     unsigned  mlkem;          /* Fetchable EVP_KEM variants */
@@ -41,5 +56,17 @@ typedef struct {
  */
 void ngx_autocert_tls_probe(OSSL_LIB_CTX *libctx, const char *propq,
     ngx_autocert_tls_caps_t *caps);
+
+/*
+ * How a PQ order treats a Merkle Tree Certificate leaf, given a backend's
+ * available APIs: verify its proof (both the MTC CA trust and the proof APIs),
+ * reject it (an MTC-aware backend that lacks one of them fails closed), or
+ * accept it unverified with a warning (a backend without either).
+ */
+#define NGX_AUTOCERT_TLS_MTC_UNVERIFIED   0u
+#define NGX_AUTOCERT_TLS_MTC_VERIFY       1u
+#define NGX_AUTOCERT_TLS_MTC_REJECT       2u
+
+unsigned ngx_autocert_tls_mtc_policy(unsigned available_apis);
 
 #endif /* _NGX_AUTOCERT_TLS_CAPS_H_INCLUDED_ */

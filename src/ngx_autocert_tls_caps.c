@@ -33,6 +33,10 @@ __declspec(dllimport) X509_STORE *X509_STORE_new(void);
 #include <openssl/mtc.h>
 #endif
 
+#if (NGX_AUTOCERT_TLS_HAVE_PROOF)
+#include <openssl/proof.h>
+#endif
+
 #if defined(TLSEXT_TYPE_trust_anchors)                                         \
     || defined(NID_mtcProof_draft_experimental)                                \
     || defined(sk_SSL_CREDENTIAL_new_null)
@@ -185,6 +189,21 @@ ngx_autocert_tls_probe_apis(ngx_autocert_tls_caps_t *caps)
     }
 #endif
 
+#if (NGX_AUTOCERT_TLS_HAVE_PROOF)
+    caps->compiled_apis |= NGX_AUTOCERT_TLS_MTC_PROOF;
+    if (ngx_autocert_tls_crypto_symbol(OSSL_PROOF_TRUST_new)
+        && ngx_autocert_tls_crypto_symbol(OSSL_PROOF_TRUST_set1_x509_store)
+        && ngx_autocert_tls_crypto_symbol(OSSL_PROOF_TRUST_free)
+        && ngx_autocert_tls_crypto_symbol(OSSL_PROOF_new_mtc)
+        && ngx_autocert_tls_crypto_symbol(OSSL_PROOF_free)
+        && ngx_autocert_tls_crypto_symbol(OSSL_PROOF_verify)
+        && ngx_autocert_tls_crypto_symbol(OSSL_PROOF_OUTPUT_get_x509_error)
+        && ngx_autocert_tls_crypto_symbol(OSSL_PROOF_OUTPUT_free))
+    {
+        caps->available_apis |= NGX_AUTOCERT_TLS_MTC_PROOF;
+    }
+#endif
+
 #if defined(TLSEXT_TYPE_trust_anchors)
     caps->compiled_apis |= NGX_AUTOCERT_TLS_TAI | NGX_AUTOCERT_TLS_OBS_TAI;
     if (ngx_autocert_tls_ssl_symbol(SSL_CTX_set1_requested_trust_anchors)
@@ -198,6 +217,22 @@ ngx_autocert_tls_probe_apis(ngx_autocert_tls_caps_t *caps)
         caps->available_apis |= NGX_AUTOCERT_TLS_OBS_TAI;
     }
 #endif
+}
+
+
+unsigned
+ngx_autocert_tls_mtc_policy(unsigned available_apis)
+{
+    unsigned  mtc;
+
+    mtc = available_apis
+          & (NGX_AUTOCERT_TLS_MTC_TRUST | NGX_AUTOCERT_TLS_MTC_PROOF);
+
+    if (mtc == (NGX_AUTOCERT_TLS_MTC_TRUST | NGX_AUTOCERT_TLS_MTC_PROOF)) {
+        return NGX_AUTOCERT_TLS_MTC_VERIFY;
+    }
+
+    return mtc ? NGX_AUTOCERT_TLS_MTC_REJECT : NGX_AUTOCERT_TLS_MTC_UNVERIFIED;
 }
 
 

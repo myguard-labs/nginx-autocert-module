@@ -40,6 +40,11 @@
 #include <openssl/x509.h>
 #include <openssl/err.h>
 
+#if (NGX_AUTOCERT_TLS_HAVE_PROOF)
+#include <openssl/mtc.h>
+#include <openssl/proof.h>
+#endif
+
 /*
  * Atomic two-file commit uses renameat2(RENAME_EXCHANGE) to swap the freshly
  * written per-domain dir with the live one in a single syscall (Linux 3.15+).
@@ -84,6 +89,11 @@
 #define NGX_AUTOCERT_ORDER_FIN_DELAY    1000    /* ms */
 /* Merkle Tree Certificate proof signature algorithm (PLANTS draft) */
 #define NGX_AUTOCERT_MTC_PROOF_OID      "1.3.6.1.5.5.7.6.67"
+/* mtcProof-draft-experimental: the same proof under the experimental arc */
+#define NGX_AUTOCERT_MTC_PROOF_EXP_OID  "1.3.6.1.4.1.44363.47.0"
+/* id-pe-mtcCertificationAuthority-SHA256: experimental PLANTS arc, id-pe 38 */
+#define NGX_AUTOCERT_MTC_CA_EXT_OID     "1.3.6.1.4.1.44363.47.4"
+#define NGX_AUTOCERT_MTC_CA_EXT_ID_PE   "1.3.6.1.5.5.7.1.38"
 #define NGX_AUTOCERT_ORDER_RESUME_DELAY 100     /* ms */
 #define NGX_AUTOCERT_CLASSIC_HOLD_MAX   10      /* seconds */
 #define NGX_AUTOCERT_ORDER_PROFILE_MEMBERS  64
@@ -3020,7 +3030,9 @@ ngx_autocert_order_download(ngx_autocert_order_t *order)
 /*
  * A Merkle Tree Certificate carries an inclusion proof where a CA signature
  * would be. Recognise it by the signature algorithm in either field: the
- * draft OID, or the experimental NID of a backend that names one.
+ * draft OID or the experimental one, which the pinned MTC backend accepts
+ * too. Both compare as text, so a backend without a NID for either still
+ * classifies the leaf.
  */
 static ngx_uint_t
 ngx_autocert_order_leaf_is_mtc(X509 *leaf)
@@ -3039,20 +3051,461 @@ ngx_autocert_order_leaf_is_mtc(X509 *leaf)
             continue;
         }
         X509_ALGOR_get0(&obj, NULL, NULL, algs[i]);
-#if defined(NID_mtcProof_draft_experimental)
-        if (OBJ_obj2nid(obj) == NID_mtcProof_draft_experimental) {
-            return 1;
-        }
-#endif
         n = OBJ_obj2txt(text, sizeof(text), obj, 1);
         if (n > 0 && (size_t) n < sizeof(text)
-            && ngx_strcmp(text, NGX_AUTOCERT_MTC_PROOF_OID) == 0)
+            && (ngx_strcmp(text, NGX_AUTOCERT_MTC_PROOF_OID) == 0
+                || ngx_strcmp(text, NGX_AUTOCERT_MTC_PROOF_EXP_OID) == 0))
         {
             return 1;
         }
     }
 
     return 0;
+}
+
+
+/* How the live TLS backend treats an MTC leaf (NGX_AUTOCERT_TLS_MTC_*). */
+static unsigned
+ngx_autocert_order_mtc_policy(void)
+{
+    ngx_autocert_tls_caps_t  caps;
+
+    ngx_autocert_tls_probe(NULL, NULL, &caps);
+
+    return ngx_autocert_tls_mtc_policy(caps.available_apis);
+}
+
+
+/*
+ * Open the MTC CA anchor once and test that descriptor, so the regular-file
+ * test and the later read see the same file, never a path that was swapped
+ * after the test. O_NONBLOCK keeps a FIFO without a writer from stalling the
+ * open, and O_NOCTTY keeps a terminal from becoming the controlling one.
+ * NGX_INVALID_FILE is logged at level.
+ */
+static ngx_fd_t
+ngx_autocert_order_mtc_ca_open(ngx_log_t *log, ngx_uint_t level,
+    ngx_str_t *path, ngx_file_info_t *fi)
+{
+    ngx_fd_t  fd;
+
+#if !(NGX_WIN32)
+    fd = open((const char *) path->data,
+              O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+#else
+    fd = ngx_open_file(path->data, NGX_FILE_RDONLY, NGX_FILE_OPEN, 0);
+#endif
+    if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(level, log, ngx_errno,
+                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
+        return NGX_INVALID_FILE;
+    }
+
+    if (ngx_fd_info(fd, fi) == NGX_FILE_ERROR) {
+        ngx_log_error(level, log, ngx_errno,
+                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
+        goto failed;
+    }
+
+    if (!ngx_is_file(fi)) {
+        ngx_log_error(level, log, 0,
+                      "autocert: MTC CA anchor \"%V\" is not a regular file",
+                      path);
+        goto failed;
+    }
+
+    return fd;
+
+failed:
+
+    (void) ngx_close_file(fd);
+    return NGX_INVALID_FILE;
+}
+
+
+/*
+ * Read the whole MTC CA anchor into memory, so a read error fails here
+ * instead of looking like the end of the file to the PEM reader, and the
+ * shape check and the trust loader parse the same bytes. The read is bounded
+ * by the size of the opened file: one spare byte detects a file that grew
+ * meanwhile. The caller frees pem->data with ngx_free().
+ */
+static ngx_int_t
+ngx_autocert_order_mtc_ca_read(ngx_log_t *log, ngx_uint_t level,
+    ngx_str_t *path, ngx_str_t *pem)
+{
+    off_t             size;
+    size_t            len;
+    u_char           *buf;
+    ssize_t           n;
+    ngx_fd_t          fd;
+    ngx_int_t         rc;
+    ngx_file_info_t   fi;
+
+    fd = ngx_autocert_order_mtc_ca_open(log, level, path, &fi);
+    if (fd == NGX_INVALID_FILE) {
+        return NGX_ERROR;
+    }
+
+    rc = NGX_ERROR;
+    buf = NULL;
+
+    /* The PEM parsers take an int length. */
+    size = ngx_file_size(&fi);
+    if (size < 0 || size >= (off_t) NGX_MAX_INT32_VALUE) {
+        ngx_log_error(level, log, 0,
+                      "autocert: MTC CA anchor \"%V\" is too large", path);
+        goto done;
+    }
+
+    buf = ngx_alloc((size_t) size + 1, log);
+    if (buf == NULL) {
+        goto done;
+    }
+
+    for (len = 0; /* void */; len += n) {
+        n = ngx_read_fd(fd, buf + len, (size_t) size + 1 - len);
+
+        if (n == -1) {
+            ngx_log_error(level, log, ngx_errno,
+                          "autocert: cannot read the MTC CA anchor \"%V\"",
+                          path);
+            goto done;
+        }
+
+        if (n == 0) {
+            break;
+        }
+
+        if ((size_t) n > (size_t) size - len) {
+            ngx_log_error(level, log, 0,
+                          "autocert: MTC CA anchor \"%V\" grew while it was "
+                          "read", path);
+            goto done;
+        }
+    }
+
+    pem->data = buf;
+    pem->len = len;
+    buf = NULL;
+    rc = NGX_OK;
+
+done:
+
+    ngx_free(buf);
+    (void) ngx_close_file(fd);
+    return rc;
+}
+
+
+/*
+ * Every PEM block of an MTC CA anchor must be a certificate that carries
+ * the critical MTC CA extension, under its experimental or id-pe OID (the
+ * pinned MTC backend accepts both), and no bytes after its DER encoding. This
+ * needs no MTC-aware backend, so a malformed file fails on every build. A file
+ * without a block names no CA.
+ */
+static ngx_int_t
+ngx_autocert_order_mtc_ca_shape(ngx_log_t *log, ngx_uint_t level,
+    ngx_str_t *path, ngx_str_t *pem)
+{
+    int               idx, ok;
+    long              len;
+    BIO              *bio;
+    X509             *x;
+    char             *name, *header;
+    u_char           *data;
+    ngx_int_t         rc;
+    ngx_uint_t        n;
+    ASN1_OBJECT      *oid, *id_pe;
+    const u_char     *p;
+    unsigned long     err;
+
+    rc = NGX_ERROR;
+    oid = NULL;
+    id_pe = NULL;
+
+    bio = BIO_new_mem_buf(pem->data, (int) pem->len);
+    oid = OBJ_txt2obj(NGX_AUTOCERT_MTC_CA_EXT_OID, 1);
+    id_pe = OBJ_txt2obj(NGX_AUTOCERT_MTC_CA_EXT_ID_PE, 1);
+    if (bio == NULL || oid == NULL || id_pe == NULL) {
+        ngx_log_error(level, log, 0,
+                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
+        goto done;
+    }
+
+    /* The end-of-input test below reads the last queued error. */
+    ERR_clear_error();
+
+    for (n = 0; /* void */; n++) {
+        name = NULL;
+        header = NULL;
+        data = NULL;
+
+        if (PEM_read_bio(bio, &name, &header, &data, &len) != 1) {
+            err = ERR_peek_last_error();
+            if (ERR_GET_LIB(err) != ERR_LIB_PEM
+                || ERR_GET_REASON(err) != PEM_R_NO_START_LINE)
+            {
+                ngx_log_error(level, log, 0,
+                              "autocert: MTC CA anchor \"%V\" has a "
+                              "malformed PEM block", path);
+
+            } else if (n == 0) {
+                ngx_log_error(level, log, 0,
+                              "autocert: MTC CA anchor \"%V\" holds no "
+                              "certificate", path);
+
+            } else {
+                rc = NGX_OK;
+            }
+            break;
+        }
+
+        x = NULL;
+        p = data;
+        if (ngx_strcmp(name, PEM_STRING_X509) == 0) {
+            x = d2i_X509(NULL, &p, len);
+        }
+
+        ok = 0;
+        if (x != NULL && p == data + len) {
+            idx = X509_get_ext_by_OBJ(x, oid, -1);
+            if (idx < 0) {
+                idx = X509_get_ext_by_OBJ(x, id_pe, -1);
+            }
+            ok = idx >= 0
+                 && X509_EXTENSION_get_critical(X509_get_ext(x, idx));
+        }
+
+        X509_free(x);
+        OPENSSL_free(name);
+        OPENSSL_free(header);
+        OPENSSL_free(data);
+
+        if (!ok) {
+            ngx_log_error(level, log, 0,
+                          "autocert: MTC CA anchor \"%V\" block %ui is not "
+                          "an MTC CA certificate", path, n + 1);
+            break;
+        }
+    }
+
+done:
+    ASN1_OBJECT_free(id_pe);
+    ASN1_OBJECT_free(oid);
+    BIO_free(bio);
+    ERR_clear_error();
+    return rc;
+}
+
+
+#if (NGX_AUTOCERT_TLS_HAVE_PROOF)
+
+static void
+ngx_autocert_order_mtc_trust_free(X509_STORE *store,
+    STACK_OF(OSSL_MTC_CA) *cas)
+{
+    /* The store only borrows the CAs, so release it first. */
+    X509_STORE_free(store);
+    sk_OSSL_MTC_CA_pop_free(cas, OSSL_MTC_CA_free);
+}
+
+
+/*
+ * Load every MTC CA of an anchor read by ngx_autocert_order_mtc_ca_read()
+ * into a fresh store. The caller frees the returned store and *cas with
+ * ngx_autocert_order_mtc_trust_free().
+ */
+static X509_STORE *
+ngx_autocert_order_mtc_trust(ngx_log_t *log, ngx_uint_t level,
+    ngx_str_t *path, ngx_str_t *pem, STACK_OF(OSSL_MTC_CA) **cas)
+{
+    int          i, n;
+    BIO         *bio;
+    X509_STORE  *store;
+
+    store = NULL;
+    *cas = sk_OSSL_MTC_CA_new_null();
+
+    bio = BIO_new_mem_buf(pem->data, (int) pem->len);
+    if (bio == NULL || *cas == NULL) {
+        ngx_log_error(level, log, 0,
+                      "autocert: cannot read the MTC CA anchor \"%V\"", path);
+        goto failed;
+    }
+
+    n = OSSL_MTC_CA_parse_certificates(NULL, NULL, bio, *cas) == 1
+        ? sk_OSSL_MTC_CA_num(*cas) : 0;
+    if (n <= 0) {
+        ngx_log_error(level, log, 0,
+                      "autocert: MTC CA anchor \"%V\" holds no valid MTC CA "
+                      "certificate", path);
+        goto failed;
+    }
+
+    store = X509_STORE_new();
+    if (store == NULL) {
+        goto failed;
+    }
+
+    for (i = 0; i < n; i++) {
+        if (X509_STORE_trust_mtc_ca(store, sk_OSSL_MTC_CA_value(*cas, i))
+            != 1)
+        {
+            ngx_log_error(level, log, 0,
+                          "autocert: MTC CA anchor \"%V\" cannot trust CA "
+                          "%d (duplicate CA ID or out of memory)", path,
+                          i + 1);
+            goto failed;
+        }
+    }
+
+    BIO_free(bio);
+    return store;
+
+failed:
+
+    BIO_free(bio);
+    ngx_autocert_order_mtc_trust_free(store, *cas);
+    *cas = NULL;
+    ERR_clear_error();
+    return NULL;
+}
+
+
+/*
+ * Read the anchor once, check its shape and load its CAs from those same
+ * bytes, the checks nginx -t applies, so a replaced anchor cannot pass here
+ * with bytes that nginx -t would reject.
+ */
+static X509_STORE *
+ngx_autocert_order_mtc_load(ngx_log_t *log, ngx_uint_t level,
+    ngx_str_t *path, STACK_OF(OSSL_MTC_CA) **cas)
+{
+    ngx_str_t    pem;
+    X509_STORE  *store;
+
+    *cas = NULL;
+
+    if (ngx_autocert_order_mtc_ca_read(log, level, path, &pem) != NGX_OK) {
+        return NULL;
+    }
+
+    store = NULL;
+    if (ngx_autocert_order_mtc_ca_shape(log, level, path, &pem) == NGX_OK) {
+        store = ngx_autocert_order_mtc_trust(log, level, path, &pem, cas);
+    }
+
+    ngx_free(pem.data);
+    return store;
+}
+
+
+/*
+ * Verify a standalone MTC proof against the configured MTC CA anchors. A
+ * verified proof replaces the X.509 issuance-chain check: the certificate is
+ * its own path, proved to the CA rather than signed by a certificate.
+ */
+static ngx_int_t
+ngx_autocert_order_verify_mtc(ngx_autocert_order_t *order, X509 *leaf)
+{
+    int                     code;
+    ngx_int_t               rc;
+    X509_STORE             *store;
+    OSSL_PROOF             *proof;
+    OSSL_PROOF_TRUST       *trust;
+    OSSL_PROOF_OUTPUT      *output;
+    STACK_OF(OSSL_MTC_CA)  *cas;
+
+    rc = NGX_ERROR;
+    proof = NULL;
+    trust = NULL;
+    output = NULL;
+
+    store = ngx_autocert_order_mtc_load(order->log, NGX_LOG_ERR,
+                                        &order->pqc_mtc_ca, &cas);
+    if (store == NULL) {
+        return NGX_ERROR;
+    }
+
+    trust = OSSL_PROOF_TRUST_new(NULL, NULL);
+    proof = OSSL_PROOF_new_mtc(leaf);
+    if (trust == NULL || proof == NULL
+        || OSSL_PROOF_TRUST_set1_x509_store(trust, store) != 1)
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: cannot set up MTC proof verification");
+        goto done;
+    }
+
+    if (OSSL_PROOF_verify(trust, proof, NULL, &output) == 1) {
+        ngx_log_error(NGX_LOG_INFO, order->log, 0,
+                      "autocert: verified the MTC proof of the PQ "
+                      "certificate for \"%V\" against \"%V\"",
+                      &order->domain, &order->pqc_mtc_ca);
+        rc = NGX_OK;
+        goto done;
+    }
+
+    if (output == NULL || OSSL_PROOF_OUTPUT_get_x509_error(output, &code) != 1)
+    {
+        code = X509_V_ERR_UNSPECIFIED;
+    }
+
+    ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                  "autocert: MTC proof of the PQ certificate for \"%V\" "
+                  "does not verify against \"%V\" (%d: %s)",
+                  &order->domain, &order->pqc_mtc_ca, code,
+                  X509_verify_cert_error_string(code));
+
+done:
+    OSSL_PROOF_OUTPUT_free(output);
+    OSSL_PROOF_free(proof);
+    OSSL_PROOF_TRUST_free(trust);
+    ngx_autocert_order_mtc_trust_free(store, cas);
+    ERR_clear_error();
+    return rc;
+}
+
+#endif
+
+
+ngx_int_t
+ngx_autocert_order_mtc_ca_check(ngx_log_t *log, ngx_str_t *path)
+{
+    ngx_int_t               rc;
+    ngx_str_t               pem;
+#if (NGX_AUTOCERT_TLS_HAVE_PROOF)
+    X509_STORE             *store;
+    STACK_OF(OSSL_MTC_CA)  *cas;
+#endif
+
+    if (ngx_autocert_order_mtc_ca_read(log, NGX_LOG_EMERG, path, &pem)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    rc = ngx_autocert_order_mtc_ca_shape(log, NGX_LOG_EMERG, path, &pem);
+
+#if (NGX_AUTOCERT_TLS_HAVE_PROOF)
+    if (rc == NGX_OK
+        && ngx_autocert_order_mtc_policy() == NGX_AUTOCERT_TLS_MTC_VERIFY)
+    {
+        store = ngx_autocert_order_mtc_trust(log, NGX_LOG_EMERG, path, &pem,
+                                             &cas);
+        if (store == NULL) {
+            rc = NGX_ERROR;
+
+        } else {
+            ngx_autocert_order_mtc_trust_free(store, cas);
+        }
+    }
+#endif
+
+    ngx_free(pem.data);
+    return rc;
 }
 
 
@@ -3076,9 +3529,9 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain)
     STACK_OF(X509)   *untrusted;
     ngx_int_t         rc = NGX_ERROR;
     ngx_str_t         verify;
-    ngx_uint_t        mtc;
+    ngx_uint_t        mtc, mtc_verify;
+    unsigned          mtc_policy;
     u_char            verify_buf[256];
-    ngx_autocert_tls_caps_t  caps;
 
     leaf = NULL;
     key = NULL;
@@ -3137,14 +3590,25 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain)
 
     /*
      * Operator policy for a PQ Merkle Tree Certificate: a TLS library that can
-     * verify MTC proofs must verify this one, so fail closed while no MTC CA
-     * anchor is configured. A library that cannot verify them gets the other
-     * checks below and an upgrade warning.
+     * verify MTC proofs must verify this one against the autocert_pqc_mtc_ca
+     * anchor, so fail closed without one. An MTC-aware library without the
+     * proof verifier fails closed too. A library without MTC support gets the
+     * other checks below and an upgrade warning.
      */
     mtc = order->pqc && ngx_autocert_order_leaf_is_mtc(leaf);
-    if (mtc) {
-        ngx_autocert_tls_probe(NULL, NULL, &caps);
-        if (caps.available_apis & NGX_AUTOCERT_TLS_MTC_TRUST) {
+    mtc_policy = mtc ? ngx_autocert_order_mtc_policy()
+                     : NGX_AUTOCERT_TLS_MTC_UNVERIFIED;
+    if (mtc_policy == NGX_AUTOCERT_TLS_MTC_REJECT) {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: PQ certificate for \"%V\" carries an "
+                      "MTC proof, but %s supports MTC without the proof "
+                      "verifier, so it cannot be verified",
+                      &order->domain, OpenSSL_version(OPENSSL_VERSION));
+        goto done;
+    }
+    mtc_verify = mtc_policy == NGX_AUTOCERT_TLS_MTC_VERIFY;
+    if (mtc_verify) {
+        if (order->pqc_mtc_ca.len == 0) {
             ngx_log_error(NGX_LOG_ERR, order->log, 0,
                           "autocert: PQ certificate for \"%V\" carries an "
                           "MTC proof that %s could verify, but no MTC CA "
@@ -3226,6 +3690,20 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain)
     }
 
     /*
+     * A verified MTC proof stands in for the issuance chain below. Only a
+     * backend that reports the proof APIs sets mtc_verify.
+     */
+    if (mtc_verify) {
+#if (NGX_AUTOCERT_TLS_HAVE_PROOF)
+        if (ngx_autocert_order_verify_mtc(order, leaf) != NGX_OK) {
+            goto done;
+        }
+#else
+        goto done;
+#endif
+    }
+
+    /*
      * Defence in depth against a buggy or compromised CA: verify the chain to
      * a configured trust anchor. Opt-in — with no anchor configured the check
      * is skipped, because there is no safe default here. The transport anchor
@@ -3233,8 +3711,9 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain)
      * the CA's TLS endpoint, and a CA may legitimately serve its API under one
      * root while signing end-entity certificates under another (Pebble does
      * exactly this), so anchoring issuance on it breaks real deployments.
+     * An unverifiable MTC still meets this check and fails it.
      */
-    if (order->issuance_certificate.len != 0) {
+    if (!mtc_verify && order->issuance_certificate.len != 0) {
         store = X509_STORE_new();
         if (store == NULL) {
             goto done;
@@ -3282,7 +3761,7 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain)
         }
     }
 
-    if (mtc) {
+    if (mtc && !mtc_verify) {
         ngx_log_error(NGX_LOG_WARN, order->log, 0,
                       "autocert: %s cannot verify MTC proofs; accepting the "
                       "PQ certificate for \"%V\" without proof verification. "

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import ssl
+import stat
 import subprocess
 import tempfile
 import threading
@@ -148,6 +149,55 @@ ALT_EXPECT = {
 # ecdsa-with-SHA256 and the MTC proof OID 1.3.6.1.5.5.7.6.67 share a length.
 ECDSA_SHA256_OID = bytes.fromhex("06082a8648ce3d040302")
 MTC_PROOF_OID = bytes.fromhex("06082b06010505070643")
+# The same proof under the experimental arc, 1.3.6.1.4.1.44363.47.0, which
+# the pinned backend also accepts and a backend without MTC support has no
+# name for.
+MTC_PROOF_EXP_OID = bytes.fromhex("060a2b0601040182da4b2f00")
+# Experimental PLANTS arcs of the pinned MTC backend: the trust anchor ID name
+# attribute and the critical MTC CA extension of an anchor certificate.
+MTC_TAID_ATTR = "1.3.6.1.4.1.44363.47.3"
+MTC_CA_EXT = "1.3.6.1.4.1.44363.47.4"
+# The same extension under its id-pe OID, which the pinned backend also accepts.
+MTC_CA_EXT_ID_PE = "1.3.6.1.5.5.7.1.38"
+MTC_CA_ID = "32473.1"
+MTC_OTHER_CA_ID = "32473.2"
+MTC_LOG = 1
+MTC_MIN_SERIAL = 1 << 48
+# Real MTC orders: None = accepted by a verifying backend, else its rejection.
+MTC_EXPECT = {
+    "pq-mtc-good": None,
+    "pq-mtc-good-issuance": None,
+    "pq-mtc-good-id-pe": None,
+    "pq-mtc-good-exp-oid": None,
+    "pq-mtc-good-second-ca": None,
+    "pq-mtc-corrupt": "Merkle Tree Certificate subtree is not trusted",
+    "pq-mtc-wrong-ca": "No trusted Merkle Tree Certificate CA for the issuer",
+    "pq-mtc-serial-range": "Merkle Tree Certificate serial number is revoked",
+    "pq-mtc-no-anchor": "carries an MTC proof that",
+    "pq-mtc-anchor-fifo": 'mtc-ca.pem" is not a regular file',
+    "pq-mtc-anchor-junk": 'mtc-ca.pem" block 1 is not an MTC CA certificate',
+}
+# autocert_pqc_mtc_ca load failures and their notes. {path} is the anchor.
+MTC_CONFIG = {
+    "mtc-ca-without-profile": "autocert_pqc_mtc_ca requires autocert_pqc_profile",
+    "mtc-ca-unreadable": 'autocert: cannot read the MTC CA anchor "{path}"',
+    "mtc-ca-malformed": 'MTC CA anchor "{path}" has a malformed PEM block',
+    "mtc-ca-directory": 'MTC CA anchor "{path}" is not a regular file',
+    "mtc-ca-fifo": 'MTC CA anchor "{path}" is not a regular file',
+    "mtc-ca-not-mtc": 'MTC CA anchor "{path}" block 2 is not an MTC CA certificate',
+    "mtc-ca-reserved": (
+        '"landmarks={path}" is reserved for landmark-relative MTC proofs, '
+        "not supported yet"
+    ),
+    "mtc-ca-bad-id": 'MTC CA anchor "{path}" holds no valid MTC CA certificate',
+    "mtc-ca-read-error": (
+        'autocert: cannot read the MTC CA anchor "{path}" (5: Input/output error)'
+    ),
+    "mtc-ca-grown": 'MTC CA anchor "{path}" grew while it was read',
+    "mtc-ca-oversized": 'MTC CA anchor "{path}" is too large',
+}
+# Only a backend with the MTC API parses the CA ID; others check the shape.
+MTC_CONFIG_SHAPE_ONLY = {"mtc-ca-bad-id"}
 MALFORMED = {
     "bad-percent": "data:,bad%2Q",
     "short-percent": "data:,short%2",
@@ -184,6 +234,198 @@ def der_pem(der):
     lines = base64.encodebytes(der).replace(b"\n", b"")
     lines = b"\n".join(lines[i : i + 64] for i in range(0, len(lines), 64))
     return b"-----BEGIN CERTIFICATE-----\n" + lines + b"\n-----END CERTIFICATE-----\n"
+
+
+def der_tlv(tag, body):
+    size = len(body)
+    if size < 128:
+        return bytes((tag, size)) + body
+    raw = size.to_bytes((size.bit_length() + 7) // 8, "big")
+    return bytes((tag, 128 | len(raw))) + raw + body
+
+
+def der_seq(*parts):
+    return der_tlv(0x30, b"".join(parts))
+
+
+def der_arcs(arcs):
+    """Base-128 arcs: the content octets of a RELATIVE-OID."""
+    out = bytearray()
+    for arc in arcs:
+        chunk = [arc & 127]
+        while arc > 127:
+            arc >>= 7
+            chunk.append(128 | (arc & 127))
+        out += bytes(reversed(chunk))
+    return bytes(out)
+
+
+def der_oid(dotted):
+    arcs = [int(arc) for arc in dotted.split(".")]
+    return der_tlv(6, der_arcs([arcs[0] * 40 + arcs[1], *arcs[2:]]))
+
+
+def der_uint(value):
+    return der_int(value.to_bytes(9, "big"))
+
+
+def der_items(data):
+    """Split concatenated DER elements into (tag, element, content)."""
+    items = []
+    while data:
+        size, start = data[1], 2
+        if size & 128:
+            start = 2 + (size & 127)
+            size = int.from_bytes(data[2:start], "big")
+        items.append((data[0], data[: start + size], data[start : start + size]))
+        data = data[start + size :]
+    return items
+
+
+def der_validity():
+    now = time.time()
+    return der_seq(
+        *(
+            der_tlv(0x17, time.strftime("%y%m%d%H%M%SZ", time.gmtime(when)).encode())
+            for when in (now - 3600, now + 2 * 86400)
+        )
+    )
+
+
+def u(size, value):
+    return value.to_bytes(size, "big")
+
+
+class MTCIssuer:
+    """A test MTC CA: an Ed25519 CA cosigner over the subtree [0, 2) of log 1.
+
+    The certificate is entry 0 and a fixed hash is entry 1. Encodings follow
+    the pinned backend (crypto/mtc/mtc_verify.c, mtc_ca_cert.c, mtc_cert.c).
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.key = path / "mtc-cosigner.key"
+        openssl("genpkey", "-algorithm", "ED25519", "-out", self.key)
+        self.spki, _ = openssl("pkey", "-in", self.key, "-pubout", "-outform", "DER")
+
+    def sign(self, message):
+        data = self.path / "mtc-message.bin"
+        data.write_bytes(message)
+        signature, _ = openssl(
+            "pkeyutl", "-sign", "-rawin", "-inkey", self.key, "-in", data
+        )
+        return signature
+
+    @staticmethod
+    def name(ident):
+        attr = der_seq(der_oid(MTC_TAID_ATTR), der_tlv(13, ident))
+        return der_seq(der_tlv(0x31, attr))
+
+    @staticmethod
+    def ident(ca_id):
+        return der_arcs(int(arc) for arc in ca_id.split("."))
+
+    def anchor(
+        self, ca_id=MTC_CA_ID, low=MTC_MIN_SERIAL, high=None, ident=None, ext=MTC_CA_EXT
+    ):
+        """An MTC CA certificate (signed, although verifiers never check it)."""
+        name = self.name(ident or self.ident(ca_id))
+        ed25519 = der_seq(der_oid("1.3.101.112"))
+        params = der_seq(
+            der_seq(MTC_PROOF_OID),
+            der_uint(low),
+            der_uint(high or MTC_MIN_SERIAL + (1 << 20)),
+        )
+        extension = der_seq(der_oid(ext), der_tlv(1, b"\xff"), der_tlv(4, params))
+        tbs = der_seq(
+            der_tlv(0xA0, der_uint(2)),
+            der_uint(1),
+            ed25519,
+            name,
+            der_validity(),
+            name,
+            self.spki,
+            der_tlv(0xA3, der_seq(extension)),
+        )
+        return der_pem(der_seq(tbs, ed25519, der_tlv(3, b"\0" + self.sign(tbs))))
+
+    def leaf(
+        self,
+        csr,
+        issuer=MTC_CA_ID,
+        cosigner=MTC_CA_ID,
+        corrupt=False,
+        proof_oid=MTC_PROOF_OID,
+    ):
+        """The MTC for the request's key and extensions, proved by cosigner."""
+        request = der_items(der_items(der_items(csr)[0][2])[0][2])
+        subject, spki = request[1][1], request[2][1]
+        extensions = b""
+        for _, _, content in der_items(request[3][2]):
+            oid, values = der_items(content)
+            if oid[1] == der_oid("1.2.840.113549.1.9.14"):
+                extensions = der_tlv(0xA3, values[2])
+        assert extensions, "request carries no extensionRequest"
+        algorithm = der_seq(proof_oid)
+        tbs = der_seq(
+            der_tlv(0xA0, der_uint(2)),
+            der_uint(MTC_LOG << 48),
+            algorithm,
+            self.name(self.ident(issuer)),
+            der_validity(),
+            subject,
+            spki,
+            extensions,
+        )
+        fields = [item[1] for item in der_items(der_items(tbs)[0][2])]
+        version, _, _, name, validity, subject, spki, rest = fields
+        spki_alg = der_items(der_items(spki)[0][2])[0][1]
+        # entry_hash = H(0x00 | u16 extensions (none) | 00 01 | tbs fields).
+        entry = hashlib.sha256(
+            b"\0"
+            + u(2, 0)
+            + b"\0\1"
+            + version
+            + name
+            + validity
+            + subject
+            + spki_alg
+            + b"\x04\x20"
+            + hashlib.sha256(spki).digest()
+            + rest
+        ).digest()
+        sibling = hashlib.sha256(b"\0unrelated log entry").digest()
+        root = hashlib.sha256(b"\1" + entry + sibling).digest()
+        prefix = b"oid/1.3.6.1.4.1."
+        origin = prefix + f"{cosigner}.0.{MTC_LOG}".encode()
+        message = (
+            b"subtree/v1\n\0"
+            + u(1, len(prefix) + len(cosigner))
+            + prefix
+            + cosigner.encode()
+            + u(8, 0)
+            + u(1, len(origin))
+            + origin
+            + u(8, 0)
+            + u(8, 2)
+            + root
+        )
+        signature = bytearray(self.sign(message))
+        if corrupt:
+            signature[-1] ^= 1
+        ident = self.ident(cosigner)
+        cosignature = u(1, len(ident)) + ident + u(2, len(signature)) + signature
+        proof = (
+            u(2, 0)
+            + u(6, 0)
+            + u(6, 2)
+            + u(2, len(sibling))
+            + sibling
+            + u(3, len(cosignature))
+            + cosignature
+        )
+        return der_pem(der_seq(tbs, algorithm, der_tlv(3, b"\0" + proof)))
 
 
 def openssl(*args, data=None):
@@ -235,6 +477,9 @@ class CA(HTTPServer):
         self.pq_invalid_sent = False
         self.failures = []
         self.orders = {}
+        self.mtc = None
+        if scenario in MTC_EXPECT or scenario in MTC_CONFIG:
+            self.mtc = MTCIssuer(path)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         self.socket = context.wrap_socket(
@@ -274,6 +519,32 @@ class CA(HTTPServer):
             assert b"ASN1 OID: secp384r1" in text
             assert b"Signature Algorithm: ecdsa-with-SHA384" in text
         scenario = (variant or self.scenario) if pq else None
+        if scenario == "pq-mtc-anchor-fifo" and pq:
+            # Startup loaded a regular anchor; validation reopens it per order.
+            # Swap in a FIFO without a writer before the PQ download.
+            anchor = self.path / "mtc-ca.pem"
+            if not stat.S_ISFIFO(anchor.lstat().st_mode):
+                anchor.unlink()
+                os.mkfifo(anchor)
+        if scenario == "pq-mtc-anchor-junk" and pq:
+            # nginx -t accepted a clean anchor. Append a byte to the DER of
+            # its certificate inside the PEM payload before the PQ download:
+            # a DER parser that ignores trailing bytes still reads the CA.
+            anchor = self.path / "mtc-ca.pem"
+            anchor.write_bytes(der_pem(pem_der(self.mtc.anchor()) + b"\0"))
+        if scenario in MTC_EXPECT:
+            # The anchored CA proves a certificate naming another CA.
+            other = scenario == "pq-mtc-wrong-ca"
+            return self.mtc.leaf(
+                csr,
+                cosigner=MTC_OTHER_CA_ID if other else MTC_CA_ID,
+                corrupt=scenario == "pq-mtc-corrupt",
+                proof_oid=(
+                    MTC_PROOF_EXP_OID
+                    if scenario == "pq-mtc-good-exp-oid"
+                    else MTC_PROOF_OID
+                ),
+            )
         issuer, issuer_key = self.cert, self.key
         validity = ["-days", 2]
         extensions = ["-copy_extensions", "copy"]
@@ -1011,12 +1282,86 @@ def alt_links(ca, index):
     return ()
 
 
+def mtc_expect():
+    expect = os.environ.get("PQC_EXPECT_MTC")
+    assert expect in {"verify", "fail-open"}, "set PQC_EXPECT_MTC"
+    return expect
+
+
+def mtc_anchor(ca, anchor, cert):
+    """Write the scenario's MTC CA anchor file; return its directive."""
+    scenario, issuer = ca.scenario, ca.mtc
+    blocks = {
+        "pq-mtc-wrong-ca": lambda: issuer.anchor(MTC_OTHER_CA_ID),
+        # The leaf serial is (1 << 48) | 0, just below this CA's range.
+        "pq-mtc-serial-range": lambda: issuer.anchor(low=MTC_MIN_SERIAL + 1),
+        "pq-mtc-good-id-pe": lambda: issuer.anchor(ext=MTC_CA_EXT_ID_PE),
+        "mtc-ca-malformed": lambda: (
+            b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"
+        ),
+        "mtc-ca-not-mtc": lambda: issuer.anchor() + cert.read_bytes(),
+        # A valid CA, then one whose CA ID component starts with a 0x80
+        # continuation byte: one bad CA fails the whole bundle.
+        "mtc-ca-bad-id": lambda: issuer.anchor() + issuer.anchor(ident=b"\x80\x01"),
+        # Two CAs with distinct IDs; the certificate names the second one.
+        "pq-mtc-good-second-ca": lambda: (
+            issuer.anchor(MTC_OTHER_CA_ID) + issuer.anchor()
+        ),
+    }
+    if scenario == "mtc-ca-directory":
+        # Opening a directory succeeds; only the read fails with EISDIR.
+        anchor.mkdir()
+    elif scenario == "mtc-ca-fifo":
+        # No writer ever opens it: a blocking open would hang nginx -t.
+        os.mkfifo(anchor)
+    elif scenario == "mtc-ca-read-error":
+        # A regular file whose first read fails: address 0 of nginx itself.
+        anchor.symlink_to("/proc/self/mem")
+    elif scenario == "mtc-ca-grown":
+        # A regular file of size 0 that still returns bytes.
+        anchor.symlink_to("/proc/self/status")
+    elif scenario == "mtc-ca-oversized":
+        # The smallest size refused: the PEM parsers take an int length.
+        anchor.write_bytes(issuer.anchor())
+        os.truncate(anchor, (1 << 31) - 1)
+    elif scenario != "mtc-ca-unreadable":
+        anchor.write_bytes(blocks.get(scenario, issuer.anchor)())
+    reserved = f" landmarks={anchor}" if scenario == "mtc-ca-reserved" else ""
+    return f"autocert_pqc_mtc_ca {anchor}{reserved};"
+
+
+def check_mtc_config(scenario, nginx_args, log, anchor):
+    expected = MTC_CONFIG[scenario]
+    if mtc_expect() == "fail-open" and scenario in MTC_CONFIG_SHAPE_ONLY:
+        expected = None
+    checked = subprocess.run(
+        [*nginx_args, "-t"], capture_output=True, timeout=10, check=False
+    )
+    notes = checked.stderr.decode() + log.read_text()
+    if expected is None:
+        assert checked.returncode == 0, notes
+        assert "MTC CA anchor" not in notes, notes
+        print(f"PASS {scenario}: anchor shape accepted without the MTC API")
+        return
+    expected = expected.format(path=anchor)
+    assert checked.returncode != 0, f"{scenario} passed nginx -t: {notes}"
+    assert expected in notes, notes
+    print(f"PASS {scenario}: {expected}")
+
+
 def check_pq_download(scenario, log, proc, ca, hashes):
     """One PQ download per order; a rejected one never replaces anything."""
-    expect = os.environ.get("PQC_EXPECT_MTC")
-    accepted = scenario == "pq-mtc" and expect == "fail-open"
+    mtc = scenario == "pq-mtc" or scenario in MTC_EXPECT
+    verify = mtc and mtc_expect() == "verify"
     if scenario == "pq-mtc":
-        assert expect in {"verify", "fail-open"}, "set PQC_EXPECT_MTC"
+        accepted = not verify
+    elif not mtc:
+        accepted = False
+    elif verify:
+        accepted = MTC_EXPECT[scenario] is None
+    else:
+        # Without the proof API only an issuance anchor still rejects an MTC.
+        accepted = scenario != "pq-mtc-good-issuance"
     outcome = "validated (not published)" if accepted else "ML-DSA-65 order failed"
     wait_for(
         lambda: outcome in log.read_text(),
@@ -1026,16 +1371,37 @@ def check_pq_download(scenario, log, proc, ca, hashes):
         f"{scenario}: PQ order did not reach '{outcome}'",
     )
     notes = log.read_text()
-    if scenario == "pq-mtc":
-        verifier = "carries an MTC proof that"
-        warning = "cannot verify MTC proofs; accepting the PQ certificate"
-        assert (warning if accepted else verifier) in notes, notes[-2500:]
-        assert (verifier if accepted else warning) not in notes
-        if accepted:
-            assert "Upgrade to a TLS library that can verify MTC proofs" in notes
-    else:
-        assert PQ_REJECTED[scenario] in notes, notes[-2500:]
+    verifier = "carries an MTC proof that"
+    warning = "cannot verify MTC proofs; accepting the PQ certificate"
+    verified = "autocert: verified the MTC proof of the PQ certificate"
+    unverified = f'MTC proof of the PQ certificate for "{NAME}" does not verify'
+    if not accepted:
         assert "validated (not published)" not in notes
+    if not mtc:
+        assert PQ_REJECTED[scenario] in notes, notes[-2500:]
+    elif not verify:
+        # The no-MTC control: a corrupt, wrong-CA, out-of-range, unanchored
+        # or FIFO-anchored proof passes unverified, with the upgrade warning.
+        assert verified not in notes and verifier not in notes, notes[-2500:]
+        if accepted:
+            assert warning in notes, notes[-2500:]
+            assert "Upgrade to a TLS library that can verify MTC proofs" in notes
+        else:
+            assert f'downloaded chain for "{NAME}" does not verify' in notes
+            assert warning not in notes
+    elif accepted:
+        assert f'{verified} for "{NAME}" against' in notes, notes[-2500:]
+        assert warning not in notes and verifier not in notes
+    else:
+        assert MTC_EXPECT.get(scenario, verifier) in notes, notes[-2500:]
+        assert verified not in notes and warning not in notes
+        if scenario not in {
+            "pq-mtc",
+            "pq-mtc-no-anchor",
+            "pq-mtc-anchor-fifo",
+            "pq-mtc-anchor-junk",
+        }:
+            assert unverified in notes, notes[-2500:]
     # A transport failure re-polls the durable order and downloads once more.
     # A valid order without exactly one certificate URL downloads nothing.
     pq_downloads = {
@@ -1051,7 +1417,10 @@ def check_pq_download(scenario, log, proc, ca, hashes):
         for chain, value in hashes.items()
     ), "a PQ download replaced the published classical certificate"
     assert not ca.failures, ca.failures
-    print(f"PASS {scenario}: {'accepted with warning' if accepted else 'rejected'}")
+    verdict = (
+        ("verified" if verify else "accepted with warning") if accepted else "rejected"
+    )
+    print(f"PASS {scenario}: {verdict}")
 
 
 def check_pq_alternates(scenario, log, proc, ca, hashes):
@@ -1207,7 +1576,11 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         if scenario == "invalid-config-directory"
         else f"{ca.base}{selected_directory}"
     )
-    mapping = f"autocert_pqc_profile {pqc_directory} {PQ} ML-DSA-65;" if classic else ""
+    mapping = (
+        f"autocert_pqc_profile {pqc_directory} {PQ} ML-DSA-65;"
+        if classic and scenario != "mtc-ca-without-profile"
+        else ""
+    )
     mode = (
         "autocert_pqc off;"
         if scenario in {"off", "classical-long-hold", "classical-download-hold"}
@@ -1227,8 +1600,15 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         else "1s"
     )
     # An MTC proof is not an X.509 signature, so a chain anchor cannot pass it.
+    unanchored = {"pq-mtc", *MTC_EXPECT} - {"pq-mtc-good-issuance"}
     issuance = (
-        "" if scenario == "pq-mtc" else f"autocert_ca_issuance_certificate {cert};"
+        "" if scenario in unanchored else f"autocert_ca_issuance_certificate {cert};"
+    )
+    anchor = path / "mtc-ca.pem"
+    mtc = (
+        mtc_anchor(ca, anchor, cert)
+        if ca.mtc and scenario != "pq-mtc-no-anchor"
+        else ""
     )
     listener = f"unix:{path}/nginx.sock"
     config = path / "nginx.conf"
@@ -1265,6 +1645,7 @@ http {{
     autocert_ca {ca.base}/directory;
     autocert_ca_trusted_certificate {cert};
     {issuance}
+    {mtc}
     autocert_store_path {path}/store;
     autocert_renew_before 1h;
     autocert_runtime_ttl {ttl};
@@ -1289,6 +1670,9 @@ http {{
         assert checked.returncode != 0, "hostless PQ directory passed nginx -t"
         assert "requires an exact HTTPS directory URL" in notes, notes
         print("PASS invalid-config-directory: hostless PQ directory rejected")
+        return
+    if scenario in MTC_CONFIG:
+        check_mtc_config(scenario, nginx_args, log, anchor)
         return
     if scenario == "unavailable":
         checked = subprocess.run(
@@ -1415,7 +1799,7 @@ http {{
         assert ca.pq_names == [NAME], ca.pq_names
         print("PASS pq-poll-exhausted: final 429 released the paused order")
         return
-    if scenario in {*PQ_REJECTED, "pq-mtc"}:
+    if scenario in {*PQ_REJECTED, "pq-mtc", *MTC_EXPECT}:
         check_pq_download(scenario, log, proc, ca, hashes)
         return
     if scenario in ALT_EXPECT:
@@ -1665,6 +2049,8 @@ def main():
             "mixed-policy",
             *PQ_REJECTED,
             "pq-mtc",
+            *MTC_EXPECT,
+            *MTC_CONFIG,
             *ALT_EXPECT,
         ):
             run_case(args.nginx, root, cert, key, scenario)
