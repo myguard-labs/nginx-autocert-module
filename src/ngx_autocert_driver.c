@@ -127,6 +127,7 @@ typedef struct {
     ngx_autocert_account_t      *account;      /* per-CA registered account */
     ngx_pool_t                  *account_pool;
     ngx_uint_t                   account_live;  /* registration succeeded */
+    ngx_uint_t                   account_declined; /* until worker exit */
     /* Dual-cert: one backoff slot per (name, keytype). Flat array sized
      * names*backoff_nkt; slot index = name_i*backoff_nkt + kt_i. */
     ngx_autocert_backoff_t      *backoff;
@@ -586,7 +587,7 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
     ngx_autocert_ca_state_t  *state;
     ngx_autocert_account_t   *acct;
     ngx_pool_t               *pool;
-    ngx_uint_t                i, any_live, any_dead;
+    ngx_uint_t                i, any_live, any_retry;
 
     if (ngx_quit || ngx_terminate || ngx_exiting) {
         return;
@@ -599,8 +600,8 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
     while (ca_idx < ngx_autocert_ca_states_n) {
         state = &ngx_autocert_ca_states[ca_idx];
 
-        /* Already live, or bootstrap already in flight: move past it. */
-        if (state->account != NULL) {
+        /* Skip live, in-flight and definitively rejected accounts. */
+        if (state->account != NULL || state->account_declined) {
             ca_idx++;
             continue;
         }
@@ -667,9 +668,8 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
         acct->cycle = cycle;
         acct->log = cycle->log;
         acct->directory_url = state->entry->ca_conf.ca;
-        /* The ACME account key signs JWS and is independent of the certificate
-         * key type: account JWS only supports ES256/ES384, so the account key
-         * is always EC (P-384) even when certificates are issued as RSA. */
+        /* P-384 for a missing account key, independent of certificate keys.
+         * An existing key determines its own JWS algorithm. */
         acct->key_type = NGX_HTTP_AUTOCERT_KEY_P384;
         /* Per-CA contact: this CA group's own email, or the legacy
          * first-overall email if the group set none. */
@@ -717,21 +717,17 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
 
     /*
      * Chain reached the end. Arm the renewal scheduler if at least one account
-     * came up. Independently, if ANY CA is still dead (transient client-build /
-     * OOM / register-start / registration failure), re-arm the kick timer so
-     * the dead CA(s) are retried — even when the scheduler is already armed for
-     * the live ones (Codex M5 MED: a transient failure for one CA must not be
-     * permanent just because another CA succeeded). The retry re-enters
-     * bootstrap_ca(0): live accounts short-circuit, and start_order() /
-     * sched arming are both idempotent.
+     * came up. Independently, re-arm the kick timer for any failed CA still
+     * eligible to retry, even if another CA is live. The kick revisits all CAs
+     * because client creation, allocation or registration can fail for any CA.
      */
     any_live = 0;
-    any_dead = 0;
+    any_retry = 0;
     for (i = 0; i < ngx_autocert_ca_states_n; i++) {
         if (ngx_autocert_ca_states[i].account_live) {
             any_live = 1;
-        } else {
-            any_dead = 1;
+        } else if (!ngx_autocert_ca_states[i].account_declined) {
+            any_retry = 1;
         }
     }
 
@@ -739,7 +735,7 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
         ngx_autocert_start_order(cycle);
     }
 
-    if (any_dead && !ngx_quit && !ngx_terminate && !ngx_exiting
+    if (any_retry && !ngx_quit && !ngx_terminate && !ngx_exiting
         && ngx_autocert_kick_timer.handler != NULL
         && !ngx_autocert_kick_timer.timer_set)
     {
@@ -772,6 +768,7 @@ ngx_autocert_account_done(ngx_autocert_account_t *acct, ngx_int_t rc)
     next = (ngx_uint_t) (state - ngx_autocert_ca_states) + 1;
 
     if (rc != NGX_OK) {
+        state->account_declined = (rc == NGX_DECLINED);
         ngx_log_error(NGX_LOG_ERR, acct->log, 0,
                       "autocert: ACME account registration failed for %V",
                       &state->entry->ca_conf.ca);

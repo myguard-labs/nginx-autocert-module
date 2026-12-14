@@ -1492,10 +1492,532 @@ def check_nonce_retry(first, retry, fresh):
     assert retry[0] == first[0], "badNonce retry changed the signed payload"
 
 
+# PQC-17b: an existing account.key drives the account. Every JWS is verified
+# with the pinned OpenSSL CLI against the key the jwk names.
+MLDSA = {
+    "mldsa-fixture-selftest": None,
+    "mldsa-order": "ML-DSA-65",
+    "mldsa-bad-nonce": "ML-DSA-65",
+    "mldsa-eab": "ML-DSA-65",
+    "mldsa-bad-alg": "ML-DSA-65",
+    "mldsa-44": "ML-DSA-44",
+    "p384-account": "ES384",
+    "p256-account": "ES256",
+}
+# RFC 9964 s5: ML-DSA-65 public key and signature sizes.
+MLDSA65_PUB, MLDSA65_SIG = 1952, 3309
+# DER SubjectPublicKeyInfo headers: ML-DSA-65 raw key, uncompressed EC points.
+MLDSA65_SPKI = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
+EC_JOSE = {
+    "ES256": (
+        "P-256",
+        32,
+        "-sha256",
+        "3059301306072a8648ce3d020106082a8648ce3d03010703420004",
+    ),
+    "ES384": (
+        "P-384",
+        48,
+        "-sha384",
+        "3076301006072a8648ce3d020106052b8104002203620004",
+    ),
+}
+BAD_ALG = {
+    "type": "urn:ietf:params:acme:error:badSignatureAlgorithm",
+    "detail": "account key algorithm not accepted",
+    "algorithms": ["ES256", "ES384"],
+}
+EAB_KID = "kid-mldsa-fixture"
+# RFC 9964 Appendix A: the all-zero-seed ML-DSA-65 key and its thumbprint.
+RFC9964_THUMBPRINT = "Suiu29qbfuaBaR4Ats-c6XQBePB_OpAxAwcTR_0KXVM"
+
+
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def canonical_b64(value):
+    raw = b64(value)
+    assert b64url(raw) == value, "non-canonical base64url"
+    return raw
+
+
+JSON_WS = re.compile(r"[ \t\n\r]*")
+
+
+def json_member_bytes(doc, name):
+    """Return the raw bytes of a unique top-level JSON object member's value."""
+    text, dec, seen, found = doc.decode(), json.JSONDecoder(), set(), None
+    i = JSON_WS.match(text).end()
+    assert text[i] == "{", "not a JSON object"
+    i = JSON_WS.match(text, i + 1).end()
+    while text[i] != "}":
+        key, i = dec.raw_decode(text, i)
+        assert key not in seen, f"duplicate {key!r} member"
+        seen.add(key)
+        i = JSON_WS.match(text, i).end()
+        assert text[i] == ":", "malformed JSON member"
+        start = JSON_WS.match(text, i + 1).end()
+        _, end = dec.raw_decode(text, start)
+        if key == name:
+            found = text[start:end].encode()
+        i = JSON_WS.match(text, end).end()
+        if text[i] == ",":
+            i = JSON_WS.match(text, i + 1).end()
+        else:
+            assert text[i] == "}", "malformed JSON object"
+    assert found is not None, f"no {name!r} member"
+    return found
+
+
+def jws_key(alg, jwk):
+    """Return the SPKI DER for a JOSE alg and public jwk, rejecting mismatches."""
+    if alg == "ML-DSA-65":
+        assert set(jwk) == {"alg", "kty", "pub"}, f"AKP jwk members {sorted(jwk)}"
+        assert (jwk["kty"], jwk["alg"]) == ("AKP", "ML-DSA-65"), jwk
+        pub = canonical_b64(jwk["pub"])
+        assert len(pub) == MLDSA65_PUB, len(pub)
+        return MLDSA65_SPKI + pub
+    assert alg in EC_JOSE, f"unexpected JWS alg {alg}"
+    crv, size, _, header = EC_JOSE[alg]
+    assert set(jwk) == {"kty", "crv", "x", "y"}, f"EC jwk members {sorted(jwk)}"
+    assert (jwk["kty"], jwk["crv"]) == ("EC", crv), jwk
+    x, y = canonical_b64(jwk["x"]), canonical_b64(jwk["y"])
+    assert (len(x), len(y)) == (size, size), (len(x), len(y))
+    return bytes.fromhex(header) + x + y
+
+
+def jwk_thumbprint(jwk):
+    """RFC 7638 / RFC 9964 s6: required members in lexicographic order."""
+    members = ("alg", "kty", "pub") if jwk["kty"] == "AKP" else ("crv", "kty", "x", "y")
+    text = json.dumps({name: jwk[name] for name in members}, separators=(",", ":"))
+    return b64url(hashlib.sha256(text.encode()).digest())
+
+
+def verify_jws(alg, spki, signing_input, signature, path):
+    key, data, sig = path / "jws.spki", path / "jws.input", path / "jws.sig"
+    key.write_bytes(spki)
+    data.write_bytes(signing_input)
+    if alg == "ML-DSA-65":
+        assert len(signature) == MLDSA65_SIG, len(signature)
+        sig.write_bytes(signature)
+        openssl(
+            "pkeyutl",
+            "-verify",
+            "-rawin",
+            "-pubin",
+            "-keyform",
+            "DER",
+            "-inkey",
+            key,
+            "-sigfile",
+            sig,
+            "-in",
+            data,
+        )
+        return
+    _, size, digest, _ = EC_JOSE[alg]
+    assert len(signature) == 2 * size, len(signature)
+    integers = der_int(signature[:size]) + der_int(signature[size:])
+    sig.write_bytes(bytes((48, len(integers))) + integers)
+    openssl(
+        "dgst",
+        digest,
+        "-keyform",
+        "DER",
+        "-verify",
+        key,
+        "-signature",
+        sig,
+        data=signing_input,
+    )
+
+
+def public_spki(key):
+    der, _ = openssl("pkey", "-in", key, "-pubout", "-outform", "DER")
+    return der
+
+
+def plant_account_key(path, ca, alg):
+    """Write account.key where the module looks for this CA's account."""
+    digest = hashlib.sha256(f"{ca.base}/directory".encode()).hexdigest()[:16]
+    directory = path / "store" / "accounts" / digest
+    directory.mkdir(parents=True, mode=0o700)
+    (path / "store" / "accounts").chmod(0o700)
+    key = directory / "account.key"
+    if alg in EC_JOSE:
+        args = ("-algorithm", "EC", "-pkeyopt", f"ec_paramgen_curve:{EC_JOSE[alg][0]}")
+    else:
+        args = ("-algorithm", alg)
+    pem, _ = openssl("genpkey", *args)
+    descriptor = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(pem)
+    return key
+
+
+def fetch_key_authorization(path, token, name):
+    import http.client
+    import socket
+
+    class UnixHTTP(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(5)
+            self.sock.connect(str(path / "http.sock"))
+
+    connection = UnixHTTP(name, timeout=5)
+    try:
+        connection.request("GET", f"/.well-known/acme-challenge/{token}")
+        response = connection.getresponse()
+        body = response.read()
+    finally:
+        connection.close()
+    assert response.status == 200, (response.status, body[:200])
+    return body.decode("ascii")
+
+
+class MldsaHandler(Handler):
+    def signed(self):
+        if self.verified is not None:
+            return self.verified
+        ca = self.server
+        assert self.headers["Content-Type"] == "application/jose+json"
+        length = int(self.headers["Content-Length"])
+        assert 0 < length < 65536
+        env = json.loads(self.rfile.read(length))
+        assert set(env) == {"protected", "payload", "signature"}
+        self.protected = canonical_b64(env["protected"])
+        meta = json.loads(self.protected)
+        assert meta["url"] == ca.base + self.path, meta["url"]
+        self.signed_url = meta["url"]
+        assert meta["nonce"] in ca.nonces, "nonce must be issued and single use"
+        ca.nonces.remove(meta["nonce"])
+        alg = meta["alg"]
+        if self.path == "/account":
+            assert set(meta) == {"jwk", "alg", "nonce", "url"}
+            account = (alg, meta["jwk"], jws_key(alg, meta["jwk"]))
+            assert ca.account in (None, account), "account key changed"
+            ca.account = account
+        else:
+            assert set(meta) == {"kid", "alg", "nonce", "url"}
+            assert meta["kid"] == ca.base + "/account-id"
+            assert ca.account is not None and alg == ca.account[0], alg
+        assert alg == ca.expect_alg, (alg, ca.expect_alg)
+        signing_input = f"{env['protected']}.{env['payload']}".encode()
+        signature = canonical_b64(env["signature"])
+        verify_jws(alg, ca.account[2], signing_input, signature, ca.path)
+        ca.verified.append(alg)
+        self.verified = canonical_b64(env["payload"]), meta["nonce"]
+        return self.verified
+
+    def check_eab(self, data):
+        import hmac
+
+        ca = self.server
+        eab = data["externalAccountBinding"]
+        assert set(eab) == {"protected", "payload", "signature"}, eab
+        inner = json.loads(canonical_b64(eab["protected"]))
+        assert inner == {"alg": "HS256", "kid": EAB_KID, "url": ca.base + "/account"}
+        payload = canonical_b64(eab["payload"])
+        assert json.loads(payload) == ca.account[1], "EAB payload is not the jwk"
+        jwk = json_member_bytes(self.protected, "jwk")
+        assert jwk == payload, "EAB jwk bytes differ"
+        mac = hmac.new(
+            ca.eab_key,
+            f"{eab['protected']}.{eab['payload']}".encode(),
+            hashlib.sha256,
+        ).digest()
+        assert hmac.compare_digest(canonical_b64(eab["signature"]), mac), "EAB MAC"
+        ca.eab_checked += 1
+
+    def do_POST(self):
+        ca = self.server
+        self.verified = None
+        payload, nonce = self.signed()
+        if self.path == "/account":
+            ca.account_posts.append((payload, nonce))
+            data = json.loads(payload)
+            members = {"termsOfServiceAgreed"}
+            if ca.scenario == "mldsa-eab":
+                members.add("externalAccountBinding")
+                self.check_eab(data)
+            assert set(data) == members and data["termsOfServiceAgreed"] is True
+            if ca.scenario == "mldsa-bad-alg":
+                self.reply(400, BAD_ALG)
+                return
+            if ca.first_account_error and len(ca.account_posts) == 1:
+                self.reply(*ca.first_account_error)
+                return
+            if ca.scenario == "mldsa-bad-nonce":
+                if len(ca.account_posts) == 1:
+                    ca.fresh.clear()
+                    self.reply(400, BAD_NONCE, fresh=True)
+                    return
+                check_nonce_retry(ca.account_posts[0], ca.account_posts[-1], ca.fresh)
+            self.reply(201, {}, location="/account-id")
+            return
+        if self.path == "/new-order" and ca.scenario == "mldsa-bad-nonce":
+            ca.order_posts.append((payload, nonce))
+            if len(ca.order_posts) == 1:
+                ca.fresh.clear()
+                self.reply(400, BAD_NONCE, fresh=True)
+                return
+            check_nonce_retry(ca.order_posts[0], ca.order_posts[-1], ca.fresh)
+        if self.path.startswith("/challenge/"):
+            token = f"token-{self.path.split('/')[-1]}"
+            served = fetch_key_authorization(ca.path, token, ca.names[0])
+            expected = f"{token}.{jwk_thumbprint(ca.account[1])}"
+            assert served == expected, (served, expected)
+            ca.key_authorizations.append(served)
+        super().do_POST()
+
+
+class MldsaCA(CA):
+    def __init__(self, path, scenario, cert, key, names):
+        super().__init__(path, scenario, cert, key, names)
+        self.RequestHandlerClass = MldsaHandler
+        self.expect_alg = MLDSA[scenario]
+        self.account = None
+        self.account_posts = []
+        self.first_account_error = None
+        self.order_posts = []
+        self.key_authorizations = []
+        self.verified = []
+        self.eab_key = os.urandom(32)
+        self.eab_checked = 0
+
+
+def mldsa_selftest(root):
+    """Show the fixture's AKP checks reject what they must."""
+    path = root / "mldsa-fixture-selftest"
+    path.mkdir()
+    key = path / "zero-seed.pem"
+    pem, _ = openssl(
+        "genpkey", "-algorithm", "ML-DSA-65", "-pkeyopt", "hexseed:" + "00" * 32
+    )
+    key.write_bytes(pem)
+    spki = public_spki(key)
+    assert spki[: len(MLDSA65_SPKI)] == MLDSA65_SPKI and len(spki) == 22 + MLDSA65_PUB
+    jwk = {"alg": "ML-DSA-65", "kty": "AKP", "pub": b64url(spki[len(MLDSA65_SPKI) :])}
+    assert jwk["pub"].startswith("QksvJn5Y1bO0"), jwk["pub"][:12]
+    assert jwk_thumbprint(jwk) == RFC9964_THUMBPRINT, jwk_thumbprint(jwk)
+    assert jws_key("ML-DSA-65", jwk) == spki
+    data = path / "input"
+    data.write_bytes(b"eyJhbGciOiJNTC1EU0EtNjUifQ.e30")
+    signature, _ = openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", data)
+    verify_jws("ML-DSA-65", spki, data.read_bytes(), signature, path)
+    ec_key = path / "p256.pem"
+    ec_key.write_bytes(
+        openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256")[0]
+    )
+    ec_spki = public_spki(ec_key)
+    point = ec_spki[-64:]
+    ec_jwk = {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": b64url(point[:32]),
+        "y": b64url(point[32:]),
+    }
+    assert jws_key("ES256", ec_jwk) == ec_spki
+    spaced = b' { "url" : "u" ,\n "jwk"\t:  {"k": [1, "}"]} , "n":0 } '
+    assert json_member_bytes(spaced, "jwk") == b'{"k": [1, "}"]}'
+    assert json_member_bytes(b'{"a":{"jwk":1},"jwk":2}', "jwk") == b"2"
+    flipped = bytes((signature[0] ^ 1,)) + signature[1:]
+    rejected = {
+        "jwk with priv": lambda: jws_key(
+            "ML-DSA-65", {**jwk, "priv": b64url(bytes(32))}
+        ),
+        "ES384 header over AKP jwk": lambda: jws_key("ES384", jwk),
+        "ES256 header over AKP jwk": lambda: jws_key("ES256", jwk),
+        "ML-DSA-65 header over EC jwk": lambda: jws_key("ML-DSA-65", ec_jwk),
+        "nested jwk only": lambda: json_member_bytes(b'{"a":{"jwk":1}}', "jwk"),
+        "duplicate jwk": lambda: json_member_bytes(b'{"jwk":1,"jwk":1}', "jwk"),
+        "EC x/y boundary shifted": lambda: jws_key(
+            "ES256", {**ec_jwk, "x": b64url(point[:31]), "y": b64url(point[31:])}
+        ),
+        "ML-DSA-44 header": lambda: jws_key("ML-DSA-44", {**jwk, "alg": "ML-DSA-44"}),
+        "jwk alg ML-DSA-87": lambda: jws_key("ML-DSA-65", {**jwk, "alg": "ML-DSA-87"}),
+        "kty EC with AKP members": lambda: jws_key("ML-DSA-65", {**jwk, "kty": "EC"}),
+        "pub one byte short": lambda: jws_key(
+            "ML-DSA-65", {**jwk, "pub": b64url(spki[len(MLDSA65_SPKI) : -1])}
+        ),
+        "padded pub": lambda: jws_key("ML-DSA-65", {**jwk, "pub": jwk["pub"] + "="}),
+        "padded signature": lambda: canonical_b64(b64url(signature) + "="),
+        "short signature": lambda: verify_jws(
+            "ML-DSA-65", spki, data.read_bytes(), signature[:-1], path
+        ),
+        "tampered signature": lambda: verify_jws(
+            "ML-DSA-65", spki, data.read_bytes(), flipped, path
+        ),
+        "tampered input": lambda: verify_jws(
+            "ML-DSA-65", spki, data.read_bytes() + b"x", signature, path
+        ),
+    }
+    for name, check in rejected.items():
+        try:
+            check()
+        except (AssertionError, subprocess.CalledProcessError):
+            continue
+        raise AssertionError(f"fixture accepted {name}")
+    print(
+        f"PASS mldsa-fixture-selftest: RFC 9964 thumbprint, {len(rejected)} rejections"
+    )
+
+
+def run_mldsa_case(nginx, root, cert, key, scenario):
+    if scenario == "mldsa-fixture-selftest":
+        mldsa_selftest(root)
+        return
+    path = root / scenario
+    path.mkdir()
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    log = path / "error.log"
+    log.touch()
+    with ExitStack() as cleanup:
+        ca = cleanup.enter_context(
+            running_ca(path, scenario, cert, key, (NAME,), factory=MldsaCA)
+        )
+        account_key = plant_account_key(path, ca, MLDSA[scenario])
+        planted = account_key.read_bytes()
+        peers = []
+        if scenario == "mldsa-bad-alg":
+            # Two ordinary failures must arm a kick that revisits every CA.
+            for name, status, problem in (
+                (OTHER, 503, BAD_ALG),
+                (
+                    "lookalike.example.test",
+                    400,
+                    {
+                        **BAD_ALG,
+                        "type": "urn:ietf:params:fake:error:badSignatureAlgorithm",
+                    },
+                ),
+            ):
+                peer = cleanup.enter_context(
+                    running_ca(path, "mldsa-order", cert, key, (name,), factory=MldsaCA)
+                )
+                peer.first_account_error = status, problem
+                peer_key = plant_account_key(path, peer, peer.expect_alg)
+                peers.append((peer, peer_key, peer_key.read_bytes()))
+        peer_servers = "".join(
+            f"""
+    server {{ listen unix:{path}/nginx.sock ssl; listen unix:{path}/http.sock;
+        server_name {peer.names[0]}; autocert on;
+        autocert_ca {peer.base}/directory;
+        autocert_ca_trusted_certificate {cert};
+        autocert_ca_issuance_certificate {cert};
+    }}
+"""
+            for peer, _, _ in peers
+        )
+        eab = (
+            f'autocert_eab_kid "{EAB_KID}";'
+            f' autocert_eab_hmac_key "{b64url(ca.eab_key)}";'
+            if scenario == "mldsa-eab"
+            else ""
+        )
+        config = path / "nginx.conf"
+        config.write_text(
+            f"""
+daemon off;
+master_process off;
+pid {path}/nginx.pid;
+error_log {log} debug;
+events {{ worker_connections 64; }}
+http {{
+    autocert_ca {ca.base}/directory;
+    autocert_ca_trusted_certificate {cert};
+    autocert_ca_issuance_certificate {cert};
+    autocert_store_path {path}/store;
+    autocert_renew_before 1h;
+    autocert_runtime_ttl 1s;
+    autocert_profile {CLASSIC};
+    {eab}
+    server {{ listen unix:{path}/nginx.sock ssl; listen unix:{path}/http.sock;
+        server_name {NAME}; autocert on;
+    }}
+    {peer_servers}
+}}
+""",
+            encoding="ascii",
+        )
+        proc = subprocess.Popen(
+            [nginx, "-p", str(path), "-c", str(config), "-e", str(log)],
+            stdout=subprocess.DEVNULL,
+        )
+        cleanup.callback(stop_nginx, proc)
+        check_mldsa_case(scenario, path, log, proc, ca, account_key, peers)
+        assert account_key.read_bytes() == planted, "account.key was rewritten"
+        assert "generating account key" not in log.read_text()
+        assert not ca.failures, ca.failures
+    if peers:
+        print("PASS bootstrap retry: terminal CA skipped, both retryable CAs issued")
+    print(f"PASS {scenario}: {len(ca.verified)} JWS verified, account.key unchanged")
+
+
+def check_mldsa_case(scenario, path, log, proc, ca, account_key, peers):
+    if scenario in {"mldsa-bad-alg", "mldsa-44"}:
+        marker = (
+            f"ACME account registration failed for {ca.base}/directory"
+            if scenario == "mldsa-bad-alg"
+            else "autocert: parse account key"
+        )
+        wait_for(lambda: marker in log.read_text(), proc, ca, log, f"no {marker!r}")
+        if peers:
+            wait_for(
+                lambda: all(
+                    (path / "store" / peer.names[0] / "fullchain.pem").is_file()
+                    for peer, _, _ in peers
+                ),
+                proc,
+                ca,
+                log,
+                "the retryable CAs did not recover after the bootstrap kick",
+                timeout=45,
+            )
+            assert (
+                log.read_text().count("retrying bootstrap for the dead CA(s)") == 1
+            ), "the rejected CA kept the bootstrap timer armed"
+            for peer, peer_key, planted in peers:
+                assert len(peer.account_posts) == 2, peer.account_posts
+                assert peer_key.read_bytes() == planted, (
+                    "peer account.key was rewritten"
+                )
+                assert not peer.failures, peer.failures
+        else:
+            time.sleep(3)
+            assert proc.poll() is None, "nginx exited"
+        posts = 1 if scenario == "mldsa-bad-alg" else 0
+        assert len(ca.account_posts) == posts, ca.account_posts
+        assert ca.created == [], ca.created
+        if scenario == "mldsa-bad-alg":
+            # The rejected newAccount was signed by the planted key itself.
+            assert ca.account[2] == public_spki(account_key)
+            notes = [x for x in log.read_text().splitlines() if "newAccount" in x]
+            problem = f'newAccount problem type "{BAD_ALG["type"]}"'
+            assert any(problem in x for x in notes), notes
+        return
+    chain = path / "store" / NAME / "fullchain.pem"
+    wait_for(chain.is_file, proc, ca, log, f"{NAME} was not published")
+    text, _ = openssl("x509", "-in", chain, "-text", "-noout")
+    assert b"ASN1 OID: secp384r1" in text
+    assert ca.account[2] == public_spki(account_key)
+    assert len(ca.account_posts) == (2 if scenario == "mldsa-bad-nonce" else 1)
+    assert len(ca.order_posts) == (2 if scenario == "mldsa-bad-nonce" else 0)
+    assert ca.created == [CLASSIC] and ca.finalized == [CLASSIC], ca.created
+    assert len(ca.key_authorizations) == 1, ca.key_authorizations
+    assert ca.eab_checked == (1 if scenario == "mldsa-eab" else 0), ca.eab_checked
+    assert set(ca.verified) == {ca.expect_alg} and len(ca.verified) >= 5, ca.verified
+    grandfathered = "grandfathered" in log.read_text()
+    assert grandfathered == (scenario == "p256-account"), grandfathered
+
+
 @contextmanager
-def running_ca(path, scenario, cert, key, names):
+def running_ca(path, scenario, cert, key, names, factory=None):
     stopping = threading.Event()
-    with CA(path, scenario, cert, key, names) as ca:
+    with (factory or CA)(path, scenario, cert, key, names) as ca:
 
         def serve():
             while not stopping.is_set():
@@ -1534,6 +2056,9 @@ def wait_for(predicate, proc, ca, log, explanation, timeout=14):
 
 
 def run_case(nginx, root, cert, key, scenario):
+    if scenario in MLDSA:
+        run_mldsa_case(nginx, root, cert, key, scenario)
+        return
     path = root / scenario
     path.mkdir()
     (path / "logs").mkdir()
@@ -2014,6 +2539,7 @@ def main():
             "baseline",
             "bad-nonce",
             "bad-nonce-refresh-failure",
+            *MLDSA,
             "plain-description",
             "valid-uri",
             "valid-ipv6",
