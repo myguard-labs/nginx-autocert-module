@@ -2255,6 +2255,8 @@ RECOVERY = (
     "recovery-next-rejected",
     "recovery-bad-nonce",
     "recovery-bad-nonce-twice",
+    "recovery-switch-after-bad-nonce",
+    "recovery-switch-after-bad-nonce-twice",
     "recovery-switch-nonce-error",
     "recovery-retry-nonce-error",
     "recovery-register-nonce-error",
@@ -2276,6 +2278,8 @@ RECOVERY = (
     "recovery-pending-inplace-discard",
     "recovery-current-inplace",
     "recovery-current-inplace-promote",
+    "recovery-current-private-mismatch",
+    "recovery-pending-private-mismatch",
     "recovery-pending-corrupt",
     "recovery-pending-reopen-error",
     "recovery-pending-swap",
@@ -2452,6 +2456,34 @@ def plant_account_key(path, ca, alg, name="account.key"):
     return key
 
 
+def mismatched_ec_private(pem):
+    """Change only the EC private scalar inside a PKCS#8 key."""
+    label = b"PRIVATE KEY"
+    header = b"-----BEGIN " + label + b"-----"
+    footer = b"-----END " + label + b"-----"
+    match = re.fullmatch(
+        re.escape(header) + rb"\s+([A-Za-z0-9+/=\s]+)" + re.escape(footer) + rb"\s*",
+        pem,
+    )
+    assert match, "expected an unencrypted PKCS#8 key"
+    outer = der_items(base64.b64decode(match.group(1)))
+    assert len(outer) == 1 and outer[0][0] == 0x30
+    fields = der_items(outer[0][2])
+    assert [item[0] for item in fields[:3]] == [0x02, 0x30, 0x04]
+    ec = der_items(fields[2][2])
+    assert len(ec) == 1 and ec[0][0] == 0x30
+    ec_fields = der_items(ec[0][2])
+    assert [item[0] for item in ec_fields[:2]] == [0x02, 0x04]
+    scalar = bytearray(ec_fields[1][2])
+    assert len(scalar) == 48, "expected a P-384 scalar"
+    scalar[-1] ^= 1
+    ec_fields[1] = (0x04, der_tlv(0x04, bytes(scalar)), bytes(scalar))
+    fields[2] = (0x04, der_tlv(0x04, der_seq(*(item[1] for item in ec_fields))), b"")
+    der = der_seq(*(item[1] for item in fields))
+    body = base64.encodebytes(der).rstrip(b"\n")
+    return header + b"\n" + body + b"\n" + footer + b"\n"
+
+
 def fetch_key_authorization(path, token, name):
     import http.client
     import socket
@@ -2626,14 +2658,25 @@ class RecoveryHandler(MldsaHandler):
         key = self.account_key[2]
         ca.account_posts.append((ca.keys[key], payload, nonce))
         ca.requests.append(("POST", ca.keys[key]))
-        if (ca.scenario == "recovery-current-inplace" and ca.keys[key] == "old") or (
-            ca.scenario == "recovery-current-inplace-promote" and ca.keys[key] == "next"
+        if (
+            (ca.scenario == "recovery-current-inplace" and ca.keys[key] == "old")
+            or (
+                ca.scenario == "recovery-current-inplace-promote"
+                and ca.keys[key] == "next"
+            )
+            or (
+                ca.scenario == "recovery-current-private-mismatch"
+                and ca.keys[key] == "old"
+            )
         ):
             ca.current_key.write_bytes(ca.changed_current)
         if ca.scenario == "recovery-pending-inplace-discard" and ca.keys[key] == "old":
             ca.pending.write_bytes(ca.changed_pending)
         if ca.keys[key] == "next":
-            if ca.scenario == "recovery-pending-corrupt":
+            if ca.scenario in {
+                "recovery-pending-corrupt",
+                "recovery-pending-private-mismatch",
+            }:
                 ca.pending.write_bytes(ca.changed_pending)
             elif ca.scenario in {
                 "recovery-pending-reopen-error",
@@ -2671,15 +2714,35 @@ class RecoveryHandler(MldsaHandler):
         }:
             (ca.path / "fail-pending-recheck").touch()
 
-        if ca.scenario in {
-            "recovery-retry-nonce-error",
-            "recovery-register-nonce-error",
-            "recovery-bad-nonce-empty",
-            "recovery-bad-nonce-invalid",
-        } or (
-            ca.scenario in {"recovery-bad-nonce", "recovery-bad-nonce-twice"}
-            and (
-                len(ca.account_posts) == 1 or ca.scenario == "recovery-bad-nonce-twice"
+        if (
+            ca.scenario
+            in {
+                "recovery-retry-nonce-error",
+                "recovery-register-nonce-error",
+                "recovery-bad-nonce-empty",
+                "recovery-bad-nonce-invalid",
+            }
+            or (
+                ca.scenario in {"recovery-bad-nonce", "recovery-bad-nonce-twice"}
+                and (
+                    len(ca.account_posts) == 1
+                    or ca.scenario == "recovery-bad-nonce-twice"
+                )
+            )
+            or (
+                ca.scenario
+                in {
+                    "recovery-switch-after-bad-nonce",
+                    "recovery-switch-after-bad-nonce-twice",
+                }
+                and (
+                    (ca.keys[key] == "old" and len(ca.account_posts) == 1)
+                    or (ca.keys[key] == "next" and len(ca.account_posts) == 3)
+                    or (
+                        ca.scenario == "recovery-switch-after-bad-nonce-twice"
+                        and ca.keys[key] == "next"
+                    )
+                )
             )
         ):
             response_nonce = self.reply(
@@ -2696,6 +2759,8 @@ class RecoveryHandler(MldsaHandler):
             )
             if len(ca.account_posts) == 1:
                 ca.bad_nonce_response = response_nonce
+            elif ca.keys[key] == "next" and len(ca.account_posts) == 3:
+                ca.pending_bad_nonce_response = response_nonce
         elif ca.scenario == "recovery-transient":
             self.reply(503, {"type": "urn:ietf:params:acme:error:serverInternal"})
         elif ca.scenario == "recovery-peer-closed":
@@ -3130,7 +3195,12 @@ def run_recovery_case(nginx, root, cert, tls_key, scenario):
             path,
             ca,
             "ES384"
-            if scenario in {"recovery-bad-alg-ec", "recovery-current-bad-alg"}
+            if scenario
+            in {
+                "recovery-bad-alg-ec",
+                "recovery-current-bad-alg",
+                "recovery-pending-private-mismatch",
+            }
             else "ML-DSA-65",
             "account.key.next",
         )
@@ -3147,6 +3217,12 @@ def run_recovery_case(nginx, root, cert, tls_key, scenario):
             changed = plant_account_key(path, ca, "ES384", "changed-current.key")
             ca.changed_current = changed.read_bytes()
             changed.unlink()
+        elif scenario == "recovery-current-private-mismatch":
+            ca.changed_current = mismatched_ec_private(old)
+            candidate = key.with_name("mismatched.key")
+            candidate.write_bytes(ca.changed_current)
+            assert public_spki(candidate) == old_spki
+            candidate.unlink()
         if scenario in {
             "recovery-pending-inplace",
             "recovery-pending-inplace-discard",
@@ -3154,6 +3230,12 @@ def run_recovery_case(nginx, root, cert, tls_key, scenario):
             changed = plant_account_key(path, ca, "ML-DSA-65", "changed.key")
             ca.changed_pending = changed.read_bytes()
             changed.unlink()
+        elif scenario == "recovery-pending-private-mismatch":
+            ca.changed_pending = mismatched_ec_private(new)
+            candidate = key.with_name("mismatched.key")
+            candidate.write_bytes(ca.changed_pending)
+            assert public_spki(candidate) == next_spki
+            candidate.unlink()
         elif scenario == "recovery-pending-swap":
             changed = pending.with_name("changed.key")
             changed.write_bytes(new)
@@ -3222,6 +3304,7 @@ def run_recovery_case(nginx, root, cert, tls_key, scenario):
         }
         if scenario in {
             "recovery-next",
+            "recovery-pending-private-mismatch",
             "recovery-rename-error",
             "recovery-rename-crash",
             "recovery-sync-interrupted",
@@ -3233,6 +3316,8 @@ def run_recovery_case(nginx, root, cert, tls_key, scenario):
             "recovery-pending-reopen-error",
             "recovery-pending-swap",
             "recovery-pending-fifo",
+            "recovery-switch-after-bad-nonce",
+            "recovery-switch-after-bad-nonce-twice",
         }:
             ca.active_key = next_spki
         elif scenario not in {
@@ -3425,6 +3510,9 @@ http {{
             "recovery-bad-alg-ec": "account key recovery failed, status 400",
             "recovery-next-rejected": "account key recovery failed, status 400",
             "recovery-bad-nonce-twice": "account key recovery failed, status 400",
+            "recovery-switch-after-bad-nonce-twice": (
+                "account key recovery failed, status 400"
+            ),
             "recovery-accounts-dir-mode": (
                 "accounts directory is writable by group/other"
             ),
@@ -3454,6 +3542,12 @@ http {{
             ),
             "recovery-current-inplace": "account key files changed during recovery",
             "recovery-current-inplace-promote": (
+                "account key files changed during recovery"
+            ),
+            "recovery-current-private-mismatch": (
+                "account key files changed during recovery"
+            ),
+            "recovery-pending-private-mismatch": (
                 "account key files changed during recovery"
             ),
             "recovery-pending-corrupt": "account key files changed during recovery",
@@ -3621,6 +3715,8 @@ http {{
             "recovery-next-rejected": ["old", "next"],
             "recovery-bad-nonce": ["old", "old"],
             "recovery-bad-nonce-twice": ["old", "old"],
+            "recovery-switch-after-bad-nonce": ["old", "old", "next", "next"],
+            "recovery-switch-after-bad-nonce-twice": ["old", "old", "next", "next"],
             "recovery-switch-nonce-error": ["old"],
             "recovery-retry-nonce-error": ["old"],
             "recovery-register-nonce-error": ["old"],
@@ -3634,6 +3730,8 @@ http {{
             "recovery-pending-inplace-discard": ["old"],
             "recovery-current-inplace": ["old"],
             "recovery-current-inplace-promote": ["old", "next"],
+            "recovery-current-private-mismatch": ["old"],
+            "recovery-pending-private-mismatch": ["old", "next"],
             "recovery-pending-corrupt": ["old", "next"],
             "recovery-pending-reopen-error": ["old", "next"],
             "recovery-pending-swap": ["old", "next"],
@@ -3661,6 +3759,20 @@ http {{
                 ("POST", "old"),
                 ("POST", "old"),
             ], ca.requests
+        elif scenario in {
+            "recovery-switch-after-bad-nonce",
+            "recovery-switch-after-bad-nonce-twice",
+        }:
+            assert ca.requests == [
+                ("GET", "nonce"),
+                ("POST", "old"),
+                ("POST", "old"),
+                ("GET", "nonce"),
+                ("POST", "next"),
+                ("POST", "next"),
+            ], ca.requests
+            assert ca.account_posts[1][2] == ca.bad_nonce_response
+            assert ca.account_posts[3][2] == ca.pending_bad_nonce_response
         if scenario.startswith("recovery-bad-nonce") and scenario not in {
             "recovery-bad-nonce-no-nonce",
             "recovery-bad-nonce-empty",
@@ -3683,6 +3795,7 @@ http {{
                 ca.changed_current
                 if scenario
                 in {"recovery-current-inplace", "recovery-current-inplace-promote"}
+                or scenario == "recovery-current-private-mismatch"
                 else new
                 if renamed
                 else old
@@ -3708,6 +3821,7 @@ http {{
                     "recovery-pending-inplace",
                     "recovery-pending-inplace-discard",
                     "recovery-pending-corrupt",
+                    "recovery-pending-private-mismatch",
                 }
                 else new
             )

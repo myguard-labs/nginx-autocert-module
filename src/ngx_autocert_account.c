@@ -1035,6 +1035,7 @@ ngx_autocert_account_key_contents_unchanged(ngx_autocert_account_t *acct,
     ngx_file_uniq_t                   ino;
     ngx_uint_t                        same = 0;
     const char                       *leaf, *suffix;
+    EVP_PKEY_CTX                     *ctx;
     int                               fd;
 
     leaf = next ? NGX_AUTOCERT_ACCOUNT_KEY_NEXT : "account.key";
@@ -1046,8 +1047,14 @@ ngx_autocert_account_key_contents_unchanged(ngx_autocert_account_t *acct,
     if (fd == -1) {
         return 0;
     }
-    if (ngx_autocert_account_read_key(acct, fd, suffix, &key, &ino) == NGX_OK) {
-        same = ino == expected_ino && EVP_PKEY_eq(key, probed) == 1;
+    if (ngx_autocert_account_read_key(acct, fd, suffix, &key, &ino) == NGX_OK
+        && ino == expected_ino && EVP_PKEY_eq(key, probed) == 1)
+    {
+        ctx = EVP_PKEY_CTX_new(key, NULL);
+        if (ctx != NULL) {
+            same = EVP_PKEY_pairwise_check(ctx) == 1;
+            EVP_PKEY_CTX_free(ctx);
+        }
     }
     (void) ngx_autocert_close(fd);
     if (key != NULL) {
