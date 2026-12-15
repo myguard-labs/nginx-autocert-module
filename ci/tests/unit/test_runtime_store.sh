@@ -60,7 +60,7 @@ fi
 "${CC:-gcc}" -O2 ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -Wall -Wextra -Werror \
 	-ffunction-sections -fdata-sections "${INC[@]}" \
 	"$DIR/test_runtime_store.c" "$NGX/src/core/ngx_string.c" \
-	"$NGX/src/core/ngx_inet.c" -Wl,--gc-sections -o "$BUILD/test_runtime_store"
+	"$NGX/src/core/ngx_inet.c" -Wl,--gc-sections -lcrypto -o "$BUILD/test_runtime_store"
 
 fixtures=$(mktemp -d "$BUILD/fixtures.XXXXXX")
 trap 'rm -rf -- "$fixtures"' EXIT
