@@ -327,14 +327,13 @@ Each alternate has its own poll budget of six requests. A `202` waits for its
 `Retry-After`, or five seconds without one, plus up to 10% jitter. An invalid
 `Retry-After`, a `4xx` answer including `429` or a certificate that fails the
 same checks quarantines that alternate. A wait longer than an hour, or a spent
-budget, abandons it. Neither outcome affects the standalone certificate, which
-is reported before any alternate is polled. If memory runs out while the links
-are read, the order skips alternates and keeps the standalone certificate.
-Between polls the order releases
-the shared slot, so classical renewals keep running. The draft never
-stores or installs a passing certificate; it is discarded when the order
-ends, and keeping it for publication is a later step. It has no built-in
-public CA mapping.
+budget, abandons it. The module publishes the validated standalone certificate
+to a private snapshot before polling any alternate. A publication failure stops
+that order's alternate polls. If memory runs out while
+the links are read, the order skips alternates and keeps the standalone
+certificate. The order releases the shared slot between polls so classical
+renewals keep running. Serving still uses the classical store. Alternates
+remain in memory for the order's lifetime. Configure the CA mapping explicitly.
 
 A Merkle Tree Certificate (MTC) is checked against the MTC CA anchors in
 `autocert_pqc_mtc_ca <file>;`. The file holds one or more PEM `CERTIFICATE`
@@ -599,7 +598,11 @@ certificate while a matching managed certificate is unavailable.
 
 The store root is `autocert_store_path` (default `autocert`, resolved against the nginx
 prefix). On disk a domain maps to a segment: literal names use themselves; a
-wildcard `*.rest` is stored under `_wildcard_.rest`; an IPv6 address under
+wildcard `*.rest` uses `_wildcard_.rest` while that name fits a 255-byte
+filesystem component, then uses `_wildcard_sha256_<digest>` for longer names.
+The writer shortens only the staging sibling when `.tmp` would overflow;
+existing wildcard live directories keep their names. An IPv6
+address is stored under
 `_ip6_<normalized-hex>` (IPv4 verbatim). Certificates are committed
 atomically via `renameat2` on Linux ≥ 3.15: the whole per-domain directory is
 swapped in one syscall, so a half-written pair is never served. On a POSIX
@@ -618,9 +621,8 @@ brief window between the two renames sees a key/cert mismatch, which is
 rejected and retried rather than served; a crash in that window self-heals,
 because a corrupt stored cert is treated as due for reissue.
 
-For a wildcard the cache entry, store dir, and the
-≤1 stat/sec throttle are keyed by the shared `_wildcard_.<rest>` segment — one
-entry for all subdomains, not per concrete SNI.
+For a wildcard the cache entry, store dir, and the ≤1 stat/sec throttle use
+the same mapped segment — one entry for all subdomains, not per concrete SNI.
 
 **`default`** — files live directly under `<path>` (the module's own hardened layout):
 
@@ -650,6 +652,36 @@ stored alongside it with a `.rsa.` infix — `privkey.rsa.pem` / `fullchain.rsa.
 directory. A single `autocert_key_type rsa…;` writes only the `.rsa.` files; a dual
 EC+RSA config writes both sets side by side. The suffix is keyed on the key type,
 not on single-vs-dual.
+
+**Standalone PQ snapshots.** Both layouts use
+`<path>/.pqc/<domain>/standalone` (`0600`, inside `0700` directories), under
+the existing store singleton lock. The private file contains a versioned
+header, the downloaded PEM chain with any embedded proof, and its matching
+PKCS#8 private key. The header records the leaf's UTC validity interval,
+the ACME profile, the configured challenge and whether the CA reused an
+authorization. A challenge rejected as already valid records `unknown`, since
+the recovery poll cannot establish when the CA accepted it. SHA-256 digests
+identify the directory, order and certificate
+URLs without storing their text.
+
+The trust record distinguishes ACME-only delivery, an X.509 issuance anchor
+(the verified chain terminator's DER SHA-256), and successful MTC proof
+verification (SHA-256 of the loaded MTC CA bundle and, when loaded, the
+landmark and subtree files). A backend that accepts an MTC proof without
+verifying it records that fact separately from the issuance trust result.
+
+The writer flushes the file before publication. On POSIX, it normally uses a
+single rename. If the first install cannot use `RENAME_NOREPLACE`, it instead
+links the staged file into the live name, removes the staging name, and flushes
+the directory. A failed removal may leave a complete live snapshot and two
+names for the same inode while the order reports failure. The next writer
+removes the linked stage only after verifying that it is the private,
+same-inode pair. A failure before installation keeps the previous snapshot;
+the next writer discards any other private staging file left after an
+interruption. The writer rechecks both validity bounds immediately before
+installation. A post-install directory flush error reports an installed
+snapshot whose crash durability is uncertain. Windows uses the store's file
+flush and atomic NTFS file replacement.
 
 **Account keys** (per CA, both layouts):
 

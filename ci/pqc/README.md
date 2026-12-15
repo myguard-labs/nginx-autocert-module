@@ -51,8 +51,8 @@ independent of this scenario.
 The CA independently verifies ES384 JWS, account ID, URL and single-use nonces,
 and the leaf algorithm, identifier and self-signature of each finalize CSR.
 It observes one accepted PQ order after a real `badNonce` retry and multiple
-completed sweeps, a polled, downloaded and validated PQ certificate with no
-PQ publication, and unchanged classical issuance. It rejects a PQ download
+completed sweeps, a polled and validated PQ certificate published to its
+private snapshot, and unchanged classical issuance. It rejects a PQ download
 with a truncated chain, an oversized body, a SAN or key mismatch, an expired
 leaf or an untrusted issuer, and fails a valid PQ order without exactly
 one certificate URL. An MTC-shaped leaf fails on a backend that can
@@ -80,6 +80,21 @@ CA and mode isolation, rejection of a mismatched response profile, and retry
 after an ambiguous problem type. Two hold controls cover a configured CA
 without PQ attempt slots and expiry while a later order occupies the serial
 slot, without borrowing the runtime sweep timer.
+
+The `pq-store-*` scenarios compare the stored certificate and private key
+with the issued chain and public key, and check the recorded validity and
+provenance. A second nginx instance using the same store waits on the driver
+lock before publishing a replacement. Classical TLS still uses the original
+certificate under both layouts. The Linux fixture's private interposer exits
+the test nginx immediately before and immediately after replacing a snapshot.
+The reader sees a complete generation on each side, and the next writer
+clears the stale stage, including after an interrupted first publication.
+Fault controls distinguish a failed post-rename flush from an unpublished
+snapshot and prevent a candidate outside its validity window from replacing
+the last good one. A pre-existing symlink at the reserved staging name is
+refused, and failed publication prevents alternate polling. A recovered
+authorization records uncertain provenance. MTC order cases also check the
+stored proof and trust status.
 
 `pebble-control.py https://localhost:PORT` is a separate optional control for
 the pinned Pebble image with `PEBBLE_VA_ALWAYS_VALID=1` and
