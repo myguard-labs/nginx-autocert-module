@@ -2658,30 +2658,31 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
 }
 
 
-/* A validated PQ certificate variant. Publish standalone (variant 0) before
- * any alternate is polled; alternates remain in the order's memory. */
+/* Publish standalone before polling alternates. An alternate's publication
+ * result does not affect the completed standalone transaction. */
 static ngx_int_t
 ngx_autocert_pqc_candidate(ngx_autocert_order_t *order, ngx_uint_t variant,
     const ngx_autocert_pqc_validation_t *validation)
 {
-    ngx_int_t  rc;
+    ngx_int_t    rc;
+    ngx_uint_t   level;
+    const char  *result;
 
+    rc = ngx_autocert_order_publish_pq(order, variant, validation);
+    level = rc == NGX_OK ? NGX_LOG_NOTICE : NGX_LOG_ERR;
+    result = rc == NGX_OK ? "published"
+             : rc == NGX_DECLINED ? "installed; durability uncertain"
+             : "publication failed";
     if (variant == 0) {
-        rc = ngx_autocert_order_publish_pq(order, validation);
-        ngx_log_error((rc == NGX_OK ? NGX_LOG_NOTICE : NGX_LOG_ERR),
-                      order->log, 0,
+        ngx_log_error(level, order->log, 0,
                       "autocert: ML-DSA-65 standalone candidate ready for "
-                      "\"%V\" (%s)", &order->domain,
-                      rc == NGX_OK ? "published"
-                      : rc == NGX_DECLINED ? "installed; durability uncertain"
-                      : "publication failed");
-        return rc;
+                      "\"%V\" (%s)", &order->domain, result);
+    } else {
+        ngx_log_error(level, order->log, 0,
+                      "autocert: ML-DSA-65 alternate %ui candidate ready for "
+                      "\"%V\" (%s)", variant, &order->domain, result);
     }
-
-    ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
-                  "autocert: ML-DSA-65 alternate %ui candidate ready for "
-                  "\"%V\" (not published)", variant, &order->domain);
-    return NGX_OK;
+    return rc;
 }
 
 

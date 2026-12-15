@@ -331,9 +331,10 @@ budget, abandons it. The module publishes the validated standalone certificate
 to a private snapshot before polling any alternate. A publication failure stops
 that order's alternate polls. If memory runs out while
 the links are read, the order skips alternates and keeps the standalone
-certificate. The order releases the shared slot between polls so classical
-renewals keep running. Serving still uses the classical store. Alternates
-remain in memory for the order's lifetime. Configure the CA mapping explicitly.
+certificate. Each validated alternate is published to its own private snapshot.
+The order releases the shared slot between polls so classical renewals keep
+running. Serving still uses the classical store. Configure the CA mapping
+explicitly.
 
 A Merkle Tree Certificate (MTC) is checked against the MTC CA anchors in
 `autocert_pqc_mtc_ca <file>;`. The file holds one or more PEM `CERTIFICATE`
@@ -653,7 +654,7 @@ directory. A single `autocert_key_type rsa…;` writes only the `.rsa.` files; a
 EC+RSA config writes both sets side by side. The suffix is keyed on the key type,
 not on single-vs-dual.
 
-**Standalone PQ snapshots.** Both layouts use
+**PQ snapshots.** Both layouts use
 `<path>/.pqc/<domain>/standalone` (`0600`, inside `0700` directories), under
 the existing store singleton lock. The private file contains a versioned
 header, the downloaded PEM chain with any embedded proof, and its matching
@@ -663,6 +664,16 @@ authorization. A challenge rejected as already valid records `unknown`, since
 the recovery poll cannot establish when the CA accepted it. SHA-256 digests
 identify the directory, order and certificate
 URLs without storing their text.
+
+Alternates use the same format in the same directory, with `alternate-1` or
+`alternate-2` as the filename and variant field, based on the position among
+accepted Link targets. Each snapshot records the alternate's own signed
+certificate URL digest, certificate, validity, proof and trust provenance.
+An order can update either slot even as the CA changes its certificate URLs
+or the module generates a new key. The writer builds the replacement entirely
+from the validated download and current order, so a malformed prior header
+supplies no metadata. A delayed or failed alternate leaves any prior
+snapshot in its slot, the standalone snapshot and the other slot available.
 
 The trust record distinguishes ACME-only delivery, an X.509 issuance anchor
 (the verified chain terminator's DER SHA-256), and successful MTC proof

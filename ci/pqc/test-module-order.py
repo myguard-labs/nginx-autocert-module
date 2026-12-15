@@ -24,6 +24,8 @@ OTHER = "other.example.test"
 PQ = "test-mldsa65"
 DESCRIPTION = "data:text/plain,Fixture%20ML-DSA-65"
 CLASSIC = "test-classic"
+ALT_STORE_CASES = {"pq-alt-store-default", "pq-alt-store-certbot"}
+CERTBOT_CASES = {"pq-store-certbot", "pq-alt-store-certbot"}
 STORE_CASES = {
     "pq-store-default",
     "pq-store-certbot",
@@ -37,7 +39,7 @@ STORE_CASES = {
     "pq-store-noreplace-race",
     "pq-store-noreplace-cleanup",
     "pq-store-noreplace-cleanup-flush",
-}
+} | ALT_STORE_CASES
 PQ_VALIDATED = "ML-DSA-65 order validated"
 BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
 BAD_PROFILE = {"type": "urn:ietf:params:acme:error:invalidProfile"}
@@ -576,7 +578,11 @@ class CA(HTTPServer):
         self.failures = []
         self.orders = {}
         self.mtc = None
-        if scenario in MTC_EXPECT or scenario in MTC_CONFIG:
+        if (
+            scenario in MTC_EXPECT
+            or scenario in MTC_CONFIG
+            or (scenario in ALT_STORE_CASES and mtc_expect() == "verify")
+        ):
             self.mtc = MTCIssuer(path)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
@@ -656,7 +662,7 @@ class CA(HTTPServer):
                 self.mtc.add_subtree(0, 2, root)
             return leaf
         issuer, issuer_key = self.cert, self.key
-        validity = ["-days", 2]
+        validity = ["-days", 1 if scenario == "pq-alt-store-x509" else 2]
         extensions = ["-copy_extensions", "copy"]
         if scenario == "pq-key-mismatch":
             # A well-formed ML-DSA-65 request for the same name, another key.
@@ -1310,7 +1316,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, valid)
         elif action.startswith("alt-"):
             assert payload == b"" and order["profile"] == PQ, action
-            assert ca.scenario in ALT_EXPECT and order["leaf"] is not None
+            assert (
+                ca.scenario in ALT_EXPECT or ca.scenario in ALT_STORE_CASES
+            ) and order["leaf"] is not None
             if ca.alt_standalone_first is None:
                 ca.alt_standalone_first = pq_snapshot(ca.path).is_file()
             variant = int(action[4:])
@@ -1342,7 +1350,30 @@ class Handler(BaseHTTPRequestHandler):
         ca = self.server
         scenario = ca.scenario
         leaf = order["leaf"]
-        if scenario == "pq-alt-valid":
+        if scenario in ALT_STORE_CASES:
+            assert variant in {1, 2}
+            live = pq_snapshot(ca.path)
+            if "standalone_at_poll" not in order:
+                order["standalone_at_poll"] = sha256(live.read_bytes())
+            if index == 1 and variant == 1 and poll == 1:
+                assert not alternate_snapshot(ca.path, variant).exists()
+                self.reply(202, b"", retry_after=2)
+                return
+            if index == 3 and variant == 2:
+                self.reply(404, {})
+                return
+            kind = (
+                "pq-mtc-good"
+                if variant == 1 and ca.mtc is not None
+                else "pq-alt-store-x509"
+            )
+            alternate = ca.issue(
+                index + 100 * variant, order["csr"], order["name"], True, kind
+            )
+            assert alternate != leaf
+            order.setdefault("alternates", {})[variant] = (self.signed_url, alternate)
+            self.reply(200, alternate)
+        elif scenario == "pq-alt-valid":
             if variant == 1 and poll == 1:
                 self.reply(202, b"", retry_after=2)
                 return
@@ -1488,7 +1519,7 @@ def alt_links(ca, index):
         # A test build fails the allocation for this target (out of memory).
         nomem = f'</alt-nomem/{index}>;rel="alternate"'
         return [("Link", f"{two}, {nomem}")]
-    if scenario in ALT_EXPECT:
+    if scenario in ALT_EXPECT or scenario in ALT_STORE_CASES:
         return [("Link", two)]
     return ()
 
@@ -1612,12 +1643,18 @@ def pq_snapshot(path):
     return path / "store" / ".pqc" / NAME / "standalone"
 
 
+def alternate_snapshot(path, variant):
+    return pq_snapshot(path).with_name(f"alternate-{variant}")
+
+
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def check_pq_snapshot(ca, path, index, trust, anchor, proof="absent"):
-    assert path.is_file(), "validated standalone certificate has no private snapshot"
+def check_pq_snapshot(
+    ca, path, index, trust, anchor, proof="absent", *, alternate=None
+):
+    assert path.is_file(), f"validated certificate has no private snapshot: {path.name}"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     for directory in (path.parent, path.parent.parent):
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
@@ -1631,7 +1668,12 @@ def check_pq_snapshot(ca, path, index, trust, anchor, proof="absent"):
     assert chain_len > 0 and key_len > 0 and len(payload) == chain_len + key_len
     chain, key = payload[:chain_len], payload[chain_len:]
     order = ca.orders[index]
-    assert chain == order["leaf"], "snapshot changed the downloaded chain or proof"
+    url, expected_chain = (
+        (ca.cert_url(index), order["leaf"])
+        if alternate is None
+        else order["alternates"][alternate]
+    )
+    assert chain == expected_chain, "snapshot changed the downloaded chain or proof"
     cert_key, _ = openssl("x509", "-pubkey", "-noout", data=chain)
     private_key, _ = openssl("pkey", "-pubout", data=key)
     assert cert_key == private_key, "snapshot private key differs from certificate key"
@@ -1641,7 +1683,12 @@ def check_pq_snapshot(ca, path, index, trust, anchor, proof="absent"):
     ]
     assert [fields["not_before"], fields["not_after"]] == validity
     assert fields["identifier"] == NAME and fields["algorithm"] == "ML-DSA-65"
-    assert fields["variant"] == "standalone" and fields["profile"] == PQ
+    expected_variant = (
+        "standalone"
+        if alternate is None
+        else alternate_snapshot(ca.path, alternate).name
+    )
+    assert fields["variant"] == expected_variant and fields["profile"] == PQ
     assert fields["challenge"] == "http-01"
     authorization = (
         "unknown"
@@ -1651,12 +1698,12 @@ def check_pq_snapshot(ca, path, index, trust, anchor, proof="absent"):
         else "fresh"
     )
     assert fields["authorization"] == authorization
-    for field, url in (
+    for field, source_url in (
         ("directory_sha256", ca.base + "/directory"),
         ("order_sha256", ca.base + f"/order/{index}"),
-        ("certificate_url_sha256", ca.cert_url(index)),
+        ("certificate_url_sha256", url),
     ):
-        assert fields[field] == sha256(url.encode("ascii")), field
+        assert fields[field] == sha256(source_url.encode("ascii")), field
     assert (fields["trust"], fields["proof"], fields["anchor_sha256"]) == (
         trust,
         proof,
@@ -1774,16 +1821,26 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         print(f"PASS {ca.scenario}: {reason} intermediate kept prior snapshot")
         return
     classic = path / "store"
-    if ca.scenario == "pq-store-certbot":
+    if ca.scenario in CERTBOT_CASES:
         classic /= "live"
     classic /= NAME
     classical_files = {file: sha256(file.read_bytes()) for file in classic.iterdir()}
     expected_files = {"privkey.pem", "fullchain.pem"}
-    if ca.scenario == "pq-store-certbot":
+    if ca.scenario in CERTBOT_CASES:
         expected_files.update(("cert.pem", "chain.pem"))
     assert {file.name for file in classical_files} == expected_files
     chain = (classic / "fullchain.pem").read_bytes()
     classical_tls(path / "nginx.sock", ca, chain)
+
+    if ca.scenario in ALT_STORE_CASES:
+        check_pq_variant_store(
+            ca, proc, start, verify_publication, chain, anchor, prior
+        )
+        assert all(
+            sha256(file.read_bytes()) == digest
+            for file, digest in classical_files.items()
+        )
+        return
 
     if not anchored:
         assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
@@ -1912,6 +1969,65 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         print(
             "PASS pq-store-default: crash, flush, validity and reserved-path controls"
         )
+
+
+def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, prior):
+    standalone = pq_snapshot(ca.path)
+    first, second = (alternate_snapshot(ca.path, n) for n in (1, 2))
+    stage = first.with_suffix(".tmp")
+    mtc = ca.mtc is not None
+    first_trust = (
+        ("mtc", sha256((ca.path / "mtc-ca.pem").read_bytes()), "verified")
+        if mtc
+        else ("x509", anchor, "absent")
+    )
+    initial_first = check_pq_snapshot(ca, first, 1, *first_trust, alternate=1)
+    initial_second = check_pq_snapshot(ca, second, 1, "x509", anchor, alternate=2)
+    assert ca.orders[1]["standalone_at_poll"] == prior
+    assert ca.alt_polls[1][1] - ca.alt_polls[1][0] >= 1.9
+    assert {file.name for file in standalone.parent.iterdir()} == {
+        standalone.name,
+        first.name,
+        second.name,
+    }
+
+    # A private directory cannot be used as the alternate's staging file.
+    # The other alternate is still independently replaceable after rollout.
+    stage.mkdir(mode=0o700)
+    stop_nginx(proc)
+    successor, successor_log, successor_sock = start("successor")
+    replacement = verify_publication(successor, successor_log, 2)
+    assert replacement == ca.orders[2]["standalone_at_poll"] and replacement != prior
+    assert sha256(first.read_bytes()) == initial_first and stage.is_dir()
+    assert f'refusing reserved PQ file "{stage.name}"' in successor_log.read_text()
+    new_second = check_pq_snapshot(ca, second, 2, "x509", anchor, alternate=2)
+    assert new_second != initial_second
+    assert ca.orders[2]["alternates"][2][0] != ca.orders[1]["alternates"][2][0]
+    classical_tls(successor_sock, ca, chain)
+    stop_nginx(successor)
+
+    stage.rmdir()
+    first.write_bytes(
+        b"autocert-pq 1\nvariant=standalone\ncertificate_url_sha256=invalid\n"
+        b"chain_bytes=999999\n\n"
+    )
+    repaired, repaired_log, repaired_sock = start("repaired")
+    repaired_standalone = verify_publication(repaired, repaired_log, 3)
+    assert repaired_standalone == ca.orders[3]["standalone_at_poll"]
+    assert repaired_standalone != replacement
+    assert check_pq_snapshot(ca, first, 3, *first_trust, alternate=1) != initial_first
+    assert ca.orders[3]["alternates"][1][0] != ca.orders[1]["alternates"][1][0]
+    assert sha256(second.read_bytes()) == new_second
+    assert "answered 404; quarantined" in repaired_log.read_text()
+    assert {file.name for file in standalone.parent.iterdir()} == {
+        standalone.name,
+        first.name,
+        second.name,
+    }
+    classical_tls(repaired_sock, ca, chain)
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ, PQ]
+    assert not ca.failures, ca.failures
+    print(f"PASS {ca.scenario}: isolated alternate snapshots, rollout and repair")
 
 
 def check_pq_first_crash(path, ca, nginx_args, proc, cleanup):
@@ -4299,7 +4415,7 @@ http {{
     {issuance}
     {mtc}
     autocert_store_path {path}/store;
-    autocert_store_layout {"certbot" if scenario == "pq-store-certbot" else "default"};
+    autocert_store_layout {"certbot" if scenario in CERTBOT_CASES else "default"};
     autocert_renew_before 1h;
     autocert_runtime_ttl {ttl};
     {config_profile}
@@ -4775,6 +4891,7 @@ def main():
             "pq-store-first-crash",
             "pq-store-chain-expiry",
             "pq-store-chain-notyet",
+            *sorted(ALT_STORE_CASES),
             *PQ_REJECTED,
             "pq-mtc",
             *MTC_EXPECT,
