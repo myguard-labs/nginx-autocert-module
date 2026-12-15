@@ -24,7 +24,8 @@ static int  installed, stage_synced;
 static int  installed_fd = -1;
 static time_t  atstart_time;
 static int  no_replace, no_replace_crash, no_replace_race;
-static int  no_replace_filter;
+static int  fail_cleanup, fail_cleanup_flush, cleanup_case;
+static int  no_replace_filter, no_replace_requested;
 
 
 static void __attribute__((constructor))
@@ -45,6 +46,13 @@ read_crash_point(void)
     no_replace = point != NULL && strcmp(point, "noreplace") == 0;
     no_replace_crash = point != NULL && strcmp(point, "noreplace-crash") == 0;
     no_replace_race = point != NULL && strcmp(point, "noreplace-race") == 0;
+    fail_cleanup = point != NULL
+                   && strncmp(point, "noreplace-cleanup", 17) == 0;
+    fail_cleanup_flush = point != NULL
+                         && strcmp(point, "noreplace-cleanup-flush") == 0;
+    cleanup_case = fail_cleanup;
+    no_replace_requested = point != NULL
+                           && strncmp(point, "noreplace", 9) == 0;
 }
 
 
@@ -103,6 +111,10 @@ linkat(int oldfd, const char *oldpath, int newfd, const char *newpath,
             }
         }
         rc = next(oldfd, oldpath, newfd, newpath, flags);
+        if (rc == 0) {
+            installed = 1;
+            installed_fd = newfd;
+        }
         if (rc == 0 && no_replace_crash) {
             _exit(74);
         }
@@ -160,6 +172,64 @@ stage_fd(int fd)
 
 
 int
+unlinkat(int dirfd, const char *path, int flags)
+{
+    int  (*next)(int, const char *, int);
+
+    next = (int (*)(int, const char *, int)) dlsym(RTLD_NEXT, "unlinkat");
+    if (next == NULL) {
+        _exit(72);
+    }
+    if (fail_cleanup && installed && dirfd == installed_fd
+        && strcmp(path, "standalone.tmp") == 0 && flags == 0)
+    {
+        fail_cleanup = 0;
+        errno = EIO;
+        return -1;
+    }
+    return next(dirfd, path, flags);
+}
+
+
+static int
+record_post_link_flush(int fd)
+{
+    int  marker;
+
+    marker = openat(fd, ".post-link-flush", O_WRONLY | O_CREAT | O_EXCL,
+                    0600);
+    if (marker == -1 || close(marker) == -1) {
+        _exit(72);
+    }
+    cleanup_case = 0;
+    if (fail_cleanup_flush) {
+        fail_cleanup_flush = 0;
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+
+static int
+post_install_fsync(int fd)
+{
+    if (!installed || fd != installed_fd) {
+        return 0;
+    }
+    if (fail_flush) {
+        fail_flush = 0;
+        errno = EIO;
+        return -1;
+    }
+    if (cleanup_case) {
+        return record_post_link_flush(fd);
+    }
+    return 0;
+}
+
+
+int
 fsync(int fd)
 {
     int  (*next)(int);
@@ -168,16 +238,14 @@ fsync(int fd)
     if (next == NULL) {
         _exit(72);
     }
-    if (installed && fail_flush && fd == installed_fd) {
-        fail_flush = 0;
-        errno = EIO;
+    if (post_install_fsync(fd) == -1) {
         return -1;
     }
     if (next(fd) != 0) {
         return -1;
     }
     if (stage_fd(fd)) {
-        if (no_replace || no_replace_crash || no_replace_race) {
+        if (no_replace_requested) {
             install_no_replace_filter();
         }
         if (crash_stage) {

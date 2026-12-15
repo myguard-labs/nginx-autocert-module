@@ -5666,8 +5666,8 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
 #if !(NGX_WIN32)
         if (rc == NGX_DECLINED) {
             /* linkat creates the live name only if absent. The staged file
-             * was already flushed; the directory flush below commits both
-             * the new name and removal of the temporary one. */
+             * was already flushed; the directory flush below commits the
+             * new name even when temporary-name removal fails. */
             if (ngx_autocert_linkat(dfd, NGX_AUTOCERT_PQ_STAGING, dfd,
                                     NGX_AUTOCERT_PQ_STANDALONE, 0) == -1)
             {
@@ -5678,7 +5678,7 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
                 ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
                               "autocert: remove linked PQ staging file failed");
                 rc = NGX_DECLINED; /* installed; recovery may be needed */
-                goto done;
+                goto installed;
             } else {
                 rc = NGX_OK;
             }
@@ -5702,8 +5702,13 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
         goto done;
     }
 
-    rc = ngx_autocert_order_fsync_dirfd(order, dfd, (char *) segment);
-    if (rc != NGX_OK) {
+#if !(NGX_WIN32)
+installed:
+#endif
+
+    if (ngx_autocert_order_fsync_dirfd(order, dfd, (char *) segment)
+        != NGX_OK)
+    {
         rc = NGX_DECLINED; /* installed, but crash durability is unconfirmed */
     }
 

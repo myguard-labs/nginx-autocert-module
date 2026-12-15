@@ -35,6 +35,8 @@ STORE_CASES = {
     "pq-store-noreplace",
     "pq-store-noreplace-crash",
     "pq-store-noreplace-race",
+    "pq-store-noreplace-cleanup",
+    "pq-store-noreplace-cleanup-flush",
 }
 PQ_VALIDATED = "ML-DSA-65 order validated"
 BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
@@ -1938,7 +1940,46 @@ def check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario):
     marker = snapshot.with_name(".fallback-tested")
     anchor = sha256(pem_der(ca.cert.read_bytes()))
     log = path / "error.log"
-    if scenario == "pq-store-noreplace-crash":
+    if scenario in {
+        "pq-store-noreplace-cleanup",
+        "pq-store-noreplace-cleanup-flush",
+    }:
+        wait_for(
+            lambda: "ML-DSA-65 order failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "linked staging cleanup did not fail",
+        )
+        notes = log.read_text()
+        assert "remove linked PQ staging file failed" in notes
+        assert "installed; durability uncertain" in notes
+        assert "publication failed" not in notes
+        assert marker.exists(), "fallback linkat was not called"
+        assert snapshot.stat().st_ino == stage.stat().st_ino
+        assert snapshot.stat().st_nlink == stage.stat().st_nlink == 2
+        assert snapshot.with_name(".post-link-flush").exists(), (
+            "live directory was not flushed after cleanup failure"
+        )
+        if scenario == "pq-store-noreplace-cleanup-flush":
+            assert "fsync(" in notes, "injected directory flush failure was not logged"
+        else:
+            assert "fsync(" not in notes, "live directory flush unexpectedly failed"
+        check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
+        stop_nginx(proc)
+        recovered = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+        cleanup.callback(stop_nginx, recovered)
+        wait_for(
+            lambda: PQ_VALIDATED in log.read_text(),
+            recovered,
+            ca,
+            log,
+            "linked first publication did not recover",
+        )
+        check_pq_snapshot(ca, snapshot, 2, "x509", anchor)
+        assert not stage.exists() and snapshot.stat().st_nlink == 1
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+    elif scenario == "pq-store-noreplace-crash":
         assert proc.wait(timeout=20) == 74, "linked-name crash boundary not reached"
         assert marker.exists(), "fallback linkat was not called"
         assert snapshot.stat().st_ino == stage.stat().st_ino
@@ -3299,6 +3340,8 @@ def main():
             "pq-store-noreplace",
             "pq-store-noreplace-crash",
             "pq-store-noreplace-race",
+            "pq-store-noreplace-cleanup",
+            "pq-store-noreplace-cleanup-flush",
             "pq-store-certbot",
             "pq-store-unanchored",
             "pq-store-recovery",
