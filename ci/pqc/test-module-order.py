@@ -2260,6 +2260,9 @@ RECOVERY = (
     "recovery-switch-nonce-error",
     "recovery-retry-nonce-error",
     "recovery-register-nonce-error",
+    "recovery-switch-nonce-http-error",
+    "recovery-retry-nonce-http-error",
+    "recovery-register-nonce-http-error",
     "recovery-accounts-dir-mode",
     "recovery-per-ca-dir-mode",
     "recovery-empty-key",
@@ -2302,6 +2305,11 @@ RECOVERY_NONCE_ERRORS = {
     "recovery-switch-nonce-error",
     "recovery-retry-nonce-error",
     "recovery-register-nonce-error",
+}
+RECOVERY_NONCE_HTTP_ERRORS = {
+    "recovery-switch-nonce-http-error",
+    "recovery-retry-nonce-http-error",
+    "recovery-register-nonce-http-error",
 }
 ACCOUNT_NOT_FOUND = {"type": "urn:ietf:params:acme:error:accountDoesNotExist"}
 # RFC 9964 s5: ML-DSA-65 public key and signature sizes.
@@ -2627,7 +2635,14 @@ class MldsaCA(CA):
 class RecoveryHandler(MldsaHandler):
     def do_GET(self):
         if self.path == "/nonce":
-            self.server.requests.append(("GET", "nonce"))
+            ca = self.server
+            ca.requests.append(("GET", "nonce"))
+            if ca.scenario in RECOVERY_NONCE_HTTP_ERRORS and ca.account_posts:
+                ca.nonce_errors += 1
+                self.reply(503, {})
+            else:
+                ca.nonce_gets.append(self.reply(204, b"", fresh=True))
+            return
         super().do_GET()
 
     def record_account_key(self, account):
@@ -2694,6 +2709,7 @@ class RecoveryHandler(MldsaHandler):
             assert ca.scenario in {
                 "recovery-rename-crash",
                 "recovery-register-nonce-error",
+                "recovery-register-nonce-http-error",
                 "recovery-register-contact",
             }
             expected = {"termsOfServiceAgreed": True}
@@ -2719,9 +2735,14 @@ class RecoveryHandler(MldsaHandler):
             in {
                 "recovery-retry-nonce-error",
                 "recovery-register-nonce-error",
+                "recovery-register-nonce-http-error",
                 "recovery-bad-nonce-empty",
                 "recovery-bad-nonce-invalid",
             }
+            or (
+                ca.scenario == "recovery-retry-nonce-http-error"
+                and len(ca.account_posts) == 1
+            )
             or (
                 ca.scenario in {"recovery-bad-nonce", "recovery-bad-nonce-twice"}
                 and (
@@ -2761,7 +2782,10 @@ class RecoveryHandler(MldsaHandler):
                 ca.bad_nonce_response = response_nonce
             elif ca.keys[key] == "next" and len(ca.account_posts) == 3:
                 ca.pending_bad_nonce_response = response_nonce
-        elif ca.scenario == "recovery-transient":
+        elif (
+            ca.scenario == "recovery-transient"
+            or ca.scenario == "recovery-retry-nonce-http-error"
+        ):
             self.reply(503, {"type": "urn:ietf:params:acme:error:serverInternal"})
         elif ca.scenario == "recovery-peer-closed":
             self.close_connection = True
@@ -2871,6 +2895,8 @@ class RecoveryCA(MldsaCA):
         self.keys = {}
         self.active_key = None
         self.requests = []
+        self.nonce_gets = []
+        self.nonce_errors = 0
 
 
 def recovery_fault_hook(path, account_dir, pending_inode, fault, port):
@@ -3310,6 +3336,7 @@ def run_recovery_case(nginx, root, cert, tls_key, scenario):
             "recovery-sync-interrupted",
             "recovery-sync-error",
             "recovery-switch-nonce-error",
+            "recovery-switch-nonce-http-error",
             "recovery-pending-inplace",
             "recovery-current-inplace-promote",
             "recovery-pending-corrupt",
@@ -3355,7 +3382,14 @@ def run_recovery_case(nginx, root, cert, tls_key, scenario):
         elif scenario == "recovery-key-create-error":
             key.unlink()
             pending.unlink()
-        elif scenario == "recovery-register-nonce-error" or contact:
+        elif (
+            scenario
+            in {
+                "recovery-register-nonce-error",
+                "recovery-register-nonce-http-error",
+            }
+            or contact
+        ):
             pending.unlink()
 
         config = path / "nginx.conf"
@@ -3588,13 +3622,21 @@ http {{
         if scenario in RECOVERY_NONCE_ERRORS:
             expected = 'autocert: connect to "127.0.0.1" failed'
             fault_marker = "fixture refused account nonce connect"
+        elif scenario in RECOVERY_NONCE_HTTP_ERRORS:
+            expected = (
+                "account key recovery failed, status 503"
+                if scenario == "recovery-retry-nonce-http-error"
+                else "no Replay-Nonce on newAccount retry"
+            )
         if expected is not None:
 
             def reported_failure():
                 messages = log.read_text()
-                if scenario in RECOVERY_NONCE_ERRORS:
-                    assert len(ca.account_posts) <= 1, (
-                        "nonce connection failure allowed another account POST"
+                if scenario in RECOVERY_NONCE_ERRORS | RECOVERY_NONCE_HTTP_ERRORS:
+                    limit = 2 if scenario == "recovery-retry-nonce-http-error" else 1
+                    assert len(ca.account_posts) <= limit, (
+                        "nonce failure allowed another account POST",
+                        ca.requests,
                     )
                 if scenario == "recovery-key-create-error":
                     assert not key.exists(), (
@@ -3720,6 +3762,9 @@ http {{
             "recovery-switch-nonce-error": ["old"],
             "recovery-retry-nonce-error": ["old"],
             "recovery-register-nonce-error": ["old"],
+            "recovery-switch-nonce-http-error": ["old"],
+            "recovery-retry-nonce-http-error": ["old", "old"],
+            "recovery-register-nonce-http-error": ["old"],
             "recovery-key-recheck-error": ["old"],
             "recovery-recheck-nonregular": ["old"],
             "recovery-recheck-inode": ["old"],
@@ -3752,6 +3797,24 @@ http {{
                 ("GET", "nonce"),
                 ("POST", "next"),
             ], ca.requests
+            assert ca.account_posts[1][2] == ca.nonce_gets[1]
+        elif scenario in RECOVERY_NONCE_HTTP_ERRORS:
+            if scenario == "recovery-retry-nonce-http-error":
+                assert ca.nonce_errors == 0
+                assert ca.requests == [
+                    ("GET", "nonce"),
+                    ("POST", "old"),
+                    ("POST", "old"),
+                ], ca.requests
+                assert ca.account_posts[1][2] == ca.bad_nonce_response
+            else:
+                assert ca.nonce_errors == 1
+                assert len(ca.nonce_gets) == 1
+                assert ca.requests == [
+                    ("GET", "nonce"),
+                    ("POST", "old"),
+                    ("GET", "nonce"),
+                ], ca.requests
         elif scenario == "recovery-bad-nonce":
             # A response nonce is reused directly; no newNonce GET intervenes.
             assert ca.requests[:3] == [
@@ -3772,6 +3835,7 @@ http {{
                 ("POST", "next"),
             ], ca.requests
             assert ca.account_posts[1][2] == ca.bad_nonce_response
+            assert ca.account_posts[2][2] == ca.nonce_gets[1]
             assert ca.account_posts[3][2] == ca.pending_bad_nonce_response
         if scenario.startswith("recovery-bad-nonce") and scenario not in {
             "recovery-bad-nonce-no-nonce",
@@ -3805,6 +3869,7 @@ http {{
             "recovery-sync-error",
             "recovery-key-create-error",
             "recovery-register-nonce-error",
+            "recovery-register-nonce-http-error",
             "recovery-migration-stat-error",
         }:
             assert not pending.exists() and not pending.is_symlink()
