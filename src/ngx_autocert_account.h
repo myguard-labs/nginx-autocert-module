@@ -15,13 +15,15 @@
  *
  * Load the account key from its account.key file. Existing P-256, P-384, and
  * ML-DSA-65 keys select their own JWS algorithm. Generate and persist a P-384
- * key with mode 0600 when the file is absent. The registered account holds
+ * key with mode 0600 when both key files are absent. When account.key.next
+ * exists, recover via existing-account lookups before serving orders.
+ * The registered account holds
  * the key and kid used to sign subsequent ACME POST requests.
  *
  * Single in-flight account bootstrap per helper; the steps chain through the
  * client's completion callbacks on the helper event loop. The caller is
  * notified once via the handler with NGX_OK (acct->kid valid), NGX_DECLINED
- * (the CA rejected ML-DSA-65 at newAccount), or NGX_ERROR (other failures).
+ * (terminal rejection or unresolved recovery), or NGX_ERROR (other failures).
  */
 
 #ifndef _NGX_AUTOCERT_ACCOUNT_H_INCLUDED_
@@ -36,7 +38,11 @@
 #include "ngx_autocert_acme.h"
 
 
+#define NGX_AUTOCERT_ACCOUNT_KEY_NEXT  "account.key.next"
+
+
 typedef struct ngx_autocert_account_s  ngx_autocert_account_t;
+typedef struct ngx_autocert_account_recovery_s  ngx_autocert_account_recovery_t;
 
 typedef void (*ngx_autocert_account_handler_pt)(ngx_autocert_account_t *acct,
     ngx_int_t rc);
@@ -90,6 +96,7 @@ struct ngx_autocert_account_s {
      * owned by the caller), or freed on the success terminal. */
     ngx_pool_t                      *post_fail_pool;
     ngx_autocert_acme_request_t     *post_fail_req;
+    ngx_autocert_account_recovery_t *recovery;    /* pending rollover, if any */
 };
 
 

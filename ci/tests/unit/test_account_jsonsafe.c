@@ -16,13 +16,20 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 
+#include "../../../src/ngx_autocert_shared.h"
 #include "../../../src/ngx_autocert_account.h"
+#include "../../../src/ngx_http_autocert_crypto.h"
 #include "generated_jsonsafe.inc"
 #include "generated_account_finish.inc"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+
+typedef ngx_str_t *ngx_str_ptr_t;
 
 
 static int  failures;
@@ -31,6 +38,16 @@ static u_char  logged_kid[4096];
 static ngx_uint_t  log_count, callback_count;
 static ngx_int_t  callback_rc;
 static u_char  *callback_kid;
+static EVP_PKEY  *freed_recovery_key;
+static ngx_uint_t  recovery_free_count;
+
+
+void
+ngx_http_autocert_key_free(EVP_PKEY *pkey)
+{
+    freed_recovery_key = pkey;
+    recovery_free_count++;
+}
 
 #define CHECK(cond, msg)                                                      \
     do {                                                                      \
@@ -69,6 +86,8 @@ finish_callback(ngx_autocert_account_t *acct, ngx_int_t rc)
     callback_rc = rc;
     callback_kid = acct->kid.data;
     CHECK(acct->done == 1, "finish: done is set before callback");
+    CHECK(acct->recovery == NULL,
+          "finish: recovery is cleared before callback");
 }
 
 
@@ -109,6 +128,48 @@ check_finish(u_char *raw, size_t len, u_char *expected, size_t expected_len)
     ngx_autocert_account_finish(&acct, NGX_ERROR);
     CHECK(log_count == 0 && callback_count == 1 && callback_rc == NGX_ERROR,
           "finish: error completion preserves rc/callback without success log");
+}
+
+
+static void
+check_recovery_finish(void)
+{
+    ngx_autocert_account_t           acct;
+    ngx_autocert_account_recovery_t  recovery;
+    ngx_log_t                       log;
+    u_char                          kid[] = "pending-account";
+    int                             fd;
+
+    fd = open("/dev/null", O_RDONLY);
+    CHECK(fd >= 0, "finish: open pending descriptor fixture");
+    if (fd < 0) {
+        return;
+    }
+    ngx_memzero(&acct, sizeof(acct));
+    ngx_memzero(&recovery, sizeof(recovery));
+    ngx_memzero(&log, sizeof(log));
+    acct.log = &log;
+    acct.kid.data = kid;
+    acct.kid.len = sizeof(kid) - 1;
+    acct.recovery = &recovery;
+    acct.handler = finish_callback;
+    recovery.dfd = fd;
+    recovery.next_key = (EVP_PKEY *) &log;  /* opaque identity marker */
+    freed_recovery_key = NULL;
+    recovery_free_count = callback_count = 0;
+
+    ngx_autocert_account_finish(&acct, NGX_ERROR);
+    CHECK(acct.recovery == NULL && callback_count == 1,
+          "finish: recovery is cleared and callback ran once");
+    CHECK(recovery_free_count == 1 && freed_recovery_key == recovery.next_key,
+          "finish: pending key is released once");
+    errno = 0;
+    CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF,
+          "finish: pending directory descriptor is closed");
+
+    ngx_autocert_account_finish(&acct, NGX_ERROR);
+    CHECK(recovery_free_count == 1 && callback_count == 1,
+          "finish: duplicate completion does not release recovery twice");
 }
 
 
@@ -290,6 +351,8 @@ main(void)
         check_kid_capacity(escaped_boundary, 3, 5, (u_char *) "\\n...", 5);
     }
 
+    check_recovery_finish();
+
     if (failures) {
         fprintf(stderr, "\n%d test(s) FAILED\n", failures);
         return 1;
@@ -320,7 +383,7 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
         && strstr(fmt, "ACME account registered") != NULL)
     {
         va_start(args, fmt);
-        kid = va_arg(args, ngx_str_t *);
+        kid = va_arg(args, ngx_str_ptr_t);
         logged_len = kid->len;
         if (kid->len <= sizeof(logged_kid)) {
             memcpy(logged_kid, kid->data, kid->len);

@@ -24,7 +24,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$PREFIX"
+rm -rf "${PREFIX:?}"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
@@ -34,6 +34,12 @@ chmod 0700 "$PREFIX/store"
 LEGACY_CONTENT="LEGACY-ACCOUNT-KEY-$$"
 printf '%s\n' "$LEGACY_CONTENT" > "$PREFIX/store/account.key"
 chmod 600 "$PREFIX/store/account.key"
+
+# A flat pending file has no per-CA rollover meaning and stays in place.
+LEGACY_NEXT_CONTENT="LEGACY-PENDING-KEY-$$"
+printf '%s\n' "$LEGACY_NEXT_CONTENT" > "$PREFIX/expected-account-key.next"
+cp "$PREFIX/expected-account-key.next" "$PREFIX/store/account.key.next"
+chmod 600 "$PREFIX/store/account.key.next"
 
 cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
@@ -88,6 +94,11 @@ got=$(cat "$new_key")
 perms=$(stat -c '%a' "$new_key")
 [ "$perms" = "600" ] || { echo "::error::migrated key perms $perms, expected 600"; exit 1; }
 echo "✓ legacy key moved to $new_key (content + 0600 preserved)"
+
+cmp -s "$PREFIX/expected-account-key.next" "$PREFIX/store/account.key.next" \
+    || { echo "::error::flat account.key.next changed"; exit 1; }
+[ ! -e "$new_key.next" ] && [ ! -L "$new_key.next" ] \
+    || { echo "::error::flat account.key.next moved into per-CA store"; exit 1; }
 
 dperms=$(stat -c '%a' "$(dirname "$new_key")")
 [ "$dperms" = "700" ] || { echo "::error::per-CA dir perms $dperms, expected 700"; exit 1; }

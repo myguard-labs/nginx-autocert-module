@@ -829,16 +829,21 @@ class Handler(BaseHTTPRequestHandler):
         fresh=False,
         retry_after=None,
         headers=(),
+        nonce_header=True,
+        nonce_value=None,
     ):
         ca = self.server
         ca.clock += 1
-        nonce = f"loopback-{ca.server_port}-nonce-{ca.clock}"
-        ca.nonces.add(nonce)
-        if fresh:
-            ca.fresh.add(nonce)
+        nonce = b64url(f"loopback-{ca.server_port}-nonce-{ca.clock}".encode())
+        sent_nonce = nonce if nonce_value is None else nonce_value
+        if nonce_header:
+            ca.nonces.add(sent_nonce)
+            if fresh:
+                ca.fresh.add(sent_nonce)
         body = value if isinstance(value, bytes) else json.dumps(value).encode()
         self.send_response(status)
-        self.send_header("Replay-Nonce", nonce)
+        if nonce_header:
+            self.send_header("Replay-Nonce", sent_nonce)
         if retry_after is not None:
             self.send_header("Retry-After", str(retry_after))
         if status >= 400:
@@ -853,11 +858,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if body:
             self.wfile.write(body)
+        return sent_nonce
 
     def reply_headers_only(self, status, value, location):
         ca = self.server
         ca.clock += 1
-        nonce = f"loopback-{ca.server_port}-nonce-{ca.clock}"
+        nonce = b64url(f"loopback-{ca.server_port}-nonce-{ca.clock}".encode())
         ca.nonces.add(nonce)
         body = json.dumps(value).encode()
         self.send_response(status)
@@ -2212,6 +2218,100 @@ MLDSA = {
     "p384-account": "ES384",
     "p256-account": "ES256",
 }
+RECOVERY = (
+    "recovery-old",
+    "recovery-old-quiet",
+    "recovery-next",
+    "recovery-next-only",
+    "recovery-unknown",
+    "recovery-readable",
+    "recovery-symlink",
+    "recovery-transient",
+    "recovery-peer-closed",
+    "recovery-empty-response",
+    "recovery-nonobject-response",
+    "recovery-malformed-response",
+    "recovery-status-same-length-name",
+    "recovery-status-nonstring",
+    "recovery-status-duplicate",
+    "recovery-status-wrong-value",
+    "recovery-no-location",
+    "recovery-location-same-length-name",
+    "recovery-location-duplicate",
+    "recovery-location-other-origin",
+    "recovery-location-unsafe",
+    "recovery-no-nonce",
+    "recovery-empty-nonce",
+    "recovery-invalid-nonce",
+    "recovery-short-nonce",
+    "recovery-valid-nonce-symbols",
+    "recovery-bad-nonce-no-nonce",
+    "recovery-bad-nonce-empty",
+    "recovery-bad-nonce-invalid",
+    "recovery-deactivated",
+    "recovery-bad-alg",
+    "recovery-current-bad-alg",
+    "recovery-bad-alg-ec",
+    "recovery-next-rejected",
+    "recovery-bad-nonce",
+    "recovery-bad-nonce-twice",
+    "recovery-switch-after-bad-nonce",
+    "recovery-switch-after-bad-nonce-twice",
+    "recovery-switch-nonce-error",
+    "recovery-retry-nonce-error",
+    "recovery-register-nonce-error",
+    "recovery-switch-nonce-http-error",
+    "recovery-retry-nonce-http-error",
+    "recovery-register-nonce-http-error",
+    "recovery-accounts-dir-mode",
+    "recovery-per-ca-dir-mode",
+    "recovery-empty-key",
+    "recovery-key-open-error",
+    "recovery-key-create-error",
+    "recovery-key-recheck-error",
+    "recovery-recheck-nonregular",
+    "recovery-recheck-inode",
+    "recovery-recheck-mode",
+    "recovery-recheck-owner",
+    "recovery-pending-recheck-error",
+    "recovery-pending-stat-error",
+    "recovery-migration-stat-error",
+    "recovery-migration-stat-error-filtered",
+    "recovery-pending-inplace",
+    "recovery-pending-inplace-discard",
+    "recovery-current-inplace",
+    "recovery-current-inplace-promote",
+    "recovery-current-private-mismatch",
+    "recovery-pending-private-mismatch",
+    "recovery-pending-corrupt",
+    "recovery-pending-reopen-error",
+    "recovery-pending-swap",
+    "recovery-pending-fifo",
+    "recovery-rename-error",
+    "recovery-discard-error",
+    "recovery-register-contact",
+    "recovery-rename-crash",
+    "recovery-sync-interrupted",
+    "recovery-sync-error",
+    "recovery-key-open-error-filtered",
+    "recovery-symlink-filtered",
+    "recovery-next-only-filtered",
+    "recovery-key-recheck-error-filtered",
+    "recovery-rename-error-filtered",
+    "recovery-sync-error-filtered",
+    "recovery-unknown-filtered",
+)
+RECOVERY_NONCE_ERRORS = {
+    "recovery-switch-nonce-error",
+    "recovery-retry-nonce-error",
+    "recovery-register-nonce-error",
+}
+RECOVERY_NONCE_HTTP_ERRORS = {
+    "recovery-switch-nonce-http-error",
+    "recovery-retry-nonce-http-error",
+    "recovery-register-nonce-http-error",
+}
+ACCOUNT_NOT_FOUND = {"type": "urn:ietf:params:acme:error:accountDoesNotExist"}
 # RFC 9964 s5: ML-DSA-65 public key and signature sizes.
 MLDSA65_PUB, MLDSA65_SIG = 1952, 3309
 # DER SubjectPublicKeyInfo headers: ML-DSA-65 raw key, uncompressed EC points.
@@ -2346,13 +2446,13 @@ def public_spki(key):
     return der
 
 
-def plant_account_key(path, ca, alg):
-    """Write account.key where the module looks for this CA's account."""
+def plant_account_key(path, ca, alg, name="account.key"):
+    """Write a key where the module looks for this CA's account."""
     digest = hashlib.sha256(f"{ca.base}/directory".encode()).hexdigest()[:16]
     directory = path / "store" / "accounts" / digest
-    directory.mkdir(parents=True, mode=0o700)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     (path / "store" / "accounts").chmod(0o700)
-    key = directory / "account.key"
+    key = directory / name
     if alg in EC_JOSE:
         args = ("-algorithm", "EC", "-pkeyopt", f"ec_paramgen_curve:{EC_JOSE[alg][0]}")
     else:
@@ -2362,6 +2462,34 @@ def plant_account_key(path, ca, alg):
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(pem)
     return key
+
+
+def mismatched_ec_private(pem):
+    """Change only the EC private scalar inside a PKCS#8 key."""
+    label = b"PRIVATE KEY"
+    header = b"-----BEGIN " + label + b"-----"
+    footer = b"-----END " + label + b"-----"
+    match = re.fullmatch(
+        re.escape(header) + rb"\s+([A-Za-z0-9+/=\s]+)" + re.escape(footer) + rb"\s*",
+        pem,
+    )
+    assert match, "expected an unencrypted PKCS#8 key"
+    outer = der_items(base64.b64decode(match.group(1)))
+    assert len(outer) == 1 and outer[0][0] == 0x30
+    fields = der_items(outer[0][2])
+    assert [item[0] for item in fields[:3]] == [0x02, 0x30, 0x04]
+    ec = der_items(fields[2][2])
+    assert len(ec) == 1 and ec[0][0] == 0x30
+    ec_fields = der_items(ec[0][2])
+    assert [item[0] for item in ec_fields[:2]] == [0x02, 0x04]
+    scalar = bytearray(ec_fields[1][2])
+    assert len(scalar) == 48, "expected a P-384 scalar"
+    scalar[-1] ^= 1
+    ec_fields[1] = (0x04, der_tlv(0x04, bytes(scalar)), bytes(scalar))
+    fields[2] = (0x04, der_tlv(0x04, der_seq(*(item[1] for item in ec_fields))), b"")
+    der = der_seq(*(item[1] for item in fields))
+    body = base64.encodebytes(der).rstrip(b"\n")
+    return header + b"\n" + body + b"\n" + footer + b"\n"
 
 
 def fetch_key_authorization(path, token, name):
@@ -2405,19 +2533,27 @@ class MldsaHandler(Handler):
         if self.path == "/account":
             assert set(meta) == {"jwk", "alg", "nonce", "url"}
             account = (alg, meta["jwk"], jws_key(alg, meta["jwk"]))
-            assert ca.account in (None, account), "account key changed"
-            ca.account = account
         else:
             assert set(meta) == {"kid", "alg", "nonce", "url"}
             assert meta["kid"] == ca.base + "/account-id"
             assert ca.account is not None and alg == ca.account[0], alg
-        assert alg == ca.expect_alg, (alg, ca.expect_alg)
+            account = ca.account
+        if ca.expect_alg is not None:
+            assert alg == ca.expect_alg, (alg, ca.expect_alg)
         signing_input = f"{env['protected']}.{env['payload']}".encode()
         signature = canonical_b64(env["signature"])
-        verify_jws(alg, ca.account[2], signing_input, signature, ca.path)
+        verify_jws(alg, account[2], signing_input, signature, ca.path)
+        if self.path == "/account":
+            self.account_key = account
+            self.record_account_key(account)
         ca.verified.append(alg)
         self.verified = canonical_b64(env["payload"]), meta["nonce"]
         return self.verified
+
+    def record_account_key(self, account):
+        ca = self.server
+        assert ca.account in (None, account), "account key changed"
+        ca.account = account
 
     def check_eab(self, data):
         import hmac
@@ -2485,7 +2621,7 @@ class MldsaCA(CA):
     def __init__(self, path, scenario, cert, key, names):
         super().__init__(path, scenario, cert, key, names)
         self.RequestHandlerClass = MldsaHandler
-        self.expect_alg = MLDSA[scenario]
+        self.expect_alg = MLDSA.get(scenario)
         self.account = None
         self.account_posts = []
         self.first_account_error = None
@@ -2494,6 +2630,1284 @@ class MldsaCA(CA):
         self.verified = []
         self.eab_key = os.urandom(32)
         self.eab_checked = 0
+
+
+class RecoveryHandler(MldsaHandler):
+    def do_GET(self):
+        if self.path == "/nonce":
+            ca = self.server
+            ca.requests.append(("GET", "nonce"))
+            if ca.scenario in RECOVERY_NONCE_HTTP_ERRORS and ca.account_posts:
+                ca.nonce_errors += 1
+                self.reply(503, {})
+            else:
+                ca.nonce_gets.append(self.reply(204, b"", fresh=True))
+            return
+        super().do_GET()
+
+    def record_account_key(self, account):
+        # A probe never enrolls the key it presents.
+        assert account[2] in self.server.keys, (
+            "unexpected key reached recovery endpoint"
+        )
+
+    def do_POST(self):
+        if self.path != "/account":
+            if self.path == "/new-order" and self.server.scenario == (
+                "recovery-sync-interrupted"
+            ):
+                messages = (self.server.path / "error.log").read_text().splitlines()
+                assert messages.count("fixture interrupted directory fsync") == 1, (
+                    "order started before the directory fsync interruption"
+                )
+                assert messages.count("fixture completed directory fsync retry") == 1, (
+                    "order started before a successful directory fsync retry"
+                )
+            super().do_POST()
+            return
+
+        ca = self.server
+        self.verified = None
+        payload, nonce = self.signed()
+        data = json.loads(payload)
+        key = self.account_key[2]
+        ca.account_posts.append((ca.keys[key], payload, nonce))
+        ca.requests.append(("POST", ca.keys[key]))
+        if (
+            (ca.scenario == "recovery-current-inplace" and ca.keys[key] == "old")
+            or (
+                ca.scenario == "recovery-current-inplace-promote"
+                and ca.keys[key] == "next"
+            )
+            or (
+                ca.scenario == "recovery-current-private-mismatch"
+                and ca.keys[key] == "old"
+            )
+        ):
+            ca.current_key.write_bytes(ca.changed_current)
+        if ca.scenario == "recovery-pending-inplace-discard" and ca.keys[key] == "old":
+            ca.pending.write_bytes(ca.changed_pending)
+        if ca.keys[key] == "next":
+            if ca.scenario in {
+                "recovery-pending-corrupt",
+                "recovery-pending-private-mismatch",
+            }:
+                ca.pending.write_bytes(ca.changed_pending)
+            elif ca.scenario in {
+                "recovery-pending-reopen-error",
+                "recovery-pending-swap",
+                "recovery-pending-fifo",
+            }:
+                (ca.path / "fail-pending-recheck").touch()
+
+        if ca.pending.is_symlink() or ca.pending.exists():
+            assert data == {"onlyReturnExisting": True}, (
+                "plain newAccount sent while account.key.next exists"
+            )
+            assert data["onlyReturnExisting"] is True
+        else:
+            assert ca.scenario in {
+                "recovery-rename-crash",
+                "recovery-register-nonce-error",
+                "recovery-register-nonce-http-error",
+                "recovery-register-contact",
+            }
+            expected = {"termsOfServiceAgreed": True}
+            if ca.scenario == "recovery-register-contact":
+                expected["contact"] = ["mailto:fixture@example.test"]
+            assert data == expected, "newAccount did not send the configured payload"
+            assert data["termsOfServiceAgreed"] is True
+            assert key == ca.active_key, "restart used a different account key"
+
+        if ca.scenario in RECOVERY_NONCE_ERRORS:
+            (ca.path / "fail-next-ca-connect").touch()
+        if ca.scenario in {
+            "recovery-pending-recheck-error",
+            "recovery-recheck-nonregular",
+            "recovery-recheck-inode",
+            "recovery-recheck-mode",
+            "recovery-recheck-owner",
+        }:
+            (ca.path / "fail-pending-recheck").touch()
+
+        if (
+            ca.scenario
+            in {
+                "recovery-retry-nonce-error",
+                "recovery-register-nonce-error",
+                "recovery-register-nonce-http-error",
+                "recovery-bad-nonce-empty",
+                "recovery-bad-nonce-invalid",
+            }
+            or (
+                ca.scenario == "recovery-retry-nonce-http-error"
+                and len(ca.account_posts) == 1
+            )
+            or (
+                ca.scenario in {"recovery-bad-nonce", "recovery-bad-nonce-twice"}
+                and (
+                    len(ca.account_posts) == 1
+                    or ca.scenario == "recovery-bad-nonce-twice"
+                )
+            )
+            or (
+                ca.scenario
+                in {
+                    "recovery-switch-after-bad-nonce",
+                    "recovery-switch-after-bad-nonce-twice",
+                }
+                and (
+                    (ca.keys[key] == "old" and len(ca.account_posts) == 1)
+                    or (ca.keys[key] == "next" and len(ca.account_posts) == 3)
+                    or (
+                        ca.scenario == "recovery-switch-after-bad-nonce-twice"
+                        and ca.keys[key] == "next"
+                    )
+                )
+            )
+        ):
+            response_nonce = self.reply(
+                400,
+                {"type": "urn:ietf:params:acme:error:badNonce"},
+                nonce_header=ca.scenario != "recovery-bad-nonce-no-nonce",
+                nonce_value=(
+                    ""
+                    if ca.scenario == "recovery-bad-nonce-empty"
+                    else "bad+"
+                    if ca.scenario == "recovery-bad-nonce-invalid"
+                    else None
+                ),
+            )
+            if len(ca.account_posts) == 1:
+                ca.bad_nonce_response = response_nonce
+            elif ca.keys[key] == "next" and len(ca.account_posts) == 3:
+                ca.pending_bad_nonce_response = response_nonce
+        elif (
+            ca.scenario == "recovery-transient"
+            or ca.scenario == "recovery-retry-nonce-http-error"
+        ):
+            self.reply(503, {"type": "urn:ietf:params:acme:error:serverInternal"})
+        elif ca.scenario == "recovery-peer-closed":
+            self.close_connection = True
+        elif ca.scenario == "recovery-empty-response":
+            self.reply(200, b"", location="/account-id")
+        elif ca.scenario == "recovery-nonobject-response":
+            self.reply(200, [], location="/account-id")
+        elif ca.scenario == "recovery-malformed-response":
+            self.reply(200, b"{", location="/account-id")
+        elif ca.scenario == "recovery-status-same-length-name":
+            ca.account = self.account_key
+            self.reply(
+                200,
+                {"x": 1, "statux": "invalid", "status": "valid"},
+                location="/account-id",
+            )
+        elif ca.scenario == "recovery-status-nonstring":
+            self.reply(200, {"status": 1}, location="/account-id")
+        elif ca.scenario == "recovery-status-duplicate":
+            self.reply(
+                200, b'{"status":"valid","status":"valid"}', location="/account-id"
+            )
+        elif ca.scenario == "recovery-status-wrong-value":
+            self.reply(200, {"status": "vapid"}, location="/account-id")
+        elif ca.scenario == "recovery-location-same-length-name":
+            self.reply(
+                200,
+                {"status": "valid"},
+                headers=(("Locatiox", ca.base + "/account-id"),),
+            )
+        elif ca.scenario == "recovery-location-duplicate":
+            self.reply(
+                200,
+                {"status": "valid"},
+                location="/account-id",
+                headers=(("Location", ca.base + "/account-id"),),
+            )
+        elif ca.scenario == "recovery-location-other-origin":
+            self.reply(
+                200,
+                {"status": "valid"},
+                headers=(("Location", "https://other.example.test/account-id"),),
+            )
+        elif ca.scenario == "recovery-location-unsafe":
+            self.reply(200, {"status": "valid"}, location='/account-"id')
+        elif ca.scenario == "recovery-no-nonce":
+            ca.account = self.account_key
+            self.reply(
+                200, {"status": "valid"}, location="/account-id", nonce_header=False
+            )
+        elif ca.scenario == "recovery-empty-nonce":
+            ca.account = self.account_key
+            self.reply(200, {"status": "valid"}, location="/account-id", nonce_value="")
+        elif ca.scenario == "recovery-invalid-nonce":
+            ca.account = self.account_key
+            self.reply(
+                200, {"status": "valid"}, location="/account-id", nonce_value="bad+"
+            )
+        elif ca.scenario == "recovery-short-nonce":
+            ca.account = self.account_key
+            self.reply(
+                200, {"status": "valid"}, location="/account-id", nonce_value="A"
+            )
+        elif ca.scenario == "recovery-valid-nonce-symbols":
+            ca.account = self.account_key
+            self.reply(
+                200, {"status": "valid"}, location="/account-id", nonce_value="-_"
+            )
+        elif ca.scenario == "recovery-bad-nonce-no-nonce":
+            self.reply(
+                400,
+                {"type": "urn:ietf:params:acme:error:badNonce"},
+                nonce_header=False,
+            )
+        elif ca.scenario == "recovery-no-location":
+            self.reply(200, {"status": "valid"})
+        elif ca.scenario == "recovery-register-contact":
+            ca.account = self.account_key
+            self.reply(200, {"status": "valid"}, location="/account-id")
+        elif ca.scenario == "recovery-pending-inplace" and ca.keys[key] == "next":
+            ca.pending.write_bytes(ca.changed_pending)
+            ca.account = self.account_key
+            self.reply(200, {"status": "valid"}, location="/account-id")
+        elif (ca.scenario == "recovery-current-bad-alg" and ca.keys[key] == "old") or (
+            ca.scenario in {"recovery-bad-alg", "recovery-bad-alg-ec"}
+            and ca.keys[key] == "next"
+        ):
+            self.reply(400, BAD_ALG)
+        elif ca.scenario == "recovery-next-rejected" and ca.keys[key] == "next":
+            self.reply(400, {"type": "urn:ietf:params:acme:error:unauthorized"})
+        elif key != ca.active_key:
+            self.reply(400, ACCOUNT_NOT_FOUND)
+        else:
+            ca.account = self.account_key
+            status = "deactivated" if ca.scenario == "recovery-deactivated" else "valid"
+            self.reply(
+                200,
+                {"status": status, "orders": ca.base + "/account-id/orders"},
+                location="/account-id",
+            )
+
+
+class RecoveryCA(MldsaCA):
+    def __init__(self, path, scenario, cert, key, names):
+        super().__init__(path, scenario, cert, key, names)
+        self.RequestHandlerClass = RecoveryHandler
+        self.keys = {}
+        self.active_key = None
+        self.requests = []
+        self.nonce_gets = []
+        self.nonce_errors = 0
+
+
+def recovery_fault_hook(path, account_dir, pending_inode, fault, port):
+    """Inject a fault scoped to the fixture's account directory or CA socket."""
+    source = path / "recovery-fault.c"
+    library = path / "recovery-fault.so"
+    source.write_text(
+        r"""
+/* Match the Linux nginx build's large-file libc declarations. */
+#define _FILE_OFFSET_BITS 64
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#if defined(__GLIBC__)
+#define OPENAT_SYMBOL "openat64"
+#define FSTATAT_SYMBOL "fstatat64"
+#else
+#define OPENAT_SYMBOL "openat"
+#define FSTATAT_SYMBOL "fstatat"
+#endif
+
+static inline void report_fault(const char *marker, size_t length)
+{
+    (void) write(STDERR_FILENO, marker, length);
+}
+
+#if defined(FAIL_KEY_OPEN) || defined(FAIL_KEY_CREATE) \
+    || defined(SWAP_PENDING_OPEN) \
+    || defined(FAIL_KEY_STAT) || defined(MUTATE_KEY_STAT) \
+    || defined(FAIL_DISCARD)
+static int account_directory(int fd)
+{
+    struct stat st;
+
+    return fstat(fd, &st) == 0 && st.st_ino == ACCOUNT_DIR_INODE;
+}
+#endif
+
+#if defined(FAIL_KEY_OPEN) || defined(FAIL_KEY_CREATE) \
+    || defined(SWAP_PENDING_OPEN)
+int openat(int fd, const char *name, int flags, ...)
+{
+    mode_t mode = 0;
+    int (*open_next)(int, const char *, int, ...);
+#ifdef DEFER_KEY_OPEN
+    const char *trigger = getenv("RECOVERY_STAT_TRIGGER");
+    int armed = trigger != NULL && access(trigger, F_OK) == 0;
+#else
+    int armed = 1;
+#endif
+
+#ifdef SWAP_PENDING_OPEN
+    if (armed && strcmp(name, "account.key.next") == 0
+        && account_directory(fd))
+    {
+        const char swapped[] = "fixture swapped pending account key before reopen\n";
+
+        if (renameat(fd, "changed.key", fd, name) != 0) {
+            _exit(85);
+        }
+        report_fault(swapped, sizeof(swapped) - 1);
+    }
+#else
+    const char marker[] = "fixture failed account key openat\n";
+#ifndef OPEN_FAULT_NAME
+#define OPEN_FAULT_NAME "account.key"
+#endif
+    if (armed && (flags & O_CREAT) == OPEN_FAULT_MODE
+        && strcmp(name, OPEN_FAULT_NAME) == 0
+        && account_directory(fd))
+    {
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+    }
+#endif
+    if ((flags & O_CREAT) != 0) {
+        va_list args;
+
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    open_next = dlsym(RTLD_NEXT, OPENAT_SYMBOL);
+    if (open_next == NULL) {
+        _exit(85);
+    }
+    return open_next(fd, name, flags, mode);
+}
+#elif defined(FAIL_KEY_STAT) || defined(MUTATE_KEY_STAT)
+int fstatat(int fd, const char *name, struct stat *st, int flags)
+{
+    int (*stat_next)(int, const char *, struct stat *, int);
+#ifndef MUTATE_KEY_STAT
+    const char marker[] = "fixture failed account key fstatat\n";
+#endif
+
+#ifdef DEFER_KEY_STAT
+    const char *trigger = getenv("RECOVERY_STAT_TRIGGER");
+    int armed = trigger != NULL && access(trigger, F_OK) == 0;
+#else
+    int armed = 1;
+#endif
+
+    if (armed && strcmp(name, STAT_FAULT_NAME) == 0 && account_directory(fd)) {
+#ifdef MUTATE_KEY_STAT
+        stat_next = dlsym(RTLD_NEXT, FSTATAT_SYMBOL);
+        if (stat_next == NULL) {
+            _exit(85);
+        }
+        if (stat_next(fd, name, st, flags) != 0) {
+            return -1;
+        }
+#if STAT_MUTATION == 1
+        st->st_mode = (st->st_mode & ~S_IFMT) | S_IFDIR;
+#elif STAT_MUTATION == 2
+        st->st_ino++;
+#elif STAT_MUTATION == 3
+        st->st_mode |= S_IRGRP;
+#elif STAT_MUTATION == 4
+        st->st_uid++;
+#endif
+        {
+            const char marker[] = "fixture mutated account key fstatat\n";
+            report_fault(marker, sizeof(marker) - 1);
+        }
+        return 0;
+#else
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+#endif
+    }
+    stat_next = dlsym(RTLD_NEXT, FSTATAT_SYMBOL);
+    if (stat_next == NULL) {
+        _exit(85);
+    }
+    return stat_next(fd, name, st, flags);
+}
+#elif defined(FAIL_NONCE_CONNECT)
+int connect(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    int (*connect_next)(int, const struct sockaddr *, socklen_t);
+    const struct sockaddr_in *ca = (const struct sockaddr_in *) addr;
+    const char *trigger = getenv("RECOVERY_CONNECT_TRIGGER");
+    const char marker[] = "fixture refused account nonce connect\n";
+
+    if (len == sizeof(*ca) && addr->sa_family == AF_INET
+        && ca->sin_addr.s_addr == htonl(INADDR_LOOPBACK)
+        && ca->sin_port == htons(FIXTURE_CA_PORT)
+        && trigger != NULL && access(trigger, F_OK) == 0)
+    {
+        report_fault(marker, sizeof(marker) - 1);
+        errno = ECONNREFUSED;
+        return -1;
+    }
+    connect_next = dlsym(RTLD_NEXT, "connect");
+    if (connect_next == NULL) {
+        _exit(85);
+    }
+    return connect_next(fd, addr, len);
+}
+#elif defined(FAIL_DISCARD)
+int unlinkat(int fd, const char *name, int flags)
+{
+    int (*unlink_next)(int, const char *, int);
+    const char marker[] = "fixture failed pending account key unlinkat\n";
+
+    if (flags == 0 && strcmp(name, "account.key.next") == 0
+        && account_directory(fd))
+    {
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+    }
+    unlink_next = dlsym(RTLD_NEXT, "unlinkat");
+    if (unlink_next == NULL) {
+        _exit(85);
+    }
+    return unlink_next(fd, name, flags);
+}
+#elif defined(FAIL_RENAME)
+int renameat(int from, const char *name, int to, const char *dest)
+{
+    struct stat key;
+    int (*rename_next)(int, const char *, int, const char *);
+
+    if (from == to && strcmp(name, "account.key.next") == 0
+        && strcmp(dest, "account.key") == 0
+        && fstatat(from, name, &key, AT_SYMLINK_NOFOLLOW) == 0
+        && key.st_ino == PENDING_INODE)
+    {
+        errno = EIO;
+        return -1;
+    }
+    rename_next = dlsym(RTLD_NEXT, "renameat");
+    if (rename_next == NULL) {
+        _exit(85);
+    }
+    return rename_next(from, name, to, dest);
+}
+#else
+int fsync(int fd)
+{
+#if SYNC_FAULT == EINTR
+    static int interrupted;
+    static int completed;
+#endif
+    struct stat directory;
+    struct stat key, pending;
+    int (*sync_next)(int);
+    int target, result;
+
+    target = fstat(fd, &directory) == 0
+        && directory.st_ino == ACCOUNT_DIR_INODE
+        && fstatat(fd, "account.key", &key, AT_SYMLINK_NOFOLLOW) == 0
+        && key.st_ino == PENDING_INODE
+        && fstatat(fd, "account.key.next", &pending, AT_SYMLINK_NOFOLLOW) == -1
+        && errno == ENOENT;
+    if (target)
+    {
+#if SYNC_FAULT == EINTR
+        if (!interrupted) {
+            const char marker[] = "fixture interrupted directory fsync\n";
+
+            interrupted = 1;
+            report_fault(marker, sizeof(marker) - 1);
+            errno = EINTR;
+            return -1;
+        }
+#elif SYNC_FAULT == EIO
+        errno = EIO;
+        return -1;
+#else
+        _exit(84);
+#endif
+    }
+    sync_next = dlsym(RTLD_NEXT, "fsync");
+    if (sync_next == NULL) {
+        _exit(85);
+    }
+    result = sync_next(fd);
+#if SYNC_FAULT == EINTR
+    if (target && interrupted && !completed && result == 0) {
+        const char marker[] = "fixture completed directory fsync retry\n";
+
+        completed = 1;
+        report_fault(marker, sizeof(marker) - 1);
+    }
+#endif
+    return result;
+}
+#endif
+
+""".replace("PENDING_INODE", f"UINTMAX_C({pending_inode})")
+        .replace("ACCOUNT_DIR_INODE", f"UINTMAX_C({account_dir.stat().st_ino})")
+        .replace("FIXTURE_CA_PORT", str(port)),
+        encoding="ascii",
+    )
+    subprocess.run(
+        [
+            "cc",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            *fault,
+            "-fPIC",
+            "-shared",
+            source,
+            "-o",
+            library,
+            "-ldl",
+        ],
+        check=True,
+        timeout=10,
+    )
+    return {
+        **os.environ,
+        "LD_PRELOAD": str(library),
+        "RECOVERY_CONNECT_TRIGGER": str(path / "fail-next-ca-connect"),
+        "RECOVERY_STAT_TRIGGER": str(path / "fail-pending-recheck"),
+    }
+
+
+def run_recovery_case(nginx, root, cert, tls_key, scenario):
+    label = scenario
+    filtered = scenario.endswith("-filtered")
+    if filtered:
+        scenario = scenario.removesuffix("-filtered")
+    path = root / label
+    path.mkdir()
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    log = path / "error.log"
+    log.touch()
+    quiet = scenario == "recovery-old-quiet"
+    contact = scenario == "recovery-register-contact"
+    with ExitStack() as cleanup:
+        ca = cleanup.enter_context(
+            running_ca(path, scenario, cert, tls_key, (NAME,), factory=RecoveryCA)
+        )
+        key = plant_account_key(
+            path,
+            ca,
+            "ML-DSA-65"
+            if scenario == "recovery-current-bad-alg"
+            else "ES256"
+            if quiet
+            else "ES384",
+        )
+        pending = plant_account_key(
+            path,
+            ca,
+            "ES384"
+            if scenario
+            in {
+                "recovery-bad-alg-ec",
+                "recovery-current-bad-alg",
+                "recovery-pending-private-mismatch",
+            }
+            else "ML-DSA-65",
+            "account.key.next",
+        )
+        pending_inode = pending.stat().st_ino
+        old, new = key.read_bytes(), pending.read_bytes()
+        old_spki, next_spki = public_spki(key), public_spki(pending)
+        ca.keys = {old_spki: "old", next_spki: "next"}
+        ca.pending = pending
+        ca.current_key = key
+        if scenario in {
+            "recovery-current-inplace",
+            "recovery-current-inplace-promote",
+        }:
+            changed = plant_account_key(path, ca, "ES384", "changed-current.key")
+            ca.changed_current = changed.read_bytes()
+            changed.unlink()
+        elif scenario == "recovery-current-private-mismatch":
+            ca.changed_current = mismatched_ec_private(old)
+            candidate = key.with_name("mismatched.key")
+            candidate.write_bytes(ca.changed_current)
+            assert public_spki(candidate) == old_spki
+            candidate.unlink()
+        if scenario in {
+            "recovery-pending-inplace",
+            "recovery-pending-inplace-discard",
+        }:
+            changed = plant_account_key(path, ca, "ML-DSA-65", "changed.key")
+            ca.changed_pending = changed.read_bytes()
+            changed.unlink()
+        elif scenario == "recovery-pending-private-mismatch":
+            ca.changed_pending = mismatched_ec_private(new)
+            candidate = key.with_name("mismatched.key")
+            candidate.write_bytes(ca.changed_pending)
+            assert public_spki(candidate) == next_spki
+            candidate.unlink()
+        elif scenario == "recovery-pending-swap":
+            changed = pending.with_name("changed.key")
+            changed.write_bytes(new)
+            changed.chmod(0o600)
+            replacement_inode = changed.stat().st_ino
+            assert replacement_inode != pending_inode
+            assert changed.read_bytes() == new
+        elif scenario == "recovery-pending-corrupt":
+            ca.changed_pending = b"bad"
+        elif scenario == "recovery-pending-fifo":
+            os.mkfifo(pending.with_name("changed.key"), 0o600)
+        faults = {
+            "recovery-rename-error": ("-DFAIL_RENAME",),
+            "recovery-discard-error": ("-DFAIL_DISCARD",),
+            "recovery-rename-crash": ("-DSYNC_FAULT=0",),
+            "recovery-sync-interrupted": ("-DSYNC_FAULT=EINTR",),
+            "recovery-sync-error": ("-DSYNC_FAULT=EIO",),
+            "recovery-key-open-error": ("-DFAIL_KEY_OPEN", "-DOPEN_FAULT_MODE=0"),
+            "recovery-pending-reopen-error": (
+                "-DFAIL_KEY_OPEN",
+                "-DDEFER_KEY_OPEN",
+                '-DOPEN_FAULT_NAME="account.key.next"',
+                "-DOPEN_FAULT_MODE=0",
+            ),
+            "recovery-pending-swap": ("-DSWAP_PENDING_OPEN", "-DDEFER_KEY_OPEN"),
+            "recovery-pending-fifo": ("-DSWAP_PENDING_OPEN", "-DDEFER_KEY_OPEN"),
+            "recovery-key-create-error": (
+                "-DFAIL_KEY_CREATE",
+                "-DOPEN_FAULT_MODE=O_CREAT",
+            ),
+            "recovery-key-recheck-error": (
+                "-DFAIL_KEY_STAT",
+                '-DSTAT_FAULT_NAME="account.key"',
+            ),
+            **{
+                scenario: (
+                    "-DMUTATE_KEY_STAT",
+                    "-DDEFER_KEY_STAT",
+                    '-DSTAT_FAULT_NAME="account.key"',
+                    f"-DSTAT_MUTATION={index}",
+                )
+                for index, scenario in enumerate(
+                    (
+                        "recovery-recheck-nonregular",
+                        "recovery-recheck-inode",
+                        "recovery-recheck-mode",
+                        "recovery-recheck-owner",
+                    ),
+                    1,
+                )
+            },
+            "recovery-pending-stat-error": (
+                "-DFAIL_KEY_STAT",
+                '-DSTAT_FAULT_NAME="account.key.next"',
+            ),
+            "recovery-migration-stat-error": (
+                "-DFAIL_KEY_STAT",
+                '-DSTAT_FAULT_NAME="account.key.next"',
+            ),
+            "recovery-pending-recheck-error": (
+                "-DFAIL_KEY_STAT",
+                "-DDEFER_KEY_STAT",
+                '-DSTAT_FAULT_NAME="account.key.next"',
+            ),
+            **dict.fromkeys(RECOVERY_NONCE_ERRORS, ("-DFAIL_NONCE_CONNECT",)),
+        }
+        if scenario in {
+            "recovery-next",
+            "recovery-pending-private-mismatch",
+            "recovery-rename-error",
+            "recovery-rename-crash",
+            "recovery-sync-interrupted",
+            "recovery-sync-error",
+            "recovery-switch-nonce-error",
+            "recovery-switch-nonce-http-error",
+            "recovery-pending-inplace",
+            "recovery-current-inplace-promote",
+            "recovery-pending-corrupt",
+            "recovery-pending-reopen-error",
+            "recovery-pending-swap",
+            "recovery-pending-fifo",
+            "recovery-switch-after-bad-nonce",
+            "recovery-switch-after-bad-nonce-twice",
+        }:
+            ca.active_key = next_spki
+        elif scenario not in {
+            "recovery-unknown",
+            "recovery-bad-alg",
+            "recovery-bad-alg-ec",
+            "recovery-next-rejected",
+        }:
+            ca.active_key = old_spki
+
+        legacy = path / "store" / "account.key"
+        orphaned = scenario in {
+            "recovery-next-only",
+            "recovery-pending-stat-error",
+            "recovery-migration-stat-error",
+        }
+        if orphaned:
+            # A flat key must not hide an orphaned per-CA pending key.
+            key.rename(legacy)
+            if scenario == "recovery-migration-stat-error":
+                pending.unlink()
+        elif scenario == "recovery-readable":
+            pending.chmod(0o644)
+        elif scenario == "recovery-symlink":
+            target = pending.with_suffix(".source")
+            pending.rename(target)
+            pending.symlink_to(target.name)
+        elif scenario == "recovery-accounts-dir-mode":
+            key.parent.parent.chmod(0o770)
+        elif scenario == "recovery-per-ca-dir-mode":
+            key.parent.chmod(0o770)
+        elif scenario == "recovery-empty-key":
+            key.write_bytes(b"")
+            old = b""
+        elif scenario == "recovery-key-create-error":
+            key.unlink()
+            pending.unlink()
+        elif (
+            scenario
+            in {
+                "recovery-register-nonce-error",
+                "recovery-register-nonce-http-error",
+            }
+            or contact
+        ):
+            pending.unlink()
+
+        config = path / "nginx.conf"
+        log_level = "emerg" if filtered else ("error" if quiet else "debug")
+        contact_directive = "autocert_contact fixture@example.test;" if contact else ""
+        config.write_text(
+            f"""
+daemon off;
+master_process off;
+env RECOVERY_CONNECT_TRIGGER;
+env RECOVERY_STAT_TRIGGER;
+env AUTOCERT_TEST_BOOTSTRAP_COMPLETED;
+pid {path}/nginx.pid;
+error_log {log} {log_level};
+events {{ worker_connections 64; }}
+http {{
+    autocert_ca {ca.base}/directory;
+    autocert_ca_trusted_certificate {cert};
+    autocert_ca_issuance_certificate {cert};
+    autocert_store_path {path}/store;
+    {contact_directive}
+    autocert_profile {CLASSIC};
+    server {{ listen unix:{path}/nginx.sock ssl; listen unix:{path}/http.sock;
+        server_name {NAME}; autocert on;
+    }}
+}}
+""",
+            encoding="ascii",
+        )
+        args = [nginx, "-p", str(path), "-c", str(config), "-e", str(log)]
+        crash = scenario == "recovery-rename-crash"
+        fault = faults.get(scenario)
+        env = (
+            recovery_fault_hook(path, key.parent, pending_inode, fault, ca.server_port)
+            if fault is not None
+            else None
+        )
+        if filtered:
+            env = {**(env if env is not None else os.environ)}
+            env["AUTOCERT_TEST_BOOTSTRAP_COMPLETED"] = "1"
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, env=env)
+        cleanup.callback(stop_nginx, proc)
+
+        if filtered:
+            posts = {
+                "recovery-key-recheck-error": 1,
+                "recovery-rename-error": 2,
+                "recovery-sync-error": 2,
+                "recovery-unknown": 2,
+            }.get(scenario, 0)
+            wait_for(
+                lambda: (
+                    (path / "nginx.pid").exists() and len(ca.account_posts) >= posts
+                ),
+                proc,
+                ca,
+                log,
+                "filtered recovery reached its probe",
+            )
+            wait_for(
+                lambda: "autocert: test bootstrap pass completed" in log.read_text(),
+                proc,
+                ca,
+                log,
+                "filtered recovery completed its failure path",
+            )
+            if scenario == "recovery-sync-error":
+                deadline = time.monotonic() + 31.5
+                while time.monotonic() < deadline:
+                    assert proc.poll() is None, "nginx exited before retry deadline"
+                    assert len(ca.account_posts) == posts, (
+                        "failed directory sync retried account bootstrap"
+                    )
+                    assert not ca.failures, ca.failures
+                    time.sleep(0.1)
+            stop_nginx(proc)
+            assert len(ca.account_posts) == posts, ca.account_posts
+            assert not ca.orders, "filtered failure issued an order"
+            if orphaned:
+                assert not key.exists() and legacy.read_bytes() == old
+            else:
+                assert key.read_bytes() == (
+                    new if scenario == "recovery-sync-error" else old
+                )
+            assert pending.exists() == (
+                scenario not in {"recovery-sync-error", "recovery-migration-stat-error"}
+            )
+            filtered_error = {
+                "recovery-key-open-error": "open account key",
+                "recovery-symlink": "open pending account key",
+                "recovery-next-only": "pending account key has no account.key",
+                "recovery-key-recheck-error": (
+                    "account key files changed during recovery"
+                ),
+                "recovery-rename-error": "promote pending account key failed",
+                "recovery-sync-error": (
+                    "fsync account key directory after recovery failed"
+                ),
+                "recovery-unknown": "neither account key exists at the CA",
+                "recovery-migration-stat-error": "stat pending account key failed",
+            }[scenario]
+            assert filtered_error not in log.read_text(), (
+                "error passed the configured emerg log filter"
+            )
+            assert not ca.failures, ca.failures
+            print(f"PASS {label}: {posts} account POST(s), key state verified")
+            return
+
+        if crash:
+            assert proc.wait(timeout=14) == 84, (
+                "post-rename fsync fault was not reached"
+            )
+            assert not pending.exists() and key.read_bytes() == new
+            assert not ca.orders, "orders started before the directory sync"
+            assert "ACME account registered" not in log.read_text()
+            for sock in ("nginx.sock", "http.sock"):
+                (path / sock).unlink(missing_ok=True)
+            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL)
+            cleanup.callback(stop_nginx, proc)
+
+        expected = {
+            "recovery-next-only": "pending account key has no account.key",
+            "recovery-readable": "has group/other permissions",
+            "recovery-symlink": "open pending account key",
+            "recovery-unknown": "neither account key exists at the CA",
+            "recovery-transient": "account key recovery failed, status 503",
+            "recovery-peer-closed": "account key recovery failed, status 0",
+            "recovery-empty-response": "account key recovery failed, status 200",
+            "recovery-nonobject-response": "account key recovery failed, status 200",
+            "recovery-malformed-response": "account key recovery failed, status 200",
+            "recovery-status-same-length-name": None,
+            "recovery-status-nonstring": "account key recovery failed, status 200",
+            "recovery-status-duplicate": "account key recovery failed, status 200",
+            "recovery-status-wrong-value": "account key recovery failed, status 200",
+            "recovery-no-location": "account key recovery failed, status 200",
+            "recovery-location-same-length-name": (
+                "account key recovery failed, status 200"
+            ),
+            "recovery-location-duplicate": "account key recovery failed, status 200",
+            "recovery-location-other-origin": "account key recovery failed, status 200",
+            "recovery-location-unsafe": "account key recovery failed, status 200",
+            "recovery-no-nonce": "account key recovery failed, status 200",
+            "recovery-empty-nonce": "account key recovery failed, status 200",
+            "recovery-invalid-nonce": "account key recovery failed, status 200",
+            "recovery-short-nonce": "account key recovery failed, status 200",
+            "recovery-bad-nonce-no-nonce": "account key recovery failed, status 400",
+            "recovery-bad-nonce-empty": "account key recovery failed, status 400",
+            "recovery-bad-nonce-invalid": "account key recovery failed, status 400",
+            "recovery-deactivated": "account key recovery failed, status 200",
+            "recovery-bad-alg": "account key recovery failed, status 400",
+            "recovery-current-bad-alg": "account key recovery failed, status 400",
+            "recovery-bad-alg-ec": "account key recovery failed, status 400",
+            "recovery-next-rejected": "account key recovery failed, status 400",
+            "recovery-bad-nonce-twice": "account key recovery failed, status 400",
+            "recovery-switch-after-bad-nonce-twice": (
+                "account key recovery failed, status 400"
+            ),
+            "recovery-accounts-dir-mode": (
+                "accounts directory is writable by group/other"
+            ),
+            "recovery-per-ca-dir-mode": (
+                "per-CA account directory is writable by group/other"
+            ),
+            "recovery-empty-key": f'account key "{key}" bad size',
+            "recovery-key-open-error": f'open account key "{key}" failed',
+            "recovery-key-create-error": f'create account key "{key}" failed',
+            "recovery-key-recheck-error": "account key files changed during recovery",
+            "recovery-recheck-nonregular": "account key files changed during recovery",
+            "recovery-recheck-inode": "account key files changed during recovery",
+            "recovery-recheck-mode": "account key files changed during recovery",
+            "recovery-recheck-owner": "account key files changed during recovery",
+            "recovery-pending-recheck-error": (
+                "account key files changed during recovery"
+            ),
+            "recovery-pending-stat-error": (
+                "stat pending account key failed; refusing migration"
+            ),
+            "recovery-migration-stat-error": (
+                "stat pending account key failed; refusing migration"
+            ),
+            "recovery-pending-inplace": "account key files changed during recovery",
+            "recovery-pending-inplace-discard": (
+                "account key files changed during recovery"
+            ),
+            "recovery-current-inplace": "account key files changed during recovery",
+            "recovery-current-inplace-promote": (
+                "account key files changed during recovery"
+            ),
+            "recovery-current-private-mismatch": (
+                "account key files changed during recovery"
+            ),
+            "recovery-pending-private-mismatch": (
+                "account key files changed during recovery"
+            ),
+            "recovery-pending-corrupt": "account key files changed during recovery",
+            "recovery-pending-reopen-error": (
+                "account key files changed during recovery"
+            ),
+            "recovery-pending-swap": "account key files changed during recovery",
+            "recovery-pending-fifo": "account key files changed during recovery",
+            "recovery-rename-error": "promote pending account key failed",
+            "recovery-discard-error": "discard pending account key failed",
+            "recovery-sync-error": "fsync account key directory after recovery failed",
+        }.get(scenario)
+        fault_marker = {
+            "recovery-key-open-error": "fixture failed account key openat",
+            "recovery-key-create-error": "fixture failed account key openat",
+            "recovery-key-recheck-error": "fixture failed account key fstatat",
+            **dict.fromkeys(
+                (
+                    "recovery-recheck-nonregular",
+                    "recovery-recheck-inode",
+                    "recovery-recheck-mode",
+                    "recovery-recheck-owner",
+                ),
+                "fixture mutated account key fstatat",
+            ),
+            "recovery-pending-recheck-error": "fixture failed account key fstatat",
+            "recovery-pending-stat-error": "fixture failed account key fstatat",
+            "recovery-migration-stat-error": "fixture failed account key fstatat",
+            "recovery-pending-reopen-error": "fixture failed account key openat",
+            "recovery-pending-swap": (
+                "fixture swapped pending account key before reopen"
+            ),
+            "recovery-pending-fifo": (
+                "fixture swapped pending account key before reopen"
+            ),
+            "recovery-discard-error": "fixture failed pending account key unlinkat",
+        }.get(scenario)
+        if scenario in RECOVERY_NONCE_ERRORS:
+            expected = 'autocert: connect to "127.0.0.1" failed'
+            fault_marker = "fixture refused account nonce connect"
+        elif scenario in RECOVERY_NONCE_HTTP_ERRORS:
+            expected = (
+                "account key recovery failed, status 503"
+                if scenario == "recovery-retry-nonce-http-error"
+                else "no Replay-Nonce on newAccount retry"
+            )
+        if expected is not None:
+
+            def reported_failure():
+                messages = log.read_text()
+                if scenario in RECOVERY_NONCE_ERRORS | RECOVERY_NONCE_HTTP_ERRORS:
+                    limit = 2 if scenario == "recovery-retry-nonce-http-error" else 1
+                    assert len(ca.account_posts) <= limit, (
+                        "nonce failure allowed another account POST",
+                        ca.requests,
+                    )
+                if scenario == "recovery-key-create-error":
+                    assert not key.exists(), (
+                        "account key was created after a create failure"
+                    )
+                assert "ACME account registered" not in messages, (
+                    f"{scenario} registered before reporting the expected failure"
+                )
+                return expected in messages
+
+            wait_for(reported_failure, proc, ca, log, expected)
+            if scenario in faults and scenario not in {
+                "recovery-migration-stat-error",
+                "recovery-pending-stat-error",
+            }:
+                terminal_error = (
+                    "could not start ACME account registration for"
+                    if scenario
+                    in {
+                        "recovery-key-open-error",
+                        "recovery-key-create-error",
+                        "recovery-pending-stat-error",
+                    }
+                    else "ACME account registration failed for"
+                )
+                wait_for(
+                    lambda: terminal_error in log.read_text(),
+                    proc,
+                    ca,
+                    log,
+                    terminal_error,
+                )
+            retrying = "retrying bootstrap for the dead CA(s)"
+            if scenario == "recovery-rename-error":
+                wait_for(lambda: retrying in log.read_text(), proc, ca, log, retrying)
+            elif scenario in {"recovery-bad-alg", "recovery-current-bad-alg"}:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    assert proc.poll() is None, "nginx exited before retry observation"
+                    assert retrying not in log.read_text(), "rejected key type retried"
+                    time.sleep(0.1)
+                stop_nginx(proc)
+            elif scenario == "recovery-bad-alg-ec":
+                wait_for(lambda: retrying in log.read_text(), proc, ca, log, retrying)
+                stop_nginx(proc)
+            elif scenario == "recovery-sync-error":
+                stop_nginx(proc)
+                assert retrying not in log.read_text(), "failed directory sync retried"
+            if fault_marker is not None:
+                stop_nginx(proc)
+                assert log.read_text().splitlines().count(fault_marker) == 1, (
+                    f"expected one fault marker {fault_marker!r} in {scenario}"
+                )
+            assert "ACME account registered" not in log.read_text()
+            assert not ca.orders
+        else:
+
+            def issued():
+                if scenario == "recovery-sync-interrupted":
+                    assert "fsync account key directory after recovery failed" not in (
+                        log.read_text()
+                    ), "interrupted directory fsync did not retry"
+                certificate_ready = (path / "store" / NAME / "fullchain.pem").is_file()
+                if certificate_ready and scenario == "recovery-sync-interrupted":
+                    assert (
+                        log.read_text()
+                        .splitlines()
+                        .count("fixture completed directory fsync retry")
+                        == 1
+                    ), "issuance preceded a successful directory fsync retry"
+                return certificate_ready
+
+            wait_for(issued, proc, ca, log, "issue with recovered key")
+            assert ca.account[2] == ca.active_key
+            assert len(ca.orders) == 1
+
+        if scenario == "recovery-sync-interrupted":
+            marker = "fixture interrupted directory fsync"
+            assert log.read_text().splitlines().count(marker) == 1, (
+                "expected exactly one interrupted directory fsync"
+            )
+            marker = "fixture completed directory fsync retry"
+            assert log.read_text().splitlines().count(marker) == 1, (
+                "expected exactly one successful directory fsync retry"
+            )
+
+        probes = {
+            "recovery-old": ["old"],
+            "recovery-old-quiet": ["old"],
+            "recovery-next": ["old", "next"],
+            "recovery-unknown": ["old", "next"],
+            "recovery-transient": ["old"],
+            "recovery-peer-closed": ["old"],
+            "recovery-empty-response": ["old"],
+            "recovery-nonobject-response": ["old"],
+            "recovery-malformed-response": ["old"],
+            "recovery-status-same-length-name": ["old"],
+            "recovery-status-nonstring": ["old"],
+            "recovery-status-duplicate": ["old"],
+            "recovery-status-wrong-value": ["old"],
+            "recovery-no-location": ["old"],
+            "recovery-location-same-length-name": ["old"],
+            "recovery-location-duplicate": ["old"],
+            "recovery-location-other-origin": ["old"],
+            "recovery-location-unsafe": ["old"],
+            "recovery-no-nonce": ["old"],
+            "recovery-empty-nonce": ["old"],
+            "recovery-invalid-nonce": ["old"],
+            "recovery-short-nonce": ["old"],
+            "recovery-valid-nonce-symbols": ["old"],
+            "recovery-bad-nonce-no-nonce": ["old"],
+            "recovery-bad-nonce-empty": ["old"],
+            "recovery-bad-nonce-invalid": ["old"],
+            "recovery-deactivated": ["old"],
+            "recovery-bad-alg": ["old", "next"],
+            "recovery-current-bad-alg": ["old"],
+            "recovery-bad-alg-ec": ["old", "next"],
+            "recovery-next-rejected": ["old", "next"],
+            "recovery-bad-nonce": ["old", "old"],
+            "recovery-bad-nonce-twice": ["old", "old"],
+            "recovery-switch-after-bad-nonce": ["old", "old", "next", "next"],
+            "recovery-switch-after-bad-nonce-twice": ["old", "old", "next", "next"],
+            "recovery-switch-nonce-error": ["old"],
+            "recovery-retry-nonce-error": ["old"],
+            "recovery-register-nonce-error": ["old"],
+            "recovery-switch-nonce-http-error": ["old"],
+            "recovery-retry-nonce-http-error": ["old", "old"],
+            "recovery-register-nonce-http-error": ["old"],
+            "recovery-key-recheck-error": ["old"],
+            "recovery-recheck-nonregular": ["old"],
+            "recovery-recheck-inode": ["old"],
+            "recovery-recheck-mode": ["old"],
+            "recovery-recheck-owner": ["old"],
+            "recovery-pending-recheck-error": ["old"],
+            "recovery-pending-inplace": ["old", "next"],
+            "recovery-pending-inplace-discard": ["old"],
+            "recovery-current-inplace": ["old"],
+            "recovery-current-inplace-promote": ["old", "next"],
+            "recovery-current-private-mismatch": ["old"],
+            "recovery-pending-private-mismatch": ["old", "next"],
+            "recovery-pending-corrupt": ["old", "next"],
+            "recovery-pending-reopen-error": ["old", "next"],
+            "recovery-pending-swap": ["old", "next"],
+            "recovery-pending-fifo": ["old", "next"],
+            "recovery-rename-error": ["old", "next"],
+            "recovery-discard-error": ["old"],
+            "recovery-register-contact": ["old"],
+            "recovery-rename-crash": ["old", "next", "next"],
+            "recovery-sync-interrupted": ["old", "next"],
+            "recovery-sync-error": ["old", "next"],
+        }.get(scenario, [])
+        assert [name for name, _, _ in ca.account_posts] == probes, ca.account_posts
+        if scenario == "recovery-next":
+            # The reachable switch path must fetch a nonce before probing next.
+            assert ca.requests[:4] == [
+                ("GET", "nonce"),
+                ("POST", "old"),
+                ("GET", "nonce"),
+                ("POST", "next"),
+            ], ca.requests
+            assert ca.account_posts[1][2] == ca.nonce_gets[1]
+        elif scenario in RECOVERY_NONCE_HTTP_ERRORS:
+            if scenario == "recovery-retry-nonce-http-error":
+                assert ca.nonce_errors == 0
+                assert ca.requests == [
+                    ("GET", "nonce"),
+                    ("POST", "old"),
+                    ("POST", "old"),
+                ], ca.requests
+                assert ca.account_posts[1][2] == ca.bad_nonce_response
+            else:
+                assert ca.nonce_errors == 1
+                assert len(ca.nonce_gets) == 1
+                assert ca.requests == [
+                    ("GET", "nonce"),
+                    ("POST", "old"),
+                    ("GET", "nonce"),
+                ], ca.requests
+        elif scenario == "recovery-bad-nonce":
+            # A response nonce is reused directly; no newNonce GET intervenes.
+            assert ca.requests[:3] == [
+                ("GET", "nonce"),
+                ("POST", "old"),
+                ("POST", "old"),
+            ], ca.requests
+        elif scenario in {
+            "recovery-switch-after-bad-nonce",
+            "recovery-switch-after-bad-nonce-twice",
+        }:
+            assert ca.requests == [
+                ("GET", "nonce"),
+                ("POST", "old"),
+                ("POST", "old"),
+                ("GET", "nonce"),
+                ("POST", "next"),
+                ("POST", "next"),
+            ], ca.requests
+            assert ca.account_posts[1][2] == ca.bad_nonce_response
+            assert ca.account_posts[2][2] == ca.nonce_gets[1]
+            assert ca.account_posts[3][2] == ca.pending_bad_nonce_response
+        if scenario.startswith("recovery-bad-nonce") and scenario not in {
+            "recovery-bad-nonce-no-nonce",
+            "recovery-bad-nonce-empty",
+            "recovery-bad-nonce-invalid",
+        }:
+            assert ca.account_posts[1][2] == ca.bad_nonce_response
+        if crash:
+            restart_data = json.loads(ca.account_posts[-1][1])
+            assert restart_data == {"termsOfServiceAgreed": True}
+            assert restart_data["termsOfServiceAgreed"] is True
+        if orphaned:
+            assert not key.exists() and legacy.read_bytes() == old
+        elif scenario == "recovery-key-create-error":
+            assert not key.exists() and not legacy.exists()
+        else:
+            renamed = ca.active_key == next_spki and (
+                expected is None or scenario == "recovery-sync-error"
+            )
+            assert key.read_bytes() == (
+                ca.changed_current
+                if scenario
+                in {"recovery-current-inplace", "recovery-current-inplace-promote"}
+                or scenario == "recovery-current-private-mismatch"
+                else new
+                if renamed
+                else old
+            )
+            assert stat.S_IMODE(key.stat().st_mode) == 0o600
+        if expected is None or scenario in {
+            "recovery-sync-error",
+            "recovery-key-create-error",
+            "recovery-register-nonce-error",
+            "recovery-register-nonce-http-error",
+            "recovery-migration-stat-error",
+        }:
+            assert not pending.exists() and not pending.is_symlink()
+        elif scenario == "recovery-pending-fifo":
+            assert stat.S_ISFIFO(pending.stat().st_mode)
+            assert stat.S_IMODE(pending.stat().st_mode) == 0o600
+        else:
+            if scenario == "recovery-pending-swap":
+                assert pending.stat().st_ino == replacement_inode
+            assert pending.read_bytes() == (
+                ca.changed_pending
+                if scenario
+                in {
+                    "recovery-pending-inplace",
+                    "recovery-pending-inplace-discard",
+                    "recovery-pending-corrupt",
+                    "recovery-pending-private-mismatch",
+                }
+                else new
+            )
+            if scenario == "recovery-symlink":
+                assert pending.is_symlink()
+            else:
+                assert stat.S_IMODE(pending.stat().st_mode) == (
+                    0o644 if scenario == "recovery-readable" else 0o600
+                )
+        assert ("generating account key" in log.read_text()) == (
+            scenario == "recovery-key-create-error"
+        )
+        if quiet:
+            messages = log.read_text()
+            assert "grandfathered" not in messages, "account warning ignored log level"
+            assert "loaded account key" not in messages
+            assert "read account key PEM" not in messages
+        assert not ca.failures, ca.failures
+    print(
+        f"PASS {scenario}: {len(ca.account_posts)} account POST(s), key state verified"
+    )
 
 
 def mldsa_selftest(root):
@@ -2766,6 +4180,9 @@ def wait_for(predicate, proc, ca, log, explanation, timeout=14):
 def run_case(nginx, root, cert, key, scenario):
     if scenario in MLDSA:
         run_mldsa_case(nginx, root, cert, key, scenario)
+        return
+    if scenario in RECOVERY:
+        run_recovery_case(nginx, root, cert, key, scenario)
         return
     path = root / scenario
     path.mkdir()
@@ -3312,6 +4729,7 @@ def main():
             "bad-nonce",
             "bad-nonce-refresh-failure",
             *MLDSA,
+            *RECOVERY,
             "plain-description",
             "valid-uri",
             "valid-ipv6",
