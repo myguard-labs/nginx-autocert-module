@@ -965,8 +965,8 @@ static void ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle,
 static void ngx_autocert_pqc_complete(ngx_autocert_order_t *order,
     ngx_int_t rc);
 static void ngx_autocert_pqc_pause(ngx_autocert_order_t *order);
-static void ngx_autocert_pqc_candidate(ngx_autocert_order_t *order,
-    ngx_uint_t variant);
+static ngx_int_t ngx_autocert_pqc_candidate(ngx_autocert_order_t *order,
+    ngx_uint_t variant, const ngx_autocert_pqc_validation_t *validation);
 static ngx_int_t ngx_autocert_pqc_resume(ngx_autocert_order_t *order);
 static void ngx_autocert_backoff_update(ngx_autocert_backoff_t *b,
     ngx_uint_t index, ngx_uint_t success);
@@ -2658,22 +2658,30 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
 }
 
 
-/* A validated PQ certificate variant. It stays in the order's memory: there
- * is no PQ publication yet. Variant 0 is the standalone certificate, which is
- * reported before any alternate is polled. */
-static void
-ngx_autocert_pqc_candidate(ngx_autocert_order_t *order, ngx_uint_t variant)
+/* A validated PQ certificate variant. Publish standalone (variant 0) before
+ * any alternate is polled; alternates remain in the order's memory. */
+static ngx_int_t
+ngx_autocert_pqc_candidate(ngx_autocert_order_t *order, ngx_uint_t variant,
+    const ngx_autocert_pqc_validation_t *validation)
 {
+    ngx_int_t  rc;
+
     if (variant == 0) {
-        ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+        rc = ngx_autocert_order_publish_pq(order, validation);
+        ngx_log_error((rc == NGX_OK ? NGX_LOG_NOTICE : NGX_LOG_ERR),
+                      order->log, 0,
                       "autocert: ML-DSA-65 standalone candidate ready for "
-                      "\"%V\" (not published)", &order->domain);
-        return;
+                      "\"%V\" (%s)", &order->domain,
+                      rc == NGX_OK ? "published"
+                      : rc == NGX_DECLINED ? "installed; durability uncertain"
+                      : "publication failed");
+        return rc;
     }
 
     ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                   "autocert: ML-DSA-65 alternate %ui candidate ready for "
                   "\"%V\" (not published)", variant, &order->domain);
+    return NGX_OK;
 }
 
 
@@ -2697,7 +2705,7 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         ngx_autocert_backoff_update(&attempt->backoff, i, 0);
 
     } else {
-        /* There is no PQ renewal or publication yet. A created order must
+        /* There is no PQ renewal yet. A created order must
          * not be replaced on later ticks even if authorization/finalize fails.
          */
         attempt->finished = 1;
@@ -2705,7 +2713,7 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
 
     ngx_log_error((rc == NGX_ERROR ? NGX_LOG_WARN : NGX_LOG_NOTICE),
                   order->log, 0, "autocert: ML-DSA-65 order %s for \"%V\"",
-                  rc == NGX_OK ? "validated (not published)"
+                  rc == NGX_OK ? "validated"
                   : rc == NGX_DECLINED ? "not eligible" : "failed",
                   &order->domain);
 
@@ -3781,6 +3789,10 @@ ngx_autocert_relock_handler(ngx_event_t *ev)
         return;                             /* acquired; stop retrying */
 
     case NGX_AGAIN:
+#if (NGX_AUTOCERT_TEST)
+        ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                      "autocert: ACME driver relock still held");
+#endif
         ngx_add_timer(&ngx_autocert_relock_timer, NGX_AUTOCERT_RELOCK);
         return;
 

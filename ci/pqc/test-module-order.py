@@ -2,11 +2,13 @@
 
 import argparse
 import base64
+import datetime
 import hashlib
 import itertools
 import json
 import os
 import re
+import socket
 import ssl
 import stat
 import subprocess
@@ -22,6 +24,21 @@ OTHER = "other.example.test"
 PQ = "test-mldsa65"
 DESCRIPTION = "data:text/plain,Fixture%20ML-DSA-65"
 CLASSIC = "test-classic"
+STORE_CASES = {
+    "pq-store-default",
+    "pq-store-certbot",
+    "pq-store-unanchored",
+    "pq-store-recovery",
+    "pq-store-first-crash",
+    "pq-store-chain-expiry",
+    "pq-store-chain-notyet",
+    "pq-store-noreplace",
+    "pq-store-noreplace-crash",
+    "pq-store-noreplace-race",
+    "pq-store-noreplace-cleanup",
+    "pq-store-noreplace-cleanup-flush",
+}
+PQ_VALIDATED = "ML-DSA-65 order validated"
 BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
 BAD_PROFILE = {"type": "urn:ietf:params:acme:error:invalidProfile"}
 ORDER_NOT_READY = {"type": "urn:ietf:params:acme:error:orderNotReady"}
@@ -39,6 +56,7 @@ PQ_REJECTED = {
 }
 # PQC-08b alternates: polls per alternate, which validate, and log counts.
 ALT_EXPECT = {
+    "pq-alt-publish-fail": {},
     "pq-alt-valid": {
         "polls": {1: 2, 2: 1},
         "valid": {1, 2},
@@ -671,6 +689,82 @@ class CA(HTTPServer):
                 "-not_after",
                 "20200102000000Z",
             ]
+        if scenario in {"pq-store-chain-expiry", "pq-store-chain-notyet"} and pq:
+            issuer = self.path / "short-intermediate.pem"
+            issuer_key = self.path / "short-intermediate.key"
+            if scenario == "pq-store-chain-notyet":
+                root_dates, _ = openssl(
+                    "x509",
+                    "-in",
+                    self.cert,
+                    "-noout",
+                    "-startdate",
+                    "-dateopt",
+                    "iso_8601",
+                )
+                root_start = datetime.datetime.fromisoformat(
+                    root_dates.decode().strip().split("=", 1)[1].replace("Z", "+00:00")
+                )
+                validity = [
+                    "-not_before",
+                    root_start.strftime("%Y%m%d%H%M%SZ"),
+                    "-days",
+                    2,
+                ]
+            if not issuer.is_file():
+                signing_request = self.path / "short-intermediate.csr"
+                extensions_file = self.path / "short-intermediate.ext"
+                extensions_file.write_text(
+                    "basicConstraints=critical,CA:TRUE\n"
+                    "keyUsage=critical,keyCertSign,cRLSign\n"
+                )
+                openssl(
+                    "req",
+                    "-new",
+                    "-newkey",
+                    "ec",
+                    "-nodes",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:P-256",
+                    "-subj",
+                    "/CN=Short intermediate",
+                    "-keyout",
+                    issuer_key,
+                    "-out",
+                    signing_request,
+                )
+                issuer_start = []
+                if scenario == "pq-store-chain-notyet":
+                    intermediate_start = root_start + datetime.timedelta(seconds=1)
+                    delay = (
+                        intermediate_start
+                        - datetime.datetime.now(datetime.timezone.utc)
+                    ).total_seconds()
+                    if delay >= 0:
+                        time.sleep(delay + 0.1)
+                    issuer_start = [
+                        "-not_before",
+                        intermediate_start.strftime("%Y%m%d%H%M%SZ"),
+                    ]
+                openssl(
+                    "x509",
+                    "-req",
+                    "-in",
+                    signing_request,
+                    "-CA",
+                    self.cert,
+                    "-CAkey",
+                    self.key,
+                    "-set_serial",
+                    9001,
+                    "-days",
+                    1,
+                    *issuer_start,
+                    "-extfile",
+                    extensions_file,
+                    "-out",
+                    issuer,
+                )
         if scenario == "pq-anchor-mismatch":
             issuer, issuer_key = self.path / "wrong-ca.pem", self.path / "wrong-ca.key"
             openssl(
@@ -717,7 +811,10 @@ class CA(HTTPServer):
             der = pem_der(leaf)
             assert der.count(ECDSA_SHA256_OID) == 2, der.hex()
             leaf = der_pem(der.replace(ECDSA_SHA256_OID, MTC_PROOF_OID))
-        return leaf + issuer.read_bytes()
+        chain = leaf + issuer.read_bytes()
+        if scenario in {"pq-store-chain-expiry", "pq-store-chain-notyet"} and pq:
+            chain += self.cert.read_bytes()
+        return chain
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -848,17 +945,21 @@ class Handler(BaseHTTPRequestHandler):
             ca.nonces.remove(meta["nonce"])
         if self.path == "/account":
             assert set(meta) == {"jwk", "alg", "nonce", "url"}
-            assert not ca.pub.exists(), "one account per directory"
             jwk = meta["jwk"]
             assert set(jwk) == {"kty", "crv", "x", "y"}
             assert (jwk["kty"], jwk["crv"]) == ("EC", "P-384")
             point = b64(jwk["x"]) + b64(jwk["y"])
             assert len(point) == 96
             # DER SubjectPublicKeyInfo header for a P-384 uncompressed point.
-            ca.pub.write_bytes(
+            pub = (
                 bytes.fromhex("3076301006072a8648ce3d020106052b8104002203620004")
                 + point
             )
+            if ca.pub.exists():
+                assert ca.scenario in STORE_CASES, "one account per directory"
+                assert ca.pub.read_bytes() == pub, "restart changed account key"
+            else:
+                ca.pub.write_bytes(pub)
         else:
             assert set(meta) == {"kid", "alg", "nonce", "url"}
             assert meta["kid"] == ca.base + "/account-id"
@@ -986,7 +1087,12 @@ class Handler(BaseHTTPRequestHandler):
             ca.orders[index] = {
                 "profile": profile,
                 "name": name,
-                "approved": False,
+                "approved": (
+                    ca.scenario in STORE_CASES
+                    and profile == PQ
+                    and index > 1
+                    and not (ca.scenario == "pq-store-recovery" and index == 1)
+                ),
                 "leaf": None,
                 "finalize_attempts": 0,
                 "polls": 0,
@@ -1079,6 +1185,9 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "challenge":
             assert data == {}
             order["approved"] = True
+            if ca.scenario == "pq-store-recovery" and order["profile"] == PQ:
+                self.reply(400, {"status": "valid"})
+                return
             self.reply(200, {"status": "valid"})
         elif action == "finalize":
             assert order["approved"] and set(data) == {"csr"}
@@ -1203,8 +1312,7 @@ class Handler(BaseHTTPRequestHandler):
             assert payload == b"" and order["profile"] == PQ, action
             assert ca.scenario in ALT_EXPECT and order["leaf"] is not None
             if ca.alt_standalone_first is None:
-                notes = (ca.path / "error.log").read_text()
-                ca.alt_standalone_first = "standalone candidate ready" in notes
+                ca.alt_standalone_first = pq_snapshot(ca.path).is_file()
             variant = int(action[4:])
             ca.alt_urls.setdefault(variant, []).append(self.signed_url)
             polls = ca.alt_polls.setdefault(variant, [])
@@ -1239,7 +1347,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(202, b"", retry_after=2)
                 return
             assert variant in {1, 2}, variant
-            self.reply(200, leaf)
+            if variant == 1:
+                alternate = ca.issue(index + 100, order["csr"], order["name"], True)
+                assert alternate != leaf
+                self.reply(200, alternate)
+            else:
+                self.reply(200, leaf)
         elif scenario == "pq-alt-classical":
             assert variant == 1, variant
             if ca.classic_download_at is None:
@@ -1495,6 +1608,438 @@ def check_mtc_config(scenario, nginx_args, log, anchor):
     print(f"PASS {scenario}: {expected}")
 
 
+def pq_snapshot(path):
+    return path / "store" / ".pqc" / NAME / "standalone"
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_pq_snapshot(ca, path, index, trust, anchor, proof="absent"):
+    assert path.is_file(), "validated standalone certificate has no private snapshot"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    for directory in (path.parent, path.parent.parent):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    data = path.read_bytes()
+    header, marker, payload = data.partition(b"\n\n")
+    assert marker and header.startswith(b"autocert-pq 1\n")
+    fields = dict(
+        line.split("=", 1) for line in header.decode("ascii").splitlines()[1:]
+    )
+    chain_len, key_len = map(int, (fields["chain_bytes"], fields["key_bytes"]))
+    assert chain_len > 0 and key_len > 0 and len(payload) == chain_len + key_len
+    chain, key = payload[:chain_len], payload[chain_len:]
+    order = ca.orders[index]
+    assert chain == order["leaf"], "snapshot changed the downloaded chain or proof"
+    cert_key, _ = openssl("x509", "-pubkey", "-noout", data=chain)
+    private_key, _ = openssl("pkey", "-pubout", data=key)
+    assert cert_key == private_key, "snapshot private key differs from certificate key"
+    dates, _ = openssl("x509", "-noout", "-dates", "-dateopt", "iso_8601", data=chain)
+    validity = [
+        line.split("=", 1)[1].replace(" ", "T") for line in dates.decode().splitlines()
+    ]
+    assert [fields["not_before"], fields["not_after"]] == validity
+    assert fields["identifier"] == NAME and fields["algorithm"] == "ML-DSA-65"
+    assert fields["variant"] == "standalone" and fields["profile"] == PQ
+    assert fields["challenge"] == "http-01"
+    authorization = (
+        "unknown"
+        if ca.scenario == "pq-store-recovery" and index == 1
+        else "reused"
+        if ca.scenario in STORE_CASES and index > 1
+        else "fresh"
+    )
+    assert fields["authorization"] == authorization
+    for field, url in (
+        ("directory_sha256", ca.base + "/directory"),
+        ("order_sha256", ca.base + f"/order/{index}"),
+        ("certificate_url_sha256", ca.cert_url(index)),
+    ):
+        assert fields[field] == sha256(url.encode("ascii")), field
+    assert (fields["trust"], fields["proof"], fields["anchor_sha256"]) == (
+        trust,
+        proof,
+        anchor,
+    )
+    for field, filename in (
+        ("landmarks_sha256", "mtc-landmarks.txt"),
+        ("subtrees_sha256", "mtc-subtrees.txt"),
+    ):
+        expected = (
+            sha256((ca.path / filename).read_bytes())
+            if trust == "mtc" and ca.scenario in MTC_LANDMARK
+            else "-"
+        )
+        assert fields[field] == expected, field
+    return sha256(data)
+
+
+def classical_tls(path, ca, chain):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cafile=str(ca.cert))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(4)
+        conn.connect(str(path))
+        with ctx.wrap_socket(conn, server_hostname=NAME) as tls:
+            assert tls.getpeercert(binary_form=True) == pem_der(chain), (
+                "classical reader did not select its original certificate"
+            )
+
+
+def check_pq_store(path, ca, nginx_args, proc, cleanup):
+    snapshot = pq_snapshot(path)
+    stage = snapshot.with_name("standalone.tmp")
+    config = (path / "nginx.conf").read_text()
+    anchored = ca.scenario != "pq-store-unanchored"
+    trust = "x509" if anchored else "acme-only"
+    anchor = sha256(pem_der(ca.cert.read_bytes())) if anchored else "-"
+
+    def start(label, env=None):
+        # Same locked store and CA, independent pid, socket, log and config.
+        new_log = path / f"{label}.log"
+        new_conf = path / f"{label}.conf"
+        new_sock = path / f"{label[:2]}.sock"
+        new_conf.write_text(
+            config.replace(str(path / "nginx.pid"), str(path / f"{label}.pid"))
+            .replace(str(path / "nginx.sock"), str(new_sock))
+            .replace(str(path / "error.log"), str(new_log)),
+            encoding="ascii",
+        )
+        child = subprocess.Popen(
+            [*nginx_args[:3], "-c", str(new_conf), "-e", str(new_log)],
+            env=env,
+            stdout=subprocess.DEVNULL,
+        )
+        cleanup.callback(stop_nginx, child)
+        return child, new_log, new_sock
+
+    def wait_log(child, log, message):
+        wait_for(
+            lambda: log.is_file() and message in log.read_text(),
+            child,
+            ca,
+            log,
+            message,
+        )
+
+    def verify_publication(child, log, index):
+        wait_log(child, log, PQ_VALIDATED)
+        return check_pq_snapshot(ca, snapshot, index, trust, anchor)
+
+    prior = verify_publication(proc, path / "error.log", 1)
+    assert not stage.exists()
+    if ca.scenario in {"pq-store-chain-expiry", "pq-store-chain-notyet"}:
+        interposer = path / "standalone-crash.so"
+        subprocess.run(
+            [
+                "cc",
+                "-shared",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-o",
+                interposer,
+                Path(__file__).with_name("standalone-crash.c"),
+                "-ldl",
+            ],
+            check=True,
+            timeout=15,
+        )
+        stop_nginx(proc)
+        chain_notyet = ca.scenario == "pq-store-chain-notyet"
+        if chain_notyet:
+            # A missing classical chain queues exactly one fresh order so the
+            # second PQ candidate reaches the post-stage clock boundary.
+            (path / "store" / NAME / "fullchain.pem").unlink()
+        rejected, rejected_log, _ = start(
+            "notyet-chain" if chain_notyet else "expired-chain",
+            os.environ
+            | {
+                "LD_PRELOAD": str(interposer),
+                "PQC_FIXTURE_CRASH": "atstart" if chain_notyet else "chainexpire",
+            },
+        )
+        wait_log(rejected, rejected_log, "ML-DSA-65 order failed")
+        assert (
+            "PQ candidate not currently valid before publication"
+            in rejected_log.read_text()
+        )
+        expected = [CLASSIC, PQ, CLASSIC, PQ] if chain_notyet else [CLASSIC, PQ, PQ]
+        assert ca.created == ca.finalized == ca.downloads == expected
+        assert sha256(snapshot.read_bytes()) == prior and not stage.exists()
+        assert not ca.failures, ca.failures
+        reason = "not-yet-valid" if chain_notyet else "expired"
+        print(f"PASS {ca.scenario}: {reason} intermediate kept prior snapshot")
+        return
+    classic = path / "store"
+    if ca.scenario == "pq-store-certbot":
+        classic /= "live"
+    classic /= NAME
+    classical_files = {file: sha256(file.read_bytes()) for file in classic.iterdir()}
+    expected_files = {"privkey.pem", "fullchain.pem"}
+    if ca.scenario == "pq-store-certbot":
+        expected_files.update(("cert.pem", "chain.pem"))
+    assert {file.name for file in classical_files} == expected_files
+    chain = (classic / "fullchain.pem").read_bytes()
+    classical_tls(path / "nginx.sock", ca, chain)
+
+    if not anchored:
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+        print(f"PASS {ca.scenario}: standalone publication with ACME-only provenance")
+        return
+
+    successor, successor_log, successor_sock = start("successor")
+    wait_log(successor, successor_log, "ACME driver lock held by prior generation")
+    wait_log(successor, successor_log, "ACME driver relock still held")
+    assert ca.created == [CLASSIC, PQ] and sha256(snapshot.read_bytes()) == prior
+    assert "acquired driver lock" not in successor_log.read_text()
+    if ca.scenario == "pq-store-certbot":
+        classical_tls(successor_sock, ca, chain)
+    stop_nginx(proc)
+    successor_generation = verify_publication(successor, successor_log, 2)
+    assert successor_generation != prior and not stage.exists()
+    assert "acquired driver lock" in successor_log.read_text()
+    classical_tls(successor_sock, ca, chain)
+    stop_nginx(successor)
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+
+    if ca.scenario == "pq-store-default":
+        interposer = path / "standalone-crash.so"
+        subprocess.run(
+            [
+                "cc",
+                "-shared",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-o",
+                interposer,
+                Path(__file__).with_name("standalone-crash.c"),
+                "-ldl",
+            ],
+            check=True,
+            timeout=15,
+        )
+        before, _, _ = start(
+            "before",
+            os.environ | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "before"},
+        )
+        assert before.wait(timeout=15) == 70, "pre-rename boundary was not reached"
+        assert sha256(snapshot.read_bytes()) == successor_generation
+        assert check_pq_snapshot(ca, stage, 3, trust, anchor) != successor_generation
+
+        after, _, _ = start(
+            "after",
+            os.environ | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "after"},
+        )
+        assert after.wait(timeout=15) == 71, "post-rename boundary was not reached"
+        after_generation = check_pq_snapshot(ca, snapshot, 4, trust, anchor)
+        assert after_generation != successor_generation and not stage.exists()
+
+        target = path / "reserved-target"
+        target.write_bytes(b"fixture data")
+        stage.symlink_to(target)
+        refusal, refusal_log, _ = start("refusal")
+        wait_log(refusal, refusal_log, "publication failed")
+        assert 'refusing reserved PQ file "standalone.tmp"' in refusal_log.read_text()
+        assert "publication failed" in refusal_log.read_text()
+        assert stage.is_symlink() and target.read_bytes() == b"fixture data"
+        assert sha256(snapshot.read_bytes()) == after_generation
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, *([PQ] * 5)]
+
+        stop_nginx(refusal)
+        stage.unlink()
+        flush, flush_log, _ = start(
+            "flush",
+            os.environ | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "flush"},
+        )
+        wait_log(flush, flush_log, "ML-DSA-65 order failed")
+        assert "installed; durability uncertain" in flush_log.read_text()
+        flush_generation = check_pq_snapshot(ca, snapshot, 6, trust, anchor)
+        assert flush_generation != after_generation and not stage.exists()
+        stop_nginx(flush)
+
+        expiry, expiry_log, _ = start(
+            "expiry",
+            os.environ | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "expire"},
+        )
+        wait_log(expiry, expiry_log, "ML-DSA-65 order failed")
+        assert (
+            "PQ candidate not currently valid before publication"
+            in expiry_log.read_text()
+        )
+        assert "publication failed" in expiry_log.read_text()
+        assert sha256(snapshot.read_bytes()) == flush_generation
+        assert not stage.exists()
+        stop_nginx(expiry)
+
+        notyet, notyet_log, _ = start(
+            "notyet",
+            os.environ | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "notyet"},
+        )
+        wait_log(notyet, notyet_log, "ML-DSA-65 order failed")
+        assert (
+            "PQ candidate not currently valid before publication"
+            in notyet_log.read_text()
+        )
+        assert "publication failed" in notyet_log.read_text()
+        assert sha256(snapshot.read_bytes()) == flush_generation
+        assert not stage.exists()
+        stop_nginx(notyet)
+
+        atstart, atstart_log, _ = start(
+            "atstart",
+            os.environ
+            | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "atstart"},
+        )
+        wait_log(atstart, atstart_log, PQ_VALIDATED)
+        assert check_pq_snapshot(ca, snapshot, 9, trust, anchor) != flush_generation
+        assert not stage.exists()
+        stop_nginx(atstart)
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, *([PQ] * 9)]
+
+    assert not ca.failures, ca.failures
+    assert all(
+        sha256(file.read_bytes()) == digest for file, digest in classical_files.items()
+    )
+    print(
+        f"PASS {ca.scenario}: first publish, serialized replacement and classical TLS"
+    )
+    if ca.scenario == "pq-store-default":
+        print(
+            "PASS pq-store-default: crash, flush, validity and reserved-path controls"
+        )
+
+
+def check_pq_first_crash(path, ca, nginx_args, proc, cleanup):
+    snapshot = pq_snapshot(path)
+    stage = snapshot.with_name("standalone.tmp")
+    assert proc.wait(timeout=20) == 73, "first-publish stage boundary was not reached"
+    assert not snapshot.exists()
+    anchor = sha256(pem_der(ca.cert.read_bytes()))
+    check_pq_snapshot(ca, stage, 1, "x509", anchor)
+    stale_socket = path / "nginx.sock"
+    assert stat.S_ISSOCK(stale_socket.lstat().st_mode)
+    stale_socket.unlink()
+    recovered = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, recovered)
+    log = path / "error.log"
+    wait_for(
+        lambda: PQ_VALIDATED in log.read_text(),
+        recovered,
+        ca,
+        log,
+        "first publication did not recover",
+    )
+    check_pq_snapshot(ca, snapshot, 2, "x509", anchor)
+    assert not stage.exists()
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+    print("PASS pq-store-first-crash: private stage recovered on first publish")
+
+
+def check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario):
+    snapshot = pq_snapshot(path)
+    stage = snapshot.with_name("standalone.tmp")
+    marker = snapshot.with_name(".fallback-tested")
+    anchor = sha256(pem_der(ca.cert.read_bytes()))
+    log = path / "error.log"
+    if scenario in {
+        "pq-store-noreplace-cleanup",
+        "pq-store-noreplace-cleanup-flush",
+    }:
+        wait_for(
+            lambda: "ML-DSA-65 order failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "linked staging cleanup did not fail",
+        )
+        notes = log.read_text()
+        assert "remove linked PQ staging file failed" in notes
+        assert "installed; durability uncertain" in notes
+        assert "publication failed" not in notes
+        assert marker.exists(), "fallback linkat was not called"
+        assert snapshot.stat().st_ino == stage.stat().st_ino
+        assert snapshot.stat().st_nlink == stage.stat().st_nlink == 2
+        assert snapshot.with_name(".post-link-flush").exists(), (
+            "live directory was not flushed after cleanup failure"
+        )
+        assert not snapshot.with_name(".clean-link-flush").exists(), (
+            "failed cleanup was reported as clean"
+        )
+        if scenario == "pq-store-noreplace-cleanup-flush":
+            assert "fsync(" in notes, "injected directory flush failure was not logged"
+        else:
+            assert "fsync(" not in notes, "live directory flush unexpectedly failed"
+        check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
+        stop_nginx(proc)
+        recovered = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+        cleanup.callback(stop_nginx, recovered)
+        wait_for(
+            lambda: PQ_VALIDATED in log.read_text(),
+            recovered,
+            ca,
+            log,
+            "linked first publication did not recover",
+        )
+        check_pq_snapshot(ca, snapshot, 2, "x509", anchor)
+        assert not stage.exists() and snapshot.stat().st_nlink == 1
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+    elif scenario == "pq-store-noreplace-crash":
+        assert proc.wait(timeout=20) == 74, "linked-name crash boundary not reached"
+        assert marker.exists(), "fallback linkat was not called"
+        assert snapshot.stat().st_ino == stage.stat().st_ino
+        assert snapshot.stat().st_nlink == stage.stat().st_nlink == 2
+        (path / "nginx.sock").unlink()
+        recovered = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+        cleanup.callback(stop_nginx, recovered)
+        wait_for(
+            lambda: PQ_VALIDATED in log.read_text(),
+            recovered,
+            ca,
+            log,
+            "linked first publication did not recover",
+        )
+        check_pq_snapshot(ca, snapshot, 2, "x509", anchor)
+        assert not stage.exists() and snapshot.stat().st_nlink == 1
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+    elif scenario == "pq-store-noreplace-race":
+        wait_for(
+            lambda: "publication failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "raced destination did not refuse publication",
+        )
+        assert snapshot.read_bytes() == b"sentinel"
+        assert marker.exists(), "fallback linkat was not called"
+        assert not stage.exists()
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+    else:
+        wait_for(
+            lambda: PQ_VALIDATED in log.read_text(),
+            proc,
+            ca,
+            log,
+            "unsupported rename did not publish",
+        )
+        check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
+        assert marker.exists(), "fallback linkat was not called"
+        assert not stage.exists() and snapshot.stat().st_nlink == 1
+        assert snapshot.with_name(".clean-link-flush").exists(), (
+            "live directory was not flushed after clean fallback cleanup"
+        )
+        assert not snapshot.with_name(".post-link-flush").exists(), (
+            "clean fallback was reported as failed cleanup"
+        )
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+    assert not ca.failures, ca.failures
+    print(f"PASS {scenario}: no-replace fallback and crash/race controls")
+
+
 def check_pq_download(scenario, log, proc, ca, hashes):
     """One PQ download per order; a rejected one never replaces anything."""
     mtc = scenario == "pq-mtc" or scenario in MTC_EXPECT
@@ -1508,7 +2053,7 @@ def check_pq_download(scenario, log, proc, ca, hashes):
     else:
         # Without the proof API only an issuance anchor still rejects an MTC.
         accepted = scenario != "pq-mtc-good-issuance"
-    outcome = "validated (not published)" if accepted else "ML-DSA-65 order failed"
+    outcome = PQ_VALIDATED if accepted else "ML-DSA-65 order failed"
     wait_for(
         lambda: outcome in log.read_text(),
         proc,
@@ -1522,7 +2067,7 @@ def check_pq_download(scenario, log, proc, ca, hashes):
     verified = "autocert: verified the MTC proof of the PQ certificate"
     unverified = f'MTC proof of the PQ certificate for "{NAME}" does not verify'
     if not accepted:
-        assert "validated (not published)" not in notes
+        assert PQ_VALIDATED not in notes
     if not mtc:
         assert PQ_REJECTED[scenario] in notes, notes[-2500:]
     elif not verify:
@@ -1562,6 +2107,21 @@ def check_pq_download(scenario, log, proc, ca, hashes):
         value == hashlib.sha256(chain.read_bytes()).digest()
         for chain, value in hashes.items()
     ), "a PQ download replaced the published classical certificate"
+    snapshot = pq_snapshot(ca.path)
+    if accepted:
+        (index,) = (i for i, order in ca.orders.items() if order["profile"] == PQ)
+        trust = "mtc" if verify else "acme-only"
+        anchor = sha256((ca.path / "mtc-ca.pem").read_bytes()) if verify else "-"
+        check_pq_snapshot(
+            ca,
+            snapshot,
+            index,
+            trust,
+            anchor,
+            proof="verified" if verify else "unverified",
+        )
+    else:
+        assert not snapshot.exists(), "rejected download was published"
     assert not ca.failures, ca.failures
     verdict = (
         ("verified" if verify else "accepted with warning") if accepted else "rejected"
@@ -1573,7 +2133,7 @@ def check_pq_alternates(scenario, log, proc, ca, hashes):
     """The standalone candidate stands; each alternate is bounded and isolated."""
     expect = ALT_EXPECT[scenario]
     wait_for(
-        lambda: "ML-DSA-65 order validated (not published)" in log.read_text(),
+        lambda: PQ_VALIDATED in log.read_text(),
         proc,
         ca,
         log,
@@ -1587,7 +2147,7 @@ def check_pq_alternates(scenario, log, proc, ca, hashes):
     if "polls" in expect:
         assert polls == expect["polls"], polls
     if ca.alt_polls:
-        assert ca.alt_standalone_first, "alternate polled before the standalone"
+        assert ca.alt_standalone_first, "alternate polled before standalone publication"
     for text, count in expect["logs"].items():
         assert notes.count(text) == count, (text, notes.count(text), notes[-3000:])
     for variant in (1, 2):
@@ -1629,6 +2189,14 @@ def check_pq_alternates(scenario, log, proc, ca, hashes):
         value == hashlib.sha256(chain.read_bytes()).digest()
         for chain, value in hashes.items()
     ), "a PQ alternate replaced the published classical certificate"
+    (index,) = (i for i, order in ca.orders.items() if order["profile"] == PQ)
+    check_pq_snapshot(
+        ca,
+        pq_snapshot(ca.path),
+        index,
+        "x509",
+        sha256(pem_der(ca.cert.read_bytes())),
+    )
     assert not ca.failures, ca.failures
     print(f"PASS {scenario}: alternates {polls}, valid {sorted(expect['valid'])}")
 
@@ -3478,7 +4046,9 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         else "1s"
     )
     # An MTC proof is not an X.509 signature, so a chain anchor cannot pass it.
-    unanchored = {"pq-mtc", *MTC_EXPECT} - {"pq-mtc-good-issuance"}
+    unanchored = {"pq-mtc", "pq-store-unanchored", *MTC_EXPECT} - {
+        "pq-mtc-good-issuance"
+    }
     issuance = (
         "" if scenario in unanchored else f"autocert_ca_issuance_certificate {cert};"
     )
@@ -3525,6 +4095,7 @@ http {{
     {issuance}
     {mtc}
     autocert_store_path {path}/store;
+    autocert_store_layout {"certbot" if scenario == "pq-store-certbot" else "default"};
     autocert_renew_before 1h;
     autocert_runtime_ttl {ttl};
     {config_profile}
@@ -3560,8 +4131,67 @@ http {{
         )
         notes = checked.stderr.decode() + log.read_text()
         assert "acme=classic(backend-algorithms-unavailable)" in notes, notes
-    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    if scenario == "pq-alt-publish-fail":
+        reserved = pq_snapshot(path).with_name("standalone.tmp")
+        reserved.parent.parent.mkdir(mode=0o700)
+        reserved.parent.mkdir(mode=0o700)
+        target = path / "reserved-target"
+        target.write_bytes(b"fixture data")
+        reserved.symlink_to(target)
+    initial_env = None
+    if scenario == "pq-store-first-crash" or scenario.startswith("pq-store-noreplace"):
+        interposer = path / "standalone-crash.so"
+        subprocess.run(
+            [
+                "cc",
+                "-shared",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-o",
+                interposer,
+                Path(__file__).with_name("standalone-crash.c"),
+                "-ldl",
+            ],
+            check=True,
+            timeout=15,
+        )
+        mode = (
+            "stage"
+            if scenario == "pq-store-first-crash"
+            else scenario.removeprefix("pq-store-")
+        )
+        initial_env = os.environ | {
+            "LD_PRELOAD": str(interposer),
+            "PQC_FIXTURE_CRASH": mode,
+        }
+    proc = subprocess.Popen(nginx_args, env=initial_env, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
+    if scenario == "pq-store-first-crash":
+        check_pq_first_crash(path, ca, nginx_args, proc, cleanup)
+        return
+    if scenario.startswith("pq-store-noreplace"):
+        check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario)
+        return
+    if scenario in STORE_CASES:
+        check_pq_store(path, ca, nginx_args, proc, cleanup)
+        return
+    if scenario == "pq-alt-publish-fail":
+        wait_for(
+            lambda: "ML-DSA-65 order failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "standalone publication did not fail",
+        )
+        assert not pq_snapshot(path).exists()
+        assert reserved.is_symlink() and target.read_bytes() == b"fixture data"
+        assert not ca.alt_polls, "alternate polled after standalone failure"
+        assert 'refusing reserved PQ file "standalone.tmp"' in log.read_text()
+        assert "publication failed" in log.read_text()
+        print("PASS pq-alt-publish-fail: no alternate poll without publication")
+        return
     if scenario in {"classical-long-hold", "classical-download-hold"}:
         wait_for(
             lambda: ca.hold_started is not None,
@@ -3617,7 +4247,7 @@ http {{
             "paused PQ order contacted the CA during its hold"
         )
         wait_for(
-            lambda: "ML-DSA-65 order validated (not published)" in log.read_text(),
+            lambda: PQ_VALIDATED in log.read_text(),
             proc,
             ca,
             log,
@@ -3731,7 +4361,7 @@ http {{
         pq_expected = 1
     if pq_expected:
         wait_for(
-            lambda: log.read_text().count("validated (not published)") == pq_expected,
+            lambda: log.read_text().count(PQ_VALIDATED) == pq_expected,
             proc,
             ca,
             log,
@@ -3929,6 +4559,18 @@ def main():
             "classical-download-hold",
             "pq-poll-exhausted",
             "mixed-policy",
+            "pq-store-default",
+            "pq-store-noreplace",
+            "pq-store-noreplace-crash",
+            "pq-store-noreplace-race",
+            "pq-store-noreplace-cleanup",
+            "pq-store-noreplace-cleanup-flush",
+            "pq-store-certbot",
+            "pq-store-unanchored",
+            "pq-store-recovery",
+            "pq-store-first-crash",
+            "pq-store-chain-expiry",
+            "pq-store-chain-notyet",
             *PQ_REJECTED,
             "pq-mtc",
             *MTC_EXPECT,
