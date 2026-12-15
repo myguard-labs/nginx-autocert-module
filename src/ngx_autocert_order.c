@@ -5232,6 +5232,38 @@ static const char *ngx_autocert_store_files[] = {
 #define NGX_AUTOCERT_PQ_STANDALONE  "standalone"
 #define NGX_AUTOCERT_PQ_STAGING     "standalone.tmp"
 
+#if !(NGX_WIN32)
+/* A crash between linkat and unlinkat in the no-replace fallback leaves two
+ * names for the installed inode. Recover only that exact private pair; all
+ * other multi-linked or reserved entries still fail the normal checks. */
+static ngx_int_t
+ngx_autocert_order_pq_recover_link(ngx_autocert_order_t *order, int dir)
+{
+    ngx_autocert_stat_t  live, stage;
+
+    if (ngx_autocert_fstatat(dir, NGX_AUTOCERT_PQ_STAGING, &stage,
+                            AT_SYMLINK_NOFOLLOW) == -1
+        || !S_ISREG(stage.st_mode) || stage.st_nlink != 2
+        || stage.st_uid != ngx_autocert_geteuid()
+        || (stage.st_mode & (S_IRWXG | S_IRWXO)) != 0
+        || ngx_autocert_fstatat(dir, NGX_AUTOCERT_PQ_STANDALONE, &live,
+                               AT_SYMLINK_NOFOLLOW) == -1
+        || !S_ISREG(live.st_mode) || live.st_nlink != 2
+        || live.st_dev != stage.st_dev || live.st_ino != stage.st_ino)
+    {
+        return NGX_OK;
+    }
+
+    if (ngx_autocert_unlinkat(dir, NGX_AUTOCERT_PQ_STAGING, 0) == -1) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: recover linked PQ staging file failed");
+        return NGX_ERROR;
+    }
+
+    return ngx_autocert_order_fsync_dirfd(order, dir, NGX_AUTOCERT_PQ_DIR);
+}
+#endif
+
 #if (NGX_WIN32)
 /* The win32 stat shim has no UID. Compare the real object owner on its
  * pinned handle with the worker's user and kernel-assigned default owner. */
@@ -5572,6 +5604,12 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
         goto done;
     }
 
+#if !(NGX_WIN32)
+    if (ngx_autocert_order_pq_recover_link(order, dfd) != NGX_OK) {
+        goto done;
+    }
+#endif
+
     live = ngx_autocert_order_pq_file(order, dfd, NGX_AUTOCERT_PQ_STANDALONE);
     stage = ngx_autocert_order_pq_file(order, dfd, NGX_AUTOCERT_PQ_STAGING);
     if (live == NGX_ERROR || stage == NGX_ERROR) {
@@ -5625,6 +5663,27 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
     if (live == NGX_DECLINED) {
         rc = ngx_autocert_renameat2(dfd, NGX_AUTOCERT_PQ_STAGING, dfd,
                                   NGX_AUTOCERT_PQ_STANDALONE, RENAME_NOREPLACE);
+#if !(NGX_WIN32)
+        if (rc == NGX_DECLINED) {
+            /* linkat creates the live name only if absent. The staged file
+             * was already flushed; the directory flush below commits both
+             * the new name and removal of the temporary one. */
+            if (ngx_autocert_linkat(dfd, NGX_AUTOCERT_PQ_STAGING, dfd,
+                                    NGX_AUTOCERT_PQ_STANDALONE, 0) == -1)
+            {
+                rc = NGX_ERROR;
+            } else if (ngx_autocert_unlinkat(dfd, NGX_AUTOCERT_PQ_STAGING, 0)
+                       == -1)
+            {
+                ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                              "autocert: remove linked PQ staging file failed");
+                rc = NGX_DECLINED; /* installed; recovery may be needed */
+                goto done;
+            } else {
+                rc = NGX_OK;
+            }
+        }
+#endif
     } else {
 #if (NGX_WIN32)
         rc = ngx_autocert_renameat2(dfd, NGX_AUTOCERT_PQ_STAGING, dfd,

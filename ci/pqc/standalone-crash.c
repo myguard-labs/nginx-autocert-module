@@ -1,14 +1,19 @@
 /*
- * Stop only the fixture's nginx at the regular-file replacement boundary.
- * The parent observes the exit through the child process handle.
+ * Inject PQ publication faults in the fixture's nginx. Crash cases use the
+ * child process exit; the unsupported-rename case uses seccomp after staging.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -18,6 +23,8 @@ static int  expire_clock, chainexpire_clock, notyet_clock, atstart_clock;
 static int  installed, stage_synced;
 static int  installed_fd = -1;
 static time_t  atstart_time;
+static int  no_replace, no_replace_crash, no_replace_race;
+static int  no_replace_filter;
 
 
 static void __attribute__((constructor))
@@ -35,6 +42,73 @@ read_crash_point(void)
     chainexpire_clock = point != NULL && strcmp(point, "chainexpire") == 0;
     notyet_clock = point != NULL && strcmp(point, "notyet") == 0;
     atstart_clock = point != NULL && strcmp(point, "atstart") == 0;
+    no_replace = point != NULL && strcmp(point, "noreplace") == 0;
+    no_replace_crash = point != NULL && strcmp(point, "noreplace-crash") == 0;
+    no_replace_race = point != NULL && strcmp(point, "noreplace-race") == 0;
+}
+
+
+/* Apply only after the PQ stage is flushed, so classical store setup is
+ * unaffected. The kernel then reports ENOSYS to the real renameat2 syscall. */
+static void
+install_no_replace_filter(void)
+{
+    struct sock_filter  filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                 offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_renameat2, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+    };
+    struct sock_fprog  program = {
+        sizeof(filter) / sizeof(filter[0]), filter
+    };
+
+    if (no_replace_filter) {
+        return;
+    }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
+        || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == -1)
+    {
+        _exit(72);
+    }
+    no_replace_filter = 1;
+}
+
+
+int
+linkat(int oldfd, const char *oldpath, int newfd, const char *newpath,
+    int flags)
+{
+    int  (*next)(int, const char *, int, const char *, int);
+    int  fd, rc;
+
+    next = (int (*)(int, const char *, int, const char *, int))
+           dlsym(RTLD_NEXT, "linkat");
+    if (next == NULL) {
+        _exit(72);
+    }
+    if (oldfd == newfd && strcmp(oldpath, "standalone.tmp") == 0
+        && strcmp(newpath, "standalone") == 0 && flags == 0)
+    {
+        fd = openat(newfd, ".fallback-tested", O_WRONLY | O_CREAT | O_EXCL,
+                    0600);
+        if (fd == -1 || close(fd) == -1) {
+            _exit(72);
+        }
+        if (no_replace_race) {
+            fd = openat(newfd, newpath, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd == -1 || write(fd, "sentinel", 8) != 8 || close(fd) == -1) {
+                _exit(72);
+            }
+        }
+        rc = next(oldfd, oldpath, newfd, newpath, flags);
+        if (rc == 0 && no_replace_crash) {
+            _exit(74);
+        }
+        return rc;
+    }
+    return next(oldfd, oldpath, newfd, newpath, flags);
 }
 
 
@@ -103,6 +177,9 @@ fsync(int fd)
         return -1;
     }
     if (stage_fd(fd)) {
+        if (no_replace || no_replace_crash || no_replace_race) {
+            install_no_replace_filter();
+        }
         if (crash_stage) {
             _exit(73);
         }

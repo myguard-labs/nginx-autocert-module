@@ -134,7 +134,9 @@ struct ngx_autocert_order_s {
      * standalone one first (variant 0), then each alternate (1..ALT_MAX) as
      * it validates. The standalone candidate is reported before any
      * alternate is polled, so a slow alternate never delays it. NULL = not
-     * reported. Only standalone callbacks borrow validation provenance. */
+     * reported. Only standalone callbacks borrow validation provenance.
+     * A non-NGX_OK standalone result ends the order before alternate polling;
+     * alternate callback results are ignored. */
     ngx_int_t                      (*on_candidate)(ngx_autocert_order_t *order,
         ngx_uint_t variant, const ngx_autocert_pqc_validation_t *validation);
 
@@ -207,7 +209,10 @@ struct ngx_autocert_order_s {
 ngx_int_t ngx_autocert_order_start(ngx_autocert_order_t *order);
 
 
-/* Publish the validated standalone candidate while holding the driver lock. */
+/* Publish the validated standalone candidate while holding the driver lock.
+ * NGX_DECLINED means the file was installed but cleanup or directory
+ * durability is unconfirmed; callers must not assume the previous snapshot
+ * is still live. */
 ngx_int_t ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
     const ngx_autocert_pqc_validation_t *validation);
 

@@ -32,6 +32,9 @@ STORE_CASES = {
     "pq-store-first-crash",
     "pq-store-chain-expiry",
     "pq-store-chain-notyet",
+    "pq-store-noreplace",
+    "pq-store-noreplace-crash",
+    "pq-store-noreplace-race",
 }
 PQ_VALIDATED = "ML-DSA-65 order validated"
 BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
@@ -1929,6 +1932,58 @@ def check_pq_first_crash(path, ca, nginx_args, proc, cleanup):
     print("PASS pq-store-first-crash: private stage recovered on first publish")
 
 
+def check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario):
+    snapshot = pq_snapshot(path)
+    stage = snapshot.with_name("standalone.tmp")
+    marker = snapshot.with_name(".fallback-tested")
+    anchor = sha256(pem_der(ca.cert.read_bytes()))
+    log = path / "error.log"
+    if scenario == "pq-store-noreplace-crash":
+        assert proc.wait(timeout=20) == 74, "linked-name crash boundary not reached"
+        assert marker.exists(), "fallback linkat was not called"
+        assert snapshot.stat().st_ino == stage.stat().st_ino
+        assert snapshot.stat().st_nlink == stage.stat().st_nlink == 2
+        (path / "nginx.sock").unlink()
+        recovered = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+        cleanup.callback(stop_nginx, recovered)
+        wait_for(
+            lambda: PQ_VALIDATED in log.read_text(),
+            recovered,
+            ca,
+            log,
+            "linked first publication did not recover",
+        )
+        check_pq_snapshot(ca, snapshot, 2, "x509", anchor)
+        assert not stage.exists() and snapshot.stat().st_nlink == 1
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+    elif scenario == "pq-store-noreplace-race":
+        wait_for(
+            lambda: "publication failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "raced destination did not refuse publication",
+        )
+        assert snapshot.read_bytes() == b"sentinel"
+        assert marker.exists(), "fallback linkat was not called"
+        assert not stage.exists()
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+    else:
+        wait_for(
+            lambda: PQ_VALIDATED in log.read_text(),
+            proc,
+            ca,
+            log,
+            "unsupported rename did not publish",
+        )
+        check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
+        assert marker.exists(), "fallback linkat was not called"
+        assert not stage.exists() and snapshot.stat().st_nlink == 1
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+    assert not ca.failures, ca.failures
+    print(f"PASS {scenario}: no-replace fallback and crash/race controls")
+
+
 def check_pq_download(scenario, log, proc, ca, hashes):
     """One PQ download per order; a rejected one never replaces anything."""
     mtc = scenario == "pq-mtc" or scenario in MTC_EXPECT
@@ -2821,7 +2876,7 @@ http {{
         target.write_bytes(b"fixture data")
         reserved.symlink_to(target)
     initial_env = None
-    if scenario == "pq-store-first-crash":
+    if scenario == "pq-store-first-crash" or scenario.startswith("pq-store-noreplace"):
         interposer = path / "standalone-crash.so"
         subprocess.run(
             [
@@ -2839,14 +2894,22 @@ http {{
             check=True,
             timeout=15,
         )
+        mode = (
+            "stage"
+            if scenario == "pq-store-first-crash"
+            else scenario.removeprefix("pq-store-")
+        )
         initial_env = os.environ | {
             "LD_PRELOAD": str(interposer),
-            "PQC_FIXTURE_CRASH": "stage",
+            "PQC_FIXTURE_CRASH": mode,
         }
     proc = subprocess.Popen(nginx_args, env=initial_env, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
     if scenario == "pq-store-first-crash":
         check_pq_first_crash(path, ca, nginx_args, proc, cleanup)
+        return
+    if scenario.startswith("pq-store-noreplace"):
+        check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario)
         return
     if scenario in STORE_CASES:
         check_pq_store(path, ca, nginx_args, proc, cleanup)
@@ -3233,6 +3296,9 @@ def main():
             "pq-poll-exhausted",
             "mixed-policy",
             "pq-store-default",
+            "pq-store-noreplace",
+            "pq-store-noreplace-crash",
+            "pq-store-noreplace-race",
             "pq-store-certbot",
             "pq-store-unanchored",
             "pq-store-recovery",
