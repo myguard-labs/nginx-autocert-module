@@ -5871,8 +5871,10 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
         }
     }
 
-    /* Leaf names (single component, no '/'): "<seg>" and "<seg>.tmp". */
-    if (seg.len + sizeof(".tmp") > sizeof(staging)) {
+    /* A long legacy wildcard live name uses a short hashed staging sibling. */
+    if (ngx_autocert_fs_staging_segment(staging, sizeof(staging),
+                                        &order->domain) == 0)
+    {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: store segment too long for \"%V\"",
                       &order->domain);
@@ -5881,8 +5883,6 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
     }
     ngx_memcpy(dir, seg.data, seg.len);
     dir[seg.len] = '\0';
-    p = ngx_cpymem(staging, seg.data, seg.len);
-    ngx_memcpy(p, ".tmp", sizeof(".tmp"));
 
     /* Clear any staging dir a previous crash left behind, then create a fresh
      * one we own (0700) relative to the pinned container. */

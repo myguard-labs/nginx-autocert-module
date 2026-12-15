@@ -1961,6 +1961,9 @@ def check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario):
         assert snapshot.with_name(".post-link-flush").exists(), (
             "live directory was not flushed after cleanup failure"
         )
+        assert not snapshot.with_name(".clean-link-flush").exists(), (
+            "failed cleanup was reported as clean"
+        )
         if scenario == "pq-store-noreplace-cleanup-flush":
             assert "fsync(" in notes, "injected directory flush failure was not logged"
         else:
@@ -2020,6 +2023,12 @@ def check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario):
         check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
         assert marker.exists(), "fallback linkat was not called"
         assert not stage.exists() and snapshot.stat().st_nlink == 1
+        assert snapshot.with_name(".clean-link-flush").exists(), (
+            "live directory was not flushed after clean fallback cleanup"
+        )
+        assert not snapshot.with_name(".post-link-flush").exists(), (
+            "clean fallback was reported as failed cleanup"
+        )
         assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
     assert not ca.failures, ca.failures
     print(f"PASS {scenario}: no-replace fallback and crash/race controls")

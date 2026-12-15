@@ -30,7 +30,12 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
 #include "../../../src/ngx_http_autocert_conf.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 
 static int  failures;
@@ -54,6 +59,23 @@ seg_is(ngx_str_t *name, const char *want)
 
     n = ngx_autocert_fs_segment(buf, sizeof(buf), name);
     return n == strlen(want) && ngx_memcmp(buf, want, n) == 0;
+}
+
+
+static ngx_str_t
+long_wildcard(u_char *buf, size_t len)
+{
+    ngx_str_t  name;
+
+    memset(buf, 'a', len);
+    buf[0] = '*';
+    buf[1] = '.';
+    buf[62] = '.';
+    buf[123] = '.';
+    buf[184] = '.';
+    name.data = buf;
+    name.len = len;
+    return name;
 }
 
 
@@ -113,6 +135,114 @@ main(void)
 
     /* --- fs_segment: wildcard map --- */
     CHECK(seg_is(&wild, "_wildcard_.example.com"), "wildcard map");
+
+    /* A 242-byte wildcard keeps its live and staging names. At 243 bytes
+     * only the staging sibling needs hashing; at 247 both names do. */
+    {
+        u_char     namebuf[247], segment[NGX_AUTOCERT_DOMAIN_SEG_MAX];
+        u_char     first_hash[NGX_AUTOCERT_DOMAIN_SEG_MAX];
+        u_char     stage[NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp")];
+        char       old_segment[261];
+        ngx_str_t  name;
+        size_t     n, first_len;
+        int        dirfd;
+        char       root[] = "/tmp/autocert-ipident-XXXXXX";
+
+        name = long_wildcard(namebuf, 242);
+        CHECK(ngx_autocert_dns_name_valid(&name),
+              "242-byte wildcard passes identifier validation");
+        n = ngx_autocert_fs_segment(segment, sizeof(segment), &name);
+        CHECK(n == 251 && memcmp(segment, "_wildcard_.", 11) == 0,
+              "242-byte wildcard retains usable legacy directory");
+        CHECK(ngx_autocert_fs_segment(segment, 250, &name) == 0,
+              "legacy wildcard rejects short output buffer");
+        n = ngx_autocert_fs_staging_segment(stage, sizeof(stage), &name);
+        CHECK(n == 255 && memcmp(stage, "_wildcard_.", 11) == 0,
+              "242-byte wildcard retains legacy staging name");
+        CHECK(ngx_autocert_fs_staging_segment(stage, 255, &name) == 0,
+              "staging mapping reserves the NUL byte");
+
+        name = long_wildcard(namebuf, 243);
+        CHECK(ngx_autocert_dns_name_valid(&name),
+              "243-byte wildcard passes identifier validation");
+        n = ngx_autocert_fs_segment(segment, sizeof(segment), &name);
+        CHECK(n == 252 && memcmp(segment, "_wildcard_.", 11) == 0,
+              "243-byte wildcard keeps legacy live directory");
+        first_len = ngx_autocert_fs_staging_segment(first_hash,
+                                                    sizeof(first_hash), &name);
+        CHECK(first_len == sizeof(NGX_AUTOCERT_WILDCARD_HASH_SEG) - 1 + 68
+              && memcmp(first_hash, NGX_AUTOCERT_WILDCARD_HASH_SEG,
+                        sizeof(NGX_AUTOCERT_WILDCARD_HASH_SEG) - 1) == 0,
+              "243-byte wildcard uses bounded hashed staging directory");
+
+        name = long_wildcard(namebuf, 246);
+        n = ngx_autocert_fs_segment(segment, sizeof(segment), &name);
+        CHECK(n == 255 && memcmp(segment, "_wildcard_.", 11) == 0,
+              "246-byte wildcard retains legacy live directory");
+        n = ngx_autocert_fs_staging_segment(stage, sizeof(stage), &name);
+        CHECK(n == first_len && memcmp(stage, first_hash, n) != 0,
+              "246-byte wildcard uses distinct bounded staging directory");
+        name = long_wildcard(namebuf, 247);
+        CHECK(ngx_autocert_dns_name_valid(&name),
+              "247-byte wildcard passes identifier validation");
+        n = ngx_autocert_fs_segment(segment, sizeof(segment), &name);
+        CHECK(n == first_len - 4
+              && memcmp(segment, NGX_AUTOCERT_WILDCARD_HASH_SEG,
+                        sizeof(NGX_AUTOCERT_WILDCARD_HASH_SEG) - 1) == 0,
+              "247-byte wildcard uses bounded hashed live directory");
+        CHECK(ngx_autocert_fs_segment(stage, n - 1, &name) == 0,
+              "hashed wildcard rejects short output buffer");
+        CHECK(ngx_autocert_fs_staging_segment(stage, sizeof(stage), &name)
+              == first_len, "247-byte wildcard staging directory fits");
+
+        CHECK(mkdtemp(root) != NULL, "create filesystem boundary fixture");
+        dirfd = open(root, O_RDONLY | O_DIRECTORY);
+        CHECK(dirfd >= 0, "open filesystem boundary fixture");
+        if (dirfd >= 0) {
+            CHECK(fpathconf(dirfd, _PC_NAME_MAX) == 255,
+                  "fixture filesystem has 255-byte components");
+            name = long_wildcard(namebuf, 246);
+            memcpy(old_segment, "_wildcard_.", 11);
+            memcpy(old_segment + 11, name.data + 2, name.len - 2);
+            old_segment[255] = '\0';
+            CHECK(mkdirat(dirfd, old_segment, 0700) == 0,
+                  "old 246-byte wildcard live directory fits on disk");
+            CHECK(unlinkat(dirfd, old_segment, AT_REMOVEDIR) == 0,
+                  "remove old boundary directory fixture");
+            memcpy(old_segment + 255, ".tmp", sizeof(".tmp"));
+            errno = 0;
+            CHECK(mkdirat(dirfd, old_segment, 0700) == -1
+                  && errno == ENAMETOOLONG,
+                  "old 246-byte wildcard staging sibling overflows component");
+            n = ngx_autocert_fs_staging_segment(stage, sizeof(stage), &name);
+            stage[n] = '\0';
+            CHECK(mkdirat(dirfd, (char *) stage, 0700) == 0,
+                  "246-byte wildcard hashed staging directory creates");
+            CHECK(unlinkat(dirfd, (char *) stage, AT_REMOVEDIR) == 0,
+                  "remove hashed staging directory fixture");
+            name = long_wildcard(namebuf, 247);
+            memcpy(old_segment + 11, name.data + 2, name.len - 2);
+            old_segment[256] = '\0';
+            errno = 0;
+            CHECK(mkdirat(dirfd, old_segment, 0700) == -1
+                  && errno == ENAMETOOLONG,
+                  "old 247-byte wildcard directory overflows component");
+            n = ngx_autocert_fs_segment(segment, sizeof(segment), &name);
+            segment[n] = '\0';
+            CHECK(mkdirat(dirfd, (char *) segment, 0700) == 0,
+                  "247-byte wildcard mapped directory creates on disk");
+            CHECK(unlinkat(dirfd, (char *) segment, AT_REMOVEDIR) == 0,
+                  "remove mapped directory fixture");
+            n = ngx_autocert_fs_staging_segment(stage, sizeof(stage), &name);
+            stage[n] = '\0';
+            CHECK(mkdirat(dirfd, (char *) stage, 0700) == 0,
+                  "247-byte wildcard staging directory creates");
+            CHECK(unlinkat(dirfd, (char *) stage, AT_REMOVEDIR) == 0,
+                  "remove hashed staging directory fixture");
+            close(dirfd);
+        }
+        CHECK(rmdir(root) == 0, "remove filesystem boundary fixture");
+    }
 
     /* A PQ wildcard snapshot needs its literal dNSName SAN. An ordinary
      * x.example.com SAN must never pass through the concrete-name probe. */

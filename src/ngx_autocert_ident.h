@@ -21,14 +21,18 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <openssl/x509v3.h>
+#include <openssl/sha.h>
 
 
 /*
  * D4 wildcard (#16): map an issuable name to its on-disk store segment. A
- * wildcard name "*.example.com" is not a legal path segment (the leading "*"),
- * so it is stored under "_wildcard_.example.com"; every other name maps to
- * itself. Writes into buf (cap bytes incl. no NUL) and returns the written
- * length, or 0 if it would not fit. Shared by the driver freshness check, the
+ * wildcard name "*.example.com" is stored under "_wildcard_.example.com".
+ * If that segment exceeds a 255-byte filesystem component, use a SHA-256
+ * name instead. The classical writer uses a short hashed staging sibling
+ * when adding ".tmp" would overflow. Existing wildcard live directories
+ * retain their names. Every other name maps to itself. Writes into buf (cap
+ * bytes, no NUL) and returns the written length, or 0 if it would not fit.
+ * Shared by the driver freshness check, the
  * order store writer, and the serve cache key so all three agree on the dir.
  *
  * static ngx_inline in the shared header: each TU that uses it gets its own
@@ -36,6 +40,9 @@
  * -Werror (inline suppresses the unused-function diagnostic).
  */
 #define NGX_AUTOCERT_WILDCARD_SEG  "_wildcard_."
+#define NGX_AUTOCERT_WILDCARD_HASH_SEG  "_wildcard_sha256_"
+#define NGX_AUTOCERT_STORE_SEG_LIMIT  255
+#define NGX_AUTOCERT_STAGE_SEG_LIMIT  251
 
 /* IPv6 store-key prefix. An IPv6 identifier is stored under a normalized,
  * fully-expanded 8-group hex segment with ':' rendered as '-' — a durable
@@ -48,9 +55,8 @@
 #define NGX_AUTOCERT_IP6_SEG_LEN                                               \
     ( sizeof( NGX_AUTOCERT_IP6_SEG ) - 1 + 8 * 4 + 7 )
 
-/* Upper bound for a mapped store segment: a 253-char name minus "*." plus the
- * "_wildcard_." prefix, rounded up. Also covers the fixed IPv6 segment. Sizes
- * the stack buffers callers pass in. */
+/* Keep the existing caller buffer size; mapped wildcard segments are
+ * shorter. */
 #define NGX_AUTOCERT_DOMAIN_SEG_MAX  288
 
 
@@ -212,6 +218,30 @@ ngx_autocert_pq_wildcard_covers(X509 *leaf, const ngx_str_t *id)
 
 
 static ngx_inline size_t
+ngx_autocert_wildcard_hash_segment(u_char *buf, size_t cap, ngx_str_t *name)
+{
+    u_char           *p;
+    u_char            digest[SHA256_DIGEST_LENGTH];
+    ngx_uint_t        i;
+    size_t            need;
+    static const u_char hex[] = "0123456789abcdef";
+
+    need = sizeof(NGX_AUTOCERT_WILDCARD_HASH_SEG) - 1
+           + 2 * SHA256_DIGEST_LENGTH;
+    if (need > cap || SHA256(name->data, name->len, digest) == NULL) {
+        return 0;
+    }
+    p = ngx_cpymem(buf, NGX_AUTOCERT_WILDCARD_HASH_SEG,
+                   sizeof(NGX_AUTOCERT_WILDCARD_HASH_SEG) - 1);
+    for (i = 0; i < SHA256_DIGEST_LENGTH; i++) {
+        *p++ = hex[digest[i] >> 4];
+        *p++ = hex[digest[i] & 15];
+    }
+    return need;
+}
+
+
+static ngx_inline size_t
 ngx_autocert_fs_segment(u_char *buf, size_t cap, ngx_str_t *name)
 {
     u_char          *p;
@@ -222,6 +252,9 @@ ngx_autocert_fs_segment(u_char *buf, size_t cap, ngx_str_t *name)
     if (name->len >= 2 && name->data[0] == '*' && name->data[1] == '.') {
         rest = name->len - 2;                         /* after the "*." */
         need = sizeof(NGX_AUTOCERT_WILDCARD_SEG) - 1 + rest;
+        if (need > NGX_AUTOCERT_STORE_SEG_LIMIT) {
+            return ngx_autocert_wildcard_hash_segment(buf, cap, name);
+        }
         if (need > cap) {
             return 0;
         }
@@ -254,6 +287,32 @@ ngx_autocert_fs_segment(u_char *buf, size_t cap, ngx_str_t *name)
     }
     ngx_memcpy(buf, name->data, name->len);
     return name->len;
+}
+
+
+/* The classical writer needs a staging sibling. Keep the historical name
+ * whenever it fits; a 252-255-byte wildcard live name gets a short staging
+ * sibling while its existing live directory remains readable. */
+static ngx_inline size_t
+ngx_autocert_fs_staging_segment(u_char *buf, size_t cap, ngx_str_t *name)
+{
+    size_t  n;
+
+    if (name->len >= 2 && name->data[0] == '*' && name->data[1] == '.'
+        && sizeof(NGX_AUTOCERT_WILDCARD_SEG) - 1 + name->len - 2
+           > NGX_AUTOCERT_STAGE_SEG_LIMIT)
+    {
+        n = ngx_autocert_wildcard_hash_segment(buf, cap, name);
+    } else {
+        n = ngx_autocert_fs_segment(buf, cap, name);
+    }
+    if (n == 0 || n + sizeof(".tmp") > cap
+        || n + sizeof(".tmp") - 1 > NGX_AUTOCERT_STORE_SEG_LIMIT)
+    {
+        return 0;
+    }
+    ngx_memcpy(buf + n, ".tmp", sizeof(".tmp"));
+    return n + sizeof(".tmp") - 1;
 }
 
 

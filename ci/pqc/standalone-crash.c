@@ -20,7 +20,7 @@
 
 static int  crash_before, crash_after, crash_stage, fail_flush;
 static int  expire_clock, chainexpire_clock, notyet_clock, atstart_clock;
-static int  installed, stage_synced;
+static int  installed, stage_synced, cleanup_failed, clean_unlinked;
 static int  installed_fd = -1;
 static time_t  atstart_time;
 static int  no_replace, no_replace_crash, no_replace_race;
@@ -175,6 +175,7 @@ int
 unlinkat(int dirfd, const char *path, int flags)
 {
     int  (*next)(int, const char *, int);
+    int  rc;
 
     next = (int (*)(int, const char *, int)) dlsym(RTLD_NEXT, "unlinkat");
     if (next == NULL) {
@@ -184,10 +185,17 @@ unlinkat(int dirfd, const char *path, int flags)
         && strcmp(path, "standalone.tmp") == 0 && flags == 0)
     {
         fail_cleanup = 0;
+        cleanup_failed = 1;
         errno = EIO;
         return -1;
     }
-    return next(dirfd, path, flags);
+    rc = next(dirfd, path, flags);
+    if (rc == 0 && installed && dirfd == installed_fd
+        && strcmp(path, "standalone.tmp") == 0 && flags == 0)
+    {
+        clean_unlinked = 1;
+    }
+    return rc;
 }
 
 
@@ -195,6 +203,10 @@ static int
 record_post_link_flush(int fd)
 {
     int  marker;
+
+    if (!cleanup_failed) {
+        return 0;
+    }
 
     marker = openat(fd, ".post-link-flush", O_WRONLY | O_CREAT | O_EXCL,
                     0600);
@@ -233,6 +245,7 @@ int
 fsync(int fd)
 {
     int  (*next)(int);
+    int  marker;
 
     next = (int (*)(int)) dlsym(RTLD_NEXT, "fsync");
     if (next == NULL) {
@@ -243,6 +256,14 @@ fsync(int fd)
     }
     if (next(fd) != 0) {
         return -1;
+    }
+    if (installed && fd == installed_fd && clean_unlinked) {
+        marker = openat(fd, ".clean-link-flush",
+                        O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (marker == -1 || close(marker) == -1) {
+            _exit(72);
+        }
+        clean_unlinked = 0;
     }
     if (stage_fd(fd)) {
         if (no_replace_requested) {
