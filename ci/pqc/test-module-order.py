@@ -2593,6 +2593,11 @@ class MldsaCA(CA):
 
 
 class RecoveryHandler(MldsaHandler):
+    def do_GET(self):
+        if self.path == "/nonce":
+            self.server.requests.append(("GET", "nonce"))
+        super().do_GET()
+
     def record_account_key(self, account):
         # A probe never enrolls the key it presents.
         assert account[2] in self.server.keys, (
@@ -2620,6 +2625,7 @@ class RecoveryHandler(MldsaHandler):
         data = json.loads(payload)
         key = self.account_key[2]
         ca.account_posts.append((ca.keys[key], payload, nonce))
+        ca.requests.append(("POST", ca.keys[key]))
         if (ca.scenario == "recovery-current-inplace" and ca.keys[key] == "old") or (
             ca.scenario == "recovery-current-inplace-promote" and ca.keys[key] == "next"
         ):
@@ -2799,6 +2805,7 @@ class RecoveryCA(MldsaCA):
         self.RequestHandlerClass = RecoveryHandler
         self.keys = {}
         self.active_key = None
+        self.requests = []
 
 
 def recovery_fault_hook(path, account_dir, pending_inode, fault, port):
@@ -3536,6 +3543,9 @@ http {{
                     assert retrying not in log.read_text(), "rejected key type retried"
                     time.sleep(0.1)
                 stop_nginx(proc)
+            elif scenario == "recovery-bad-alg-ec":
+                wait_for(lambda: retrying in log.read_text(), proc, ca, log, retrying)
+                stop_nginx(proc)
             elif scenario == "recovery-sync-error":
                 stop_nginx(proc)
                 assert retrying not in log.read_text(), "failed directory sync retried"
@@ -3636,6 +3646,21 @@ http {{
             "recovery-sync-error": ["old", "next"],
         }.get(scenario, [])
         assert [name for name, _, _ in ca.account_posts] == probes, ca.account_posts
+        if scenario == "recovery-next":
+            # The reachable switch path must fetch a nonce before probing next.
+            assert ca.requests[:4] == [
+                ("GET", "nonce"),
+                ("POST", "old"),
+                ("GET", "nonce"),
+                ("POST", "next"),
+            ], ca.requests
+        elif scenario == "recovery-bad-nonce":
+            # A response nonce is reused directly; no newNonce GET intervenes.
+            assert ca.requests[:3] == [
+                ("GET", "nonce"),
+                ("POST", "old"),
+                ("POST", "old"),
+            ], ca.requests
         if scenario.startswith("recovery-bad-nonce") and scenario not in {
             "recovery-bad-nonce-no-nonce",
             "recovery-bad-nonce-empty",
