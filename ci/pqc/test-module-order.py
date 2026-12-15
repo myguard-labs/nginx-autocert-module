@@ -2033,6 +2033,16 @@ class RecoveryHandler(MldsaHandler):
 
     def do_POST(self):
         if self.path != "/account":
+            if self.path == "/new-order" and self.server.scenario == (
+                "recovery-sync-interrupted"
+            ):
+                messages = (self.server.path / "error.log").read_text().splitlines()
+                assert messages.count("fixture interrupted directory fsync") == 1, (
+                    "order started before the directory fsync interruption"
+                )
+                assert messages.count("fixture completed directory fsync retry") == 1, (
+                    "order started before a successful directory fsync retry"
+                )
             super().do_POST()
             return
 
@@ -2437,14 +2447,20 @@ int fsync(int fd)
 {
 #if SYNC_FAULT == EINTR
     static int interrupted;
+    static int completed;
 #endif
+    struct stat directory;
     struct stat key, pending;
     int (*sync_next)(int);
+    int target, result;
 
-    if (fstatat(fd, "account.key", &key, AT_SYMLINK_NOFOLLOW) == 0
+    target = fstat(fd, &directory) == 0
+        && directory.st_ino == ACCOUNT_DIR_INODE
+        && fstatat(fd, "account.key", &key, AT_SYMLINK_NOFOLLOW) == 0
         && key.st_ino == PENDING_INODE
         && fstatat(fd, "account.key.next", &pending, AT_SYMLINK_NOFOLLOW) == -1
-        && errno == ENOENT)
+        && errno == ENOENT;
+    if (target)
     {
 #if SYNC_FAULT == EINTR
         if (!interrupted) {
@@ -2466,7 +2482,16 @@ int fsync(int fd)
     if (sync_next == NULL) {
         _exit(85);
     }
-    return sync_next(fd);
+    result = sync_next(fd);
+#if SYNC_FAULT == EINTR
+    if (target && interrupted && !completed && result == 0) {
+        const char marker[] = "fixture completed directory fsync retry\n";
+
+        completed = 1;
+        report_fault(marker, sizeof(marker) - 1);
+    }
+#endif
+    return result;
 }
 #endif
 
@@ -2550,15 +2575,17 @@ def run_recovery_case(nginx, root, cert, tls_key, scenario):
         if scenario in {
             "recovery-pending-inplace",
             "recovery-pending-inplace-discard",
-            "recovery-pending-swap",
         }:
             changed = plant_account_key(path, ca, "ML-DSA-65", "changed.key")
             ca.changed_pending = changed.read_bytes()
-            if scenario in {
-                "recovery-pending-inplace",
-                "recovery-pending-inplace-discard",
-            }:
-                changed.unlink()
+            changed.unlink()
+        elif scenario == "recovery-pending-swap":
+            changed = pending.with_name("changed.key")
+            changed.write_bytes(new)
+            changed.chmod(0o600)
+            replacement_inode = changed.stat().st_ino
+            assert replacement_inode != pending_inode
+            assert changed.read_bytes() == new
         elif scenario == "recovery-pending-corrupt":
             ca.changed_pending = b"bad"
         elif scenario == "recovery-pending-fifo":
@@ -2958,7 +2985,15 @@ http {{
                     assert "fsync account key directory after recovery failed" not in (
                         log.read_text()
                     ), "interrupted directory fsync did not retry"
-                return (path / "store" / NAME / "fullchain.pem").is_file()
+                certificate_ready = (path / "store" / NAME / "fullchain.pem").is_file()
+                if certificate_ready and scenario == "recovery-sync-interrupted":
+                    assert (
+                        log.read_text()
+                        .splitlines()
+                        .count("fixture completed directory fsync retry")
+                        == 1
+                    ), "issuance preceded a successful directory fsync retry"
+                return certificate_ready
 
             wait_for(issued, proc, ca, log, "issue with recovered key")
             assert ca.account[2] == ca.active_key
@@ -2968,6 +3003,10 @@ http {{
             marker = "fixture interrupted directory fsync"
             assert log.read_text().splitlines().count(marker) == 1, (
                 "expected exactly one interrupted directory fsync"
+            )
+            marker = "fixture completed directory fsync retry"
+            assert log.read_text().splitlines().count(marker) == 1, (
+                "expected exactly one successful directory fsync retry"
             )
 
         probes = {
@@ -3067,6 +3106,8 @@ http {{
             assert stat.S_ISFIFO(pending.stat().st_mode)
             assert stat.S_IMODE(pending.stat().st_mode) == 0o600
         else:
+            if scenario == "recovery-pending-swap":
+                assert pending.stat().st_ino == replacement_inode
             assert pending.read_bytes() == (
                 ca.changed_pending
                 if scenario
@@ -3074,7 +3115,6 @@ http {{
                     "recovery-pending-inplace",
                     "recovery-pending-inplace-discard",
                     "recovery-pending-corrupt",
-                    "recovery-pending-swap",
                 }
                 else new
             )
