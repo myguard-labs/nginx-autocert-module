@@ -28,6 +28,7 @@ CLASSIC = "test-classic"
 ALT_STORE_CASES = {"pq-alt-store-default", "pq-alt-store-certbot"}
 CERTBOT_CASES = {"pq-store-certbot", "pq-alt-store-certbot"}
 STORE_CASES = {
+    "pq-cache",
     "pq-store-default",
     "pq-store-certbot",
     "pq-store-unanchored",
@@ -1723,6 +1724,16 @@ def check_pq_snapshot(
     return sha256(data)
 
 
+def unix_listening(path):
+    # nginx binds the socket path before listen(): a refused connect is not ready.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        try:
+            probe.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return False
+    return True
+
+
 def classical_tls(path, ca, chain):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.load_verify_locations(cafile=str(ca.cert))
@@ -1970,6 +1981,206 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         print(
             "PASS pq-store-default: crash, flush, validity and reserved-path controls"
         )
+
+
+PQ_CACHE_MAX = 1152 + 256 * 1024 + 16 * 1024
+
+
+def pq_snapshot_rebuild(data, first=None, chain=None, key=None, **fields):
+    """Rebuild a standalone snapshot, recounting replaced payloads."""
+    header, _, payload = data.partition(b"\n\n")
+    lines = header.decode("ascii").split("\n")
+    values = dict(line.split("=", 1) for line in lines[1:])
+    old_chain = int(values["chain_bytes"])
+    chain = payload[:old_chain] if chain is None else chain
+    key = payload[old_chain:] if key is None else key
+    values |= {"chain_bytes": str(len(chain)), "key_bytes": str(len(key))}
+    values |= {name: str(value) for name, value in fields.items()}
+    text = "\n".join(
+        [first or lines[0], *(f"{name}={value}" for name, value in values.items())]
+    )
+    return text.encode("ascii") + b"\n\n" + chain + key
+
+
+def check_pq_cache(path, ca, nginx_args, proc):
+    """PQC-10a: a cold cache miss reads the standalone snapshot into a PQ slot."""
+    snapshot = pq_snapshot(path)
+    anchor = sha256(pem_der(ca.cert.read_bytes()))
+    wait_for(
+        lambda: PQ_VALIDATED in (path / "error.log").read_text(),
+        proc,
+        ca,
+        path / "error.log",
+        "standalone snapshot was not published",
+    )
+    check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
+    stop_nginx(proc)
+    valid = snapshot.read_bytes()
+    chain = (path / "store" / NAME / "fullchain.pem").read_bytes()
+    header, _, payload = valid.partition(b"\n\n")
+    chain_len = int(
+        dict(line.split("=", 1) for line in header.decode("ascii").split("\n")[1:])[
+            "chain_bytes"
+        ]
+    )
+    leaf_pem, key_pem = payload[:chain_len], payload[chain_len:]
+    other_key, _ = openssl("genpkey", "-algorithm", "ML-DSA-65")
+    expired_key, expired_leaf = path / "expired.key", path / "expired.pem"
+    openssl(
+        "req",
+        "-x509",
+        "-newkey",
+        "ML-DSA-65",
+        "-nodes",
+        "-keyout",
+        expired_key,
+        "-out",
+        expired_leaf,
+        "-subj",
+        f"/CN={NAME}",
+        "-addext",
+        f"subjectAltName=DNS:{NAME}",
+        "-not_before",
+        "20200101000000Z",
+        "-not_after",
+        "20200102000000Z",
+    )
+    # A serve-only instance: no PQ order, so only the cache touches .pqc.
+    config = re.sub(
+        r"autocert_pqc_profile [^;]*;", "", (path / "nginx.conf").read_text()
+    )
+    assert "autocert_pqc" not in config and config.count("autocert on;") == 1
+    loaded = f'loaded PQ standalone snapshot for "{NAME}" ({len(valid)} bytes)'
+    reading = f'reading PQ snapshot for "{NAME}"'
+    ignored = f'ignoring PQ standalone snapshot for "{NAME}": '
+    version2 = pq_snapshot_rebuild(valid, first="autocert-pq 2")
+    cases = (
+        ("valid", valid, None),
+        ("absent", None, None),
+        # Appended runs before truncated: without the size equality a short
+        # file would slice its key past the read buffer.
+        ("appended", valid + b"\n", "byte counts do not match the file size"),
+        ("truncated", valid[:-1], "byte counts do not match the file size"),
+        (
+            "split",
+            pq_snapshot_rebuild(
+                valid, chain_bytes=len(leaf_pem) + 5, key_bytes=len(key_pem) - 5
+            ),
+            "malformed private key",
+        ),
+        (
+            "oversized",
+            valid + b"#" * (PQ_CACHE_MAX + 1 - len(valid)),
+            "file size out of range",
+        ),
+        ("version", version2, "unsupported header version"),
+        (
+            "empty",
+            pq_snapshot_rebuild(valid, directory_sha256=""),
+            "malformed header field",
+        ),
+        (
+            "algorithm",
+            pq_snapshot_rebuild(valid, algorithm="ML-DSA-44"),
+            "unsupported algorithm",
+        ),
+        (
+            "identifier",
+            pq_snapshot_rebuild(valid, identifier=OTHER),
+            "identifier mismatch",
+        ),
+        (
+            "key",
+            pq_snapshot_rebuild(valid, key=other_key),
+            "private key does not match the leaf",
+        ),
+        (
+            "expired",
+            pq_snapshot_rebuild(
+                valid, chain=expired_leaf.read_bytes(), key=expired_key.read_bytes()
+            ),
+            "leaf is not currently valid",
+        ),
+        ("off", version2, None),
+        # One listener, opposite policies: the SNI-selected server decides,
+        # not the listener's default server.
+        ("shared-off", valid, None),
+        ("shared-auto", valid, None),
+    )
+    policies = {
+        "off": ("autocert on; autocert_pqc off;", None),
+        "shared-off": ("autocert on; autocert_pqc off;", "autocert on;"),
+        "shared-auto": ("autocert on;", "autocert on; autocert_pqc off;"),
+    }
+    listen = f"    server {{ listen unix:{path}/nginx.sock ssl;"
+    assert config.count(listen) == 1
+    for label, data, reason in cases:
+        if data is None:
+            snapshot.unlink()
+        else:
+            staged = snapshot.with_name("fixture.tmp")
+            staged.write_bytes(data)
+            staged.chmod(0o600)
+            staged.replace(snapshot)
+        log = path / f"cache-{label}.log"
+        sock = path / f"cache-{label}.sock"
+        conf = path / f"cache-{label}.conf"
+        policy, default = policies.get(label, ("autocert on;", None))
+        shared = config.replace("autocert on;", policy)
+        if default is not None:
+            shared = shared.replace(
+                listen, f'{listen}\n        server_name ""; {default}\n    }}\n{listen}'
+            )
+        conf.write_text(
+            shared.replace(str(path / "nginx.pid"), str(path / f"cache-{label}.pid"))
+            .replace(str(path / "nginx.sock"), str(sock))
+            .replace(str(path / "error.log"), str(log)),
+            encoding="ascii",
+        )
+        child = subprocess.Popen(
+            [*nginx_args[:3], "-c", str(conf), "-e", str(log)],
+            stdout=subprocess.DEVNULL,
+        )
+        try:
+            wait_for(
+                lambda sock=sock: unix_listening(sock),
+                child,
+                ca,
+                log,
+                f"{label}: listener not ready",
+            )
+            classical_tls(sock, ca, chain)
+            wait_for(
+                lambda log=log: f'loaded certificate for "{NAME}"' in log.read_text(),
+                child,
+                ca,
+                log,
+                f"{label}: classical certificate not loaded",
+            )
+        finally:
+            stop_nginx(child)
+        text = log.read_text()
+        if label in ("off", "shared-off"):
+            assert reading not in text, f"{label}: PQ snapshot read under policy off"
+            assert ignored not in text and "PQ standalone snapshot" not in text
+        else:
+            assert text.count(reading) == 1, f"{label}: PQ snapshot read count"
+        if label in ("valid", "shared-auto"):
+            assert loaded in text, f"{label}: PQ snapshot not loaded"
+        else:
+            assert "loaded PQ standalone snapshot" not in text, f"{label}: adopted"
+        if label == "absent":
+            assert f'no PQ snapshot for "{NAME}"' in text and ignored not in text
+        if reason is not None:
+            assert ignored + reason in text, (
+                f"{label}: expected reject {reason!r}: "
+                + str([line for line in text.splitlines() if "PQ" in line][-4:])
+            )
+            assert text.count(ignored) == 1, f"{label}: one reject line"
+        print(f"PASS pq-cache {label}: classical leaf served")
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+    assert not ca.failures, ca.failures
+    print("PASS pq-cache: cold PQ snapshot load, rejects and per-SNI policy")
 
 
 def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, prior):
@@ -6227,6 +6438,9 @@ http {{
     if scenario.startswith("pq-store-noreplace"):
         check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario)
         return
+    if scenario == "pq-cache":
+        check_pq_cache(path, ca, nginx_args, proc)
+        return
     if scenario in STORE_CASES:
         check_pq_store(path, ca, nginx_args, proc, cleanup)
         return
@@ -6614,6 +6828,7 @@ def main():
             "pq-poll-exhausted",
             "mixed-policy",
             "pq-store-default",
+            "pq-cache",
             "pq-store-noreplace",
             "pq-store-noreplace-crash",
             "pq-store-noreplace-race",

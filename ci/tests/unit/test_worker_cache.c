@@ -298,6 +298,162 @@ check_chain_replacement(ngx_autocert_cert_t *cert)
     puts("PASS fullchain replacement, stat/pool/short-read/EIO, close and cache retention");
 }
 
+/* A version 1 PQ snapshot whose self-signed ML-DSA-65 leaf carries `san`. */
+static void
+write_pq_snapshot(const char *segment, const char *identifier, const char *san)
+{
+    static const char *const fields[] = { "profile", "challenge",
+        "authorization", "directory_sha256", "order_sha256",
+        "certificate_url_sha256", "not_before", "not_after", "trust", "proof",
+        "anchor_sha256", "landmarks_sha256", "subtrees_sha256" };
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+    X509 *cert = X509_new();
+    X509_EXTENSION *ext;
+    BIO *chain = BIO_new(BIO_s_mem()), *pem = BIO_new(BIO_s_mem());
+    char *chain_data, *key_data, path[512], names[300];
+    long chain_len, key_len;
+    unsigned i;
+    FILE *file;
+
+    CHECK(key != NULL && cert != NULL && chain != NULL && pem != NULL);
+    CHECK(X509_set_version(cert, 2) == 1);
+    CHECK(ASN1_INTEGER_set(X509_get_serialNumber(cert), 9) == 1);
+    CHECK(X509_gmtime_adj(X509_getm_notBefore(cert), -60) != NULL);
+    CHECK(X509_gmtime_adj(X509_getm_notAfter(cert), 86400) != NULL);
+    CHECK(X509_set_pubkey(cert, key) == 1);
+    CHECK(X509_set_issuer_name(cert, X509_get_subject_name(cert)) == 1);
+    snprintf(names, sizeof(names), "DNS:%s", san);
+    ext = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name, names);
+    CHECK(ext != NULL && X509_add_ext(cert, ext, -1) == 1);
+    X509_EXTENSION_free(ext);
+    CHECK(X509_sign(cert, key, NULL) > 0);
+    CHECK(PEM_write_bio_X509(chain, cert) == 1);
+    CHECK(PEM_write_bio_PrivateKey(pem, key, NULL, NULL, 0, NULL, NULL) == 1);
+    chain_len = BIO_get_mem_data(chain, &chain_data);
+    key_len = BIO_get_mem_data(pem, &key_data);
+    CHECK(chain_len > 0 && key_len > 0);
+    snprintf(path, sizeof(path), "%s/.pqc", root);
+    CHECK(mkdir(path, 0700) == 0 || errno == EEXIST);
+    snprintf(path, sizeof(path), "%s/.pqc/%s", root, segment);
+    CHECK(mkdir(path, 0700) == 0);
+    snprintf(path, sizeof(path), "%s/.pqc/%s/standalone", root, segment);
+    file = fopen(path, "w");
+    CHECK(file != NULL && fchmod(fileno(file), 0600) == 0);
+    fprintf(file, "autocert-pq 1\nvariant=standalone\nalgorithm=ML-DSA-65\n"
+            "identifier=%s\n", identifier);
+    for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        fprintf(file, "%s=x\n", fields[i]);
+    }
+    fprintf(file, "chain_bytes=%ld\nkey_bytes=%ld\n\n", chain_len, key_len);
+    CHECK(fwrite(chain_data, 1, chain_len, file) == (size_t) chain_len);
+    CHECK(fwrite(key_data, 1, key_len, file) == (size_t) key_len);
+    CHECK(fclose(file) == 0);
+    BIO_free(chain);
+    BIO_free(pem);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+}
+
+static void
+remove_pq_snapshot(const char *segment)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.pqc/%s/standalone", root, segment);
+    CHECK(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/.pqc/%s", root, segment);
+    CHECK(rmdir(path) == 0);
+}
+
+/*
+ * A PQ cold load pays one extra unit only where it leaves other names what the
+ * classical batch alone would: from the general pool, or in an idle window the
+ * batch closes anyway. It never makes a classical refresh lose the retry
+ * reserve, and a policy-off server never pays for it.
+ */
+static void
+check_pq_admit(void)
+{
+    ngx_autocert_serve_vhost_t pq_vhost = { .serve = &ctx, .pq_load = 1 };
+    ngx_autocert_cert_t first, deferred, late, fresh;
+    ngx_uint_t pq;
+
+    ngx_memzero(&first, sizeof(first));
+    ngx_memzero(&deferred, sizeof(deferred));
+    ngx_memzero(&late, sizeof(late));
+    ngx_memzero(&fresh, sizeof(fresh));
+    deferred.deferred = 1;
+    /* limit 2, one slot: reserve 1, general 1 == batch. */
+    ctx.load_limit = 2;
+    CHECK(ngx_autocert_cache_admit(&first, &vhost, &ctx, 1, &pq) == 1 && !pq);
+    CHECK(ngx_autocert_cache_admit(&deferred, &pq_vhost, &ctx, 1, &pq) == 1);
+    CHECK(!pq && !deferred.pq_checked);      /* classical refresh, PQ owed */
+    CHECK(ngx_autocert_cache_admit(&late, &pq_vhost, &ctx, 1, &pq) == 0);
+    /* A fresh PQ name first in an idle window leaves the reserve alone... */
+    CHECK(ngx_autocert_cache_admit(&fresh, &pq_vhost, &ctx, 2, &pq) == 1);
+    CHECK(!pq && ngx_autocert_cache_loadcap.spent_res == 0);
+    /* ...so a name deferred last window still refreshes from it. */
+    CHECK(ngx_autocert_cache_admit(&deferred, &vhost, &ctx, 2, &pq) == 1);
+    CHECK(ngx_autocert_cache_admit(&first, &vhost, &ctx, 2, &pq) == 0);
+    /* limit 1, one slot: no reserve; the idle window pays the PQ unit. */
+    ctx.load_limit = 1;
+    CHECK(ngx_autocert_cache_admit(&fresh, &pq_vhost, &ctx, 3, &pq) == 1 && pq);
+    CHECK(ngx_autocert_cache_admit(&deferred, &vhost, &ctx, 3, &pq) == 0);
+    /* limit 2, two slots: the batch alone closes the window too. */
+    ctx.load_limit = 2;
+    ctx.slot_count = 2;
+    CHECK(ngx_autocert_cache_admit(&fresh, &pq_vhost, &ctx, 4, &pq) == 1 && pq);
+    CHECK(ngx_autocert_cache_admit(&deferred, &vhost, &ctx, 4, &pq) == 0);
+    ctx.slot_count = 1;
+    ctx.load_limit = 64;
+    CHECK(ngx_autocert_cache_admit(&late, &pq_vhost, &ctx, 5, &pq) == 1 && pq);
+    CHECK(ngx_autocert_cache_loadcap.spent == 2);
+    CHECK(ngx_autocert_cache_admit(&late, &vhost, &ctx, 5, &pq) == 1 && !pq);
+    late.pq_checked = 1;
+    CHECK(ngx_autocert_cache_admit(&late, &pq_vhost, &ctx, 5, &pq) == 1 && !pq);
+    ctx.load_limit = 0;
+    puts("PASS PQ admit: classical refresh keeps its reserve, PQ unit general-only");
+}
+
+/*
+ * The shared wildcard PQ slot binds to its identifier: the first SNI that
+ * misses (one OpenSSL's wildcard match refuses) cannot keep a valid snapshot
+ * out of the entry every other covered SNI uses. A non-wildcard leaf that does
+ * not cover its identifier is still refused.
+ */
+static void
+check_pq_identifier(void)
+{
+    ngx_autocert_cert_t *cert;
+    EVP_KEYMGMT *mldsa = EVP_KEYMGMT_fetch(NULL, "ML-DSA-65", NULL);
+
+    /* OpenSSL 3.0-3.4 lacks ML-DSA: skip only this check, not the binary. */
+    if (mldsa == NULL) {
+        ERR_clear_error();
+        puts("SKIP PQ cold load identifier binding: libcrypto lacks ML-DSA-65");
+        return;
+    }
+    EVP_KEYMGMT_free(mldsa);
+    write_pq_snapshot("_wildcard_.wild.example.com", "*.wild.example.com",
+                      "*.wild.example.com");
+    write_pq_snapshot("config.example.com", "config.example.com",
+                      "other.example.org");
+    vhost.pq_load = 1;
+    ngx_cached_time->sec += 1;
+    SSL_free(serve("a_b.wild.example.com", 1));
+    cert = lookup("_wildcard_.wild.example.com");
+    CHECK(cert != NULL && cert->pq_checked && cert->pq.cert != NULL);
+    CHECK(ngx_autocert_cache_pq_bytes == cert->pq.size && cert->pq.size > 0);
+    SSL_free(serve("config.example.com", 1));
+    cert = lookup("config.example.com");
+    CHECK(cert != NULL && cert->pq_checked && cert->pq.cert == NULL);
+    CHECK(ngx_autocert_cache_pq_bytes
+          == lookup("_wildcard_.wild.example.com")->pq.size);
+    vhost.pq_load = 0;
+    remove_pq_snapshot("_wildcard_.wild.example.com");
+    remove_pq_snapshot("config.example.com");
+    puts("PASS PQ cold load binds the shared wildcard slot to its identifier");
+}
+
 static void
 issue(const char *host)
 {
@@ -400,6 +556,8 @@ int main(void)
     SSL_free(serve("config.example.com", 1));
     CHECK(ngx_autocert_cache_pool->log == cycle.log);
     SSL_free(serve("sub.wild.example.com", 1));
+    check_pq_admit();
+    check_pq_identifier();
     SSL_free(serve("unissued.example.com", 0));
     CHECK(lookup("unissued.example.com") == NULL);
     saved = lookup("config.example.com");
@@ -466,6 +624,8 @@ int main(void)
     remove_leaf("config.example.com");
     remove_leaf("_wildcard_.wild.example.com");
     remove_leaf("replacement.example.com");
+    snprintf(path, sizeof(path), "%s/.pqc", root);
+    CHECK(rmdir(path) == 0 || errno == ENOENT); /* absent if PQ was skipped */
     for (i = 0; i < total_hosts; i++) {
         snprintf(host, sizeof(host), "runtime%u.example.com", i);
         remove_leaf(host);
