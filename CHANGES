@@ -6,7 +6,13 @@ Changes unreleased
        invalid % escape, a dot segment or a non-URI byte, counts as
        missing.
        The module keeps the account URL and makes the replacement key durable
-       before sending the change. A 4xx problem response to the first
+       before sending the change. If it cannot start the change locally
+       (key generation, encoding or saving, sending the request, or
+       verifying the account URL), nothing reaches the CA: it removes any
+       pending key, keeps the classical account and starts orders; if
+       that removal fails or another pending key may exist, orders wait.
+       The next start or reload tries again.
+       A 4xx problem response to the first
        change whose single type member is a non-empty string keeps the
        classical account, except 408, 409 and badNonce problems.
        So does a 409 whose problem type is neither badNonce nor ambiguous

@@ -220,6 +220,10 @@ ngx_uint_t ngx_autocert_acme_same_resource(ngx_pool_t *pool, ngx_str_t *a,
  * name the same resource, NGX_DECLINED when both parse and differ, and
  * NGX_ERROR when either does not parse or an allocation fails, which proves
  * nothing.
+ *
+ * NGX_DECLINED also covers URLs that differ only in origin. It shows another
+ * resource only after the caller has checked that both URLs share an origin
+ * and are comparable; alone it does not prove another account.
  */
 ngx_int_t ngx_autocert_acme_compare_resource(ngx_pool_t *pool, ngx_str_t *a,
     ngx_str_t *b);

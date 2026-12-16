@@ -340,8 +340,9 @@ explicitly.
 Set `autocert_pqc_account_rollover on;` in `http` to migrate a P-256 or P-384
 ACME account to ML-DSA-65 before the module starts any orders. The directive
 requires `autocert_pqc_profile` and applies to its exact HTTPS directory when
-every managed vhost in that CA group uses `auto`, the backend supports
-ML-DSA-65, and the directory advertises `keyChange` on its own origin. A
+every managed vhost in that CA group uses `auto`, nginx is built with
+`--with-threads`, the backend supports ML-DSA-65, and the directory advertises
+`keyChange` on its own origin. A
 `keyChange` URL on another origin, or one that is not a plain request target
 (a fragment, an invalid `%` escape, a dot segment or a non-URI byte), counts
 as missing. Enable it for a CA that
@@ -351,6 +352,12 @@ Rollover keeps the original ACME account URL and any External Account Binding.
 The module records the original account URL in the pending PEM and durably
 saves it as `account.key.next` before it sends the change. A definitive
 rejection of the initial request leaves the classical account available.
+If the module cannot start the change locally (it cannot generate, encode or
+save the replacement key, cannot send the request, or cannot verify the
+account URL), nothing reaches the CA: it removes any pending key, keeps the
+classical account in service and starts orders. If it cannot remove that key
+or rule out another pending key, orders for that CA wait instead. The next
+nginx start or reload tries again.
 A rejection is definitive when it is a 4xx response whose problem document
 has one non-empty string `type`, or a 409 whose problem type is neither
 badNonce nor ambiguous (a duplicate or non-string `type` member) and whose
@@ -380,10 +387,12 @@ pending.
 A change the CA never applied can stay pending: each bootstrap then logs
 `pending account rollover unresolved` and orders for that CA keep waiting.
 Setting the directive to `off` stops keyChange retries but does not release
-orders. Move the pending key aside only when the CA confirms both that the
-original key still controls the account and that the interrupted change can
-no longer take effect: stop nginx, move `account.key.next` out of the key
-directory and start nginx again. With the directive still `on`, the new
+orders. To move the pending key aside, first stop nginx and wait until every
+worker process that can use this account has exited, so no further change can
+be sent. Then obtain the CA's confirmation both that the original key still
+controls the account and that no change sent with the pending key can still
+take effect. Only then move `account.key.next` out of the key directory and
+start nginx again. With the directive still `on`, the new
 process generates another replacement key and sends a new change; set
 `autocert_pqc_account_rollover off;` before starting nginx when no new
 attempt is wanted. A lookup with the old key alone is not
