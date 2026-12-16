@@ -187,7 +187,10 @@ typedef struct {
 /* Per-server config: the on/off switch + optional contact (M0). */
 typedef struct {
     ngx_flag_t   enable;    /* autocert on|off; NGX_CONF_UNSET until set */
-    ngx_str_t    email;     /* optional ACME account contact, "" if absent */
+    /* "autocert on" appeared in this very block. Never merged, so on a
+     * server{} it tells a local enable from one inherited from http{}. */
+    unsigned     enable_local:1;
+    ngx_str_t    email;    /* optional ACME account contact, "" if absent */
     ngx_uint_t   pqc_mode;  /* ngx_autocert_pqc_mode_e */
     ngx_flag_t   pqc_prefer_hybrid;
     ngx_autocert_pqc_status_e pqc_tls;

@@ -1,5 +1,19 @@
 Changes unreleased
 
+    *) Change: the catch-all server names "_" and "" no longer stop an
+       http-level "autocert on". Such a server, which previously failed
+       "nginx -t" with '"_" is not a valid DNS name', now loads; autocert
+       requests no certificate for the placeholder and logs one notice per
+       server that names its listen addresses and suggests adding the listen
+       IP address to server_name for direct-IP clients without SNI. Other
+       names on the server are issued as before, and the server stays enabled
+       for runtime-issued certificates. "autocert on" set inside a server
+       whose server_name holds only placeholders, at least one of them "_",
+       and that declares no autocert_wildcard is still rejected, now with a
+       message saying there is no name to issue. The same server with only
+       "" (or without server_name) stays accepted and gets the notice. Any
+       other invalid server_name is still rejected.
+
     *) Feature: autocert_pqc_account_rollover enables ACME keyChange from
        P-256 or P-384 to ML-DSA-65 for the qualified auto-only CA group.
        A keyChange URL on another origin, or with a fragment, an
