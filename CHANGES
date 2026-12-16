@@ -2,6 +2,9 @@ Changes unreleased
 
     *) Feature: autocert_pqc_account_rollover enables ACME keyChange from
        P-256 or P-384 to ML-DSA-65 for the qualified auto-only CA group.
+       A keyChange URL on another origin, or with a fragment, an
+       invalid % escape, a dot segment or a non-URI byte, counts as
+       missing.
        The module keeps the account URL and makes the replacement key durable
        before sending the change. A 4xx problem response to the first
        change whose single type member is a non-empty string keeps the
@@ -16,7 +19,8 @@ Changes unreleased
        A later eligible bootstrap can retry using the same pending key; a
        rejected retry keeps both keys.
        Recovery checks the pending key when the CA rejects the old key's
-       algorithm or the old key names another account URL; another
+       algorithm or the old public key itself (badPublicKey), or the old
+       key names another account URL; another
        spelling of the account URL counts as that URL when both are
        well-formed. If the CA rejects the pending key's algorithm too, the
        worker stops registering with that CA until reload and keeps both

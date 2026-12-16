@@ -341,7 +341,10 @@ Set `autocert_pqc_account_rollover on;` in `http` to migrate a P-256 or P-384
 ACME account to ML-DSA-65 before the module starts any orders. The directive
 requires `autocert_pqc_profile` and applies to its exact HTTPS directory when
 every managed vhost in that CA group uses `auto`, the backend supports
-ML-DSA-65, and the directory advertises `keyChange`. Enable it for a CA that
+ML-DSA-65, and the directory advertises `keyChange` on its own origin. A
+`keyChange` URL on another origin, or one that is not a plain request target
+(a fragment, an invalid `%` escape, a dot segment or a non-URI byte), counts
+as missing. Enable it for a CA that
 accepts ML-DSA-65 ACME signatures. A fresh store registers with P-384 first.
 Rollover keeps the original ACME account URL and any External Account Binding.
 
@@ -361,8 +364,9 @@ uncertain. After an interrupted or uncertain change, orders wait until the
 CA confirms the replacement key for the original account. The next eligible bootstrap can retry with that same
 pending key if the CA still accepts the old key. A rejected retry never
 settles the earlier request, so both keys stay. If the CA rejects the old
-key's algorithm during recovery, or the old key names another account URL,
-the module checks the pending key instead, without a retry.
+key's algorithm or the old public key itself (`badPublicKey`) during
+recovery, or the old key names another account URL, the module checks the
+pending key instead, without a retry.
 A recovery probe accepts another spelling of the account URL when both URLs
 are well-formed.
 If the CA rejects the pending key's algorithm as well, nginx stops

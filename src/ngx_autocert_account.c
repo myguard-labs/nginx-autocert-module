@@ -82,6 +82,7 @@ static ngx_uint_t ngx_autocert_account_is_bad_nonce(
     ngx_autocert_acme_request_t *req);
 static ngx_str_t ngx_autocert_account_problem_type(
     ngx_autocert_acme_request_t *req);
+static ngx_uint_t ngx_autocert_account_url_comparable(ngx_str_t *url);
 static ngx_int_t ngx_autocert_account_set_nonce(ngx_autocert_account_t *acct,
     ngx_str_t *nonce);
 static ngx_str_t ngx_autocert_account_log_safe(ngx_str_t *src, u_char *buf,
@@ -886,7 +887,13 @@ ngx_autocert_account_directory_done(ngx_autocert_acme_request_t *req,
                    == NGX_OK
                 && ngx_autocert_account_json_safe(&kc)
                 && ngx_autocert_acme_same_origin(req->pool, &kc,
-                                                 &acct->directory_url))
+                                                 &acct->directory_url)
+                /* The URL is sent as the request target and signed as is.
+                 * An origin-form target has no fragment and only valid
+                 * escapes (RFC 9112 3.2.1, RFC 3986 2.1), and a server may
+                 * drop dot segments. Like a missing keyChange, any other
+                 * URL leaves rollover off for this CA. */
+                && ngx_autocert_account_url_comparable(&kc))
             {
                 (void) ngx_autocert_account_dup(acct, &acct->key_change_url,
                                                 &kc);
@@ -1631,6 +1638,17 @@ ngx_autocert_account_recover_done(ngx_autocert_acme_request_t *req,
                  * still show which key the account uses. */
                 result = NGX_AGAIN;
             }
+
+        } else if (!acct->recovery->probe_next
+                   && acct->recovery->rollover_kid.len != 0
+                   && ngx_autocert_account_recovery_member(root, "type",
+                       "urn:ietf:params:acme:error:badPublicKey"))
+        {
+            /* RFC 8555 6.2: the CA refuses the old public key itself,
+             * as it may once the marked key replaced it. Only the
+             * pending key's probe can show which key the account uses;
+             * both files stay until a probe confirms one. */
+            result = NGX_AGAIN;
         }
     }
 
