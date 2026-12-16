@@ -52,6 +52,7 @@
 "invalid"
 "ready"
 "processing"
+"algorithms"
 
 # --- HTTP response framing tokens ---
 "HTTP/1."
@@ -109,3 +110,8 @@
 "ssl_conf_command"
 "ssl_ecdh_curve"
 "auto"
+
+# --- test-seam literal (not parser input) ---
+# "gate:" is matched by the drift extractor from the ngx_strncmp rollover
+# fault parser in src/ngx_autocert_account.c; it is kept so the gate stays exact.
+"gate:"

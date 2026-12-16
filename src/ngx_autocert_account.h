@@ -16,7 +16,9 @@
  * Load the account key from its account.key file. Existing P-256, P-384, and
  * ML-DSA-65 keys select their own JWS algorithm. Generate and persist a P-384
  * key with mode 0600 when both key files are absent. When account.key.next
- * exists, recover via existing-account lookups before serving orders.
+ * exists, recover via existing-account lookups before serving orders. An
+ * opted-in bootstrap may publish a pending key and attempt ACME keyChange
+ * before releasing the account to the driver.
  * The registered account holds
  * the key and kid used to sign subsequent ACME POST requests.
  *
@@ -37,6 +39,10 @@
 
 #include "ngx_autocert_acme.h"
 
+#if (NGX_THREADS)
+void ngx_autocert_account_pool_initialized(ngx_cycle_t *cycle);
+#endif
+
 
 #define NGX_AUTOCERT_ACCOUNT_KEY_NEXT  "account.key.next"
 
@@ -56,6 +62,8 @@ struct ngx_autocert_account_s {
     ngx_str_t                        directory_url;  /* ACME directory */
     ngx_str_t                        key_path;       /* <path>/account.key */
     ngx_uint_t                       key_type;       /* crypto curve enum */
+    ngx_uint_t                       rollover;       /* qualified CA opt-in */
+    ngx_uint_t                       rollover_new;   /* may make a new key */
     ngx_str_t                        email;          /* account contact, "" */
     ngx_str_t                        eab_kid; /* EAB key id, "" if none */
     ngx_str_t                        eab_hmac_key;   /* base64url EAB key, "" */
@@ -66,11 +74,13 @@ struct ngx_autocert_account_s {
     /* outputs (valid on handler NGX_OK) */
     EVP_PKEY                        *key;            /* account key (owned) */
     ngx_str_t                        kid;            /* account URL (pool) */
+    ngx_uint_t                       rollover_attempted;
 
     /* internals */
     ngx_pool_t                      *pool;           /* whole-bootstrap pool */
     ngx_str_t                        new_nonce_url;
     ngx_str_t                        new_account_url;
+    ngx_str_t                        key_change_url;
     ngx_str_t                        nonce;          /* current Replay-Nonce */
     ngx_pool_t                      *nonce_pool;      /* holds nonce; reset on
                                                        * each refresh (M6a) so

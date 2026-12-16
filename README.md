@@ -255,6 +255,7 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert_pqc auto\|off\|require` | http, server | `auto` | Draft policy. |
 | `autocert_pqc_prefer_hybrid on\|off` | http, server | `off` | TLS opt-in. |
 | `autocert_pqc_profile <url> <profile> ML-DSA-65` | http | (none) | Lab only. |
+| `autocert_pqc_account_rollover on\|off` | http | `off` | Lab only. |
 | `autocert_pqc_mtc_ca <file> [landmarks=<file> subtrees=<file>]` | http | (none) | Lab only. MTC CA anchors and optional landmark trust for a PQ Merkle Tree Certificate proof. Requires `autocert_pqc_profile`. Built with the MTC API, the module needs the same libcrypto at run time. |
 | `autocert_resolver <addr> [addr…]` | http | falls back to core `resolver` | DNS resolver(s) used to reach the CA host. Same `address[:port] valid= ipv6=` syntax as core `resolver`. |
 | `autocert_resolver_timeout <time>` | http | `30s` | Timeout for that DNS resolution. Must be `<= 3600s` — rejected at config load rather than silently capped at runtime. |
@@ -335,6 +336,75 @@ certificate. Each validated alternate is published to its own private snapshot.
 The order releases the shared slot between polls so classical renewals keep
 running. Serving still uses the classical store. Configure the CA mapping
 explicitly.
+
+Set `autocert_pqc_account_rollover on;` in `http` to migrate a P-256 or P-384
+ACME account to ML-DSA-65 before the module starts any orders. The directive
+requires `autocert_pqc_profile` and applies to its exact HTTPS directory when
+every managed vhost in that CA group uses `auto`, nginx is built with
+`--with-threads`, the backend supports ML-DSA-65, and the directory advertises
+`keyChange` on its own origin. A
+`keyChange` URL on another origin, or one that is not a plain request target
+(a fragment, an invalid `%` escape, a dot segment or a non-URI byte), counts
+as missing. Enable it for a CA that
+accepts ML-DSA-65 ACME signatures. A fresh store registers with P-384 first.
+Rollover keeps the original ACME account URL and any External Account Binding.
+
+The module records the original account URL in the pending PEM and durably
+saves it as `account.key.next` before it sends the change. A definitive
+rejection of the initial request leaves the classical account available.
+If the module cannot start the change locally (it cannot generate, encode or
+save the replacement key, cannot send the request, or cannot verify the
+account URL), nothing reaches the CA: it removes any pending key, keeps the
+classical account in service and starts orders. If it cannot remove that key
+or rule out another pending key, orders for that CA wait instead. The next
+nginx start or reload tries again.
+A rejection is definitive when it is a 4xx response whose problem document
+has one non-empty string `type`, or a 409 whose problem type is neither
+badNonce nor ambiguous (a duplicate or non-string `type` member) and whose
+`Location` is one safe, same-origin URL of another account, when both it and
+the account URL are well-formed: only URI characters, valid percent escapes,
+no dot segment and no fragment. 408, other 409 responses, badNonce or
+ambiguous problem types of any status (a 400 badNonce is retried once first),
+5xx, transport failures and 4xx responses without such a type are uncertain.
+A 409 whose problem type is neither badNonce nor ambiguous and whose
+`Location` is exactly the account URL shows that the CA already bound the
+replacement key to the
+account, so the module promotes that key; another spelling of that URL stays
+uncertain. After an interrupted or uncertain change, orders wait until the
+CA confirms the replacement key for the original account. The next eligible bootstrap can retry with that same
+pending key if the CA still accepts the old key. A rejected retry never
+settles the earlier request, so both keys stay. If the CA rejects the old
+key's algorithm or the old public key itself (`badPublicKey`) during
+recovery, or the old key names another account URL, the module checks the
+pending key instead, without a retry.
+A recovery probe accepts another spelling of the account URL when both URLs
+are well-formed.
+If the CA rejects the pending key's algorithm as well, nginx stops
+registering with that CA and keeps both files until it is reloaded or
+restarted.
+Keep both files and use a build with rollover recovery while the change is
+pending.
+A change the CA never applied can stay pending: each bootstrap then logs
+`pending account rollover unresolved` and orders for that CA keep waiting.
+Setting the directive to `off` stops keyChange retries but does not release
+orders. To move the pending key aside, first stop nginx and wait until every
+worker process that can use this account has exited, so no further change can
+be sent. Then obtain the CA's confirmation both that the original key still
+controls the account and that no change sent with the pending key can still
+take effect. Only then move `account.key.next` out of the key directory and
+start nginx again. With the directive still `on`, the new
+process generates another replacement key and sends a new change; set
+`autocert_pqc_account_rollover off;` before starting nginx when no new
+attempt is wanted. A lookup with the old key alone is not
+enough, because the CA can still apply a delayed change, and the pending key
+is then the only key for the account. Without both confirmations, keep both
+files: once the change takes effect, the module promotes the pending key when
+the CA confirms it for the original account URL.
+
+After confirmation, the module durably promotes `account.key.next` to
+`account.key`. A successful migration persists across reloads even with the
+directive set to `off`. A build without ML-DSA-65 support refuses the migrated
+key file.
 
 A Merkle Tree Certificate (MTC) is checked against the MTC CA anchors in
 `autocert_pqc_mtc_ca <file>;`. The file holds one or more PEM `CERTIFICATE`

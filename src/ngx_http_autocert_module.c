@@ -230,6 +230,11 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE3, ngx_http_autocert_pqc_profile,
       NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
 
+    { ngx_string( "autocert_pqc_account_rollover" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_FLAG, ngx_conf_set_flag_slot,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      offsetof( ngx_http_autocert_main_conf_t, pqc_account_rollover ), NULL },
+
     { ngx_string( "autocert_pqc_mtc_ca" ),
       NGX_HTTP_MAIN_CONF | NGX_CONF_1MORE, ngx_http_autocert_pqc_mtc_ca,
       NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
@@ -381,6 +386,12 @@ ngx_http_autocert_init_process(ngx_cycle_t *cycle)
         if (ngx_process == NGX_PROCESS_SINGLE) {
             ngx_http_autocert_single_started = 1;
         }
+#if (NGX_THREADS)
+        /* nginx initializes its thread pools earlier in this process hook.
+         * A single-process reload creates a new cycle without rerunning that
+         * hook, so its newly configured pools cannot be used. */
+        ngx_autocert_account_pool_initialized(cycle);
+#endif
         ngx_autocert_driver_init_process(cycle);
     }
 
@@ -548,6 +559,8 @@ ngx_http_autocert_create_main_conf(ngx_conf_t *cf)
     amcf->dns_propagation_delay = NGX_CONF_UNSET;
     amcf->dns_hook_timeout = NGX_CONF_UNSET;
 
+    amcf->pqc_account_rollover = NGX_CONF_UNSET;
+
     amcf->runtime_ttl = NGX_CONF_UNSET;
     amcf->handshake_load_limit = NGX_CONF_UNSET_UINT;
 
@@ -647,6 +660,22 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
             }
         }
     }
+
+    ngx_conf_init_value(amcf->pqc_account_rollover, 0);
+    if (amcf->pqc_account_rollover && amcf->pqc_profile.len == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "autocert_pqc_account_rollover requires "
+                           "autocert_pqc_profile");
+        return NGX_CONF_ERROR;
+    }
+
+#if !(NGX_THREADS)
+    if (amcf->pqc_account_rollover) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "autocert_pqc_account_rollover needs nginx threads "
+                           "to generate a replacement key");
+    }
+#endif
 
     if (amcf->pqc_profile.len != 0
         && amcf->profile.len == amcf->pqc_profile.len
@@ -2110,6 +2139,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
             && entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO)
         {
             entries[n].pqc_profile = amcf->pqc_profile;
+            entries[n].pqc_account_rollover = amcf->pqc_account_rollover;
             entries[n].pqc_mtc_ca = amcf->pqc_mtc_ca;
             entries[n].pqc_mtc_landmarks = amcf->pqc_mtc_landmarks;
             entries[n].pqc_mtc_subtrees = amcf->pqc_mtc_subtrees;
@@ -2144,8 +2174,9 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
 
 #if (NGX_THREADS)
     for (n = 0; n < amcf->ca_list->nelts; n++) {
-        if (entries[n].pqc_profile.len != 0 && entries[n].names != NULL
-            && entries[n].names->nelts != 0)
+        if (entries[n].pqc_account_rollover
+            || (entries[n].pqc_profile.len != 0 && entries[n].names != NULL
+                && entries[n].names->nelts != 0))
         {
             if (ngx_thread_pool_add(cf, NULL) == NULL) {
                 return NGX_ERROR;
