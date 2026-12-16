@@ -2390,18 +2390,67 @@ ngx_autocert_pq_identifier(ngx_str_t *identifier, ngx_str_t *store)
 
 
 /*
+ * A leaf whose public key OpenSSL did not decode. OpenSSL decodes it
+ * opportunistically while parsing the certificate and discards a failed
+ * decode, so the leaf alone cannot tell undecodable key bytes (final) from a
+ * decode that ran out of memory (transient). Compare the leaf's stored
+ * SubjectPublicKeyInfo with the private key's own encoding instead: other
+ * bytes never match, a final mismatch; the exact bytes leave only an
+ * environmental failure, transient. A failed encoding is an allocation
+ * failure, transient. Both encodings are freed on every path. A matching key
+ * stored in another valid encoding is final too; PQ leaves carry ML-DSA's
+ * single canonical encoding.
+ */
+static const char *
+ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key, ngx_uint_t *final)
+{
+    int         spki_len, key_len;
+    u_char     *spki = NULL, *der = NULL;
+    ngx_uint_t  same;
+
+    spki_len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(leaf), &spki);
+    key_len = i2d_PUBKEY(key, &der);
+
+    same = spki_len > 0 && spki_len == key_len
+           && ngx_memcmp(spki, der, (size_t) spki_len) == 0;
+
+    OPENSSL_free(spki);
+    OPENSSL_free(der);
+
+    if (spki_len <= 0 || key_len <= 0) {
+        *final = 0;
+        return "out of memory";
+    }
+
+    if (!same) {
+        return "private key does not match the leaf";
+    }
+
+    *final = 0;
+    return "leaf public key could not be decoded";
+}
+
+
+/*
  * Every SNI that maps to this store entry shares the PQ slot, so bind the leaf
  * to the recorded identifier, never to whichever SNI missed first: a wildcard
  * needs its exact SAN, as the publisher requires. Matching the concrete SNI
  * belongs to selection (PQC-13), before the slot is ever installed.
  * A leaf before its notBefore clears *final: only time changes that verdict,
  * so the unchanged file is read again once the backoff lets it.
+ * A leaf without a decoded public key is classified by its stored key bytes
+ * (ngx_autocert_pq_keyless_leaf). A decoded key that differs from the private
+ * key is a final mismatch.
  */
 static const char *
 ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
     time_t now, ngx_uint_t *final)
 {
     int  cmp;
+
+    if (X509_get0_pubkey(leaf) == NULL) {
+        return ngx_autocert_pq_keyless_leaf(leaf, key, final);
+    }
 
     if (X509_check_private_key(leaf, key) != 1) {
         return "private key does not match the leaf";
@@ -2554,31 +2603,27 @@ ngx_autocert_pq_stat_check(ngx_autocert_stat_t *st)
 
 /*
  * Read, verify and adopt the snapshot open on `fd` (described by `st`) into
- * variant `v`. Returns NULL on adoption, else the reject reason; *final is set
- * when the reason is a verdict on the complete file content, which re-reading
- * the same file cannot change. A read or allocation failure, and a leaf before
- * its notBefore at `now`, are not final. The held generation is replaced only
- * on success, so a rejected replacement keeps the last good one. The whole
- * read buffer holds a private key: it is cleansed on every path before the
- * scratch pool is destroyed.
+ * variant `v`, reading into the caller's scratch pool `tmp`. Returns NULL on
+ * adoption, else the reject reason; *final is set when the reason is a
+ * verdict on the complete file content, which re-reading the same file cannot
+ * change. A read or allocation failure, a leaf before its notBefore at `now`
+ * and an undecoded leaf public key whose stored bytes equal the private key's
+ * encoding are not final. The held generation is replaced only on success, so
+ * a rejected replacement keeps the last good one. The whole read buffer holds
+ * a private key: it is cleansed on every path, before the caller destroys
+ * `tmp`.
  */
 static const char *
 ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     int fd, ngx_autocert_stat_t *st, ngx_str_t *store, time_t now,
-    ngx_uint_t *final, ngx_log_t *log)
+    ngx_uint_t *final, ngx_pool_t *tmp, ngx_log_t *log)
 {
     const char               *reason;
     ngx_str_t                 data;
-    ngx_pool_t               *tmp;
     ngx_autocert_slot_t       sl;
     ngx_autocert_pq_header_t  h;
 
     *final = 0;
-
-    tmp = ngx_create_pool(4096, log);
-    if (tmp == NULL) {
-        return "out of memory";
-    }
 
     ngx_str_null(&data);
     ngx_memzero(&sl, sizeof(ngx_autocert_slot_t));
@@ -2618,7 +2663,6 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     }
 
     ngx_http_autocert_cleanse(&data);
-    ngx_destroy_pool(tmp);
 
     return reason;
 }
@@ -2761,7 +2805,11 @@ ngx_autocert_cache_pq_open(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
  * denied the read (the caller marks it owed). An unchanged or absent file
  * costs one open (and fstat), and no charge. Every actual read costs one load
  * unit: *paid, when set, is the unit the admission already charged, spent on
- * the first read and then cleared.
+ * the first read and then cleared. The charge is taken at the read boundary,
+ * after the read's scratch pool exists: an allocation failure before any I/O
+ * is transient and spends no unit, and leaves *paid for a later read of this
+ * refresh (never refunded to the budget). A read that starts costs its unit
+ * whatever its outcome.
  */
 static ngx_int_t
 ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
@@ -2772,6 +2820,7 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     u_char               path[NGX_MAX_PATH];
     ngx_int_t            rc;
     ngx_uint_t           final;
+    ngx_pool_t          *tmp;
     ngx_autocert_stat_t  st;
 
     rc = ngx_autocert_cache_pq_path(path, store, v, sctx, log);
@@ -2810,6 +2859,13 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         return NGX_AGAIN;
     }
 
+    tmp = ngx_create_pool(4096, log);
+    if (tmp == NULL) {
+        ngx_autocert_close(fd);
+        *reason = "out of memory";
+        return NGX_AGAIN;
+    }
+
     /* A read the admission did not pay costs one unit from the general pool.
      * A first attempt never reaches the retry reserve, and one unit always
      * fits the general pool, so it never takes the wedge guard either. A
@@ -2821,6 +2877,7 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     } else if (!ngx_autocert_loadcap_admit_retry_n(
                    &ngx_autocert_cache_loadcap, now, sctx->load_limit, 1, 0))
     {
+        ngx_destroy_pool(tmp);
         ngx_autocert_close(fd);
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, 0,
                        "autocert: handshake load budget exhausted, PQ %V "
@@ -2832,7 +2889,8 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     /* Read the pinned fd: the recorded triple and the bytes describe one
      * file even while a publisher renames a new one into place. */
     *reason = ngx_autocert_cache_pq_read(pv, v, fd, &st, store, now, &final,
-                                         log);
+                                         tmp, log);
+    ngx_destroy_pool(tmp);
     ngx_autocert_close(fd);
 
     if (*reason != NULL && !final) {

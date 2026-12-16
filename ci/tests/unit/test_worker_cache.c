@@ -7,6 +7,7 @@
 #include <ngx_core.h>
 #include <openssl/ssl.h>
 #include <openssl/pem.h>
+#include <openssl/provider.h>
 #include <openssl/x509v3.h>
 #include "../../../src/ngx_autocert_shared.h"
 #define CHECK(condition)                                                      \
@@ -185,17 +186,24 @@ cache_calloc(size_t size, ngx_log_t *log)
     return fail_alloc ? NULL : ngx_calloc(size, log);
 }
 
+/* PQC-10c payload faults: the nth call after arming fails, as on allocation
+ * failure (a PEM read also queues ERR_R_MALLOC_FAILURE); pq_faults counts
+ * the failures injected. fail_pubkey_at instead makes the nth PEM read
+ * return its certificate as OpenSSL does when the opportunistic public-key
+ * decode fails: parsed, with no decoded key. fail_pool_at fails the nth
+ * scratch pool. fail_encode_at fails the nth public-key encoding (the
+ * keyless-leaf compare: 1 the leaf's SPKI, 2 the private key's). */
+static unsigned fail_bio_at, fail_sk_at, fail_x509_at, fail_key_at;
+static unsigned fail_pubkey_at, fail_pool_at, fail_encode_at;
+static unsigned pq_faults;
+static int fault_due(unsigned *at);
+
 static ngx_pool_t *
 cache_pool(size_t size, ngx_log_t *log)
 {
-    return fail_pool ? NULL : ngx_create_pool(size, log);
+    return fail_pool || fault_due(&fail_pool_at)
+           ? NULL : ngx_create_pool(size, log);
 }
-
-/* PQC-10c payload faults: the nth call after arming fails, as on allocation
- * failure (a PEM read also queues ERR_R_MALLOC_FAILURE); pq_faults counts
- * the failures injected. */
-static unsigned fail_bio_at, fail_sk_at, fail_x509_at, fail_key_at;
-static unsigned pq_faults;
 
 /* sk_X509_new_null stays on the hook below the includes: the OpenSSL macro
  * it replaced cannot be restored, and an unarmed hook is the same call. */
@@ -221,14 +229,44 @@ cache_sk_x509_new_null(void)
     return fault_due(&fail_sk_at) ? NULL : sk_X509_new_null();
 }
 
+/* Only the null provider: no key decoder, so OpenSSL's own opportunistic
+ * public-key decode fails and leaves the parsed certificate keyless. */
+static OSSL_LIB_CTX *no_decoder_ctx;
+static OSSL_PROVIDER *no_decoder_null;
+
 static X509 *
 cache_pem_read_bio_x509(BIO *bio, X509 **x, pem_password_cb *cb, void *u)
 {
+    X509 *cert, *keyless;
+    unsigned char *der = NULL;
+    const unsigned char *p;
+    int len;
+
     if (fault_due(&fail_x509_at)) {
         ERR_raise(ERR_LIB_CRYPTO, ERR_R_MALLOC_FAILURE);
         return NULL;
     }
-    return PEM_read_bio_X509(bio, x, cb, u);
+    if (!fault_due(&fail_pubkey_at)) {
+        return PEM_read_bio_X509(bio, x, cb, u);
+    }
+    cert = PEM_read_bio_X509(bio, x, cb, u);
+    CHECK(cert != NULL && x == NULL);
+    if (no_decoder_ctx == NULL) {
+        no_decoder_ctx = OSSL_LIB_CTX_new();
+        CHECK(no_decoder_ctx != NULL);
+        no_decoder_null = OSSL_PROVIDER_load(no_decoder_ctx, "null");
+        CHECK(no_decoder_null != NULL);
+    }
+    len = i2d_X509(cert, &der);
+    CHECK(len > 0);
+    p = der;
+    keyless = (X509 *) ASN1_item_d2i_ex(NULL, &p, len, ASN1_ITEM_rptr(X509),
+                                        no_decoder_ctx, NULL);
+    OPENSSL_free(der);
+    X509_free(cert);
+    CHECK(keyless != NULL && X509_get0_pubkey(keyless) == NULL);
+    ERR_clear_error();
+    return keyless;
 }
 
 static EVP_PKEY *
@@ -241,6 +279,19 @@ cache_pem_read_bio_key(BIO *bio, EVP_PKEY **x, pem_password_cb *cb, void *u)
     return PEM_read_bio_PrivateKey(bio, x, cb, u);
 }
 
+/* A failed i2d allocates nothing and leaves *out untouched, as OpenSSL. */
+static int
+cache_i2d_x509_pubkey(const X509_PUBKEY *a, unsigned char **out)
+{
+    return fault_due(&fail_encode_at) ? -1 : i2d_X509_PUBKEY(a, out);
+}
+
+static int
+cache_i2d_pubkey(const EVP_PKEY *a, unsigned char **out)
+{
+    return fault_due(&fail_encode_at) ? -1 : i2d_PUBKEY(a, out);
+}
+
 #define ngx_calloc cache_calloc
 #define ngx_create_pool cache_pool
 #define BIO_new_mem_buf cache_bio_new_mem_buf
@@ -248,6 +299,8 @@ cache_pem_read_bio_key(BIO *bio, EVP_PKEY **x, pem_password_cb *cb, void *u)
 #define sk_X509_new_null cache_sk_x509_new_null
 #define PEM_read_bio_X509 cache_pem_read_bio_x509
 #define PEM_read_bio_PrivateKey cache_pem_read_bio_key
+#define i2d_X509_PUBKEY cache_i2d_x509_pubkey
+#define i2d_PUBKEY cache_i2d_pubkey
 #define ngx_autocert_open_file_path cache_open_file_path
 #define ngx_autocert_fstat cache_fstat
 #undef ngx_autocert_read
@@ -266,6 +319,8 @@ cache_pem_read_bio_key(BIO *bio, EVP_PKEY **x, pem_password_cb *cb, void *u)
 #undef BIO_new_mem_buf
 #undef PEM_read_bio_X509
 #undef PEM_read_bio_PrivateKey
+#undef i2d_X509_PUBKEY
+#undef i2d_PUBKEY
 
 static EVP_PKEY *leaf_key;
 static X509 *leaf;
@@ -432,11 +487,13 @@ check_chain_replacement(ngx_autocert_cert_t *cert)
  * after its first "DNS:"); it expires at `not_after`, or in a day when 0.
  */
 /* write_pq_file() knobs, reset after each file: a notBefore (0: a minute
- * ago), a chain whose PEM start line is broken, and pq_intermediate: 1 adds
- * one real intermediate after the leaf, 2 also a malformed one after it. */
+ * ago), a chain whose PEM start line is broken, pq_intermediate: 1 adds
+ * one real intermediate after the leaf, 2 also a malformed one after it,
+ * and pq_other_key: the key block holds another ML-DSA-65 key. */
 static time_t pq_not_before;
 static int pq_bad_chain;
 static int pq_intermediate;
+static int pq_other_key;
 
 static void
 write_pq_file(const char *segment, const char *file_name, const char *variant,
@@ -484,6 +541,11 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
         CHECK(BIO_puts(chain, "-----BEGIN CERTIFICATE-----\nAAAA\n"
                        "-----END CERTIFICATE-----\n") > 0);
     }
+    if (pq_other_key) {
+        EVP_PKEY_free(key);
+        key = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+        CHECK(key != NULL);
+    }
     CHECK(PEM_write_bio_PrivateKey(pem, key, NULL, NULL, 0, NULL, NULL) == 1);
     chain_len = BIO_get_mem_data(chain, &chain_data);
     key_len = BIO_get_mem_data(pem, &key_data);
@@ -520,6 +582,7 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     pq_not_before = 0;
     pq_bad_chain = 0;
     pq_intermediate = 0;
+    pq_other_key = 0;
 }
 
 static void
@@ -1237,13 +1300,17 @@ check_pq_final(ngx_autocert_cert_t *c, unsigned v)
 /*
  * Only a verdict re-reading the same bytes cannot change is final. An
  * allocation failure while parsing, injected once at each payload allocation
- * and PEM read, and a leaf before its notBefore by the worker clock, are
- * transient: the unchanged file is read again after the backoff and adopted
- * without a republish, on standalone and alternates alike. A failed read
- * after a real intermediate frees the partly built chain (ASan leak check).
- * A malformed chain, a malformed trailing intermediate and an expired leaf
- * stay final and are not re-read. Continues on the PQM state
- * check_pq_variant_reject() left; a load limit of 0 is unbounded.
+ * and PEM read, a leaf public key OpenSSL failed to decode whose stored bytes
+ * are the private key's, either encoding of that compare failing, and a leaf
+ * before its notBefore by the worker clock, are transient: the unchanged file
+ * is read again after the backoff and adopted without a republish, on
+ * standalone and alternates alike. A failed read after a real intermediate
+ * frees the partly built chain (ASan leak check). A malformed chain, a
+ * malformed trailing intermediate, a private key that does not match the
+ * leaf key, decoded or not, and an expired leaf stay final and are not
+ * re-read.
+ * Continues on the PQM state check_pq_variant_reject() left; a load limit
+ * of 0 is unbounded.
  */
 static void
 check_pq_variant_retry(void)
@@ -1253,14 +1320,18 @@ check_pq_variant_retry(void)
         unsigned    *at;
         unsigned     nth;
         int          inter;        /* pq_intermediate for the file */
+        int          keyless;      /* also fail_pubkey_at = 1 */
     } faults[] = {
-        { "chain BIO", &fail_bio_at, 1, 0 },
-        { "chain stack", &fail_sk_at, 1, 0 },
-        { "leaf PEM read", &fail_x509_at, 1, 0 },
-        { "intermediate PEM read", &fail_x509_at, 2, 0 },
-        { "key BIO", &fail_bio_at, 2, 0 },
-        { "key PEM read", &fail_key_at, 1, 0 },
-        { "PEM read after an intermediate", &fail_x509_at, 3, 1 },
+        { "chain BIO", &fail_bio_at, 1, 0, 0 },
+        { "chain stack", &fail_sk_at, 1, 0, 0 },
+        { "leaf PEM read", &fail_x509_at, 1, 0, 0 },
+        { "intermediate PEM read", &fail_x509_at, 2, 0, 0 },
+        { "key BIO", &fail_bio_at, 2, 0, 0 },
+        { "key PEM read", &fail_key_at, 1, 0, 0 },
+        { "PEM read after an intermediate", &fail_x509_at, 3, 1, 0 },
+        { "leaf public-key decode", &fail_pubkey_at, 1, 0, 0 },
+        { "keyless leaf SPKI encoding", &fail_encode_at, 1, 0, 1 },
+        { "keyless leaf key encoding", &fail_encode_at, 2, 0, 1 },
     };
     static const unsigned read_of[] = { 100, 10, 1 };
     static char step[96];
@@ -1277,17 +1348,21 @@ check_pq_variant_retry(void)
         write_pq_variant(PQM, v);
         pq_stamp(v);
         *faults[i].at = faults[i].nth;
+        if (faults[i].keyless) {
+            fail_pubkey_at = 1;
+        }
         pq_faults = 0;
         snprintf(step, sizeof(step), "retry: %s fails, %s", faults[i].name,
                  pq_files[v]);
         c = pq_step(step, PQM);
-        CHECK(pq_faults == 1 && *faults[i].at == 0);
+        CHECK(pq_faults == 1u + faults[i].keyless && *faults[i].at == 0);
+        CHECK(fail_pubkey_at == 0 && fail_encode_at == 0);
         CHECK(io_opens() == 111 && io_reads() == read_of[v]);
         check_pq_transient(c, v, held, 1);
         snprintf(step, sizeof(step), "retry: %s recovered, %s",
                  faults[i].name, pq_files[v]);
         c = pq_step(step, PQM);
-        CHECK(pq_faults == 1);
+        CHECK(pq_faults == 1u + faults[i].keyless);
         CHECK(io_reads() == read_of[v]);    /* the same file, re-read */
         check_pq_holds(c, v, PQM);
         CHECK(sk_X509_num(c->pq[v].slot.chain) == faults[i].inter);
@@ -1351,6 +1426,39 @@ check_pq_variant_retry(void)
     CHECK(io_opens() == 111 && io_reads() == 0);
     CHECK(c->pq[1].slot.cert == held);
 
+    held = c->pq[2].slot.cert;
+    CHECK(held != NULL);
+    pq_other_key = 1;
+    write_pq_variant(PQM, 2);
+    pq_stamp(2);
+    c = pq_step("retry: key mismatch", PQM);
+    CHECK(io_reads() == 1);
+    CHECK(c->pq[2].slot.cert == held);
+    check_pq_final(c, 2);
+    c = pq_step("retry: key mismatch, not re-read", PQM);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    CHECK(c->pq[2].slot.cert == held);
+
+    /* Keyless like "leaf public-key decode", but its SPKI is not the
+     * private key's: no decode can make them match. */
+    pq_other_key = 1;
+    write_pq_variant(PQM, 2);
+    pq_stamp(2);
+    fail_pubkey_at = 1;
+    pq_faults = 0;
+    c = pq_step("retry: keyless leaf of another key", PQM);
+    CHECK(pq_faults == 1 && fail_pubkey_at == 0);
+    CHECK(io_reads() == 1);
+    CHECK(c->pq[2].slot.cert == held);
+    check_pq_final(c, 2);
+    c = pq_step("retry: keyless leaf of another key, not re-read", PQM);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    CHECK(c->pq[2].slot.cert == held);
+    CHECK(no_decoder_ctx != NULL);      /* its keyless leaf is freed */
+    CHECK(OSSL_PROVIDER_unload(no_decoder_null) == 1);
+    OSSL_LIB_CTX_free(no_decoder_ctx);
+    no_decoder_ctx = NULL;
+
     held = c->pq[0].slot.cert;
     write_pq_file(PQM, "standalone", "standalone", PQM, PQM, ngx_time() - 1);
     pq_stamp(0);
@@ -1362,19 +1470,24 @@ check_pq_variant_retry(void)
     CHECK(io_opens() == 111 && io_reads() == 0);
     CHECK(c->pq[0].slot.cert == held);
     check_tally();
-    puts("PASS PQ variants: allocation failures and a not-yet-valid leaf are "
-         "retried unchanged; malformed and expired stay final");
+    puts("PASS PQ variants: allocation failures, an undecoded leaf key of "
+         "the private key and a not-yet-valid leaf are retried unchanged; "
+         "malformed, mismatched (decoded or not) and expired stay final");
 }
 
 /*
  * PQC-10c per-read charging: the admission's unit pays the first read, each
  * further read one general unit, a denied read is owed; unchanged variants
- * cost an open and no unit; the reserve is never spent.
+ * cost an open and no unit; the reserve is never spent. A scratch pool that
+ * cannot be allocated stops a read before any I/O and spends no unit, so
+ * another name's refresh in that second still fits the general share; a read
+ * that starts costs its unit even when it fails.
  */
 static void
 check_pq_variant_charge(void)
 {
-    ngx_autocert_cert_t *c;
+    ngx_autocert_cert_t *c, *m;
+    X509 *held0, *held1;
     unsigned v;
 
     issue(PQL);
@@ -1398,9 +1511,38 @@ check_pq_variant_charge(void)
     CHECK(io_opens() == 111 && io_reads() == 0);
     CHECK(ngx_autocert_cache_loadcap.spent == 1);
     CHECK(!c->pq_owed);
+    held0 = c->pq[0].slot.cert;
+    held1 = c->pq[1].slot.cert;
+    write_pq_variant(PQL, 0);
+    write_pq_variant(PQL, 1);
+    fail_pool_at = 1;                   /* standalone's scratch pool */
+    pq_faults = 0;
+    c = pq_step("charge: scratch pool fails before the read", PQL);
+    CHECK(pq_faults == 1 && fail_pool_at == 0);
+    CHECK(io_opens() == 111 && io_reads() == 10);
+    CHECK(ngx_autocert_cache_loadcap.spent == 2);
+    CHECK(c->pq[0].slot.cert == held0 && c->pq[0].backoff == 1
+          && c->pq[0].retry == ngx_time() + 1);
+    check_pq_holds(c, 1, PQL);
+    CHECK(c->pq[1].slot.cert != held1 && !c->pq_owed);
+    SSL_free(serve(PQM, 1));            /* the unit left, this second */
+    m = lookup(PQM);
+    CHECK(m->checked == ngx_time() && !m->deferred);
+    CHECK(ngx_autocert_cache_loadcap.spent == 3);
+    fail_x509_at = 1;
+    c = pq_step("charge: a started read fails, charged", PQL);
+    CHECK(pq_faults == 2 && fail_x509_at == 0);
+    CHECK(io_reads() == 100 && ngx_autocert_cache_loadcap.spent == 2);
+    CHECK(c->pq[0].slot.cert == held0 && c->pq[0].backoff == 2);
+    (void) pq_step("charge: backing off", PQL);
+    CHECK(io_reads() == 0 && ngx_autocert_cache_loadcap.spent == 1);
+    c = pq_step("charge: recovered", PQL);
+    CHECK(io_reads() == 100 && ngx_autocert_cache_loadcap.spent == 2);
+    check_pq_holds(c, 0, PQL);
+    CHECK(c->pq[0].backoff == 0 && !c->pq_owed);
     check_tally();
     puts("PASS PQ variants: one unit per read, extra reads owed, reserve "
-         "untouched");
+         "untouched, none for a read an allocation failure stops");
 }
 
 /* One handshake for PQL: classical reloads (each enabled slot's fullchain
