@@ -432,9 +432,11 @@ check_chain_replacement(ngx_autocert_cert_t *cert)
  * after its first "DNS:"); it expires at `not_after`, or in a day when 0.
  */
 /* write_pq_file() knobs, reset after each file: a notBefore (0: a minute
- * ago) and a chain whose PEM start line is broken. */
+ * ago), a chain whose PEM start line is broken, and pq_intermediate: 1 adds
+ * one real intermediate after the leaf, 2 also a malformed one after it. */
 static time_t pq_not_before;
 static int pq_bad_chain;
+static int pq_intermediate;
 
 static void
 write_pq_file(const char *segment, const char *file_name, const char *variant,
@@ -445,7 +447,7 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
         "certificate_url_sha256", "not_before", "not_after", "trust", "proof",
         "anchor_sha256", "landmarks_sha256", "subtrees_sha256" };
     EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
-    X509 *cert = X509_new();
+    X509 *cert = X509_new(), *inter;
     X509_EXTENSION *ext;
     BIO *chain = BIO_new(BIO_s_mem()), *pem = BIO_new(BIO_s_mem());
     char *chain_data, *key_data, path[512], stage[520], names[300];
@@ -470,6 +472,18 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     X509_EXTENSION_free(ext);
     CHECK(X509_sign(cert, key, NULL) > 0);
     CHECK(PEM_write_bio_X509(chain, cert) == 1);
+    if (pq_intermediate != 0) {     /* a distinct certificate, serial 10 */
+        inter = X509_dup(cert);
+        CHECK(inter != NULL);
+        CHECK(ASN1_INTEGER_set(X509_get_serialNumber(inter), 10) == 1);
+        CHECK(X509_sign(inter, key, NULL) > 0);
+        CHECK(PEM_write_bio_X509(chain, inter) == 1);
+        X509_free(inter);
+    }
+    if (pq_intermediate == 2) {     /* PEM framing, not a certificate */
+        CHECK(BIO_puts(chain, "-----BEGIN CERTIFICATE-----\nAAAA\n"
+                       "-----END CERTIFICATE-----\n") > 0);
+    }
     CHECK(PEM_write_bio_PrivateKey(pem, key, NULL, NULL, 0, NULL, NULL) == 1);
     chain_len = BIO_get_mem_data(chain, &chain_data);
     key_len = BIO_get_mem_data(pem, &key_data);
@@ -505,6 +519,7 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     EVP_PKEY_free(key);
     pq_not_before = 0;
     pq_bad_chain = 0;
+    pq_intermediate = 0;
 }
 
 static void
@@ -1224,9 +1239,11 @@ check_pq_final(ngx_autocert_cert_t *c, unsigned v)
  * allocation failure while parsing, injected once at each payload allocation
  * and PEM read, and a leaf before its notBefore by the worker clock, are
  * transient: the unchanged file is read again after the backoff and adopted
- * without a republish, on standalone and alternates alike. A malformed chain
- * and an expired leaf stay final and are not re-read. Continues on the PQM
- * state check_pq_variant_reject() left; a load limit of 0 is unbounded.
+ * without a republish, on standalone and alternates alike. A failed read
+ * after a real intermediate frees the partly built chain (ASan leak check).
+ * A malformed chain, a malformed trailing intermediate and an expired leaf
+ * stay final and are not re-read. Continues on the PQM state
+ * check_pq_variant_reject() left; a load limit of 0 is unbounded.
  */
 static void
 check_pq_variant_retry(void)
@@ -1235,13 +1252,15 @@ check_pq_variant_retry(void)
         const char  *name;
         unsigned    *at;
         unsigned     nth;
+        int          inter;        /* pq_intermediate for the file */
     } faults[] = {
-        { "chain BIO", &fail_bio_at, 1 },
-        { "chain stack", &fail_sk_at, 1 },
-        { "leaf PEM read", &fail_x509_at, 1 },
-        { "intermediate PEM read", &fail_x509_at, 2 },
-        { "key BIO", &fail_bio_at, 2 },
-        { "key PEM read", &fail_key_at, 1 },
+        { "chain BIO", &fail_bio_at, 1, 0 },
+        { "chain stack", &fail_sk_at, 1, 0 },
+        { "leaf PEM read", &fail_x509_at, 1, 0 },
+        { "intermediate PEM read", &fail_x509_at, 2, 0 },
+        { "key BIO", &fail_bio_at, 2, 0 },
+        { "key PEM read", &fail_key_at, 1, 0 },
+        { "PEM read after an intermediate", &fail_x509_at, 3, 1 },
     };
     static const unsigned read_of[] = { 100, 10, 1 };
     static char step[96];
@@ -1254,6 +1273,7 @@ check_pq_variant_retry(void)
     for (i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
         v = i % NGX_AUTOCERT_PQ_NVARIANTS;
         held = c->pq[v].slot.cert;
+        pq_intermediate = faults[i].inter;
         write_pq_variant(PQM, v);
         pq_stamp(v);
         *faults[i].at = faults[i].nth;
@@ -1270,6 +1290,7 @@ check_pq_variant_retry(void)
         CHECK(pq_faults == 1);
         CHECK(io_reads() == read_of[v]);    /* the same file, re-read */
         check_pq_holds(c, v, PQM);
+        CHECK(sk_X509_num(c->pq[v].slot.chain) == faults[i].inter);
         check_pq_final(c, v);
         check_tally();
     }
@@ -1316,6 +1337,19 @@ check_pq_variant_retry(void)
     c = pq_step("retry: malformed chain, not re-read", PQM);
     CHECK(io_opens() == 111 && io_reads() == 0);
     CHECK(c->pq[2].slot.cert == held);
+
+    held = c->pq[1].slot.cert;
+    CHECK(held != NULL);
+    pq_intermediate = 2;
+    write_pq_variant(PQM, 1);
+    pq_stamp(1);
+    c = pq_step("retry: malformed trailing intermediate", PQM);
+    CHECK(io_reads() == 10);
+    CHECK(c->pq[1].slot.cert == held);
+    check_pq_final(c, 1);
+    c = pq_step("retry: malformed trailing intermediate, not re-read", PQM);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    CHECK(c->pq[1].slot.cert == held);
 
     held = c->pq[0].slot.cert;
     write_pq_file(PQM, "standalone", "standalone", PQM, PQM, ngx_time() - 1);
