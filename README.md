@@ -352,13 +352,16 @@ The module records the original account URL in the pending PEM and durably
 saves it as `account.key.next` before it sends the change. A definitive
 rejection of the initial request leaves the classical account available.
 A rejection is definitive when it is a 4xx response whose problem document
-has one non-empty string `type`, or a 409 whose `Location` is one safe,
-same-origin URL of another account, when both it and the account URL are
-well-formed: only URI characters, valid percent escapes, no dot segment and
-no fragment. 408, other 409 responses, badNonce problems (a 400 one is
-retried once first), 5xx, transport failures and 4xx responses without such
-a type are uncertain. A 409 whose `Location` is exactly the
-account URL shows that the CA already bound the replacement key to the
+has one non-empty string `type`, or a 409 whose problem type is neither
+badNonce nor ambiguous (a duplicate or non-string `type` member) and whose
+`Location` is one safe, same-origin URL of another account, when both it and
+the account URL are well-formed: only URI characters, valid percent escapes,
+no dot segment and no fragment. 408, other 409 responses, badNonce or
+ambiguous problem types of any status (a 400 badNonce is retried once first),
+5xx, transport failures and 4xx responses without such a type are uncertain.
+A 409 whose problem type is neither badNonce nor ambiguous and whose
+`Location` is exactly the account URL shows that the CA already bound the
+replacement key to the
 account, so the module promotes that key; another spelling of that URL stays
 uncertain. After an interrupted or uncertain change, orders wait until the
 CA confirms the replacement key for the original account. The next eligible bootstrap can retry with that same

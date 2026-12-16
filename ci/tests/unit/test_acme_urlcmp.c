@@ -92,8 +92,9 @@ comparable(const char *url)
 
 /* The 409 decision in rollover_done: a Location outside the account's
  * origin stays unknown (kid already passed that check against the directory
- * URL), and only a comparison of two comparable URLs that returns
- * NGX_DECLINED is a definitive rejection. */
+ * URL), only a byte-identical Location promotes, and only a comparison of
+ * two comparable URLs that returns NGX_DECLINED is a definitive rejection.
+ * Another spelling of the account URL stays unknown; the probes decide. */
 static int
 classify(const char *loc, const char *kid)
 {
@@ -104,13 +105,17 @@ classify(const char *loc, const char *kid)
         return UNKNOWN;
     }
 
+    if (l.len == k.len && ngx_memcmp(l.data, k.data, l.len) == 0) {
+        return SAME;
+    }
+
     if (!comparable(loc) || !comparable(kid)) {
         return UNKNOWN;
     }
 
     rc = compare(loc, kid);
 
-    return rc == NGX_OK ? SAME : rc == NGX_DECLINED ? DIFFERENT : UNKNOWN;
+    return rc == NGX_DECLINED ? DIFFERENT : UNKNOWN;
 }
 
 
@@ -205,8 +210,10 @@ main(void)
           "409: an account URL with an invalid byte is unknown");
     CHECK(classify("https://ca.example/acme/acct/2", kid) == DIFFERENT,
           "409: a valid distinct URL is different");
-    CHECK(classify("https://ca.example/acme/%61cct/1", kid) == SAME,
-          "409: an equivalent spelling is the same");
+    CHECK(classify(kid, kid) == SAME,
+          "409: the exact account URL is the same, the key is promoted");
+    CHECK(classify("https://ca.example/acme/%61cct/1", kid) == UNKNOWN,
+          "409: an equivalent spelling is unknown, the probes decide");
     CHECK(classify("https://other.example/acme/acct/1", kid) == UNKNOWN,
           "409: a Location of another origin is unknown, keys kept");
     /* same_origin parses both URLs (allocations 1 and 2); the comparison

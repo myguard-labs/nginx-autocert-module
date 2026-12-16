@@ -9,12 +9,14 @@ Changes unreleased
        before sending the change. A 4xx problem response to the first
        change whose single type member is a non-empty string keeps the
        classical account, except 408, 409 and badNonce problems.
-       So does a 409 whose Location is one safe, same-origin URL of another
-       account, when both it and the account URL are well-formed (only URI
-       characters, valid percent escapes, no dot segment or fragment). A 409
-       whose Location is exactly the account URL promotes the replacement
-       key, as a 200 confirming the change does. Any other reply leaves the
-       change pending, and orders wait.
+       So does a 409 whose problem type is neither badNonce nor ambiguous
+       (a duplicate or non-string type member) and whose Location is one
+       safe, same-origin URL of another account, when both it and the
+       account URL are well-formed (only URI characters, valid percent
+       escapes, no dot segment or fragment). Such a 409 whose Location is
+       exactly the account URL promotes the replacement key, as a 200
+       confirming the change does. Any other reply, including any badNonce
+       or ambiguous problem type, leaves the change pending, and orders wait.
        Orders also wait while the CA may still apply an interrupted change.
        A later eligible bootstrap can retry using the same pending key; a
        rejected retry keeps both keys.
@@ -34,7 +36,9 @@ Changes unreleased
        with alg "ML-DSA-65"; the External Account Binding MAC covers that
        JWK, and challenge key authorizations use its RFC 9964 thumbprint. The
        module creates a missing account.key as P-384, and P-256/P-384
-       accounts behave as before with account rollover disabled. Any other
+       accounts behave as before with account rollover disabled, except
+       that a badNonce problem is retried at once only when it has status
+       400 (RFC 8555 s6.5) and one type member. Any other
        ML-DSA parameter set or key type is a load error, and the file is
        never overwritten. If the CA returns badSignatureAlgorithm for the
        ML-DSA-65 key, the worker stops registering with that CA until reload

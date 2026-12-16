@@ -2723,15 +2723,33 @@ ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
     ngx_autocert_json_value_t  *root;
     ngx_str_t                  *loc, *type, safe;
     ngx_int_t                   location;
-    ngx_uint_t                  promote = 0, reject = 0;
+    ngx_uint_t                  promote = 0, reject = 0, uncertain = 0;
     u_char                      buf[128];
 
     if (rc == NGX_OK && (req->status == 200 || req->status == 409)) {
+        if (req->status == 409 && req->body_out.len != 0) {
+            /* RFC 8555 s6.5 sends badNonce with status 400, which the POST
+             * layer retries. A 409 reporting badNonce is a nonce error,
+             * not an answer to the change, and a problem whose "type" is
+             * duplicated or not a string is ambiguous, as in the 4xx
+             * branch. Either way its Location neither promotes nor
+             * rejects, and the probes decide. A 409 without a "type"
+             * member, or without a JSON object body, is left to its
+             * Location. */
+            root = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                           req->body_out.len);
+            type = ngx_autocert_account_recovery_type(root);
+            uncertain = type != NULL
+                        ? ngx_autocert_account_bad_nonce_type(type)
+                        : ngx_autocert_json_object_get(root, "type") != NULL;
+        }
+
         location = ngx_autocert_account_location(req, &loc);
         if (location == NGX_DECLINED && req->status == 200) {
             promote = 1;
 
-        } else if (location == NGX_OK && ngx_autocert_account_json_safe(loc)
+        } else if (!uncertain && location == NGX_OK
+                   && ngx_autocert_account_json_safe(loc)
                    && ngx_autocert_acme_same_origin(req->pool, loc,
                                                     &acct->directory_url))
         {

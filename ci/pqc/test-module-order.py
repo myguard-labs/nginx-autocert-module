@@ -4695,6 +4695,11 @@ ROLLOVER = sorted(
         "roll-conflict-fragment",
         "roll-conflict-invalid-byte",
         "roll-conflict-compare-fault",
+        "roll-conflict-bad-nonce",
+        "roll-same-conflict-bad-nonce",
+        "roll-conflict-dup-type",
+        "roll-same-conflict-dup-type",
+        "roll-conflict-other-origin",
         "roll-off-unresolved",
         "roll-rebind-unapplied",
         "roll-pending-other",
@@ -4917,6 +4922,26 @@ class RolloverHandler(MldsaHandler):
                 "roll-conflict-invalid-byte": "/another|account",
             }
             self.reply(409, {}, location=location.get(ca.scenario, "/another-account"))
+            return
+        conflict_problem = {
+            "roll-conflict-bad-nonce": ("/another-account", BAD_NONCE),
+            "roll-same-conflict-bad-nonce": ("/account-id", BAD_NONCE),
+            "roll-conflict-dup-type": ("/another-account", DUPLICATE_TYPE_BAD_NONCE),
+            "roll-same-conflict-dup-type": ("/account-id", DUPLICATE_TYPE_BAD_NONCE),
+        }.get(ca.scenario)
+        if conflict_problem is not None:
+            # RFC 8555 s6.5 sends badNonce with 400. This nonconforming 409
+            # reports a nonce error, or a problem whose duplicate type
+            # members make it ambiguous, and the CA has not applied the
+            # change, whichever account its Location names.
+            location, problem = conflict_problem
+            self.reply(409, problem, location=location)
+            return
+        if ca.scenario == "roll-conflict-other-origin":
+            # Another origin cannot name an account of this CA, even when
+            # the CA has not applied the change.
+            other = f"https://localhost:{ca.server_port}/another-account"
+            self.reply(409, {}, headers=(("Location", other),))
             return
         if (
             ca.scenario
@@ -5481,7 +5506,7 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             stop_nginx(proc)
             assert proc.returncode == 0, proc.returncode
             drain_ca(ca)
-            assert ca.key_change_attempts == 0, ca.key_change_attempts
+            assert_orders_held(ca, key_changes=0)
             print(f"PASS {scenario}: retired account's late rollover key released")
             return
 
@@ -5520,6 +5545,11 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             "roll-conflict-fragment",
             "roll-conflict-invalid-byte",
             "roll-conflict-compare-fault",
+            "roll-conflict-bad-nonce",
+            "roll-same-conflict-bad-nonce",
+            "roll-conflict-dup-type",
+            "roll-same-conflict-dup-type",
+            "roll-conflict-other-origin",
             "roll-off-unresolved",
             "roll-rebind-unapplied",
             *KEY_CHANGE_REPLAY_REJECTIONS,
@@ -5585,10 +5615,18 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
                 "roll-conflict-fragment",
                 "roll-conflict-invalid-byte",
                 "roll-conflict-compare-fault",
+                "roll-conflict-bad-nonce",
+                "roll-same-conflict-bad-nonce",
+                "roll-conflict-dup-type",
+                "roll-same-conflict-dup-type",
+                "roll-conflict-other-origin",
             }:
                 # A 409 Location with a fragment or a byte outside the URI
-                # grammar, or a comparison that failed, cannot show another
-                # account, so it must not discard the pending key.
+                # grammar, or on another origin, or a comparison that
+                # failed, cannot show another account, so it must not
+                # discard the pending key. A 409 reporting badNonce, or an
+                # ambiguous problem type, neither discards nor promotes it,
+                # whichever account it names.
                 notes = log.read_text()
                 assert "keyChange outcome is uncertain, status 409" in notes
                 assert "keyChange conflict names another ACME account" not in notes
