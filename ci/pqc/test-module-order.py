@@ -29,6 +29,7 @@ ALT_STORE_CASES = {"pq-alt-store-default", "pq-alt-store-certbot"}
 CERTBOT_CASES = {"pq-store-certbot", "pq-alt-store-certbot"}
 STORE_CASES = {
     "pq-cache",
+    "pq-hot",
     "pq-store-default",
     "pq-store-certbot",
     "pq-store-unanchored",
@@ -2181,6 +2182,251 @@ def check_pq_cache(path, ca, nginx_args, proc):
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
     assert not ca.failures, ca.failures
     print("PASS pq-cache: cold PQ snapshot load, rejects and per-SNI policy")
+
+
+def pq_hot_snapshot(path, valid, label, not_after=None):
+    """Swap in a fresh self-signed ML-DSA-65 leaf and key for NAME."""
+    key, leaf = path / f"{label}.key", path / f"{label}.pem"
+    window = ["-days", 1]
+    if not_after is not None:
+        window = [
+            "-not_before",
+            pq_hot_stamp(not_after - 3600),
+            "-not_after",
+            pq_hot_stamp(not_after),
+        ]
+    openssl(
+        "req",
+        "-x509",
+        "-newkey",
+        "ML-DSA-65",
+        "-nodes",
+        "-keyout",
+        key,
+        "-out",
+        leaf,
+        "-subj",
+        f"/CN={NAME}",
+        "-addext",
+        f"subjectAltName=DNS:{NAME}",
+        *window,
+    )
+    return pq_snapshot_rebuild(valid, chain=leaf.read_bytes(), key=key.read_bytes())
+
+
+def pq_hot_stamp(when):
+    stamp = datetime.datetime.fromtimestamp(when, datetime.timezone.utc)
+    return stamp.strftime("%Y%m%d%H%M%SZ")
+
+
+def check_pq_hot(path, ca, nginx_args, proc):
+    """PQC-10b: the PQ slot follows replacement, removal, expiry and reload."""
+    snapshot = pq_snapshot(path)
+    wait_for(
+        lambda: PQ_VALIDATED in (path / "error.log").read_text(),
+        proc,
+        ca,
+        path / "error.log",
+        "standalone snapshot was not published",
+    )
+    stop_nginx(proc)
+    valid = snapshot.read_bytes()
+    chain = (path / "store" / NAME / "fullchain.pem").read_bytes()
+    fresh = pq_hot_snapshot(path, valid, "fresh")
+    assert len(fresh) != len(valid), "generations must differ in size"
+    # A serve-only instance: no PQ order, so only the cache touches .pqc.
+    config = re.sub(
+        r"autocert_pqc_profile [^;]*;", "", (path / "nginx.conf").read_text()
+    )
+    assert "autocert_pqc" not in config and config.count("autocert on;") == 1
+    # A master_process-off reload leaves the listener without an accept
+    # handler, so reload through a master and a fresh worker process.
+    assert config.count("master_process off;") == 1
+    config = config.replace("master_process off;", "master_process on;\nuser root;")
+    log, sock, conf = path / "hot.log", path / "hot.sock", path / "hot.conf"
+    conf.write_text(
+        config.replace(str(path / "nginx.pid"), str(path / "hot.pid"))
+        .replace(str(path / "nginx.sock"), str(sock))
+        .replace(str(path / "error.log"), str(log)),
+        encoding="ascii",
+    )
+    loaded = f'loaded PQ standalone snapshot for "{NAME}" ('
+    ignored = f'ignoring PQ standalone snapshot for "{NAME}": '
+    unchanged = f'PQ snapshot for "{NAME}" unchanged'
+    replaced = f'PQ snapshot for "{NAME}" replaced while opening'
+    dropped = f'dropped PQ standalone snapshot for "{NAME}": file removed'
+    purged = f'purged expired PQ standalone snapshot for "{NAME}"'
+    retired = " exited with code 0"
+    mark = [0]
+
+    def publish(data, name="fixture.tmp"):
+        staged = snapshot.with_name(name)
+        staged.write_bytes(data)
+        staged.chmod(0o600)
+        staged.replace(snapshot)
+
+    def sizes(text):
+        return [int(n) for n in re.findall(re.escape(loaded) + r"(\d+) bytes", text)]
+
+    def handshake(wait=1.1):
+        # cert_cb refreshes a name at most once per second: wait for a new one.
+        time.sleep(wait)
+        classical_tls(sock, ca, chain)
+        data = log.read_bytes()
+        segment, mark[0] = data[mark[0] :], len(data)
+        return segment.decode("utf-8", "replace")
+
+    def events(text):
+        return [
+            line.split("autocert: ", 1)[-1]
+            for line in text.splitlines()
+            if "PQ" in line
+        ]
+
+    def reload(count):
+        # The old worker must be gone so the new, cold one takes the handshake.
+        child.send_signal(signal.SIGHUP)
+        wait_for(
+            lambda: log.read_bytes().decode("utf-8", "replace").count(retired) == count,
+            child,
+            ca,
+            log,
+            "reload did not retire the old worker",
+        )
+
+    publish(valid)
+    child = subprocess.Popen(
+        [*nginx_args[:3], "-c", str(conf), "-e", str(log)], stdout=subprocess.DEVNULL
+    )
+    try:
+        wait_for(lambda: unix_listening(sock), child, ca, log, "listener not ready")
+        seg = handshake(0)
+        assert sizes(seg) == [len(valid)], f"cold: {events(seg)}"
+        print("PASS pq-hot cold: snapshot loaded on the first handshake")
+
+        seg = handshake()
+        assert unchanged in seg and loaded not in seg, f"unchanged: {events(seg)}"
+        assert ignored not in seg, f"unchanged: {events(seg)}"
+        print("PASS pq-hot unchanged: one stat, no read")
+
+        publish(fresh)
+        seg = handshake()
+        assert sizes(seg) == [len(fresh)], f"replace: {events(seg)}"
+        print("PASS pq-hot replace: new generation adopted")
+
+        publish(fresh[:-1])
+        seg = handshake()
+        assert ignored + "byte counts do not match the file size" in seg, (
+            f"corrupt: {events(seg)}"
+        )
+        assert loaded not in seg, f"corrupt: adopted {events(seg)}"
+        seg = handshake()
+        assert unchanged in seg and ignored not in seg, f"corrupt: {events(seg)}"
+        print("PASS pq-hot corrupt: rejected once, not re-read")
+
+        snapshot.unlink()
+        seg = handshake()
+        # Only a held generation logs the drop: the corrupt file kept it.
+        assert dropped in seg, f"removal: {events(seg)}"
+        seg = handshake()
+        assert f'no PQ snapshot for "{NAME}"' in seg, f"removal: {events(seg)}"
+        assert dropped not in seg, f"removal: {events(seg)}"
+        print("PASS pq-hot removal: last good kept through corruption, then dropped")
+
+        publish(valid)
+        seg = handshake()
+        assert sizes(seg) == [len(valid)], f"republish: {events(seg)}"
+        reload(1)
+        seg = handshake(0.2)
+        # The file is unchanged, so only a cold cache reads it again.
+        assert sizes(seg) == [len(valid)], f"reload: {events(seg)}"
+        print("PASS pq-hot reload: the reloaded cache starts cold and reloads")
+
+        not_after = int(time.time()) + 6
+        short = pq_hot_snapshot(path, valid, "short", not_after)
+        publish(short)
+        seg = handshake()
+        assert sizes(seg) == [len(short)], f"expiry: {events(seg)}"
+        time.sleep(max(0.0, not_after + 1.2 - time.time()))
+        seg = handshake(0)
+        assert purged in seg and loaded not in seg, f"expiry: {events(seg)}"
+        assert ignored not in seg, f"expiry: {events(seg)}"
+        seg = handshake()
+        assert unchanged in seg and ignored not in seg, f"expiry: {events(seg)}"
+        assert purged not in seg, f"expiry: {events(seg)}"
+        print("PASS pq-hot expiry: generation purged, expired file not re-read")
+
+        # O_NOFOLLOW makes a symlink a transient open failure (ELOOP).
+        target = path / "hot-target"
+        target.write_bytes(valid)
+        target.chmod(0o600)
+        snapshot.unlink()
+        snapshot.symlink_to(target)
+        reload(2)
+        seg = handshake(0.2)
+        assert ignored + "open failed" in seg, f"transient: {events(seg)}"
+        failures = 0
+        for _ in range(4):
+            seg = handshake()
+            assert loaded not in seg, f"transient: {events(seg)}"
+            failures += seg.count(ignored + "open failed")
+        # Backoff: retried, but not on every refresh window.
+        assert 1 <= failures < 4, f"transient: {failures} retries in 4 windows"
+        publish(valid)
+        for _ in range(12):
+            seg = handshake()
+            if loaded in seg:
+                break
+        assert sizes(seg) == [len(valid)], f"transient: {events(seg)}"
+        print(f"PASS pq-hot transient: cold failure retried ({failures}/4), loaded")
+
+        stop, errors, published = threading.Event(), [], []
+
+        def writer():
+            try:
+                for data in itertools.cycle((valid, fresh)):
+                    if stop.is_set():
+                        return
+                    publish(data, "race.tmp")
+                    published.append(len(data))
+                    time.sleep(0.01)
+            except Exception as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        thread = threading.Thread(target=writer)
+        race = ""
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                race += handshake(0.15)
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+        assert not errors and not thread.is_alive(), errors
+        race += handshake()
+        seg = handshake()
+        adopted = sizes(race)
+        # A rename between the open and the fstat leaves the opened snapshot
+        # with no link: retried next window, never a warning. Any warning
+        # here (a content reject, a torn read) fails the race.
+        rejects = [e for e in events(race + seg) if ignored in e]
+        assert not rejects, f"race: {rejects[:3]}"
+        assert len(adopted) >= 2, f"race: {adopted}"
+        assert set(adopted) <= {len(valid), len(fresh)}, f"race: torn {adopted}"
+        assert adopted[-1] == published[-1], f"race: {adopted[-3:]} {published[-1]}"
+        assert unchanged in seg and loaded not in seg, f"race: {events(seg)}"
+        print(
+            f"PASS pq-hot race: {len(adopted)} adoptions over {len(published)} "
+            f"atomic publishes, none torn, {race.count(replaced)} replaced "
+            "while opening"
+        )
+    finally:
+        stop_nginx(child)
+    text = log.read_bytes().decode("utf-8", "replace")
+    assert "[alert]" not in text and "[emerg]" not in text, events(text)[-6:]
+    assert not ca.failures, ca.failures
+    print("PASS pq-hot: replacement, removal, expiry, reload and transient retry")
 
 
 def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, prior):
@@ -6441,6 +6687,9 @@ http {{
     if scenario == "pq-cache":
         check_pq_cache(path, ca, nginx_args, proc)
         return
+    if scenario == "pq-hot":
+        check_pq_hot(path, ca, nginx_args, proc)
+        return
     if scenario in STORE_CASES:
         check_pq_store(path, ca, nginx_args, proc, cleanup)
         return
@@ -6829,6 +7078,7 @@ def main():
             "mixed-policy",
             "pq-store-default",
             "pq-cache",
+            "pq-hot",
             "pq-store-noreplace",
             "pq-store-noreplace-crash",
             "pq-store-noreplace-race",
