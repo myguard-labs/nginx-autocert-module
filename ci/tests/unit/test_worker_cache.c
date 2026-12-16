@@ -365,35 +365,51 @@ remove_pq_snapshot(const char *segment)
 }
 
 /*
- * A PQ cold load pays one extra unit only from the general pool (or an idle
- * window). It never makes a classical refresh lose the retry reserve, and a
- * policy-off server never pays for it. limit 2, one slot: reserve 1, general 1.
+ * A PQ cold load pays one extra unit only where it leaves other names what the
+ * classical batch alone would: from the general pool, or in an idle window the
+ * batch closes anyway. It never makes a classical refresh lose the retry
+ * reserve, and a policy-off server never pays for it.
  */
 static void
 check_pq_admit(void)
 {
     ngx_autocert_serve_vhost_t pq_vhost = { .serve = &ctx, .pq_load = 1 };
-    ngx_autocert_cert_t first, deferred, late;
+    ngx_autocert_cert_t first, deferred, late, fresh;
     ngx_uint_t pq;
 
     ngx_memzero(&first, sizeof(first));
     ngx_memzero(&deferred, sizeof(deferred));
     ngx_memzero(&late, sizeof(late));
+    ngx_memzero(&fresh, sizeof(fresh));
     deferred.deferred = 1;
+    /* limit 2, one slot: reserve 1, general 1 == batch. */
     ctx.load_limit = 2;
     CHECK(ngx_autocert_cache_admit(&first, &vhost, &ctx, 1, &pq) == 1 && !pq);
     CHECK(ngx_autocert_cache_admit(&deferred, &pq_vhost, &ctx, 1, &pq) == 1);
     CHECK(!pq && !deferred.pq_checked);      /* classical refresh, PQ owed */
     CHECK(ngx_autocert_cache_admit(&late, &pq_vhost, &ctx, 1, &pq) == 0);
-    CHECK(ngx_autocert_cache_admit(&deferred, &pq_vhost, &ctx, 2, &pq) == 1);
-    CHECK(pq);                               /* idle window pays the PQ unit */
+    /* A fresh PQ name first in an idle window leaves the reserve alone... */
+    CHECK(ngx_autocert_cache_admit(&fresh, &pq_vhost, &ctx, 2, &pq) == 1);
+    CHECK(!pq && ngx_autocert_cache_loadcap.spent_res == 0);
+    /* ...so a name deferred last window still refreshes from it. */
+    CHECK(ngx_autocert_cache_admit(&deferred, &vhost, &ctx, 2, &pq) == 1);
     CHECK(ngx_autocert_cache_admit(&first, &vhost, &ctx, 2, &pq) == 0);
+    /* limit 1, one slot: no reserve; the idle window pays the PQ unit. */
+    ctx.load_limit = 1;
+    CHECK(ngx_autocert_cache_admit(&fresh, &pq_vhost, &ctx, 3, &pq) == 1 && pq);
+    CHECK(ngx_autocert_cache_admit(&deferred, &vhost, &ctx, 3, &pq) == 0);
+    /* limit 2, two slots: the batch alone closes the window too. */
+    ctx.load_limit = 2;
+    ctx.slot_count = 2;
+    CHECK(ngx_autocert_cache_admit(&fresh, &pq_vhost, &ctx, 4, &pq) == 1 && pq);
+    CHECK(ngx_autocert_cache_admit(&deferred, &vhost, &ctx, 4, &pq) == 0);
+    ctx.slot_count = 1;
     ctx.load_limit = 64;
-    CHECK(ngx_autocert_cache_admit(&late, &pq_vhost, &ctx, 3, &pq) == 1 && pq);
+    CHECK(ngx_autocert_cache_admit(&late, &pq_vhost, &ctx, 5, &pq) == 1 && pq);
     CHECK(ngx_autocert_cache_loadcap.spent == 2);
-    CHECK(ngx_autocert_cache_admit(&late, &vhost, &ctx, 3, &pq) == 1 && !pq);
+    CHECK(ngx_autocert_cache_admit(&late, &vhost, &ctx, 5, &pq) == 1 && !pq);
     late.pq_checked = 1;
-    CHECK(ngx_autocert_cache_admit(&late, &pq_vhost, &ctx, 3, &pq) == 1 && !pq);
+    CHECK(ngx_autocert_cache_admit(&late, &pq_vhost, &ctx, 5, &pq) == 1 && !pq);
     ctx.load_limit = 0;
     puts("PASS PQ admit: classical refresh keeps its reserve, PQ unit general-only");
 }
@@ -408,7 +424,15 @@ static void
 check_pq_identifier(void)
 {
     ngx_autocert_cert_t *cert;
+    EVP_KEYMGMT *mldsa = EVP_KEYMGMT_fetch(NULL, "ML-DSA-65", NULL);
 
+    /* OpenSSL 3.0-3.4 lacks ML-DSA: skip only this check, not the binary. */
+    if (mldsa == NULL) {
+        ERR_clear_error();
+        puts("SKIP PQ cold load identifier binding: libcrypto lacks ML-DSA-65");
+        return;
+    }
+    EVP_KEYMGMT_free(mldsa);
     write_pq_snapshot("_wildcard_.wild.example.com", "*.wild.example.com",
                       "*.wild.example.com");
     write_pq_snapshot("config.example.com", "config.example.com",
@@ -601,7 +625,7 @@ int main(void)
     remove_leaf("_wildcard_.wild.example.com");
     remove_leaf("replacement.example.com");
     snprintf(path, sizeof(path), "%s/.pqc", root);
-    CHECK(rmdir(path) == 0);
+    CHECK(rmdir(path) == 0 || errno == ENOENT); /* absent if PQ was skipped */
     for (i = 0; i < total_hosts; i++) {
         snprintf(host, sizeof(host), "runtime%u.example.com", i);
         remove_leaf(host);

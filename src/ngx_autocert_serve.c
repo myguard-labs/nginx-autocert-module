@@ -2089,14 +2089,17 @@ typedef struct {
 } ngx_autocert_pq_header_t;
 
 
-/* One "name=value" line; the value is printable non-space ASCII. */
+/*
+ * One "name=value" line; the value is at least one byte of printable
+ * non-space ASCII (the writer emits "-" for an absent digest, never "").
+ */
 static ngx_int_t
 ngx_autocert_pq_field(u_char *p, u_char *eol, const ngx_str_t *name,
     ngx_str_t *value)
 {
     u_char  *v;
 
-    if ((size_t) (eol - p) <= name->len
+    if ((size_t) (eol - p) <= name->len + 1
         || ngx_memcmp(p, name->data, name->len) != 0
         || p[name->len] != '=')
     {
@@ -2513,22 +2516,32 @@ ngx_autocert_cache_pq_load(ngx_autocert_cert_t *c, ngx_str_t *store,
 
 /*
  * Charge one refresh of `c` to the handshake load cap. A PQ cold load still
- * owed under a policy that is not off costs one extra unit, but only from the
- * general pool (or a still idle window): when that does not fit, the classical
- * refresh is admitted alone at its usual cost and retry standing, and the PQ
- * load stays owed. So PQ work never delays a classical refresh and never
- * spends the retry reserve. *pq is set when the PQ cold load was paid for; a
- * policy-off server never sets it, so it performs no PQ path build, open or
- * stat.
+ * owed under a policy that is not off costs one extra unit, but only where it
+ * leaves other names exactly what the classical batch alone would: from the
+ * general pool, or in an idle window whose classical batch would close the
+ * window anyway (batch > general, or no reserve). When the batch fits the
+ * general pool exactly beside a reserve, the combined request would take the
+ * loadcap wedge guard's both-pools charge and spend the retry reserve of a
+ * deferred name, so it is never tried: the PQ load stays owed (and at that
+ * limit, never loads). Otherwise, when the combined request does not fit, the
+ * classical refresh is admitted alone at its usual cost and retry standing.
+ * So PQ work never delays a classical refresh and never spends the retry
+ * reserve. *pq is set when the PQ cold load was paid for; a policy-off server
+ * never sets it, so it performs no PQ path build, open or stat.
  */
 static ngx_uint_t
 ngx_autocert_cache_admit(ngx_autocert_cert_t *c,
     ngx_autocert_serve_vhost_t *vhost, ngx_autocert_serve_ctx_t *sctx,
     time_t now, ngx_uint_t *pq)
 {
+    ngx_uint_t  reserve;
+
+    reserve = ngx_autocert_loadcap_reserve(sctx->load_limit);
     *pq = vhost->pq_load && !c->pq_checked;
 
     if (*pq
+        && (reserve == 0
+            || sctx->slot_count != sctx->load_limit - reserve)
         && ngx_autocert_loadcap_admit_retry_n(&ngx_autocert_cache_loadcap,
                now, sctx->load_limit, sctx->slot_count + 1, 0))
     {

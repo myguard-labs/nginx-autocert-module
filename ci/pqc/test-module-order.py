@@ -2075,6 +2075,11 @@ def check_pq_cache(path, ca, nginx_args, proc):
         ),
         ("version", version2, "unsupported header version"),
         (
+            "empty",
+            pq_snapshot_rebuild(valid, directory_sha256=""),
+            "malformed header field",
+        ),
+        (
             "algorithm",
             pq_snapshot_rebuild(valid, algorithm="ML-DSA-44"),
             "unsupported algorithm",
@@ -2097,7 +2102,18 @@ def check_pq_cache(path, ca, nginx_args, proc):
             "leaf is not currently valid",
         ),
         ("off", version2, None),
+        # One listener, opposite policies: the SNI-selected server decides,
+        # not the listener's default server.
+        ("shared-off", valid, None),
+        ("shared-auto", valid, None),
     )
+    policies = {
+        "off": ("autocert on; autocert_pqc off;", None),
+        "shared-off": ("autocert on; autocert_pqc off;", "autocert on;"),
+        "shared-auto": ("autocert on;", "autocert on; autocert_pqc off;"),
+    }
+    listen = f"    server {{ listen unix:{path}/nginx.sock ssl;"
+    assert config.count(listen) == 1
     for label, data, reason in cases:
         if data is None:
             snapshot.unlink()
@@ -2109,12 +2125,16 @@ def check_pq_cache(path, ca, nginx_args, proc):
         log = path / f"cache-{label}.log"
         sock = path / f"cache-{label}.sock"
         conf = path / f"cache-{label}.conf"
-        policy = "autocert on; autocert_pqc off;" if label == "off" else "autocert on;"
+        policy, default = policies.get(label, ("autocert on;", None))
+        shared = config.replace("autocert on;", policy)
+        if default is not None:
+            shared = shared.replace(
+                listen, f'{listen}\n        server_name ""; {default}\n    }}\n{listen}'
+            )
         conf.write_text(
-            config.replace(str(path / "nginx.pid"), str(path / f"cache-{label}.pid"))
+            shared.replace(str(path / "nginx.pid"), str(path / f"cache-{label}.pid"))
             .replace(str(path / "nginx.sock"), str(sock))
-            .replace(str(path / "error.log"), str(log))
-            .replace("autocert on;", policy),
+            .replace(str(path / "error.log"), str(log)),
             encoding="ascii",
         )
         child = subprocess.Popen(
@@ -2140,12 +2160,12 @@ def check_pq_cache(path, ca, nginx_args, proc):
         finally:
             stop_nginx(child)
         text = log.read_text()
-        if label == "off":
+        if label in ("off", "shared-off"):
             assert reading not in text, f"{label}: PQ snapshot read under policy off"
             assert ignored not in text and "PQ standalone snapshot" not in text
         else:
             assert text.count(reading) == 1, f"{label}: PQ snapshot read count"
-        if label == "valid":
+        if label in ("valid", "shared-auto"):
             assert loaded in text, f"{label}: PQ snapshot not loaded"
         else:
             assert "loaded PQ standalone snapshot" not in text, f"{label}: adopted"
@@ -2160,7 +2180,7 @@ def check_pq_cache(path, ca, nginx_args, proc):
         print(f"PASS pq-cache {label}: classical leaf served")
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
     assert not ca.failures, ca.failures
-    print("PASS pq-cache: cold PQ snapshot load, rejects and policy off")
+    print("PASS pq-cache: cold PQ snapshot load, rejects and per-SNI policy")
 
 
 def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, prior):
