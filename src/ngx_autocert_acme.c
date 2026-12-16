@@ -276,7 +276,12 @@ ngx_autocert_acme_uri_equal(ngx_str_t *a, ngx_str_t *b)
 }
 
 
-static ngx_uint_t
+/*
+ * NGX_OK when the URLs match, NGX_DECLINED when two parsed URLs differ, and
+ * NGX_ERROR when either URL cannot be parsed or a host copy cannot be
+ * allocated: the URLs may still name the same resource.
+ */
+static ngx_int_t
 ngx_autocert_acme_compare_url(ngx_pool_t *pool, ngx_str_t *a, ngx_str_t *b,
     ngx_uint_t resource)
 {
@@ -294,24 +299,28 @@ ngx_autocert_acme_compare_url(ngx_pool_t *pool, ngx_str_t *a, ngx_str_t *b,
     if (ngx_autocert_acme_parse_url(&pa) != NGX_OK
         || ngx_autocert_acme_parse_url(&pb) != NGX_OK)
     {
-        return 0;
+        return NGX_ERROR;
     }
 
     if (pa.port != pb.port || pa.host_is_ipv6 != pb.host_is_ipv6
         || pa.host.len != pb.host.len
         || ngx_strncasecmp(pa.host.data, pb.host.data, pa.host.len) != 0)
     {
-        return 0;
+        return NGX_DECLINED;
     }
 
-    return !resource || ngx_autocert_acme_uri_equal(&pa.uri, &pb.uri);
+    if (resource && !ngx_autocert_acme_uri_equal(&pa.uri, &pb.uri)) {
+        return NGX_DECLINED;
+    }
+
+    return NGX_OK;
 }
 
 
 ngx_uint_t
 ngx_autocert_acme_same_origin(ngx_pool_t *pool, ngx_str_t *a, ngx_str_t *b)
 {
-    return ngx_autocert_acme_compare_url(pool, a, b, 0);
+    return ngx_autocert_acme_compare_url(pool, a, b, 0) == NGX_OK;
 }
 
 
@@ -323,6 +332,18 @@ ngx_autocert_acme_same_origin(ngx_pool_t *pool, ngx_str_t *a, ngx_str_t *b)
  */
 ngx_uint_t
 ngx_autocert_acme_same_resource(ngx_pool_t *pool, ngx_str_t *a, ngx_str_t *b)
+{
+    return ngx_autocert_acme_compare_url(pool, a, b, 1) == NGX_OK;
+}
+
+
+/*
+ * The same_resource comparison in three states, for a caller that may act
+ * only on proof that the URLs differ.
+ */
+ngx_int_t
+ngx_autocert_acme_compare_resource(ngx_pool_t *pool, ngx_str_t *a,
+    ngx_str_t *b)
 {
     return ngx_autocert_acme_compare_url(pool, a, b, 1);
 }

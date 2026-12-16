@@ -1429,22 +1429,27 @@ ngx_autocert_account_location(ngx_autocert_acme_request_t *req,
 
 /*
  * Whether ngx_autocert_acme_same_resource() can show that a CA-supplied URL
- * names another resource: every '%' starts an escape, and there is no
- * fragment or dot segment ("." or "..", in any escaped spelling). Such
- * URLs may spell the same resource differently (RFC 3986 3.5, 6.2.2.3), so
- * they prove nothing. The rules match the order.c alternate-link guard.
- * Callers check both operands: the stored account URL came from the CA too.
+ * names another resource: every byte is a URI character (RFC 3986 2.2-2.3,
+ * '[' and ']' only in the authority), every '%' starts an escape, and there
+ * is no fragment or dot segment ("." or "..", in any escaped spelling).
+ * Other URLs are not valid URIs or may spell the same resource differently
+ * (RFC 3986 3.5, 6.2.2.3), so they prove nothing. The escape, fragment and
+ * dot segment rules match the order.c alternate-link guard. Callers check
+ * both operands: the stored account URL came from the CA too.
  */
 static ngx_uint_t
 ngx_autocert_account_url_comparable(ngx_str_t *url)
 {
-    u_char      *p, *last;
+    u_char      *p, *last, *path;
     ngx_uint_t   dots, other;
 
     last = url->data + url->len;
 
     for (p = url->data; p < last; p++) {
-        if (*p == '#'
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')
+              || (*p >= '0' && *p <= '9')
+              || (*p != '\0' && ngx_strchr("-._~:/?[]@!$&'()*+,;=%", *p)
+                                 != NULL))
             || (*p == '%'
                 && (last - p < 3 || ngx_hextoi(p + 1, 2) == NGX_ERROR)))
         {
@@ -1453,12 +1458,20 @@ ngx_autocert_account_url_comparable(ngx_str_t *url)
     }
 
     /* The caller checked the origin, so the URL starts with "https://". */
-    for (p = url->data + sizeof("https://") - 1;
-         p < last && *p != '/' && *p != '?';
-         p++)
+    for (path = url->data + sizeof("https://") - 1;
+         path < last && *path != '/' && *path != '?';
+         path++)
     {
         /* void */
     }
+
+    for (p = path; p < last; p++) {
+        if (*p == '[' || *p == ']') {
+            return 0;
+        }
+    }
+
+    p = path;
 
     while (p < last && *p == '/') {
         dots = 0;
@@ -2456,6 +2469,7 @@ static EVP_PKEY                *ngx_autocert_rollover_key;
 /* Test builds only: AUTOCERT_TEST_ROLLOVER selects a rollover fault. "jwk"
  * fails the inner JWS key conversion. "post" refuses the keygen task post.
  * "next-stat" fails the pending-name lookup after a failed save.
+ * "compare" makes the 409 Location comparison fail as if out of memory.
  * "gate:<file>" creates <file>.started and holds the keygen thread until
  * <file> exists (at most 20 s), so the suite can retire the account
  * mid-keygen. The event loop copies the value only while no task is active;
@@ -2709,11 +2723,17 @@ ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
              * like a 200 one, and the probes decide. */
             promote = loc->len == acct->kid.len
                       && ngx_memcmp(loc->data, acct->kid.data, loc->len) == 0;
+            /* Only a comparison that shows two different URLs rejects.
+             * A failed one, such as an allocation failure, proves
+             * nothing. */
             reject = !promote && req->status == 409
                      && ngx_autocert_account_url_comparable(loc)
                      && ngx_autocert_account_url_comparable(&acct->kid)
-                     && !ngx_autocert_acme_same_resource(req->pool, loc,
-                                                         &acct->kid);
+                     && (NGX_AUTOCERT_TEST_ROLLOVER_FAULT("compare")
+                         ? NGX_ERROR
+                         : ngx_autocert_acme_compare_resource(req->pool, loc,
+                                                              &acct->kid))
+                        == NGX_DECLINED;
             if (reject) {
                 ngx_log_error(NGX_LOG_ERR, acct->log, 0,
                               "autocert: keyChange conflict names another "

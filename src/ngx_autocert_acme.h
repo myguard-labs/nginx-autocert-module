@@ -216,6 +216,15 @@ ngx_uint_t ngx_autocert_acme_same_resource(ngx_pool_t *pool, ngx_str_t *a,
     ngx_str_t *b);
 
 /*
+ * Compare two URLs like ngx_autocert_acme_same_resource(): NGX_OK when they
+ * name the same resource, NGX_DECLINED when both parse and differ, and
+ * NGX_ERROR when either does not parse or an allocation fails, which proves
+ * nothing.
+ */
+ngx_int_t ngx_autocert_acme_compare_resource(ngx_pool_t *pool, ngx_str_t *a,
+    ngx_str_t *b);
+
+/*
  * Cancel the single in-flight request (if any) WITHOUT calling its handler:
  * detach its pending resolver/socket event so it can't fire on memory the
  * caller is about to free. For the `master_process off` reload teardown. No-op

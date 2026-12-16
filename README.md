@@ -351,10 +351,10 @@ rejection of the initial request leaves the classical account available.
 A rejection is definitive when it is a 4xx response whose problem document
 has one non-empty string `type`, or a 409 whose `Location` is one safe,
 same-origin URL of another account, when both it and the account URL are
-well-formed: valid percent escapes, no dot segment and no fragment. 408,
-other 409 responses, badNonce problems (a 400 one is retried once
-first), 5xx, transport failures and 4xx responses
-without such a type are uncertain. A 409 whose `Location` is exactly the
+well-formed: only URI characters, valid percent escapes, no dot segment and
+no fragment. 408, other 409 responses, badNonce problems (a 400 one is
+retried once first), 5xx, transport failures and 4xx responses without such
+a type are uncertain. A 409 whose `Location` is exactly the
 account URL shows that the CA already bound the replacement key to the
 account, so the module promotes that key; another spelling of that URL stays
 uncertain. After an interrupted or uncertain change, orders wait until the
