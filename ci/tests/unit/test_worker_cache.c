@@ -31,7 +31,11 @@ static enum { CHAIN_OK, CHAIN_STAT_ERROR, CHAIN_SHORT, CHAIN_READ_ERROR }
     chain_fault;
 static int track_chain, chain_fd = -1;
 static unsigned chain_opens, chain_stats, chain_reads, chain_closes;
-static unsigned pq_opens;
+static unsigned pq_opens, pq_swaps;
+static int pq_fd = -1;
+/* When set, rename this file over pq_swap_to between the open and fstat of
+ * the next PQ snapshot: an atomic publish racing the reader. */
+static const char *pq_swap_from, *pq_swap_to;
 
 /* Observe only the ordinary fullchain fixture during focused reloads. */
 static int
@@ -45,6 +49,7 @@ cache_open_file_path(const char *path, int flags)
         && strcmp(path + len - (sizeof("/standalone") - 1), "/standalone") == 0)
     {
         pq_opens++;
+        pq_fd = fd;
     }
     if (track_chain && fd != -1) {
         const char *leaf_name = strrchr(path, '/');
@@ -66,6 +71,11 @@ cache_fstat(int fd, ngx_autocert_stat_t *st)
             errno = EIO;
             return -1;
         }
+    }
+    if (fd != -1 && fd == pq_fd && pq_swap_from != NULL) {
+        CHECK(rename(pq_swap_from, pq_swap_to) == 0);
+        pq_swap_from = NULL;
+        pq_swaps++;
     }
     return ngx_autocert_fstat(fd, st);
 }
@@ -96,6 +106,9 @@ cache_close(int fd)
         CHECK(rc == 0);
         chain_closes++;
         chain_fd = -1;
+    }
+    if (fd == pq_fd) {
+        pq_fd = -1;
     }
     return rc;
 }
@@ -483,12 +496,45 @@ check_pq_identifier(void)
 }
 
 /*
+ * A publisher renames a new snapshot over the opened one before the fstat:
+ * zero links is no fault, so no backoff, no read charge and the held
+ * generation stays; the next window adopts the new file. Expects the warm
+ * state check_pq_warm() leaves: mtime 1001 held, four opens, limit 4.
+ */
+static void
+check_pq_replaced(ngx_autocert_cert_t *cert)
+{
+    char next[512], path[512];
+    X509 *held = cert->pq.cert;
+
+    write_pq_snapshot("next", "config.example.com", "config.example.com");
+    set_pq_mtime("next", 1003);
+    snprintf(next, sizeof(next), "%s/.pqc/next/standalone", root);
+    snprintf(path, sizeof(path), "%s/.pqc/config.example.com/standalone", root);
+    pq_swap_from = next;
+    pq_swap_to = path;
+    pq_swaps = 0;
+    ngx_cached_time->sec += 1;
+    SSL_free(serve("config.example.com", 1));
+    CHECK(pq_swaps == 1 && pq_opens == 5 && pq_fd == -1);
+    CHECK(ngx_autocert_cache_loadcap.spent == 1);   /* classical batch only */
+    CHECK(cert->pq.cert == held && cert->pq.mtime == 1001);
+    CHECK(cert->pq_retry == 0 && cert->pq_backoff == 0);   /* not transient */
+    snprintf(next, sizeof(next), "%s/.pqc/next", root);
+    CHECK(rmdir(next) == 0);
+    ngx_cached_time->sec += 1;
+    SSL_free(serve("config.example.com", 1));
+    CHECK(pq_opens == 6 && cert->pq.cert != NULL && cert->pq.mtime == 1003);
+}
+
+/*
  * PQC-10b warm refresh of a name whose cold load was already paid: an
  * unchanged snapshot costs one open and no reload; a changed one is re-read
  * with one unit from the general pool only, so when the classical refresh took
  * the last general unit the read is deferred to the next window and the retry
- * reserve stays untouched; a policy-off server never opens the snapshot, even
- * for a name a PQ server loaded.
+ * reserve stays untouched; a snapshot replaced between the open and the fstat
+ * is looked at again in the next window without a backoff step; a policy-off
+ * server never opens the snapshot, even for a name a PQ server loaded.
  */
 static void
 check_pq_warm(void)
@@ -529,16 +575,18 @@ check_pq_warm(void)
     CHECK(ngx_autocert_cache_loadcap.spent == 2);
     CHECK(ngx_autocert_cache_loadcap.spent_res == 0);
     CHECK(pq_opens == 4 && cert->pq.mtime == 1001);
+    check_pq_replaced(cert);
     /* Policy off: no open, and the changed file is not loaded. */
     vhost.pq_load = 0;
-    set_pq_mtime("config.example.com", 1002);
+    set_pq_mtime("config.example.com", 1004);
     ngx_cached_time->sec += 1;
     SSL_free(serve("config.example.com", 1));
-    CHECK(pq_opens == 4 && cert->pq.mtime == 1001);
+    CHECK(pq_opens == 6 && cert->pq.mtime == 1003);
     ctx.load_limit = 0;
     remove_pq_snapshot("config.example.com");
     puts("PASS PQ warm refresh: one open when unchanged, general pool only, "
-         "never under policy off");
+         "replaced while opening retried without backoff, never under policy "
+         "off");
 }
 
 static void

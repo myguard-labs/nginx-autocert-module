@@ -2253,6 +2253,7 @@ def check_pq_hot(path, ca, nginx_args, proc):
     loaded = f'loaded PQ standalone snapshot for "{NAME}" ('
     ignored = f'ignoring PQ standalone snapshot for "{NAME}": '
     unchanged = f'PQ snapshot for "{NAME}" unchanged'
+    replaced = f'PQ snapshot for "{NAME}" replaced while opening'
     dropped = f'dropped PQ standalone snapshot for "{NAME}": file removed'
     purged = f'purged expired PQ standalone snapshot for "{NAME}"'
     retired = " exited with code 0"
@@ -2406,14 +2407,19 @@ def check_pq_hot(path, ca, nginx_args, proc):
         race += handshake()
         seg = handshake()
         adopted = sizes(race)
-        assert ignored not in race + seg, f"race: {events(race + seg)[-6:]}"
+        # A rename between the open and the fstat leaves the opened snapshot
+        # with no link: retried next window, never a warning. Any warning
+        # here (a content reject, a torn read) fails the race.
+        rejects = [e for e in events(race + seg) if ignored in e]
+        assert not rejects, f"race: {rejects[:3]}"
         assert len(adopted) >= 2, f"race: {adopted}"
         assert set(adopted) <= {len(valid), len(fresh)}, f"race: torn {adopted}"
         assert adopted[-1] == published[-1], f"race: {adopted[-3:]} {published[-1]}"
         assert unchanged in seg and loaded not in seg, f"race: {events(seg)}"
         print(
             f"PASS pq-hot race: {len(adopted)} adoptions over {len(published)} "
-            "atomic publishes, none torn"
+            f"atomic publishes, none torn, {race.count(replaced)} replaced "
+            "while opening"
         )
     finally:
         stop_nginx(child)

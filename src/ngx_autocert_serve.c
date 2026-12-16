@@ -2557,10 +2557,11 @@ ngx_autocert_cache_pq_path(u_char *path, ngx_str_t *store,
 /*
  * Open <store>/.pqc/<segment>/standalone and compare the pinned file with the
  * last one given a verdict, by the mtime/size/uniq triple the classical slots
- * use. Returns NGX_OK when there is nothing to report (adopted, unchanged or
- * absent), NGX_DECLINED for a final reject and NGX_AGAIN for a transient
- * failure, both with *reason set, and NGX_BUSY when the load budget denied a
- * warm read. An unchanged file costs one open and fstat.
+ * use. Returns NGX_OK when there is nothing to report (adopted, unchanged,
+ * absent or replaced while opening), NGX_DECLINED for a final reject and
+ * NGX_AGAIN for a transient failure, both with *reason set, and NGX_BUSY when
+ * the load budget denied a warm read. An unchanged file costs one open and
+ * fstat.
  */
 static ngx_int_t
 ngx_autocert_cache_pq_load(ngx_autocert_cert_t *c, ngx_str_t *store,
@@ -2598,9 +2599,25 @@ ngx_autocert_cache_pq_load(ngx_autocert_cert_t *c, ngx_str_t *store,
     }
 
     /* Owner, mode and link count can change without the triple changing,
-     * so a policy reject is retried like an I/O failure. */
-    *reason = ngx_autocert_fstat(fd, &st) == -1
-              ? "fstat failed" : ngx_autocert_pq_stat_check(&st);
+     * so a policy reject is retried like an I/O failure. No link at all
+     * means a publisher renamed a new snapshot over the opened one (or
+     * removed it) since the open: an atomic publish, not a fault, so it is
+     * neither a warning nor a backoff step. The next refresh window opens
+     * whatever the path names then. */
+    if (ngx_autocert_fstat(fd, &st) == -1) {
+        *reason = "fstat failed";
+
+    } else if (st.st_nlink == 0) {
+        ngx_autocert_close(fd);
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
+                       "autocert: PQ snapshot for \"%V\" replaced while "
+                       "opening", store);
+        return NGX_OK;
+
+    } else {
+        *reason = ngx_autocert_pq_stat_check(&st);
+    }
+
     if (*reason != NULL) {
         ngx_autocert_close(fd);
         return NGX_AGAIN;
@@ -2692,7 +2709,9 @@ ngx_autocert_cache_admit(ngx_autocert_cert_t *c,
  * only an actual read. A generation past not_after is purged without I/O. A
  * final reject is not re-read until the file changes. A transient failure
  * keeps the last good generation and is retried after 1, 2, 4 ... 64 seconds,
- * so a persistently unreadable file is never re-read on every refresh.
+ * so a persistently unreadable file is never re-read on every refresh. A
+ * snapshot replaced between open and fstat is no failure: the next window
+ * opens the new one.
  */
 static void
 ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
