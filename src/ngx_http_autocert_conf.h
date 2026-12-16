@@ -177,6 +177,7 @@ typedef struct {
     ngx_uint_t              pqc_modes; /* bitwise union of AUTO and OFF */
     ngx_autocert_pqc_status_e pqc_acme;
     ngx_str_t               pqc_profile; /* qualified ML-DSA-65 order profile */
+    ngx_flag_t              pqc_account_rollover;
     ngx_str_t               pqc_mtc_ca;  /* MTC CA anchor file, "" = none */
     ngx_str_t               pqc_mtc_landmarks;
     ngx_str_t               pqc_mtc_subtrees;
@@ -234,6 +235,7 @@ typedef struct {
     ngx_str_t    profile;
     ngx_str_t    pqc_directory;
     ngx_str_t    pqc_profile;
+    ngx_flag_t   pqc_account_rollover;
     /* autocert_pqc_mtc_ca: PEM MTC CA anchors that verify the MTC proof of
      * a PQ certificate. "" = none (fail closed on a verifying backend). */
     ngx_str_t    pqc_mtc_ca;

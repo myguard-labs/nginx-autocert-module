@@ -128,6 +128,8 @@ typedef struct {
     ngx_pool_t                  *account_pool;
     ngx_uint_t                   account_live;  /* registration succeeded */
     ngx_uint_t                   account_declined; /* until worker exit */
+    ngx_uint_t                   account_pqc;   /* actual live signing key */
+    ngx_uint_t                   rollover_attempted;
     /* Dual-cert: one backoff slot per (name, keytype). Flat array sized
      * names*backoff_nkt; slot index = name_i*backoff_nkt + kt_i. */
     ngx_autocert_backoff_t      *backoff;
@@ -707,6 +709,10 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
         /* P-384 for a missing account key, independent of certificate keys.
          * An existing key determines its own JWS algorithm. */
         acct->key_type = NGX_HTTP_AUTOCERT_KEY_P384;
+        /* Every bootstrap may replay a durable pending key. A new key is
+         * made at most once per process for this CA. */
+        acct->rollover = state->entry->pqc_account_rollover;
+        acct->rollover_new = !state->rollover_attempted;
         /* Per-CA contact: this CA group's own email, or the legacy
          * first-overall email if the group set none. */
         acct->email = state->entry->email.len ? state->entry->email : acf.email;
@@ -812,6 +818,8 @@ ngx_autocert_account_done(ngx_autocert_account_t *acct, ngx_int_t rc)
     /* Recover this CA's index to resume the chain at the next one. */
     next = (ngx_uint_t) (state - ngx_autocert_ca_states) + 1;
 
+    state->rollover_attempted |= acct->rollover_attempted;
+
     if (rc != NGX_OK) {
         state->account_declined = (rc == NGX_DECLINED);
         ngx_log_error(NGX_LOG_ERR, acct->log, 0,
@@ -828,9 +836,11 @@ ngx_autocert_account_done(ngx_autocert_account_t *acct, ngx_int_t rc)
         return;
     }
 
+    state->account_pqc = EVP_PKEY_is_a(acct->key, "ML-DSA-65");
     state->account_live = 1;
-    ngx_log_debug1(NGX_LOG_DEBUG_CORE, acct->log, 0,
-                   "autocert: ACME account ready, kid \"%V\"", &acct->kid);
+    ngx_log_debug2(NGX_LOG_DEBUG_CORE, acct->log, 0,
+                   "autocert: ACME account ready, kid \"%V\", PQ %ui",
+                   &acct->kid, state->account_pqc);
 
     /* Account kept alive; resume the bootstrap chain at the next CA (the last
      * CA arms the renewal scheduler in bootstrap_ca). */
