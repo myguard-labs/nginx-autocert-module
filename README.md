@@ -276,6 +276,24 @@ set an instance-wide default in `http{}` that each `server{}` may override.
   email → emerg (one CA URL = one trust bundle, one EAB, one account).
 - One `server_name` claimed by two vhosts pinned to different CAs → emerg
   (one name = one cert from one CA).
+- A `server_name` that is neither an IP address nor a valid hostname
+  (`exa..mple.com`, `_foo`) → emerg, except the catch-all placeholders below.
+- `autocert on` inside a `server{}` whose `server_name` holds only `_` and `""`
+  placeholders, at least one `_`, and that declares no `autocert_wildcard` →
+  emerg (nothing to issue). With only `""`, or no `server_name`, it loads with
+  the notice below.
+
+**Catch-all servers (`server_name _` or `""`):**
+
+With `autocert on` in `http{}`, a server named `_` or `""`, or with no
+`server_name`, still loads. Autocert requests no certificate for the
+placeholder and logs one notice per such server, naming its listen addresses.
+Other names on the same server are issued as usual. The server stays enabled
+for runtime-issued certificates. Catch-all matching comes from
+`listen ... default_server`, not from `_`, so you can add the listen IP address
+to `server_name` and it stays the catch-all. Autocert then issues an
+[IP-address certificate](#ip-address-certificates) for direct-IP clients
+without SNI.
 
 **PQC policy in this draft:**
 
