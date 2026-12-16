@@ -37,23 +37,55 @@ static int track_chain, chain_fd = -1;
 static unsigned chain_opens, chain_stats, chain_reads, chain_closes;
 static unsigned pq_opens, pq_swaps, pq_reads;
 static int pq_fd = -1;
+/* PQC-10c: opens of, and reads from, each snapshot variant path (index 0
+ * standalone, 1-2 alternate-<n>, 3 any other path under .pqc). */
+#define PQ_PATHS  4
+static unsigned pq_vopens[PQ_PATHS], pq_vreads[PQ_PATHS];
+static unsigned pq_fd_path, pq_fd_read;
+/* PQ snapshot fds opened and not yet closed, whatever their variant. */
+static unsigned pq_live;
+static unsigned char pq_live_fd[1024];
 /* When set, rename this file over pq_swap_to between the open and fstat of
  * the next PQ snapshot: an atomic publish racing the reader. */
 static const char *pq_swap_from, *pq_swap_to;
+
+/* The variant index of a PQ snapshot path, PQ_PATHS - 1 for any other. */
+static unsigned
+pq_path_index(const char *path)
+{
+    static const char *const names[] = { "/standalone", "/alternate-1",
+                                         "/alternate-2" };
+    size_t len = strlen(path), n;
+    unsigned v;
+
+    for (v = 0; v < PQ_PATHS - 1; v++) {
+        n = strlen(names[v]);
+        if (len >= n && strcmp(path + len - n, names[v]) == 0) {
+            return v;
+        }
+    }
+    return PQ_PATHS - 1;
+}
 
 /* Observe only the ordinary fullchain fixture during focused reloads. */
 static int
 cache_open_file_path(const char *path, int flags)
 {
     int fd = ngx_autocert_open_file_path(path, flags);
-    size_t len = strlen(path);
 
-    /* Every PQ snapshot open attempt, found or not. */
-    if (len >= sizeof("/standalone") - 1
-        && strcmp(path + len - (sizeof("/standalone") - 1), "/standalone") == 0)
-    {
-        pq_opens++;
+    /* Every PQ snapshot open attempt, found or not; pq_opens counts the
+     * standalone variant only. */
+    if (strstr(path, "/.pqc/") != NULL) {
+        pq_fd_path = pq_path_index(path);
+        pq_vopens[pq_fd_path]++;
+        pq_opens += pq_fd_path == 0;
         pq_fd = fd;
+        pq_fd_read = 0;
+        if (fd != -1) {
+            CHECK(fd < (int) sizeof(pq_live_fd) && !pq_live_fd[fd]);
+            pq_live_fd[fd] = 1;
+            pq_live++;
+        }
     }
     if (track_chain && fd != -1) {
         const char *leaf_name = strrchr(path, '/');
@@ -89,6 +121,8 @@ cache_read(int fd, void *buf, size_t size)
 {
     if (fd != -1 && fd == pq_fd) {
         pq_reads++;
+        pq_vreads[pq_fd_path] += !pq_fd_read;   /* files read, not calls */
+        pq_fd_read = 1;
     }
     if (fd == chain_fd) {
         chain_reads++;
@@ -116,6 +150,10 @@ cache_close(int fd)
     }
     if (fd == pq_fd) {
         pq_fd = -1;
+    }
+    if (fd >= 0 && fd < (int) sizeof(pq_live_fd) && pq_live_fd[fd]) {
+        pq_live_fd[fd] = 0;
+        pq_live--;
     }
     return rc;
 }
@@ -326,9 +364,14 @@ check_chain_replacement(ngx_autocert_cert_t *cert)
     puts("PASS fullchain replacement, stat/pool/short-read/EIO, close and cache retention");
 }
 
-/* A version 1 PQ snapshot whose self-signed ML-DSA-65 leaf carries `san`. */
+/*
+ * A version 1 PQ snapshot file .pqc/<segment>/<file> whose header names
+ * `variant` and whose self-signed ML-DSA-65 leaf carries `san` (a SAN list
+ * after its first "DNS:"); it expires at `not_after`, or in a day when 0.
+ */
 static void
-write_pq_snapshot(const char *segment, const char *identifier, const char *san)
+write_pq_file(const char *segment, const char *file_name, const char *variant,
+    const char *identifier, const char *san, time_t not_after)
 {
     static const char *const fields[] = { "profile", "challenge",
         "authorization", "directory_sha256", "order_sha256",
@@ -338,7 +381,7 @@ write_pq_snapshot(const char *segment, const char *identifier, const char *san)
     X509 *cert = X509_new();
     X509_EXTENSION *ext;
     BIO *chain = BIO_new(BIO_s_mem()), *pem = BIO_new(BIO_s_mem());
-    char *chain_data, *key_data, path[512], names[300];
+    char *chain_data, *key_data, path[512], stage[520], names[300];
     long chain_len, key_len;
     unsigned i;
     FILE *file;
@@ -347,7 +390,9 @@ write_pq_snapshot(const char *segment, const char *identifier, const char *san)
     CHECK(X509_set_version(cert, 2) == 1);
     CHECK(ASN1_INTEGER_set(X509_get_serialNumber(cert), 9) == 1);
     CHECK(X509_gmtime_adj(X509_getm_notBefore(cert), -60) != NULL);
-    CHECK(X509_gmtime_adj(X509_getm_notAfter(cert), 86400) != NULL);
+    CHECK(not_after != 0
+          ? ASN1_TIME_set(X509_getm_notAfter(cert), not_after) != NULL
+          : X509_gmtime_adj(X509_getm_notAfter(cert), 86400) != NULL);
     CHECK(X509_set_pubkey(cert, key) == 1);
     CHECK(X509_set_issuer_name(cert, X509_get_subject_name(cert)) == 1);
     snprintf(names, sizeof(names), "DNS:%s", san);
@@ -363,12 +408,14 @@ write_pq_snapshot(const char *segment, const char *identifier, const char *san)
     snprintf(path, sizeof(path), "%s/.pqc", root);
     CHECK(mkdir(path, 0700) == 0 || errno == EEXIST);
     snprintf(path, sizeof(path), "%s/.pqc/%s", root, segment);
-    CHECK(mkdir(path, 0700) == 0);
-    snprintf(path, sizeof(path), "%s/.pqc/%s/standalone", root, segment);
-    file = fopen(path, "w");
+    CHECK(mkdir(path, 0700) == 0 || errno == EEXIST);
+    /* Published like the order writer: a new inode renamed into place. */
+    snprintf(path, sizeof(path), "%s/.pqc/%s/%s", root, segment, file_name);
+    snprintf(stage, sizeof(stage), "%s.new", path);
+    file = fopen(stage, "w");
     CHECK(file != NULL && fchmod(fileno(file), 0600) == 0);
-    fprintf(file, "autocert-pq 1\nvariant=standalone\nalgorithm=ML-DSA-65\n"
-            "identifier=%s\n", identifier);
+    fprintf(file, "autocert-pq 1\nvariant=%s\nalgorithm=ML-DSA-65\n"
+            "identifier=%s\n", variant, identifier);
     for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
         fprintf(file, "%s=x\n", fields[i]);
     }
@@ -376,10 +423,17 @@ write_pq_snapshot(const char *segment, const char *identifier, const char *san)
     CHECK(fwrite(chain_data, 1, chain_len, file) == (size_t) chain_len);
     CHECK(fwrite(key_data, 1, key_len, file) == (size_t) key_len);
     CHECK(fclose(file) == 0);
+    CHECK(rename(stage, path) == 0);
     BIO_free(chain);
     BIO_free(pem);
     X509_free(cert);
     EVP_PKEY_free(key);
+}
+
+static void
+write_pq_snapshot(const char *segment, const char *identifier, const char *san)
+{
+    write_pq_file(segment, "standalone", "standalone", identifier, san, 0);
 }
 
 /* Give the snapshot a distinct mtime, so its file triple changes. */
@@ -489,13 +543,13 @@ check_pq_identifier(void)
     ngx_cached_time->sec += 1;
     SSL_free(serve("a_b.wild.example.com", 1));
     cert = lookup("_wildcard_.wild.example.com");
-    CHECK(cert != NULL && cert->pq_checked && cert->pq.cert != NULL);
-    CHECK(ngx_autocert_cache_pq_bytes == cert->pq.size && cert->pq.size > 0);
+    CHECK(cert != NULL && cert->pq_checked && cert->pq[0].slot.cert != NULL);
+    CHECK(ngx_autocert_cache_pq_bytes == cert->pq[0].slot.size && cert->pq[0].slot.size > 0);
     SSL_free(serve("config.example.com", 1));
     cert = lookup("config.example.com");
-    CHECK(cert != NULL && cert->pq_checked && cert->pq.cert == NULL);
+    CHECK(cert != NULL && cert->pq_checked && cert->pq[0].slot.cert == NULL);
     CHECK(ngx_autocert_cache_pq_bytes
-          == lookup("_wildcard_.wild.example.com")->pq.size);
+          == lookup("_wildcard_.wild.example.com")->pq[0].slot.size);
     vhost.pq_load = 0;
     remove_pq_snapshot("_wildcard_.wild.example.com");
     remove_pq_snapshot("config.example.com");
@@ -512,7 +566,7 @@ static void
 check_pq_replaced(ngx_autocert_cert_t *cert)
 {
     char next[512], path[512];
-    X509 *held = cert->pq.cert;
+    X509 *held = cert->pq[0].slot.cert;
 
     write_pq_snapshot("next", "config.example.com", "config.example.com");
     set_pq_mtime("next", 1003);
@@ -523,15 +577,15 @@ check_pq_replaced(ngx_autocert_cert_t *cert)
     pq_swaps = 0;
     ngx_cached_time->sec += 1;
     SSL_free(serve("config.example.com", 1));
-    CHECK(pq_swaps == 1 && pq_opens == 5 && pq_fd == -1);
+    CHECK(pq_swaps == 1 && pq_opens == 5 && pq_fd == -1 && pq_live == 0);
     CHECK(ngx_autocert_cache_loadcap.spent == 1);   /* classical batch only */
-    CHECK(cert->pq.cert == held && cert->pq.mtime == 1001);
-    CHECK(cert->pq_retry == 0 && cert->pq_backoff == 0);   /* not transient */
+    CHECK(cert->pq[0].slot.cert == held && cert->pq[0].slot.mtime == 1001);
+    CHECK(cert->pq[0].retry == 0 && cert->pq[0].backoff == 0);   /* not transient */
     snprintf(next, sizeof(next), "%s/.pqc/next", root);
     CHECK(rmdir(next) == 0);
     ngx_cached_time->sec += 1;
     SSL_free(serve("config.example.com", 1));
-    CHECK(pq_opens == 6 && cert->pq.cert != NULL && cert->pq.mtime == 1003);
+    CHECK(pq_opens == 6 && cert->pq[0].slot.cert != NULL && cert->pq[0].slot.mtime == 1003);
 }
 
 /*
@@ -552,7 +606,7 @@ check_pq_warm(void)
     if (!pq_supported("PQ warm refresh")) {
         return;
     }
-    CHECK(cert != NULL && cert->pq_checked && cert->pq.cert == NULL);
+    CHECK(cert != NULL && cert->pq_checked && cert->pq[0].slot.cert == NULL);
     write_pq_snapshot("config.example.com", "config.example.com",
                       "config.example.com");
     set_pq_mtime("config.example.com", 1000);
@@ -560,11 +614,11 @@ check_pq_warm(void)
     pq_opens = 0;
     ngx_cached_time->sec += 1;
     SSL_free(serve("config.example.com", 1));
-    CHECK(pq_opens == 1 && cert->pq.cert != NULL && cert->pq.mtime == 1000);
-    held = cert->pq.cert;
+    CHECK(pq_opens == 1 && cert->pq[0].slot.cert != NULL && cert->pq[0].slot.mtime == 1000);
+    held = cert->pq[0].slot.cert;
     ngx_cached_time->sec += 1;                      /* unchanged */
     SSL_free(serve("config.example.com", 1));
-    CHECK(pq_opens == 2 && cert->pq.cert == held && cert->pq.mtime == 1000);
+    CHECK(pq_opens == 2 && cert->pq[0].slot.cert == held && cert->pq[0].slot.mtime == 1000);
     /* limit 4, one slot: reserve 1, general 3; two other loads this second
      * leave the classical batch the last general unit. */
     ctx.load_limit = 4;
@@ -575,20 +629,20 @@ check_pq_warm(void)
     SSL_free(serve("config.example.com", 1));
     CHECK(ngx_autocert_cache_loadcap.spent == 3);
     CHECK(ngx_autocert_cache_loadcap.spent_res == 0);
-    CHECK(pq_opens == 3 && cert->pq.cert == held && cert->pq.mtime == 1000);
-    CHECK(cert->pq_retry == 0 && cert->pq_backoff == 0);   /* not transient */
+    CHECK(pq_opens == 3 && cert->pq[0].slot.cert == held && cert->pq[0].slot.mtime == 1000);
+    CHECK(cert->pq[0].retry == 0 && cert->pq[0].backoff == 0);   /* not transient */
     ngx_cached_time->sec += 1;                      /* room: read, no reserve */
     SSL_free(serve("config.example.com", 1));
     CHECK(ngx_autocert_cache_loadcap.spent == 2);
     CHECK(ngx_autocert_cache_loadcap.spent_res == 0);
-    CHECK(pq_opens == 4 && cert->pq.mtime == 1001);
+    CHECK(pq_opens == 4 && cert->pq[0].slot.mtime == 1001);
     check_pq_replaced(cert);
     /* Policy off: no open, and the changed file is not loaded. */
     vhost.pq_load = 0;
     set_pq_mtime("config.example.com", 1004);
     ngx_cached_time->sec += 1;
     SSL_free(serve("config.example.com", 1));
-    CHECK(pq_opens == 6 && cert->pq.mtime == 1003);
+    CHECK(pq_opens == 6 && cert->pq[0].slot.mtime == 1003);
     ctx.load_limit = 0;
     remove_pq_snapshot("config.example.com");
     puts("PASS PQ warm refresh: one open when unchanged, general pool only, "
@@ -607,15 +661,22 @@ issue(const char *host)
 }
 
 static void
-gc(void)
+gc_n(ngx_int_t removed)
 {
     ngx_pool_t *pool = ngx_create_pool(4096, &log_object);
     ngx_array_t out;
     CHECK(pool != NULL);
     ngx_cached_time->sec += 11;
     CHECK(ngx_array_init(&out, pool, 1, sizeof(ngx_str_t)) == NGX_OK);
-    CHECK(ngx_autocert_requests_gc(ctx.requests_zone, 10, pool, &out) == 1);
+    CHECK(ngx_autocert_requests_gc(ctx.requests_zone, 10, pool, &out)
+          == removed);
     ngx_destroy_pool(pool);
+}
+
+static void
+gc(void)
+{
+    gc_n(1);
 }
 
 #define PQCAP "pqcap.example.com"
@@ -641,7 +702,7 @@ pq_window(const char *step, ngx_autocert_cert_t *cert, unsigned chain,
     CHECK(ngx_autocert_cache_loadcap.spent == spent);
     CHECK(ngx_autocert_cache_loadcap.spent_res == 0);
     CHECK(cert->checked == ngx_time() && cert->deferred == 0);
-    CHECK(cert->pq.mtime == mtime);
+    CHECK(cert->pq[0].slot.mtime == mtime);
     CHECK(cert->pq_owed == owed);
     check_step = NULL;
 }
@@ -727,7 +788,7 @@ check_pq_loadcap(void)
     CHECK(ngx_autocert_cache_loadcap.spent == 1);
     check_step = NULL;
     pq_window("cold PQ only", cert, 0, 1, 1, 2000, 0);
-    CHECK(cert->pq_checked && cert->pq.cert != NULL);
+    CHECK(cert->pq_checked && cert->pq[0].slot.cert != NULL);
     pq_window("classical, unchanged", cert, 1, 0, 1, 2000, 0);
     pq_alternate(cert, 2000, 2001);
     ctx.load_limit = 3;                 /* two slots: reserve 1, general 2 */
@@ -751,6 +812,581 @@ check_pq_loadcap(void)
     gc();
     puts("PASS PQ load budget: owed reads never spend the reserve, PQ-only "
          "window at limit = key types + reserve");
+}
+
+/*
+ * PQC-10c fixtures. The variant file names a publisher writes, spelled here
+ * independently of the module's table so a typo there is caught.
+ */
+static const char *const pq_files[] = { "standalone", "alternate-1",
+                                        "alternate-2" };
+typedef char pq_files_match_variants[
+    (sizeof(pq_files) / sizeof(pq_files[0]) == NGX_AUTOCERT_PQ_NVARIANTS
+     && PQ_PATHS - 1 == NGX_AUTOCERT_PQ_NVARIANTS) ? 1 : -1];
+
+#define PQV "pqv.example.com"   /* cold, independence, D4, reload */
+#define PQM "pqm.example.com"   /* variant and identifier rejects */
+#define PQL "pql.example.com"   /* per-read charge, alternation, T7 */
+#define PQO "pqo.example.com"   /* per-worker byte cap */
+#define PQE "pqe.example.com"   /* LRU eviction with external references */
+
+static unsigned io_mark_opens[PQ_PATHS], io_mark_reads[PQ_PATHS];
+static off_t pq_offset;   /* stands in for other names' bytes (cap test) */
+
+/* Per-path deltas since io_mark() as decimal digits: thousands for any other
+ * .pqc path, then standalone, alternate-1, alternate-2. */
+static unsigned
+io_digits(const unsigned *now, const unsigned *mark)
+{
+    unsigned v, d = now[PQ_PATHS - 1] - mark[PQ_PATHS - 1];
+
+    for (v = 0; v < PQ_PATHS - 1; v++) {
+        CHECK(now[v] - mark[v] < 10);
+        d = d * 10 + (now[v] - mark[v]);
+    }
+    return d;
+}
+
+#define io_opens() io_digits(pq_vopens, io_mark_opens)
+#define io_reads() io_digits(pq_vreads, io_mark_reads)
+
+static void
+write_pq_variant(const char *host, unsigned v)
+{
+    write_pq_file(host, pq_files[v], pq_files[v], host, host, 0);
+}
+
+static void
+pq_stat(const char *segment, const char *file_name, struct stat *st)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.pqc/%s/%s", root, segment, file_name);
+    CHECK(stat(path, st) == 0);
+}
+
+static ino_t
+pq_ino(const char *segment, const char *file_name)
+{
+    struct stat st;
+    pq_stat(segment, file_name, &st);
+    return st.st_ino;
+}
+
+static void
+pq_chmod(const char *segment, const char *file_name, mode_t mode)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.pqc/%s/%s", root, segment, file_name);
+    CHECK(chmod(path, mode) == 0);
+}
+
+static void
+remove_pq_file(const char *segment, const char *file_name)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.pqc/%s/%s", root, segment, file_name);
+    CHECK(unlink(path) == 0);
+}
+
+/* Remove .pqc/<segment> and whichever variant files are still in it. */
+static void
+remove_pq_segment(const char *segment)
+{
+    char path[512];
+    unsigned v;
+
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        snprintf(path, sizeof(path), "%s/.pqc/%s/%s", root, segment,
+                 pq_files[v]);
+        CHECK(unlink(path) == 0 || errno == ENOENT);
+    }
+    snprintf(path, sizeof(path), "%s/.pqc/%s", root, segment);
+    CHECK(rmdir(path) == 0);
+}
+
+/* Bytes held by one cached name's PQ variants. */
+static off_t
+pq_entry_bytes(ngx_autocert_cert_t *c)
+{
+    off_t sum = 0;
+    unsigned v;
+
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        sum += c->pq[v].slot.cert != NULL ? c->pq[v].slot.size : 0;
+    }
+    return sum;
+}
+
+/* Bytes held by the PQ variants of every cached name. */
+static off_t
+pq_held(ngx_rbtree_node_t *node)
+{
+    if (ngx_autocert_cache_pool == NULL
+        || node == &ngx_autocert_cache_sentinel)
+    {
+        return 0;
+    }
+    return pq_held(node->left) + pq_held(node->right)
+           + pq_entry_bytes((ngx_autocert_cert_t *) node);
+}
+
+/* The tally is exactly what the cache holds, and never past the cap. */
+static void
+check_tally(void)
+{
+    CHECK(ngx_autocert_cache_pq_bytes
+          == pq_held(ngx_autocert_cache_rbtree.root) + pq_offset);
+    CHECK(ngx_autocert_cache_pq_bytes <= NGX_AUTOCERT_PQ_CACHE_BYTES_MAX);
+}
+
+/* One installed handshake for `host` in a new second, I/O marked before. */
+static ngx_autocert_cert_t *
+pq_step(const char *step, const char *host)
+{
+    check_step = step;
+    memcpy(io_mark_opens, pq_vopens, sizeof(pq_vopens));
+    memcpy(io_mark_reads, pq_vreads, sizeof(pq_vreads));
+    ngx_cached_time->sec += 1;
+    SSL_free(serve(host, 1));
+    CHECK(pq_live == 0);
+    return lookup(host);
+}
+
+/* A held variant is the file it was read from (distinct per variant). */
+static void
+check_pq_holds(ngx_autocert_cert_t *c, unsigned v, const char *host)
+{
+    CHECK(c->pq[v].slot.cert != NULL && c->pq[v].slot.key != NULL);
+    CHECK(c->pq[v].slot.uniq == pq_ino(host, pq_files[v]));
+}
+
+/*
+ * PQC-10c cold load: standalone and both alternates land in their own slots,
+ * each read once; a path past NGX_AUTOCERT_ORDER_ALT_MAX is never opened.
+ */
+static void
+check_pq_variant_cold(void)
+{
+    ngx_autocert_cert_t *c;
+    unsigned v;
+
+    issue(PQV);
+    write_leaf(PQV);
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        write_pq_variant(PQV, v);
+    }
+    write_pq_file(PQV, "alternate-3", "alternate-3", PQV, PQV, 0);
+    vhost.pq_load = 1;
+    c = pq_step("variants: cold load", PQV);
+    CHECK(c != NULL && c->pq_checked && !c->pq_owed);
+    CHECK(io_opens() == 111);
+    CHECK(io_reads() == 111);
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        check_pq_holds(c, v, PQV);
+        CHECK(c->pq[v].retry == 0 && c->pq[v].backoff == 0);
+    }
+    CHECK(X509_cmp(c->pq[0].slot.cert, c->pq[1].slot.cert) != 0);
+    CHECK(X509_cmp(c->pq[1].slot.cert, c->pq[2].slot.cert) != 0);
+    check_tally();
+    pq_step("variants: unchanged", PQV);
+    CHECK(io_opens() == 111);
+    CHECK(io_reads() == 0);
+    remove_pq_file(PQV, "alternate-3");
+    /* Each replacement is renamed over its still-linked predecessor, so it
+     * has a new inode even within the same second and at the same size. */
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        write_pq_variant(PQV, v);
+    }
+    pq_step("variants: republished", PQV);
+    CHECK(io_reads() == 111);
+    check_tally();
+    puts("PASS PQ variants: standalone and alternates load into their own "
+         "slots, alternate-3 never opened");
+}
+
+/*
+ * One variant's hot update, removal or expiry never changes another's. Under
+ * a policy-off server an expired generation is purged in memory with no PQ
+ * path build, open or stat, while a valid one stays held and charged (D4).
+ */
+static void
+check_pq_variant_independence(void)
+{
+    ngx_autocert_cert_t *c = lookup(PQV);
+    X509 *held0 = c->pq[0].slot.cert, *held1;
+    ino_t uniq1;
+
+    write_pq_variant(PQV, 1);
+    c = pq_step("independence: alternate-1 update", PQV);
+    CHECK(io_reads() == 10);
+    check_pq_holds(c, 1, PQV);
+    CHECK(c->pq[0].slot.cert == held0 && c->pq[2].slot.cert != NULL);
+    check_tally();
+    held1 = c->pq[1].slot.cert;
+    uniq1 = c->pq[1].slot.uniq;
+    remove_pq_file(PQV, "alternate-2");
+    c = pq_step("independence: alternate-2 removal", PQV);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    CHECK(c->pq[2].slot.cert == NULL && c->pq[0].slot.cert == held0);
+    CHECK(c->pq[1].slot.cert == held1 && c->pq[1].slot.uniq == uniq1);
+    check_tally();
+    write_pq_file(PQV, "standalone", "standalone", PQV, PQV, ngx_time() + 2);
+    c = pq_step("independence: short-lived standalone", PQV);
+    CHECK(io_reads() == 100);
+    check_pq_holds(c, 0, PQV);
+    ngx_cached_time->sec += 1;
+    c = pq_step("independence: standalone expired", PQV);
+    CHECK(io_opens() == 111 && io_reads() == 0);    /* purged, not re-read */
+    CHECK(c->pq[0].slot.cert == NULL && c->pq[1].slot.cert == held1);
+    check_tally();
+    write_pq_file(PQV, "standalone", "standalone", PQV, PQV, ngx_time() + 2);
+    c = pq_step("D4: short-lived standalone", PQV);
+    CHECK(io_reads() == 100 && c->pq[0].slot.cert != NULL);
+    vhost.pq_load = 0;
+    ngx_cached_time->sec += 1;
+    c = pq_step("D4: policy off, standalone expired", PQV);
+    CHECK(c->checked == ngx_time());                /* an admitted refresh */
+    CHECK(io_opens() == 0 && io_reads() == 0);
+    CHECK(c->pq[0].slot.cert == NULL && c->pq[1].slot.cert == held1);
+    check_tally();
+    vhost.pq_load = 1;
+    puts("PASS PQ variants: update, removal and expiry are per variant; "
+         "policy-off purge without PQ I/O keeps valid generations");
+}
+
+/*
+ * The header variant must equal the file name, and the identifier the store
+ * key: both are final rejects of that file only. Another name's snapshot
+ * dropped into this name's directory is never adopted.
+ */
+static void
+check_pq_variant_reject(void)
+{
+    ngx_autocert_cert_t *c, *a = lookup(PQV);
+    X509 *a0 = a->pq[0].slot.cert, *a1 = a->pq[1].slot.cert;
+    ino_t uniq2;
+
+    issue(PQM);
+    write_leaf(PQM);
+    write_pq_file(PQM, "standalone", "alternate-1", PQM, PQM, 0);
+    write_pq_file(PQM, "alternate-1", "standalone", PQM, PQM, 0);
+    write_pq_variant(PQM, 2);
+    c = pq_step("reject: variant mismatch", PQM);
+    CHECK(io_opens() == 111 && io_reads() == 111);
+    CHECK(c->pq[0].slot.cert == NULL && c->pq[1].slot.cert == NULL);
+    CHECK(c->pq[0].seen_uniq == pq_ino(PQM, "standalone"));
+    CHECK(c->pq[1].seen_uniq == pq_ino(PQM, "alternate-1"));
+    CHECK(c->pq[0].retry == 0 && c->pq[1].retry == 0);     /* final */
+    check_pq_holds(c, 2, PQM);
+    check_tally();
+    c = pq_step("reject: final, not re-read", PQM);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    uniq2 = c->pq[2].slot.uniq;
+    write_pq_file(PQM, "alternate-2", "alternate-2", PQV, PQV, 0);
+    c = pq_step("reject: another name's alternate", PQM);
+    CHECK(io_reads() == 1);
+    CHECK(c->pq[2].slot.cert != NULL && c->pq[2].slot.uniq == uniq2);
+    CHECK(c->pq[2].seen_uniq == pq_ino(PQM, "alternate-2"));
+    CHECK(c->pq[2].retry == 0);
+    CHECK(a->pq[0].slot.cert == a0 && a->pq[1].slot.cert == a1);
+    check_tally();
+    puts("PASS PQ variants: header variant and identifier mismatches are "
+         "final per file, other variants and names unaffected");
+}
+
+/*
+ * PQC-10c per-read charging: the admission's unit pays the first read, each
+ * further read one general unit, a denied read is owed; unchanged variants
+ * cost an open and no unit; the reserve is never spent.
+ */
+static void
+check_pq_variant_charge(void)
+{
+    ngx_autocert_cert_t *c;
+    unsigned v;
+
+    issue(PQL);
+    write_leaf(PQL);
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        write_pq_variant(PQL, v);
+    }
+    ctx.load_limit = 4;                 /* one slot: reserve 1, general 3 */
+    c = pq_step("charge: cold, third read owed", PQL);
+    CHECK(io_opens() == 111 && io_reads() == 110);
+    CHECK(ngx_autocert_cache_loadcap.spent == 3);
+    CHECK(ngx_autocert_cache_loadcap.spent_res == 0);
+    CHECK(c->pq_owed && c->pq[2].slot.cert == NULL && c->pq[2].retry == 0);
+    c = pq_step("charge: owed read paid", PQL);
+    CHECK(io_opens() == 111 && io_reads() == 1);
+    CHECK(ngx_autocert_cache_loadcap.spent == 2);
+    CHECK(ngx_autocert_cache_loadcap.spent_res == 0);
+    CHECK(!c->pq_owed);
+    check_pq_holds(c, 2, PQL);
+    c = pq_step("charge: unchanged, classical only", PQL);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    CHECK(ngx_autocert_cache_loadcap.spent == 1);
+    CHECK(!c->pq_owed);
+    check_tally();
+    puts("PASS PQ variants: one unit per read, extra reads owed, reserve "
+         "untouched");
+}
+
+/* One handshake for PQL: classical reloads, variant reads, units, owed. */
+static void
+pq_second(const char *step, unsigned chain, unsigned reads, ngx_uint_t spent,
+    unsigned owed)
+{
+    unsigned chains = chain_opens;
+    ngx_autocert_cert_t *c = pq_step(step, PQL);
+
+    CHECK(chain_opens - chains == chain);
+    CHECK(io_reads() == reads);
+    CHECK(ngx_autocert_cache_loadcap.spent == spent);
+    CHECK(ngx_autocert_cache_loadcap.spent_res == 0);
+    CHECK(c->checked == ngx_time() && !c->deferred);
+    CHECK(c->pq_only == !chain);
+    CHECK(c->pq_owed == owed);
+}
+
+/*
+ * D2b: with owed reads left after a PQ-only second, the next second is still
+ * classical: PQ-only and classical seconds strictly alternate at the
+ * threshold (limit 2 with one slot, 3 with two).
+ */
+static void
+check_pq_variant_alternation(void)
+{
+    unsigned v;
+
+    track_chain = 1;
+    ctx.load_limit = 2;                 /* one slot: reserve 1, general 1 */
+    write_pq_variant(PQL, 0);
+    write_pq_variant(PQL, 1);
+    pq_second("D2b limit 2: classical, owed", 1, 0, 1, 1);
+    pq_second("D2b limit 2: PQ only", 0, 100, 1, 1);
+    pq_second("D2b limit 2: classical despite owed", 1, 0, 1, 1);
+    pq_second("D2b limit 2: PQ only again", 0, 10, 1, 0);
+    pq_second("D2b limit 2: classical, settled", 1, 0, 1, 0);
+    ctx.load_limit = 3;                 /* two slots: reserve 1, general 2 */
+    ctx.slot_count = 2;
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        write_pq_variant(PQL, v);
+    }
+    pq_second("D2b limit 3: classical, owed", 1, 0, 2, 1);
+    pq_second("D2b limit 3: PQ only, two reads", 0, 110, 2, 1);
+    pq_second("D2b limit 3: classical despite owed", 1, 0, 2, 1);
+    pq_second("D2b limit 3: PQ only again", 0, 1, 1, 0);
+    pq_second("D2b limit 3: classical, settled", 1, 0, 2, 0);
+    ctx.slot_count = 1;
+    check_tally();
+    puts("PASS PQ variants: PQ-only and classical seconds strictly alternate "
+         "at the threshold");
+}
+
+/*
+ * T7: at limit 2 with one slot, a PQ-only read that fails transiently clears
+ * the owed bit and backs that variant off; the next seconds are classical and
+ * no PQ-only second is granted during the backoff.
+ */
+static void
+check_pq_variant_backoff(void)
+{
+    ngx_autocert_cert_t *c = lookup(PQL);
+
+    ctx.load_limit = 2;                 /* one slot: reserve 1, general 1 */
+    write_pq_variant(PQL, 0);
+    pq_second("T7: classical, owed", 1, 0, 1, 1);
+    pq_chmod(PQL, "standalone", 0640);
+    pq_second("T7: PQ only, transient", 0, 0, 1, 0);
+    CHECK(io_opens() == 111);
+    CHECK(c->pq[0].retry == ngx_time() + 1 && c->pq[0].backoff == 1);
+    pq_second("T7: classical, retried", 1, 0, 1, 0);
+    CHECK(io_opens() == 111);
+    CHECK(c->pq[0].retry == ngx_time() + 2 && c->pq[0].backoff == 2);
+    pq_second("T7: classical during backoff", 1, 0, 1, 0);
+    CHECK(io_opens() == 11);
+    pq_chmod(PQL, "standalone", 0600);
+    pq_second("T7: backoff over, read owed", 1, 0, 1, 1);
+    pq_second("T7: PQ only, adopted", 0, 100, 1, 0);
+    CHECK(c->pq[0].retry == 0 && c->pq[0].backoff == 0);
+    check_pq_holds(c, 0, PQL);
+    ctx.load_limit = 0;
+    track_chain = 0;
+    puts("PASS PQ variants: a transient PQ-only failure backs off and leaves "
+         "nothing owed");
+}
+
+/*
+ * D3: the per-worker byte cap. Replacement counts only the net change; a
+ * snapshot that would pass the cap is refused before any charge or read, kept
+ * transient (backoff, seen not recorded) with the last good generation; it is
+ * adopted once room frees and the backoff elapses.
+ */
+static void
+check_pq_variant_cap(void)
+{
+    ngx_autocert_cert_t *c;
+    struct stat st;
+    X509 *held;
+    off_t size;
+
+    issue(PQO);
+    write_leaf(PQO);
+    write_pq_variant(PQO, 0);
+    ctx.load_limit = 8;                 /* reserve 2, general 6 */
+    c = pq_step("cap: cold", PQO);
+    size = c->pq[0].slot.size;
+    pq_offset = NGX_AUTOCERT_PQ_CACHE_BYTES_MAX - ngx_autocert_cache_pq_bytes;
+    ngx_autocert_cache_pq_bytes += pq_offset;
+    write_pq_variant(PQO, 0);
+    pq_stat(PQO, "standalone", &st);
+    CHECK(st.st_size == size);
+    c = pq_step("cap: same-size replacement at the cap", PQO);
+    CHECK(io_reads() == 100);
+    check_pq_holds(c, 0, PQO);
+    check_tally();
+    held = c->pq[0].slot.cert;
+    write_pq_file(PQO, "standalone", "standalone", PQO,
+                  PQO ",DNS:grown." PQO, 0);
+    pq_stat(PQO, "standalone", &st);
+    CHECK(st.st_size > size);
+    write_pq_variant(PQO, 1);
+    c = pq_step("cap: growth and new variant refused", PQO);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    CHECK(ngx_autocert_cache_loadcap.spent == 1 && !c->pq_owed);
+    CHECK(c->pq[0].slot.cert == held && c->pq[1].slot.cert == NULL);
+    CHECK(c->pq[0].seen_uniq != st.st_ino);
+    CHECK(c->pq[1].seen_uniq != pq_ino(PQO, "alternate-1"));
+    CHECK(c->pq[0].retry == ngx_time() + 1 && c->pq[1].retry == ngx_time() + 1);
+    check_tally();
+    c = pq_step("cap: still full", PQO);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    CHECK(c->pq[0].retry == ngx_time() + 2 && c->pq[1].backoff == 2);
+    ngx_autocert_cache_pq_bytes -= pq_offset;
+    pq_offset = 0;
+    pq_step("cap: room, backoff pending", PQO);
+    CHECK(io_opens() == 1 && io_reads() == 0);
+    c = pq_step("cap: adopted after backoff", PQO);
+    CHECK(io_reads() == 110);
+    CHECK(ngx_autocert_cache_loadcap.spent == 3);
+    check_pq_holds(c, 0, PQO);
+    check_pq_holds(c, 1, PQO);
+    CHECK(c->pq[0].retry == 0 && c->pq[1].backoff == 0);
+    check_tally();
+    ctx.load_limit = 0;
+    puts("PASS PQ variants: per-worker byte cap refuses, keeps last good, "
+         "charges nothing and adopts after room and backoff");
+}
+
+/* D5: a worker reload releases every variant; the next refresh cold-loads. */
+static void
+check_pq_variant_reload(void)
+{
+    ngx_autocert_cert_t *c;
+    unsigned v;
+
+    write_pq_variant(PQV, 0);
+    write_pq_variant(PQV, 2);
+    ngx_autocert_serve_reload();
+    CHECK(ngx_autocert_cache_pq_bytes == 0);
+    c = pq_step("reload: cold cache", PQV);
+    CHECK(c != NULL && c->pq_checked);
+    CHECK(io_opens() == 111 && io_reads() == 111);
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        check_pq_holds(c, v, PQV);
+    }
+    check_tally();
+    puts("PASS PQ variants: reload releases every variant, next admission "
+         "cold-loads all");
+}
+
+/*
+ * D5: LRU eviction releases every variant and its charge; references a
+ * connection holds stay valid and are freed by their own release only. Runs
+ * on the cache check_pq_variant_reload() left (PQV, older than PQE): exactly
+ * NGX_AUTOCERT_REQUESTS_MAX runtime fills evict PQE, PQV one fill earlier.
+ */
+static void
+check_pq_variant_evict(void)
+{
+    ngx_autocert_cert_t *c;
+    X509 *x[NGX_AUTOCERT_PQ_NVARIANTS];
+    EVP_PKEY *k[NGX_AUTOCERT_PQ_NVARIANTS];
+    off_t own = 0;
+    char host[80];
+    unsigned i, v;
+
+    issue(PQE);
+    write_leaf(PQE);
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        write_pq_variant(PQE, v);
+    }
+    c = pq_step("evict: cold", PQE);
+    CHECK(io_reads() == 111);
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        x[v] = c->pq[v].slot.cert;
+        k[v] = c->pq[v].slot.key;
+        CHECK(X509_up_ref(x[v]) == 1 && EVP_PKEY_up_ref(k[v]) == 1);
+        own += c->pq[v].slot.size;
+    }
+    CHECK(own == pq_entry_bytes(c) && own > 0);
+    CHECK(ngx_autocert_cache_pq_bytes == own + pq_entry_bytes(lookup(PQV)));
+    gc();
+    vhost.pq_load = 0;
+    check_step = "evict: runtime fills";
+    for (i = 0; i < NGX_AUTOCERT_REQUESTS_MAX; i++) {
+        CHECK(lookup(PQE) == c);
+        snprintf(host, sizeof(host), "evict%u.example.com", i);
+        write_leaf(host);
+        issue(host);
+        SSL_free(serve(host, 1));
+        gc();
+    }
+    CHECK(lookup(PQE) == NULL && lookup(PQV) == NULL);
+    CHECK(ngx_autocert_cache_pq_bytes == 0);       /* fills hold no PQ */
+    check_tally();
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        CHECK(X509_check_private_key(x[v], k[v]) == 1);
+        X509_free(x[v]);
+        EVP_PKEY_free(k[v]);
+    }
+    for (i = 0; i < NGX_AUTOCERT_REQUESTS_MAX; i++) {
+        snprintf(host, sizeof(host), "evict%u.example.com", i);
+        remove_leaf(host);
+    }
+    check_step = NULL;
+    puts("PASS PQ variants: LRU eviction releases every variant charge, "
+         "external references outlive it");
+}
+
+static void
+check_pq_variants(void)
+{
+    if (!pq_supported("PQ variants")) {
+        return;
+    }
+    check_pq_variant_cold();
+    check_pq_variant_independence();
+    check_pq_variant_reject();
+    check_pq_variant_charge();
+    check_pq_variant_alternation();
+    check_pq_variant_backoff();
+    check_pq_variant_cap();
+    check_pq_variant_reload();
+    gc_n(4);                            /* PQV, PQM, PQL, PQO */
+    check_pq_variant_evict();
+    vhost.pq_load = 0;
+    check_step = NULL;
+    remove_pq_segment(PQV);
+    remove_pq_segment(PQM);
+    remove_pq_segment(PQL);
+    remove_pq_segment(PQO);
+    remove_pq_segment(PQE);
+    remove_leaf(PQV);
+    remove_leaf(PQM);
+    remove_leaf(PQL);
+    remove_leaf(PQO);
+    remove_leaf(PQE);
 }
 
 int main(void)
@@ -893,6 +1529,7 @@ int main(void)
     write_leaf("replacement.example.com");
     SSL_free(serve("config.example.com", 0));
     SSL_free(serve("replacement.example.com", 1));
+    check_pq_variants();
     ngx_autocert_serve_reload();
     SSL_CTX_free(ssl_ctx);
     X509_free(leaf);
