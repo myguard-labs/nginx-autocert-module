@@ -133,6 +133,10 @@ typedef struct {
     unsigned            pq_checked:1; /* an admitted refresh under a PQ policy
                                        * paid the cold load; later refreshes
                                        * stat and reload the snapshot warm */
+    unsigned            pq_owed:1; /* the load budget denied a warm read of a
+                                    * new or changed snapshot; a later
+                                    * admission pays the read
+                                    * (ngx_autocert_cache_admit) */
     unsigned            pq_backoff:3; /* transient retry delay is
                                        * 2^pq_backoff seconds */
     unsigned            deferred:1; /* the handshake load budget denied this
@@ -279,6 +283,10 @@ static ngx_int_t ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c,
     ngx_uint_t slot, ngx_str_t *host, ngx_str_t *verify,
     ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log);
 static ngx_int_t ngx_http_autocert_install_dummy(SSL_CTX *ctx, ngx_log_t *log);
+/* What ngx_autocert_cache_admit() charged for PQ work (its *pq). */
+#define NGX_AUTOCERT_PQ_UNPAID   0   /* nothing: a warm read pays its own */
+#define NGX_AUTOCERT_PQ_PAID     1   /* one unit beside the classical batch */
+#define NGX_AUTOCERT_PQ_ONLY     2   /* one unit, PQ read only this second */
 static ngx_uint_t ngx_autocert_cache_admit(ngx_autocert_cert_t *c,
     ngx_autocert_serve_vhost_t *vhost, ngx_autocert_serve_ctx_t *sctx,
     time_t now, ngx_uint_t *pq);
@@ -1631,7 +1639,13 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         {
             cert->checked = now;
             cert->deferred = 0;         /* refreshed: no longer owed a retry */
-            for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+
+            /* A PQ-only window reads the owed snapshot alone; the classical
+             * slots refresh in the next second (ngx_autocert_cache_admit). */
+            for (s = 0;
+                 pq != NGX_AUTOCERT_PQ_ONLY && s < NGX_AUTOCERT_NSLOTS;
+                 s++)
+            {
                 if (!(sctx->slot_mask & ((ngx_uint_t) 1 << s))) {
                     /* Slot not config-enabled (e.g. dropped in a dual->single
                      * rollback): never load it, and drop anything we cached for
@@ -1658,10 +1672,14 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                                                       sctx, c->log);
             }
 
-            /* The private PQ slot, never installed: the cold load the
-             * admission paid for, or a warm stat-and-reload (PQC-10b). */
-            if (pq || (vhost->pq_load && cert->pq_checked)) {
-                ngx_autocert_cache_pq_refresh(cert, &store, sctx, now, pq,
+            /* The private PQ slot, never installed: a cold load or owed
+             * warm read the admission paid for, or a warm stat-and-reload
+             * that charges only a read (PQC-10b). */
+            if (pq != NGX_AUTOCERT_PQ_UNPAID
+                || (vhost->pq_load && cert->pq_checked))
+            {
+                ngx_autocert_cache_pq_refresh(cert, &store, sctx, now,
+                                              pq != NGX_AUTOCERT_PQ_UNPAID,
                                               c->log);
             }
 
@@ -2560,8 +2578,8 @@ ngx_autocert_cache_pq_path(u_char *path, ngx_str_t *store,
  * use. Returns NGX_OK when there is nothing to report (adopted, unchanged,
  * absent or replaced while opening), NGX_DECLINED for a final reject and
  * NGX_AGAIN for a transient failure, both with *reason set, and NGX_BUSY when
- * the load budget denied a warm read. An unchanged file costs one open and
- * fstat.
+ * the load budget denied an unpaid warm read (the caller marks it owed). An
+ * unchanged file costs one open and fstat, and no charge.
  */
 static ngx_int_t
 ngx_autocert_cache_pq_load(ngx_autocert_cert_t *c, ngx_str_t *store,
@@ -2630,9 +2648,11 @@ ngx_autocert_cache_pq_load(ngx_autocert_cert_t *c, ngx_str_t *store,
         return NGX_OK;
     }
 
-    /* A warm read is a PQ-only refresh: one unit from the general pool. A
-     * first attempt never reaches the retry reserve, and one unit always fits
-     * the general pool, so it never takes the wedge guard either. */
+    /* An unpaid warm read costs one unit from the general pool. A first
+     * attempt never reaches the retry reserve, and one unit always fits the
+     * general pool, so it never takes the wedge guard either. A denied read
+     * leaves the read owed: ngx_autocert_cache_admit() pays it in a later
+     * window. */
     if (!paid
         && !ngx_autocert_loadcap_admit_retry_n(&ngx_autocert_cache_loadcap,
                 now, sctx->load_limit, 1, 0))
@@ -2662,40 +2682,90 @@ ngx_autocert_cache_pq_load(ngx_autocert_cert_t *c, ngx_str_t *store,
 
 
 /*
- * Charge one refresh of `c` to the handshake load cap. A PQ cold load still
- * owed under a policy that is not off costs one extra unit, but only where it
- * leaves other names exactly what the classical batch alone would: from the
- * general pool, or in an idle window whose classical batch would close the
- * window anyway (batch > general, or no reserve). When the batch fits the
- * general pool exactly beside a reserve, the combined request would take the
- * loadcap wedge guard's both-pools charge and spend the retry reserve of a
- * deferred name, so it is never tried: the PQ load stays owed (and at that
- * limit, never loads). Otherwise, when the combined request does not fit, the
- * classical refresh is admitted alone at its usual cost and retry standing.
- * So PQ work never delays a classical refresh and never spends the retry
- * reserve. *pq is set when the PQ cold load was paid for; a policy-off server
- * never sets it, so it performs no PQ path build, open or stat.
+ * Does `c` hold a certificate a handshake can install now, in a
+ * config-enabled slot? A failed, absent or expired classical load leaves
+ * none, and the handshake then serves the bootstrap certificate.
+ */
+static ngx_uint_t
+ngx_autocert_cache_serving(ngx_autocert_cert_t *c,
+    ngx_autocert_serve_ctx_t *sctx, time_t now)
+{
+    ngx_uint_t  s;
+
+    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+        if ((sctx->slot_mask & ((ngx_uint_t) 1 << s))
+            && ngx_autocert_slot_usable(&c->slots[s], now))
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * Charge one refresh of `c` to the handshake load cap. PQ work is owed under
+ * a policy that is not off while the cold load is unpaid or a warm read of a
+ * changed snapshot was denied (pq_owed). Owed work costs one extra unit, from
+ * the general pool only, so it never spends the retry reserve:
+ *
+ *   - Off the threshold below, the extra unit rides the classical batch as one
+ *     first-attempt request, admitted from the general pool or in an idle
+ *     window whose batch would close the window anyway (batch > general, or no
+ *     reserve). When it does not fit, the classical refresh is admitted alone
+ *     at its usual cost and retry standing, and the PQ work stays owed.
+ *
+ *   - At the threshold (a reserve, and a batch that fills the general pool
+ *     exactly) the combined request would take the loadcap wedge guard's
+ *     both-pools charge, so it is never tried. Instead a name that is not
+ *     deferred and already serves a usable classical certificate first asks
+ *     for a PQ-only window: one general unit, no retry standing. If admitted,
+ *     this second pays the PQ read alone and the classical refresh runs in the
+ *     next second (*pq is NGX_AUTOCERT_PQ_ONLY). The read clears pq_owed, so
+ *     windows alternate and a snapshot change postpones that name's classical
+ *     refresh by one second at most. A deferred name always gets its classical
+ *     retry first, and so does a name whose classical load has not yet
+ *     produced a usable certificate (it would otherwise keep serving the
+ *     bootstrap certificate for another second). A denied PQ-only request
+ *     falls through to the ordinary classical admission.
+ *
+ * *pq is NGX_AUTOCERT_PQ_PAID or NGX_AUTOCERT_PQ_ONLY when the PQ work was
+ * paid for; a policy-off server never sets it, so it performs no PQ path
+ * build, open or stat.
  */
 static ngx_uint_t
 ngx_autocert_cache_admit(ngx_autocert_cert_t *c,
     ngx_autocert_serve_vhost_t *vhost, ngx_autocert_serve_ctx_t *sctx,
     time_t now, ngx_uint_t *pq)
 {
-    ngx_uint_t  reserve;
+    ngx_uint_t  reserve, owed;
 
     reserve = ngx_autocert_loadcap_reserve(sctx->load_limit);
-    *pq = vhost->pq_load && !c->pq_checked;
+    owed = vhost->pq_load && (!c->pq_checked || c->pq_owed);
+    *pq = NGX_AUTOCERT_PQ_UNPAID;
 
-    if (*pq
-        && (reserve == 0
-            || sctx->slot_count != sctx->load_limit - reserve)
-        && ngx_autocert_loadcap_admit_retry_n(&ngx_autocert_cache_loadcap,
-               now, sctx->load_limit, sctx->slot_count + 1, 0))
+    if (owed
+        && reserve != 0
+        && sctx->slot_count == sctx->load_limit - reserve)
     {
+        if (!c->deferred
+            && ngx_autocert_cache_serving(c, sctx, now)
+            && ngx_autocert_loadcap_admit_retry_n(&ngx_autocert_cache_loadcap,
+                   now, sctx->load_limit, 1, 0))
+        {
+            *pq = NGX_AUTOCERT_PQ_ONLY;
+            return 1;
+        }
+
+    } else if (owed
+               && ngx_autocert_loadcap_admit_retry_n(
+                      &ngx_autocert_cache_loadcap, now, sctx->load_limit,
+                      sctx->slot_count + 1, 0))
+    {
+        *pq = NGX_AUTOCERT_PQ_PAID;
         return 1;
     }
-
-    *pq = 0;
 
     return ngx_autocert_loadcap_admit_retry_n(&ngx_autocert_cache_loadcap,
                now, sctx->load_limit, sctx->slot_count, c->deferred);
@@ -2705,13 +2775,14 @@ ngx_autocert_cache_admit(ngx_autocert_cert_t *c,
 /*
  * PQC-10b: refresh the private PQ slot inside an admitted refresh window, so
  * at most once per second per name. `paid` is set when
- * ngx_autocert_cache_admit() charged the cold load; a warm refresh charges
- * only an actual read. A generation past not_after is purged without I/O. A
- * final reject is not re-read until the file changes. A transient failure
- * keeps the last good generation and is retried after 1, 2, 4 ... 64 seconds,
- * so a persistently unreadable file is never re-read on every refresh. A
- * snapshot replaced between open and fstat is no failure: the next window
- * opens the new one.
+ * ngx_autocert_cache_admit() charged the cold load or an owed warm read; an
+ * unpaid warm refresh charges only an actual read, and a read the budget
+ * denies is owed to a later window. A generation past not_after is purged
+ * without I/O. A final reject is not re-read until the file changes. A
+ * transient failure keeps the last good generation and is retried after 1,
+ * 2, 4 ... 64 seconds, so a persistently unreadable file is never re-read on
+ * every refresh. A snapshot replaced between open and fstat is no failure:
+ * the next window opens the new one.
  */
 static void
 ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
@@ -2738,6 +2809,7 @@ ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
     }
 
     rc = ngx_autocert_cache_pq_load(c, store, sctx, now, paid, &reason, log);
+    c->pq_owed = (rc == NGX_BUSY);      /* a paid load is never NGX_BUSY */
 
     if (rc == NGX_AGAIN) {
         c->pq_retry = now + ((time_t) 1 << c->pq_backoff);

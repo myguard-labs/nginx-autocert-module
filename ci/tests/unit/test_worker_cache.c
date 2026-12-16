@@ -12,10 +12,14 @@
 #define CHECK(condition)                                                      \
     do {                                                                      \
         if (!(condition)) {                                                   \
-            fprintf(stderr, "FAIL: %s (line %d)\n", #condition, __LINE__);      \
+            fprintf(stderr, "FAIL: %s (line %d)%s%s\n", #condition, __LINE__,  \
+                    check_step != NULL ? " in " : "",                         \
+                    check_step != NULL ? check_step : "");                    \
             abort();                                                          \
         }                                                                     \
     } while (0)
+
+static const char *check_step;   /* names the failing step of a sequence */
 
 static ngx_cycle_t cycle;
 static ngx_log_t log_object;
@@ -31,7 +35,7 @@ static enum { CHAIN_OK, CHAIN_STAT_ERROR, CHAIN_SHORT, CHAIN_READ_ERROR }
     chain_fault;
 static int track_chain, chain_fd = -1;
 static unsigned chain_opens, chain_stats, chain_reads, chain_closes;
-static unsigned pq_opens, pq_swaps;
+static unsigned pq_opens, pq_swaps, pq_reads;
 static int pq_fd = -1;
 /* When set, rename this file over pq_swap_to between the open and fstat of
  * the next PQ snapshot: an atomic publish racing the reader. */
@@ -83,6 +87,9 @@ cache_fstat(int fd, ngx_autocert_stat_t *st)
 static ssize_t
 cache_read(int fd, void *buf, size_t size)
 {
+    if (fd != -1 && fd == pq_fd) {
+        pq_reads++;
+    }
     if (fd == chain_fd) {
         chain_reads++;
         if (chain_fault == CHAIN_READ_ERROR) {
@@ -611,6 +618,141 @@ gc(void)
     ngx_destroy_pool(pool);
 }
 
+#define PQCAP "pqcap.example.com"
+
+/*
+ * One handshake for PQCAP in a new second: `chain` classical reloads, whether
+ * the PQ snapshot was read, `spent` general units and never the reserve; the
+ * name refreshed (not deferred), holds `mtime` and owes a read when `owed`.
+ * An open of the snapshot happens in every admitted window.
+ */
+static void
+pq_window(const char *step, ngx_autocert_cert_t *cert, unsigned chain,
+    unsigned read, ngx_uint_t spent, time_t mtime, unsigned owed)
+{
+    unsigned chains = chain_opens, opens = pq_opens, reads = pq_reads;
+
+    check_step = step;
+    ngx_cached_time->sec += 1;
+    SSL_free(serve(PQCAP, 1));
+    CHECK(chain_opens - chains == chain);
+    CHECK(pq_opens - opens == 1);
+    CHECK((pq_reads != reads) == read);
+    CHECK(ngx_autocert_cache_loadcap.spent == spent);
+    CHECK(ngx_autocert_cache_loadcap.spent_res == 0);
+    CHECK(cert->checked == ngx_time() && cert->deferred == 0);
+    CHECK(cert->pq.mtime == mtime);
+    CHECK(cert->pq_owed == owed);
+    check_step = NULL;
+}
+
+/*
+ * Where the classical batch fills the general pool beside a reserve (limit 2
+ * with one slot, 3 with two), a changed snapshot is owed by the classical
+ * window, read alone in the next one, and the classical refresh follows.
+ */
+static void
+pq_alternate(ngx_autocert_cert_t *cert, time_t held, time_t mtime)
+{
+    set_pq_mtime(PQCAP, mtime);
+    pq_window("classical, read owed", cert, 1, 0, ctx.slot_count, held, 1);
+    pq_window("PQ only", cert, 0, 1, 1, mtime, 0);
+    pq_window("classical after PQ", cert, 1, 0, ctx.slot_count, mtime, 0);
+}
+
+/*
+ * A name the budget deferred gets its classical retry before a PQ-only
+ * window; a denied PQ-only unit falls through to the classical admission.
+ */
+static void
+pq_deferred_first(ngx_autocert_cert_t *cert)
+{
+    unsigned chains, reads;
+
+    set_pq_mtime(PQCAP, 2003);
+    pq_window("classical, read owed", cert, 1, 0, 1, 2002, 1);
+    ngx_cached_time->sec += 1;
+    CHECK(ngx_autocert_loadcap_admit_n(&ngx_autocert_cache_loadcap,
+                                       ngx_time(), ctx.load_limit, 1));
+    chains = chain_opens;
+    reads = pq_reads;
+    SSL_free(serve(PQCAP, 1));
+    CHECK(ngx_autocert_cache_loadcap.spent_res == 0);
+    CHECK(ngx_autocert_cache_loadcap.spent == 1);
+    CHECK(cert->deferred && cert->checked != ngx_time() && cert->pq_owed);
+    CHECK(chain_opens == chains && pq_reads == reads);
+    pq_window("deferred classical retry", cert, 1, 0, 1, 2002, 1);
+    pq_window("PQ only after retry", cert, 0, 1, 1, 2003, 0);
+}
+
+/*
+ * PQC-10b load budget: owed PQ work never spends the retry reserve, a changed
+ * snapshot is read in some admitted window at every limit, and an unchanged
+ * one costs one open and no charge. At limit = key types + reserve a PQ-only
+ * window takes its own second, never before the name serves a usable classical
+ * certificate: a failed classical load is retried first.
+ */
+static void
+check_pq_loadcap(void)
+{
+    ngx_autocert_cert_t *cert;
+    unsigned opens = pq_opens, chains;
+
+    if (!pq_supported("PQ load budget threshold")) {
+        return;
+    }
+    issue(PQCAP);
+    write_pq_snapshot(PQCAP, PQCAP, PQCAP);
+    set_pq_mtime(PQCAP, 2000);
+    vhost.pq_load = 1;
+    track_chain = 1;
+    ctx.load_limit = 2;                 /* one slot: reserve 1, general 1 */
+    /* The classical files are not published yet: the load fails and the
+     * bootstrap certificate is served. */
+    ngx_cached_time->sec += 1;
+    SSL_free(serve(PQCAP, 0));
+    cert = lookup(PQCAP);
+    CHECK(cert != NULL && cert->checked == ngx_time());
+    CHECK(!cert->pq_checked && pq_opens == opens);
+    CHECK(ngx_autocert_cache_loadcap.spent == 1);
+    /* A failed classical load is no load: the next window retries it rather
+     * than spending the second on a PQ-only read. */
+    write_leaf(PQCAP);
+    chains = chain_opens;
+    check_step = "classical retry after a failed load";
+    ngx_cached_time->sec += 1;
+    SSL_free(serve(PQCAP, 1));
+    CHECK(chain_opens - chains == 1);
+    CHECK(!cert->pq_checked && pq_opens == opens);
+    CHECK(ngx_autocert_cache_loadcap.spent == 1);
+    check_step = NULL;
+    pq_window("cold PQ only", cert, 0, 1, 1, 2000, 0);
+    CHECK(cert->pq_checked && cert->pq.cert != NULL);
+    pq_window("classical, unchanged", cert, 1, 0, 1, 2000, 0);
+    pq_alternate(cert, 2000, 2001);
+    ctx.load_limit = 3;                 /* two slots: reserve 1, general 2 */
+    ctx.slot_count = 2;
+    pq_alternate(cert, 2001, 2002);
+    ctx.load_limit = 2;
+    ctx.slot_count = 1;
+    pq_deferred_first(cert);
+    ctx.load_limit = 1;                 /* no reserve: rides the next batch */
+    set_pq_mtime(PQCAP, 2004);
+    pq_window("limit 1, read owed", cert, 1, 0, 1, 2003, 1);
+    pq_window("limit 1, read paid", cert, 1, 1, 1, 2004, 0);
+    ctx.load_limit = 8;                 /* room: the read stays inline */
+    set_pq_mtime(PQCAP, 2005);
+    pq_window("limit 8, inline read", cert, 1, 1, 2, 2005, 0);
+    ctx.load_limit = 0;
+    vhost.pq_load = 0;
+    track_chain = 0;
+    remove_pq_snapshot(PQCAP);
+    remove_leaf(PQCAP);
+    gc();
+    puts("PASS PQ load budget: owed reads never spend the reserve, PQ-only "
+         "window at limit = key types + reserve");
+}
+
 int main(void)
 {
     ngx_shm_zone_t zone;
@@ -694,6 +836,7 @@ int main(void)
     check_pq_admit();
     check_pq_identifier();
     check_pq_warm();
+    check_pq_loadcap();
     SSL_free(serve("unissued.example.com", 0));
     CHECK(lookup("unissued.example.com") == NULL);
     saved = lookup("config.example.com");
