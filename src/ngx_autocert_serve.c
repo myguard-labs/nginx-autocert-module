@@ -118,8 +118,15 @@ typedef struct {
     ngx_str_node_t      sn;          /* {node (key=crc32), str=host}; first! */
     ngx_queue_t         queue;       /* runtime LRU; configured names pinned */
     ngx_autocert_slot_t slots[NGX_AUTOCERT_NSLOTS];   /* EC, RSA */
+    ngx_autocert_slot_t pq;      /* PQC-10a: the private ML-DSA-65 standalone
+                                  * snapshot. Never installed on an SSL object
+                                  * (the install loop walks slots[] only);
+                                  * mtime/size/uniq record the loaded file and
+                                  * size is the byte tally charge. */
     time_t              checked; /* last time we stat()'d, coarse (all slots) */
     unsigned            runtime:1;
+    unsigned            pq_checked:1; /* an admitted refresh under a PQ policy
+                                       * already looked for the snapshot */
     unsigned            deferred:1; /* the handshake load budget denied this
                                      * name in an earlier window and it has not
                                      * refreshed since. Set on denial, cleared
@@ -179,6 +186,10 @@ typedef struct {
     ngx_http_core_srv_conf_t   *owner;
     ngx_rbtree_t                ips;
     ngx_rbtree_node_t           sentinel;
+    ngx_uint_t                  pq_load; /* the server's autocert_pqc policy is
+                                          * not off: a cold miss may read the
+                                          * PQ snapshot. Off performs no PQ
+                                          * open or stat. */
 } ngx_autocert_serve_vhost_t;
 
 
@@ -200,6 +211,8 @@ static ngx_rbtree_node_t    ngx_autocert_cache_sentinel;
 static ngx_pool_t          *ngx_autocert_cache_pool; /* NULL until first use */
 static ngx_queue_t          ngx_autocert_cache_lru;
 static ngx_uint_t           ngx_autocert_cache_runtime_count;
+/* Snapshot bytes held by PQ slots in this worker (PQC-10c budgets them). */
+static off_t                ngx_autocert_cache_pq_bytes;
 
 /*
  * Per-worker budget for synchronous certificate loads on the handshake path.
@@ -258,6 +271,11 @@ static ngx_int_t ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c,
     ngx_uint_t slot, ngx_str_t *host, ngx_str_t *verify,
     ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log);
 static ngx_int_t ngx_http_autocert_install_dummy(SSL_CTX *ctx, ngx_log_t *log);
+static ngx_uint_t ngx_autocert_cache_admit(ngx_autocert_cert_t *c,
+    ngx_autocert_serve_vhost_t *vhost, ngx_autocert_serve_ctx_t *sctx,
+    time_t now, ngx_uint_t *pq);
+static void ngx_autocert_cache_pq_cold(ngx_autocert_cert_t *c,
+    ngx_str_t *store, ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log);
 static int ngx_http_autocert_alpn_select(ngx_ssl_conn_t *ssl_conn,
     const unsigned char **out, unsigned char *outlen, const unsigned char *in,
     unsigned int inlen, void *arg);
@@ -551,6 +569,7 @@ ngx_http_autocert_serve_vhost(ngx_conf_t *cf, ngx_http_core_srv_conf_t *cscf,
             }
             vhost->serve = shared->serve;
             vhost->owner = cscf;
+            vhost->pq_load = shared->pq_load;
             ngx_rbtree_init(&vhost->ips, &vhost->sentinel,
                             ngx_str_rbtree_insert_value);
         }
@@ -602,11 +621,19 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
         amcf->requests_zone; /* A4: NULL unless autolabel wired */
     sctx->load_limit = amcf->handshake_load_limit;
 
-    shared = ngx_pcalloc(cf->pool, sizeof(ngx_autocert_serve_vhost_t));
+    /*
+     * Two shared arguments: index 1 for servers whose autocert_pqc policy may
+     * use the PQ snapshot, index 0 for "autocert_pqc off". OpenSSL switches
+     * the cert_cb argument with the SNI-selected server's SSL_CTX, so the
+     * server that handles the handshake decides.
+     */
+    shared = ngx_pcalloc(cf->pool, 2 * sizeof(ngx_autocert_serve_vhost_t));
     if (shared == NULL) {
         return NGX_ERROR;
     }
-    shared->serve = sctx;
+    shared[0].serve = sctx;
+    shared[1].serve = sctx;
+    shared[1].pq_load = 1;
 
     /*
      * Build the enabled-slot mask from the configured key_type list so serving
@@ -787,7 +814,8 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
                            &cscf->server_name);
         }
 
-        vhost = ngx_http_autocert_serve_vhost(cf, cscf, shared);
+        vhost = ngx_http_autocert_serve_vhost(cf, cscf,
+                    &shared[ascf->pqc_mode != NGX_AUTOCERT_PQC_OFF]);
         if (vhost == NULL) {
             return NGX_ERROR;
         }
@@ -901,6 +929,24 @@ ngx_autocert_serve_name_match(ngx_autocert_serve_ctx_t *sctx, ngx_str_t *name,
 }
 
 
+static void
+ngx_autocert_slot_release(ngx_autocert_slot_t *sl)
+{
+    if (sl->cert != NULL) {
+        X509_free(sl->cert);
+        sl->cert = NULL;
+    }
+    if (sl->chain != NULL) {
+        sk_X509_pop_free(sl->chain, X509_free);
+        sl->chain = NULL;
+    }
+    if (sl->key != NULL) {
+        EVP_PKEY_free(sl->key);
+        sl->key = NULL;
+    }
+}
+
+
 /* Cache owns one reference; SSL_use_* gives each live SSL its own reference. */
 static void
 ngx_autocert_cache_free(ngx_autocert_cert_t *c)
@@ -908,16 +954,12 @@ ngx_autocert_cache_free(ngx_autocert_cert_t *c)
     ngx_uint_t  s;
 
     for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
-        if (c->slots[s].cert != NULL) {
-            X509_free(c->slots[s].cert);
-        }
-        if (c->slots[s].chain != NULL) {
-            sk_X509_pop_free(c->slots[s].chain, X509_free);
-        }
-        if (c->slots[s].key != NULL) {
-            EVP_PKEY_free(c->slots[s].key);
-        }
+        ngx_autocert_slot_release(&c->slots[s]);
     }
+    if (c->pq.cert != NULL) {
+        ngx_autocert_cache_pq_bytes -= c->pq.size;
+    }
+    ngx_autocert_slot_release(&c->pq);
     ngx_free(c);
 }
 
@@ -963,6 +1005,8 @@ ngx_autocert_cache_get(ngx_str_t *store, uint32_t hash, ngx_uint_t runtime)
         c->slots[s].mtime = -1;
         c->slots[s].uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
     }
+    c->pq.mtime = -1;
+    c->pq.uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
 
     if (runtime) {
         if (ngx_autocert_cache_runtime_count >= NGX_AUTOCERT_REQUESTS_MAX) {
@@ -1026,6 +1070,7 @@ ngx_autocert_serve_reload(void)
 
     ngx_queue_init(&ngx_autocert_cache_lru);
     ngx_autocert_cache_runtime_count = 0;
+    ngx_autocert_cache_pq_bytes = 0;
 
     /* Both rbtrees are now freed; drop the dangling roots. The
      * lazy rebuild re-inits them into a fresh pool on the next handshake. */
@@ -1504,7 +1549,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      * matched against the actual requested name.
      */
     {
-        ngx_uint_t  s, usable = 0, installed = 0;
+        ngx_uint_t  s, pq = 0, usable = 0, installed = 0;
         time_t      now = ngx_time();
 
         /*
@@ -1555,10 +1600,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
          * bound.
          */
         if (now != cert->checked
-            && ngx_autocert_loadcap_admit_retry_n(&ngx_autocert_cache_loadcap,
-                                                  now, sctx->load_limit,
-                                                  sctx->slot_count,
-                                                  cert->deferred))
+            && ngx_autocert_cache_admit(cert, vhost, sctx, now, &pq))
         {
             cert->checked = now;
             cert->deferred = 0;         /* refreshed: no longer owed a retry */
@@ -1587,6 +1629,11 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                 }
                 (void) ngx_http_autocert_cache_reload(cert, s, &store, &host,
                                                       sctx, c->log);
+            }
+
+            /* PQC-10a: cold load of the private PQ slot; never installed. */
+            if (pq) {
+                ngx_autocert_cache_pq_cold(cert, &store, sctx, c->log);
             }
 
         } else if (now != cert->checked) {
@@ -2000,6 +2047,512 @@ done:
     ngx_destroy_pool(tmp);
 
     return rc;
+}
+
+
+/*
+ * PQC-10a: the private standalone snapshot written by
+ * ngx_autocert_order_publish_pq() at <store>/.pqc/<segment>/standalone. A
+ * version 1 header in the fixed field order of ngx_autocert_order_pq_header()
+ * (written into a 1152-byte buffer) is followed by exactly chain_bytes of the
+ * CA certificate response and key_bytes of PKCS#8 PEM. The response is bounded
+ * by the ACME receive cap (256 KiB); 16 KiB covers the key PEM.
+ */
+#define NGX_AUTOCERT_PQ_HEADER_MAX    1152
+#define NGX_AUTOCERT_PQ_SNAPSHOT_MAX                                         \
+    (NGX_AUTOCERT_PQ_HEADER_MAX + 256 * 1024 + 16 * 1024)
+#define NGX_AUTOCERT_PQ_COUNT_DIGITS  7
+
+#define NGX_AUTOCERT_PQ_F_VARIANT     0
+#define NGX_AUTOCERT_PQ_F_ALGORITHM   1
+#define NGX_AUTOCERT_PQ_F_IDENTIFIER  2
+#define NGX_AUTOCERT_PQ_F_CHAIN       16
+#define NGX_AUTOCERT_PQ_F_KEY         17
+#define NGX_AUTOCERT_PQ_NFIELDS       18
+
+static const ngx_str_t  ngx_autocert_pq_fields[NGX_AUTOCERT_PQ_NFIELDS] = {
+    ngx_string("variant"), ngx_string("algorithm"), ngx_string("identifier"),
+    ngx_string("profile"), ngx_string("challenge"),
+    ngx_string("authorization"), ngx_string("directory_sha256"),
+    ngx_string("order_sha256"), ngx_string("certificate_url_sha256"),
+    ngx_string("not_before"), ngx_string("not_after"), ngx_string("trust"),
+    ngx_string("proof"), ngx_string("anchor_sha256"),
+    ngx_string("landmarks_sha256"), ngx_string("subtrees_sha256"),
+    ngx_string("chain_bytes"), ngx_string("key_bytes")
+};
+
+typedef struct {
+    ngx_str_t   identifier;
+    size_t      header_len;   /* including the blank terminator line */
+    size_t      chain_bytes;
+    size_t      key_bytes;
+} ngx_autocert_pq_header_t;
+
+
+/* One "name=value" line; the value is printable non-space ASCII. */
+static ngx_int_t
+ngx_autocert_pq_field(u_char *p, u_char *eol, const ngx_str_t *name,
+    ngx_str_t *value)
+{
+    u_char  *v;
+
+    if ((size_t) (eol - p) <= name->len
+        || ngx_memcmp(p, name->data, name->len) != 0
+        || p[name->len] != '=')
+    {
+        return NGX_ERROR;
+    }
+
+    value->data = p + name->len + 1;
+    value->len = (size_t) (eol - value->data);
+
+    for (v = value->data; v < eol; v++) {
+        if (*v < 0x21 || *v > 0x7e) {
+            return NGX_ERROR;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/* A byte count: 1-7 decimal digits, no leading zero, so always > 0. */
+static ngx_int_t
+ngx_autocert_pq_count(ngx_str_t *value, size_t *out)
+{
+    size_t      n = 0;
+    ngx_uint_t  i;
+
+    if (value->len == 0 || value->len > NGX_AUTOCERT_PQ_COUNT_DIGITS
+        || value->data[0] == '0')
+    {
+        return NGX_ERROR;
+    }
+
+    for (i = 0; i < value->len; i++) {
+        if (value->data[i] < '0' || value->data[i] > '9') {
+            return NGX_ERROR;
+        }
+        n = n * 10 + (size_t) (value->data[i] - '0');
+    }
+
+    *out = n;
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_autocert_pq_value_is(ngx_str_t *value, const char *want)
+{
+    size_t  len = ngx_strlen(want);
+
+    return value->len == len && ngx_memcmp(value->data, want, len) == 0;
+}
+
+
+/* Field semantics, after ngx_autocert_pq_parse_header() fixed the layout. */
+static const char *
+ngx_autocert_pq_check_header(ngx_str_t *value, size_t len,
+    ngx_autocert_pq_header_t *h)
+{
+    if (!ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_VARIANT],
+                                  "standalone"))
+    {
+        return "unsupported variant";
+    }
+
+    if (!ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_ALGORITHM],
+                                  "ML-DSA-65"))
+    {
+        return "unsupported algorithm";
+    }
+
+    if (value[NGX_AUTOCERT_PQ_F_IDENTIFIER].len == 0) {
+        return "empty identifier";
+    }
+
+    if (ngx_autocert_pq_count(&value[NGX_AUTOCERT_PQ_F_CHAIN], &h->chain_bytes)
+        != NGX_OK
+        || ngx_autocert_pq_count(&value[NGX_AUTOCERT_PQ_F_KEY], &h->key_bytes)
+           != NGX_OK)
+    {
+        return "malformed byte count";
+    }
+
+    /* Each count has at most seven digits: the sum cannot wrap. */
+    if (h->header_len + h->chain_bytes + h->key_bytes != len) {
+        return "byte counts do not match the file size";
+    }
+
+    h->identifier = value[NGX_AUTOCERT_PQ_F_IDENTIFIER];
+    return NULL;
+}
+
+
+/*
+ * Strict version 1 layout: the exact first line, every field once in writer
+ * order, and the blank terminator line inside the header cap.
+ */
+static const char *
+ngx_autocert_pq_parse_header(u_char *data, size_t len,
+    ngx_autocert_pq_header_t *h)
+{
+    u_char       *p, *end, *eol;
+    ngx_uint_t    i;
+    ngx_str_t     value[NGX_AUTOCERT_PQ_NFIELDS];
+    static const  ngx_str_t  magic = ngx_string("autocert-pq 1\n");
+
+    end = data + ngx_min(len, NGX_AUTOCERT_PQ_HEADER_MAX);
+
+    if ((size_t) (end - data) < magic.len
+        || ngx_memcmp(data, magic.data, magic.len) != 0)
+    {
+        return "unsupported header version";
+    }
+
+    p = data + magic.len;
+
+    for (i = 0; i < NGX_AUTOCERT_PQ_NFIELDS; i++) {
+        eol = ngx_strlchr(p, end, '\n');
+        if (eol == NULL) {
+            return "unterminated header";
+        }
+
+        if (ngx_autocert_pq_field(p, eol, &ngx_autocert_pq_fields[i],
+                                  &value[i])
+            != NGX_OK)
+        {
+            return "malformed header field";
+        }
+
+        p = eol + 1;
+    }
+
+    if (p == end || *p != '\n') {
+        return "unterminated header";
+    }
+
+    h->header_len = (size_t) (p + 1 - data);
+
+    return ngx_autocert_pq_check_header(value, len, h);
+}
+
+
+/* The snapshot must name the identifier whose store entry it sits in. */
+static const char *
+ngx_autocert_pq_identifier(ngx_str_t *identifier, ngx_str_t *store)
+{
+    size_t  len;
+    u_char  seg[NGX_AUTOCERT_DOMAIN_SEG_MAX];
+
+    len = ngx_autocert_fs_segment(seg, sizeof(seg), identifier);
+    if (len == 0 || len != store->len
+        || ngx_memcmp(seg, store->data, len) != 0)
+    {
+        return "identifier mismatch";
+    }
+
+    return NULL;
+}
+
+
+/*
+ * Every SNI that maps to this store entry shares the PQ slot, so bind the leaf
+ * to the recorded identifier, never to whichever SNI missed first: a wildcard
+ * needs its exact SAN, as the publisher requires. Matching the concrete SNI
+ * belongs to selection (PQC-13), before the slot is ever installed.
+ */
+static const char *
+ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier)
+{
+    if (X509_check_private_key(leaf, key) != 1) {
+        return "private key does not match the leaf";
+    }
+
+    if (identifier->len > 2 && identifier->data[0] == '*') {
+        if (!ngx_autocert_pq_wildcard_covers(leaf, identifier)) {
+            return "leaf does not carry the wildcard identifier";
+        }
+
+    } else if (!ngx_autocert_cert_covers(leaf, identifier)) {
+        return "leaf does not cover the identifier";
+    }
+
+    /* 0 is a time parse error, not "now": fail closed on both bounds. */
+    if (X509_cmp_current_time(X509_get0_notBefore(leaf)) >= 0
+        || X509_cmp_current_time(X509_get0_notAfter(leaf)) <= 0)
+    {
+        return "leaf is not currently valid";
+    }
+
+    return NULL;
+}
+
+
+/* Parse the two payloads split by the recorded counts into `out`. */
+static const char *
+ngx_autocert_pq_payload(u_char *data, ngx_autocert_pq_header_t *h,
+    ngx_autocert_slot_t *out)
+{
+    BIO             *bio;
+    X509            *leaf = NULL;
+    STACK_OF(X509)  *chain = NULL;
+    EVP_PKEY        *key = NULL;
+    const char      *reason = "malformed certificate chain";
+
+    bio = BIO_new_mem_buf(data + h->header_len, (int) h->chain_bytes);
+    if (bio == NULL) {
+        goto done;
+    }
+
+    leaf = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    chain = sk_X509_new_null();
+    if (leaf == NULL || chain == NULL
+        || ngx_http_autocert_read_intermediates(bio, chain) != NGX_OK)
+    {
+        goto done;
+    }
+
+    BIO_free(bio);
+    reason = "malformed private key";
+    bio = BIO_new_mem_buf(data + h->header_len + h->chain_bytes,
+                          (int) h->key_bytes);
+    if (bio == NULL) {
+        goto done;
+    }
+
+    key = PEM_read_bio_PrivateKey(bio, NULL,
+                                  ngx_http_autocert_no_passphrase_cb, NULL);
+    if (key == NULL) {
+        goto done;
+    }
+
+    if (!EVP_PKEY_is_a(key, "ML-DSA-65")) {
+        reason = "private key is not ML-DSA-65";
+        goto done;
+    }
+
+    reason = ngx_autocert_pq_leaf_check(leaf, key, &h->identifier);
+    if (reason == NULL) {
+        out->cert = leaf;
+        out->chain = chain;
+        out->key = key;
+        leaf = NULL;                      /* ownership transferred */
+        chain = NULL;
+        key = NULL;
+    }
+
+done:
+
+    if (bio != NULL) {
+        BIO_free(bio);
+    }
+    if (leaf != NULL) {
+        X509_free(leaf);
+    }
+    if (chain != NULL) {
+        sk_X509_pop_free(chain, X509_free);
+    }
+    if (key != NULL) {
+        EVP_PKEY_free(key);
+    }
+
+    return reason;
+}
+
+
+/* The same ownership and mode policy as a serving key, plus a single link. */
+static const char *
+ngx_autocert_pq_stat_check(ngx_autocert_stat_t *st)
+{
+    if (!S_ISREG(st->st_mode) || st->st_nlink != 1) {
+        return "not a single-link regular file";
+    }
+
+    if (st->st_mode & (S_IRWXG | S_IRWXO)) {
+        return "accessible by group/other";
+    }
+
+    if (st->st_uid != ngx_autocert_geteuid()) {
+        return "not owned by the worker euid";
+    }
+
+    if (st->st_size <= 0 || st->st_size > NGX_AUTOCERT_PQ_SNAPSHOT_MAX) {
+        return "file size out of range";
+    }
+
+    return NULL;
+}
+
+
+/*
+ * Read, verify and adopt the open snapshot into c->pq. Returns NULL on
+ * adoption, else the reject reason. The whole read buffer holds a private
+ * key: it is cleansed on every path before the scratch pool is destroyed.
+ */
+static const char *
+ngx_autocert_cache_pq_read(ngx_autocert_cert_t *c, int fd, ngx_str_t *store,
+    ngx_log_t *log)
+{
+    const char               *reason;
+    ngx_str_t                 data;
+    ngx_pool_t               *tmp;
+    ngx_autocert_stat_t       st;
+    ngx_autocert_slot_t       sl;
+    ngx_autocert_pq_header_t  h;
+
+    if (ngx_autocert_fstat(fd, &st) == -1) {
+        return "fstat failed";
+    }
+
+    reason = ngx_autocert_pq_stat_check(&st);
+    if (reason != NULL) {
+        return reason;
+    }
+
+    tmp = ngx_create_pool(4096, log);
+    if (tmp == NULL) {
+        return "out of memory";
+    }
+
+    ngx_str_null(&data);
+    ngx_memzero(&sl, sizeof(ngx_autocert_slot_t));
+    ngx_memzero(&h, sizeof(ngx_autocert_pq_header_t));
+
+    reason = ngx_http_autocert_read_pem(tmp, fd, st.st_size, &data) == NGX_OK
+             ? ngx_autocert_pq_parse_header(data.data, data.len, &h)
+             : "read failed";
+
+    if (reason == NULL) {
+        reason = ngx_autocert_pq_identifier(&h.identifier, store);
+    }
+
+    if (reason == NULL) {
+        reason = ngx_autocert_pq_payload(data.data, &h, &sl);
+    }
+
+    if (reason == NULL) {
+        /* Cold path: pq_checked was clear, so c->pq holds nothing yet. */
+        sl.mtime = st.st_mtime;
+        sl.size = st.st_size;
+        sl.uniq = st.st_ino;
+        c->pq = sl;
+        ngx_autocert_cache_pq_bytes += st.st_size;
+
+        ngx_log_error(NGX_LOG_NOTICE, log, 0,
+                      "autocert: loaded PQ standalone snapshot for \"%V\" "
+                      "(%O bytes)", store, st.st_size);
+    }
+
+    ngx_http_autocert_cleanse(&data);
+    ngx_destroy_pool(tmp);
+
+    return reason;
+}
+
+
+/* Open <store>/.pqc/<segment>/standalone; an absent file is the common case. */
+static void
+ngx_autocert_cache_pq_load(ngx_autocert_cert_t *c, ngx_str_t *store,
+    ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log)
+{
+    int          fd;
+    u_char       path[NGX_MAX_PATH], *p;
+    const char  *reason;
+
+    if (store->len == 0
+        || store->data[0] == '.'
+        || ngx_strlchr(store->data, store->data + store->len, '/') != NULL)
+    {
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
+                       "autocert: unsafe store key \"%V\" for PQ lookup",
+                       store);
+        return;
+    }
+
+    if (sctx->path.len + sizeof("/.pqc/") - 1 + store->len
+        + sizeof("/standalone") > NGX_MAX_PATH)
+    {
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+                      "autocert: ignoring PQ standalone snapshot for \"%V\": "
+                      "path too long", store);
+        return;
+    }
+
+    p = ngx_cpymem(path, sctx->path.data, sctx->path.len);
+    p = ngx_cpymem(p, "/.pqc/", sizeof("/.pqc/") - 1);
+    p = ngx_cpymem(p, store->data, store->len);
+    ngx_memcpy(p, "/standalone", sizeof("/standalone"));   /* incl NUL */
+
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
+                   "autocert: reading PQ snapshot for \"%V\"", store);
+
+    fd = ngx_autocert_open_file_path((const char *) path,
+                                     O_RDONLY | O_NONBLOCK);
+    if (fd == -1) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
+                           "autocert: no PQ snapshot for \"%V\"", store);
+            return;
+        }
+        reason = "open failed";
+
+    } else {
+        reason = ngx_autocert_cache_pq_read(c, fd, store, log);
+        ngx_autocert_close(fd);
+    }
+
+    if (reason != NULL) {
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+                      "autocert: ignoring PQ standalone snapshot for \"%V\": "
+                      "%s", store, reason);
+        ERR_clear_error();
+    }
+}
+
+
+/*
+ * Charge one refresh of `c` to the handshake load cap. A PQ cold load still
+ * owed under a policy that is not off costs one extra unit, but only from the
+ * general pool (or a still idle window): when that does not fit, the classical
+ * refresh is admitted alone at its usual cost and retry standing, and the PQ
+ * load stays owed. So PQ work never delays a classical refresh and never
+ * spends the retry reserve. *pq is set when the PQ cold load was paid for; a
+ * policy-off server never sets it, so it performs no PQ path build, open or
+ * stat.
+ */
+static ngx_uint_t
+ngx_autocert_cache_admit(ngx_autocert_cert_t *c,
+    ngx_autocert_serve_vhost_t *vhost, ngx_autocert_serve_ctx_t *sctx,
+    time_t now, ngx_uint_t *pq)
+{
+    *pq = vhost->pq_load && !c->pq_checked;
+
+    if (*pq
+        && ngx_autocert_loadcap_admit_retry_n(&ngx_autocert_cache_loadcap,
+               now, sctx->load_limit, sctx->slot_count + 1, 0))
+    {
+        return 1;
+    }
+
+    *pq = 0;
+
+    return ngx_autocert_loadcap_admit_retry_n(&ngx_autocert_cache_loadcap,
+               now, sctx->load_limit, sctx->slot_count, c->deferred);
+}
+
+
+/*
+ * Called only when ngx_autocert_cache_admit() paid for the PQ cold load. A
+ * rejected snapshot leaves c->pq empty and the classical slots serving;
+ * reload and replacement belong to PQC-10b.
+ */
+static void
+ngx_autocert_cache_pq_cold(ngx_autocert_cert_t *c, ngx_str_t *store,
+    ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log)
+{
+    c->pq_checked = 1;
+    ngx_autocert_cache_pq_load(c, store, sctx, log);
 }
 
 
