@@ -123,10 +123,18 @@ typedef struct {
                                   * (the install loop walks slots[] only);
                                   * mtime/size/uniq record the loaded file and
                                   * size is the byte tally charge. */
+    time_t              pq_seen_mtime; /* PQC-10b: identity of the last */
+    off_t               pq_seen_size;  /* snapshot file given a content */
+    ngx_file_uniq_t     pq_seen_uniq;  /* verdict (adopted or rejected) */
+    time_t              pq_retry;    /* no PQ file work before this time after
+                                      * a transient failure */
     time_t              checked; /* last time we stat()'d, coarse (all slots) */
     unsigned            runtime:1;
     unsigned            pq_checked:1; /* an admitted refresh under a PQ policy
-                                       * already looked for the snapshot */
+                                       * paid the cold load; later refreshes
+                                       * stat and reload the snapshot warm */
+    unsigned            pq_backoff:3; /* transient retry delay is
+                                       * 2^pq_backoff seconds */
     unsigned            deferred:1; /* the handshake load budget denied this
                                      * name in an earlier window and it has not
                                      * refreshed since. Set on denial, cleared
@@ -274,8 +282,10 @@ static ngx_int_t ngx_http_autocert_install_dummy(SSL_CTX *ctx, ngx_log_t *log);
 static ngx_uint_t ngx_autocert_cache_admit(ngx_autocert_cert_t *c,
     ngx_autocert_serve_vhost_t *vhost, ngx_autocert_serve_ctx_t *sctx,
     time_t now, ngx_uint_t *pq);
-static void ngx_autocert_cache_pq_cold(ngx_autocert_cert_t *c,
-    ngx_str_t *store, ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log);
+static void ngx_autocert_cache_pq_drop(ngx_autocert_cert_t *c);
+static void ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c,
+    ngx_str_t *store, ngx_autocert_serve_ctx_t *sctx, time_t now,
+    ngx_uint_t paid, ngx_log_t *log);
 static int ngx_http_autocert_alpn_select(ngx_ssl_conn_t *ssl_conn,
     const unsigned char **out, unsigned char *outlen, const unsigned char *in,
     unsigned int inlen, void *arg);
@@ -956,11 +966,26 @@ ngx_autocert_cache_free(ngx_autocert_cert_t *c)
     for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
         ngx_autocert_slot_release(&c->slots[s]);
     }
+    ngx_autocert_cache_pq_drop(c);
+    ngx_free(c);
+}
+
+
+/*
+ * Release the held PQ generation and its byte charge. The cache owns one
+ * reference per object; a connection that installed them holds its own, so a
+ * swap, removal, purge or eviction never frees live material.
+ */
+static void
+ngx_autocert_cache_pq_drop(ngx_autocert_cert_t *c)
+{
     if (c->pq.cert != NULL) {
         ngx_autocert_cache_pq_bytes -= c->pq.size;
     }
     ngx_autocert_slot_release(&c->pq);
-    ngx_free(c);
+    c->pq.mtime = -1;
+    c->pq.size = 0;
+    c->pq.uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
 }
 
 
@@ -1007,6 +1032,8 @@ ngx_autocert_cache_get(ngx_str_t *store, uint32_t hash, ngx_uint_t runtime)
     }
     c->pq.mtime = -1;
     c->pq.uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
+    c->pq_seen_mtime = -1;
+    c->pq_seen_uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
 
     if (runtime) {
         if (ngx_autocert_cache_runtime_count >= NGX_AUTOCERT_REQUESTS_MAX) {
@@ -1631,9 +1658,11 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                                                       sctx, c->log);
             }
 
-            /* PQC-10a: cold load of the private PQ slot; never installed. */
-            if (pq) {
-                ngx_autocert_cache_pq_cold(cert, &store, sctx, c->log);
+            /* The private PQ slot, never installed: the cold load the
+             * admission paid for, or a warm stat-and-reload (PQC-10b). */
+            if (pq || (vhost->pq_load && cert->pq_checked)) {
+                ngx_autocert_cache_pq_refresh(cert, &store, sctx, now, pq,
+                                              c->log);
             }
 
         } else if (now != cert->checked) {
@@ -2062,6 +2091,7 @@ done:
 #define NGX_AUTOCERT_PQ_SNAPSHOT_MAX                                         \
     (NGX_AUTOCERT_PQ_HEADER_MAX + 256 * 1024 + 16 * 1024)
 #define NGX_AUTOCERT_PQ_COUNT_DIGITS  7
+#define NGX_AUTOCERT_PQ_BACKOFF_MAX   6     /* 2^6 = 64 s transient retry cap */
 
 #define NGX_AUTOCERT_PQ_F_VARIANT     0
 #define NGX_AUTOCERT_PQ_F_ALGORITHM   1
@@ -2389,29 +2419,26 @@ ngx_autocert_pq_stat_check(ngx_autocert_stat_t *st)
 
 
 /*
- * Read, verify and adopt the open snapshot into c->pq. Returns NULL on
- * adoption, else the reject reason. The whole read buffer holds a private
- * key: it is cleansed on every path before the scratch pool is destroyed.
+ * Read, verify and adopt the snapshot open on `fd` (described by `st`) into
+ * c->pq. Returns NULL on adoption, else the reject reason; *final is set when
+ * the reason is a verdict on the complete file content, which re-reading the
+ * same file cannot change. The held generation is replaced only on success,
+ * so a rejected replacement keeps the last good one. The whole read buffer
+ * holds a private key: it is cleansed on every path before the scratch pool
+ * is destroyed.
  */
 static const char *
-ngx_autocert_cache_pq_read(ngx_autocert_cert_t *c, int fd, ngx_str_t *store,
+ngx_autocert_cache_pq_read(ngx_autocert_cert_t *c, int fd,
+    ngx_autocert_stat_t *st, ngx_str_t *store, ngx_uint_t *final,
     ngx_log_t *log)
 {
     const char               *reason;
     ngx_str_t                 data;
     ngx_pool_t               *tmp;
-    ngx_autocert_stat_t       st;
     ngx_autocert_slot_t       sl;
     ngx_autocert_pq_header_t  h;
 
-    if (ngx_autocert_fstat(fd, &st) == -1) {
-        return "fstat failed";
-    }
-
-    reason = ngx_autocert_pq_stat_check(&st);
-    if (reason != NULL) {
-        return reason;
-    }
+    *final = 0;
 
     tmp = ngx_create_pool(4096, log);
     if (tmp == NULL) {
@@ -2422,29 +2449,34 @@ ngx_autocert_cache_pq_read(ngx_autocert_cert_t *c, int fd, ngx_str_t *store,
     ngx_memzero(&sl, sizeof(ngx_autocert_slot_t));
     ngx_memzero(&h, sizeof(ngx_autocert_pq_header_t));
 
-    reason = ngx_http_autocert_read_pem(tmp, fd, st.st_size, &data) == NGX_OK
-             ? ngx_autocert_pq_parse_header(data.data, data.len, &h)
-             : "read failed";
+    if (ngx_http_autocert_read_pem(tmp, fd, st->st_size, &data) != NGX_OK) {
+        reason = "read failed";
 
-    if (reason == NULL) {
-        reason = ngx_autocert_pq_identifier(&h.identifier, store);
+    } else {
+        *final = 1;
+        reason = ngx_autocert_pq_parse_header(data.data, data.len, &h);
+
+        if (reason == NULL) {
+            reason = ngx_autocert_pq_identifier(&h.identifier, store);
+        }
+
+        if (reason == NULL) {
+            reason = ngx_autocert_pq_payload(data.data, &h, &sl);
+        }
     }
 
     if (reason == NULL) {
-        reason = ngx_autocert_pq_payload(data.data, &h, &sl);
-    }
-
-    if (reason == NULL) {
-        /* Cold path: pq_checked was clear, so c->pq holds nothing yet. */
-        sl.mtime = st.st_mtime;
-        sl.size = st.st_size;
-        sl.uniq = st.st_ino;
+        /* Generation swap: the previous one is released only now. */
+        ngx_autocert_cache_pq_drop(c);
+        sl.mtime = st->st_mtime;
+        sl.size = st->st_size;
+        sl.uniq = st->st_ino;
         c->pq = sl;
-        ngx_autocert_cache_pq_bytes += st.st_size;
+        ngx_autocert_cache_pq_bytes += st->st_size;
 
         ngx_log_error(NGX_LOG_NOTICE, log, 0,
                       "autocert: loaded PQ standalone snapshot for \"%V\" "
-                      "(%O bytes)", store, st.st_size);
+                      "(%O bytes)", store, st->st_size);
     }
 
     ngx_http_autocert_cleanse(&data);
@@ -2454,14 +2486,48 @@ ngx_autocert_cache_pq_read(ngx_autocert_cert_t *c, int fd, ngx_str_t *store,
 }
 
 
-/* Open <store>/.pqc/<segment>/standalone; an absent file is the common case. */
+/* The snapshot is gone: drop the held generation and forget the file. */
 static void
-ngx_autocert_cache_pq_load(ngx_autocert_cert_t *c, ngx_str_t *store,
+ngx_autocert_cache_pq_absent(ngx_autocert_cert_t *c, ngx_str_t *store,
+    ngx_log_t *log)
+{
+    if (c->pq.cert != NULL) {
+        ngx_autocert_cache_pq_drop(c);
+        ngx_log_error(NGX_LOG_NOTICE, log, 0,
+                      "autocert: dropped PQ standalone snapshot for \"%V\": "
+                      "file removed", store);
+
+    } else {
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
+                       "autocert: no PQ snapshot for \"%V\"", store);
+    }
+
+    c->pq_seen_mtime = -1;
+    c->pq_seen_size = 0;
+    c->pq_seen_uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
+}
+
+
+/* The open snapshot is the file the last verdict was given on. */
+static ngx_inline ngx_uint_t
+ngx_autocert_cache_pq_seen(ngx_autocert_cert_t *c, ngx_autocert_stat_t *st)
+{
+    return c->pq_seen_mtime == st->st_mtime
+           && c->pq_seen_size == st->st_size
+           && c->pq_seen_uniq == st->st_ino;
+}
+
+
+/*
+ * Build <store path>/.pqc/<segment>/standalone into `path` (NGX_MAX_PATH).
+ * NGX_DECLINED: the store key cannot name a snapshot segment (nothing to
+ * look up); NGX_AGAIN: the path does not fit.
+ */
+static ngx_int_t
+ngx_autocert_cache_pq_path(u_char *path, ngx_str_t *store,
     ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log)
 {
-    int          fd;
-    u_char       path[NGX_MAX_PATH], *p;
-    const char  *reason;
+    u_char  *p;
 
     if (store->len == 0
         || store->data[0] == '.'
@@ -2470,22 +2536,52 @@ ngx_autocert_cache_pq_load(ngx_autocert_cert_t *c, ngx_str_t *store,
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
                        "autocert: unsafe store key \"%V\" for PQ lookup",
                        store);
-        return;
+        return NGX_DECLINED;
     }
 
     if (sctx->path.len + sizeof("/.pqc/") - 1 + store->len
         + sizeof("/standalone") > NGX_MAX_PATH)
     {
-        ngx_log_error(NGX_LOG_WARN, log, 0,
-                      "autocert: ignoring PQ standalone snapshot for \"%V\": "
-                      "path too long", store);
-        return;
+        return NGX_AGAIN;
     }
 
     p = ngx_cpymem(path, sctx->path.data, sctx->path.len);
     p = ngx_cpymem(p, "/.pqc/", sizeof("/.pqc/") - 1);
     p = ngx_cpymem(p, store->data, store->len);
     ngx_memcpy(p, "/standalone", sizeof("/standalone"));   /* incl NUL */
+
+    return NGX_OK;
+}
+
+
+/*
+ * Open <store>/.pqc/<segment>/standalone and compare the pinned file with the
+ * last one given a verdict, by the mtime/size/uniq triple the classical slots
+ * use. Returns NGX_OK when there is nothing to report (adopted, unchanged or
+ * absent), NGX_DECLINED for a final reject and NGX_AGAIN for a transient
+ * failure, both with *reason set, and NGX_BUSY when the load budget denied a
+ * warm read. An unchanged file costs one open and fstat.
+ */
+static ngx_int_t
+ngx_autocert_cache_pq_load(ngx_autocert_cert_t *c, ngx_str_t *store,
+    ngx_autocert_serve_ctx_t *sctx, time_t now, ngx_uint_t paid,
+    const char **reason, ngx_log_t *log)
+{
+    int                  fd;
+    u_char               path[NGX_MAX_PATH];
+    ngx_int_t            rc;
+    ngx_uint_t           final;
+    ngx_autocert_stat_t  st;
+
+    rc = ngx_autocert_cache_pq_path(path, store, sctx, log);
+    if (rc == NGX_DECLINED) {
+        return NGX_OK;
+    }
+
+    if (rc == NGX_AGAIN) {
+        *reason = "path too long";
+        return NGX_AGAIN;
+    }
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
                    "autocert: reading PQ snapshot for \"%V\"", store);
@@ -2494,23 +2590,57 @@ ngx_autocert_cache_pq_load(ngx_autocert_cert_t *c, ngx_str_t *store,
                                      O_RDONLY | O_NONBLOCK);
     if (fd == -1) {
         if (errno == ENOENT || errno == ENOTDIR) {
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
-                           "autocert: no PQ snapshot for \"%V\"", store);
-            return;
+            ngx_autocert_cache_pq_absent(c, store, log);
+            return NGX_OK;
         }
-        reason = "open failed";
+        *reason = "open failed";
+        return NGX_AGAIN;
+    }
 
-    } else {
-        reason = ngx_autocert_cache_pq_read(c, fd, store, log);
+    /* Owner, mode and link count can change without the triple changing,
+     * so a policy reject is retried like an I/O failure. */
+    *reason = ngx_autocert_fstat(fd, &st) == -1
+              ? "fstat failed" : ngx_autocert_pq_stat_check(&st);
+    if (*reason != NULL) {
         ngx_autocert_close(fd);
+        return NGX_AGAIN;
     }
 
-    if (reason != NULL) {
-        ngx_log_error(NGX_LOG_WARN, log, 0,
-                      "autocert: ignoring PQ standalone snapshot for \"%V\": "
-                      "%s", store, reason);
-        ERR_clear_error();
+    if (ngx_autocert_cache_pq_seen(c, &st)) {
+        ngx_autocert_close(fd);
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
+                       "autocert: PQ snapshot for \"%V\" unchanged", store);
+        return NGX_OK;
     }
+
+    /* A warm read is a PQ-only refresh: one unit from the general pool. A
+     * first attempt never reaches the retry reserve, and one unit always fits
+     * the general pool, so it never takes the wedge guard either. */
+    if (!paid
+        && !ngx_autocert_loadcap_admit_retry_n(&ngx_autocert_cache_loadcap,
+                now, sctx->load_limit, 1, 0))
+    {
+        ngx_autocert_close(fd);
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
+                       "autocert: handshake load budget exhausted, PQ "
+                       "snapshot for \"%V\" deferred", store);
+        return NGX_BUSY;
+    }
+
+    /* Read the pinned fd: the recorded triple and the bytes describe one
+     * file even while a publisher renames a new one into place. */
+    *reason = ngx_autocert_cache_pq_read(c, fd, &st, store, &final, log);
+    ngx_autocert_close(fd);
+
+    if (*reason != NULL && !final) {
+        return NGX_AGAIN;
+    }
+
+    c->pq_seen_mtime = st.st_mtime;
+    c->pq_seen_size = st.st_size;
+    c->pq_seen_uniq = st.st_ino;
+
+    return *reason == NULL ? NGX_OK : NGX_DECLINED;
 }
 
 
@@ -2556,16 +2686,57 @@ ngx_autocert_cache_admit(ngx_autocert_cert_t *c,
 
 
 /*
- * Called only when ngx_autocert_cache_admit() paid for the PQ cold load. A
- * rejected snapshot leaves c->pq empty and the classical slots serving;
- * reload and replacement belong to PQC-10b.
+ * PQC-10b: refresh the private PQ slot inside an admitted refresh window, so
+ * at most once per second per name. `paid` is set when
+ * ngx_autocert_cache_admit() charged the cold load; a warm refresh charges
+ * only an actual read. A generation past not_after is purged without I/O. A
+ * final reject is not re-read until the file changes. A transient failure
+ * keeps the last good generation and is retried after 1, 2, 4 ... 64 seconds,
+ * so a persistently unreadable file is never re-read on every refresh.
  */
 static void
-ngx_autocert_cache_pq_cold(ngx_autocert_cert_t *c, ngx_str_t *store,
-    ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log)
+ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
+    ngx_autocert_serve_ctx_t *sctx, time_t now, ngx_uint_t paid,
+    ngx_log_t *log)
 {
+    ngx_int_t    rc;
+    const char  *reason = NULL;
+
     c->pq_checked = 1;
-    ngx_autocert_cache_pq_load(c, store, sctx, log);
+
+    /* 0 is a time parse error, not "now": the purge fails closed too. */
+    if (c->pq.cert != NULL
+        && X509_cmp_time(X509_get0_notAfter(c->pq.cert), &now) <= 0)
+    {
+        ngx_autocert_cache_pq_drop(c);
+        ngx_log_error(NGX_LOG_NOTICE, log, 0,
+                      "autocert: purged expired PQ standalone snapshot for "
+                      "\"%V\"", store);
+    }
+
+    if (now < c->pq_retry) {
+        return;
+    }
+
+    rc = ngx_autocert_cache_pq_load(c, store, sctx, now, paid, &reason, log);
+
+    if (rc == NGX_AGAIN) {
+        c->pq_retry = now + ((time_t) 1 << c->pq_backoff);
+        if (c->pq_backoff < NGX_AUTOCERT_PQ_BACKOFF_MAX) {
+            c->pq_backoff++;
+        }
+
+    } else if (rc != NGX_BUSY) {
+        c->pq_retry = 0;
+        c->pq_backoff = 0;
+    }
+
+    if (reason != NULL) {
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+                      "autocert: ignoring PQ standalone snapshot for \"%V\": "
+                      "%s", store, reason);
+        ERR_clear_error();
+    }
 }
 
 
