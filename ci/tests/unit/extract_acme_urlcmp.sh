@@ -5,7 +5,8 @@
 # against <ngx_core.h> plus ngx_string.o and the pool objects.
 #
 # ngx_autocert_acme.c:    url_part_safe, parse_url, uri_unit, uri_equal,
-#                         compare_url, same_resource, compare_resource
+#                         compare_url, same_origin, same_resource,
+#                         compare_resource
 # ngx_autocert_account.c: url_comparable (the 409 keyChange guard)
 #
 # Both sources pull in the ACME client, resolver, SSL and event code, so only
@@ -51,7 +52,8 @@ slice_into() {
 
 for fn in ngx_autocert_acme_url_part_safe ngx_autocert_acme_parse_url \
 	ngx_autocert_acme_uri_unit ngx_autocert_acme_uri_equal \
-	ngx_autocert_acme_compare_url ngx_autocert_acme_same_resource \
+	ngx_autocert_acme_compare_url ngx_autocert_acme_same_origin \
+	ngx_autocert_acme_same_resource \
 	ngx_autocert_acme_compare_resource; do
 	slice_into "$ACME" "$fn"
 done

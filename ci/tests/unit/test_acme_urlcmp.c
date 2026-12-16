@@ -90,12 +90,19 @@ comparable(const char *url)
 }
 
 
-/* The 409 decision in rollover_done: only a comparison of two comparable
- * URLs that returns NGX_DECLINED is a definitive rejection. */
+/* The 409 decision in rollover_done: a Location outside the account's
+ * origin stays unknown (kid already passed that check against the directory
+ * URL), and only a comparison of two comparable URLs that returns
+ * NGX_DECLINED is a definitive rejection. */
 static int
 classify(const char *loc, const char *kid)
 {
     ngx_int_t  rc;
+    ngx_str_t  l = str(loc), k = str(kid);
+
+    if (!ngx_autocert_acme_same_origin(pool, &l, &k)) {
+        return UNKNOWN;
+    }
 
     if (!comparable(loc) || !comparable(kid)) {
         return UNKNOWN;
@@ -200,10 +207,21 @@ main(void)
           "409: a valid distinct URL is different");
     CHECK(classify("https://ca.example/acme/%61cct/1", kid) == SAME,
           "409: an equivalent spelling is the same");
+    CHECK(classify("https://other.example/acme/acct/1", kid) == UNKNOWN,
+          "409: a Location of another origin is unknown, keys kept");
+    /* same_origin parses both URLs (allocations 1 and 2); the comparison
+     * that follows parses them again (3 and 4). Fail one in each stage. */
     alloc_calls = 0;
     alloc_fail_at = 1;
     CHECK(classify("https://ca.example/acme/acct/2", kid) == UNKNOWN,
+          "409: an origin check that cannot allocate is unknown, keys kept");
+    CHECK(alloc_calls == 1, "409: the failure landed in the origin check");
+    alloc_calls = 0;
+    alloc_fail_at = 3;
+    CHECK(classify("https://ca.example/acme/acct/2", kid) == UNKNOWN,
           "409: a comparison that cannot allocate is unknown, keys kept");
+    CHECK(alloc_calls == 3,
+          "409: the failure landed in the comparison, after the origin check");
     alloc_fail_at = 0;
 
     ngx_destroy_pool(pool);
