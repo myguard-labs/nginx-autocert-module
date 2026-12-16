@@ -354,13 +354,20 @@ same-origin URL of another account, when both it and the account URL are
 well-formed: valid percent escapes, no dot segment and no fragment. 408,
 other 409 responses, badNonce problems (a 400 one is retried once
 first), 5xx, transport failures and 4xx responses
-without such a type are uncertain. After an interrupted or
-uncertain change, orders wait until the CA confirms the replacement key for
-the original account. The next eligible bootstrap can retry with that same
+without such a type are uncertain. A 409 whose `Location` is exactly the
+account URL shows that the CA already bound the replacement key to the
+account, so the module promotes that key; another spelling of that URL stays
+uncertain. After an interrupted or uncertain change, orders wait until the
+CA confirms the replacement key for the original account. The next eligible bootstrap can retry with that same
 pending key if the CA still accepts the old key. A rejected retry never
 settles the earlier request, so both keys stay. If the CA rejects the old
 key's algorithm during recovery, or the old key names another account URL,
 the module checks the pending key instead, without a retry.
+A recovery probe accepts another spelling of the account URL when both URLs
+are well-formed.
+If the CA rejects the pending key's algorithm as well, nginx stops
+registering with that CA and keeps both files until it is reloaded or
+restarted.
 Keep both files and use a build with rollover recovery while the change is
 pending.
 A change the CA never applied can stay pending: each bootstrap then logs
@@ -369,7 +376,10 @@ Setting the directive to `off` stops keyChange retries but does not release
 orders. Move the pending key aside only when the CA confirms both that the
 original key still controls the account and that the interrupted change can
 no longer take effect: stop nginx, move `account.key.next` out of the key
-directory and start nginx again. A lookup with the old key alone is not
+directory and start nginx again. With the directive still `on`, the new
+process generates another replacement key and sends a new change; set
+`autocert_pqc_account_rollover off;` before starting nginx when no new
+attempt is wanted. A lookup with the old key alone is not
 enough, because the CA can still apply a delayed change, and the pending key
 is then the only key for the account. Without both confirmations, keep both
 files: once the change takes effect, the module promotes the pending key when

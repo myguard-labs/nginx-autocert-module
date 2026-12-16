@@ -8,13 +8,19 @@ Changes unreleased
        classical account, except 408, 409 and badNonce problems.
        So does a 409 whose Location is one safe, same-origin URL of another
        account, when both it and the account URL are well-formed (valid
-       percent escapes, no dot segment or fragment). Any other reply leaves
-       the change pending, and orders wait.
+       percent escapes, no dot segment or fragment). A 409 whose Location
+       is exactly the account URL promotes the replacement key, as a 200
+       confirming the change does. Any other reply leaves the change
+       pending, and orders wait.
        Orders also wait while the CA may still apply an interrupted change.
        A later eligible bootstrap can retry using the same pending key; a
        rejected retry keeps both keys.
        Recovery checks the pending key when the CA rejects the old key's
-       algorithm or the old key names another account URL. Default off.
+       algorithm or the old key names another account URL; another
+       spelling of the account URL counts as that URL when both are
+       well-formed. If the CA rejects the pending key's algorithm too, the
+       worker stops registering with that CA until reload and keeps both
+       keys. Default off.
        Turning it off does not release orders that wait on a pending change;
        the README describes the manual recovery.
 

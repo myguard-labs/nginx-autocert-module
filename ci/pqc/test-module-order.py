@@ -2497,11 +2497,17 @@ KEY_CHANGE_UNCERTAIN_PROBLEMS = {
     "roll-problem-type-number": (400, {"type": 1}),
     "roll-problem-empty-type": (400, {"type": ""}),
 }
-# Applied keyChanges answered with a badNonce problem and a status other
-# than 400 (RFC 8555 s6.5), which the POST layer must not retry.
+# Applied keyChanges answered with a badNonce problem the POST layer must
+# not retry: a status other than 400 (RFC 8555 s6.5), or a 400 whose
+# duplicate type members make the problem ambiguous.
+DUPLICATE_TYPE_BAD_NONCE = (
+    b'{"type":"urn:ietf:params:acme:error:badNonce",'
+    b'"type":"urn:ietf:params:acme:error:malformed"}'
+)
 KEY_CHANGE_APPLIED_BAD_NONCE = {
-    "roll-bad-nonce-408": 408,
-    "roll-bad-nonce-500": 500,
+    "roll-bad-nonce-408": (408, BAD_NONCE),
+    "roll-bad-nonce-500": (500, BAD_NONCE),
+    "roll-bad-nonce-duplicate-type": (400, DUPLICATE_TYPE_BAD_NONCE),
 }
 KEY_CHANGE_REJECTION_LOGS = {
     "roll-bad-public-key": (
@@ -4632,6 +4638,7 @@ ROLLOVER_PQ = {
     "roll-bad-nonce",
     "roll-bad-nonce-408",
     "roll-bad-nonce-500",
+    "roll-bad-nonce-duplicate-type",
     "roll-no-location",
     "roll-same-conflict",
     "roll-conflict-equivalent",
@@ -4643,6 +4650,8 @@ ROLLOVER_PQ = {
     "roll-crash",
     "roll-parent-sync-interrupted",
     "roll-old-alg-dropped",
+    "roll-pending-equivalent",
+    "roll-replay-equivalent",
 }
 ROLLOVER_MARKERS = {
     "roll-marker-other",
@@ -4651,6 +4660,7 @@ ROLLOVER_MARKERS = {
     "roll-marker-origin",
     "roll-marker-unsafe",
     "roll-unmarked-old-alg",
+    "roll-marker-both-alg",
 }
 ROLLOVER = sorted(
     ROLLOVER_DISABLED
@@ -4663,6 +4673,7 @@ ROLLOVER = sorted(
         "roll-conflict-fragment",
         "roll-rebind-unapplied",
         "roll-pending-other",
+        "roll-pending-kid-dot-segment",
         "roll-publish-collision",
         "roll-next-stat-error",
         "roll-replay-sync-error",
@@ -4716,6 +4727,10 @@ class RolloverHandler(MldsaHandler):
             # the pending key was never submitted and must not be probed.
             self.reply(400, {**BAD_ALG, "algorithms": ["ML-DSA-65"]})
             return
+        if ca.scenario == "roll-marker-both-alg":
+            # The CA now accepts neither the old nor the pending algorithm.
+            self.reply(400, {**BAD_ALG, "algorithms": ["RS256"]})
+            return
         if only_existing and ca.rebound and self.account_key[2] == ca.original_spki:
             self.reply(200, {"status": "valid"}, location="/another-account")
             return
@@ -4744,6 +4759,17 @@ class RolloverHandler(MldsaHandler):
         if ca.scenario == "roll-pending-other" and only_existing:
             # The CA applied the change but names another account URL.
             location = "/another-account"
+        if (
+            ca.scenario in {"roll-pending-equivalent", "roll-replay-equivalent"}
+            and only_existing
+        ):
+            # Probes name the account URL with an escaped unreserved
+            # character, which is the same account.
+            location = "/%61ccount-id"
+        if ca.scenario == "roll-pending-kid-dot-segment" and only_existing:
+            # The stored account URL in another spelling. Both URLs have a
+            # dot segment, so recovery cannot compare them.
+            location = "/x/%2E%2E/account-id"
         ca.account_nonce = self.reply(
             status, {"status": "valid"}, location=location, headers=headers
         )
@@ -4837,6 +4863,7 @@ class RolloverHandler(MldsaHandler):
                 "roll-retry",
                 "roll-recovery-start-error",
                 "roll-replay-sync-error",
+                "roll-replay-equivalent",
                 *KEY_CHANGE_REPLAY_REJECTIONS,
             }
             and len(ca.changes) == 1
@@ -4866,9 +4893,13 @@ class RolloverHandler(MldsaHandler):
 
         ca.account = candidate
         if ca.scenario in KEY_CHANGE_APPLIED_BAD_NONCE:
-            self.reply(KEY_CHANGE_APPLIED_BAD_NONCE[ca.scenario], BAD_NONCE)
+            self.reply(*KEY_CHANGE_APPLIED_BAD_NONCE[ca.scenario])
             return
-        if ca.scenario == "roll-old-alg-dropped":
+        if ca.scenario in {
+            "roll-old-alg-dropped",
+            "roll-pending-equivalent",
+            "roll-pending-kid-dot-segment",
+        }:
             self.reply(503, {})
             return
         if ca.scenario == "roll-crash":
@@ -4943,7 +4974,10 @@ class RolloverCA(MldsaCA):
             # The pending marker would exceed the 64 KiB key file limit.
             self.account_path = "/account-id/" + "k" * 65536
             self.jws_limit = 1 << 20
-        elif scenario == "roll-conflict-kid-dot-segment":
+        elif scenario in {
+            "roll-conflict-kid-dot-segment",
+            "roll-pending-kid-dot-segment",
+        }:
             # newAccount and every lookup name the account with a dot segment.
             self.account_path = "/x/../account-id"
 
@@ -4991,6 +5025,7 @@ error_log {path}/error.log debug;
 env RECOVERY_CONNECT_TRIGGER;
 env RECOVERY_STAT_TRIGGER;
 env AUTOCERT_TEST_ROLLOVER;
+env AUTOCERT_TEST_BOOTSTRAP_COMPLETED;
 events {{ worker_connections 64; }}
 http {{
     autocert_ca {ca.base}/directory;
@@ -5110,6 +5145,10 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             env = (os.environ if env is None else env) | {
                 "AUTOCERT_TEST_ROLLOVER": test_rollover
             }
+        if scenario == "roll-marker-both-alg":
+            env = (os.environ if env is None else env) | {
+                "AUTOCERT_TEST_BOOTSTRAP_COMPLETED": "1"
+            }
 
         def start():
             child = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL)
@@ -5162,7 +5201,7 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
                 "pending account rollover unresolved"
                 if scenario == "roll-marker-other"
                 else "account key recovery failed"
-                if scenario == "roll-unmarked-old-alg"
+                if scenario in {"roll-unmarked-old-alg", "roll-marker-both-alg"}
                 else "marked pending key is not ML-DSA-65"
                 if scenario == "roll-marker-classical"
                 else "invalid pending account rollover marker"
@@ -5173,7 +5212,7 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             assert not ca.orders and not ca.changes
             expected_posts = (
                 [(True, alg), (True, "ML-DSA-65")]
-                if scenario == "roll-marker-other"
+                if scenario in {"roll-marker-other", "roll-marker-both-alg"}
                 else [(True, alg)]
                 if scenario == "roll-unmarked-old-alg"
                 else []
@@ -5182,6 +5221,18 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             rebind = "the old account key names another ACME account URL"
             assert (rebind in log.read_text()) == (scenario == "roll-marker-other")
             assert "neither account key exists" not in log.read_text()
+            if scenario == "roll-marker-both-alg":
+                # The pending key's badSignatureAlgorithm ends the CA for
+                # this worker: the bootstrap pass ends without a retry.
+                done = "autocert: test bootstrap pass completed"
+                wait_for(lambda: done in log.read_text(), proc, ca, log, done)
+                notes = log.read_text()
+                assert "account key recovery failed, status 400" in notes
+                assert "retrying bootstrap for the dead CA(s)" not in notes, (
+                    "a CA that rejects both key algorithms was retried"
+                )
+                assert ca.account_posts == expected_posts, ca.account_posts
+                assert pending.read_bytes() == planted_pending
             print(f"PASS {scenario}: original account and pending key retained")
             return
         if scenario == "roll-crash":
@@ -5216,6 +5267,16 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             assert dropped == 2, dropped
             config.write_text(classical)
             proc.send_signal(signal.SIGHUP)
+            # The driver logs this after the reload freed the old account,
+            # which detaches it from the keygen task.
+            rearmed = "re-arming driver against new cycle"
+            wait_for(
+                lambda: rearmed in log.read_text(),
+                proc,
+                ca,
+                log,
+                "the reload did not retire the old account",
+            )
             gate.touch()
             wait_for(
                 lambda: "released rollover key of a retired account" in log.read_text(),
@@ -5235,8 +5296,9 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             print(f"PASS {scenario}: retired account's late rollover key released")
             return
 
-        if scenario == "roll-pending-other":
-            # A pending-key 200 naming another account URL cannot promote
+        if scenario in {"roll-pending-other", "roll-pending-kid-dot-segment"}:
+            # A pending-key 200 naming another account URL, or a spelling
+            # of the account URL that cannot be compared, cannot promote
             # that key, so recovery fails and both keys stay.
             failed = "account key recovery failed, status 200"
             wait_for(lambda: failed in log.read_text(), proc, ca, log, failed)
@@ -5260,6 +5322,7 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             "roll-error",
             "roll-retry",
             "roll-nonce-limit",
+            "roll-replay-equivalent",
         }
         first_proc = proc
         if scenario in uncertain or scenario in {
@@ -5481,6 +5544,7 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             "roll-error",
             "roll-retry",
             "roll-recovery-start-error",
+            "roll-replay-equivalent",
         }:
             changes = 2
         if scenario == "roll-nonce-limit":
@@ -5507,7 +5571,7 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
         if scenario in KEY_CHANGE_APPLIED_BAD_NONCE:
             # Retrying would replace the uncertain reply to the applied
             # change with the CA's answer to a stale old-key request.
-            status = KEY_CHANGE_APPLIED_BAD_NONCE[scenario]
+            status = KEY_CHANGE_APPLIED_BAD_NONCE[scenario][0]
             assert f"keyChange outcome is uncertain, status {status}" in notes
             assert "badNonce, re-fetching nonce and retrying POST" not in notes
             assert "keyChange rejected" not in notes
@@ -5519,6 +5583,16 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             )
             assert "account key recovery failed" not in notes
             assert proc is first_proc, "roll-rebind needed a restart"
+        if scenario in {"roll-pending-equivalent", "roll-replay-equivalent"}:
+            # Another spelling of the account URL names the same account:
+            # the pending key's 200 promotes it, and the old key's 200
+            # allows the replay. Every kid POST still signs with the stored
+            # account URL (RolloverHandler checks it).
+            assert "the old account key names another ACME account URL" not in notes
+            assert "account key recovery failed, status 200" not in notes
+            if scenario == "roll-pending-equivalent":
+                assert "account key recovery failed" not in notes
+                assert proc is first_proc, "the pending key was not promoted at once"
         if scenario == "roll-long-kid":
             assert "with its rollover marker exceeds 65536 bytes" in notes, (
                 "the size-limit failure was not logged"
@@ -5575,6 +5649,7 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             "roll-wrong-location",
             "roll-duplicate-location",
             "roll-old-alg-dropped",
+            "roll-pending-equivalent",
             *KEY_CHANGE_APPLIED_BAD_NONCE,
         }:
             probes = [(True, alg), (True, "ML-DSA-65")]
@@ -5583,6 +5658,7 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             "roll-retry",
             "roll-nonce-limit",
             "roll-recovery-start-error",
+            "roll-replay-equivalent",
         }:
             probes.append((True, alg))
         if scenario == "roll-late":

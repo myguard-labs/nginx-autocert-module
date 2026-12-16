@@ -1428,6 +1428,67 @@ ngx_autocert_account_location(ngx_autocert_acme_request_t *req,
 
 
 /*
+ * Whether ngx_autocert_acme_same_resource() can show that a CA-supplied URL
+ * names another resource: every '%' starts an escape, and there is no
+ * fragment or dot segment ("." or "..", in any escaped spelling). Such
+ * URLs may spell the same resource differently (RFC 3986 3.5, 6.2.2.3), so
+ * they prove nothing. The rules match the order.c alternate-link guard.
+ * Callers check both operands: the stored account URL came from the CA too.
+ */
+static ngx_uint_t
+ngx_autocert_account_url_comparable(ngx_str_t *url)
+{
+    u_char      *p, *last;
+    ngx_uint_t   dots, other;
+
+    last = url->data + url->len;
+
+    for (p = url->data; p < last; p++) {
+        if (*p == '#'
+            || (*p == '%'
+                && (last - p < 3 || ngx_hextoi(p + 1, 2) == NGX_ERROR)))
+        {
+            return 0;
+        }
+    }
+
+    /* The caller checked the origin, so the URL starts with "https://". */
+    for (p = url->data + sizeof("https://") - 1;
+         p < last && *p != '/' && *p != '?';
+         p++)
+    {
+        /* void */
+    }
+
+    while (p < last && *p == '/') {
+        dots = 0;
+        other = 0;
+
+        for (p++; p < last && *p != '/' && *p != '?'; p++) {
+            if (*p == '.') {
+                dots++;
+
+            } else if (last - p >= 3 && p[0] == '%' && p[1] == '2'
+                       && (p[2] == 'e' || p[2] == 'E'))
+            {
+                dots++;
+                p += 2;
+
+            } else {
+                other = 1;
+            }
+        }
+
+        if (!other && (dots == 1 || dots == 2)) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
+/*
  * An authenticated 200 for a marked pending key proves that the original
  * account already accepts it. An old-key 200 for a marked pair cannot rule
  * out delayed application. Keep both keys while trying to settle that case.
@@ -1454,11 +1515,19 @@ ngx_autocert_account_recover_done(ngx_autocert_acme_request_t *req,
                                                      &acct->directory_url)
                     && ngx_autocert_account_recovery_member(root, "status",
                                                             "valid");
+            /* Another spelling of the account URL names the same account
+             * when same_resource can compare both URLs. The kid is
+             * same-origin: the marker, the rollover start or the first
+             * probe checked it. Signing keeps the stored kid. */
             if (valid
                 && (acct->kid.len == 0
                     ? ngx_autocert_account_dup(acct, &acct->kid, loc) == NGX_OK
-                    : loc->len == acct->kid.len
-                      && ngx_memcmp(loc->data, acct->kid.data, loc->len) == 0))
+                    : (loc->len == acct->kid.len
+                       && ngx_memcmp(loc->data, acct->kid.data, loc->len) == 0)
+                      || (ngx_autocert_account_url_comparable(loc)
+                          && ngx_autocert_account_url_comparable(&acct->kid)
+                          && ngx_autocert_acme_same_resource(req->pool, loc,
+                                                             &acct->kid))))
             {
                 nonce = ngx_autocert_acme_header(req, "Replay-Nonce");
                 /* A missing nonce leaves the consumed probe nonce in acct;
@@ -1536,6 +1605,9 @@ ngx_autocert_account_recover_done(ngx_autocert_acme_request_t *req,
             if (EVP_PKEY_is_a(acct->recovery->probe_next
                     ? acct->recovery->next_key : acct->key, "ML-DSA-65"))
             {
+                /* The CA refuses ML-DSA-65 signatures, so no retry in this
+                 * worker can succeed. Both files stay; a reload checks
+                 * again. */
                 result = NGX_DECLINED;
 
             } else if (!acct->recovery->probe_next
@@ -2102,28 +2174,66 @@ ngx_autocert_account_problem_type(ngx_autocert_acme_request_t *req)
 }
 
 
+/* The single string "type" member of a problem document, or NULL. */
+static ngx_str_t *
+ngx_autocert_account_recovery_type(ngx_autocert_json_value_t *root)
+{
+    ngx_autocert_json_member_t  *m;
+    ngx_str_t                   *type = NULL;
+
+    if (root == NULL || root->type != NGX_AUTOCERT_JSON_OBJECT) {
+        return NULL;
+    }
+
+    for (m = root->u.members; m != NULL; m = m->next) {
+        if (m->name.len != 4 || ngx_memcmp(m->name.data, "type", 4) != 0) {
+            continue;
+        }
+
+        if (type != NULL || m->value->type != NGX_AUTOCERT_JSON_STRING) {
+            return NULL;
+        }
+
+        type = &m->value->u.string;
+    }
+
+    return type;
+}
+
+
+/* The type half of the POST layer's badNonce retry test (type ends with
+ * ":badNonce"); that layer retries only a 400 with this type. */
+static ngx_uint_t
+ngx_autocert_account_bad_nonce_type(ngx_str_t *type)
+{
+    static const u_char  suffix[] = ":badNonce";
+
+    return type->len >= sizeof(suffix) - 1
+           && ngx_memcmp(type->data + type->len - (sizeof(suffix) - 1),
+                         suffix, sizeof(suffix) - 1) == 0;
+}
+
+
 /* True if the response is an ACME badNonce error: status 400 (RFC 8555
- * s6.5) and a type ending with ":badNonce". Another status with that type
- * reaches the handler unretried, so a 408 or 5xx keyChange reply keeps its
- * uncertain outcome instead of being replaced by the retry's reply. */
+ * s6.5) and a single string type ending with ":badNonce". Another status
+ * with that type reaches the handler unretried, so a 408 or 5xx keyChange
+ * reply keeps its uncertain outcome instead of being replaced by the
+ * retry's reply. A problem with duplicate "type" members is ambiguous, as
+ * in rollover_done, so it is not retried either. */
 static ngx_uint_t
 ngx_autocert_account_is_bad_nonce(ngx_autocert_acme_request_t *req)
 {
-    ngx_str_t             type;
-    static const u_char   suffix[] = ":badNonce";
+    ngx_str_t  *type;
 
-    if (req->status != 400) {
+    if (req->status != 400 || req->body_out.len == 0) {
         return 0;
     }
 
-    type = ngx_autocert_account_problem_type(req);
+    type = ngx_autocert_account_recovery_type(
+               ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                       req->body_out.len));
 
-    if (type.len < sizeof(suffix) - 1) {
-        return 0;
-    }
-
-    return ngx_strncmp(type.data + type.len - (sizeof(suffix) - 1),
-                       suffix, sizeof(suffix) - 1) == 0;
+    return type != NULL && ngx_autocert_account_bad_nonce_type(type);
 }
 
 
@@ -2319,52 +2429,12 @@ ngx_autocert_account_renonce_done(ngx_autocert_acme_request_t *req,
 
 #if (NGX_THREADS)
 
-/* The single string "type" member of a problem document, or NULL. */
-static ngx_str_t *
-ngx_autocert_account_recovery_type(ngx_autocert_json_value_t *root)
-{
-    ngx_autocert_json_member_t  *m;
-    ngx_str_t                   *type = NULL;
-
-    if (root == NULL || root->type != NGX_AUTOCERT_JSON_OBJECT) {
-        return NULL;
-    }
-
-    for (m = root->u.members; m != NULL; m = m->next) {
-        if (m->name.len != 4 || ngx_memcmp(m->name.data, "type", 4) != 0) {
-            continue;
-        }
-
-        if (type != NULL || m->value->type != NGX_AUTOCERT_JSON_STRING) {
-            return NULL;
-        }
-
-        type = &m->value->u.string;
-    }
-
-    return type;
-}
-
-
 static ngx_uint_t
 ngx_autocert_account_str_eq(ngx_str_t *s, const char *value)
 {
     size_t  len = ngx_strlen(value);
 
     return s != NULL && s->len == len && ngx_memcmp(s->data, value, len) == 0;
-}
-
-
-/* The type half of the POST layer's badNonce retry test (type ends with
- * ":badNonce"); that layer retries only a 400 with this type. */
-static ngx_uint_t
-ngx_autocert_account_bad_nonce_type(ngx_str_t *type)
-{
-    static const u_char  suffix[] = ":badNonce";
-
-    return type->len >= sizeof(suffix) - 1
-           && ngx_memcmp(type->data + type->len - (sizeof(suffix) - 1),
-                         suffix, sizeof(suffix) - 1) == 0;
 }
 
 
@@ -2610,67 +2680,6 @@ ngx_autocert_account_rollover_algorithms(ngx_autocert_account_t *acct,
     ngx_log_error(NGX_LOG_WARN, acct->log, 0,
                   "autocert: keyChange badSignatureAlgorithm, CA algorithms: "
                   "%V", &safe);
-}
-
-
-/*
- * Whether ngx_autocert_acme_same_resource() can show that a CA-supplied URL
- * names another resource: every '%' starts an escape, and there is no
- * fragment or dot segment ("." or "..", in any escaped spelling). Such
- * URLs may spell the same resource differently (RFC 3986 3.5, 6.2.2.3), so
- * they prove nothing. The rules match the order.c alternate-link guard.
- * Callers check both operands: the stored account URL came from the CA too.
- */
-static ngx_uint_t
-ngx_autocert_account_url_comparable(ngx_str_t *url)
-{
-    u_char      *p, *last;
-    ngx_uint_t   dots, other;
-
-    last = url->data + url->len;
-
-    for (p = url->data; p < last; p++) {
-        if (*p == '#'
-            || (*p == '%'
-                && (last - p < 3 || ngx_hextoi(p + 1, 2) == NGX_ERROR)))
-        {
-            return 0;
-        }
-    }
-
-    /* The caller checked the origin, so the URL starts with "https://". */
-    for (p = url->data + sizeof("https://") - 1;
-         p < last && *p != '/' && *p != '?';
-         p++)
-    {
-        /* void */
-    }
-
-    while (p < last && *p == '/') {
-        dots = 0;
-        other = 0;
-
-        for (p++; p < last && *p != '/' && *p != '?'; p++) {
-            if (*p == '.') {
-                dots++;
-
-            } else if (last - p >= 3 && p[0] == '%' && p[1] == '2'
-                       && (p[2] == 'e' || p[2] == 'E'))
-            {
-                dots++;
-                p += 2;
-
-            } else {
-                other = 1;
-            }
-        }
-
-        if (!other && (dots == 1 || dots == 2)) {
-            return 0;
-        }
-    }
-
-    return 1;
 }
 
 
