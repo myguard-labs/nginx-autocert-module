@@ -132,7 +132,7 @@ typedef struct {
                                   * record the loaded file and size is the
                                   * byte tally charge. */
     time_t              seen_mtime; /* PQC-10b: identity of the last */
-    off_t               seen_size;  /* snapshot file given a content */
+    off_t               seen_size;  /* snapshot file given a final */
     ngx_file_uniq_t     seen_uniq;  /* verdict (adopted or rejected) */
     time_t              retry;   /* no file work before this time after a
                                   * transient failure */
@@ -2394,10 +2394,15 @@ ngx_autocert_pq_identifier(ngx_str_t *identifier, ngx_str_t *store)
  * to the recorded identifier, never to whichever SNI missed first: a wildcard
  * needs its exact SAN, as the publisher requires. Matching the concrete SNI
  * belongs to selection (PQC-13), before the slot is ever installed.
+ * A leaf before its notBefore clears *final: only time changes that verdict,
+ * so the unchanged file is read again once the backoff lets it.
  */
 static const char *
-ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier)
+ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
+    time_t now, ngx_uint_t *final)
 {
+    int  cmp;
+
     if (X509_check_private_key(leaf, key) != 1) {
         return "private key does not match the leaf";
     }
@@ -2411,52 +2416,74 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier)
         return "leaf does not cover the identifier";
     }
 
-    /* 0 is a time parse error, not "now": fail closed on both bounds. */
-    if (X509_cmp_current_time(X509_get0_notBefore(leaf)) >= 0
-        || X509_cmp_current_time(X509_get0_notAfter(leaf)) <= 0)
-    {
+    /* 0 is a time parse error, not "now": fail closed on both bounds. An
+     * expired or malformed bound stays final, as it never becomes valid. */
+    cmp = X509_cmp_time(X509_get0_notBefore(leaf), &now);
+    if (cmp == 0 || X509_cmp_time(X509_get0_notAfter(leaf), &now) <= 0) {
         return "leaf is not currently valid";
+    }
+
+    if (cmp > 0) {
+        *final = 0;
+        return "leaf is not yet valid";
     }
 
     return NULL;
 }
 
 
-/* Parse the two payloads split by the recorded counts into `out`. */
+/*
+ * Parse the two payloads split by the recorded counts into `out`. An
+ * allocation failure clears *final, like a leaf before its notBefore: the
+ * same bytes may parse once memory recovers. Malformed content stays final.
+ * The OpenSSL error queue is cleared before each PEM read, so only that
+ * read's own entries classify its failure.
+ */
 static const char *
 ngx_autocert_pq_payload(u_char *data, ngx_autocert_pq_header_t *h,
-    ngx_autocert_slot_t *out)
+    time_t now, ngx_autocert_slot_t *out, ngx_uint_t *final)
 {
     BIO             *bio;
     X509            *leaf = NULL;
     STACK_OF(X509)  *chain = NULL;
     EVP_PKEY        *key = NULL;
-    const char      *reason = "malformed certificate chain";
+    ngx_int_t        rc;
+    const char      *reason = "out of memory";
 
     bio = BIO_new_mem_buf(data + h->header_len, (int) h->chain_bytes);
-    if (bio == NULL) {
-        goto done;
+    chain = sk_X509_new_null();
+    if (bio == NULL || chain == NULL) {
+        goto oom;
     }
 
+    ERR_clear_error();
     leaf = PEM_read_bio_X509(bio, NULL, NULL, NULL);
-    chain = sk_X509_new_null();
-    if (leaf == NULL || chain == NULL
-        || ngx_http_autocert_read_intermediates(bio, chain) != NGX_OK)
-    {
+    rc = leaf == NULL ? (ngx_http_autocert_openssl_error_transient(0)
+                         ? NGX_ERROR : NGX_ABORT)
+                      : ngx_http_autocert_read_intermediates(bio, chain);
+    if (rc != NGX_OK) {
+        if (rc == NGX_ERROR) {
+            goto oom;
+        }
+        reason = "malformed certificate chain";
         goto done;
     }
 
     BIO_free(bio);
-    reason = "malformed private key";
     bio = BIO_new_mem_buf(data + h->header_len + h->chain_bytes,
                           (int) h->key_bytes);
     if (bio == NULL) {
-        goto done;
+        goto oom;
     }
 
+    ERR_clear_error();
     key = PEM_read_bio_PrivateKey(bio, NULL,
                                   ngx_http_autocert_no_passphrase_cb, NULL);
     if (key == NULL) {
+        if (ngx_http_autocert_openssl_error_transient(0)) {
+            goto oom;
+        }
+        reason = "malformed private key";
         goto done;
     }
 
@@ -2465,7 +2492,8 @@ ngx_autocert_pq_payload(u_char *data, ngx_autocert_pq_header_t *h,
         goto done;
     }
 
-    reason = ngx_autocert_pq_leaf_check(leaf, key, &h->identifier);
+    reason = ngx_autocert_pq_leaf_check(leaf, key, &h->identifier, now,
+                                        final);
     if (reason == NULL) {
         out->cert = leaf;
         out->chain = chain;
@@ -2474,6 +2502,12 @@ ngx_autocert_pq_payload(u_char *data, ngx_autocert_pq_header_t *h,
         chain = NULL;
         key = NULL;
     }
+
+    goto done;
+
+oom:
+
+    *final = 0;
 
 done:
 
@@ -2522,15 +2556,16 @@ ngx_autocert_pq_stat_check(ngx_autocert_stat_t *st)
  * Read, verify and adopt the snapshot open on `fd` (described by `st`) into
  * variant `v`. Returns NULL on adoption, else the reject reason; *final is set
  * when the reason is a verdict on the complete file content, which re-reading
- * the same file cannot change. The held generation is replaced only on
- * success, so a rejected replacement keeps the last good one. The whole read
- * buffer holds a private key: it is cleansed on every path before the scratch
- * pool is destroyed.
+ * the same file cannot change. A read or allocation failure, and a leaf before
+ * its notBefore at `now`, are not final. The held generation is replaced only
+ * on success, so a rejected replacement keeps the last good one. The whole
+ * read buffer holds a private key: it is cleansed on every path before the
+ * scratch pool is destroyed.
  */
 static const char *
 ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
-    int fd, ngx_autocert_stat_t *st, ngx_str_t *store, ngx_uint_t *final,
-    ngx_log_t *log)
+    int fd, ngx_autocert_stat_t *st, ngx_str_t *store, time_t now,
+    ngx_uint_t *final, ngx_log_t *log)
 {
     const char               *reason;
     ngx_str_t                 data;
@@ -2563,7 +2598,8 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         }
 
         if (reason == NULL) {
-            reason = ngx_autocert_pq_payload(data.data, &h, &sl);
+            reason = ngx_autocert_pq_payload(data.data, &h, now, &sl,
+                                             final);
         }
     }
 
@@ -2795,7 +2831,8 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 
     /* Read the pinned fd: the recorded triple and the bytes describe one
      * file even while a publisher renames a new one into place. */
-    *reason = ngx_autocert_cache_pq_read(pv, v, fd, &st, store, &final, log);
+    *reason = ngx_autocert_cache_pq_read(pv, v, fd, &st, store, now, &final,
+                                         log);
     ngx_autocert_close(fd);
 
     if (*reason != NULL && !final) {
@@ -2948,7 +2985,8 @@ ngx_autocert_cache_pq_purge(ngx_autocert_cert_t *c, ngx_str_t *store,
  * cannot keep the paid unit from another owed one. An unchanged or absent
  * variant ahead of it still costs only an open (and fstat).
  * Generations past not_after are purged without I/O. A final reject is not
- * re-read until that file changes. A transient failure keeps that variant's
+ * re-read until that file changes. A transient failure (including an
+ * allocation failure or a leaf before its notBefore) keeps that variant's
  * last good generation and is retried after 1, 2, 4 ... 64 seconds, so a
  * persistently unreadable file is never re-read on every refresh. A snapshot
  * replaced between open and fstat is no failure: the next window opens the

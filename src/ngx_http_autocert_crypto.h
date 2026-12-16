@@ -303,6 +303,11 @@ ngx_int_t ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path,
 ngx_int_t ngx_http_autocert_read_intermediates(BIO *bio,
     STACK_OF(X509) *chain);
 
+/* Consume the OpenSSL error queue: 1 when it (or a nonzero read_errno) shows
+ * a system, BIO or allocation failure a retry may cure, 0 for format-only
+ * errors on persistently invalid bytes. */
+ngx_int_t ngx_http_autocert_openssl_error_transient(ngx_err_t read_errno);
+
 
 /*
  * EC curve display name of a key ("P-256" / "P-384"), or NULL for a non-EC or
