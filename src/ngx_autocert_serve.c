@@ -154,6 +154,10 @@ typedef struct {
                                     * or changed snapshot variant; a later
                                     * admission pays a read
                                     * (ngx_autocert_cache_admit) */
+    unsigned            pq_next:2; /* the variant the next PQ scan starts
+                                    * at: the first one the last scan's
+                                    * budget denied, else 0
+                                    * (ngx_autocert_cache_pq_refresh) */
     unsigned            pq_only:1; /* the last refresh was a PQ-only second,
                                     * so the next one is classical
                                     * (ngx_autocert_cache_admit) */
@@ -2175,6 +2179,10 @@ static const ngx_str_t  ngx_autocert_pq_variants[] = {
     ngx_string("alternate-2")
 };
 
+/* pq_next is a 2-bit variant index. */
+typedef char ngx_autocert_pq_next_fits[
+    (NGX_AUTOCERT_PQ_NVARIANTS <= 4) ? 1 : -1];
+
 typedef char ngx_autocert_pq_variants_match_alt_max[
     (sizeof(ngx_autocert_pq_variants) / sizeof(ngx_str_t)
      == NGX_AUTOCERT_PQ_NVARIANTS) ? 1 : -1];
@@ -2830,8 +2838,9 @@ ngx_autocert_cache_serving(ngx_autocert_cert_t *c,
  * a policy that is not off while the cold load is unpaid or a read of a new
  * or changed snapshot variant was denied (pq_owed). Owed work costs one extra
  * unit, from the general pool only, so it never spends the retry reserve; it
- * pays the first read of the window, and every further read charges its own
- * unit (ngx_autocert_cache_pq_load()):
+ * pays the first read of the window, taken first by the earliest variant a
+ * previous window denied (ngx_autocert_cache_pq_refresh()), and every further
+ * read charges its own unit (ngx_autocert_cache_pq_load()):
  *
  *   - Off the threshold below, the extra unit rides the classical batch as one
  *     first-attempt request, admitted from the general pool or in an idle
@@ -2933,6 +2942,11 @@ ngx_autocert_cache_pq_purge(ngx_autocert_cert_t *c, ngx_str_t *store,
  * ngx_autocert_cache_admit() charged the cold load or an owed read; it covers
  * the first variant that actually needs a read, and every other read charges
  * one unit of its own. A read the budget denies is owed to a later window.
+ * The scan starts at pq_next and wraps, and pq_next becomes the first variant
+ * (in scan order) the budget denied, so the next paid unit goes to the
+ * longest-waiting denied read: a variant that changes before every refresh
+ * cannot keep the paid unit from another owed one. An unchanged or absent
+ * variant ahead of it still costs only an open (and fstat).
  * Generations past not_after are purged without I/O. A final reject is not
  * re-read until that file changes. A transient failure keeps that variant's
  * last good generation and is retried after 1, 2, 4 ... 64 seconds, so a
@@ -2946,14 +2960,18 @@ ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
     ngx_log_t *log)
 {
     ngx_int_t                   rc;
-    ngx_uint_t                  v, owed = 0;
+    ngx_uint_t                  i, v, start, owed = 0;
     const char                 *reason;
     ngx_autocert_pq_variant_t  *pv;
 
     c->pq_checked = 1;
     ngx_autocert_cache_pq_purge(c, store, now, log);
 
-    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+    start = c->pq_next;
+    c->pq_next = 0;
+
+    for (i = 0; i < NGX_AUTOCERT_PQ_NVARIANTS; i++) {
+        v = (start + i) % NGX_AUTOCERT_PQ_NVARIANTS;
         pv = &c->pq[v];
 
         if (now < pv->retry) {
@@ -2965,6 +2983,9 @@ ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
                                         &reason, log);
 
         if (rc == NGX_BUSY) {
+            if (!owed) {
+                c->pq_next = v;
+            }
             owed = 1;
 
         } else if (rc == NGX_AGAIN) {

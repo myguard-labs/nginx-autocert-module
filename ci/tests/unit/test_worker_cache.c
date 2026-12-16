@@ -35,6 +35,7 @@ static enum { CHAIN_OK, CHAIN_STAT_ERROR, CHAIN_SHORT, CHAIN_READ_ERROR }
     chain_fault;
 static int track_chain, chain_fd = -1;
 static unsigned chain_opens, chain_stats, chain_reads, chain_closes;
+static unsigned chain_rsa_opens;    /* RSA slot fullchain.rsa.pem opens */
 static unsigned pq_opens, pq_swaps, pq_reads;
 static int pq_fd = -1;
 /* PQC-10c: opens of, and reads from, each snapshot variant path (index 0
@@ -93,6 +94,9 @@ cache_open_file_path(const char *path, int flags)
             CHECK(chain_fd == -1);
             chain_fd = fd;
             chain_opens++;
+        }
+        if (leaf_name != NULL && strcmp(leaf_name, "/fullchain.rsa.pem") == 0) {
+            chain_rsa_opens++;
         }
     }
     return fd;
@@ -1131,21 +1135,60 @@ check_pq_variant_charge(void)
          "untouched");
 }
 
-/* One handshake for PQL: classical reloads, variant reads, units, owed. */
+/* One handshake for PQL: classical reloads (each enabled slot's fullchain
+ * opened `chain` times), variant reads, units, owed. */
 static void
 pq_second(const char *step, unsigned chain, unsigned reads, ngx_uint_t spent,
     unsigned owed)
 {
-    unsigned chains = chain_opens;
+    unsigned chains = chain_opens, rsas = chain_rsa_opens;
     ngx_autocert_cert_t *c = pq_step(step, PQL);
 
     CHECK(chain_opens - chains == chain);
+    CHECK(chain_rsa_opens - rsas == ((ctx.slot_mask & 2) ? chain : 0));
     CHECK(io_reads() == reads);
     CHECK(ngx_autocert_cache_loadcap.spent == spent);
     CHECK(ngx_autocert_cache_loadcap.spent_res == 0);
     CHECK(c->checked == ngx_time() && !c->deferred);
     CHECK(c->pq_only == !chain);
     CHECK(c->pq_owed == owed);
+}
+
+/* The RSA slot's files for `host`: the fixture leaf re-keyed to RSA. */
+static void
+write_rsa_leaf(const char *host)
+{
+    EVP_PKEY *key = ngx_http_autocert_key_generate(
+                        NGX_HTTP_AUTOCERT_KEY_RSA2048);
+    X509 *cert = X509_dup(leaf);
+    char path[512];
+    FILE *file;
+
+    CHECK(key != NULL && cert != NULL);
+    CHECK(X509_set_pubkey(cert, key) == 1);
+    CHECK(X509_sign(cert, key, EVP_sha256()) > 0);
+    snprintf(path, sizeof(path), "%s/%s/fullchain.rsa.pem", root, host);
+    file = fopen(path, "w");
+    CHECK(file != NULL && PEM_write_X509(file, cert) == 1);
+    CHECK(fclose(file) == 0);
+    snprintf(path, sizeof(path), "%s/%s/privkey.rsa.pem", root, host);
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    CHECK(PEM_write_PrivateKey(file, key, NULL, NULL, 0, NULL, NULL) == 1);
+    CHECK(fchmod(fileno(file), 0600) == 0);
+    CHECK(fclose(file) == 0);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+}
+
+static void
+remove_rsa_leaf(const char *host)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s/fullchain.rsa.pem", root, host);
+    CHECK(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/%s/privkey.rsa.pem", root, host);
+    CHECK(unlink(path) == 0);
 }
 
 /*
@@ -1167,17 +1210,24 @@ check_pq_variant_alternation(void)
     pq_second("D2b limit 2: classical despite owed", 1, 0, 1, 1);
     pq_second("D2b limit 2: PQ only again", 0, 10, 1, 0);
     pq_second("D2b limit 2: classical, settled", 1, 0, 1, 0);
+    /* Both slots enabled: every classical second opens EC and RSA
+     * fullchains once each, a PQ-only second neither (pq_second). */
     ctx.load_limit = 3;                 /* two slots: reserve 1, general 2 */
     ctx.slot_count = 2;
+    ctx.slot_mask = 3;
+    write_rsa_leaf(PQL);
     for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
         write_pq_variant(PQL, v);
     }
     pq_second("D2b limit 3: classical, owed", 1, 0, 2, 1);
+    CHECK(lookup(PQL)->slots[NGX_AUTOCERT_SLOT_RSA].cert != NULL);
     pq_second("D2b limit 3: PQ only, two reads", 0, 110, 2, 1);
     pq_second("D2b limit 3: classical despite owed", 1, 0, 2, 1);
     pq_second("D2b limit 3: PQ only again", 0, 1, 1, 0);
     pq_second("D2b limit 3: classical, settled", 1, 0, 2, 0);
+    ctx.slot_mask = 1;
     ctx.slot_count = 1;
+    remove_rsa_leaf(PQL);
     check_tally();
     puts("PASS PQ variants: PQ-only and classical seconds strictly alternate "
          "at the threshold");
@@ -1210,10 +1260,74 @@ check_pq_variant_backoff(void)
     pq_second("T7: PQ only, adopted", 0, 100, 1, 0);
     CHECK(c->pq[0].retry == 0 && c->pq[0].backoff == 0);
     check_pq_holds(c, 0, PQL);
-    ctx.load_limit = 0;
-    track_chain = 0;
     puts("PASS PQ variants: a transient PQ-only failure backs off and leaves "
          "nothing owed");
+}
+
+/*
+ * The paid unit goes to the first variant the last scan denied, so a variant
+ * that changes before every refresh cannot keep a stable owed one from being
+ * read: off the threshold (limit 3, one slot) with alternate-1 re-changed
+ * before every paid window, and at the threshold (limit 2, one slot) with
+ * standalone re-changed before every PQ-only second. Every scan still opens
+ * all three variants; the reserve is never spent.
+ */
+static void
+check_pq_variant_rotation(void)
+{
+    ngx_autocert_cert_t *c = lookup(PQL);
+    unsigned v;
+
+    ctx.load_limit = 3;                 /* one slot: reserve 1, general 2 */
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        write_pq_variant(PQL, v);
+    }
+    pq_second("rotation limit 3: standalone read, alternates owed", 1, 100,
+              2, 1);
+    CHECK(io_opens() == 111 && c->pq_next == 1);
+    write_pq_variant(PQL, 1);
+    pq_second("rotation limit 3: alternate-1 owed first", 1, 10, 2, 1);
+    CHECK(io_opens() == 111 && c->pq_next == 2);
+    check_pq_holds(c, 1, PQL);
+    write_pq_variant(PQL, 1);
+    pq_second("rotation limit 3: alternate-2 despite alternate-1 change", 1, 1,
+              2, 1);
+    CHECK(io_opens() == 111 && c->pq_next == 1);
+    check_pq_holds(c, 2, PQL);
+    pq_second("rotation limit 3: alternate-1, settled", 1, 10, 2, 0);
+    CHECK(c->pq_next == 0);
+    check_pq_holds(c, 1, PQL);
+
+    ctx.load_limit = 2;                 /* one slot: reserve 1, general 1 */
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        write_pq_variant(PQL, v);
+    }
+    pq_second("T8 limit 2: classical, all owed", 1, 0, 1, 1);
+    CHECK(c->pq_next == 0);
+    write_pq_variant(PQL, 0);
+    pq_second("T8 limit 2: PQ only, standalone", 0, 100, 1, 1);
+    CHECK(c->pq_next == 1);
+    check_pq_holds(c, 0, PQL);
+    pq_second("T8 limit 2: classical", 1, 0, 1, 1);
+    write_pq_variant(PQL, 0);
+    pq_second("T8 limit 2: PQ only, alternate-1 despite standalone change",
+              0, 10, 1, 1);
+    CHECK(c->pq_next == 2);
+    check_pq_holds(c, 1, PQL);
+    pq_second("T8 limit 2: classical again", 1, 0, 1, 1);
+    write_pq_variant(PQL, 0);
+    pq_second("T8 limit 2: PQ only, alternate-2 despite standalone change",
+              0, 1, 1, 1);
+    CHECK(c->pq_next == 0);
+    check_pq_holds(c, 2, PQL);
+    pq_second("T8 limit 2: classical, standalone owed", 1, 0, 1, 1);
+    pq_second("T8 limit 2: PQ only, settled", 0, 100, 1, 0);
+    check_pq_holds(c, 0, PQL);
+    check_tally();
+    ctx.load_limit = 0;
+    track_chain = 0;
+    puts("PASS PQ variants: the paid read goes to the first denied variant, "
+         "so a re-changed variant cannot starve another");
 }
 
 /*
@@ -1371,6 +1485,7 @@ check_pq_variants(void)
     check_pq_variant_charge();
     check_pq_variant_alternation();
     check_pq_variant_backoff();
+    check_pq_variant_rotation();
     check_pq_variant_cap();
     check_pq_variant_reload();
     gc_n(4);                            /* PQV, PQM, PQL, PQO */
