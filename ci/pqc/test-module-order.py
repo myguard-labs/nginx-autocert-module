@@ -29,6 +29,7 @@ ALT_STORE_CASES = {"pq-alt-store-default", "pq-alt-store-certbot"}
 CERTBOT_CASES = {"pq-store-certbot", "pq-alt-store-certbot"}
 STORE_CASES = {
     "pq-cache",
+    "pq-select",
     "pq-hot",
     "pq-store-default",
     "pq-store-certbot",
@@ -2187,6 +2188,162 @@ def check_pq_cache(path, ca, nginx_args, proc):
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
     assert not ca.failures, ca.failures
     print("PASS pq-cache: cold PQ snapshot load, rejects and per-SNI policy")
+
+
+PQ_SELECT_SIGALGS = "ECDSA+SHA256:ECDSA+SHA384:rsa_pss_rsae_sha256"
+
+
+def pq_select_chain(path, subject, label):
+    """A self-signed ML-DSA-65 CA and a leaf for NAME issued by it."""
+    ca_key, ca_pem = path / f"{label}-ca.key", path / f"{label}-ca.pem"
+    openssl(
+        "req", "-x509", "-newkey", "ML-DSA-65", "-nodes", "-keyout", ca_key,
+        "-out", ca_pem, "-subj", f"/CN={subject}", "-days", 1,
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign",
+    )  # fmt: skip
+    leaf_key, leaf_csr = path / f"{label}.key", path / f"{label}.csr"
+    leaf_pem, ext = path / f"{label}.pem", path / f"{label}.ext"
+    openssl(
+        "req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-keyout", leaf_key,
+        "-out", leaf_csr, "-subj", f"/CN={NAME}",
+    )  # fmt: skip
+    ext.write_text(f"subjectAltName=DNS:{NAME}\n", encoding="ascii")
+    openssl(
+        "x509", "-req", "-in", leaf_csr, "-CA", ca_pem, "-CAkey", ca_key,
+        "-out", leaf_pem, "-days", 1, "-extfile", ext, "-set_serial", 7,
+    )  # fmt: skip
+    return ca_pem, leaf_pem, leaf_key
+
+
+def pq_select_client(sock, name, sigalgs, *, version="-tls1_3", ca_file=None):
+    """One pinned s_client handshake: (first server certificate DER, text)."""
+    cmd = [
+        os.environ.get("PQC_OPENSSL", "openssl"), "s_client", "-unix", str(sock),
+        "-servername", name, version, "-sigalgs", sigalgs, "-showcerts",
+    ]  # fmt: skip
+    if ca_file is not None:
+        cmd += ["-requestCAfile", str(ca_file)]
+    done = subprocess.run(cmd, input=b"", capture_output=True, timeout=10, check=False)
+    text = (done.stdout + done.stderr).decode("utf-8", "replace")
+    assert done.returncode == 0, f"s_client rc={done.returncode}: {text[-1500:]}"
+    return pem_der(done.stdout), text
+
+
+def spki_sha256(cert_pem=None, key_pem=None):
+    if cert_pem is not None:
+        pub, _ = openssl("x509", "-pubkey", "-noout", data=cert_pem)
+    else:
+        pub, _ = openssl("pkey", "-pubout", data=key_pem)
+    der, _ = openssl("pkey", "-pubin", "-outform", "DER", data=pub)
+    return sha256(der)
+
+
+def check_pq_select(path, ca, nginx_args, proc):
+    """PQC-13a: the standalone leaf only goes to a TLS 1.3 client that offers
+    ML-DSA-65 and names the issuing CA; everyone else keeps EC/RSA."""
+    snapshot = pq_snapshot(path)
+    wait_for(
+        lambda: PQ_VALIDATED in (path / "error.log").read_text(),
+        proc,
+        ca,
+        path / "error.log",
+        "standalone snapshot was not published",
+    )
+    stop_nginx(proc)
+    valid = snapshot.read_bytes()
+    chain = (path / "store" / NAME / "fullchain.pem").read_bytes()
+    # The mock CA's PQ leaf has an empty issuer, which no client can name.
+    issuer_pem, leaf_pem, leaf_key = pq_select_chain(path, "PQS Select Root", "sel")
+    other_ca_pem, _, _ = pq_select_chain(path, "PQS Unrelated Root", "unr")
+    leaf_text, _ = openssl("x509", "-noout", "-issuer", data=leaf_pem.read_bytes())
+    assert b"PQS Select Root" in leaf_text, leaf_text
+    snapshot_data = pq_snapshot_rebuild(
+        valid, chain=leaf_pem.read_bytes(), key=leaf_key.read_bytes()
+    )
+    staged = snapshot.with_name("fixture.tmp")
+    staged.write_bytes(snapshot_data)
+    staged.chmod(0o600)
+    staged.replace(snapshot)
+    pq_spki = spki_sha256(key_pem=leaf_key.read_bytes())
+    assert pq_spki == spki_sha256(cert_pem=leaf_pem.read_bytes())
+    # A second configured name with its own classical certificate and no
+    # standalone snapshot, on the same listener and under the default policy.
+    other_dir = path / "store" / OTHER
+    other_dir.mkdir(mode=0o700)
+    openssl(
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-nodes", "-keyout", other_dir / "privkey.pem",
+        "-out", other_dir / "fullchain.pem", "-subj", f"/CN={OTHER}",
+        "-addext", f"subjectAltName=DNS:{OTHER}", "-days", 30,
+    )  # fmt: skip
+    other_chain = (other_dir / "fullchain.pem").read_bytes()
+    config = re.sub(
+        r"autocert_pqc_profile [^;]*;", "", (path / "nginx.conf").read_text()
+    )
+    assert "autocert_pqc" not in config and config.count("autocert on;") == 1
+    listen = f"    server {{ listen unix:{path}/nginx.sock ssl;"
+    assert config.count(listen) == 1
+    config = config.replace(
+        listen, f"{listen}\n        server_name {OTHER}; autocert on;\n    }}\n{listen}"
+    )
+    log, sock, conf = path / "select.log", path / "select.sock", path / "select.conf"
+    conf.write_text(
+        config.replace(str(path / "nginx.pid"), str(path / "select.pid"))
+        .replace(str(path / "nginx.sock"), str(sock))
+        .replace(str(path / "error.log"), str(log)),
+        encoding="ascii",
+    )
+    child = subprocess.Popen(
+        [*nginx_args[:3], "-c", str(conf), "-e", str(log)], stdout=subprocess.DEVNULL
+    )
+    try:
+        wait_for(lambda: unix_listening(sock), child, ca, log, "listener not ready")
+        classic = pem_der(chain)
+        pq_sigalgs = f"mldsa65:{PQ_SELECT_SIGALGS}"
+        # Cold load on the first handshake, then a refresh-free second one.
+        der, _ = pq_select_client(sock, NAME, pq_sigalgs)
+        assert der == classic, "warm-up without a trust signal got the PQ leaf"
+        loaded = f'loaded PQ standalone snapshot for "{NAME}"'
+        assert loaded in log.read_text(), "snapshot not loaded"
+        time.sleep(1.1)
+
+        der, text = pq_select_client(sock, NAME, pq_sigalgs, ca_file=issuer_pem)
+        assert spki_sha256(cert_pem=der_pem(der)) == pq_spki, "PQ leaf not selected"
+        assert re.search(r"Peer signature type: mldsa65", text), text[-1500:]
+        print("PASS pq-select selected: ML-DSA-65 client naming the issuer")
+
+        der, text = pq_select_client(sock, NAME, pq_sigalgs)
+        assert der == classic, "no trust signal got the PQ leaf"
+        assert "Peer signature type:" in text, text[-1500:]
+        assert "mldsa65" not in text.split("Peer signature type:")[-1][:40]
+        print("PASS pq-select no-signal: EC/RSA without certificate_authorities")
+
+        der, _ = pq_select_client(sock, NAME, pq_sigalgs, ca_file=other_ca_pem)
+        assert der == classic, "unrelated CA got the PQ leaf"
+        print("PASS pq-select unrelated-ca: EC/RSA")
+
+        der, _ = pq_select_client(sock, NAME, PQ_SELECT_SIGALGS, ca_file=issuer_pem)
+        assert der == classic, "classic-only client got the PQ leaf"
+        print("PASS pq-select classic-only: EC/RSA")
+
+        der, _ = pq_select_client(
+            sock, NAME, pq_sigalgs, version="-tls1_2", ca_file=issuer_pem
+        )
+        assert der == classic, "TLS 1.2 client got the PQ leaf"
+        print("PASS pq-select tls12: EC/RSA")
+
+        # The loader binds the snapshot to its store segment, so a real SNI
+        # mismatch on one entry is unreachable: this is the second-name check.
+        der, _ = pq_select_client(sock, OTHER, pq_sigalgs, ca_file=issuer_pem)
+        assert der == pem_der(other_chain), "second name did not get its own cert"
+        assert spki_sha256(cert_pem=der_pem(der)) != pq_spki
+        print("PASS pq-select cross-sni: second name never gets the PQ leaf")
+    finally:
+        stop_nginx(child)
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+    assert not ca.failures, ca.failures
+    print("PASS pq-select: standalone leaf only for ML-DSA-65 + issuer match")
 
 
 def pq_hot_snapshot(path, valid, label, not_after=None):
@@ -6694,6 +6851,9 @@ http {{
     if scenario == "pq-cache":
         check_pq_cache(path, ca, nginx_args, proc)
         return
+    if scenario == "pq-select":
+        check_pq_select(path, ca, nginx_args, proc)
+        return
     if scenario == "pq-hot":
         check_pq_hot(path, ca, nginx_args, proc)
         return
@@ -7085,6 +7245,7 @@ def main():
             "mixed-policy",
             "pq-store-default",
             "pq-cache",
+            "pq-select",
             "pq-hot",
             "pq-store-noreplace",
             "pq-store-noreplace-crash",

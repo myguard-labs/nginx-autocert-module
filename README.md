@@ -768,7 +768,16 @@ Each worker caches up to three variants per name (the standalone and the
 two alternates; a policy-off worker loads none, and a name with only a
 standalone holds one). Every variant is validated, kept, removed, expired
 and backed off independently, and its header variant field must equal its
-file name. The worker does not yet install any of them on a handshake.
+file name.
+
+On a server whose `autocert_pqc` policy is not `off` (the default `auto`
+included), a TLS 1.3 client that offers ML-DSA-65 and names, in its
+`certificate_authorities` extension, the CA that issued the standalone leaf
+or one of its intermediates gets the standalone certificate and its chain
+alone, provided the leaf is valid and covers the requested name. Every other
+client, including one that offers ML-DSA-65 without naming such a CA, keeps
+the EC/RSA certificates. Alternates are not installed; landmark (TAI)
+selection is pending.
 
 The trust record distinguishes ACME-only delivery, an X.509 issuance anchor
 (the verified chain terminator's DER SHA-256), and successful MTC proof

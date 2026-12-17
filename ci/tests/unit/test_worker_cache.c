@@ -230,6 +230,15 @@ void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     CHECK(log != NULL);
 }
 
+/* As nginx: log with the OpenSSL error text and drain the error queue. */
+void ngx_ssl_error(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
+    char *fmt, ...)
+{
+    (void) level; (void) err; (void) fmt;
+    CHECK(log != NULL);
+    ERR_clear_error();
+}
+
 static void *
 cache_calloc(size_t size, ngx_log_t *log)
 {
@@ -411,6 +420,72 @@ cache_x509_cmp_time(const ASN1_TIME *ctm, time_t *cmp_time)
     return 0;
 }
 
+/*
+ * PQC-13a: the ClientHello inputs a bare SSL_new() object cannot carry. Every
+ * call is counted. The defaults (not TLS 1.3, nothing shared, no CA list)
+ * keep every other case on the classical slots.
+ */
+static int fake_tls_version;
+static const unsigned *fake_sigalgs;      /* rhash << 8 | rsig */
+static int fake_nsigalgs;
+static STACK_OF(X509_NAME) *fake_cas;
+static unsigned fake_version_calls, fake_sigalg_calls, fake_ca_calls;
+/* SSL_check_chain() on a bare SSL has no ClientHello to judge; the verdict is
+ * set per case and the arguments are recorded. */
+#define FAKE_CHAIN_OK \
+    (CERT_PKEY_VALID | CERT_PKEY_EE_SIGNATURE | CERT_PKEY_CA_SIGNATURE)
+static int fake_chain_rv = FAKE_CHAIN_OK;
+static unsigned fake_chain_calls;
+static X509 *fake_chain_x;
+static EVP_PKEY *fake_chain_pk;
+static STACK_OF(X509) *fake_chain_sk;
+
+static int
+cache_check_chain(SSL *ssl, X509 *x, EVP_PKEY *pk, STACK_OF(X509) *chain)
+{
+    fake_chain_calls++;
+    fake_chain_x = x;
+    fake_chain_pk = pk;
+    fake_chain_sk = chain;
+    return fake_chain_rv;
+}
+
+static int
+cache_ssl_version(const SSL *ssl)
+{
+    fake_version_calls++;
+    return fake_tls_version;
+}
+
+/* As OpenSSL: the shared count, or 0 for an index past the list. */
+static int
+cache_shared_sigalgs(SSL *ssl, int idx, int *psign, int *phash,
+    int *psignhash, unsigned char *rsig, unsigned char *rhash)
+{
+    fake_sigalg_calls++;
+    if (idx < 0 || idx >= fake_nsigalgs) {
+        return 0;
+    }
+    if (rsig != NULL) {
+        *rsig = (unsigned char) (fake_sigalgs[idx] & 0xff);
+    }
+    if (rhash != NULL) {
+        *rhash = (unsigned char) (fake_sigalgs[idx] >> 8);
+    }
+    return fake_nsigalgs;
+}
+
+static const STACK_OF(X509_NAME) *
+cache_peer_ca_list(const SSL *ssl)
+{
+    fake_ca_calls++;
+    return fake_cas;
+}
+
+#define SSL_version cache_ssl_version
+#define SSL_get_shared_sigalgs cache_shared_sigalgs
+#define SSL_get0_peer_CA_list cache_peer_ca_list
+#define SSL_check_chain cache_check_chain
 #define ngx_calloc cache_calloc
 #define ngx_create_pool cache_pool
 #define ngx_pnalloc cache_pnalloc
@@ -433,6 +508,10 @@ cache_x509_cmp_time(const ASN1_TIME *ctm, time_t *cmp_time)
 /* Keep the read fault and descriptor probes on the shared PEM reader. */
 #include "../../../src/ngx_http_autocert_crypto.c"
 #include "../../../src/ngx_autocert_serve.c"
+#undef SSL_version
+#undef SSL_get_shared_sigalgs
+#undef SSL_get0_peer_CA_list
+#undef SSL_check_chain
 #undef ngx_autocert_close
 #undef ngx_autocert_read
 #undef ngx_autocert_fstat
@@ -619,6 +698,22 @@ static time_t pq_not_before;
 static int pq_bad_chain;
 static int pq_intermediate;
 static int pq_other_key;
+/* PQC-13a: the leaf's issuer CN, and the intermediate's (else the leaf's
+ * issuer, its empty subject when pq_issuer is unset too). */
+static const char *pq_issuer;
+static const char *pq_inter_issuer;
+
+static void
+pq_set_issuer(X509 *cert, const char *cn)
+{
+    X509_NAME *name = X509_NAME_new();
+
+    CHECK(name != NULL);
+    CHECK(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                     (const u_char *) cn, -1, -1, 0) == 1);
+    CHECK(X509_set_issuer_name(cert, name) == 1);
+    X509_NAME_free(name);
+}
 
 static void
 write_pq_file(const char *segment, const char *file_name, const char *variant,
@@ -648,6 +743,9 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
           : X509_gmtime_adj(X509_getm_notAfter(cert), 86400) != NULL);
     CHECK(X509_set_pubkey(cert, key) == 1);
     CHECK(X509_set_issuer_name(cert, X509_get_subject_name(cert)) == 1);
+    if (pq_issuer != NULL) {
+        pq_set_issuer(cert, pq_issuer);
+    }
     snprintf(names, sizeof(names), "DNS:%s", san);
     ext = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name, names);
     CHECK(ext != NULL && X509_add_ext(cert, ext, -1) == 1);
@@ -658,6 +756,9 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
         inter = X509_dup(cert);
         CHECK(inter != NULL);
         CHECK(ASN1_INTEGER_set(X509_get_serialNumber(inter), 10) == 1);
+        if (pq_inter_issuer != NULL) {
+            pq_set_issuer(inter, pq_inter_issuer);
+        }
         CHECK(X509_sign(inter, key, NULL) > 0);
         CHECK(PEM_write_bio_X509(chain, inter) == 1);
         X509_free(inter);
@@ -708,6 +809,8 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     pq_bad_chain = 0;
     pq_intermediate = 0;
     pq_other_key = 0;
+    pq_issuer = NULL;
+    pq_inter_issuer = NULL;
 }
 
 static void
@@ -2548,6 +2651,490 @@ check_pq_variants(void)
     remove_leaf(PQE);
 }
 
+/*
+ * PQC-13a selection. PQS holds a standalone whose leaf is issued by PQS_CA
+ * and whose one intermediate is issued by PQS_ROOT; PQS0 holds none.
+ */
+#define PQS       "pqs.example.com"
+#define PQS0      "pqs0.example.com"
+#define PQS_CA    "PQS Issuing CA"
+#define PQS_ROOT  "PQS Root CA"
+
+/* ecdsa_secp256r1_sha256 then mldsa65; ecdsa and rsa_pss_rsae_sha256;
+ * mldsa44 and mldsa87 (draft-ietf-tls-mldsa). */
+static const unsigned pqs_offer_pq[] = { 0x0403, 0x0905 };
+static const unsigned pqs_offer_classic[] = { 0x0403, 0x0804 };
+static const unsigned pqs_offer_other[] = { 0x0904, 0x0906 };
+
+/* Append a name of one CN `cn` to `cas`, or an empty name when cn is "". */
+static STACK_OF(X509_NAME) *
+pqs_cas_add(STACK_OF(X509_NAME) *cas, const char *cn)
+{
+    X509_NAME *name = X509_NAME_new();
+
+    CHECK(cas != NULL && name != NULL);
+    if (*cn != '\0') {
+        CHECK(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                         (const u_char *) cn, -1, -1, 0)
+              == 1);
+    }
+    CHECK(sk_X509_NAME_push(cas, name) > 0);
+    return cas;
+}
+
+static STACK_OF(X509_NAME) *
+pqs_cas(const char *cn)
+{
+    return pqs_cas_add(sk_X509_NAME_new_null(), cn);
+}
+
+/* Set the next ClientHello; the fake list is owned here. */
+static void
+pqs_client(int version, const unsigned *offer, int n,
+    STACK_OF(X509_NAME) *cas)
+{
+    fake_tls_version = version;
+    fake_sigalgs = offer;
+    fake_nsigalgs = n;
+    sk_X509_NAME_pop_free(fake_cas, X509_NAME_free);
+    fake_cas = cas;
+    fake_version_calls = fake_sigalg_calls = fake_ca_calls = 0;
+    fake_chain_rv = FAKE_CHAIN_OK;
+    fake_chain_calls = 0;
+}
+
+/* Certificates the SSL would present. Moves its current certificate. */
+static int
+pqs_certs(SSL *ssl)
+{
+    int n = 0;
+
+    if (SSL_set_current_cert(ssl, SSL_CERT_SET_FIRST) == 1) {
+        do {
+            n++;
+        } while (SSL_set_current_cert(ssl, SSL_CERT_SET_NEXT) == 1);
+    }
+    return n;
+}
+
+/* Serve `host`: the held standalone alone with its chain when pq, else the
+ * classical EC slot. */
+static SSL *
+pqs_serve(const char *step, const char *host, int pq)
+{
+    ngx_autocert_cert_t *c;
+    STACK_OF(X509) *chain = NULL;
+    SSL *ssl;
+
+    check_step = step;
+    ngx_cached_time->sec += 1;
+    ssl = serve(host, 1);
+    c = lookup(host);
+    CHECK(c != NULL);
+    if (pq) {
+        CHECK(SSL_get_certificate(ssl) == c->pq[0].slot.cert);
+        CHECK(EVP_PKEY_is_a(SSL_get_privatekey(ssl), "ML-DSA-65"));
+        CHECK(SSL_get0_chain_certs(ssl, &chain) == 1);
+        CHECK(chain != NULL && sk_X509_num(chain) == 1);
+        CHECK(sk_X509_value(chain, 0) == sk_X509_value(c->pq[0].slot.chain, 0));
+    } else {
+        CHECK(SSL_get_certificate(ssl) == c->slots[0].cert);
+        CHECK(EVP_PKEY_is_a(SSL_get_privatekey(ssl), "EC"));
+    }
+    CHECK(pqs_certs(ssl) == 1);
+    return ssl;
+}
+
+/* An ML-DSA-65 leaf of `key` with SANs `san` (an X509V3 conf list), valid
+ * from `not_before` to `not_after`, issued by CN `issuer` (NULL: empty). */
+static X509 *
+pqs_leaf(EVP_PKEY *key, const char *san, time_t not_before, time_t not_after,
+    const char *issuer)
+{
+    X509 *cert = X509_new();
+    X509_EXTENSION *ext;
+
+    CHECK(cert != NULL && X509_set_version(cert, 2) == 1);
+    CHECK(ASN1_TIME_set(X509_getm_notBefore(cert), not_before) != NULL);
+    CHECK(ASN1_TIME_set(X509_getm_notAfter(cert), not_after) != NULL);
+    CHECK(X509_set_pubkey(cert, key) == 1);
+    if (issuer != NULL) {
+        pq_set_issuer(cert, issuer);
+    }
+    ext = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name, san);
+    CHECK(ext != NULL && X509_add_ext(cert, ext, -1) == 1);
+    X509_EXTENSION_free(ext);
+    CHECK(X509_sign(cert, key, NULL) > 0);
+    return cert;
+}
+
+/*
+ * The validity and name predicate on its own: both bounds, a wildcard SAN
+ * covering one label only, a DNS SNI against DNS SANs only, a connection
+ * without SNI against its local IP's iPAddress SAN only, an IP-literal SNI
+ * never; no case leaves an error queued.
+ */
+static void
+check_pq_selectable(void)
+{
+    static const struct {
+        const char *san;
+        long        not_before, not_after;
+        const char *host;
+        ngx_uint_t  sni, want;
+    } cases[] = {
+        { "DNS:" PQS, -60, 86400, PQS, 1, 1 },
+        { "DNS:" PQS, 0, 86400, PQS, 1, 1 },             /* starts now */
+        { "DNS:" PQS, -7200, -60, PQS, 1, 0 },           /* expired */
+        { "DNS:" PQS, -7200, 0, PQS, 1, 0 },             /* ends now */
+        { "DNS:" PQS, 60, 86400, PQS, 1, 0 },            /* not yet valid */
+        { "DNS:*.wild.example.com", -60, 86400, "a.wild.example.com", 1, 1 },
+        { "DNS:*.wild.example.com", -60, 86400, "b.a.wild.example.com", 1, 0 },
+        { "DNS:*.wild.example.com", -60, 86400, "wild.example.com", 1, 0 },
+        { "DNS:" PQS, -60, 86400, "other.example.org", 1, 0 },
+        { "IP:192.0.2.7", -60, 86400, PQS, 1, 0 },       /* IP leaf, DNS SNI */
+        { "DNS:" PQS, -60, 86400, "192.0.2.7", 0, 0 },   /* DNS leaf, IP */
+        { "IP:192.0.2.7", -60, 86400, "192.0.2.7", 0, 1 },
+        { "IP:192.0.2.7", -60, 86400, "192.0.2.8", 0, 0 },
+        { "IP:192.0.2.7", -60, 86400, "192.0.2.7", 1, 0 },   /* IP SNI */
+        { "IP:2001:db8::7", -60, 86400, "2001:db8::7", 0, 1 },
+    };
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+    ngx_autocert_slot_t sl;
+    time_t now = ngx_time();
+    ngx_str_t host;
+    char step[80];
+    unsigned i;
+
+    CHECK(key != NULL);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        snprintf(step, sizeof(step), "selectable case %u", i);
+        check_step = step;
+        ngx_memzero(&sl, sizeof(sl));
+        sl.cert = pqs_leaf(key, cases[i].san, now + cases[i].not_before,
+                           now + cases[i].not_after, NULL);
+        sl.key = key;
+        host = str(cases[i].host);
+        ERR_clear_error();
+        CHECK(ngx_autocert_pq_selectable(&sl, &host, cases[i].sni, now)
+              == cases[i].want);
+        CHECK(ERR_peek_error() == 0);
+        if (i == 0) {                                /* no key, no install */
+            sl.key = NULL;
+            CHECK(ngx_autocert_pq_selectable(&sl, &host, 1, now) == 0);
+        }
+        X509_free(sl.cert);
+    }
+
+    /* The chain's own windows: a valid leaf never rescues an expired or
+     * not-yet-valid intermediate, and a valid one is selected. */
+    {
+        static const struct {
+            const char *what;
+            long        not_before, not_after;
+            ngx_uint_t  want;
+        } inter[] = {
+            { "valid intermediate", -60, 86400, 1 },
+            { "expired intermediate", -7200, -60, 0 },
+            { "intermediate ends now", -7200, 0, 0 },
+            { "not-yet-valid intermediate", 60, 86400, 0 },
+            { "intermediate starts now", 0, 86400, 1 },
+        };
+
+        host = str(PQS);
+        for (i = 0; i < sizeof(inter) / sizeof(inter[0]); i++) {
+            check_step = inter[i].what;
+            ngx_memzero(&sl, sizeof(sl));
+            sl.cert = pqs_leaf(key, "DNS:" PQS, now - 60, now + 86400, NULL);
+            sl.key = key;
+            sl.chain = sk_X509_new_null();
+            CHECK(sl.chain != NULL);
+            CHECK(sk_X509_push(sl.chain,
+                               pqs_leaf(key, "DNS:" PQS,
+                                        now + inter[i].not_before,
+                                        now + inter[i].not_after, NULL)) > 0);
+            ERR_clear_error();
+            CHECK(ngx_autocert_pq_selectable(&sl, &host, 1, now)
+                  == inter[i].want);
+            CHECK(ERR_peek_error() == 0);
+            sk_X509_pop_free(sl.chain, X509_free);
+            X509_free(sl.cert);
+        }
+    }
+    EVP_PKEY_free(key);
+    check_step = NULL;
+}
+
+/*
+ * The trust signal on its own: a certificate_authorities name equal to the
+ * leaf's issuer or an intermediate's, wherever it sits in the list; never an
+ * unrelated name, an absent or empty list, an intermediate's issuer once the
+ * chain is gone, or an empty issuer even against an empty name.
+ */
+static void
+check_pq_trusts(void)
+{
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+    ngx_autocert_slot_t sl;
+    time_t now = ngx_time();
+    SSL *ssl = SSL_new(ssl_ctx);
+    X509 *inter;
+
+    CHECK(key != NULL && ssl != NULL);
+    check_step = "trust signal";
+    ngx_memzero(&sl, sizeof(sl));
+    sl.cert = pqs_leaf(key, "DNS:" PQS, now - 60, now + 86400, PQS_CA);
+    sl.key = key;
+    sl.chain = sk_X509_new_null();
+    inter = pqs_leaf(key, "DNS:" PQS, now - 60, now + 86400, PQS_ROOT);
+    CHECK(sl.chain != NULL && sk_X509_push(sl.chain, inter) > 0);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 1);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_ROOT));
+    CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 1);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2,
+               pqs_cas_add(pqs_cas_add(pqs_cas("Unrelated CA"), ""),
+                           PQS_ROOT));
+    CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 1);
+    CHECK(fake_ca_calls == 1);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas("Unrelated CA"));
+    CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 0);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, NULL);
+    CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 0);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, sk_X509_NAME_new_null());
+    CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 0);
+    sk_X509_pop_free(sl.chain, X509_free);
+    sl.chain = NULL;
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_ROOT));
+    CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 0);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 1);
+    X509_free(sl.cert);
+    sl.cert = pqs_leaf(key, "DNS:" PQS, now - 60, now + 86400, NULL);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(""));
+    CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 0);
+    pqs_client(0, NULL, 0, NULL);
+    X509_free(sl.cert);
+    EVP_PKEY_free(key);
+    SSL_free(ssl);
+    check_step = NULL;
+}
+
+/*
+ * PQC-13a through the real callback: the held standalone replaces the
+ * classical slot only for TLS 1.3, a shared mldsa65 AND a CA name issuing its
+ * chain; every other client keeps EC. A policy-off server or a name with no
+ * standalone makes no OpenSSL query. The installed chain outlives the cache.
+ */
+static void
+check_pq_select(void)
+{
+    ngx_autocert_cert_t *c;
+    STACK_OF(X509) *chain = NULL;
+    STACK_OF(X509_NAME) *root_name;
+    SSL *held;
+
+    if (!pq_supported("PQ selection")) {
+        return;
+    }
+    check_pq_selectable();
+    check_pq_trusts();
+    issue(PQS);
+    write_leaf(PQS);
+    issue(PQS0);
+    write_leaf(PQS0);
+    pq_issuer = PQS_CA;
+    pq_intermediate = 1;
+    pq_inter_issuer = PQS_ROOT;
+    write_pq_snapshot(PQS, PQS, PQS);
+    vhost.pq_load = 1;
+    pqs_client(0, NULL, 0, NULL);
+    SSL_free(pqs_serve("select: cold load, default client", PQS, 0));
+    c = lookup(PQS);
+    CHECK(c->pq[0].slot.cert != NULL && c->pq[0].slot.chain != NULL
+          && sk_X509_num(c->pq[0].slot.chain) == 1);
+    CHECK(fake_version_calls == 1 && fake_sigalg_calls == 0);
+
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    SSL_free(pqs_serve("select: mldsa65, the leaf's issuer", PQS, 1));
+    CHECK(fake_version_calls == 1 && fake_sigalg_calls == 2
+          && fake_ca_calls == 1);
+    CHECK(fake_chain_calls == 1 && fake_chain_x == c->pq[0].slot.cert
+          && fake_chain_pk == c->pq[0].slot.key
+          && fake_chain_sk == c->pq[0].slot.chain);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_ROOT));
+    SSL_free(pqs_serve("select: mldsa65, the intermediate's issuer", PQS, 1));
+
+    /* A validity compare that fails on its own allocation (0, with an error
+     * queued) rejects the standalone, leaves the queue empty and serves EC.
+     * Each bound is unique, so only that comparison fails. */
+    {
+        static const struct {
+            const char *what;
+            int         leaf, after;
+        } cmpf[] = {
+            { "select: intermediate notBefore compare fails", 0, 0 },
+            { "select: intermediate notAfter compare fails", 0, 1 },
+            { "select: leaf notBefore compare fails", 1, 0 },
+        };
+        unsigned  k;
+        time_t    t, nb, na, bound;
+        X509     *tmp, *old;
+
+        for (k = 0; k < sizeof(cmpf) / sizeof(cmpf[0]); k++) {
+            t = ngx_time();
+            nb = t - 7200 + 31 + (time_t) k;
+            na = t + 7200 + 41 + (time_t) k;
+            bound = cmpf[k].after ? na : nb;
+            tmp = pqs_leaf(c->pq[0].slot.key, "DNS:" PQS, nb, na, PQS_CA);
+            if (cmpf[k].leaf) {
+                old = c->pq[0].slot.cert;
+                c->pq[0].slot.cert = tmp;
+            } else {
+                old = sk_X509_value(c->pq[0].slot.chain, 0);
+                CHECK(sk_X509_set(c->pq[0].slot.chain, 0, tmp) == tmp);
+            }
+            pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+            fail_cmp_time = bound;
+            pq_faults = 0;
+            ERR_clear_error();
+            SSL_free(pqs_serve(cmpf[k].what, PQS, 0));
+            CHECK(pq_faults == 1 && fail_cmp_time == 0);
+            CHECK(ERR_peek_error() == 0);
+            if (cmpf[k].leaf) {
+                c->pq[0].slot.cert = old;
+            } else {
+                CHECK(sk_X509_set(c->pq[0].slot.chain, 0, old) == old);
+            }
+            X509_free(tmp);
+        }
+    }
+    check_step = NULL;
+
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, NULL);
+    SSL_free(pqs_serve("select: mldsa65, no CA list", PQS, 0));
+    CHECK(fake_sigalg_calls == 2 && fake_ca_calls == 1);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, sk_X509_NAME_new_null());
+    SSL_free(pqs_serve("select: mldsa65, empty CA list", PQS, 0));
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas("Unrelated CA"));
+    SSL_free(pqs_serve("select: mldsa65, unrelated CA", PQS, 0));
+    CHECK(fake_ca_calls == 1);
+    CHECK(fake_chain_calls == 0);       /* the cheaper gates came first */
+
+    /* SSL_check_chain() judges the peer's handshake and certificate
+     * signature algorithms: the leaf and every chain certificate must pass. */
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    fake_chain_rv = 0;
+    SSL_free(pqs_serve("select: check_chain rejects", PQS, 0));
+    CHECK(fake_chain_calls == 1);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    fake_chain_rv = FAKE_CHAIN_OK & ~CERT_PKEY_VALID;
+    SSL_free(pqs_serve("select: check_chain not valid", PQS, 0));
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    fake_chain_rv = FAKE_CHAIN_OK & ~CERT_PKEY_EE_SIGNATURE;
+    SSL_free(pqs_serve("select: leaf signature refused", PQS, 0));
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    fake_chain_rv = FAKE_CHAIN_OK & ~CERT_PKEY_CA_SIGNATURE;
+    SSL_free(pqs_serve("select: chain signature refused", PQS, 0));
+    CHECK(fake_chain_calls == 1);
+
+    pqs_client(TLS1_3_VERSION, pqs_offer_classic, 2, pqs_cas(PQS_CA));
+    SSL_free(pqs_serve("select: classic-only offer", PQS, 0));
+    CHECK(fake_sigalg_calls == 3 && fake_ca_calls == 0);
+    pqs_client(TLS1_3_VERSION, pqs_offer_other, 2, pqs_cas(PQS_CA));
+    SSL_free(pqs_serve("select: mldsa44 and mldsa87 only", PQS, 0));
+    CHECK(fake_ca_calls == 0);
+    pqs_client(TLS1_2_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    SSL_free(pqs_serve("select: TLS 1.2", PQS, 0));
+    CHECK(fake_version_calls == 1 && fake_sigalg_calls == 0
+          && fake_ca_calls == 0);
+
+    vhost.pq_load = 0;
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    SSL_free(pqs_serve("select: policy off", PQS, 0));
+    CHECK(c->pq[0].slot.cert != NULL);
+    CHECK(fake_version_calls == 0 && fake_sigalg_calls == 0
+          && fake_ca_calls == 0);
+    vhost.pq_load = 1;
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    SSL_free(pqs_serve("select: no standalone", PQS0, 0));
+    CHECK(lookup(PQS0)->pq_checked && lookup(PQS0)->pq[0].slot.cert == NULL);
+    CHECK(fake_version_calls == 0 && fake_sigalg_calls == 0
+          && fake_ca_calls == 0);
+
+    /* An install that fails after SSL_certs_clear (a key that does not
+     * match the leaf fails SSL_use_PrivateKey) falls through to EC. */
+    {
+        EVP_PKEY *good = c->pq[0].slot.key;
+        EVP_PKEY *wrong = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+
+        CHECK(wrong != NULL);
+        c->pq[0].slot.key = wrong;
+        pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+        SSL_free(pqs_serve("select: PQ install fails, falls to EC", PQS, 0));
+        CHECK(fake_ca_calls == 1);
+        /* The same failure with no usable classical slot: the inherited
+         * bootstrap is already gone, so the callback fails and the SSL holds
+         * no certificate. */
+        {
+            EVP_PKEY *saved[NGX_AUTOCERT_NSLOTS];
+            ngx_connection_t connection;
+            ngx_uint_t s;
+            SSL *ssl;
+
+            pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+            check_step = "select: PQ install fails, no classical slot";
+            ngx_cached_time->sec += 1;
+            ssl = SSL_new(ssl_ctx);
+            CHECK(ssl != NULL && SSL_set_tlsext_host_name(ssl, PQS) == 1);
+            ngx_memzero(&connection, sizeof(connection));
+            connection.log = &connection_log;
+            CHECK(SSL_set_ex_data(ssl, ngx_ssl_connection_index, &connection)
+                  == 1);
+            for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+                saved[s] = c->slots[s].key;
+                c->slots[s].key = NULL;
+            }
+            CHECK(ngx_http_autocert_cert_cb(ssl, &vhost) == 0);
+            for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+                c->slots[s].key = saved[s];
+            }
+            CHECK(fake_ca_calls == 1);
+            CHECK(SSL_get_certificate(ssl) == NULL && pqs_certs(ssl) == 0);
+            CHECK(SSL_set_ex_data(ssl, ngx_ssl_connection_index, NULL) == 1);
+            SSL_free(ssl);
+        }
+        c->pq[0].slot.key = good;
+        EVP_PKEY_free(wrong);
+        ERR_clear_error();
+    }
+
+    /* The SSL holds its own references: freeing the cache leaves them. */
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    held = pqs_serve("select: held across a cache free", PQS, 1);
+    ngx_autocert_serve_reload();
+    CHECK(ngx_autocert_cache_pool == NULL);
+    CHECK(SSL_set_current_cert(held, SSL_CERT_SET_FIRST) == 1);
+    CHECK(EVP_PKEY_is_a(SSL_get_privatekey(held), "ML-DSA-65"));
+    CHECK(X509_check_private_key(SSL_get_certificate(held),
+                                 SSL_get_privatekey(held)) == 1);
+    CHECK(SSL_get0_chain_certs(held, &chain) == 1 && sk_X509_num(chain) == 1);
+    root_name = pqs_cas(PQS_ROOT);
+    CHECK(X509_NAME_cmp(X509_get_issuer_name(sk_X509_value(chain, 0)),
+                        sk_X509_NAME_value(root_name, 0)) == 0);
+    sk_X509_NAME_pop_free(root_name, X509_NAME_free);
+    SSL_free(held);
+    pqs_client(0, NULL, 0, NULL);
+    vhost.pq_load = 0;
+    check_step = NULL;
+    remove_pq_segment(PQS);
+    remove_leaf(PQS);
+    remove_leaf(PQS0);
+    puts("PASS PQ selection: standalone only for TLS 1.3 + mldsa65 + an "
+         "issuing CA name, else EC; validity/name predicate; no query under "
+         "policy off or without a standalone; held after cache free");
+}
+
 int main(void)
 {
     ngx_shm_zone_t zone;
@@ -2689,6 +3276,7 @@ int main(void)
     SSL_free(serve("config.example.com", 0));
     SSL_free(serve("replacement.example.com", 1));
     check_pq_variants();
+    check_pq_select();
     ngx_autocert_serve_reload();
     SSL_CTX_free(ssl_ctx);
     X509_free(leaf);
