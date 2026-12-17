@@ -10,6 +10,11 @@
 #include <openssl/provider.h>
 #include <openssl/x509v3.h>
 #include "../../../src/ngx_autocert_shared.h"
+/* The nsec identity cases need the build tree configured with this module,
+ * whose config probes struct stat for st_mtim/st_ctim. */
+#if defined(__linux__) && !(NGX_AUTOCERT_HAVE_STAT_NSEC)
+#error "NGX_BUILD_DIR lacks NGX_AUTOCERT_HAVE_STAT_NSEC (module config)"
+#endif
 #define CHECK(condition)                                                      \
     do {                                                                      \
         if (!(condition)) {                                                   \
@@ -44,16 +49,48 @@ static int pq_fd = -1;
 #define PQ_PATHS  4
 static unsigned pq_vopens[PQ_PATHS], pq_vreads[PQ_PATHS];
 static unsigned pq_fd_path, pq_fd_read;
-/* PQ snapshot fds opened and not yet closed, whatever their variant. */
+/* PQ snapshot fds opened and not yet closed, whatever their variant: the
+ * fd values themselves, so any valid fd is tracked, however high. */
+#define PQ_LIVE_MAX  8
 static unsigned pq_live;
-static unsigned char pq_live_fd[1024];
+static int pq_live_fd[PQ_LIVE_MAX];
 /* When set, rename this file over pq_swap_to between the open and fstat of
  * the next PQ snapshot: an atomic publish racing the reader. */
 static const char *pq_swap_from, *pq_swap_to;
 /* When pq_fake_ino is set, fstat of PQ variant path pq_fake_path reports it
- * as the inode: a later file reusing an earlier file's freed inode. */
+ * as the inode and pq_fake_ctim as the change time: a later file reusing an
+ * earlier file's freed inode. Only the change time cannot be set directly;
+ * the mtime is set with utimensat(). */
 static ino_t pq_fake_ino;
+static struct timespec pq_fake_ctim;
 static unsigned pq_fake_path;
+
+/* Track an opened PQ snapshot fd; one already tracked is a test failure. */
+static void
+pq_track_open(int fd)
+{
+    unsigned i;
+
+    for (i = 0; i < pq_live; i++) {
+        CHECK(pq_live_fd[i] != fd);
+    }
+    CHECK(pq_live < PQ_LIVE_MAX);
+    pq_live_fd[pq_live++] = fd;
+}
+
+/* Stop tracking `fd` if it is a tracked PQ snapshot fd. */
+static void
+pq_track_close(int fd)
+{
+    unsigned i;
+
+    for (i = 0; i < pq_live; i++) {
+        if (pq_live_fd[i] == fd) {
+            pq_live_fd[i] = pq_live_fd[--pq_live];
+            return;
+        }
+    }
+}
 
 /* The variant index of a PQ snapshot path, PQ_PATHS - 1 for any other. */
 static unsigned
@@ -88,9 +125,7 @@ cache_open_file_path(const char *path, int flags)
         pq_fd = fd;
         pq_fd_read = 0;
         if (fd != -1) {
-            CHECK(fd < (int) sizeof(pq_live_fd) && !pq_live_fd[fd]);
-            pq_live_fd[fd] = 1;
-            pq_live++;
+            pq_track_open(fd);
         }
     }
     if (track_chain && fd != -1) {
@@ -129,6 +164,7 @@ cache_fstat(int fd, ngx_autocert_stat_t *st)
         && pq_fd_path == pq_fake_path)
     {
         st->st_ino = pq_fake_ino;
+        st->st_ctim = pq_fake_ctim;
     }
     return 0;
 }
@@ -168,10 +204,7 @@ cache_close(int fd)
     if (fd == pq_fd) {
         pq_fd = -1;
     }
-    if (fd >= 0 && fd < (int) sizeof(pq_live_fd) && pq_live_fd[fd]) {
-        pq_live_fd[fd] = 0;
-        pq_live--;
-    }
+    pq_track_close(fd);
     return rc;
 }
 
@@ -654,14 +687,25 @@ write_pq_snapshot(const char *segment, const char *identifier, const char *san)
     write_pq_file(segment, "standalone", "standalone", identifier, san, 0);
 }
 
+/* Set the standalone snapshot's mtime to `mtim`, nanoseconds included. */
+static void
+set_pq_mtim(const char *segment, const struct timespec *mtim)
+{
+    char path[512];
+    struct timespec times[2];
+
+    times[0] = times[1] = *mtim;
+    snprintf(path, sizeof(path), "%s/.pqc/%s/standalone", root, segment);
+    CHECK(utimensat(AT_FDCWD, path, times, 0) == 0);
+}
+
 /* Give the snapshot a distinct mtime, so its file triple changes. */
 static void
 set_pq_mtime(const char *segment, time_t mtime)
 {
-    char path[512];
-    struct timespec times[2] = { { mtime, 0 }, { mtime, 0 } };
-    snprintf(path, sizeof(path), "%s/.pqc/%s/standalone", root, segment);
-    CHECK(utimensat(AT_FDCWD, path, times, 0) == 0);
+    struct timespec mtim = { mtime, 0 };
+
+    set_pq_mtim(segment, &mtim);
 }
 
 static void
@@ -1338,7 +1382,13 @@ pq_seen(ngx_autocert_cert_t *c, unsigned v)
     pq_stat(PQM, pq_files[v], &st);
     return c->pq[v].seen_mtime == st.st_mtime
            && c->pq[v].seen_size == st.st_size
-           && c->pq[v].seen_uniq == st.st_ino;
+           && c->pq[v].seen_uniq == st.st_ino
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+           && c->pq[v].seen_mtime_ns == st.st_mtim.tv_nsec
+           && c->pq[v].seen_ctime.tv_sec == st.st_ctim.tv_sec
+           && c->pq[v].seen_ctime.tv_nsec == st.st_ctim.tv_nsec
+#endif
+           ;
 }
 
 /* A transient reject: `held` kept, the file not recorded, backoff step b. */
@@ -1577,13 +1627,68 @@ check_pq_variant_retry(void)
          "expired stay final");
 }
 
+/* The PQ fd tracker keys on fd values: any valid fd counts, 1024 and above
+ * too; closing an fd it never tracked changes nothing. */
+static void
+check_pq_fd_tracker(void)
+{
+    static const int fds[] = { 3, 1024, 65536 };
+    unsigned i;
+
+    check_step = "PQ fd tracker";
+    CHECK(pq_live == 0);
+    for (i = 0; i < sizeof(fds) / sizeof(fds[0]); i++) {
+        pq_track_open(fds[i]);
+    }
+    CHECK(pq_live == 3);
+    pq_track_close(1023);
+    CHECK(pq_live == 3);
+    pq_track_close(1024);
+    CHECK(pq_live == 2);
+    pq_track_close(1024);
+    CHECK(pq_live == 2);
+    pq_track_close(65536);
+    pq_track_close(3);
+    CHECK(pq_live == 0);
+    check_step = NULL;
+    puts("PASS PQ fd tracker: fds of any value are tracked until closed");
+}
+
+/* A leaf of `key` whose subject CN is `cn`, with no SAN, or (dup) with two
+ * SAN extensions naming another host: OpenSSL then finds no SAN at all. */
+static X509 *
+pq_cn_leaf(EVP_PKEY *key, const char *cn, int dup)
+{
+    X509 *cert = X509_new();
+    X509_EXTENSION *ext;
+    int n;
+
+    CHECK(cert != NULL && X509_set_version(cert, 2) == 1);
+    CHECK(X509_gmtime_adj(X509_getm_notBefore(cert), -60) != NULL);
+    CHECK(X509_gmtime_adj(X509_getm_notAfter(cert), 86400) != NULL);
+    CHECK(X509_set_pubkey(cert, key) == 1);
+    CHECK(X509_NAME_add_entry_by_txt(X509_get_subject_name(cert), "CN",
+                                     MBSTRING_ASC, (const u_char *) cn, -1,
+                                     -1, 0) == 1);
+    for (n = 0; n < (dup ? 2 : 0); n++) {
+        ext = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name,
+                                  "DNS:other.example.org");
+        CHECK(ext != NULL && X509_add_ext(cert, ext, -1) == 1);
+        X509_EXTENSION_free(ext);
+    }
+    CHECK(X509_sign(cert, key, EVP_sha256()) > 0);
+    return cert;
+}
+
 /*
  * The PQ leaf name check on its own, for a dNSName, a wildcard and an IP
- * identifier: a match passes; a check failing on an allocation (no match or
- * an internal error, ERR_R_MALLOC_FAILURE queued) is transient, also when it
- * reports a match the subject CN gave after the SAN decode failed; a real
- * mismatch is final, also when an allocation failure was queued before the
- * check began; a check failing on a SAN decode error is final, matched or not.
+ * identifier: a match passes; a leaf whose only match is its subject CN (no
+ * SAN, or duplicate SAN extensions) is a final mismatch; a check failing on
+ * an allocation (no match or an internal error, ERR_R_MALLOC_FAILURE queued)
+ * is transient, also when it reports a match the subject CN gave after the
+ * SAN decode failed; a real mismatch is final, also when an allocation
+ * failure was queued before the check began; a check failing on a SAN decode
+ * error is final, matched or not.
  */
 static void
 check_pq_name_check(void)
@@ -1599,7 +1704,7 @@ check_pq_name_check(void)
     static const int rcs[] = { 0, -1, 1 };
     static const int final_rcs[] = { -1, 1 };
     EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
-    X509 *cert = X509_new();
+    X509 *cert = X509_new(), *cn_leaf;
     X509_EXTENSION *ext;
     ngx_str_t id;
     ngx_uint_t final;
@@ -1625,6 +1730,21 @@ check_pq_name_check(void)
         final = 1;
         reason = ngx_autocert_pq_leaf_check(cert, key, &id, now, &final);
         CHECK(reason == NULL && final == 1);
+
+        for (r = 0; r < 2; r++) {       /* no SAN, then duplicate SANs */
+            cn_leaf = pq_cn_leaf(key, ids[i], r);
+            if (i == 0) {
+                /* The classical check still takes the CN here. */
+                CHECK(ngx_autocert_cert_check(cn_leaf, &id) == 1);
+            }
+            ERR_clear_error();
+            final = 1;
+            reason = ngx_autocert_pq_leaf_check(cn_leaf, key, &id, now,
+                                                &final);
+            CHECK(reason != NULL && strcmp(reason, mismatch[i]) == 0);
+            CHECK(final == 1);
+            X509_free(cn_leaf);
+        }
 
         for (r = 0; r < sizeof(rcs) / sizeof(rcs[0]); r++) {
             fail_name_at = 1;
@@ -1671,7 +1791,7 @@ check_pq_name_check(void)
     EVP_PKEY_free(key);
     check_step = NULL;
     puts("PASS PQ name check: an allocation failure in it is transient; a "
-         "real mismatch and a SAN decode error stay final");
+         "real mismatch, a CN-only match and a SAN decode error stay final");
 }
 
 /*
@@ -1684,7 +1804,8 @@ check_pq_name_check(void)
  * A file reusing the inode, size and mtime second of the file whose verdict
  * is on record is read, not passed as unchanged, after a denied read, after
  * the opened file was unlinked before its fstat and after a policy reject of
- * another file. Inodes are faked, so the filesystem's reuse does not matter.
+ * another file. Inodes and change times are faked, so the filesystem's reuse
+ * does not matter.
  */
 static void
 check_pq_variant_charge(void)
@@ -1692,7 +1813,7 @@ check_pq_variant_charge(void)
     ngx_autocert_cert_t *c, *m;
     X509 *held0, *held1;
     struct stat st_a, st_c;
-    struct timespec times[2];
+    struct timespec times[2], mtim;
     char path[512], next[512];
     unsigned v;
 
@@ -1794,6 +1915,7 @@ check_pq_variant_charge(void)
     snprintf(path, sizeof(path), "%s/.pqc/%s/%s", root, PQL, pq_files[2]);
     CHECK(utimensat(AT_FDCWD, path, times, 0) == 0);
     pq_fake_ino = st_a.st_ino;
+    pq_fake_ctim = st_a.st_ctim;
     pq_fake_path = 2;
     c = pq_step("charge: C on A's identity, owed read paid", PQL);
     CHECK(io_opens() == 111 && io_reads() == 1);
@@ -1815,7 +1937,7 @@ check_pq_variant_charge(void)
     pq_stat(PQL, pq_files[0], &st_a);
     write_pq_variant(PQL, 0);
     write_pq_snapshot("pqlnext", PQL, PQL);
-    set_pq_mtime("pqlnext", st_a.st_mtime);
+    set_pq_mtim("pqlnext", &st_a.st_mtim);
     pq_stat("pqlnext", pq_files[0], &st_c);
     CHECK(st_c.st_size == st_a.st_size);
     snprintf(next, sizeof(next), "%s/.pqc/pqlnext/standalone", root);
@@ -1824,6 +1946,7 @@ check_pq_variant_charge(void)
     pq_swap_to = path;
     pq_swaps = 0;
     pq_fake_ino = st_a.st_ino;
+    pq_fake_ctim = st_a.st_ctim;
     pq_fake_path = 0;
     c = pq_step("charge: B unlinked before its fstat", PQL);
     CHECK(pq_swaps == 1 && io_opens() == 111 && io_reads() == 1);
@@ -1845,10 +1968,42 @@ check_pq_variant_charge(void)
     CHECK(io_opens() == 111 && io_reads() == 0);
     CHECK(c->pq[0].slot.cert == held0 && c->pq[0].backoff == 1);
     write_pq_variant(PQL, 0);
-    set_pq_mtime(PQL, st_a.st_mtime);
+    set_pq_mtim(PQL, &st_a.st_mtim);
     c = pq_step("charge: C on D's identity, read", PQL);
     CHECK(io_opens() == 111 && io_reads() == 100);
     CHECK(c->pq[0].slot.cert != held0 && c->pq[0].backoff == 0);
+
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+    /* Two publishes between scans leave E on the recorded inode, size and
+     * mtime second: E differs only in its sub-second mtime, then F only in
+     * its change time. Each is read; F unchanged is not. */
+    held0 = c->pq[0].slot.cert;
+    CHECK(c->pq[0].seen_uniq == st_a.st_ino
+          && c->pq[0].seen_mtime_ns == st_a.st_mtim.tv_nsec
+          && c->pq[0].seen_ctime.tv_nsec == st_a.st_ctim.tv_nsec);
+    mtim = st_a.st_mtim;
+    mtim.tv_nsec = mtim.tv_nsec == 0 ? 1 : mtim.tv_nsec - 1;
+    write_pq_variant(PQL, 0);
+    pq_stat(PQL, pq_files[0], &st_c);
+    CHECK(st_c.st_size == st_a.st_size);
+    set_pq_mtim(PQL, &mtim);
+    c = pq_step("charge: E on the recorded second, other nanosecond, read",
+                PQL);
+    CHECK(io_opens() == 111 && io_reads() == 100);
+    CHECK(c->pq[0].slot.cert != held0 && c->pq[0].backoff == 0);
+    CHECK(c->pq[0].seen_uniq == st_a.st_ino
+          && c->pq[0].seen_mtime_ns == mtim.tv_nsec);
+    held0 = c->pq[0].slot.cert;
+    write_pq_variant(PQL, 0);
+    set_pq_mtim(PQL, &mtim);
+    pq_fake_ctim.tv_nsec = pq_fake_ctim.tv_nsec == 0
+                           ? 1 : pq_fake_ctim.tv_nsec - 1;
+    c = pq_step("charge: F on E's mtime, other change time, read", PQL);
+    CHECK(io_opens() == 111 && io_reads() == 100);
+    CHECK(c->pq[0].slot.cert != held0 && c->pq[0].backoff == 0);
+    (void) pq_step("charge: F unchanged", PQL);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+#endif
 
     /* Back on real inodes: a distinct mtime makes the triple differ. */
     pq_fake_ino = 0;
@@ -2211,6 +2366,7 @@ check_pq_variants(void)
     check_pq_variant_independence();
     check_pq_variant_reject();
     check_pq_variant_retry();
+    check_pq_fd_tracker();
     check_pq_name_check();
     check_pq_variant_charge();
     check_pq_variant_alternation();

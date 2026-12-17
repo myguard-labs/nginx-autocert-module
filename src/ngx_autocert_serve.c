@@ -134,6 +134,10 @@ typedef struct {
     time_t              seen_mtime; /* PQC-10b: identity of the last */
     off_t               seen_size;  /* snapshot file given a final */
     ngx_file_uniq_t     seen_uniq;  /* verdict (adopted or rejected) */
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+    long                seen_mtime_ns; /* its sub-second mtime and */
+    struct timespec     seen_ctime;    /* change time */
+#endif
     time_t              retry;   /* no file work before this time after a
                                   * transient failure */
     unsigned            backoff:3;  /* transient retry delay is
@@ -2445,8 +2449,10 @@ ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key, ngx_uint_t *final)
  * there reports no match: the OpenSSL error queue is cleared first and a
  * transient entry after a failed check clears *final. A real mismatch queues
  * nothing and stays final. A match with an entry queued is a failure too:
- * OpenSSL 3.5 falls back to the subject CN when the SAN does not decode, so
- * the match may rest on the CN alone. An undecodable SAN stays final.
+ * OpenSSL 3.5 falls back to the subject CN when the SAN does not decode.
+ * The check never consults the CN (ngx_autocert_pq_name_check), so a leaf
+ * without a dNSName SAN, or with duplicate SAN extensions, is a final
+ * mismatch. An undecodable SAN stays final.
  */
 static const char *
 ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
@@ -2467,7 +2473,7 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
 
     ERR_clear_error();
     cmp = wildcard ? ngx_autocert_pq_wildcard_check(leaf, identifier)
-                   : ngx_autocert_cert_check(leaf, identifier);
+                   : ngx_autocert_pq_name_check(leaf, identifier);
     if (cmp != 1 || ERR_peek_error() != 0) {
         reason = wildcard ? "leaf does not carry the wildcard identifier"
                           : "leaf does not cover the identifier";
@@ -2715,14 +2721,27 @@ ngx_autocert_cache_pq_absent(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 }
 
 
-/* The open snapshot is the file the last verdict was given on. */
+/*
+ * The open snapshot is the file the last verdict was given on: the same
+ * mtime, size and inode, and where stat reports them the same sub-second
+ * mtime and change time. Two publishes between scans can leave a file on a
+ * reused inode with the recorded size and mtime second; the finer times
+ * tell it apart unless they collide too. Only a publisher generation id
+ * would make the check exact.
+ */
 static ngx_inline ngx_uint_t
 ngx_autocert_cache_pq_seen(ngx_autocert_pq_variant_t *pv,
     ngx_autocert_stat_t *st)
 {
     return pv->seen_mtime == st->st_mtime
            && pv->seen_size == st->st_size
-           && pv->seen_uniq == st->st_ino;
+           && pv->seen_uniq == st->st_ino
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+           && pv->seen_mtime_ns == st->st_mtim.tv_nsec
+           && pv->seen_ctime.tv_sec == st->st_ctim.tv_sec
+           && pv->seen_ctime.tv_nsec == st->st_ctim.tv_nsec
+#endif
+           ;
 }
 
 
@@ -2831,7 +2850,7 @@ ngx_autocert_cache_pq_open(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 
 /*
  * Open variant `v` and compare the pinned file with the last one given a
- * verdict, by the mtime/size/uniq triple the classical slots use. Returns
+ * verdict, by the identity ngx_autocert_cache_pq_seen() compares. Returns
  * NGX_OK when there is nothing to report (adopted, unchanged, absent or
  * replaced while opening), NGX_DECLINED for a final reject and NGX_AGAIN for a
  * transient failure, both with *reason set, and NGX_BUSY when the load budget
@@ -2932,7 +2951,7 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         return NGX_BUSY;
     }
 
-    /* Read the pinned fd: the recorded triple and the bytes describe one
+    /* Read the pinned fd: the recorded identity and the bytes describe one
      * file even while a publisher renames a new one into place. */
     *reason = ngx_autocert_cache_pq_read(pv, v, fd, &st, store, now, &final,
                                          buf, log);
@@ -2946,6 +2965,10 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     pv->seen_mtime = st.st_mtime;
     pv->seen_size = st.st_size;
     pv->seen_uniq = st.st_ino;
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+    pv->seen_mtime_ns = st.st_mtim.tv_nsec;
+    pv->seen_ctime = st.st_ctim;
+#endif
 
     return *reason == NULL ? NGX_OK : NGX_DECLINED;
 }

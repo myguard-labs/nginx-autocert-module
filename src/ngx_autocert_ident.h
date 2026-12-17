@@ -213,6 +213,25 @@ ngx_autocert_cert_covers(X509 *leaf, const ngx_str_t *id)
 }
 
 
+/* The PQ exact-name check: ngx_autocert_cert_check against the SANs alone.
+ * OpenSSL falls back to the subject CN when a leaf has no dNSName SAN, and
+ * when it carries duplicate SAN extensions (the lookup then returns none
+ * and queues no error), so a CN could stand in for the SAN the publisher
+ * requires. NEVER_CHECK_SUBJECT makes both a mismatch. An IP identifier is
+ * only ever matched against iPAddress SANs. Returns as
+ * ngx_autocert_cert_check does. */
+static ngx_inline int
+ngx_autocert_pq_name_check(X509 *leaf, const ngx_str_t *id)
+{
+    if (ngx_autocert_str_is_ip(id, NULL) != 0) {
+        return ngx_autocert_cert_check(leaf, id);
+    }
+
+    return X509_check_host(leaf, (char *) id->data, id->len,
+                           X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, NULL);
+}
+
+
 /* A PQ wildcard snapshot must carry the wildcard SAN itself. Checking a
  * concrete probe such as x.example.com also accepts an exact x.example.com
  * SAN, which would publish a certificate for the wrong identifier. Returns
