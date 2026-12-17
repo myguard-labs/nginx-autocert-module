@@ -41,10 +41,13 @@ STORE_CASES = {
     "pq-store-chain-notyet",
     "pq-store-noreplace",
     "pq-store-noreplace-crash",
+    "pq-store-noreplace-alt-crash",
     "pq-store-noreplace-race",
     "pq-store-noreplace-cleanup",
     "pq-store-noreplace-cleanup-flush",
 } | ALT_STORE_CASES
+# PQC-11b: only the first PQ order of this case returns an alternate.
+ALT_CRASH = "pq-store-noreplace-alt-crash"
 PQ_VALIDATED = "ML-DSA-65 order validated"
 BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
 BAD_PROFILE = {"type": "urn:ietf:params:acme:error:invalidProfile"}
@@ -587,6 +590,9 @@ class CA(HTTPServer):
         self.renew_not_after = None
         self.failures = []
         self.orders = {}
+        # Set while check_pq_handover needs order 4's alternate-1 held at
+        # 202; the handler only reads it, so it never blocks.
+        self.alt1_hold = threading.Event()
         self.mtc = None
         if (
             scenario in MTC_EXPECT
@@ -1371,7 +1377,9 @@ class Handler(BaseHTTPRequestHandler):
         elif action.startswith("alt-"):
             assert payload == b"" and order["profile"] == PQ, action
             assert (
-                ca.scenario in ALT_EXPECT or ca.scenario in ALT_STORE_CASES
+                ca.scenario in ALT_EXPECT
+                or ca.scenario in ALT_STORE_CASES
+                or ca.scenario == ALT_CRASH
             ) and order["leaf"] is not None
             if ca.alt_standalone_first is None:
                 ca.alt_standalone_first = pq_snapshot(ca.path).is_file()
@@ -1404,7 +1412,14 @@ class Handler(BaseHTTPRequestHandler):
         ca = self.server
         scenario = ca.scenario
         leaf = order["leaf"]
-        if scenario in ALT_STORE_CASES:
+        if scenario == ALT_CRASH:
+            assert index == 1 and variant == 1, (index, variant)
+            alternate = ca.issue(
+                index + 100, order["csr"], order["name"], True, "pq-alt-store-x509"
+            )
+            order.setdefault("alternates", {})[variant] = (self.signed_url, alternate)
+            self.reply(200, alternate)
+        elif scenario in ALT_STORE_CASES:
             assert variant in {1, 2}
             live = pq_snapshot(ca.path)
             if "standalone_at_poll" not in order:
@@ -1415,6 +1430,37 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if index == 3 and variant == 2:
                 self.reply(404, {})
+                return
+            # PQC-11b renewal: a late alternate-1 and a wrong-issuer
+            # alternate-2 after the new standalone was published. `poll`
+            # counts the variant across orders; this one counts this order.
+            polled = order.setdefault("alt_polled", {})
+            polled[variant] = polled.get(variant, 0) + 1
+            if (
+                index == 4
+                and variant == 1
+                and (polled[variant] == 1 or ca.alt1_hold.is_set())
+            ):
+                order.setdefault(
+                    "alt1_at_wait",
+                    sha256(alternate_snapshot(ca.path, 1).read_bytes()),
+                )
+                self.reply(202, b"", retry_after=4)
+                return
+            if index == 4 and variant == 2:
+                order["alt2_at_poll"] = sha256(
+                    alternate_snapshot(ca.path, 2).read_bytes()
+                )
+                self.reply(
+                    200,
+                    ca.issue(
+                        index + 200,
+                        order["csr"],
+                        order["name"],
+                        True,
+                        "pq-anchor-mismatch",
+                    ),
+                )
                 return
             kind = (
                 "pq-mtc-good"
@@ -1575,6 +1621,8 @@ def alt_links(ca, index):
         return [("Link", f"{two}, {nomem}")]
     if scenario in ALT_EXPECT or scenario in ALT_STORE_CASES:
         return [("Link", two)]
+    if scenario == ALT_CRASH and index == 1:
+        return [("Link", f'</alt-1/{index}>;rel="alternate"')]
     return ()
 
 
@@ -2871,6 +2919,83 @@ def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, p
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ, PQ]
     assert not ca.failures, ca.failures
     print(f"PASS {ca.scenario}: isolated alternate snapshots, rollout and repair")
+    stop_nginx(repaired)
+    check_pq_handover(ca, start, verify_publication, chain, first_trust)
+
+
+def check_pq_handover(ca, start, verify_publication, chain, first_trust):
+    """PQC-11b: a renewal never leaves a variant without its last good file.
+
+    Order 4 publishes a new standalone, then alternate-1 answers 202 and
+    arrives late, and alternate-2 is issued by the wrong CA. While
+    alternate-1 waits, a fresh worker loads both previous alternates; after
+    the order, alternate-1 is the successor and alternate-2 keeps its
+    previous bytes and stays loaded.
+    """
+    standalone = pq_snapshot(ca.path)
+    first, second = (alternate_snapshot(ca.path, n) for n in (1, 2))
+    old_first, old_second = (sha256(f.read_bytes()) for f in (first, second))
+    # Keep alternate-1 at 202 until the old alternates are checked below.
+    ca.alt1_hold.set()
+    pq_store_due(standalone)
+    late, late_log, late_sock = start("late")
+    wait_for(
+        lambda: "alt1_at_wait" in ca.orders.get(4, {}),
+        late,
+        ca,
+        late_log,
+        "renewal did not reach the late alternate-1",
+    )
+    assert ca.orders[4]["alt1_at_wait"] == old_first
+    loaded = 'loaded PQ alternate-{} snapshot for "' + NAME + '"'
+    classical_tls(late_sock, ca, chain)
+    wait_for(
+        lambda: all(loaded.format(n) in late_log.read_text() for n in (1, 2)),
+        late,
+        ca,
+        late_log,
+        "previous alternates were not loaded during the hand-over",
+    )
+    notes = late_log.read_text()
+    assert "ML-DSA-65 alternate 1 candidate ready" not in notes, (
+        "alternate-1 was replaced before the previous one was checked"
+    )
+    assert sha256(first.read_bytes()) == old_first
+    ca.alt1_hold.clear()
+    verify_publication(late, late_log, 4)
+    wait_for(
+        lambda: (
+            f'PQ alternates for "{NAME}" settled, 1 of 2 valid' in late_log.read_text()
+        ),
+        late,
+        ca,
+        late_log,
+        "late alternate-1 did not settle",
+    )
+    notes = late_log.read_text()
+    assert f'PQ alternate 2 for "{NAME}" is not usable; quarantined' in notes
+    assert ca.orders[4]["alt2_at_poll"] == old_second
+    assert sha256(second.read_bytes()) == old_second
+    assert check_pq_snapshot(ca, first, 4, *first_trust, alternate=1) != old_first
+    # cert_cb refreshes a name at most once per second.
+    for _ in range(5):
+        time.sleep(1.1)
+        classical_tls(late_sock, ca, chain)
+        notes = late_log.read_text()
+        if notes.count(loaded.format(1)) == 2:
+            break
+    assert notes.count(loaded.format(1)) == 2, "late alternate-1 was not loaded"
+    assert loaded.format(2) in notes
+    for gone in ("dropped PQ alternate-2", "purged expired PQ alternate-2"):
+        assert gone not in notes, gone
+    assert {file.name for file in standalone.parent.iterdir()} == {
+        standalone.name,
+        first.name,
+        second.name,
+    }
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, *[PQ] * 4]
+    assert not ca.failures, ca.failures
+    print(f"PASS {ca.scenario}: late, wrong-issuer and kept alternates hand over")
 
 
 def check_pq_first_crash(path, ca, nginx_args, proc, cleanup):
@@ -2897,6 +3022,55 @@ def check_pq_first_crash(path, ca, nginx_args, proc, cleanup):
     assert not stage.exists()
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
     print("PASS pq-store-first-crash: private stage recovered on first publish")
+
+
+def check_pq_alt_crash(path, ca, nginx_args, proc, cleanup, anchor):
+    """PQC-11b: a crashed alternate link is recovered by the next publish.
+
+    The no-replace fallback crashes after linking alternate-1, leaving the
+    live name and its staging name on one inode (st_nlink 2), which a worker
+    refuses to load. The next order returns no alternate-1: its standalone
+    publish must still recover that pair, so the complete earlier alternate
+    becomes loadable with unchanged bytes.
+    """
+    snapshot = pq_snapshot(path)
+    alternate = alternate_snapshot(path, 1)
+    stage = alternate.with_suffix(".tmp")
+    log = path / "error.log"
+    assert proc.wait(timeout=30) == 75, "alternate linked-name crash not reached"
+    assert snapshot.stat().st_nlink == 1
+    assert alternate.stat().st_ino == stage.stat().st_ino
+    assert alternate.stat().st_nlink == stage.stat().st_nlink == 2
+    crashed = check_pq_snapshot(ca, alternate, 1, "x509", anchor, alternate=1)
+    (path / "nginx.sock").unlink()
+    pq_store_due(snapshot)
+    start = len(log.read_text())
+    recovered = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, recovered)
+    wait_for(
+        lambda: PQ_VALIDATED in log.read_text()[start:],
+        recovered,
+        ca,
+        log,
+        "renewal after the alternate crash did not complete",
+    )
+    check_pq_snapshot(ca, snapshot, 2, "x509", anchor)
+    assert not stage.exists() and alternate.stat().st_nlink == 1, (
+        "next publish did not recover the crashed alternate pair"
+    )
+    assert check_pq_snapshot(ca, alternate, 1, "x509", anchor, alternate=1) == crashed
+    assert 2 not in ca.orders or "alternates" not in ca.orders[2]
+    loaded = f'loaded PQ alternate-1 snapshot for "{NAME}"'
+    classic = path / "store" / NAME / "fullchain.pem"
+    classical_tls(path / "nginx.sock", ca, classic.read_bytes())
+    wait_for(
+        lambda: loaded in log.read_text()[start:],
+        recovered,
+        ca,
+        log,
+        "recovered alternate was not loaded",
+    )
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
 
 
 def check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario):
@@ -2965,6 +3139,8 @@ def check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario):
         check_pq_snapshot(ca, snapshot, 2, "x509", anchor)
         assert not stage.exists() and snapshot.stat().st_nlink == 1
         assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+    elif scenario == ALT_CRASH:
+        check_pq_alt_crash(path, ca, nginx_args, proc, cleanup, anchor)
     elif scenario == "pq-store-noreplace-race":
         wait_for(
             lambda: "publication failed" in log.read_text(),
@@ -7494,6 +7670,7 @@ def main():
             "pq-renew",
             "pq-store-noreplace",
             "pq-store-noreplace-crash",
+            ALT_CRASH,
             "pq-store-noreplace-race",
             "pq-store-noreplace-cleanup",
             "pq-store-noreplace-cleanup-flush",
