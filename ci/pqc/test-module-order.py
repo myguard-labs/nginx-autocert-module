@@ -590,6 +590,9 @@ class CA(HTTPServer):
         self.renew_not_after = None
         self.failures = []
         self.orders = {}
+        # Set while check_pq_handover needs order 4's alternate-1 held at
+        # 202; the handler only reads it, so it never blocks.
+        self.alt1_hold = threading.Event()
         self.mtc = None
         if (
             scenario in MTC_EXPECT
@@ -1433,9 +1436,14 @@ class Handler(BaseHTTPRequestHandler):
             # counts the variant across orders; this one counts this order.
             polled = order.setdefault("alt_polled", {})
             polled[variant] = polled.get(variant, 0) + 1
-            if index == 4 and variant == 1 and polled[variant] == 1:
-                order["alt1_at_wait"] = sha256(
-                    alternate_snapshot(ca.path, 1).read_bytes()
+            if (
+                index == 4
+                and variant == 1
+                and (polled[variant] == 1 or ca.alt1_hold.is_set())
+            ):
+                order.setdefault(
+                    "alt1_at_wait",
+                    sha256(alternate_snapshot(ca.path, 1).read_bytes()),
                 )
                 self.reply(202, b"", retry_after=4)
                 return
@@ -2927,6 +2935,8 @@ def check_pq_handover(ca, start, verify_publication, chain, first_trust):
     standalone = pq_snapshot(ca.path)
     first, second = (alternate_snapshot(ca.path, n) for n in (1, 2))
     old_first, old_second = (sha256(f.read_bytes()) for f in (first, second))
+    # Keep alternate-1 at 202 until the old alternates are checked below.
+    ca.alt1_hold.set()
     pq_store_due(standalone)
     late, late_log, late_sock = start("late")
     wait_for(
@@ -2951,6 +2961,7 @@ def check_pq_handover(ca, start, verify_publication, chain, first_trust):
         "alternate-1 was replaced before the previous one was checked"
     )
     assert sha256(first.read_bytes()) == old_first
+    ca.alt1_hold.clear()
     verify_publication(late, late_log, 4)
     wait_for(
         lambda: (
