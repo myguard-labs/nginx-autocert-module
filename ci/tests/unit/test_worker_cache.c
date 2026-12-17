@@ -435,6 +435,7 @@ static unsigned fake_version_calls, fake_sigalg_calls, fake_ca_calls;
 #define FAKE_CHAIN_OK \
     (CERT_PKEY_VALID | CERT_PKEY_EE_SIGNATURE | CERT_PKEY_CA_SIGNATURE)
 static int fake_chain_rv = FAKE_CHAIN_OK;
+static int fake_chain_err;      /* queue an error before the verdict */
 static unsigned fake_chain_calls;
 static X509 *fake_chain_x;
 static EVP_PKEY *fake_chain_pk;
@@ -447,6 +448,9 @@ cache_check_chain(SSL *ssl, X509 *x, EVP_PKEY *pk, STACK_OF(X509) *chain)
     fake_chain_x = x;
     fake_chain_pk = pk;
     fake_chain_sk = chain;
+    if (fake_chain_err) {
+        ERR_raise(ERR_LIB_SSL, ERR_R_MALLOC_FAILURE);
+    }
     return fake_chain_rv;
 }
 
@@ -571,11 +575,14 @@ write_leaf(const char *host)
     CHECK(fclose(file) == 0);
 }
 
+/* When set, serve() builds its SSL from this context instead of ssl_ctx. */
+static SSL_CTX *serve_ctx;
+
 static SSL *
 serve(const char *host, int installed)
 {
     ngx_connection_t connection;
-    SSL *ssl = SSL_new(ssl_ctx);
+    SSL *ssl = SSL_new(serve_ctx != NULL ? serve_ctx : ssl_ctx);
     CHECK(ssl != NULL && SSL_set_tlsext_host_name(ssl, host) == 1);
     ngx_memzero(&connection, sizeof(connection));
     connection.log = &connection_log;
@@ -2700,6 +2707,7 @@ pqs_client(int version, const unsigned *offer, int n,
     fake_cas = cas;
     fake_version_calls = fake_sigalg_calls = fake_ca_calls = 0;
     fake_chain_rv = FAKE_CHAIN_OK;
+    fake_chain_err = 0;
     fake_chain_calls = 0;
 }
 
@@ -2717,8 +2725,43 @@ pqs_certs(SSL *ssl)
     return n;
 }
 
+/* A context seeded with an EC certificate and key, so an SSL built from it
+ * inherits that pair before cert_cb runs (the shared ssl_ctx has none). A PQ
+ * install that adds next to it instead of replacing it shows as two certs. */
+static SSL_CTX *pqs_seed_ctx;
+
+static SSL_CTX *
+pqs_seeded_ctx(void)
+{
+    EVP_PKEY *key;
+    X509 *cert;
+    SSL *probe;
+
+    if (pqs_seed_ctx != NULL) {
+        return pqs_seed_ctx;
+    }
+    key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    cert = X509_new();
+    pqs_seed_ctx = SSL_CTX_new(TLS_method());
+    CHECK(key != NULL && cert != NULL && pqs_seed_ctx != NULL);
+    CHECK(X509_set_version(cert, 2) == 1);
+    CHECK(X509_gmtime_adj(X509_getm_notBefore(cert), -60) != NULL);
+    CHECK(X509_gmtime_adj(X509_getm_notAfter(cert), 86400) != NULL);
+    CHECK(X509_set_pubkey(cert, key) == 1);
+    CHECK(X509_sign(cert, key, EVP_sha256()) > 0);
+    CHECK(SSL_CTX_use_certificate(pqs_seed_ctx, cert) == 1);
+    CHECK(SSL_CTX_use_PrivateKey(pqs_seed_ctx, key) == 1);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    probe = SSL_new(pqs_seed_ctx);
+    CHECK(probe != NULL && pqs_certs(probe) == 1);   /* the inherited pair */
+    SSL_free(probe);
+    return pqs_seed_ctx;
+}
+
 /* Serve `host`: the held standalone alone with its chain when pq, else the
- * classical EC slot. */
+ * classical EC slot. The PQ case starts from the seeded EC pair, so the
+ * exclusivity check tells replaced from added. */
 static SSL *
 pqs_serve(const char *step, const char *host, int pq)
 {
@@ -2728,7 +2771,11 @@ pqs_serve(const char *step, const char *host, int pq)
 
     check_step = step;
     ngx_cached_time->sec += 1;
+    if (pq) {
+        serve_ctx = pqs_seeded_ctx();
+    }
     ssl = serve(host, 1);
+    serve_ctx = NULL;
     c = lookup(host);
     CHECK(c != NULL);
     if (pq) {
@@ -3027,6 +3074,14 @@ check_pq_select(void)
     fake_chain_rv = 0;
     SSL_free(pqs_serve("select: check_chain rejects", PQS, 0));
     CHECK(fake_chain_calls == 1);
+    /* A rejecting probe that queued an error leaves the queue empty. */
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    fake_chain_rv = 0;
+    fake_chain_err = 1;
+    ERR_clear_error();
+    SSL_free(pqs_serve("select: check_chain rejects, error queued", PQS, 0));
+    CHECK(fake_chain_calls == 1);
+    CHECK(ERR_peek_error() == 0);
     pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
     fake_chain_rv = FAKE_CHAIN_OK & ~CERT_PKEY_VALID;
     SSL_free(pqs_serve("select: check_chain not valid", PQS, 0));
@@ -3278,6 +3333,7 @@ int main(void)
     check_pq_variants();
     check_pq_select();
     ngx_autocert_serve_reload();
+    SSL_CTX_free(pqs_seed_ctx);
     SSL_CTX_free(ssl_ctx);
     X509_free(leaf);
     EVP_PKEY_free(leaf_key);

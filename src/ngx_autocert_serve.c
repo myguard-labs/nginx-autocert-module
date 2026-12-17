@@ -1995,7 +1995,10 @@ ngx_autocert_pq_chain_ok(SSL *ssl_conn, ngx_autocert_slot_t *sl,
 {
     int  rv;
 
+    /* The probe leaves the error queue as it found it. */
+    ERR_set_mark();
     rv = SSL_check_chain(ssl_conn, sl->cert, sl->key, sl->chain);
+    ERR_pop_to_mark();
 
     if (!(rv & CERT_PKEY_VALID) || !(rv & CERT_PKEY_EE_SIGNATURE)
         || (sl->chain != NULL && sk_X509_num(sl->chain) > 0
