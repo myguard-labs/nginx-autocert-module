@@ -24,6 +24,7 @@ static int  installed, stage_synced, cleanup_failed, clean_unlinked;
 static int  installed_fd = -1;
 static time_t  atstart_time;
 static int  no_replace, no_replace_crash, no_replace_race;
+static int  no_replace_alt_crash;
 static int  fail_cleanup, fail_cleanup_flush, cleanup_case;
 static int  no_replace_filter, no_replace_requested;
 
@@ -46,6 +47,8 @@ read_crash_point(void)
     no_replace = point != NULL && strcmp(point, "noreplace") == 0;
     no_replace_crash = point != NULL && strcmp(point, "noreplace-crash") == 0;
     no_replace_race = point != NULL && strcmp(point, "noreplace-race") == 0;
+    no_replace_alt_crash = point != NULL
+                           && strcmp(point, "noreplace-alt-crash") == 0;
     fail_cleanup = point != NULL
                    && strncmp(point, "noreplace-cleanup", 17) == 0;
     fail_cleanup_flush = point != NULL
@@ -117,6 +120,18 @@ linkat(int oldfd, const char *oldpath, int newfd, const char *newpath,
         }
         if (rc == 0 && no_replace_crash) {
             _exit(74);
+        }
+        return rc;
+    }
+    if (no_replace_alt_crash && oldfd == newfd
+        && strcmp(oldpath, "alternate-1.tmp") == 0
+        && strcmp(newpath, "alternate-1") == 0 && flags == 0)
+    {
+        /* Both names now hold the complete alternate: crash before the
+         * staging name is removed. */
+        rc = next(oldfd, oldpath, newfd, newpath, flags);
+        if (rc == 0) {
+            _exit(75);
         }
         return rc;
     }

@@ -57,6 +57,10 @@ static int pq_live_fd[PQ_LIVE_MAX];
 /* When set, rename this file over pq_swap_to between the open and fstat of
  * the next PQ snapshot: an atomic publish racing the reader. */
 static const char *pq_swap_from, *pq_swap_to;
+/* Likewise between the fstat and the first read of the opened snapshot: the
+ * reader is already pinned on the old inode. */
+static const char *pq_rswap_from, *pq_rswap_to;
+static unsigned pq_rswaps;
 /* When pq_fake_ino is set, fstat of PQ variant path pq_fake_path reports it
  * as the inode and pq_fake_ctim as the change time: a later file reusing an
  * earlier file's freed inode. Only the change time cannot be set directly;
@@ -181,6 +185,11 @@ cache_read(int fd, void *buf, size_t size)
     if (fd != -1 && fd == pq_fd) {
         pq_reads++;
         pq_vreads[pq_fd_path] += !pq_fd_read;   /* files read, not calls */
+        if (pq_rswap_from != NULL) {
+            CHECK(rename(pq_rswap_from, pq_rswap_to) == 0);
+            pq_rswap_from = NULL;
+            pq_rswaps++;
+        }
         pq_fd_read = 1;
     }
     if (fd == chain_fd) {
@@ -1117,6 +1126,59 @@ check_pq_replaced(ngx_autocert_cert_t *cert)
 }
 
 /*
+ * PQC-11b C5: a publisher renames a new generation over the snapshot after
+ * the reader's fstat and before its read. The reader holds the old inode, so
+ * it adopts the old generation whole (its key matches its certificate), never
+ * a mix; the new generation loads in the next window. Expects the state
+ * check_pq_replaced() leaves (mtime 1003 held).
+ */
+static void
+check_pq_read_swap(ngx_autocert_cert_t *cert)
+{
+    char mid[512], next[512], path[512];
+    struct stat old, fresh;
+    unsigned opens;
+
+    snprintf(path, sizeof(path), "%s/.pqc/config.example.com/standalone", root);
+    write_pq_snapshot("mid", "config.example.com", "config.example.com");
+    set_pq_mtime("mid", 1004);
+    snprintf(mid, sizeof(mid), "%s/.pqc/mid/standalone", root);
+    CHECK(rename(mid, path) == 0);
+    snprintf(mid, sizeof(mid), "%s/.pqc/mid", root);
+    CHECK(rmdir(mid) == 0);
+    /* The new generation carries an intermediate: a different size, so a
+     * read of it through the old description cannot pass as the old file. */
+    pq_intermediate = 1;
+    write_pq_snapshot("next", "config.example.com", "config.example.com");
+    pq_intermediate = 0;
+    set_pq_mtime("next", 1005);
+    snprintf(next, sizeof(next), "%s/.pqc/next/standalone", root);
+    CHECK(stat(path, &old) == 0 && stat(next, &fresh) == 0);
+    CHECK(old.st_size != fresh.st_size);
+    pq_rswap_from = next;
+    pq_rswap_to = path;
+    pq_rswaps = 0;
+    opens = pq_opens;
+    ngx_cached_time->sec += 1;
+    SSL_free(serve("config.example.com", 1));
+    CHECK(pq_rswaps == 1 && pq_opens == opens + 1 && pq_fd == -1 && pq_live == 0);
+    CHECK(cert->pq[0].slot.cert != NULL && cert->pq[0].slot.key != NULL);
+    CHECK(X509_check_private_key(cert->pq[0].slot.cert, cert->pq[0].slot.key) == 1);
+    CHECK(cert->pq[0].slot.mtime == 1004);          /* old file, whole */
+    CHECK(cert->pq[0].slot.size == (size_t) old.st_size
+          && cert->pq[0].slot.uniq == (ngx_uint_t) old.st_ino);
+    CHECK(cert->pq[0].retry == 0 && cert->pq[0].backoff == 0);
+    snprintf(next, sizeof(next), "%s/.pqc/next", root);
+    CHECK(rmdir(next) == 0);
+    ngx_cached_time->sec += 1;
+    SSL_free(serve("config.example.com", 1));
+    CHECK(pq_opens == opens + 2 && pq_rswaps == 1);
+    CHECK(cert->pq[0].slot.cert != NULL && cert->pq[0].slot.mtime == 1005);
+    CHECK(cert->pq[0].slot.size == (size_t) fresh.st_size);
+    CHECK(X509_check_private_key(cert->pq[0].slot.cert, cert->pq[0].slot.key) == 1);
+}
+
+/*
  * PQC-10b warm refresh of a name whose cold load was already paid: an
  * unchanged snapshot costs one open and no reload; a changed one is re-read
  * with one unit from the general pool only, so when the classical refresh took
@@ -1165,17 +1227,18 @@ check_pq_warm(void)
     CHECK(ngx_autocert_cache_loadcap.spent_res == 0);
     CHECK(pq_opens == 4 && cert->pq[0].slot.mtime == 1001);
     check_pq_replaced(cert);
+    check_pq_read_swap(cert);
     /* Policy off: no open, and the changed file is not loaded. */
     vhost.pq_load = 0;
     set_pq_mtime("config.example.com", 1004);
     ngx_cached_time->sec += 1;
     SSL_free(serve("config.example.com", 1));
-    CHECK(pq_opens == 6 && cert->pq[0].slot.mtime == 1003);
+    CHECK(pq_opens == 8 && cert->pq[0].slot.mtime == 1005);
     ctx.load_limit = 0;
     remove_pq_snapshot("config.example.com");
     puts("PASS PQ warm refresh: one open when unchanged, general pool only, "
-         "replaced while opening retried without backoff, never under policy "
-         "off");
+         "replaced while opening retried without backoff, replaced between "
+         "fstat and read adopts the old file whole, never under policy off");
 }
 
 static void

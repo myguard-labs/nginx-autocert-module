@@ -5243,6 +5243,40 @@ ngx_autocert_order_pq_recover_link(ngx_autocert_order_t *order, int dir,
 
     return ngx_autocert_order_fsync_dirfd(order, dir, NGX_AUTOCERT_PQ_DIR);
 }
+
+
+/* An alternate is published again only when a later order returns it, so
+ * every publish recovers each variant's pair. Only a failure for the variant
+ * being published stops that publication. */
+static ngx_int_t
+ngx_autocert_order_pq_recover_links(ngx_autocert_order_t *order, int dir,
+    ngx_uint_t variant)
+{
+    u_char      name[sizeof(NGX_AUTOCERT_PQ_ALT_PREFIX) + NGX_INT_T_LEN];
+    u_char      staging[sizeof(name) + sizeof(".tmp") - 1];
+    ngx_uint_t  v;
+
+    for (v = 0; v <= NGX_AUTOCERT_ORDER_ALT_MAX; v++) {
+        if (v == 0) {
+            (void) ngx_snprintf(name, sizeof(name),
+                                NGX_AUTOCERT_PQ_STANDALONE "%Z");
+        } else {
+            (void) ngx_snprintf(name, sizeof(name),
+                                NGX_AUTOCERT_PQ_ALT_PREFIX "%ui%Z", v);
+        }
+        (void) ngx_snprintf(staging, sizeof(staging), "%s.tmp%Z", name);
+
+        if (ngx_autocert_order_pq_recover_link(order, dir, (const char *) name,
+                                               (const char *) staging)
+            != NGX_OK
+            && v == variant)
+        {
+            return NGX_ERROR;
+        }
+    }
+
+    return NGX_OK;
+}
 #endif
 
 #if (NGX_WIN32)
@@ -5606,8 +5640,7 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
     }
 
 #if !(NGX_WIN32)
-    if (ngx_autocert_order_pq_recover_link(order, dfd, name, staging) != NGX_OK)
-    {
+    if (ngx_autocert_order_pq_recover_links(order, dfd, variant) != NGX_OK) {
         goto done;
     }
 #endif
