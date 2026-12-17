@@ -258,6 +258,42 @@ ngx_autocert_pq_wildcard_covers(X509 *leaf, const ngx_str_t *id)
 }
 
 
+/* The publisher's name check on a downloaded leaf: 1 when it may replace
+ * the live certificate for `domain`, 0 otherwise. A PQ snapshot is stored
+ * under the requested identifier and the worker reads it back with the
+ * SAN-only checks, so a PQ order requires the wildcard SAN itself or, for
+ * a concrete identifier, a SAN without the CN fallback
+ * (ngx_autocert_pq_name_check). A classical order keeps
+ * ngx_autocert_cert_covers, a wildcard through the concrete x.rest probe. */
+static ngx_inline int
+ngx_autocert_publish_covers(X509 *leaf, const ngx_str_t *domain,
+    ngx_uint_t pqc)
+{
+    u_char     probe_buf[256];
+    ngx_str_t  probe;
+    ngx_uint_t wildcard;
+
+    wildcard = domain->len > 2
+               && domain->data[0] == '*' && domain->data[1] == '.';
+
+    if (pqc) {
+        return wildcard ? ngx_autocert_pq_wildcard_covers(leaf, domain)
+                        : ngx_autocert_pq_name_check(leaf, domain) == 1;
+    }
+
+    probe = *domain;
+    if (wildcard && probe.len < sizeof(probe_buf)) {
+        probe_buf[0] = 'x';
+        ngx_memcpy(probe_buf + 1, probe.data + 1, probe.len - 1);
+        probe.data = probe_buf;             /* '*' -> 'x', same length */
+    }
+
+    /* An IP identifier is verified against the leaf's iPAddress SAN;
+     * ngx_autocert_cert_covers dispatches by identifier type. */
+    return ngx_autocert_cert_covers(leaf, &probe);
+}
+
+
 static ngx_inline size_t
 ngx_autocert_wildcard_hash_segment(u_char *buf, size_t cap, ngx_str_t *name)
 {

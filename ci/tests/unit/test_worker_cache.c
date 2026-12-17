@@ -60,9 +60,12 @@ static const char *pq_swap_from, *pq_swap_to;
 /* When pq_fake_ino is set, fstat of PQ variant path pq_fake_path reports it
  * as the inode and pq_fake_ctim as the change time: a later file reusing an
  * earlier file's freed inode. Only the change time cannot be set directly;
- * the mtime is set with utimensat(). */
+ * the mtime is set with utimensat(). pq_fake_mtim_ns, when not -1, is also
+ * reported as the mtime's nanoseconds: a filesystem storing whole seconds
+ * rounds a 1 ns difference set with utimensat() away. */
 static ino_t pq_fake_ino;
 static struct timespec pq_fake_ctim;
+static long pq_fake_mtim_ns = -1;
 static unsigned pq_fake_path;
 
 /* Track an opened PQ snapshot fd; one already tracked is a test failure. */
@@ -165,6 +168,9 @@ cache_fstat(int fd, ngx_autocert_stat_t *st)
     {
         st->st_ino = pq_fake_ino;
         st->st_ctim = pq_fake_ctim;
+        if (pq_fake_mtim_ns != -1) {
+            st->st_mtim.tv_nsec = pq_fake_mtim_ns;
+        }
     }
     return 0;
 }
@@ -1976,7 +1982,8 @@ check_pq_variant_charge(void)
 #if (NGX_AUTOCERT_HAVE_STAT_NSEC)
     /* Two publishes between scans leave E on the recorded inode, size and
      * mtime second: E differs only in its sub-second mtime, then F only in
-     * its change time. Each is read; F unchanged is not. */
+     * its change time. Each is read; F unchanged is not. E's nanoseconds
+     * come from the fstat hook, whatever resolution the filesystem keeps. */
     held0 = c->pq[0].slot.cert;
     CHECK(c->pq[0].seen_uniq == st_a.st_ino
           && c->pq[0].seen_mtime_ns == st_a.st_mtim.tv_nsec
@@ -1986,7 +1993,8 @@ check_pq_variant_charge(void)
     write_pq_variant(PQL, 0);
     pq_stat(PQL, pq_files[0], &st_c);
     CHECK(st_c.st_size == st_a.st_size);
-    set_pq_mtim(PQL, &mtim);
+    set_pq_mtim(PQL, &st_a.st_mtim);
+    pq_fake_mtim_ns = mtim.tv_nsec;
     c = pq_step("charge: E on the recorded second, other nanosecond, read",
                 PQL);
     CHECK(io_opens() == 111 && io_reads() == 100);
@@ -1995,7 +2003,7 @@ check_pq_variant_charge(void)
           && c->pq[0].seen_mtime_ns == mtim.tv_nsec);
     held0 = c->pq[0].slot.cert;
     write_pq_variant(PQL, 0);
-    set_pq_mtim(PQL, &mtim);
+    set_pq_mtim(PQL, &st_a.st_mtim);
     pq_fake_ctim.tv_nsec = pq_fake_ctim.tv_nsec == 0
                            ? 1 : pq_fake_ctim.tv_nsec - 1;
     c = pq_step("charge: F on E's mtime, other change time, read", PQL);
@@ -2003,6 +2011,7 @@ check_pq_variant_charge(void)
     CHECK(c->pq[0].slot.cert != held0 && c->pq[0].backoff == 0);
     (void) pq_step("charge: F unchanged", PQL);
     CHECK(io_opens() == 111 && io_reads() == 0);
+    pq_fake_mtim_ns = -1;
 #endif
 
     /* Back on real inodes: a distinct mtime makes the triple differ. */
