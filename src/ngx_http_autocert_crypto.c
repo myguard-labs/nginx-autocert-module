@@ -1473,10 +1473,6 @@ ngx_autocert_timegm(const struct tm *tm)
 }
 
 
-static ngx_int_t
-ngx_http_autocert_openssl_error_transient(ngx_err_t read_errno);
-
-
 ngx_int_t
 ngx_http_autocert_read_pem(ngx_pool_t *pool, int fd, off_t fsize,
     ngx_str_t *out)
@@ -1695,7 +1691,7 @@ ngx_http_autocert_key_pairs_with(const char *key_path, X509 *leaf,
  * format-only errors mean the bytes are persistently invalid.
  * Consume the queue: callers do not expose it and stale entries must not
  * influence the next certificate. */
-static ngx_int_t
+ngx_int_t
 ngx_http_autocert_openssl_error_transient(ngx_err_t read_errno)
 {
     unsigned long  err;

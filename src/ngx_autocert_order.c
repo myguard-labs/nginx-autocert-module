@@ -3791,11 +3791,8 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
     X509_STORE_CTX   *ctx;
     STACK_OF(X509)   *untrusted;
     ngx_int_t         rc = NGX_ERROR;
-    ngx_str_t         verify;
     ngx_uint_t        mtc, mtc_verify;
     unsigned          mtc_policy;
-    int               covers;
-    u_char            verify_buf[256];
 
     leaf = NULL;
     key = NULL;
@@ -3917,28 +3914,11 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
      *
      * The PQ snapshot is stored under the requested identifier, so require
      * its wildcard SAN exactly. A concrete probe also matches an ordinary
-     * x.rest SAN and could publish that certificate as *.rest. Retain the
-     * existing concrete probe for classical storage. */
-    verify = order->domain;
-    if (order->pqc && verify.len > 2
-        && verify.data[0] == '*' && verify.data[1] == '.')
-    {
-        covers = ngx_autocert_pq_wildcard_covers(leaf, &verify);
-
-    } else {
-        if (verify.len > 2 && verify.len < sizeof(verify_buf)
-            && verify.data[0] == '*' && verify.data[1] == '.')
-        {
-            verify_buf[0] = 'x';
-            ngx_memcpy(verify_buf + 1, verify.data + 1, verify.len - 1);
-            verify.data = verify_buf;       /* '*' -> 'x', same length */
-        }
-
-        /* An IP identifier is verified against the leaf's iPAddress SAN;
-         * ngx_autocert_cert_covers dispatches by identifier type. */
-        covers = ngx_autocert_cert_covers(leaf, &verify);
-    }
-    if (!covers) {
+     * x.rest SAN and could publish that certificate as *.rest. A concrete
+     * PQ identifier needs its SAN: the worker never accepts a CN in its
+     * place, so a CN-only leaf must not replace the live snapshot. Retain
+     * the existing checks for classical storage. */
+    if (!ngx_autocert_publish_covers(leaf, &order->domain, order->pqc)) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: downloaded leaf does not cover \"%V\"",
                       &order->domain);

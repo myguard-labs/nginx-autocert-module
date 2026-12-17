@@ -178,13 +178,17 @@ ngx_autocert_dns_name_valid(const ngx_str_t *name)
 }
 
 
-/* Verify an X.509 leaf covers the identifier `id`. A dns name (incl. a wildcard
- * probe) goes through X509_check_host against the leaf's dNSName SANs; an IP
- * identifier goes through X509_check_ip_asc against its iPAddress SANs (the two
- * never cross-match). Returns 1 on match, 0 otherwise. The IP path copies into
- * a bounded stack buffer, so `id` need not be NUL-terminated. */
+/* Check that an X.509 leaf covers the identifier `id`. A dns name (incl. a
+ * wildcard probe) goes through X509_check_host against the leaf's dNSName
+ * SANs; an IP identifier goes through X509_check_ip_asc against its iPAddress
+ * SANs (the two never cross-match). Returns OpenSSL's result: 1 on match, 0
+ * on no match, negative on error; an over-long IP identifier is 0. A failed
+ * SAN decode also returns 0 and queues its cause, so a caller that must tell
+ * an allocation failure from a mismatch clears the error queue first. The IP
+ * path copies into a bounded stack buffer, so `id` need not be
+ * NUL-terminated. */
 static ngx_inline int
-ngx_autocert_cert_covers(X509 *leaf, const ngx_str_t *id)
+ngx_autocert_cert_check(X509 *leaf, const ngx_str_t *id)
 {
     u_char  ipbuf[NGX_INET6_ADDRSTRLEN + 1];
 
@@ -194,18 +198,47 @@ ngx_autocert_cert_covers(X509 *leaf, const ngx_str_t *id)
         }
         ngx_memcpy(ipbuf, id->data, id->len);
         ipbuf[id->len] = '\0';
-        return X509_check_ip_asc(leaf, (char *) ipbuf, 0) == 1;
+        return X509_check_ip_asc(leaf, (char *) ipbuf, 0);
     }
 
-    return X509_check_host(leaf, (char *) id->data, id->len, 0, NULL) == 1;
+    return X509_check_host(leaf, (char *) id->data, id->len, 0, NULL);
+}
+
+
+/* ngx_autocert_cert_check as a verdict: 1 on match, 0 otherwise. */
+static ngx_inline int
+ngx_autocert_cert_covers(X509 *leaf, const ngx_str_t *id)
+{
+    return ngx_autocert_cert_check(leaf, id) == 1;
+}
+
+
+/* The PQ exact-name check: ngx_autocert_cert_check against the SANs alone.
+ * OpenSSL falls back to the subject CN when a leaf has no dNSName SAN, and
+ * when it carries duplicate SAN extensions (the lookup then returns none
+ * and queues no error), so a CN could stand in for the SAN the publisher
+ * requires. NEVER_CHECK_SUBJECT makes both a mismatch. An IP identifier is
+ * only ever matched against iPAddress SANs. Returns as
+ * ngx_autocert_cert_check does. */
+static ngx_inline int
+ngx_autocert_pq_name_check(X509 *leaf, const ngx_str_t *id)
+{
+    if (ngx_autocert_str_is_ip(id, NULL) != 0) {
+        return ngx_autocert_cert_check(leaf, id);
+    }
+
+    return X509_check_host(leaf, (char *) id->data, id->len,
+                           X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, NULL);
 }
 
 
 /* A PQ wildcard snapshot must carry the wildcard SAN itself. Checking a
  * concrete probe such as x.example.com also accepts an exact x.example.com
- * SAN, which would publish a certificate for the wrong identifier. */
+ * SAN, which would publish a certificate for the wrong identifier. Returns
+ * X509_check_host's result as ngx_autocert_cert_check does; an identifier
+ * that is not a wildcard is 0. */
 static ngx_inline int
-ngx_autocert_pq_wildcard_covers(X509 *leaf, const ngx_str_t *id)
+ngx_autocert_pq_wildcard_check(X509 *leaf, const ngx_str_t *id)
 {
     if (id->len <= 2 || id->data[0] != '*' || id->data[1] != '.') {
         return 0;
@@ -213,7 +246,51 @@ ngx_autocert_pq_wildcard_covers(X509 *leaf, const ngx_str_t *id)
 
     return X509_check_host(leaf, (char *) id->data, id->len,
                            X509_CHECK_FLAG_NO_WILDCARDS
-                           | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, NULL) == 1;
+                           | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, NULL);
+}
+
+
+/* ngx_autocert_pq_wildcard_check as a verdict: 1 on match, 0 otherwise. */
+static ngx_inline int
+ngx_autocert_pq_wildcard_covers(X509 *leaf, const ngx_str_t *id)
+{
+    return ngx_autocert_pq_wildcard_check(leaf, id) == 1;
+}
+
+
+/* The publisher's name check on a downloaded leaf: 1 when it may replace
+ * the live certificate for `domain`, 0 otherwise. A PQ snapshot is stored
+ * under the requested identifier and the worker reads it back with the
+ * SAN-only checks, so a PQ order requires the wildcard SAN itself or, for
+ * a concrete identifier, a SAN without the CN fallback
+ * (ngx_autocert_pq_name_check). A classical order keeps
+ * ngx_autocert_cert_covers, a wildcard through the concrete x.rest probe. */
+static ngx_inline int
+ngx_autocert_publish_covers(X509 *leaf, const ngx_str_t *domain,
+    ngx_uint_t pqc)
+{
+    u_char     probe_buf[256];
+    ngx_str_t  probe;
+    ngx_uint_t wildcard;
+
+    wildcard = domain->len > 2
+               && domain->data[0] == '*' && domain->data[1] == '.';
+
+    if (pqc) {
+        return wildcard ? ngx_autocert_pq_wildcard_covers(leaf, domain)
+                        : ngx_autocert_pq_name_check(leaf, domain) == 1;
+    }
+
+    probe = *domain;
+    if (wildcard && probe.len < sizeof(probe_buf)) {
+        probe_buf[0] = 'x';
+        ngx_memcpy(probe_buf + 1, probe.data + 1, probe.len - 1);
+        probe.data = probe_buf;             /* '*' -> 'x', same length */
+    }
+
+    /* An IP identifier is verified against the leaf's iPAddress SAN;
+     * ngx_autocert_cert_covers dispatches by identifier type. */
+    return ngx_autocert_cert_covers(leaf, &probe);
 }
 
 

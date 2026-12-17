@@ -104,6 +104,39 @@ leaf_with_dns_san(const char *san)
 }
 
 
+/* A leaf whose subject CN is `cn`, with no SAN, or (dup) with two SAN
+ * extensions naming another host: OpenSSL then finds no SAN at all and,
+ * without NEVER_CHECK_SUBJECT, falls back to the CN. */
+static X509 *
+leaf_with_cn(const char *cn, int dup)
+{
+    X509            *leaf;
+    X509_EXTENSION  *ext;
+    int              n;
+
+    leaf = X509_new();
+    if (leaf == NULL
+        || X509_NAME_add_entry_by_txt(X509_get_subject_name(leaf), "CN",
+                                      MBSTRING_ASC, (const u_char *) cn, -1,
+                                      -1, 0) != 1)
+    {
+        X509_free(leaf);
+        return NULL;
+    }
+    for (n = 0; n < (dup ? 2 : 0); n++) {
+        ext = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name,
+                                  "DNS:other.example.org");
+        if (ext == NULL || X509_add_ext(leaf, ext, -1) != 1) {
+            X509_EXTENSION_free(ext);
+            X509_free(leaf);
+            return NULL;
+        }
+        X509_EXTENSION_free(ext);
+    }
+    return leaf;
+}
+
+
 #define STR(s)  { sizeof(s) - 1, (u_char *) (s) }
 
 
@@ -294,6 +327,73 @@ main(void)
         }
         X509_NAME_free(subject);
         X509_free(leaf);
+    }
+
+    /* The publisher's name check: a concrete PQ identifier needs its SAN,
+     * as the worker reads the snapshot back without the CN fallback; the
+     * classical check keeps accepting a CN-only leaf. */
+    {
+        ngx_str_t  name = STR("order.example.test");
+        ngx_str_t  wildcard = STR("*.example.com");
+        ngx_str_t  ip = STR("192.0.2.1");
+        X509      *leaf;
+
+        leaf = leaf_with_dns_san("order.example.test");
+        CHECK(leaf != NULL, "publish: SAN fixture parses");
+        if (leaf != NULL) {
+            CHECK(ngx_autocert_publish_covers(leaf, &name, 1),
+                  "publish: PQ leaf with the identifier SAN is published");
+            CHECK(ngx_autocert_publish_covers(leaf, &name, 0),
+                  "publish: classical leaf with the identifier SAN passes");
+            X509_free(leaf);
+        }
+
+        leaf = leaf_with_cn("order.example.test", 0);
+        CHECK(leaf != NULL, "publish: CN-only fixture builds");
+        if (leaf != NULL) {
+            CHECK(!ngx_autocert_publish_covers(leaf, &name, 1),
+                  "publish: CN-only PQ leaf is refused before publish");
+            CHECK(ngx_autocert_publish_covers(leaf, &name, 0),
+                  "publish: classical CN-only acceptance is unchanged");
+            X509_free(leaf);
+        }
+
+        leaf = leaf_with_cn("order.example.test", 1);
+        CHECK(leaf != NULL && X509_get_ext_count(leaf) == 2,
+              "publish: duplicate-SAN fixture carries two SAN extensions");
+        if (leaf != NULL) {
+            CHECK(!ngx_autocert_publish_covers(leaf, &name, 1),
+                  "publish: duplicate-SAN PQ leaf is refused before publish");
+            X509_free(leaf);
+        }
+
+        leaf = leaf_with_dns_san("x.example.com");
+        CHECK(leaf != NULL, "publish: concrete SAN fixture parses");
+        if (leaf != NULL) {
+            CHECK(!ngx_autocert_publish_covers(leaf, &wildcard, 1),
+                  "publish: PQ wildcard still needs the wildcard SAN");
+            CHECK(ngx_autocert_publish_covers(leaf, &wildcard, 0),
+                  "publish: classical wildcard keeps the x.rest probe");
+            X509_free(leaf);
+        }
+
+        leaf = leaf_with_dns_san("*.example.com");
+        CHECK(leaf != NULL, "publish: wildcard SAN fixture parses");
+        if (leaf != NULL) {
+            CHECK(ngx_autocert_publish_covers(leaf, &wildcard, 1)
+                  && ngx_autocert_publish_covers(leaf, &wildcard, 0),
+                  "publish: wildcard SAN passes PQ and classical checks");
+            X509_free(leaf);
+        }
+
+        leaf = leaf_with_cn("192.0.2.1", 0);
+        CHECK(leaf != NULL, "publish: IP CN-only fixture builds");
+        if (leaf != NULL) {
+            CHECK(!ngx_autocert_publish_covers(leaf, &ip, 1)
+                  && !ngx_autocert_publish_covers(leaf, &ip, 0),
+                  "publish: an IP identifier never matches a CN");
+            X509_free(leaf);
+        }
     }
 
     /* --- fs_segment: IPv6 normalized full-hex --- */

@@ -97,6 +97,25 @@ elif [ "${NGX_PLATFORM:-}" != win32 ]; then
     . auto/feature
 fi
 
+# Sub-second mtime and the change time narrow the identity serve.c records
+# for a PQ snapshot file, where struct stat carries them (POSIX.1-2008).
+# Without them the identity stays the mtime second, size and inode.
+if [ "${NGX_PLATFORM:-}" != win32 ]; then
+    ngx_feature="struct stat st_mtim and st_ctim for autocert"
+    ngx_feature_name=NGX_AUTOCERT_HAVE_STAT_NSEC
+    ngx_feature_run=no
+    ngx_feature_incs="#include <sys/stat.h>"
+    ngx_feature_path=
+    ngx_feature_libs=
+    ngx_feature_test="struct stat st;
+                      if (stat(\".\", &st) == 0) {
+                          return (int) (st.st_mtim.tv_nsec
+                                        + st.st_ctim.tv_nsec
+                                        + (long) st.st_ctim.tv_sec);
+                      }"
+    . auto/feature
+fi
+
 # Link libraries differ per platform, and the difference is not just spelling.
 #
 # On win32 there are no -l flags: MSVC's linker takes .lib filenames directly.

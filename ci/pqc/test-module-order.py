@@ -2052,7 +2052,7 @@ def check_pq_cache(path, ca, nginx_args, proc):
     )
     assert "autocert_pqc" not in config and config.count("autocert on;") == 1
     loaded = f'loaded PQ standalone snapshot for "{NAME}" ({len(valid)} bytes)'
-    reading = f'reading PQ snapshot for "{NAME}"'
+    reading = f'reading PQ standalone snapshot for "{NAME}"'
     ignored = f'ignoring PQ standalone snapshot for "{NAME}": '
     version2 = pq_snapshot_rebuild(valid, first="autocert-pq 2")
     cases = (
@@ -2162,7 +2162,9 @@ def check_pq_cache(path, ca, nginx_args, proc):
             stop_nginx(child)
         text = log.read_text()
         if label in ("off", "shared-off"):
-            assert reading not in text, f"{label}: PQ snapshot read under policy off"
+            assert "reading PQ " not in text, (
+                f"{label}: PQ snapshot read under policy off"
+            )
             assert ignored not in text and "PQ standalone snapshot" not in text
         else:
             assert text.count(reading) == 1, f"{label}: PQ snapshot read count"
@@ -2171,7 +2173,10 @@ def check_pq_cache(path, ca, nginx_args, proc):
         else:
             assert "loaded PQ standalone snapshot" not in text, f"{label}: adopted"
         if label == "absent":
-            assert f'no PQ snapshot for "{NAME}"' in text and ignored not in text
+            assert (
+                f'no PQ standalone snapshot for "{NAME}"' in text
+                and ignored not in text
+            )
         if reason is not None:
             assert ignored + reason in text, (
                 f"{label}: expected reject {reason!r}: "
@@ -2252,8 +2257,8 @@ def check_pq_hot(path, ca, nginx_args, proc):
     )
     loaded = f'loaded PQ standalone snapshot for "{NAME}" ('
     ignored = f'ignoring PQ standalone snapshot for "{NAME}": '
-    unchanged = f'PQ snapshot for "{NAME}" unchanged'
-    replaced = f'PQ snapshot for "{NAME}" replaced while opening'
+    unchanged = f'PQ standalone snapshot for "{NAME}" unchanged'
+    replaced = f'PQ standalone snapshot for "{NAME}" replaced while opening'
     dropped = f'dropped PQ standalone snapshot for "{NAME}": file removed'
     purged = f'purged expired PQ standalone snapshot for "{NAME}"'
     retired = " exited with code 0"
@@ -2329,7 +2334,9 @@ def check_pq_hot(path, ca, nginx_args, proc):
         # Only a held generation logs the drop: the corrupt file kept it.
         assert dropped in seg, f"removal: {events(seg)}"
         seg = handshake()
-        assert f'no PQ snapshot for "{NAME}"' in seg, f"removal: {events(seg)}"
+        assert f'no PQ standalone snapshot for "{NAME}"' in seg, (
+            f"removal: {events(seg)}"
+        )
         assert dropped not in seg, f"removal: {events(seg)}"
         print("PASS pq-hot removal: last good kept through corruption, then dropped")
 
