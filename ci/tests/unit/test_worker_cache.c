@@ -2817,9 +2817,9 @@ pqs_leaf(EVP_PKEY *key, const char *san, time_t not_before, time_t not_after,
 
 /*
  * The validity and name predicate on its own: both bounds, a wildcard SAN
- * covering one label only, a DNS SNI against DNS SANs only, a connection
- * without SNI against its local IP's iPAddress SAN only, an IP-literal SNI
- * never; no case leaves an error queued.
+ * covering one full label only (never a partial label), a DNS SNI against
+ * DNS SANs only, a connection without SNI against its local IP's iPAddress
+ * SAN only, an IP-literal SNI never; no case leaves an error queued.
  */
 static void
 check_pq_selectable(void)
@@ -2838,6 +2838,11 @@ check_pq_selectable(void)
         { "DNS:*.wild.example.com", -60, 86400, "a.wild.example.com", 1, 1 },
         { "DNS:*.wild.example.com", -60, 86400, "b.a.wild.example.com", 1, 0 },
         { "DNS:*.wild.example.com", -60, 86400, "wild.example.com", 1, 0 },
+        /* A partial-label wildcard never covers a host; a full-label one
+         * and an exact SAN do. */
+        { "DNS:w*.example.com", -60, 86400, "www.example.com", 1, 0 },
+        { "DNS:*.example.com", -60, 86400, "www.example.com", 1, 1 },
+        { "DNS:www.example.com", -60, 86400, "www.example.com", 1, 1 },
         { "DNS:" PQS, -60, 86400, "other.example.org", 1, 0 },
         { "IP:192.0.2.7", -60, 86400, PQS, 1, 0 },       /* IP leaf, DNS SNI */
         { "DNS:" PQS, -60, 86400, "192.0.2.7", 0, 0 },   /* DNS leaf, IP */
@@ -3162,6 +3167,27 @@ check_pq_select(void)
         c->pq[0].slot.key = good;
         EVP_PKEY_free(wrong);
         ERR_clear_error();
+    }
+
+    /* The success control for the case above: with no usable classical slot
+     * and the matching PQ key, the standalone is installed alone with its
+     * chain (pqs_serve checks cert, key, chain and that nothing else is
+     * held). */
+    {
+        EVP_PKEY *saved[NGX_AUTOCERT_NSLOTS];
+        ngx_uint_t s;
+
+        for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+            saved[s] = c->slots[s].key;
+            c->slots[s].key = NULL;
+        }
+        pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+        SSL_free(pqs_serve("select: PQ installs, no classical slot", PQS, 1));
+        CHECK(fake_ca_calls == 1);
+        for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+            CHECK(c->slots[s].key == NULL);     /* not reloaded meanwhile */
+            c->slots[s].key = saved[s];
+        }
     }
 
     /* The SSL holds its own references: freeing the cache leaves them. */
