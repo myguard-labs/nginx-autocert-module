@@ -278,10 +278,11 @@ set an instance-wide default in `http{}` that each `server{}` may override.
   (one name = one cert from one CA).
 - A `server_name` that is neither an IP address nor a valid hostname
   (`exa..mple.com`, `_foo`) → emerg, except the catch-all placeholders below.
-- `autocert on` inside a `server{}` whose `server_name` holds only `_` and `""`
-  placeholders, at least one `_`, and that declares no `autocert_wildcard` →
-  emerg (nothing to issue). With only `""`, or no `server_name`, it loads with
-  the notice below.
+- `autocert on` inside a `server{}` whose `server_name` includes `_` but has no
+  name to issue (only placeholders, regex names, leading-dot names such as
+  `.example.com`, or wildcard names under a non-dns-01 challenge), and that
+  declares no `autocert_wildcard` → emerg (nothing to issue). With only `""`,
+  or no `server_name`, it loads with the notice below.
 
 **Catch-all servers (`server_name _` or `""`):**
 

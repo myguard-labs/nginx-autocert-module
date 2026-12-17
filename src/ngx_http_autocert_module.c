@@ -117,7 +117,7 @@ static ngx_flag_t ngx_http_autocert_placeholder(ngx_str_t *name);
 static ngx_int_t ngx_http_autocert_catchall(ngx_conf_t *cf,
     ngx_http_core_main_conf_t *cmcf, ngx_http_core_srv_conf_t *cscf,
     ngx_http_autocert_srv_conf_t *ascf, ngx_uint_t placeholders,
-    ngx_uint_t underscores);
+    ngx_uint_t underscores, ngx_uint_t issued);
 
 static ngx_conf_enum_t ngx_http_autocert_pqc_modes[] = {
     { ngx_string("auto"), NGX_AUTOCERT_PQC_AUTO },
@@ -2007,17 +2007,19 @@ ngx_http_autocert_placeholder(ngx_str_t *name)
  * The name loop skips the placeholders instead of failing the LDH gate and
  * counts them here (placeholders, of which underscores are "_"). Log one
  * NOTICE per server naming its listen addresses. A server that says
- * "autocert on" itself, whose server_name holds nothing but placeholders with
- * at least one "_", and that declares no autocert_wildcard is an emerg: the
- * operator asked for a certificate it cannot get, and "_" failed the LDH gate
- * before, so no config that loaded is broken. Only "" (also nginx's default
- * when server_name is absent) stays accepted there, as does an inherited
- * http{} enable, so runtime issuance for a catch-all gateway keeps working.
+ * "autocert on" itself, whose server_name has at least one "_" but no name
+ * that reaches add_name (issued == 0: only placeholders, regex, leading-dot
+ * or non-dns-01 wildcard names), and that declares no autocert_wildcard is an
+ * emerg: the operator asked for a certificate it cannot get, and "_" failed
+ * the LDH gate before, so no config that loaded is broken. Only "" (also
+ * nginx's default when server_name is absent) stays accepted there, as does
+ * an inherited http{} enable, so runtime issuance for a catch-all gateway
+ * keeps working.
  */
 static ngx_int_t
 ngx_http_autocert_catchall(ngx_conf_t *cf, ngx_http_core_main_conf_t *cmcf,
     ngx_http_core_srv_conf_t *cscf, ngx_http_autocert_srv_conf_t *ascf,
-    ngx_uint_t placeholders, ngx_uint_t underscores)
+    ngx_uint_t placeholders, ngx_uint_t underscores, ngx_uint_t issued)
 {
     u_char       *file;
     ngx_str_t     listen;
@@ -2031,14 +2033,15 @@ ngx_http_autocert_catchall(ngx_conf_t *cf, ngx_http_core_main_conf_t *cmcf,
     wc = (ascf->wildcards == NGX_CONF_UNSET_PTR) ? NULL : ascf->wildcards;
 
     if (ascf->enable_local && underscores != 0
-        && placeholders == cscf->server_names.nelts
+        && issued == 0
         && (wc == NULL || wc->nelts == 0))
     {
         ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
             "autocert: \"autocert on\" is set in a server whose server_name "
-            "has only catch-all placeholders including \"_\", so there is no "
-            "name to issue; add a hostname or the listen IP address to "
-            "server_name in %s:%ui", file, cscf->line);
+            "includes \"_\" but has no name to issue (only placeholders, "
+            "regex, leading-dot or non-dns-01 wildcard names); add a "
+            "hostname or the listen IP address to server_name in %s:%ui",
+            file, cscf->line);
         return NGX_ERROR;
     }
 
@@ -2062,7 +2065,7 @@ static ngx_int_t
 ngx_http_autocert_postconfig(ngx_conf_t *cf)
 {
     ngx_str_t                       name;
-    ngx_uint_t                      s, n, placeholders, underscores;
+    ngx_uint_t                      s, n, placeholders, underscores, issued;
     ngx_flag_t                      pqc_probed = 0;
     ngx_autocert_tls_caps_t          pqc_caps;
     ngx_http_server_name_t         *sn;
@@ -2180,6 +2183,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
 
         placeholders = 0;
         underscores = 0;
+        issued = 0;
 
         for (n = 0; n < cscf->server_names.nelts; n++) {
             name = sn[n].name;
@@ -2249,10 +2253,11 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
             {
                 return NGX_ERROR;
             }
+            issued++;
         }
 
         if (ngx_http_autocert_catchall(cf, cmcf, cscf, ascf, placeholders,
-                                       underscores)
+                                       underscores, issued)
             != NGX_OK)
         {
             return NGX_ERROR;
