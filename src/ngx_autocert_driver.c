@@ -118,11 +118,7 @@ typedef struct {
     ngx_uint_t             unstorable_logged; /* unstorable name reported */
 } ngx_autocert_pqc_attempt_t;
 
-/* ngx_autocert_pqc_due() verdicts. Unknown (a transient read failure) is not
- * ordered now, but is not proof the snapshot is fresh either. */
-#define NGX_AUTOCERT_PQC_NOT_DUE   0
-#define NGX_AUTOCERT_PQC_DUE       1
-#define NGX_AUTOCERT_PQC_UNKNOWN   2
+/* ngx_autocert_pqc_due() verdicts (NGX_AUTOCERT_PQC_*): ngx_autocert_pqdue.h */
 
 
 /*
@@ -2839,7 +2835,7 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
     ngx_autocert_pqc_attempt_t *attempt;
     ngx_pool_t                 *pool = ngx_autocert_order_pool;
     ngx_uint_t                  i = ngx_autocert_pqc_index - 1;
-    ngx_uint_t                  due;
+    ngx_uint_t                  due, verdict, action;
     time_t                      hold;
     ngx_autocert_conf_t         acf;
 
@@ -2859,16 +2855,34 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
          * not eligible, or issued inside its own window) takes a backoff
          * step, so neither a failing CA nor a tiny lifetime loops. */
         ngx_memzero(&acf, sizeof(ngx_autocert_conf_t));
-        /* Unknown (a transient read failure on the recheck) is still due:
-         * only a recheck that proves the snapshot not due clears backoff. */
         /* A failed conf read must not leave a stale due time. */
         attempt->next_due = 0;
-        due = ngx_autocert_get_conf(cycle, &acf) != NGX_OK
-              || ngx_autocert_pqc_due(cycle, &acf,
-                                      &((ngx_str_t *)
-                                        state->entry->names->elts)[i],
-                                      attempt) != NGX_AUTOCERT_PQC_NOT_DUE;
-        ngx_autocert_backoff_update(&attempt->backoff, i, !due);
+        if (ngx_autocert_get_conf(cycle, &acf) != NGX_OK) {
+            verdict = NGX_AUTOCERT_PQC_DUE;
+        } else {
+            verdict = ngx_autocert_pqc_due(cycle, &acf,
+                                           &((ngx_str_t *)
+                                             state->entry->names->elts)[i],
+                                           attempt);
+        }
+        due = verdict != NGX_AUTOCERT_PQC_NOT_DUE;
+        /* UNKNOWN after a successful order (transient snapshot read error)
+         * is a HOLD: the retry is the UNKNOWN retry (next_due), not a
+         * backoff step, so fails stays and next_eligible is only raised to
+         * next_due (the pump gates on next_eligible alone). The pump orders
+         * only on DUE, never on UNKNOWN, so no order loop is possible. Only
+         * a recheck that proves the snapshot not due clears backoff;
+         * everything else steps it. */
+        action = ngx_autocert_pqc_backoff_action(rc == NGX_OK, verdict);
+        if (action == NGX_AUTOCERT_PQC_BACKOFF_CLEAR) {
+            ngx_autocert_backoff_update(&attempt->backoff, i, 1);
+        } else if (action == NGX_AUTOCERT_PQC_BACKOFF_STEP) {
+            ngx_autocert_backoff_update(&attempt->backoff, i, 0);
+        } else {
+            attempt->backoff.next_eligible =
+                ngx_autocert_pqc_hold_eligible(attempt->backoff.next_eligible,
+                                               attempt->next_due);
+        }
 
         if (rc == NGX_DECLINED && due) {
             hold = ngx_time() + NGX_AUTOCERT_PQC_DECLINED_HOLD;

@@ -197,6 +197,31 @@ main(void)
     CHECK(rc == NGX_AUTOCERT_PQ_NOT_YET && next == NB,
           "NOT_YET: next = not_before when renew_at is earlier");
 
+    CHECK(ngx_autocert_pqc_backoff_action(1, NGX_AUTOCERT_PQC_NOT_DUE)
+          == NGX_AUTOCERT_PQC_BACKOFF_CLEAR, "backoff: ok + NOT_DUE clears");
+    CHECK(ngx_autocert_pqc_backoff_action(0, NGX_AUTOCERT_PQC_NOT_DUE)
+          == NGX_AUTOCERT_PQC_BACKOFF_CLEAR, "backoff: failed + NOT_DUE clears");
+    CHECK(ngx_autocert_pqc_backoff_action(1, NGX_AUTOCERT_PQC_UNKNOWN)
+          == NGX_AUTOCERT_PQC_BACKOFF_HOLD,
+          "backoff: ok + UNKNOWN leaves backoff unchanged");
+    CHECK(ngx_autocert_pqc_backoff_action(0, NGX_AUTOCERT_PQC_UNKNOWN)
+          == NGX_AUTOCERT_PQC_BACKOFF_STEP, "backoff: failed + UNKNOWN steps");
+    CHECK(ngx_autocert_pqc_backoff_action(1, NGX_AUTOCERT_PQC_DUE)
+          == NGX_AUTOCERT_PQC_BACKOFF_STEP, "backoff: ok + DUE steps");
+    CHECK(ngx_autocert_pqc_backoff_action(0, NGX_AUTOCERT_PQC_DUE)
+          == NGX_AUTOCERT_PQC_BACKOFF_STEP, "backoff: failed + DUE steps");
+
+    CHECK(ngx_autocert_pqc_hold_eligible(1000, 1060) == 1060,
+          "hold: later next_due raises next_eligible");
+    CHECK(ngx_autocert_pqc_hold_eligible(1000, 900) == 1000,
+          "hold: earlier next_due keeps next_eligible");
+    CHECK(ngx_autocert_pqc_hold_eligible(1000, 1000) == 1000,
+          "hold: equal next_due keeps next_eligible");
+    CHECK(ngx_autocert_pqc_hold_eligible(1000, 0) == 1000,
+          "hold: zero next_due keeps next_eligible");
+    CHECK(ngx_autocert_pqc_hold_eligible(0, 60) == 60,
+          "hold: next_due raises a zero next_eligible");
+
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

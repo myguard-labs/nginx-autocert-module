@@ -106,6 +106,44 @@ ngx_autocert_pq_time_parse(const u_char *p, size_t len, time_t *out)
 }
 
 
+/* ngx_autocert_pqc_due() verdicts. Unknown (a transient read failure) is not
+ * ordered now, but is not proof the snapshot is fresh either. */
+#define NGX_AUTOCERT_PQC_NOT_DUE   0
+#define NGX_AUTOCERT_PQC_DUE       1
+#define NGX_AUTOCERT_PQC_UNKNOWN   2
+
+#define NGX_AUTOCERT_PQC_BACKOFF_STEP   0
+#define NGX_AUTOCERT_PQC_BACKOFF_CLEAR  1
+#define NGX_AUTOCERT_PQC_BACKOFF_HOLD   2
+
+
+/* Backoff action after an order's recheck: NOT_DUE clears; UNKNOWN after a
+ * successful order is a HOLD (backoff steps nothing; the pump waits for the
+ * UNKNOWN retry time instead, see ngx_autocert_pqc_hold_eligible()); anything
+ * else steps it. */
+static ngx_inline ngx_uint_t
+ngx_autocert_pqc_backoff_action(ngx_uint_t order_ok, ngx_uint_t verdict)
+{
+    if (verdict == NGX_AUTOCERT_PQC_NOT_DUE) {
+        return NGX_AUTOCERT_PQC_BACKOFF_CLEAR;
+    }
+    if (verdict == NGX_AUTOCERT_PQC_UNKNOWN && order_ok) {
+        return NGX_AUTOCERT_PQC_BACKOFF_HOLD;
+    }
+    return NGX_AUTOCERT_PQC_BACKOFF_STEP;
+}
+
+
+/* HOLD is the UNKNOWN retry, not a backoff step: the pump gates only on
+ * backoff.next_eligible, so raise it to the UNKNOWN retry time when that is
+ * later. An unset (zero) or earlier next_due keeps the current value. */
+static ngx_inline time_t
+ngx_autocert_pqc_hold_eligible(time_t eligible, time_t next_due)
+{
+    return next_due > eligible ? next_due : eligible;
+}
+
+
 /* FNV-1a over the configured name: a stable per-name jitter seed, so a
  * restart computes the same renewal time and names spread apart. */
 static ngx_inline uint32_t

@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.request
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -567,6 +568,8 @@ class CA(HTTPServer):
         self.lost_nonce = None
         self.failed_renonce = False
         self.created = []
+        self.refuse_pq_orders = False
+        self.pq_refused = 0
         self.finalized = []
         self.downloads = []
         self.download_at = None
@@ -1008,6 +1011,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         ca = self.server
+        # Decided on arrival, before signed() runs openssl: a request that
+        # arrived while refusal was set stays refused even if refusal is
+        # lifted before the handler reaches the check below.
+        refused_at_arrival = ca.refuse_pq_orders
         payload, nonce = self.signed()
         data = json.loads(payload) if payload else None
         if self.path == "/account":
@@ -1023,6 +1030,12 @@ class Handler(BaseHTTPRequestHandler):
             if profile == PQ:
                 expected["profile"] = PQ
                 assert data == expected
+                if refused_at_arrival:
+                    # Retryable refusal that creates no order and consumes
+                    # no index or attempt count (pq_store_due guard).
+                    ca.pq_refused += 1
+                    self.reply(500, {})
+                    return
                 ca.pq_posts.append((payload, nonce))
                 ca.pq_names.append(name)
                 ca.pq_times.append(time.monotonic())
@@ -1925,10 +1938,29 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         classical_tls(successor_sock, ca, chain)
     # The successor polls the lock every 5s, so the header is aged while the
     # old process still holds it; stopping first would race that poll. The old
-    # process's sweep timer cannot fire in this window: its next_due is far
-    # away, so it does not re-read the aged header.
+    # process's sweep re-reads the header on every tick (autocert_runtime_ttl
+    # 1s), so it could start order index 2 between aging and its stop. The CA
+    # therefore refuses new PQ orders (retryable 500, no index consumed),
+    # decided on request arrival, until the old process is gone and the CA has
+    # drained every request it accepted earlier. The CA serves one request at
+    # a time in FIFO order, so a synchronous probe answered proves an
+    # in-flight order from the dead process has finished (and was refused).
+    # A successor that reaches the CA before the refusal lifts just backs off
+    # and retries.
+    created = list(ca.created)
+    ca.refuse_pq_orders = True
     pq_store_due(snapshot)
     stop_nginx(proc)
+    drain = ssl.create_default_context()
+    drain.check_hostname, drain.verify_mode = False, ssl.CERT_NONE
+    try:
+        urllib.request.urlopen(ca.base + "/directory", timeout=30, context=drain).read()
+    except OSError as exc:
+        raise AssertionError(f"CA did not drain accepted requests: {exc}") from exc
+    assert ca.created == created, (
+        f"old process ordered after the header aged (pq_refused={ca.pq_refused})"
+    )
+    ca.refuse_pq_orders = False
     successor_generation = verify_publication(successor, successor_log, 2)
     assert successor_generation != prior and not stage.exists()
     assert "acquired driver lock" in successor_log.read_text()
