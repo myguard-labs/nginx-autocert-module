@@ -217,9 +217,11 @@ ngx_autocert_cert_covers(X509 *leaf, const ngx_str_t *id)
  * OpenSSL falls back to the subject CN when a leaf has no dNSName SAN, and
  * when it carries duplicate SAN extensions (the lookup then returns none
  * and queues no error), so a CN could stand in for the SAN the publisher
- * requires. NEVER_CHECK_SUBJECT makes both a mismatch. An IP identifier is
- * only ever matched against iPAddress SANs. Returns as
- * ngx_autocert_cert_check does. */
+ * requires. NEVER_CHECK_SUBJECT makes both a mismatch. A wildcard SAN
+ * covers a host only as a full left-most label (*.example.com); OpenSSL
+ * otherwise also takes a partial label such as w*.example.com, which strict
+ * verifiers reject. An IP identifier is only ever matched against iPAddress
+ * SANs. Returns as ngx_autocert_cert_check does. */
 static ngx_inline int
 ngx_autocert_pq_name_check(X509 *leaf, const ngx_str_t *id)
 {
@@ -228,7 +230,8 @@ ngx_autocert_pq_name_check(X509 *leaf, const ngx_str_t *id)
     }
 
     return X509_check_host(leaf, (char *) id->data, id->len,
-                           X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, NULL);
+                           X509_CHECK_FLAG_NEVER_CHECK_SUBJECT
+                           | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, NULL);
 }
 
 

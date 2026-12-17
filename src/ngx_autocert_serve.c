@@ -126,11 +126,12 @@ typedef struct {
 /* One PQ snapshot variant. Each is validated, adopted, kept, removed, purged
  * and backed off on its own: one variant's state never changes another's. */
 typedef struct {
-    ngx_autocert_slot_t slot;    /* the private ML-DSA-65 generation. Never
-                                  * installed on an SSL object (the install
-                                  * loop walks slots[] only); mtime/size/uniq
-                                  * record the loaded file and size is the
-                                  * byte tally charge. */
+    ngx_autocert_slot_t slot;    /* the private ML-DSA-65 generation. Only
+                                  * the standalone (index 0) is ever
+                                  * installed, by the PQC-13a selection in
+                                  * cert_cb; mtime/size/uniq record the
+                                  * loaded file and size is the byte tally
+                                  * charge. */
     time_t              seen_mtime; /* PQC-10b: identity of the last */
     off_t               seen_size;  /* snapshot file given a final */
     ngx_file_uniq_t     seen_uniq;  /* verdict (adopted or rejected) */
@@ -310,6 +311,19 @@ static ngx_cycle_t         *ngx_autocert_cert_cb_pending_cycle;
 
 static int ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg);
 static ngx_int_t ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now);
+/*
+ * PQC-13a: the TLS 1.3 SignatureScheme of ML-DSA-65 (draft-ietf-tls-mldsa),
+ * as SSL_get_shared_sigalgs() reports it in rhash << 8 | rsig. OpenSSL keeps
+ * its codepoint table internal.
+ */
+#define NGX_AUTOCERT_TLS_SIGALG_MLDSA65  0x0905
+static ngx_uint_t ngx_autocert_pq_client_mldsa(SSL *ssl_conn);
+static ngx_uint_t ngx_autocert_pq_client_trusts(SSL *ssl_conn,
+    ngx_autocert_slot_t *sl);
+static ngx_uint_t ngx_autocert_pq_selectable(ngx_autocert_slot_t *sl,
+    ngx_str_t *host, ngx_uint_t sni, time_t now);
+static ngx_uint_t ngx_autocert_pq_chain_ok(SSL *ssl_conn,
+    ngx_autocert_slot_t *sl, ngx_log_t *log);
 static ngx_int_t ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c,
     ngx_uint_t slot, ngx_str_t *host, ngx_str_t *verify,
     ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log);
@@ -1632,7 +1646,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      * matched against the actual requested name.
      */
     {
-        ngx_uint_t  s, pq = 0, usable = 0, installed = 0;
+        ngx_uint_t  s, pq = 0, usable = 0, installed = 0, pq_failed = 0;
         time_t      now = ngx_time();
 
         /*
@@ -1722,9 +1736,10 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                                                       sctx, c->log);
             }
 
-            /* The private PQ variants, never installed: a cold load or owed
-             * warm read the admission paid for, or a warm stat-and-reload
-             * that charges only actual reads (PQC-10b, PQC-10c). */
+            /* The private PQ variants (only the standalone is installed,
+             * below): a cold load or owed warm read the admission paid for,
+             * or a warm stat-and-reload that charges only actual reads
+             * (PQC-10b, PQC-10c). */
             if (pq != NGX_AUTOCERT_PQ_UNPAID
                 || (vhost->pq_load && cert->pq_checked))
             {
@@ -1736,8 +1751,8 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                 /* No PQ file work here (a policy-off server, or an unpaid
                  * cold load), but a generation an earlier PQ server loaded
                  * must not outlive its certificate: purge it in memory.
-                 * PQC-13 must still gate any install on the SNI server's
-                 * policy and the generation's validity. */
+                 * The PQC-13a selection below still gates any install on
+                 * the SNI server's policy and the generation's validity. */
                 ngx_autocert_cache_pq_purge(cert, &store, now, c->log);
             }
 
@@ -1750,6 +1765,48 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                            "serving cached cert for \"%V\"", &host);
         }
 
+        /*
+         * PQC-13a: the held standalone chain replaces every classical slot
+         * only for a TLS 1.3 client that shares ML-DSA-65 AND names an issuer
+         * of that chain in certificate_authorities. An offer alone is not
+         * trust: a client with no such CA name may not anchor the PQ chain,
+         * so it keeps EC/RSA. The generation must also be valid now and its
+         * leaf cover the concrete name, as the classical slots are checked.
+         * A policy-off server or a name with no standalone pays the first
+         * test alone, before any OpenSSL query.
+         */
+        if (vhost->pq_load && cert->pq[0].slot.cert != NULL
+            && ngx_autocert_pq_client_mldsa(ssl_conn)
+            && ngx_autocert_pq_client_trusts(ssl_conn, &cert->pq[0].slot)
+            && ngx_autocert_pq_selectable(&cert->pq[0].slot, &host,
+                                          servername != NULL, now)
+            && ngx_autocert_pq_chain_ok(ssl_conn, &cert->pq[0].slot, c->log))
+        {
+            ngx_autocert_slot_t  *sl = &cert->pq[0].slot;
+
+            /* Exclusive, and in the classical loop's order: the chain binds
+             * to the certificate the preceding use_certificate set. A failed
+             * install leaves the SSL half set, so it is cleared again and
+             * logged, and the classical path below installs EC/RSA itself. */
+            SSL_certs_clear(ssl_conn);
+
+            if (SSL_use_certificate(ssl_conn, sl->cert) == 1
+                && SSL_use_PrivateKey(ssl_conn, sl->key) == 1
+                && SSL_set1_chain(ssl_conn, sl->chain) == 1)
+            {
+                ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
+                               "autocert: PQ standalone certificate for "
+                               "\"%V\"", &host);
+                return 1;
+            }
+
+            SSL_certs_clear(ssl_conn);
+            pq_failed = 1;
+            ngx_ssl_error(NGX_LOG_ERR, c->log, 0,
+                          "autocert: installing PQ standalone certificate "
+                          "for \"%V\" failed, serving EC/RSA", &host);
+        }
+
         /* Reload failures retain the last-good slot, but time still advances.
          * Select currently valid slots before clearing the inherited bootstrap,
          * using the same time for selection and binding on this handshake. */
@@ -1759,6 +1816,15 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
             }
         }
         if (usable == 0) {
+            if (pq_failed) {
+                /* The failed PQ install already dropped the inherited
+                 * bootstrap cert, and there is no classical slot to present:
+                 * fail closed rather than hand out an empty SSL. */
+                ngx_log_error(NGX_LOG_ERR, c->log, 0,
+                              "autocert: no usable cert for \"%V\" after a "
+                              "failed PQ install", &host);
+                return 0;
+            }
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
                            "autocert: no usable cert for \"%V\", keeping "
                            "bootstrap cert", &host);
@@ -1833,6 +1899,168 @@ ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now)
     return sl->cert != NULL && sl->key != NULL
            && X509_cmp_time(X509_get0_notBefore(sl->cert), &now) < 0
            && X509_cmp_time(X509_get0_notAfter(sl->cert), &now) > 0;
+}
+
+
+/*
+ * PQC-13a: does this TLS 1.3 handshake share ML-DSA-65 with us? OpenSSL fills
+ * the shared list from the ClientHello before cert_cb runs
+ * (tls1_set_server_sigalgs() in tls_early_post_process_client_hello()). An
+ * index past the list returns 0, which ends the scan.
+ */
+static ngx_uint_t
+ngx_autocert_pq_client_mldsa(SSL *ssl_conn)
+{
+    int            i;
+    unsigned char  rsig, rhash;
+
+    if (SSL_version(ssl_conn) != TLS1_3_VERSION) {
+        return 0;
+    }
+
+    for (i = 0;
+         i < SSL_get_shared_sigalgs(ssl_conn, i, NULL, NULL, NULL, &rsig,
+                                    &rhash);
+         i++)
+    {
+        if ((((unsigned) rhash << 8) | rsig)
+            == NGX_AUTOCERT_TLS_SIGALG_MLDSA65)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * PQC-13a trust signal: a TLS 1.3 client names the CAs it can anchor in its
+ * ClientHello certificate_authorities extension, which OpenSSL parses before
+ * cert_cb runs (tls_parse_all_extensions() in
+ * tls_early_post_process_client_hello()). The held chain qualifies when one
+ * of those names equals the issuer of its leaf or of any certificate in its
+ * chain. An empty issuer names no CA, so it never matches. No list, or no
+ * match, keeps the classical slots.
+ */
+static ngx_uint_t
+ngx_autocert_pq_client_trusts(SSL *ssl_conn, ngx_autocert_slot_t *sl)
+{
+    int                         i, j, n, ncas;
+    X509                       *x;
+    const X509_NAME            *issuer;
+    const STACK_OF(X509_NAME)  *cas;
+
+    cas = SSL_get0_peer_CA_list(ssl_conn);
+    ncas = (cas != NULL) ? sk_X509_NAME_num(cas) : 0;
+    if (ncas <= 0) {
+        return 0;
+    }
+
+    n = (sl->chain != NULL) ? sk_X509_num(sl->chain) : 0;
+
+    for (j = -1; j < n; j++) {
+        x = (j < 0) ? sl->cert : sk_X509_value(sl->chain, j);
+        issuer = X509_get_issuer_name(x);
+
+        if (X509_NAME_entry_count(issuer) == 0) {
+            continue;
+        }
+
+        for (i = 0; i < ncas; i++) {
+            if (X509_NAME_cmp(sk_X509_NAME_value(cas, i), issuer) == 0) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * PQC-13a: does this peer accept the held chain? SSL_check_chain() is the
+ * public cert_cb-time check (tls1_check_chain(), idx -1, ssl/t1_lib.c): with
+ * the ClientHello parsed it sets CERT_PKEY_EE_SIGNATURE when the leaf's key
+ * has a shared handshake signature algorithm and the leaf's own certificate
+ * signature satisfies signature_algorithms_cert (find_sig_alg() ->
+ * check_cert_usable()), CERT_PKEY_CA_SIGNATURE when every chain certificate's
+ * signature does (tls1_check_sig_alg(); a client with no _cert list is held to
+ * signature_algorithms), and CERT_PKEY_VALID once the leaf's signature and
+ * parameter flags hold. Anything less keeps the classical slots.
+ */
+static ngx_uint_t
+ngx_autocert_pq_chain_ok(SSL *ssl_conn, ngx_autocert_slot_t *sl,
+    ngx_log_t *log)
+{
+    int  rv;
+
+    /* The probe leaves the error queue as it found it. */
+    ERR_set_mark();
+    rv = SSL_check_chain(ssl_conn, sl->cert, sl->key, sl->chain);
+    ERR_pop_to_mark();
+
+    if (!(rv & CERT_PKEY_VALID) || !(rv & CERT_PKEY_EE_SIGNATURE)
+        || (sl->chain != NULL && sk_X509_num(sl->chain) > 0
+            && !(rv & CERT_PKEY_CA_SIGNATURE)))
+    {
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
+                       "autocert: PQ chain not acceptable to the peer "
+                       "(check_chain 0x%xd)", rv);
+        return 0;
+    }
+
+    return 1;
+}
+
+
+/*
+ * PQC-13a: is the held standalone generation valid now, and does its leaf
+ * cover the concrete name? An SNI names a DNS host (RFC 6066 rules out IP
+ * literals), so an IP-literal SNI never selects it; a connection without SNI
+ * is named by its configured local IP and needs an iPAddress SAN. The check
+ * reads the SANs alone (ngx_autocert_pq_name_check()), and a wildcard SAN
+ * covers one label. A failed check queues no error past this call.
+ */
+static ngx_uint_t
+ngx_autocert_pq_selectable(ngx_autocert_slot_t *sl, ngx_str_t *host,
+    ngx_uint_t sni, time_t now)
+{
+    int        rc, i, n;
+    const X509 *x;
+
+    /* X509_cmp_time() queues ERR_R_MALLOC_FAILURE when its own allocation
+     * fails; one mark covers every exit below. */
+    ERR_set_mark();
+    rc = 0;
+
+    if (!ngx_autocert_slot_usable(sl, now)) {
+        goto done;
+    }
+
+    /* A client verifies every intermediate's window too, with the leaf's
+     * fail-closed compare (a malformed time returns 0). */
+    n = (sl->chain != NULL) ? sk_X509_num(sl->chain) : 0;
+    for (i = 0; i < n; i++) {
+        x = sk_X509_value(sl->chain, i);
+        if (X509_cmp_time(X509_get0_notBefore(x), &now) >= 0
+            || X509_cmp_time(X509_get0_notAfter(x), &now) <= 0)
+        {
+            goto done;
+        }
+    }
+
+    if ((ngx_autocert_str_is_ip(host, NULL) != 0) == (sni != 0)) {
+        goto done;
+    }
+
+    rc = ngx_autocert_pq_name_check(sl->cert, host) == 1;
+
+done:
+
+    ERR_pop_to_mark();
+
+    return rc;
 }
 
 
