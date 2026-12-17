@@ -389,6 +389,28 @@ cache_x509_check_ip_asc(X509 *x, const char *ip, unsigned int flags)
            ? name_fault() : X509_check_ip_asc(x, ip, flags);
 }
 
+/* fail_cmp_time, when set, fails the next comparison of a bound equal to it
+ * as X509_cmp_time() does when its own allocation fails: 0, with
+ * ERR_R_MALLOC_FAILURE queued. cmp_fault_final queues nothing instead: the
+ * 0 of a bound that does not parse. ASN1_TIME_cmp_time_t() allocates
+ * nothing, and a unique bound keeps every other comparison real. */
+static time_t fail_cmp_time;
+static int cmp_fault_final;
+
+static int
+cache_x509_cmp_time(const ASN1_TIME *ctm, time_t *cmp_time)
+{
+    if (fail_cmp_time == 0 || ASN1_TIME_cmp_time_t(ctm, fail_cmp_time) != 0) {
+        return X509_cmp_time(ctm, cmp_time);
+    }
+    fail_cmp_time = 0;
+    pq_faults++;
+    if (!cmp_fault_final) {
+        ERR_raise(ERR_LIB_CRYPTO, ERR_R_MALLOC_FAILURE);
+    }
+    return 0;
+}
+
 #define ngx_calloc cache_calloc
 #define ngx_create_pool cache_pool
 #define ngx_pnalloc cache_pnalloc
@@ -401,6 +423,7 @@ cache_x509_check_ip_asc(X509 *x, const char *ip, unsigned int flags)
 #define i2d_PUBKEY cache_i2d_pubkey
 #define X509_check_host cache_x509_check_host
 #define X509_check_ip_asc cache_x509_check_ip_asc
+#define X509_cmp_time cache_x509_cmp_time
 #define ngx_autocert_open_file_path cache_open_file_path
 #define ngx_autocert_fstat cache_fstat
 #undef ngx_autocert_read
@@ -1283,6 +1306,7 @@ check_pq_variant_independence(void)
     ngx_autocert_cert_t *c = lookup(PQV);
     X509 *held0 = c->pq[0].slot.cert, *held1;
     ino_t uniq1;
+    time_t bound;
 
     write_pq_variant(PQV, 1);
     c = pq_step("independence: alternate-1 update", PQV);
@@ -1317,9 +1341,44 @@ check_pq_variant_independence(void)
     CHECK(io_opens() == 0 && io_reads() == 0);
     CHECK(c->pq[0].slot.cert == NULL && c->pq[1].slot.cert == held1);
     check_tally();
+    /* An expiry check that fails on its own allocation keeps the generation
+     * and its recorded file; a 0 with nothing queued still purges. */
     vhost.pq_load = 1;
+    bound = ngx_time() + 9 * 86400 + 13;
+    write_pq_file(PQV, "alternate-1", "alternate-1", PQV, PQV, bound);
+    c = pq_step("D4: alternate-1 with a unique notAfter", PQV);
+    CHECK(io_reads() == 10);
+    check_pq_holds(c, 1, PQV);
+    held1 = c->pq[1].slot.cert;
+    vhost.pq_load = 0;
+    fail_cmp_time = bound;
+    pq_faults = 0;
+    c = pq_step("D4: policy off, expiry check out of memory", PQV);
+    CHECK(pq_faults == 1 && fail_cmp_time == 0);
+    CHECK(io_opens() == 0 && io_reads() == 0);
+    CHECK(c->pq[1].slot.cert == held1);
+    check_tally();
+    vhost.pq_load = 1;
+    c = pq_step("D4: policy on, kept generation unchanged", PQV);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    CHECK(c->pq[1].slot.cert == held1);
+    vhost.pq_load = 0;
+    fail_cmp_time = bound;
+    cmp_fault_final = 1;
+    c = pq_step("D4: policy off, expiry check fails for good", PQV);
+    CHECK(pq_faults == 2 && fail_cmp_time == 0);
+    cmp_fault_final = 0;
+    CHECK(io_opens() == 0 && c->pq[1].slot.cert == NULL);
+    check_tally();
+    vhost.pq_load = 1;
+    write_pq_variant(PQV, 1);
+    c = pq_step("D4: alternate-1 republished", PQV);
+    CHECK(io_reads() == 10);
+    check_pq_holds(c, 1, PQV);
+    check_tally();
     puts("PASS PQ variants: update, removal and expiry are per variant; "
-         "policy-off purge without PQ I/O keeps valid generations");
+         "policy-off purge without PQ I/O keeps valid generations and one "
+         "whose expiry check runs out of memory");
 }
 
 /*
@@ -1462,7 +1521,7 @@ check_pq_variant_retry(void)
     static char step[96];
     ngx_autocert_cert_t *c = lookup(PQM);
     X509 *held, *held1;
-    time_t start;
+    time_t start, bound;
     unsigned i, v;
 
     CHECK(ctx.load_limit == 0);
@@ -1496,6 +1555,60 @@ check_pq_variant_retry(void)
         check_pq_final(c, v);
         check_tally();
     }
+
+    /* Either validity comparison failing on its own allocation (0 with
+     * ERR_R_MALLOC_FAILURE queued) is transient: the unchanged file is read
+     * again and adopted. A bound that does not parse (0, nothing queued)
+     * stays final. Each bound is unique, so only that comparison fails. */
+    held = c->pq[0].slot.cert;
+    bound = ngx_time() - 9 * 86400 + 13;
+    pq_not_before = bound;
+    write_pq_variant(PQM, 0);
+    pq_stamp(0);
+    fail_cmp_time = bound;
+    pq_faults = 0;
+    c = pq_step("retry: notBefore check out of memory, standalone", PQM);
+    CHECK(pq_faults == 1 && fail_cmp_time == 0);
+    CHECK(io_opens() == 111 && io_reads() == 100);
+    check_pq_transient(c, 0, held, 1);
+    c = pq_step("retry: notBefore check recovered, standalone", PQM);
+    CHECK(pq_faults == 1);
+    CHECK(io_reads() == 100);           /* the same file, re-read */
+    check_pq_holds(c, 0, PQM);
+    check_pq_final(c, 0);
+    held = c->pq[1].slot.cert;
+    bound = ngx_time() + 9 * 86400 + 13;
+    write_pq_file(PQM, "alternate-1", "alternate-1", PQM, PQM, bound);
+    pq_stamp(1);
+    fail_cmp_time = bound;
+    pq_faults = 0;
+    c = pq_step("retry: notAfter check out of memory, alternate-1", PQM);
+    CHECK(pq_faults == 1 && fail_cmp_time == 0);
+    CHECK(io_opens() == 111 && io_reads() == 10);
+    check_pq_transient(c, 1, held, 1);
+    c = pq_step("retry: notAfter check recovered, alternate-1", PQM);
+    CHECK(pq_faults == 1);
+    CHECK(io_reads() == 10);
+    check_pq_holds(c, 1, PQM);
+    check_pq_final(c, 1);
+    held = c->pq[0].slot.cert;
+    bound = ngx_time() - 9 * 86400 + 17;
+    pq_not_before = bound;
+    write_pq_variant(PQM, 0);
+    pq_stamp(0);
+    fail_cmp_time = bound;
+    cmp_fault_final = 1;
+    pq_faults = 0;
+    c = pq_step("retry: notBefore check fails for good, standalone", PQM);
+    CHECK(pq_faults == 1 && fail_cmp_time == 0);
+    cmp_fault_final = 0;
+    CHECK(io_reads() == 100);
+    CHECK(c->pq[0].slot.cert == held);
+    check_pq_final(c, 0);
+    c = pq_step("retry: notBefore check fails for good, not re-read", PQM);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    CHECK(c->pq[0].slot.cert == held);
+    check_tally();
 
     pq_not_before = ngx_time() + 3;
     write_pq_variant(PQM, 0);
@@ -1628,9 +1741,9 @@ check_pq_variant_retry(void)
     CHECK(c->pq[0].slot.cert == held);
     check_tally();
     puts("PASS PQ variants: allocation failures, an undecoded leaf key of "
-         "the private key, a failed name check and a not-yet-valid leaf are "
-         "retried unchanged; malformed, mismatched (decoded or not) and "
-         "expired stay final");
+         "the private key, a failed name check, a validity check out of "
+         "memory and a not-yet-valid leaf are retried unchanged; malformed, "
+         "mismatched (decoded or not) and expired stay final");
 }
 
 /* The PQ fd tracker keys on fd values: any valid fd counts, 1024 and above
@@ -1901,6 +2014,29 @@ check_pq_variant_charge(void)
     CHECK(c->pq[0].backoff == 0 && !c->pq_owed);
     check_tally();
 
+    /* An unpaid read the budget admits, whose buffer then fails, spends no
+     * unit: the admission is committed only once the read can start. */
+    held1 = c->pq[1].slot.cert;
+    write_pq_variant(PQL, 0);
+    write_pq_variant(PQL, 1);
+    pq_stat(PQL, pq_files[0], &st_c);
+    pq_stat(PQL, pq_files[1], &st_a);
+    CHECK(st_a.st_size != st_c.st_size);
+    fail_pnalloc_size = (size_t) st_a.st_size;  /* alternate-1's, unpaid */
+    pq_faults = 0;
+    c = pq_step("charge: admitted read's buffer fails, uncharged", PQL);
+    CHECK(pq_faults == 1 && fail_pnalloc_size == 0);
+    CHECK(io_opens() == 111 && io_reads() == 100);
+    CHECK(ngx_autocert_cache_loadcap.spent == 2);
+    check_pq_holds(c, 0, PQL);
+    CHECK(c->pq[1].slot.cert == held1 && c->pq[1].backoff == 1
+          && c->pq[1].retry == ngx_time() + 1 && !c->pq_owed);
+    c = pq_step("charge: admitted read's buffer recovered", PQL);
+    CHECK(io_reads() == 10 && ngx_autocert_cache_loadcap.spent == 2);
+    check_pq_holds(c, 1, PQL);
+    CHECK(c->pq[1].backoff == 0 && !c->pq_owed);
+    check_tally();
+
     /* A later file C reusing the inode, size and mtime second of A, the file
      * whose verdict was recorded, after a read of B was denied in between:
      * C is read, not passed as unchanged. */
@@ -2134,6 +2270,7 @@ static void
 check_pq_variant_backoff(void)
 {
     ngx_autocert_cert_t *c = lookup(PQL);
+    struct stat st;
 
     ctx.load_limit = 2;                 /* one slot: reserve 1, general 1 */
     write_pq_variant(PQL, 0);
@@ -2152,8 +2289,20 @@ check_pq_variant_backoff(void)
     pq_second("T7: PQ only, adopted", 0, 100, 1, 0);
     CHECK(c->pq[0].retry == 0 && c->pq[0].backoff == 0);
     check_pq_holds(c, 0, PQL);
+    /* A read the budget denies is owed before its buffer is allocated: the
+     * armed buffer fault is never reached, so nothing backs off. */
+    write_pq_variant(PQL, 0);
+    pq_stat(PQL, pq_files[0], &st);
+    fail_pnalloc_size = (size_t) st.st_size;
+    pq_faults = 0;
+    pq_second("T7: classical, denied read owed before its buffer", 1, 0, 1, 1);
+    CHECK(pq_faults == 0 && fail_pnalloc_size == (size_t) st.st_size);
+    CHECK(c->pq[0].retry == 0 && c->pq[0].backoff == 0);
+    fail_pnalloc_size = 0;
+    pq_second("T7: PQ only, owed read adopted", 0, 100, 1, 0);
+    check_pq_holds(c, 0, PQL);
     puts("PASS PQ variants: a transient PQ-only failure backs off and leaves "
-         "nothing owed");
+         "nothing owed; a denied read is owed before any allocation");
 }
 
 /*

@@ -2486,10 +2486,17 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
         return reason;
     }
 
-    /* 0 is a time parse error, not "now": fail closed on both bounds. An
-     * expired or malformed bound stays final, as it never becomes valid. */
+    /* 0 is an error, not "now": fail closed on both bounds. An expired or
+     * malformed bound stays final, as it never becomes valid. 0 is also the
+     * result when the comparison's own allocation fails, which queues an
+     * allocation reason (the queue is empty here): that clears *final. */
     cmp = X509_cmp_time(X509_get0_notBefore(leaf), &now);
     if (cmp == 0 || X509_cmp_time(X509_get0_notAfter(leaf), &now) <= 0) {
+        if (ngx_http_autocert_openssl_error_transient(0)) {
+            *final = 0;
+            return "leaf validity check failed";
+        }
+
         return "leaf is not currently valid";
     }
 
@@ -2857,11 +2864,13 @@ ngx_autocert_cache_pq_open(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
  * denied the read (the caller marks it owed). An unchanged or absent file
  * costs one open (and fstat), and no charge. Every actual read costs one load
  * unit: *paid, when set, is the unit the admission already charged, spent on
- * the first read and then cleared. The charge is taken at the read boundary,
- * after the read's scratch pool and buffer exist: an allocation failure
- * before any I/O is transient and spends no unit, and leaves *paid for a
- * later read of this refresh (never refunded to the budget). A read that
- * starts costs its unit whatever its outcome.
+ * the first read and then cleared. An unpaid read asks the budget before
+ * any allocation, on a copy of its state, so a denied read is owed, never
+ * backed off for an allocation failure. The charge is taken at the read
+ * boundary, after the read's scratch pool and buffer exist: an allocation
+ * failure before any I/O is transient and spends no unit, and leaves *paid
+ * for a later read of this refresh (never refunded to the budget). A read
+ * that starts costs its unit whatever its outcome.
  */
 static ngx_int_t
 ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
@@ -2871,10 +2880,11 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     int                  fd;
     u_char               path[NGX_MAX_PATH];
     ngx_int_t            rc;
-    ngx_uint_t           final;
-    u_char              *buf;
-    ngx_pool_t          *tmp;
-    ngx_autocert_stat_t  st;
+    ngx_uint_t              final;
+    u_char                 *buf;
+    ngx_pool_t             *tmp;
+    ngx_autocert_stat_t     st;
+    ngx_autocert_loadcap_t  cap;
 
     rc = ngx_autocert_cache_pq_path(path, store, v, sctx, log);
     if (rc == NGX_DECLINED) {
@@ -2919,6 +2929,25 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         return NGX_AGAIN;
     }
 
+    /* A read the admission did not pay costs one unit from the general pool.
+     * A first attempt never reaches the retry reserve, and one unit always
+     * fits the general pool, so it never takes the wedge guard either. A
+     * denied read leaves the read owed: ngx_autocert_cache_admit() pays it in
+     * a later window. The copy is committed once the read can start. */
+    cap = ngx_autocert_cache_loadcap;
+
+    if (!*paid
+        && !ngx_autocert_loadcap_admit_retry_n(&cap, now, sctx->load_limit,
+                                               1, 0))
+    {
+        ngx_autocert_close(fd);
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, 0,
+                       "autocert: handshake load budget exhausted, PQ %V "
+                       "snapshot for \"%V\" deferred",
+                       &ngx_autocert_pq_variants[v], store);
+        return NGX_BUSY;
+    }
+
     /* The stat policy bounds st_size to (0, NGX_AUTOCERT_PQ_SNAPSHOT_MAX]. */
     tmp = ngx_create_pool(4096, log);
     buf = tmp != NULL ? ngx_pnalloc(tmp, (size_t) st.st_size) : NULL;
@@ -2931,24 +2960,11 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         return NGX_AGAIN;
     }
 
-    /* A read the admission did not pay costs one unit from the general pool.
-     * A first attempt never reaches the retry reserve, and one unit always
-     * fits the general pool, so it never takes the wedge guard either. A
-     * denied read leaves the read owed: ngx_autocert_cache_admit() pays it in
-     * a later window. */
     if (*paid) {
         *paid = 0;
 
-    } else if (!ngx_autocert_loadcap_admit_retry_n(
-                   &ngx_autocert_cache_loadcap, now, sctx->load_limit, 1, 0))
-    {
-        ngx_destroy_pool(tmp);
-        ngx_autocert_close(fd);
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, 0,
-                       "autocert: handshake load budget exhausted, PQ %V "
-                       "snapshot for \"%V\" deferred",
-                       &ngx_autocert_pq_variants[v], store);
-        return NGX_BUSY;
+    } else {
+        ngx_autocert_cache_loadcap = cap;
     }
 
     /* Read the pinned fd: the recorded identity and the bytes describe one
@@ -3002,8 +3018,8 @@ ngx_autocert_cache_serving(ngx_autocert_cert_t *c,
  * a policy that is not off while the cold load is unpaid or a read of a new
  * or changed snapshot variant was denied (pq_owed). Owed work costs one extra
  * unit, from the general pool only, so it never spends the retry reserve; it
- * pays the first read of the window, taken first by the earliest variant a
- * previous window denied (ngx_autocert_cache_pq_refresh()), and every further
+ * pays the first read of the window, taken first by the variant the last
+ * scan denied first (ngx_autocert_cache_pq_refresh()), and every further
  * read charges its own unit (ngx_autocert_cache_pq_load()):
  *
  *   - Off the threshold below, the extra unit rides the classical batch as one
@@ -3075,21 +3091,31 @@ ngx_autocert_cache_admit(ngx_autocert_cert_t *c,
 /*
  * Purge every held PQ generation past its not_after, in memory: no path
  * build, open or stat, so it also runs on a refresh under a policy-off server.
- * Valid generations stay held and charged.
+ * Valid generations stay held and charged. A comparison whose own allocation
+ * failed decides nothing: that generation stays, compared again next refresh.
  */
 static void
 ngx_autocert_cache_pq_purge(ngx_autocert_cert_t *c, ngx_str_t *store,
     time_t now, ngx_log_t *log)
 {
+    int                         cmp;
     ngx_uint_t                  v;
     ngx_autocert_pq_variant_t  *pv;
 
     for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
         pv = &c->pq[v];
 
-        /* 0 is a time parse error, not "now": the purge fails closed too. */
-        if (pv->slot.cert != NULL
-            && X509_cmp_time(X509_get0_notAfter(pv->slot.cert), &now) <= 0)
+        if (pv->slot.cert == NULL) {
+            continue;
+        }
+
+        ERR_clear_error();
+        cmp = X509_cmp_time(X509_get0_notAfter(pv->slot.cert), &now);
+
+        /* 0 is a time parse error, not "now": the purge fails closed too,
+         * unless the comparison queued an allocation failure. */
+        if (cmp < 0
+            || (cmp == 0 && !ngx_http_autocert_openssl_error_transient(0)))
         {
             ngx_autocert_cache_pq_drop(pv);
             ngx_log_error(NGX_LOG_NOTICE, log, 0,
@@ -3107,10 +3133,13 @@ ngx_autocert_cache_pq_purge(ngx_autocert_cert_t *c, ngx_str_t *store,
  * the first variant that actually needs a read, and every other read charges
  * one unit of its own. A read the budget denies is owed to a later window.
  * The scan starts at pq_next and wraps, and pq_next becomes the first variant
- * (in scan order) the budget denied, so the next paid unit goes to the
- * longest-waiting denied read: a variant that changes before every refresh
- * cannot keep the paid unit from another owed one. An unchanged or absent
- * variant ahead of it still costs only an open (and fstat).
+ * (in scan order) the budget denied. A scan reads nothing after its first
+ * denial, so the cursor moves past every read and never past a denied
+ * variant: a denied read waits for at most NGX_AUTOCERT_PQ_NVARIANTS - 1
+ * reads of other variants, and a variant that changes before every refresh
+ * cannot keep the paid unit from another owed one. The order is scan order,
+ * not the age of a denial. An unchanged or absent variant ahead of it still
+ * costs only an open (and fstat).
  * Generations past not_after are purged without I/O. A final reject is not
  * re-read until that file changes. A transient failure (including an
  * allocation failure or a leaf before its notBefore) keeps that variant's
