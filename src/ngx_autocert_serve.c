@@ -2441,12 +2441,17 @@ ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key, ngx_uint_t *final)
  * A leaf without a decoded public key is classified by its stored key bytes
  * (ngx_autocert_pq_keyless_leaf). A decoded key that differs from the private
  * key is a final mismatch.
+ * The name check decodes the leaf's SANs again, so an allocation failure
+ * there reports no match: the OpenSSL error queue is cleared first and a
+ * transient entry after a failed check clears *final. A real mismatch queues
+ * nothing and stays final.
  */
 static const char *
 ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
     time_t now, ngx_uint_t *final)
 {
-    int  cmp;
+    int          cmp, wildcard;
+    const char  *reason;
 
     if (X509_get0_pubkey(leaf) == NULL) {
         return ngx_autocert_pq_keyless_leaf(leaf, key, final);
@@ -2456,13 +2461,21 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
         return "private key does not match the leaf";
     }
 
-    if (identifier->len > 2 && identifier->data[0] == '*') {
-        if (!ngx_autocert_pq_wildcard_covers(leaf, identifier)) {
-            return "leaf does not carry the wildcard identifier";
+    wildcard = identifier->len > 2 && identifier->data[0] == '*';
+
+    ERR_clear_error();
+    cmp = wildcard ? ngx_autocert_pq_wildcard_check(leaf, identifier)
+                   : ngx_autocert_cert_check(leaf, identifier);
+    if (cmp != 1) {
+        reason = wildcard ? "leaf does not carry the wildcard identifier"
+                          : "leaf does not cover the identifier";
+
+        if (ngx_http_autocert_openssl_error_transient(0)) {
+            *final = 0;
+            reason = "leaf identifier check failed";
         }
 
-    } else if (!ngx_autocert_cert_covers(leaf, identifier)) {
-        return "leaf does not cover the identifier";
+        return reason;
     }
 
     /* 0 is a time parse error, not "now": fail closed on both bounds. An
@@ -2668,6 +2681,16 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 }
 
 
+/* Forget the file the last verdict was given on: no file matches it. */
+static ngx_inline void
+ngx_autocert_cache_pq_forget(ngx_autocert_pq_variant_t *pv)
+{
+    pv->seen_mtime = -1;
+    pv->seen_size = 0;
+    pv->seen_uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
+}
+
+
 /* The snapshot is gone: drop the held generation and forget the file. */
 static void
 ngx_autocert_cache_pq_absent(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
@@ -2685,9 +2708,7 @@ ngx_autocert_cache_pq_absent(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
                        &ngx_autocert_pq_variants[v], store);
     }
 
-    pv->seen_mtime = -1;
-    pv->seen_size = 0;
-    pv->seen_uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
+    ngx_autocert_cache_pq_forget(pv);
 }
 
 
@@ -2846,6 +2867,13 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
                        &ngx_autocert_pq_variants[v], store);
         return NGX_OK;
     }
+
+    /* The file differs from the verdict on record, so forget that verdict
+     * until a read records a new one. Otherwise a later file reusing its
+     * inode, size and mtime second, after this read is refused, denied or
+     * fails, would pass as unchanged and never be read. Only such a file is
+     * read where it was skipped before; the held generation stays. */
+    ngx_autocert_cache_pq_forget(pv);
 
     /* The per-worker byte cap, before any charge or read. Adoption replaces
      * only this variant's own generation, so only the net change counts. A

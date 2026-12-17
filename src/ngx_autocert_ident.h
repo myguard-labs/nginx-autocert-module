@@ -178,13 +178,17 @@ ngx_autocert_dns_name_valid(const ngx_str_t *name)
 }
 
 
-/* Verify an X.509 leaf covers the identifier `id`. A dns name (incl. a wildcard
- * probe) goes through X509_check_host against the leaf's dNSName SANs; an IP
- * identifier goes through X509_check_ip_asc against its iPAddress SANs (the two
- * never cross-match). Returns 1 on match, 0 otherwise. The IP path copies into
- * a bounded stack buffer, so `id` need not be NUL-terminated. */
+/* Check that an X.509 leaf covers the identifier `id`. A dns name (incl. a
+ * wildcard probe) goes through X509_check_host against the leaf's dNSName
+ * SANs; an IP identifier goes through X509_check_ip_asc against its iPAddress
+ * SANs (the two never cross-match). Returns OpenSSL's result: 1 on match, 0
+ * on no match, negative on error; an over-long IP identifier is 0. A failed
+ * SAN decode also returns 0 and queues its cause, so a caller that must tell
+ * an allocation failure from a mismatch clears the error queue first. The IP
+ * path copies into a bounded stack buffer, so `id` need not be
+ * NUL-terminated. */
 static ngx_inline int
-ngx_autocert_cert_covers(X509 *leaf, const ngx_str_t *id)
+ngx_autocert_cert_check(X509 *leaf, const ngx_str_t *id)
 {
     u_char  ipbuf[NGX_INET6_ADDRSTRLEN + 1];
 
@@ -194,18 +198,28 @@ ngx_autocert_cert_covers(X509 *leaf, const ngx_str_t *id)
         }
         ngx_memcpy(ipbuf, id->data, id->len);
         ipbuf[id->len] = '\0';
-        return X509_check_ip_asc(leaf, (char *) ipbuf, 0) == 1;
+        return X509_check_ip_asc(leaf, (char *) ipbuf, 0);
     }
 
-    return X509_check_host(leaf, (char *) id->data, id->len, 0, NULL) == 1;
+    return X509_check_host(leaf, (char *) id->data, id->len, 0, NULL);
+}
+
+
+/* ngx_autocert_cert_check as a verdict: 1 on match, 0 otherwise. */
+static ngx_inline int
+ngx_autocert_cert_covers(X509 *leaf, const ngx_str_t *id)
+{
+    return ngx_autocert_cert_check(leaf, id) == 1;
 }
 
 
 /* A PQ wildcard snapshot must carry the wildcard SAN itself. Checking a
  * concrete probe such as x.example.com also accepts an exact x.example.com
- * SAN, which would publish a certificate for the wrong identifier. */
+ * SAN, which would publish a certificate for the wrong identifier. Returns
+ * X509_check_host's result as ngx_autocert_cert_check does; an identifier
+ * that is not a wildcard is 0. */
 static ngx_inline int
-ngx_autocert_pq_wildcard_covers(X509 *leaf, const ngx_str_t *id)
+ngx_autocert_pq_wildcard_check(X509 *leaf, const ngx_str_t *id)
 {
     if (id->len <= 2 || id->data[0] != '*' || id->data[1] != '.') {
         return 0;
@@ -213,7 +227,15 @@ ngx_autocert_pq_wildcard_covers(X509 *leaf, const ngx_str_t *id)
 
     return X509_check_host(leaf, (char *) id->data, id->len,
                            X509_CHECK_FLAG_NO_WILDCARDS
-                           | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, NULL) == 1;
+                           | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, NULL);
+}
+
+
+/* ngx_autocert_pq_wildcard_check as a verdict: 1 on match, 0 otherwise. */
+static ngx_inline int
+ngx_autocert_pq_wildcard_covers(X509 *leaf, const ngx_str_t *id)
+{
+    return ngx_autocert_pq_wildcard_check(leaf, id) == 1;
 }
 
 
