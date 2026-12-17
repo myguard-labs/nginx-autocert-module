@@ -54,6 +54,17 @@ void ngx_autocert_serve_reload(void);
 
 
 /*
+ * PQC-11a: validity of the stored standalone ML-DSA-65 snapshot for store
+ * segment `store` under store root `root`, read through the cache's strict
+ * header parser (header only). NGX_OK fills both times; NGX_DECLINED: no
+ * usable snapshot; NGX_AGAIN: transient failure, retry later; NGX_ABORT: the
+ * store key cannot name a snapshot path (unsafe key, path too long).
+ */
+ngx_int_t ngx_autocert_pq_snapshot_validity(ngx_str_t *root,
+    ngx_str_t *store, time_t *not_before, time_t *not_after, ngx_log_t *log);
+
+
+/*
  * Transactional lifecycle for the delegated cert_cb slot. HTTP
  * preconfiguration starts a candidate-cycle registration window; init_module
  * publishes that candidate only after nginx has accepted the whole cycle.

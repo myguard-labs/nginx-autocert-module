@@ -260,6 +260,15 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 	"$NGX/objs/src/core/ngx_string.o" -o test_timeconv $SANITIZE_LIBS
 ./test_timeconv
 
+# PQC-11a: pure ML-DSA-65 snapshot renewal-window arithmetic
+# (ngx_autocert_pqdue.h). Header-only; links ONLY ngx_string.o, same idiom as
+# test_timeconv.c above.
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
+	"$WORKSPACE/ci/tests/unit/test_pqdue.c" \
+	"$NGX/objs/src/core/ngx_string.o" -o test_pqdue $SANITIZE_LIBS
+./test_pqdue
+
 # A6 runtime-marker open semantics. Pure syscall-contract test (no nginx
 # objects): plants a FIFO / symlink at <store>/<seg>/.autocert-runtime and
 # asserts the driver's open flags refuse them WITHOUT blocking. A FIFO
