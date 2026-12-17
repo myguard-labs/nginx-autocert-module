@@ -2444,7 +2444,9 @@ ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key, ngx_uint_t *final)
  * The name check decodes the leaf's SANs again, so an allocation failure
  * there reports no match: the OpenSSL error queue is cleared first and a
  * transient entry after a failed check clears *final. A real mismatch queues
- * nothing and stays final.
+ * nothing and stays final. A match with an entry queued is a failure too:
+ * OpenSSL 3.5 falls back to the subject CN when the SAN does not decode, so
+ * the match may rest on the CN alone. An undecodable SAN stays final.
  */
 static const char *
 ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
@@ -2466,7 +2468,7 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
     ERR_clear_error();
     cmp = wildcard ? ngx_autocert_pq_wildcard_check(leaf, identifier)
                    : ngx_autocert_cert_check(leaf, identifier);
-    if (cmp != 1) {
+    if (cmp != 1 || ERR_peek_error() != 0) {
         reason = wildcard ? "leaf does not carry the wildcard identifier"
                           : "leaf does not cover the identifier";
 
@@ -2616,20 +2618,19 @@ ngx_autocert_pq_stat_check(ngx_autocert_stat_t *st)
 
 /*
  * Read, verify and adopt the snapshot open on `fd` (described by `st`) into
- * variant `v`, reading into the caller's scratch pool `tmp`. Returns NULL on
+ * variant `v`, reading into the caller's st_size buffer `buf`. Returns NULL on
  * adoption, else the reject reason; *final is set when the reason is a
  * verdict on the complete file content, which re-reading the same file cannot
  * change. A read or allocation failure, a leaf before its notBefore at `now`
  * and an undecoded leaf public key whose stored bytes equal the private key's
  * encoding are not final. The held generation is replaced only on success, so
  * a rejected replacement keeps the last good one. The whole read buffer holds
- * a private key: it is cleansed on every path, before the caller destroys
- * `tmp`.
+ * a private key: it is cleansed on every path, before the caller frees it.
  */
 static const char *
 ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     int fd, ngx_autocert_stat_t *st, ngx_str_t *store, time_t now,
-    ngx_uint_t *final, ngx_pool_t *tmp, ngx_log_t *log)
+    ngx_uint_t *final, u_char *buf, ngx_log_t *log)
 {
     const char               *reason;
     ngx_str_t                 data;
@@ -2638,11 +2639,13 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 
     *final = 0;
 
-    ngx_str_null(&data);
+    data.data = buf;
+    data.len = (size_t) st->st_size;
     ngx_memzero(&sl, sizeof(ngx_autocert_slot_t));
     ngx_memzero(&h, sizeof(ngx_autocert_pq_header_t));
 
-    if (ngx_http_autocert_read_pem(tmp, fd, st->st_size, &data) != NGX_OK) {
+    /* A short read may hold part of the key: cleansed below like the rest. */
+    if (ngx_autocert_read(fd, buf, data.len) != (ssize_t) data.len) {
         reason = "read failed";
 
     } else {
@@ -2773,6 +2776,10 @@ ngx_autocert_cache_pq_path(u_char *path, ngx_str_t *store, ngx_uint_t v,
  * publisher renamed a new snapshot over the opened one (or removed it) since
  * the open: an atomic publish, not a fault, so it is neither a warning nor a
  * backoff step. The next refresh window opens whatever the path names then.
+ * An unlinked file, and a policy reject of a file other than the one the
+ * verdict on record was given on, forget that verdict but keep the held
+ * generation: otherwise a later file reusing that file's inode, size and
+ * mtime second would pass as unchanged and never be read.
  */
 static ngx_int_t
 ngx_autocert_cache_pq_open(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
@@ -2798,6 +2805,7 @@ ngx_autocert_cache_pq_open(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         *reason = "fstat failed";
 
     } else if (st->st_nlink == 0) {
+        ngx_autocert_cache_pq_forget(pv);
         ngx_autocert_close(*fd);
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, 0,
                        "autocert: PQ %V snapshot for \"%V\" replaced while "
@@ -2806,6 +2814,10 @@ ngx_autocert_cache_pq_open(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 
     } else {
         *reason = ngx_autocert_pq_stat_check(st);
+
+        if (*reason != NULL && !ngx_autocert_cache_pq_seen(pv, st)) {
+            ngx_autocert_cache_pq_forget(pv);
+        }
     }
 
     if (*reason != NULL) {
@@ -2827,10 +2839,10 @@ ngx_autocert_cache_pq_open(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
  * costs one open (and fstat), and no charge. Every actual read costs one load
  * unit: *paid, when set, is the unit the admission already charged, spent on
  * the first read and then cleared. The charge is taken at the read boundary,
- * after the read's scratch pool exists: an allocation failure before any I/O
- * is transient and spends no unit, and leaves *paid for a later read of this
- * refresh (never refunded to the budget). A read that starts costs its unit
- * whatever its outcome.
+ * after the read's scratch pool and buffer exist: an allocation failure
+ * before any I/O is transient and spends no unit, and leaves *paid for a
+ * later read of this refresh (never refunded to the budget). A read that
+ * starts costs its unit whatever its outcome.
  */
 static ngx_int_t
 ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
@@ -2841,6 +2853,7 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     u_char               path[NGX_MAX_PATH];
     ngx_int_t            rc;
     ngx_uint_t           final;
+    u_char              *buf;
     ngx_pool_t          *tmp;
     ngx_autocert_stat_t  st;
 
@@ -2887,8 +2900,13 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         return NGX_AGAIN;
     }
 
+    /* The stat policy bounds st_size to (0, NGX_AUTOCERT_PQ_SNAPSHOT_MAX]. */
     tmp = ngx_create_pool(4096, log);
-    if (tmp == NULL) {
+    buf = tmp != NULL ? ngx_pnalloc(tmp, (size_t) st.st_size) : NULL;
+    if (buf == NULL) {
+        if (tmp != NULL) {
+            ngx_destroy_pool(tmp);
+        }
         ngx_autocert_close(fd);
         *reason = "out of memory";
         return NGX_AGAIN;
@@ -2917,7 +2935,7 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     /* Read the pinned fd: the recorded triple and the bytes describe one
      * file even while a publisher renames a new one into place. */
     *reason = ngx_autocert_cache_pq_read(pv, v, fd, &st, store, now, &final,
-                                         tmp, log);
+                                         buf, log);
     ngx_destroy_pool(tmp);
     ngx_autocert_close(fd);
 

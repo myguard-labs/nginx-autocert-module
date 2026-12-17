@@ -623,14 +623,18 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
      * bounds the handshake-path disk work a worker can be made to do to a small
      * fraction of a second while sitting far above any legitimate burst — the
      * budget is only ever charged by a name whose entry has NOT been refreshed
-     * this second, so steady-state serving of cached certs charges nothing at
-     * all, and even a cold start with 64 configured names clears in one second.
-     * A worker with MORE than `limit` configured names takes ceil(names/limit)
-     * seconds to warm its whole cache after start or reload (a fresh worker's
-     * cache is empty, same as cold start), serving the bootstrap certificate
-     * for not-yet-warmed names meanwhile — correct and self-healing, but a real
-     * behavior difference from the old unbounded default for large name counts.
-     * Operators with large name sets may want to raise the limit.
+     * this second, so serving a cached cert again within the same second
+     * charges nothing; a refresh costs one unit per enabled key type, so a
+     * cold start clears in one second only when names x key types fit the
+     * general share (3/4 of the limit).
+     * A worker with more configured names than one second's budget can
+     * refresh serves the bootstrap
+     * certificate for not-yet-warmed names after start or reload (a fresh
+     * worker's cache is empty, same as cold start) until each name's first
+     * load is admitted. Under sustained traffic above the budget the names
+     * warmed first spend the general share again every second, so a late name
+     * can stay deferred while that traffic lasts. Size the limit by the README
+     * Fairness rule to stay out of that regime.
      */
     ngx_conf_init_uint_value(amcf->handshake_load_limit, 64);
 

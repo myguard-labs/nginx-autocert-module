@@ -207,13 +207,28 @@ cache_calloc(size_t size, ngx_log_t *log)
  * keyless-leaf compare: 1 the leaf's SPKI, 2 the private key's).
  * fail_name_at fails the nth leaf name check as OpenSSL does when an
  * allocation in its SAN decode fails: no match (name_fault_rc, 0 or the -1
- * internal error), ERR_R_MALLOC_FAILURE queued. name_fault_final queues an
- * ASN1 decoding reason instead, a cause no retry can fix. */
+ * internal error), ERR_R_MALLOC_FAILURE queued; name_fault_rc 1 is the
+ * match OpenSSL 3.5 can report from the subject CN after the SAN decode
+ * failed. name_fault_final queues an ASN1 decoding reason instead, a cause no
+ * retry can fix. fail_pnalloc_size fails the next ngx_pnalloc of exactly
+ * that many bytes: a snapshot's read buffer, sized by its st_size. */
 static unsigned fail_bio_at, fail_sk_at, fail_x509_at, fail_key_at;
 static unsigned fail_pubkey_at, fail_pool_at, fail_encode_at, fail_name_at;
 static int name_fault_rc, name_fault_final;
+static size_t fail_pnalloc_size;
 static unsigned pq_faults;
 static int fault_due(unsigned *at);
+
+static void *
+cache_pnalloc(ngx_pool_t *pool, size_t size)
+{
+    if (fail_pnalloc_size != 0 && size == fail_pnalloc_size) {
+        fail_pnalloc_size = 0;
+        pq_faults++;
+        return NULL;
+    }
+    return ngx_pnalloc(pool, size);
+}
 
 static ngx_pool_t *
 cache_pool(size_t size, ngx_log_t *log)
@@ -337,6 +352,7 @@ cache_x509_check_ip_asc(X509 *x, const char *ip, unsigned int flags)
 
 #define ngx_calloc cache_calloc
 #define ngx_create_pool cache_pool
+#define ngx_pnalloc cache_pnalloc
 #define BIO_new_mem_buf cache_bio_new_mem_buf
 #undef sk_X509_new_null
 #define sk_X509_new_null cache_sk_x509_new_null
@@ -1349,15 +1365,15 @@ check_pq_final(ngx_autocert_cert_t *c, unsigned v)
  * allocation failure while parsing, injected once at each payload allocation
  * and PEM read, a leaf public key OpenSSL failed to decode whose stored bytes
  * are the private key's, either encoding of that compare failing, a leaf name
- * check that fails on an allocation (no match or an internal error), and a
- * leaf before its notBefore by the worker clock, are transient: the unchanged
- * file is read again after the backoff and adopted without a republish, on
- * standalone and alternates alike. A failed read after a real intermediate
- * frees the partly built chain (ASan leak check). A malformed chain, a
- * malformed trailing intermediate, a private key that does not match the
- * leaf key, decoded or not, a SAN that does not cover the identifier, a name
- * check failing on a SAN decode error, and an expired leaf stay final and
- * are not re-read.
+ * check that fails on an allocation (no match, an internal error or a subject
+ * CN match), and a leaf before its notBefore by the worker clock, are
+ * transient: the unchanged file is read again after the backoff and adopted
+ * without a republish, on standalone and alternates alike. A failed read after
+ * a real intermediate frees the partly built chain (ASan leak check). A
+ * malformed chain, a malformed trailing intermediate, a private key that does
+ * not match the leaf key, decoded or not, a SAN that does not cover the
+ * identifier, a name check failing on a SAN decode error, and an expired leaf
+ * stay final and are not re-read.
  * Continues on the PQM state check_pq_variant_reject() left; a load limit
  * of 0 is unbounded.
  */
@@ -1384,6 +1400,7 @@ check_pq_variant_retry(void)
         { "keyless leaf key encoding", &fail_encode_at, 2, 0, 1, 0 },
         { "leaf name check", &fail_name_at, 1, 0, 0, 0 },
         { "leaf name check internal error", &fail_name_at, 1, 0, 0, -1 },
+        { "leaf name check subject fallback", &fail_name_at, 1, 0, 0, 1 },
     };
     static const unsigned read_of[] = { 100, 10, 1 };
     static char step[96];
@@ -1563,9 +1580,10 @@ check_pq_variant_retry(void)
 /*
  * The PQ leaf name check on its own, for a dNSName, a wildcard and an IP
  * identifier: a match passes; a check failing on an allocation (no match or
- * an internal error, ERR_R_MALLOC_FAILURE queued) is transient; a real
+ * an internal error, ERR_R_MALLOC_FAILURE queued) is transient, also when it
+ * reports a match the subject CN gave after the SAN decode failed; a real
  * mismatch is final, also when an allocation failure was queued before the
- * check began; a check failing on a SAN decode error is final.
+ * check began; a check failing on a SAN decode error is final, matched or not.
  */
 static void
 check_pq_name_check(void)
@@ -1578,7 +1596,8 @@ check_pq_name_check(void)
         "leaf does not cover the identifier",
         "leaf does not carry the wildcard identifier",
         "leaf does not cover the identifier" };
-    static const int rcs[] = { 0, -1 };
+    static const int rcs[] = { 0, -1, 1 };
+    static const int final_rcs[] = { -1, 1 };
     EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
     X509 *cert = X509_new();
     X509_EXTENSION *ext;
@@ -1620,14 +1639,17 @@ check_pq_name_check(void)
             CHECK(ERR_peek_error() == 0);
         }
 
-        fail_name_at = 1;               /* a SAN that does not decode */
-        name_fault_rc = -1;
-        name_fault_final = 1;
-        final = 1;
-        reason = ngx_autocert_pq_leaf_check(cert, key, &id, now, &final);
-        CHECK(fail_name_at == 0);
-        CHECK(reason != NULL && strcmp(reason, mismatch[i]) == 0);
-        CHECK(final == 1);
+        for (r = 0; r < sizeof(final_rcs) / sizeof(final_rcs[0]); r++) {
+            fail_name_at = 1;           /* a SAN that does not decode */
+            name_fault_rc = final_rcs[r];
+            name_fault_final = 1;
+            final = 1;
+            reason = ngx_autocert_pq_leaf_check(cert, key, &id, now, &final);
+            CHECK(fail_name_at == 0);
+            CHECK(reason != NULL && strcmp(reason, mismatch[i]) == 0);
+            CHECK(final == 1);
+            CHECK(ERR_peek_error() == 0);
+        }
         name_fault_rc = 0;
         name_fault_final = 0;
 
@@ -1655,10 +1677,14 @@ check_pq_name_check(void)
 /*
  * PQC-10c per-read charging: the admission's unit pays the first read, each
  * further read one general unit, a denied read is owed; unchanged variants
- * cost an open and no unit; the reserve is never spent. A scratch pool that
- * cannot be allocated stops a read before any I/O and spends no unit, so
- * another name's refresh in that second still fits the general share; a read
- * that starts costs its unit even when it fails.
+ * cost an open and no unit; the reserve is never spent. A scratch pool or
+ * read buffer that cannot be allocated stops a read before any I/O and spends
+ * no unit, so another name's refresh in that second still fits the general
+ * share; a read that starts costs its unit even when it fails.
+ * A file reusing the inode, size and mtime second of the file whose verdict
+ * is on record is read, not passed as unchanged, after a denied read, after
+ * the opened file was unlinked before its fstat and after a policy reject of
+ * another file. Inodes are faked, so the filesystem's reuse does not matter.
  */
 static void
 check_pq_variant_charge(void)
@@ -1667,7 +1693,7 @@ check_pq_variant_charge(void)
     X509 *held0, *held1;
     struct stat st_a, st_c;
     struct timespec times[2];
-    char path[512];
+    char path[512], next[512];
     unsigned v;
 
     issue(PQL);
@@ -1722,6 +1748,32 @@ check_pq_variant_charge(void)
     CHECK(c->pq[0].backoff == 0 && !c->pq_owed);
     check_tally();
 
+    /* The read buffer, the last allocation before the read, fails. */
+    held0 = c->pq[0].slot.cert;
+    held1 = c->pq[1].slot.cert;
+    write_pq_variant(PQL, 0);
+    write_pq_variant(PQL, 1);
+    pq_stat(PQL, pq_files[0], &st_a);
+    fail_pnalloc_size = (size_t) st_a.st_size;  /* standalone's, first */
+    pq_faults = 0;
+    c = pq_step("charge: read buffer fails before the read", PQL);
+    CHECK(pq_faults == 1 && fail_pnalloc_size == 0);
+    CHECK(io_opens() == 111 && io_reads() == 10);
+    CHECK(ngx_autocert_cache_loadcap.spent == 2);
+    CHECK(c->pq[0].slot.cert == held0 && c->pq[0].backoff == 1
+          && c->pq[0].retry == ngx_time() + 1);
+    check_pq_holds(c, 1, PQL);
+    CHECK(c->pq[1].slot.cert != held1 && !c->pq_owed);
+    SSL_free(serve(PQM, 1));            /* the unit left, this second */
+    m = lookup(PQM);
+    CHECK(m->checked == ngx_time() && !m->deferred);
+    CHECK(ngx_autocert_cache_loadcap.spent == 3);
+    c = pq_step("charge: read buffer recovered", PQL);
+    CHECK(io_reads() == 100 && ngx_autocert_cache_loadcap.spent == 2);
+    check_pq_holds(c, 0, PQL);
+    CHECK(c->pq[0].backoff == 0 && !c->pq_owed);
+    check_tally();
+
     /* A later file C reusing the inode, size and mtime second of A, the file
      * whose verdict was recorded, after a read of B was denied in between:
      * C is read, not passed as unchanged. */
@@ -1747,10 +1799,63 @@ check_pq_variant_charge(void)
     CHECK(io_opens() == 111 && io_reads() == 1);
     CHECK(!c->pq_owed);
     CHECK(c->pq[2].slot.cert != NULL && c->pq[2].slot.cert != held1);
-    pq_fake_ino = 0;
+    /* An inode of C's own: never A's, whatever inode the filesystem gave C. */
+    pq_fake_ino = (st_a.st_ino > st_c.st_ino ? st_a.st_ino : st_c.st_ino) + 1;
     c = pq_step("charge: C on its own inode, re-read", PQL);
-    CHECK(io_reads() == 1);
+    CHECK(io_reads() == 1 && c->pq[2].slot.uniq == pq_fake_ino);
+    (void) pq_step("charge: C unchanged", PQL);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    check_tally();
+
+    /* Standalone: B, opened, is unlinked before its fstat by D renamed over
+     * it, and D carries the inode, size and mtime second of A, the file the
+     * verdict on record was given on. Alternate-2 goes back to its real
+     * inode, which differs from the faked one, and is re-read. */
+    held0 = c->pq[0].slot.cert;
+    pq_stat(PQL, pq_files[0], &st_a);
+    write_pq_variant(PQL, 0);
+    write_pq_snapshot("pqlnext", PQL, PQL);
+    set_pq_mtime("pqlnext", st_a.st_mtime);
+    pq_stat("pqlnext", pq_files[0], &st_c);
+    CHECK(st_c.st_size == st_a.st_size);
+    snprintf(next, sizeof(next), "%s/.pqc/pqlnext/standalone", root);
+    snprintf(path, sizeof(path), "%s/.pqc/%s/standalone", root, PQL);
+    pq_swap_from = next;
+    pq_swap_to = path;
+    pq_swaps = 0;
+    pq_fake_ino = st_a.st_ino;
+    pq_fake_path = 0;
+    c = pq_step("charge: B unlinked before its fstat", PQL);
+    CHECK(pq_swaps == 1 && io_opens() == 111 && io_reads() == 1);
+    CHECK(c->pq[0].slot.cert == held0 && c->pq[0].backoff == 0);
     check_pq_holds(c, 2, PQL);
+    snprintf(next, sizeof(next), "%s/.pqc/pqlnext", root);
+    CHECK(rmdir(next) == 0);
+    c = pq_step("charge: D on A's identity, read", PQL);
+    CHECK(io_opens() == 111 && io_reads() == 100);
+    CHECK(c->pq[0].slot.cert != held0 && c->pq[0].slot.uniq == st_a.st_ino);
+
+    /* A policy reject of B, which differs from D by its mtime, then C on D's
+     * identity once B is replaced: C is read after the backoff. */
+    held0 = c->pq[0].slot.cert;
+    write_pq_variant(PQL, 0);
+    set_pq_mtime(PQL, st_a.st_mtime - 100);
+    pq_chmod(PQL, "standalone", 0640);
+    c = pq_step("charge: B refused by policy", PQL);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    CHECK(c->pq[0].slot.cert == held0 && c->pq[0].backoff == 1);
+    write_pq_variant(PQL, 0);
+    set_pq_mtime(PQL, st_a.st_mtime);
+    c = pq_step("charge: C on D's identity, read", PQL);
+    CHECK(io_opens() == 111 && io_reads() == 100);
+    CHECK(c->pq[0].slot.cert != held0 && c->pq[0].backoff == 0);
+
+    /* Back on real inodes: a distinct mtime makes the triple differ. */
+    pq_fake_ino = 0;
+    set_pq_mtime(PQL, st_a.st_mtime - 200);
+    c = pq_step("charge: C on its real inode, re-read", PQL);
+    CHECK(io_reads() == 100);
+    check_pq_holds(c, 0, PQL);
     (void) pq_step("charge: C unchanged", PQL);
     CHECK(io_opens() == 111 && io_reads() == 0);
     check_tally();
