@@ -709,6 +709,11 @@ static int pq_other_key;
  * issuer, its empty subject when pq_issuer is unset too). */
 static const char *pq_issuer;
 static const char *pq_inter_issuer;
+/* PQC-11a: the header's not_before / not_after lines (else "x"); also a
+ * file-mode knob, 0 = 0600. */
+static const char *pq_hdr_nb;
+static const char *pq_hdr_na;
+static mode_t pq_file_mode;
 
 static void
 pq_set_issuer(X509 *cert, const char *cn)
@@ -791,11 +796,16 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     snprintf(path, sizeof(path), "%s/.pqc/%s/%s", root, segment, file_name);
     snprintf(stage, sizeof(stage), "%s.new", path);
     file = fopen(stage, "w");
-    CHECK(file != NULL && fchmod(fileno(file), 0600) == 0);
+    CHECK(file != NULL
+          && fchmod(fileno(file), pq_file_mode ? pq_file_mode : 0600) == 0);
     fprintf(file, "autocert-pq 1\nvariant=%s\nalgorithm=ML-DSA-65\n"
             "identifier=%s\n", variant, identifier);
     for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-        fprintf(file, "%s=x\n", fields[i]);
+        fprintf(file, "%s=%s\n", fields[i],
+                strcmp(fields[i], "not_before") == 0 && pq_hdr_nb != NULL
+                ? pq_hdr_nb
+                : strcmp(fields[i], "not_after") == 0 && pq_hdr_na != NULL
+                ? pq_hdr_na : "x");
     }
     fprintf(file, "chain_bytes=%ld\nkey_bytes=%ld\n\n", chain_len, key_len);
     if (pq_bad_chain) {             /* "X----BEGIN": no PEM start line */
@@ -818,6 +828,9 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     pq_other_key = 0;
     pq_issuer = NULL;
     pq_inter_issuer = NULL;
+    pq_hdr_nb = NULL;
+    pq_hdr_na = NULL;
+    pq_file_mode = 0;
 }
 
 static void
@@ -905,6 +918,120 @@ check_pq_admit(void)
     CHECK(ngx_autocert_cache_admit(&late, &pq_vhost, &ctx, 5, &pq) == 1 && !pq);
     ctx.load_limit = 0;
     puts("PASS PQ admit: classical refresh keeps its reserve, PQ unit general-only");
+}
+
+static int pq_supported(const char *check);
+
+/*
+ * PQC-11a: ngx_autocert_pq_snapshot_validity() reports the stored standalone
+ * snapshot's header validity: NGX_OK with both times for a valid file,
+ * NGX_DECLINED for an absent, policy-refused, malformed or other-name file,
+ * NGX_ABORT for a store key that cannot name a snapshot path (never ordered).
+ */
+static void
+check_pq_snapshot_validity(void)
+{
+    ngx_str_t  seg, rt;
+    time_t     nb = -1, na = -1;
+
+    if (!pq_supported("PQ snapshot validity")) {
+        return;
+    }
+
+    rt.data = (u_char *) root;
+    rt.len = strlen(root);
+    seg.data = (u_char *) "validity.example.com";
+    seg.len = sizeof("validity.example.com") - 1;
+
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_DECLINED);
+
+    pq_hdr_nb = "2026-12-17T16:22:44Z";
+    pq_hdr_na = "2027-03-17T16:22:44Z";
+    write_pq_snapshot("validity.example.com", "validity.example.com",
+                      "validity.example.com");
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_OK);
+    CHECK(nb == 1797524564 && na == 1797524564 + 90 * 86400);
+    remove_pq_snapshot("validity.example.com");
+
+    pq_file_mode = 0644;
+    pq_hdr_nb = "2026-12-17T16:22:44Z";
+    pq_hdr_na = "2027-03-17T16:22:44Z";
+    write_pq_snapshot("validity.example.com", "validity.example.com",
+                      "validity.example.com");
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_DECLINED);
+    remove_pq_snapshot("validity.example.com");
+
+    pq_hdr_nb = "2026-12-17T16:22:44Z";
+    pq_hdr_na = "2027-02-30T16:22:44Z";
+    write_pq_snapshot("validity.example.com", "validity.example.com",
+                      "validity.example.com");
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_DECLINED);
+    remove_pq_snapshot("validity.example.com");
+
+    pq_hdr_nb = "2026-12-17T16:22:44Z";
+    pq_hdr_na = "2027-03-17T16:22:44Z";
+    write_pq_snapshot("validity.example.com", "other.example.org",
+                      "validity.example.com");
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_DECLINED);
+    remove_pq_snapshot("validity.example.com");
+
+    /* A leaf symlink to a valid snapshot is refused by O_NOFOLLOW (ELOOP):
+     * a persistent policy refusal, so an order is due, not a retry. */
+    pq_hdr_nb = "2026-12-17T16:22:44Z";
+    pq_hdr_na = "2027-03-17T16:22:44Z";
+    write_pq_snapshot("validity.example.com", "validity.example.com",
+                      "validity.example.com");
+    {
+        char  real[512], link[512];
+
+        snprintf(real, sizeof(real), "%s/.pqc/validity.example.com/standalone",
+                 root);
+        snprintf(link, sizeof(link), "%s/.pqc/validity.example.com/real", root);
+        CHECK(rename(real, link) == 0);
+        CHECK(symlink("real", real) == 0);
+        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na,
+                                                cycle.log) == NGX_DECLINED);
+        CHECK(unlink(real) == 0);
+        CHECK(rename(link, real) == 0);
+    }
+    /* Back as a regular file it is valid again. */
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_OK);
+
+    /* An unreadable snapshot (EACCES) is persistent too; root bypasses it. */
+    if (geteuid() == 0) {
+        puts("SKIP PQ snapshot validity: mode 000 (running as root)");
+    } else {
+        char  path[512];
+
+        snprintf(path, sizeof(path), "%s/.pqc/validity.example.com/standalone",
+                 root);
+        CHECK(chmod(path, 0) == 0);
+        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na,
+                                                cycle.log) == NGX_DECLINED);
+        CHECK(chmod(path, 0600) == 0);
+    }
+    remove_pq_snapshot("validity.example.com");
+
+    /* A store key that cannot name a snapshot path is deterministic. */
+    seg.data = (u_char *) ".hidden";
+    seg.len = sizeof(".hidden") - 1;
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_ABORT);
+    seg.data = (u_char *) "a/b";
+    seg.len = sizeof("a/b") - 1;
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_ABORT);
+    seg.len = 0;
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_ABORT);
+
+    puts("PASS PQ snapshot validity: absent, valid, bad mode, malformed time, other identifier, symlink, mode 000, unstorable key");
 }
 
 /*
@@ -3300,6 +3427,7 @@ int main(void)
     SSL_free(serve("sub.wild.example.com", 1));
     check_pq_admit();
     check_pq_identifier();
+    check_pq_snapshot_validity();
     check_pq_warm();
     check_pq_loadcap();
     SSL_free(serve("unissued.example.com", 0));

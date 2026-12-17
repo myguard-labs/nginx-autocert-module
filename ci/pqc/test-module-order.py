@@ -579,6 +579,9 @@ class CA(HTTPServer):
         self.pq_first_poll_after_hold = None
         self.pq_first_poll_after_hold_wall = None
         self.pq_invalid_sent = False
+        self.renew_arrivals = []
+        self.pq_times = []
+        self.renew_not_after = None
         self.failures = []
         self.orders = {}
         self.mtc = None
@@ -667,6 +670,17 @@ class CA(HTTPServer):
             return leaf
         issuer, issuer_key = self.cert, self.key
         validity = ["-days", 1 if scenario == "pq-alt-store-x509" else 2]
+        if scenario == "pq-renew" and pq and self.renew_not_after is None:
+            # PQC-11a: a 600s lifetime, 285s used. Its renewal time is the
+            # 300s margin before notAfter, 15s from now.
+            now = int(time.time())
+            self.renew_not_after = now + 315
+            validity = [
+                "-not_before",
+                pq_hot_stamp(now - 285),
+                "-not_after",
+                pq_hot_stamp(self.renew_not_after),
+            ]
         extensions = ["-copy_extensions", "copy"]
         if scenario == "pq-key-mismatch":
             # A well-formed ML-DSA-65 request for the same name, another key.
@@ -966,7 +980,9 @@ class Handler(BaseHTTPRequestHandler):
                 + point
             )
             if ca.pub.exists():
-                assert ca.scenario in STORE_CASES, "one account per directory"
+                assert ca.scenario in {*STORE_CASES, "pq-renew"}, (
+                    "one account per directory"
+                )
                 assert ca.pub.read_bytes() == pub, "restart changed account key"
             else:
                 ca.pub.write_bytes(pub)
@@ -1009,6 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
                 assert data == expected
                 ca.pq_posts.append((payload, nonce))
                 ca.pq_names.append(name)
+                ca.pq_times.append(time.monotonic())
                 attempt = ca.pq_names.count(name)
                 if ca.scenario == "bad-nonce-refresh-failure" and attempt == 2:
                     assert ca.failed_renonce, (
@@ -1051,6 +1068,26 @@ class Handler(BaseHTTPRequestHandler):
                         # when OTHER starts this order. Hold the serial slot
                         # beyond that deadline before we let the sweep rearm.
                         time.sleep(6)
+                if ca.scenario == "pq-renew":
+                    snapshot = pq_snapshot(ca.path)
+                    ca.renew_arrivals.append(
+                        (
+                            time.time(),
+                            sha256(snapshot.read_bytes())
+                            if snapshot.exists()
+                            else None,
+                        )
+                    )
+                    # One PQ order at a time: each created one has finished.
+                    assert ca.downloads.count(PQ) == ca.created.count(PQ), (
+                        "PQ renewal overlapped a live PQ order"
+                    )
+                    if attempt == 2:
+                        self.reply(429, {}, retry_after=7)
+                        return
+                    if attempt == 3:
+                        self.reply(500, {})
+                        return
                 if ca.scenario == "preallocation-hold":
                     ca.pq_started = time.monotonic()
                 if ca.scenario == "retry-after-max":
@@ -1748,6 +1785,23 @@ def classical_tls(path, ca, chain):
             )
 
 
+def pq_store_due(snapshot):
+    """PQC-11a: age the stored header into its renewal window.
+
+    A new generation no longer re-orders a fresh snapshot; a test that needs
+    another PQ order makes the stored one due first. Only the header's
+    validity changes (L = 2d + 1h, 1h left, W = 16h20m). Returns the digest.
+    """
+    now = int(time.time())
+    aged = pq_snapshot_rebuild(
+        snapshot.read_bytes(),
+        not_before=pq_renew_stamp(now - 2 * PQ_RENEW_DAY),
+        not_after=pq_renew_stamp(now + 3600),
+    )
+    snapshot.write_bytes(aged)
+    return sha256(aged)
+
+
 def check_pq_store(path, ca, nginx_args, proc, cleanup):
     snapshot = pq_snapshot(path)
     stage = snapshot.with_name("standalone.tmp")
@@ -1809,6 +1863,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
             timeout=15,
         )
         stop_nginx(proc)
+        prior = pq_store_due(snapshot)
         chain_notyet = ca.scenario == "pq-store-chain-notyet"
         if chain_notyet:
             # A missing classical chain queues exactly one fresh order so the
@@ -1868,6 +1923,11 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
     assert "acquired driver lock" not in successor_log.read_text()
     if ca.scenario == "pq-store-certbot":
         classical_tls(successor_sock, ca, chain)
+    # The successor polls the lock every 5s, so the header is aged while the
+    # old process still holds it; stopping first would race that poll. The old
+    # process's sweep timer cannot fire in this window: its next_due is far
+    # away, so it does not re-read the aged header.
+    pq_store_due(snapshot)
     stop_nginx(proc)
     successor_generation = verify_publication(successor, successor_log, 2)
     assert successor_generation != prior and not stage.exists()
@@ -1894,6 +1954,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
             check=True,
             timeout=15,
         )
+        successor_generation = pq_store_due(snapshot)
         before, _, _ = start(
             "before",
             os.environ | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "before"},
@@ -1909,6 +1970,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         assert after.wait(timeout=15) == 71, "post-rename boundary was not reached"
         after_generation = check_pq_snapshot(ca, snapshot, 4, trust, anchor)
         assert after_generation != successor_generation and not stage.exists()
+        after_generation = pq_store_due(snapshot)
 
         target = path / "reserved-target"
         target.write_bytes(b"fixture data")
@@ -1932,6 +1994,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         flush_generation = check_pq_snapshot(ca, snapshot, 6, trust, anchor)
         assert flush_generation != after_generation and not stage.exists()
         stop_nginx(flush)
+        flush_generation = pq_store_due(snapshot)
 
         expiry, expiry_log, _ = start(
             "expiry",
@@ -2593,6 +2656,130 @@ def check_pq_hot(path, ca, nginx_args, proc):
     print("PASS pq-hot: replacement, removal, expiry, reload and transient retry")
 
 
+PQ_NOT_DUE = re.compile(rf'ML-DSA-65 name "{re.escape(NAME)}" not due until (\d+)')
+PQ_RENEW_DAY = 86400
+
+
+def pq_renew_header(data):
+    lines = data.partition(b"\n\n")[0].decode("ascii").split("\n")
+    return dict(line.split("=", 1) for line in lines[1:])
+
+
+def pq_renew_epoch(value):
+    return int(
+        datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        .replace(tzinfo=datetime.timezone.utc)
+        .timestamp()
+    )
+
+
+def pq_renew_stamp(when):
+    stamp = datetime.datetime.fromtimestamp(when, datetime.timezone.utc)
+    return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pq_renew_next(text, not_after, lifetime):
+    """The logged next renewal time: W = L/3 (capped), jitter <= W/10."""
+    found = PQ_NOT_DUE.findall(text)
+    assert found, "no PQ not-due decision was logged"
+    window = min(lifetime // 3, 30 * PQ_RENEW_DAY)
+    due = int(found[-1])
+    assert not_after - window - window // 10 <= due <= not_after - window, (
+        due,
+        not_after,
+        window,
+    )
+    return due
+
+
+def check_pq_renew(path, ca, nginx_args, proc, cleanup):
+    """PQC-11a: the stored snapshot's lifetime schedules PQ renewal."""
+    log = path / "error.log"
+    snapshot = pq_snapshot(path)
+
+    def validated():
+        return log.read_text().count(PQ_VALIDATED)
+
+    wait_for(lambda: validated() == 1, proc, ca, log, "first PQ order not validated")
+    first = snapshot.read_bytes()
+    fields = pq_renew_header(first)
+    not_after = ca.renew_not_after
+    assert pq_renew_epoch(fields["not_after"]) == not_after, fields
+    assert not_after - pq_renew_epoch(fields["not_before"]) == 600, fields
+    # L = 600s: the 300s margin, not W = 200s, sets the renewal time.
+    renew_at = not_after - 300
+    # Renewal: 429 Retry-After 7, then a 5xx (backoff 5 << 1), then success.
+    wait_for(
+        lambda: validated() == 2,
+        proc,
+        ca,
+        log,
+        "short-lived PQ snapshot was not renewed",
+        timeout=60,
+    )
+    arrivals = ca.renew_arrivals
+    # Failed renewals left the served snapshot in place.
+    assert [sha for _, sha in arrivals] == [None, *[sha256(first)] * 3], arrivals
+    times = [when for when, _ in arrivals]
+    assert renew_at - 1 <= times[1] < not_after, (times, renew_at)
+    assert times[2] - times[1] > 6, ("Retry-After not honoured", times)
+    assert times[3] - times[2] > 9, ("second backoff step not taken", times)
+    assert ca.created == [CLASSIC, PQ, PQ], ca.created
+    renewed = snapshot.read_bytes()
+    assert renewed != first, "renewal did not replace the snapshot"
+    fields = pq_renew_header(renewed)
+    renewed_after = pq_renew_epoch(fields["not_after"])
+    lifetime = renewed_after - pq_renew_epoch(fields["not_before"])
+    assert lifetime == 2 * PQ_RENEW_DAY, fields
+    wait_for(
+        lambda: (
+            "scheduler sweep completed" in log.read_text().rpartition(PQ_VALIDATED)[2]
+        ),
+        proc,
+        ca,
+        log,
+        "scheduler did not rearm after the renewal",
+    )
+    pq_renew_next(log.read_text(), renewed_after, lifetime)
+    assert len(ca.pq_names) == 4, ca.pq_names
+    print(
+        "PASS pq-renew: short PQ snapshot renewed at its margin through 429 and 5xx",
+        flush=True,
+    )
+
+    # A restarted worker reads the stored lifetime instead of re-ordering.
+    stop_nginx(proc)
+    now = int(time.time())
+    fresh_after = now + 90 * PQ_RENEW_DAY
+    snapshot.write_bytes(
+        pq_snapshot_rebuild(
+            renewed,
+            not_before=pq_renew_stamp(now),
+            not_after=pq_renew_stamp(fresh_after),
+        )
+    )
+    start = len(log.read_text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    wait_for(
+        lambda: (
+            "scheduler sweep completed" in log.read_text()[start:]
+            and PQ_NOT_DUE.search(log.read_text()[start:])
+        ),
+        proc,
+        ca,
+        log,
+        "restarted worker did not judge the stored PQ snapshot",
+    )
+    assert len(ca.pq_names) == 4, ("restart re-ordered a fresh name", ca.pq_names)
+    pq_renew_next(log.read_text()[start:], fresh_after, 90 * PQ_RENEW_DAY)
+    assert ca.created == [CLASSIC, PQ, PQ], ca.created
+    assert not ca.failures, ca.failures
+    print(
+        "PASS pq-renew restart: a fresh stored snapshot is not re-ordered", flush=True
+    )
+
+
 def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, prior):
     standalone = pq_snapshot(ca.path)
     first, second = (alternate_snapshot(ca.path, n) for n in (1, 2))
@@ -2617,6 +2804,7 @@ def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, p
     # The other alternate is still independently replaceable after rollout.
     stage.mkdir(mode=0o700)
     stop_nginx(proc)
+    pq_store_due(standalone)
     successor, successor_log, successor_sock = start("successor")
     replacement = verify_publication(successor, successor_log, 2)
     assert replacement == ca.orders[2]["standalone_at_poll"] and replacement != prior
@@ -2627,6 +2815,7 @@ def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, p
     assert ca.orders[2]["alternates"][2][0] != ca.orders[1]["alternates"][2][0]
     classical_tls(successor_sock, ca, chain)
     stop_nginx(successor)
+    pq_store_due(standalone)
 
     stage.rmdir()
     first.write_bytes(
@@ -6716,6 +6905,7 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
             "retry-after-max",
             "classical-crossed-hold",
             "pq-alt-classical",
+            "pq-renew",
         }
         else "1s"
     )
@@ -6856,6 +7046,9 @@ http {{
         return
     if scenario == "pq-hot":
         check_pq_hot(path, ca, nginx_args, proc)
+        return
+    if scenario == "pq-renew":
+        check_pq_renew(path, ca, nginx_args, proc, cleanup)
         return
     if scenario in STORE_CASES:
         check_pq_store(path, ca, nginx_args, proc, cleanup)
@@ -7039,6 +7232,10 @@ http {{
         "pq-processing": 1,
         "classical-crossed-hold": 1,
         "alpn-crossed-hold": 1,
+        # PQC-11a: a PQ order that failed after creation is retried after
+        # its backoff step; here the retry succeeds.
+        "gateway-after-new-order": 1,
+        "lost-new-order-response": 1,
     }.get(scenario, 0)
     if scenario in {*MALFORMED, "oversized"}:
         pq_expected = 1
@@ -7061,6 +7258,20 @@ http {{
             log,
             "ambiguous poll status did not fail the PQ order",
         )
+    if scenario == "mismatch":
+        # PQC-11a: the CA keeps answering the wrong profile, so the created
+        # order fails again on its retry after the first backoff step.
+        wait_for(
+            lambda: log.read_text().count("ML-DSA-65 order failed") == 2,
+            proc,
+            ca,
+            log,
+            "mismatched PQ order was not retried after its backoff",
+        )
+    if scenario in {"mismatch", "gateway-after-new-order", "lost-new-order-response"}:
+        # NGX_AUTOCERT_TEST backoff base 5s, less ngx_time() truncation.
+        assert len(ca.pq_times) == 2, ca.pq_times
+        assert ca.pq_times[1] - ca.pq_times[0] > 4, ca.pq_times
     completed = "scheduler sweep completed"
     if scenario == "crossed-hold":
         notes = log.read_text()
@@ -7119,14 +7330,15 @@ http {{
             *(
                 [PQ]
                 * (
-                    1
+                    2
                     if scenario
                     in {
                         "mismatch",
-                        "ambiguous-poll-status",
                         "gateway-after-new-order",
                         "lost-new-order-response",
                     }
+                    else 1
+                    if scenario == "ambiguous-poll-status"
                     else pq_expected
                 )
             ),
@@ -7134,7 +7346,7 @@ http {{
     count = {
         "bad-nonce": 2,
         "bad-nonce-refresh-failure": 2,
-        "mismatch": 1,
+        "mismatch": 2,
         "rejected": 1,
         "ambiguous-type": 2,
         "valid-uri": 1,
@@ -7146,8 +7358,8 @@ http {{
         "retry-after-max": 1,
         "order-not-ready": 1,
         "ambiguous-poll-status": 1,
-        "gateway-after-new-order": 1,
-        "lost-new-order-response": 1,
+        "gateway-after-new-order": 2,
+        "lost-new-order-response": 2,
         "pq-processing": 1,
         "classical-crossed-hold": 1,
         "alpn-crossed-hold": 1,
@@ -7247,6 +7459,7 @@ def main():
             "pq-cache",
             "pq-select",
             "pq-hot",
+            "pq-renew",
             "pq-store-noreplace",
             "pq-store-noreplace-crash",
             "pq-store-noreplace-race",

@@ -60,8 +60,10 @@
 #include "ngx_autocert_challenge.h"
 #include "ngx_autocert_driver.h"
 #include "ngx_autocert_order.h"
+#include "ngx_autocert_pqdue.h"    /* PQC-11a: PQ renewal window pures */
 #include "ngx_autocert_ratecap.h"  /* A3.4: rate-cap + wildcard-cover pures */
 #include "ngx_autocert_requests.h" /* A3.3: runtime request drain/set_state */
+#include "ngx_autocert_serve.h"    /* PQC-11a: stored PQ snapshot validity */
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_timeconv.h" /* seconds->ms clamp for resolver_timeout */
 #include "ngx_http_autocert_conf.h" /* store-layout enum */
@@ -103,10 +105,24 @@ typedef struct {
 } ngx_autocert_backoff_t;
 
 
+/*
+ * PQC-11a: a name's PQ renewal state. The stored standalone snapshot decides
+ * whether an order is due; next_due caches when it becomes due (0: unknown)
+ * for the sweep wake. Worker memory only: a restarted worker reads the
+ * snapshot again instead of re-ordering.
+ */
 typedef struct {
     ngx_autocert_backoff_t  backoff;
-    ngx_uint_t             finished;
+    time_t                 next_due;
+    ngx_uint_t             notyet_logged;  /* future not_before reported */
+    ngx_uint_t             unstorable_logged; /* unstorable name reported */
 } ngx_autocert_pqc_attempt_t;
+
+/* ngx_autocert_pqc_due() verdicts. Unknown (a transient read failure) is not
+ * ordered now, but is not proof the snapshot is fresh either. */
+#define NGX_AUTOCERT_PQC_NOT_DUE   0
+#define NGX_AUTOCERT_PQC_DUE       1
+#define NGX_AUTOCERT_PQC_UNKNOWN   2
 
 
 /*
@@ -901,6 +917,12 @@ ngx_autocert_account_done(ngx_autocert_account_t *acct, ngx_int_t rc)
        * 60s..3840s in production (BASE=60),                                   \
        * 5s..320s under NGX_AUTOCERT_TEST (BASE=5) */
 #define NGX_AUTOCERT_BACKOFF_CAP     (60 * 60)   /* 1h ceiling, seconds */
+/* A CA that declined a PQ order (profile not advertised, invalidProfile) is
+ * asked again at most this often, not on every backoff step. */
+#define NGX_AUTOCERT_PQC_DECLINED_HOLD  (12 * 60 * 60)  /* seconds */
+/* A transient snapshot read failure is read again this soon, well inside the
+ * NGX_AUTOCERT_PQ_MARGIN floor, instead of at the next regular sweep. */
+#define NGX_AUTOCERT_PQC_UNKNOWN_RETRY  60              /* seconds */
 
 static ngx_event_t              ngx_autocert_sched_timer;
 static ngx_event_t              ngx_autocert_runtime_timer;
@@ -965,6 +987,9 @@ static ngx_autocert_rt_fail_t ngx_autocert_rt_fail[NGX_AUTOCERT_RT_FAIL_HOSTS];
 
 static void ngx_autocert_sched_handler(ngx_event_t *ev);
 static void ngx_autocert_sched_pump(ngx_cycle_t *cycle);
+static ngx_uint_t ngx_autocert_pqc_due(ngx_cycle_t *cycle,
+    ngx_autocert_conf_t *acf, ngx_str_t *name,
+    ngx_autocert_pqc_attempt_t *attempt);
 static ngx_int_t ngx_autocert_name_due(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_str_t *name, ngx_uint_t key_type);
 static ngx_int_t ngx_autocert_start_order_for(ngx_cycle_t *cycle,
@@ -1412,11 +1437,14 @@ rearm:
                 time_t  e = s->pqc_retry_after;
 
                 if (s->pqc != NULL) {
-                    if (s->pqc[i].finished) {
-                        continue;
-                    }
                     if (s->pqc[i].backoff.next_eligible > e) {
                         e = s->pqc[i].backoff.next_eligible;
+                    }
+                    /* PQC-11a: a stored snapshot entering its renewal
+                     * window wakes the sweep, so a short lifetime is
+                     * renewed before it expires. */
+                    if (s->pqc[i].next_due > e) {
+                        e = s->pqc[i].next_due;
                     }
                 }
 
@@ -1438,13 +1466,12 @@ rearm:
 
         } else if (soonest != 0) {
             /* 64-bit multiply BEFORE the ngx_msec_t narrow (mirrors the
-             * renew_before math above): soonest is CAP-bounded today so this
-             * cannot wrap, but doing it in 64-bit is regression-proof if the
-             * eligibility CAP ever grows. */
-            ngx_msec_t until =
-                (ngx_msec_t) ( (uint64_t) ( soonest - now ) * 1000 );
-            if (until < interval) {
-                interval = until;
+             * renew_before math above). */
+            uint64_t until = (uint64_t) ( soonest - now ) * 1000;
+            /* Compare before the narrow: a PQ renewal time can be weeks
+             * away, past a 32-bit ngx_msec_t. */
+            if (until < (uint64_t) interval) {
+                interval = (ngx_msec_t) until;
             }
         }
 
@@ -1794,6 +1821,112 @@ ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
+/* One WARN per name per attempt record: the name cannot be stored, so no PQ
+ * order can ever publish. */
+static void
+ngx_autocert_pqc_unstorable(ngx_cycle_t *cycle, ngx_str_t *name,
+    ngx_autocert_pqc_attempt_t *attempt, const char *reason)
+{
+    if (attempt->unstorable_logged) {
+        return;
+    }
+    attempt->unstorable_logged = 1;
+    ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                  "autocert: ML-DSA-65 renewal disabled for \"%V\": %s; "
+                  "no PQ order", name, reason);
+}
+
+
+/*
+ * PQC-11a: is the stored standalone ML-DSA-65 snapshot for `name` due? Due
+ * when it is absent or unusable, or inside the local window on its real
+ * lifetime (ngx_autocert_pqdue.h). A transient read failure is UNKNOWN: no
+ * order now, a sweep reads again within NGX_AUTOCERT_PQC_UNKNOWN_RETRY, but a
+ * completed order must not take it as proof of freshness. A name whose store
+ * path cannot be built can never publish a snapshot, so it is never ordered
+ * and is reported once. Sets attempt->next_due to when a not-due snapshot
+ * becomes due, or to the retry time when unknown (0: due or unstorable).
+ */
+static ngx_uint_t
+ngx_autocert_pqc_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_autocert_pqc_attempt_t *attempt)
+{
+    time_t      now, not_before, not_after, next;
+    ngx_int_t   rc;
+    ngx_uint_t  due;
+    ngx_str_t   seg;
+    u_char      seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
+
+    attempt->next_due = 0;
+
+    if (acf->path.len == 0) {
+        return NGX_AUTOCERT_PQC_DUE;    /* store path unset; let order log it */
+    }
+
+    seg.data = seg_buf;
+    seg.len = ngx_autocert_fs_segment(seg_buf, sizeof(seg_buf), name);
+    if (seg.len == 0) {
+        ngx_autocert_pqc_unstorable(cycle, name, attempt,
+                                    "store segment too long");
+        return NGX_AUTOCERT_PQC_NOT_DUE;
+    }
+
+    rc = ngx_autocert_pq_snapshot_validity(&acf->path, &seg, &not_before,
+                                           &not_after, cycle->log);
+    if (rc == NGX_DECLINED) {
+        ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                       "autocert: ML-DSA-65 name \"%V\" due: no usable "
+                       "stored snapshot", name);
+        attempt->notyet_logged = 0;
+        return NGX_AUTOCERT_PQC_DUE;
+    }
+    if (rc == NGX_ABORT) {
+        ngx_autocert_pqc_unstorable(cycle, name, attempt,
+                                    "unsafe store key or path too long");
+        return NGX_AUTOCERT_PQC_NOT_DUE;
+    }
+    if (rc != NGX_OK) {
+        /* Wake the sweep soon: a short lifetime cannot wait for the regular
+         * interval, and a persistent error warns at most once a minute. */
+        attempt->next_due = ngx_time() + NGX_AUTOCERT_PQC_UNKNOWN_RETRY;
+        return NGX_AUTOCERT_PQC_UNKNOWN;
+    }
+
+    now = ngx_time();
+    due = ngx_autocert_pq_due(now, not_before, not_after,
+                              ngx_autocert_pq_jitter_seed(name->data,
+                                                          name->len),
+                              &next);
+
+    if (due == NGX_AUTOCERT_PQ_NOT_YET) {
+        if (!attempt->notyet_logged) {
+            ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                          "autocert: ML-DSA-65 snapshot for \"%V\" is not "
+                          "valid before %T; renewal waits until %T",
+                          name, not_before, next);
+            attempt->notyet_logged = 1;
+        }
+        attempt->next_due = next;
+        return NGX_AUTOCERT_PQC_NOT_DUE;
+    }
+
+    attempt->notyet_logged = 0;
+
+    if (due == NGX_AUTOCERT_PQ_DUE) {
+        ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                      "autocert: ML-DSA-65 snapshot for \"%V\" within renew "
+                      "window (notAfter=%T)", name, not_after);
+        return NGX_AUTOCERT_PQC_DUE;
+    }
+
+    attempt->next_due = next;
+    ngx_log_debug2(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                   "autocert: ML-DSA-65 name \"%V\" not due until %T",
+                   name, next);
+    return NGX_AUTOCERT_PQC_NOT_DUE;
+}
+
+
 /*
  * Launch the M6a/M6b order flow for one name under a given CA engine, reusing
  * that CA's live account as the ACME session and its directory URL. Returns
@@ -2018,14 +2151,16 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
         while (ngx_autocert_pqc_index < n) {
             i = ngx_autocert_pqc_index++;
             attempt = &state->pqc[i];
-            if (attempt->finished) {
-                continue;
-            }
             if (attempt->backoff.next_eligible > now) {
                 ngx_log_debug2(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                                "autocert: ML-DSA-65 name \"%V\" held by "
                                "backoff until %T", &names[i],
                                attempt->backoff.next_eligible);
+                continue;
+            }
+            if (ngx_autocert_pqc_due(cycle, acf, &names[i], attempt)
+                != NGX_AUTOCERT_PQC_DUE)
+            {
                 continue;
             }
 
@@ -2704,6 +2839,9 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
     ngx_autocert_pqc_attempt_t *attempt;
     ngx_pool_t                 *pool = ngx_autocert_order_pool;
     ngx_uint_t                  i = ngx_autocert_pqc_index - 1;
+    ngx_uint_t                  due;
+    time_t                      hold;
+    ngx_autocert_conf_t         acf;
 
     state = &ngx_autocert_ca_states[ngx_autocert_pqc_ca];
     attempt = &state->pqc[i];
@@ -2716,10 +2854,28 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         ngx_autocert_backoff_update(&attempt->backoff, i, 0);
 
     } else {
-        /* There is no PQ renewal yet. A created order must
-         * not be replaced on later ticks even if authorization/finalize fails.
-         */
-        attempt->finished = 1;
+        /* PQC-11a: the stored snapshot, not this order's outcome, sets the
+         * next check. A name still due afterwards (failed after creation,
+         * not eligible, or issued inside its own window) takes a backoff
+         * step, so neither a failing CA nor a tiny lifetime loops. */
+        ngx_memzero(&acf, sizeof(ngx_autocert_conf_t));
+        /* Unknown (a transient read failure on the recheck) is still due:
+         * only a recheck that proves the snapshot not due clears backoff. */
+        /* A failed conf read must not leave a stale due time. */
+        attempt->next_due = 0;
+        due = ngx_autocert_get_conf(cycle, &acf) != NGX_OK
+              || ngx_autocert_pqc_due(cycle, &acf,
+                                      &((ngx_str_t *)
+                                        state->entry->names->elts)[i],
+                                      attempt) != NGX_AUTOCERT_PQC_NOT_DUE;
+        ngx_autocert_backoff_update(&attempt->backoff, i, !due);
+
+        if (rc == NGX_DECLINED && due) {
+            hold = ngx_time() + NGX_AUTOCERT_PQC_DECLINED_HOLD;
+            if (hold > attempt->backoff.next_eligible) {
+                attempt->backoff.next_eligible = hold;
+            }
+        }
     }
 
     ngx_log_error((rc == NGX_ERROR ? NGX_LOG_WARN : NGX_LOG_NOTICE),

@@ -15,6 +15,7 @@
 #include "ngx_autocert_tls_caps.h"
 /* per-worker per-second handshake cert-load cap */
 #include "ngx_autocert_loadcap.h"
+#include "ngx_autocert_pqdue.h"
 #include "ngx_autocert_order.h"     /* NGX_AUTOCERT_ORDER_ALT_MAX */
 
 #include <ngx_http_ssl_module.h>
@@ -2422,6 +2423,8 @@ typedef char ngx_autocert_pq_variants_match_alt_max[
 #define NGX_AUTOCERT_PQ_F_VARIANT     0
 #define NGX_AUTOCERT_PQ_F_ALGORITHM   1
 #define NGX_AUTOCERT_PQ_F_IDENTIFIER  2
+#define NGX_AUTOCERT_PQ_F_NOT_BEFORE  9
+#define NGX_AUTOCERT_PQ_F_NOT_AFTER   10
 #define NGX_AUTOCERT_PQ_F_CHAIN       16
 #define NGX_AUTOCERT_PQ_F_KEY         17
 #define NGX_AUTOCERT_PQ_NFIELDS       18
@@ -2439,6 +2442,8 @@ static const ngx_str_t  ngx_autocert_pq_fields[NGX_AUTOCERT_PQ_NFIELDS] = {
 
 typedef struct {
     ngx_str_t   identifier;
+    ngx_str_t   not_before;   /* raw header values, see ngx_autocert_pqdue.h */
+    ngx_str_t   not_after;
     size_t      header_len;   /* including the blank terminator line */
     size_t      chain_bytes;
     size_t      key_bytes;
@@ -2550,6 +2555,8 @@ ngx_autocert_pq_check_header(ngx_str_t *value, size_t len,
     }
 
     h->identifier = value[NGX_AUTOCERT_PQ_F_IDENTIFIER];
+    h->not_before = value[NGX_AUTOCERT_PQ_F_NOT_BEFORE];
+    h->not_after = value[NGX_AUTOCERT_PQ_F_NOT_AFTER];
     return NULL;
 }
 
@@ -2986,8 +2993,8 @@ ngx_autocert_cache_pq_seen(ngx_autocert_pq_variant_t *pv,
  * look up); NGX_AGAIN: the path does not fit.
  */
 static ngx_int_t
-ngx_autocert_cache_pq_path(u_char *path, ngx_str_t *store, ngx_uint_t v,
-    ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log)
+ngx_autocert_cache_pq_path(u_char *path, ngx_str_t *root, ngx_str_t *store,
+    ngx_uint_t v, ngx_log_t *log)
 {
     u_char           *p;
     const ngx_str_t  *name = &ngx_autocert_pq_variants[v];
@@ -3002,13 +3009,13 @@ ngx_autocert_cache_pq_path(u_char *path, ngx_str_t *store, ngx_uint_t v,
         return NGX_DECLINED;
     }
 
-    if (sctx->path.len + sizeof("/.pqc/") - 1 + store->len + 1 + name->len
+    if (root->len + sizeof("/.pqc/") - 1 + store->len + 1 + name->len
         + 1 > NGX_MAX_PATH)
     {
         return NGX_AGAIN;
     }
 
-    p = ngx_cpymem(path, sctx->path.data, sctx->path.len);
+    p = ngx_cpymem(path, root->data, root->len);
     p = ngx_cpymem(p, "/.pqc/", sizeof("/.pqc/") - 1);
     p = ngx_cpymem(p, store->data, store->len);
     *p++ = '/';
@@ -3084,6 +3091,122 @@ ngx_autocert_cache_pq_open(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 
 
 /*
+ * PQC-11a: the stored standalone snapshot's validity for the renewal
+ * scheduler, read like a cold cache load but only up to the header cap: the
+ * same open, file policy, strict header parser and identifier check, never
+ * the key or chain. NGX_OK fills *not_before and *not_after; NGX_DECLINED
+ * means there is no usable snapshot (absent, refused by policy including a
+ * leaf symlink or EACCES/EPERM open, malformed), so an order is due, bounded
+ * by the order backoff; NGX_AGAIN is a transient failure (other open errors,
+ * stat, short read) the scheduler retries on a later sweep without ordering;
+ * NGX_ABORT means the store key cannot name a snapshot path (unsafe key, path
+ * too long), which no retry fixes.
+ */
+ngx_int_t
+ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
+    time_t *not_before, time_t *not_after, ngx_log_t *log)
+{
+    int                        fd, err;
+    size_t                     want;
+    ssize_t                    n;
+    const char                *reason;
+    ngx_autocert_stat_t        st;
+    ngx_autocert_pq_header_t   h;
+    u_char                     path[NGX_MAX_PATH];
+    u_char                     buf[NGX_AUTOCERT_PQ_HEADER_MAX];
+
+    if (ngx_autocert_cache_pq_path(path, root, store, 0, log) != NGX_OK) {
+        return NGX_ABORT;
+    }
+
+    fd = ngx_autocert_open_file_path((const char *) path,
+                                     O_RDONLY | O_NONBLOCK);
+    if (fd == -1) {
+        /* The open helper reports through the CRT errno on every platform
+         * (crypto.c compares it the same way); ngx_errno is the OS code. */
+        err = errno;
+        if (err == ENOENT || err == ENOTDIR) {
+            return NGX_DECLINED;
+        }
+        if (err == ELOOP || err == EACCES || err == EPERM) {
+            /* Persistent store-policy refusal (leaf symlink, unreadable):
+             * retrying cannot fix it, so the name is ordered and the order
+             * backoff bounds the retries. */
+            reason = err == ELOOP ? "symlink refused" : "permission denied";
+            goto invalid;
+        }
+        ngx_log_error(NGX_LOG_WARN, log, ngx_errno,
+                      "autocert: cannot open PQ standalone snapshot \"%s\"",
+                      path);
+        return NGX_AGAIN;
+    }
+
+    if (ngx_autocert_fstat(fd, &st) == -1) {
+        ngx_log_error(NGX_LOG_WARN, log, ngx_errno,
+                      "autocert: cannot stat PQ standalone snapshot \"%s\"",
+                      path);
+        ngx_autocert_close(fd);
+        return NGX_AGAIN;
+    }
+
+    if (st.st_nlink == 0) {
+        /* Replaced while opening: the next sweep reads the new file. */
+        ngx_autocert_close(fd);
+        return NGX_AGAIN;
+    }
+
+    reason = ngx_autocert_pq_stat_check(&st);
+    if (reason != NULL) {
+        ngx_autocert_close(fd);
+        goto invalid;
+    }
+
+    want = ngx_min((size_t) st.st_size, sizeof(buf));
+    n = ngx_autocert_read(fd, buf, want);
+    ngx_autocert_close(fd);
+
+    if (n != (ssize_t) want) {
+        ngx_explicit_memzero(buf, sizeof(buf));
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+                      "autocert: cannot read PQ standalone snapshot \"%s\"",
+                      path);
+        return NGX_AGAIN;
+    }
+
+    /* The full file size checks the byte counts; only `want` bytes are
+     * examined, since the header must end inside the cap. */
+    ngx_memzero(&h, sizeof(ngx_autocert_pq_header_t));
+    reason = ngx_autocert_pq_parse_header(buf, (size_t) st.st_size,
+                                          &ngx_autocert_pq_variants[0], &h);
+    if (reason == NULL) {
+        reason = ngx_autocert_pq_identifier(&h.identifier, store);
+    }
+    if (reason == NULL
+        && (ngx_autocert_pq_time_parse(h.not_before.data, h.not_before.len,
+                                       not_before) != NGX_OK
+            || ngx_autocert_pq_time_parse(h.not_after.data, h.not_after.len,
+                                          not_after) != NGX_OK))
+    {
+        reason = "malformed validity";
+    }
+
+    /* A short header leaves part of the payload, possibly key bytes, here. */
+    ngx_explicit_memzero(buf, sizeof(buf));
+
+    if (reason == NULL) {
+        return NGX_OK;
+    }
+
+invalid:
+
+    ngx_log_error(NGX_LOG_NOTICE, log, 0,
+                  "autocert: PQ standalone snapshot for \"%V\" is not usable "
+                  "for renewal (%s); ordering", store, reason);
+    return NGX_DECLINED;
+}
+
+
+/*
  * Open variant `v` and compare the pinned file with the last one given a
  * verdict, by the identity ngx_autocert_cache_pq_seen() compares. Returns
  * NGX_OK when there is nothing to report (adopted, unchanged, absent or
@@ -3114,7 +3237,7 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     ngx_autocert_stat_t     st;
     ngx_autocert_loadcap_t  cap;
 
-    rc = ngx_autocert_cache_pq_path(path, store, v, sctx, log);
+    rc = ngx_autocert_cache_pq_path(path, &sctx->path, store, v, log);
     if (rc == NGX_DECLINED) {
         return NGX_OK;
     }

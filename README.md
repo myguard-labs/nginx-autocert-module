@@ -356,6 +356,18 @@ The order releases the shared slot between polls so classical renewals keep
 running. Serving still uses the classical store. Configure the CA mapping
 explicitly.
 
+The stored standalone snapshot decides when a name gets its next PQ order;
+`autocert_renew_before` does not apply. With the snapshot's lifetime
+L = notAfter - notBefore, the renewal window is W = L/3, clamped to 60
+seconds .. 30 days. A name is due at notAfter - W, moved earlier by a
+per-name jitter of up to W/10, and never later than five minutes (300
+seconds) before notAfter. An absent or unusable snapshot is due at once. A
+snapshot whose notBefore lies more than five minutes in the future is not
+renewed before it becomes valid. A restart reads the snapshot again rather
+than ordering. An order that fails, or that leaves the name still due, takes
+the next backoff step. When the CA declines the PQ order (profile not
+advertised or `invalidProfile`), the name is not asked again for 12 hours.
+
 Set `autocert_pqc_account_rollover on;` in `http` to migrate a P-256 or P-384
 ACME account to ML-DSA-65 before the module starts any orders. The directive
 requires `autocert_pqc_profile` and applies to its exact HTTPS directory when
