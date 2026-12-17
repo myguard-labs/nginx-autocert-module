@@ -2849,7 +2849,9 @@ check_pq_selectable(void)
         { "IP:192.0.2.7", -60, 86400, "192.0.2.7", 0, 1 },
         { "IP:192.0.2.7", -60, 86400, "192.0.2.8", 0, 0 },
         { "IP:192.0.2.7", -60, 86400, "192.0.2.7", 1, 0 },   /* IP SNI */
+#if (NGX_HAVE_INET6)
         { "IP:2001:db8::7", -60, 86400, "2001:db8::7", 0, 1 },
+#endif
     };
     EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
     ngx_autocert_slot_t sl;
