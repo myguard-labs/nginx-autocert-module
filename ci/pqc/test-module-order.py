@@ -9,6 +9,7 @@ import itertools
 import json
 import os
 import re
+import select
 import signal
 import socket
 import ssl
@@ -627,6 +628,8 @@ class CA(HTTPServer):
         self.ari_hold_t = None
         # ari-teardown-inflight holds the renewalInfo GET until released.
         self.ari_release = threading.Event()
+        # Wall time at which the client closed the held GET connection.
+        self.ari_closed = []
         self.pq_other = []
         self.pq_leaves = []
         self.failures = []
@@ -1043,7 +1046,16 @@ class Handler(BaseHTTPRequestHandler):
         if mode == "ari-teardown-inflight":
             # Hold the GET open with no response: the worker is reloaded and
             # quit while its renewalInfo request is in flight.
-            ca.ari_release.wait(30)
+            # Poll for the client closing its end, so the test can tell a
+            # live held GET from one the server merely never answered.
+            # Watch until the test releases the CA; the cap only bounds a
+            # failed run and exceeds check_ari_teardown's waits (~51s).
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline and not ca.ari_release.is_set():
+                if ari_client_closed(self.connection):
+                    ca.ari_closed.append(time.time())
+                    break
+                time.sleep(0.05)
             # the torn-down worker closed the connection
             with contextlib.suppress(OSError):
                 self.reply(200, {}, nonce_header=False)
@@ -3034,6 +3046,37 @@ ARI_NEXT = re.compile(
 ARI_RETRY_MIN = 3600
 
 
+def ari_client_closed(sock):
+    """True only on a real peer close (EOF); the GET sent no body.
+
+    Readability alone is not a close: a TLS socket can be readable for a
+    non-application record, so a TLS socket is read non-blocking and only
+    EOF or a closed descriptor counts. Plain sockets use a MSG_PEEK EOF check.
+    """
+    try:
+        ready, _, _ = select.select([sock], [], [], 0)
+        if not ready:
+            return False
+        if not isinstance(sock, ssl.SSLSocket):
+            return sock.recv(1, socket.MSG_PEEK) == b""
+        timeout = sock.gettimeout()
+        sock.settimeout(0.0)
+        try:
+            return sock.recv(1) == b""
+        finally:
+            sock.settimeout(timeout)
+    except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+        return False
+    except (
+        ssl.SSLZeroReturnError,
+        ssl.SSLEOFError,
+        ConnectionError,
+        OSError,
+        ValueError,
+    ):
+        return True
+
+
 ARI_TEARDOWN_BAD = (
     "exited on signal",
     "double free",
@@ -3082,6 +3125,7 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
     wait_for(lambda: ca.ari_gets, master, ca, log, "no renewalInfo GET", timeout=40)
     assert not ca.ari_done, "the GET was answered; nothing in flight"
     time.sleep(0.5)
+    assert not ca.ari_closed, "the worker closed the GET before the reload"
     mark = len(log.read_bytes())
 
     def since():
@@ -3109,6 +3153,8 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
         timeout=20,
     )
     assert not ca.ari_done, "the GET was answered; nothing in flight"
+    # A worker still owns the held GET: the CA saw no close before the quit.
+    assert not ca.ari_closed, "the GET connection closed before the quit"
     master.send_signal(signal.SIGTERM)
     try:
         code = master.wait(timeout=20)
@@ -3117,6 +3163,12 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
             "master did not exit on term: " + since()[-1500:]
         ) from None
     assert code == 0, (code, since()[-1500:])
+    # The connection closed because nginx tore the worker down, not because
+    # the test released the CA; release only afterwards.
+    deadline = time.monotonic() + 10
+    while not ca.ari_closed and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert ca.ari_closed, "the held GET connection was not closed at shutdown"
     ca.ari_release.set()
     after = log.read_text()
     for bad in ARI_TEARDOWN_BAD:
@@ -3192,8 +3244,11 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
         # A (wrongly) accepted hint would renew 2-4s after the GET: look
         # past that but stop before the local window.
         time.sleep(max(0, min(8, local_due - 2 - time.time())))
-        assert time.time() < local_due - 1, ("past the local window", local_due)
-        assert ca.pq_names == [NAME], ("bad window renewed early", ca.pq_names)
+        # Waking late is not a failure: the order arrival is checked against
+        # the local window below. Check for an early order only while still
+        # inside the window.
+        if time.time() < local_due - 1:
+            assert ca.pq_names == [NAME], ("bad window renewed early", ca.pq_names)
         assert len(ca.ari_gets) == 1, ca.ari_gets
         assert not ca.failures, ca.failures
 
