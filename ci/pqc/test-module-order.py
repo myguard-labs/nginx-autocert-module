@@ -1196,9 +1196,12 @@ class Handler(BaseHTTPRequestHandler):
                 + point
             )
             if ca.pub.exists():
-                assert ca.scenario in {*STORE_CASES, "pq-renew", *ARI_CASES}, (
-                    "one account per directory"
-                )
+                assert ca.scenario in {
+                    *STORE_CASES,
+                    "pq-renew",
+                    "pq-renew-multiworker",
+                    *ARI_CASES,
+                }, "one account per directory"
                 assert ca.pub.read_bytes() == pub, "restart changed account key"
             else:
                 ca.pub.write_bytes(pub)
@@ -1318,6 +1321,15 @@ class Handler(BaseHTTPRequestHandler):
                     if attempt == 3:
                         self.reply(500, {})
                         return
+                if ca.scenario == "pq-renew-multiworker":
+                    # PQC-11 "dubbele timer": the seed order, then one renewal
+                    # however many workers see the due snapshot.
+                    assert attempt <= 2, (
+                        f"duplicate PQ newOrder across workers: {ca.pq_names}"
+                    )
+                    assert ca.downloads.count(PQ) == ca.created.count(PQ), (
+                        "PQ renewal overlapped a live PQ order"
+                    )
                 if ca.scenario in ARI_CASES:
                     ca.renew_arrivals.append((time.time(), None))
                     assert ca.downloads.count(PQ) == ca.created.count(PQ), (
@@ -3075,6 +3087,105 @@ def check_pq_renew(path, ca, nginx_args, proc, cleanup):
     print(
         "PASS pq-renew restart: a fresh stored snapshot is not re-ordered", flush=True
     )
+
+
+PQ_SWEEP_DONE = "autocert: scheduler sweep completed"
+LOG_PID = re.compile(r"\] (\d+)#\d+: ")
+
+
+def log_pids(text, needle):
+    """Pids of the error-log lines that contain needle."""
+    return [
+        int(LOG_PID.search(line).group(1))
+        for line in text.splitlines()
+        if needle in line
+    ]
+
+
+def check_pq_renew_multiworker(path, ca, nginx_args, proc, cleanup):
+    """PQC-11 "dubbele timer": two workers renew a due PQ snapshot once."""
+    log = path / "error.log"
+    snapshot = pq_snapshot(path)
+    wait_for(
+        lambda: PQ_VALIDATED in log.read_text(),
+        proc,
+        ca,
+        log,
+        "seed PQ order not validated",
+    )
+    stop_nginx(proc)
+    assert ca.created == [CLASSIC, PQ], ca.created
+    seeded = snapshot.read_bytes()
+    pq_store_due(snapshot)
+    config = (path / "nginx.conf").read_text()
+    assert config.count("master_process off;") == 1
+    conf = path / "multiworker.conf"
+    conf.write_text(
+        config.replace(
+            "master_process off;",
+            "master_process on;\nworker_processes 2;\nuser root;",
+        ),
+        encoding="ascii",
+    )
+    start = len(log.read_text())
+    master = subprocess.Popen(
+        [*nginx_args[:3], "-c", str(conf), "-e", str(log)], stdout=subprocess.DEVNULL
+    )
+    cleanup.callback(stop_nginx, master)
+
+    def segment():
+        return log.read_text()[start:]
+
+    wait_for(
+        lambda: PQ_VALIDATED in segment(),
+        master,
+        ca,
+        log,
+        "due PQ snapshot was not renewed",
+        timeout=30,
+    )
+    # Past the renewal point: the driver timer fires twice more (5s test
+    # floor), so a second armed worker would have seen the due name too.
+    wait_for(
+        lambda: segment().rpartition(PQ_VALIDATED)[2].count(PQ_SWEEP_DONE) >= 2,
+        master,
+        ca,
+        log,
+        "scheduler did not sweep twice after the renewal",
+        timeout=30,
+    )
+    text = segment()
+    workers = [int(pid) for pid in re.findall(r"start worker process (\d+)", text)]
+    assert len(set(workers)) == 2, ("two workers did not start", workers)
+    assert not re.search(r"worker process \d+ exited", text), (
+        "a worker exited during the renewal window"
+    )
+    for pid in workers:
+        os.kill(pid, 0)
+    owners = log_pids(text, "autocert: acquired driver lock")
+    assert len(owners) == 1 and owners[0] in workers, (owners, workers)
+    sweepers = set(log_pids(text, PQ_SWEEP_DONE))
+    assert sweepers == set(owners), ("driver timer ran outside its owner", sweepers)
+    assert text.count(PQ_VALIDATED) == 1, "renewed PQ credential stored twice"
+    assert ca.pq_names == [NAME, NAME], ca.pq_names
+    assert ca.created == [CLASSIC, PQ, PQ], ca.created
+    renewed = snapshot.read_bytes()
+    assert renewed != seeded, "renewal did not replace the snapshot"
+    fields = pq_renew_header(renewed)
+    assert (fields["identifier"], fields["profile"]) == (NAME, PQ), fields
+    assert fields["variant"] == "standalone", fields
+    payload = renewed.partition(b"\n\n")[2]
+    assert payload[: int(fields["chain_bytes"])] == ca.orders[2]["leaf"], (
+        "stored snapshot is not the single renewal's certificate"
+    )
+    renewed_after = pq_renew_epoch(fields["not_after"])
+    lifetime = renewed_after - pq_renew_epoch(fields["not_before"])
+    assert lifetime == 2 * PQ_RENEW_DAY, fields
+    pq_renew_next(text, renewed_after, lifetime)
+    stop_nginx(master)
+    assert ca.pq_names == [NAME, NAME], ca.pq_names
+    assert not ca.failures, ca.failures
+    print("PASS pq-renew-multiworker: two workers, one PQ renewal newOrder", flush=True)
 
 
 def ari_cert_id(leaf):
@@ -8210,6 +8321,9 @@ http {{
     if scenario == "pq-renew":
         check_pq_renew(path, ca, nginx_args, proc, cleanup)
         return
+    if scenario == "pq-renew-multiworker":
+        check_pq_renew_multiworker(path, ca, nginx_args, proc, cleanup)
+        return
     if scenario in ARI_CASES:
         check_ari(path, ca, nginx_args, proc, cleanup)
         return
@@ -8641,6 +8755,7 @@ def main():
             "pq-select",
             "pq-hot",
             "pq-renew",
+            "pq-renew-multiworker",
             *sorted(ARI_CASES),
             "pq-store-noreplace",
             "pq-store-noreplace-crash",
