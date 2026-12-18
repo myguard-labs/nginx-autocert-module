@@ -776,6 +776,13 @@ class CA(HTTPServer):
                 "-not_after",
                 pq_hot_stamp(self.renew_not_after),
             ]
+        if self.scenario == "ari-classical-due" and not pq:
+            # (`scenario` is None for a classical order.) Per-name classical
+            # lifetimes: with the restart's renew_before
+            # (see check_ari_classical) only THIRD ever falls due. A THIRD
+            # reissue gets a long lifetime so it is fresh again.
+            reissued = sum(1 for ordered, _ in self.classic_orders if ordered == name)
+            validity = ["-days", 5 if reissued > 1 else 3 if name == OTHER else 2]
         extensions = ["-copy_extensions", "copy"]
         if scenario in ARI_CASES:
             # RFC 9773 CertID needs the AKI keyIdentifier: request it, or
@@ -3273,24 +3280,39 @@ ARI_SWEEP_START = "autocert: scheduler sweep starting"
 ARI_SWEEP_MARGIN = 3
 
 
+def ari_sweep_start_time(log, start):
+    """Upper bound (epoch seconds) of the first sweep-start debug line written
+    after `start`, or None while there is none. nginx stamps each line with
+    local time at one-second resolution, so the line was written within
+    [stamp, stamp + 1): take stamp + 1 so truncation never lets a late sweep
+    pass. This is the worker's own clock, not the moment the harness polled."""
+    for line in log.read_text()[start:].splitlines():
+        if ARI_SWEEP_START not in line:
+            continue
+        stamp = time.strptime(line[:19], "%Y/%m/%d %H:%M:%S")
+        return time.mktime(stamp) + 1
+    return None
+
+
 def ari_restart_in_time(ca, proc, log, start):
     """The replacement's first sweep must start before the leaf's local
     renewal time: a due snapshot is renewed with no renewalInfo GET, which is
     a different scenario. The worker needs its kick timer, account bootstrap
     and the initial sweep delay first, so a launch before the local time is
     not enough: wait for the sweep (the debug line after `start` in the log)
-    and judge that time. A late sweep is a harness timing error."""
+    and judge the time the worker logged for it. A late sweep is a harness
+    timing error."""
     if ca.renew_not_after is None:
         return  # a two-day leaf: its local window is a day away
     wait_for(
-        lambda: ARI_SWEEP_START in log.read_text()[start:],
+        lambda: ari_sweep_start_time(log, start) is not None,
         proc,
         ca,
         log,
         "the restarted worker did not start its first sweep",
         timeout=30,
     )
-    ready = time.time()
+    ready = ari_sweep_start_time(log, start)
     # The earliest local time: notAfter - 300 (L = 600s), or notAfter - 400
     # less up to W/10 of jitter for the 1200s late-window leaf.
     earliest = ca.renew_not_after - (
@@ -3458,7 +3480,9 @@ def check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup):
 def check_ari_classical(path, ca, nginx_args, proc, cleanup):
     """PQC-11c: a classical certificate that falls due while a renewalInfo
     GET holds the transport slot is ordered as soon as the GET frees it,
-    before the scan starts the next optional GET."""
+    before the scan starts the next optional GET. The rescan is time based:
+    it reads every classical certificate, so a GET that frees the slot before
+    the earliest noted renewal time must not repeat it."""
     log = path / "error.log"
 
     def text():
@@ -3479,20 +3503,49 @@ def check_ari_classical(path, ca, nginx_args, proc, cleanup):
     assert len(ids) == 2 and len(set(ids)) == 2, ids
     classic = path / "store" / THIRD / "fullchain.pem"
     assert classic.is_file(), "no classical certificate to make due"
+    before = classic.read_bytes()
     stop_nginx(proc)
+    # Only THIRD (a two-day leaf; OTHER's lives three) falls due, ARI_LEAD
+    # seconds after the restart: renew_before is its remaining lifetime then.
+    dates, _ = openssl(
+        "x509", "-in", classic, "-noout", "-enddate", "-dateopt", "iso_8601"
+    )
+    not_after = datetime.datetime.fromisoformat(
+        dates.decode().strip().split("=", 1)[1].replace("Z", "+00:00")
+    ).timestamp()
+    due_at = int(time.time()) + ARI_LEAD
+    config = path / "nginx.conf"
+    conf = config.read_text()
+    assert conf.count("autocert_renew_before 1h;") == 1, conf
+    config.write_text(
+        conf.replace(
+            "autocert_renew_before 1h;",
+            f"autocert_renew_before {int(not_after) - due_at}s;",
+        )
+    )
     ca.ari_open = True
     start = len(text())
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
-    ari_restart_in_time(ca, proc, log, start)
+    wait_for(
+        lambda: ari_sweep_start_time(log, start) is not None,
+        proc,
+        ca,
+        log,
+        "the restarted worker did not start its first sweep",
+        timeout=30,
+    )
+    assert ari_sweep_start_time(log, start) < due_at - ARI_SWEEP_MARGIN, (
+        "harness timing error: the first sweep started after THIRD fell due"
+    )
 
     # OTHER's GET holds the slot, and the classical scan of this sweep is
-    # over. THIRD's classical certificate then goes missing, so it is due
-    # when the slot frees; a fresh fetch-eligible THIRD follows OTHER.
+    # over. THIRD's classical certificate falls due while it is held, so it
+    # is due when the slot frees; a fresh fetch-eligible THIRD follows OTHER.
     wait_for(lambda: ca.ari_gets, proc, ca, log, "no renewalInfo GET", timeout=40)
     assert [get for get, _ in ca.ari_gets] == [ids[0]], (ca.ari_gets, ids)
     assert len(ca.classic_orders) == 2, ca.classic_orders
-    classic.unlink()
+    time.sleep(max(0.0, due_at + 1.5 - time.time()))
     released = time.time()
     ca.ari_release.set()
     wait_for(
@@ -3522,7 +3575,7 @@ def check_ari_classical(path, ca, nginx_args, proc, cleanup):
         ca.ari_gets,
     )
     wait_for(
-        lambda: classic.is_file(),
+        lambda: classic.read_bytes() != before,
         proc,
         ca,
         log,
@@ -3533,9 +3586,16 @@ def check_ari_classical(path, ca, nginx_args, proc, cleanup):
         ca.classic_orders,
         ca.pq_names,
     )
+    # OTHER's classical certificate is read by the sweep's own scan and by the
+    # one rescan after its GET, whose deadline had passed. THIRD's GET ends
+    # inside the retry noted for the order the rescan launched, so it reads
+    # nothing again (a rescan after every GET reads it a third time).
+    reads = text()[start:].count(f'cert for "{OTHER}" fresh until')
+    assert reads == 2, ("classical rescans", reads)
     assert not ca.failures, ca.failures
     print(
-        "PASS ari-classical-due: classical order ahead of the next GET",
+        "PASS ari-classical-due: classical order ahead of the next GET, "
+        "one rescan per deadline",
         flush=True,
     )
 
@@ -8482,6 +8542,22 @@ http {{
     )
 
 
+def expand_scenarios(selected):
+    """Expand the ari-bad-window-local aggregate and drop repeats, in order.
+
+    run_case reuses one directory per scenario name, so a member named both
+    directly and through the aggregate would hit FileExistsError.
+    """
+    expanded = []
+    for scenario in selected:
+        for member in (
+            ARI_BAD_WINDOW if scenario == "ari-bad-window-local" else (scenario,)
+        ):
+            if member not in expanded:
+                expanded.append(member)
+    return expanded
+
+
 def main():
     if not __debug__:
         raise SystemExit("fixture requires assertions")
@@ -8520,7 +8596,7 @@ def main():
             "-out",
             cert,
         )
-        for scenario in args.scenarios or (
+        for scenario in expand_scenarios(args.scenarios) or (
             "baseline",
             "bad-nonce",
             "bad-nonce-refresh-failure",

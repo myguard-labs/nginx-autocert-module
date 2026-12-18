@@ -967,6 +967,13 @@ static ngx_uint_t               ngx_autocert_runtime_poll_order;
 static ngx_uint_t               ngx_autocert_sched_ca;     /* next CA to scan */
 static ngx_uint_t ngx_autocert_sched_index;  /* next name in that CA */
 static ngx_uint_t ngx_autocert_sched_kt;     /* next keytype for that name */
+/* Earliest time a classical rescan can find new work: the minimum, over the
+ * (name, keytype) pairs the cursor passed since the last full scan began, of
+ * the time each stops being "not due" (its renewal deadline, its backoff end
+ * or its transient-read retry). 0 = unknown, rescan. NGX_MAX_TIME_T_VALUE =
+ * nothing constrains it. It only ever falls between full scans, so a stale
+ * value costs one extra rescan, never a missed renewal. */
+static time_t               ngx_autocert_sched_classic_at;
 static ngx_uint_t ngx_autocert_sched_cur_ca; /* CA index in flight */
 static ngx_uint_t ngx_autocert_sched_cur;    /* backoff slot in flight */
 /*
@@ -1026,11 +1033,13 @@ static ngx_autocert_rt_fail_t ngx_autocert_rt_fail[NGX_AUTOCERT_RT_FAIL_HOSTS];
 
 static void ngx_autocert_sched_handler(ngx_event_t *ev);
 static void ngx_autocert_sched_pump(ngx_cycle_t *cycle);
+static void ngx_autocert_sched_classic_note(time_t at);
 static ngx_uint_t ngx_autocert_pqc_due(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_str_t *name,
     ngx_autocert_pqc_attempt_t *attempt);
 static ngx_int_t ngx_autocert_name_due(ngx_cycle_t *cycle,
-    ngx_autocert_conf_t *acf, ngx_str_t *name, ngx_uint_t key_type);
+    ngx_autocert_conf_t *acf, ngx_str_t *name, ngx_uint_t key_type,
+    time_t *next_at);
 static ngx_int_t ngx_autocert_start_order_for(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_autocert_ca_state_t *state, ngx_str_t *name,
     ngx_uint_t key_type, ngx_uint_t runtime, ngx_uint_t pqc);
@@ -1145,6 +1154,7 @@ ngx_autocert_sched_handler(ngx_event_t *ev)
     ngx_autocert_sched_ca = 0;
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_kt = 0;
+    ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
     if (ngx_autocert_pqc_paused == NULL) {
         ngx_autocert_pqc_ca = 0;
         ngx_autocert_pqc_index = 0;
@@ -1274,6 +1284,16 @@ ngx_autocert_pqc_alpn_busy(const ngx_autocert_conf_t *acf,
 }
 
 
+/* Lower the classical rescan deadline (see ngx_autocert_sched_classic_at). */
+static void
+ngx_autocert_sched_classic_note(time_t at)
+{
+    if (at < ngx_autocert_sched_classic_at) {
+        ngx_autocert_sched_classic_at = at;
+    }
+}
+
+
 /*
  * Advance the (CA, name) cursor from (sched_ca, sched_index), launching an
  * order for the first due name under a live CA engine. One order in flight
@@ -1333,12 +1353,14 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
         /* A CA whose account never came up is skipped (its names can't issue).
          */
         if (!state->account_live || state->account == NULL) {
+            ngx_autocert_sched_classic_note(0);
             continue;
         }
         if (state->entry->names == NULL || state->entry->names->nelts == 0) {
             continue;
         }
         if (ngx_autocert_ca_backoff_ensure(cycle, &acf, state) != NGX_OK) {
+            ngx_autocert_sched_classic_note(0);
             continue;
         }
 
@@ -1355,10 +1377,13 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                 ngx_uint_t  k = ngx_autocert_sched_kt++;
                 ngx_uint_t  key_type = kts[k];
                 ngx_uint_t  slot = i * nkt + k;
+                time_t      next_at = NGX_MAX_TIME_T_VALUE;
 
                 /* Per-(name,keytype) failure backoff before any disk/clock
                  * check. */
                 if (state->backoff[slot].next_eligible > ngx_time()) {
+                    ngx_autocert_sched_classic_note(
+                        state->backoff[slot].next_eligible);
                     ngx_log_debug2(
                         NGX_LOG_DEBUG_CORE, cycle->log, 0,
                         "autocert: name \"%V\" held by backoff until %T", name,
@@ -1366,13 +1391,17 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                     continue;
                 }
 
-                if (!ngx_autocert_name_due(cycle, &acf, name, key_type)) {
+                if (!ngx_autocert_name_due(cycle, &acf, name, key_type,
+                                           &next_at))
+                {
+                    ngx_autocert_sched_classic_note(next_at);
                     ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                                    "autocert: name \"%V\" not due", name);
                     continue;
                 }
 
                 if (ngx_autocert_pqc_alpn_busy(&acf, name)) {
+                    ngx_autocert_sched_classic_note(0);
                     ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                                    "autocert: name \"%V\" awaits its PQ "
                                    "ALPN challenge", name);
@@ -1383,6 +1412,11 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                 ngx_autocert_sched_cur =
                     slot; /* (CA, name, keytype) in flight */
 
+                /* The cursor passes this name now; its new deadline is only
+                 * known after the order, so ask for a rescan soon. */
+                ngx_autocert_sched_classic_note(
+                    ngx_time() + NGX_AUTOCERT_PQC_UNKNOWN_RETRY);
+
                 if (ngx_autocert_start_order_for(cycle, &acf, state, name,
                                                  key_type, 0, 0) == NGX_OK)
                 {
@@ -1391,6 +1425,8 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                 /* The launch failed or another driver owns the key. Back off
                  * this variant and try the next. */
                 ngx_autocert_backoff_record(state, slot, 0);
+                ngx_autocert_sched_classic_note(
+                    state->backoff[slot].next_eligible);
             }
 
             /* This name's keytypes are exhausted; advance to the next name. */
@@ -1641,12 +1677,15 @@ ngx_autocert_cert_read_due(ngx_int_t rc)
  * If requested, availability is reported separately after pair/name/family
  * validation: a valid leaf remains available even when renewal is due.
  * A reuse pool additionally enables the whole-chain and serving-key checks.
+ * If next_at is given and the answer is "not due", it receives the time that
+ * answer ends (the renewal deadline, or a short retry after a transient read
+ * failure); it is left alone for a refused unsafe name, which stays refused.
  */
 static ngx_int_t
 ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t *name, ngx_uint_t key_type, ngx_uint_t *available,
     ngx_pool_t *reuse_pool, const ngx_str_t *issuance_anchor,
-    ngx_int_t *read_result)
+    ngx_int_t *read_result, time_t *next_at)
 {
     u_char      path[NGX_MAX_PATH];
     u_char      key_path[NGX_MAX_PATH];
@@ -1831,6 +1870,9 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                 ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
                               "autocert: cannot read stored key/chain \"%s\"",
                               path);
+                if (next_at != NULL) {
+                    *next_at = ngx_time() + NGX_AUTOCERT_PQC_UNKNOWN_RETRY;
+                }
             }
             return due;
         }
@@ -1868,16 +1910,19 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_log_debug2(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                    "autocert: cert for \"%V\" fresh until %T",
                    name, not_after);
+    if (next_at != NULL) {
+        *next_at = not_after - acf->renew_before;
+    }
     return 0;                           /* still fresh */
 }
 
 
 static ngx_int_t
 ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
-    ngx_str_t *name, ngx_uint_t key_type)
+    ngx_str_t *name, ngx_uint_t key_type, time_t *next_at)
 {
     return ngx_autocert_name_check(cycle, acf, name, key_type, NULL, NULL,
-                                   NULL, NULL);
+                                   NULL, NULL, next_at);
 }
 
 
@@ -2217,6 +2262,7 @@ ngx_autocert_pqc_pause(ngx_autocert_order_t *order)
     ngx_autocert_sched_ca = 0;
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_kt = 0;
+    ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
     ngx_autocert_sched_pump(cycle);
 }
 
@@ -2337,10 +2383,15 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         /* The GET held the one transport slot, and the classical cursor sat
          * at its end meanwhile: a certificate that fell due during the GET
          * is scanned now, before the PQ cursor resumes (as after a PQ
-         * order). */
-        ngx_autocert_sched_ca = 0;
-        ngx_autocert_sched_index = 0;
-        ngx_autocert_sched_kt = 0;
+         * order). The scan reads every classical certificate and key, so it
+         * runs only once the earliest deadline noted by the last full scan
+         * has passed: otherwise a chain of GETs would repeat it unchanged. */
+        if (ngx_time() >= ngx_autocert_sched_classic_at) {
+            ngx_autocert_sched_ca = 0;
+            ngx_autocert_sched_index = 0;
+            ngx_autocert_sched_kt = 0;
+            ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
+        }
         ngx_autocert_sched_pump(cycle);
     }
 }
@@ -2818,7 +2869,7 @@ ngx_autocert_runtime_reuse(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
     due = ngx_autocert_name_check(cycle, acf, host, key_type, &available,
                                  pool, &ca[0].ca_conf.issuance_certificate,
-                                 &read_result);
+                                 &read_result, NULL);
     ngx_destroy_pool(pool);
 
     if (read_result == NGX_ERROR) {
@@ -2938,7 +2989,7 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
              * so name_due(host) would stat the wrong path and never see the
              * cert, spinning the host on the 300s re-check forever.
              */
-            if (!ngx_autocert_name_due(cycle, acf, cover, key_type)) {
+            if (!ngx_autocert_name_due(cycle, acf, cover, key_type, NULL)) {
                 (void) ngx_autocert_requests_set_state(acf->requests_zone, h,
                                                    NGX_AUTOCERT_REQ_ISSUED, 0);
                 ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
@@ -3089,7 +3140,7 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
                 /* Runtime certs are stored under the concrete host (no wildcard
                  * cover), so name_due stats the right path directly. */
-                if (ngx_autocert_name_due(cycle, acf, &iv[j], key_type)) {
+                if (ngx_autocert_name_due(cycle, acf, &iv[j], key_type, NULL)) {
                     (void) ngx_autocert_requests_set_state(acf->requests_zone,
                                &iv[j], NGX_AUTOCERT_REQ_REQUESTED, 0);
                     ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
@@ -3360,6 +3411,7 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
     ngx_autocert_sched_ca = 0;
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_kt = 0;
+    ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
     ngx_autocert_sched_pump(cycle);
 }
 
@@ -3931,7 +3983,7 @@ ngx_autocert_seed_restore_entry(void *data, ngx_str_t *host)
 
     (void) ngx_autocert_name_check(cycle, acf, host,
                                   ngx_autocert_seed_key_type, &available,
-                                  NULL, NULL, NULL);
+                                  NULL, NULL, NULL, NULL);
     if (!available) {
         /* Cert missing/invalid/expired while the process was down. A valid
          * leaf inside the renewal window remains available. Nothing valid to
@@ -4746,6 +4798,7 @@ ngx_autocert_driver_reload(ngx_cycle_t *cycle)
      * config is scanned and (re)seeded from scratch. */
     ngx_autocert_sched_ca = 0;
     ngx_autocert_sched_index = 0;
+    ngx_autocert_sched_classic_at = 0;
     ngx_autocert_sched_cur_ca = 0;
     ngx_autocert_sched_cur = 0;
     ngx_autocert_runtime_poll_order = 0;
