@@ -81,7 +81,12 @@ ARI_CASES = (
     ARI_SHORT
     | set(ARI_BAD_WINDOW)
     | ARI_NO_GET
-    | {"ari-valid-renews-early", "ari-retry-min", "ari-teardown-inflight"}
+    | {
+        "ari-valid-renews-early",
+        "ari-retry-min",
+        "ari-teardown-inflight",
+        "ari-classical-due",
+    }
 )
 BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
 BAD_PROFILE = {"type": "urn:ietf:params:acme:error:invalidProfile"}
@@ -634,8 +639,15 @@ class CA(HTTPServer):
         self.ari_hold_t = None
         # ari-teardown-inflight holds the renewalInfo GET until released.
         self.ari_release = threading.Event()
-        # Wall time at which the client closed the held GET connection.
+        # Wall time at which the client closed the held GET connection, and
+        # the request (1-based GET ordinal) each close belongs to. ari_alive
+        # maps a held request to the wall time of its last poll that still
+        # found the connection open.
         self.ari_closed = []
+        self.ari_closed_req = []
+        self.ari_alive = {}
+        # ari-classical-due: (name, wall time) of each classical newOrder.
+        self.classic_orders = []
         self.pq_other = []
         self.pq_leaves = []
         self.failures = []
@@ -1051,6 +1063,7 @@ class Handler(BaseHTTPRequestHandler):
         """PQC-11c: the RFC 9773 renewalInfo GET, one mode per scenario."""
         ca = self.server
         ca.ari_gets.append((self.path, time.time()))
+        request = len(ca.ari_gets)
         now = int(time.time())
         mode = ca.scenario
         if mode == "ari-teardown-inflight":
@@ -1063,8 +1076,10 @@ class Handler(BaseHTTPRequestHandler):
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline and not ca.ari_release.is_set():
                 if ari_client_closed(self.connection):
+                    ca.ari_closed_req.append(request)
                     ca.ari_closed.append(time.time())
                     break
+                ca.ari_alive[request] = time.time()
                 time.sleep(0.05)
             # the torn-down worker closed the connection
             with contextlib.suppress(OSError):
@@ -1083,6 +1098,14 @@ class Handler(BaseHTTPRequestHandler):
                 while time.time() < ca.renew_not_after - 300 + 3:
                     time.sleep(0.1)
                 ca.ari_hold_end = time.time()
+        if mode == "ari-classical-due" and self.path == (
+            "/renewal-info/" + ari_cert_id(ca.pq_leaves[0])
+        ):
+            # Hold the first name's GET (the one transport slot) until the
+            # test has made a classical certificate due; the cap stays under
+            # the 30s transport timeout.
+            ca.ari_release.wait(timeout=25)
+            ca.ari_hold_end = time.time()
         window = (now + 2, now + 4)
         if mode == "ari-bad-window-past":
             window = (now + 2, now + 3 * PQ_RENEW_DAY)
@@ -1114,7 +1137,12 @@ class Handler(BaseHTTPRequestHandler):
             body = {"suggestedWindow": {"start": "tomorrow", "end": "never"}}
         if mode == "ari-oversize-local":
             body["explanationURL"] = "https://ari.example.test/" + "a" * 5000
-        if mode in {"ari-404-local", "ari-chain-due-first", "ari-fresh-ahead-due"}:
+        if mode in {
+            "ari-404-local",
+            "ari-chain-due-first",
+            "ari-fresh-ahead-due",
+            "ari-classical-due",
+        }:
             self.reply(
                 404,
                 {"type": "urn:ietf:params:acme:error:malformed"},
@@ -1303,6 +1331,7 @@ class Handler(BaseHTTPRequestHandler):
             elif ca.scenario != "baseline":
                 expected["profile"] = CLASSIC
                 ca.classic_attempts += 1
+                ca.classic_orders.append((name, time.time()))
                 if (
                     ca.scenario
                     in {
@@ -3145,6 +3174,10 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
     )
     cleanup.callback(stop_nginx, master)
     wait_for(lambda: ca.ari_gets, master, ca, log, "no renewalInfo GET", timeout=40)
+    # The held request: the CA serves one connection at a time, so no other
+    # GET is read while this one is open.
+    held = len(ca.ari_gets)
+    assert held == 1, ca.ari_gets
     assert not ca.ari_done, "the GET was answered; nothing in flight"
     time.sleep(0.5)
     assert not ca.ari_closed, "the worker closed the GET before the reload"
@@ -3175,8 +3208,24 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
         timeout=20,
     )
     assert not ca.ari_done, "the GET was answered; nothing in flight"
-    # A worker still owns the held GET: the CA saw no close before the quit.
+    # An empty ari_closed only means the CA has not polled EOF yet. Show the
+    # held request open right now: wait for a CA poll that began after this
+    # probe and still found the connection up.
+    probe = time.time()
+    wait_for(
+        lambda: ca.ari_alive.get(held, 0) > probe,
+        master,
+        ca,
+        log,
+        "the held GET was not shown open before the quit",
+        timeout=5,
+    )
     assert not ca.ari_closed, "the GET connection closed before the quit"
+    # The 30s transport timeout cannot have closed it: a close that merely
+    # follows an expired request would not show shutdown cancelling it.
+    quit_at = time.time()
+    age = quit_at - ca.ari_gets[held - 1][1]
+    assert age < 25, ("harness timing error: the held GET is too old", age)
     master.send_signal(signal.SIGTERM)
     try:
         code = master.wait(timeout=20)
@@ -3184,6 +3233,7 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
         raise AssertionError(
             "master did not exit on term: " + since()[-1500:]
         ) from None
+    exited_at = time.time()
     assert code == 0, (code, since()[-1500:])
     # The connection closed because nginx tore the worker down, not because
     # the test released the CA; release only afterwards.
@@ -3191,6 +3241,17 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
     while not ca.ari_closed and time.monotonic() < deadline:
         time.sleep(0.05)
     assert ca.ari_closed, "the held GET connection was not closed at shutdown"
+    # The first close is the held request's, after the quit and no later than
+    # the master's exit (the CA polls every 50ms): a close seen after the
+    # master left could be the release, a timeout or a later process exit.
+    # Worker exit closes the socket as well, so this ties the close to the
+    # shutdown without separating cancellation from process exit.
+    assert ca.ari_closed_req[0] == held, (ca.ari_closed_req, held)
+    assert quit_at <= ca.ari_closed[0] <= exited_at + 0.5, (
+        quit_at,
+        ca.ari_closed[0],
+        exited_at,
+    )
     ca.ari_release.set()
     after = log.read_text()
     for bad in ARI_TEARDOWN_BAD:
@@ -3205,20 +3266,40 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
     )
 
 
-def ari_restart_in_time(ca):
-    """The replacement must start before the leaf's local renewal time: a
-    due snapshot is renewed with no renewalInfo GET, which is a different
-    scenario. Name a slow runner instead of timing out on a missing GET."""
+# Debug line at the start of each scheduler sweep (ngx_autocert_sched_handler).
+ARI_SWEEP_START = "autocert: scheduler sweep starting"
+# The first sweep must have started this long before the leaf's local renewal
+# time: its first name is judged within the same pump, in milliseconds.
+ARI_SWEEP_MARGIN = 3
+
+
+def ari_restart_in_time(ca, proc, log, start):
+    """The replacement's first sweep must start before the leaf's local
+    renewal time: a due snapshot is renewed with no renewalInfo GET, which is
+    a different scenario. The worker needs its kick timer, account bootstrap
+    and the initial sweep delay first, so a launch before the local time is
+    not enough: wait for the sweep (the debug line after `start` in the log)
+    and judge that time. A late sweep is a harness timing error."""
     if ca.renew_not_after is None:
         return  # a two-day leaf: its local window is a day away
+    wait_for(
+        lambda: ARI_SWEEP_START in log.read_text()[start:],
+        proc,
+        ca,
+        log,
+        "the restarted worker did not start its first sweep",
+        timeout=30,
+    )
+    ready = time.time()
     # The earliest local time: notAfter - 300 (L = 600s), or notAfter - 400
     # less up to W/10 of jitter for the 1200s late-window leaf.
     earliest = ca.renew_not_after - (
         441 if ca.scenario == "ari-late-window-min" else 300
     )
-    assert time.time() < earliest, (
-        "replacement started after the leaf's local renewal time "
-        f"(slow runner, {time.time() - earliest:.1f}s late)"
+    assert ready < earliest - ARI_SWEEP_MARGIN, (
+        "harness timing error: the replacement's first sweep started "
+        f"{ready - earliest + ARI_SWEEP_MARGIN:.1f}s past its deadline "
+        f"({ARI_SWEEP_MARGIN}s before the leaf's local renewal time; slow runner)"
     )
 
 
@@ -3243,9 +3324,10 @@ def check_ari_chain(path, ca, nginx_args, proc, cleanup):
     assert len(ids) == 3 and len(set(ids)) == 3, ids
     stop_nginx(proc)
     ca.ari_open = True
+    start = len(text())
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
-    ari_restart_in_time(ca)
+    ari_restart_in_time(ca, proc, log, start)
     local_due = ca.renew_not_after - 300
 
     # NAME: GET (not due). OTHER: GET held past NAME's local time. Then the
@@ -3316,9 +3398,10 @@ def check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup):
     assert len(ids) == 3 and len(set(ids)) == 3, ids
     stop_nginx(proc)
     ca.ari_open = True
+    start = len(text())
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
-    ari_restart_in_time(ca)
+    ari_restart_in_time(ca, proc, log, start)
     local_due = ca.renew_not_after - 300
 
     # OTHER: GET held past NAME's local time (NAME is the last, short-leaf
@@ -3372,6 +3455,91 @@ def check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup):
     )
 
 
+def check_ari_classical(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: a classical certificate that falls due while a renewalInfo
+    GET holds the transport slot is ordered as soon as the GET frees it,
+    before the scan starts the next optional GET."""
+    log = path / "error.log"
+
+    def text():
+        return log.read_text()
+
+    cleanup.callback(ca.ari_release.set)
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 2,
+        proc,
+        ca,
+        log,
+        "first PQ orders not validated",
+        timeout=60,
+    )
+    assert ca.pq_names == [OTHER, THIRD], ca.pq_names
+    assert [name for name, _ in ca.classic_orders] == [OTHER, THIRD], ca.classic_orders
+    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
+    assert len(ids) == 2 and len(set(ids)) == 2, ids
+    classic = path / "store" / THIRD / "fullchain.pem"
+    assert classic.is_file(), "no classical certificate to make due"
+    stop_nginx(proc)
+    ca.ari_open = True
+    start = len(text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    ari_restart_in_time(ca, proc, log, start)
+
+    # OTHER's GET holds the slot, and the classical scan of this sweep is
+    # over. THIRD's classical certificate then goes missing, so it is due
+    # when the slot frees; a fresh fetch-eligible THIRD follows OTHER.
+    wait_for(lambda: ca.ari_gets, proc, ca, log, "no renewalInfo GET", timeout=40)
+    assert [get for get, _ in ca.ari_gets] == [ids[0]], (ca.ari_gets, ids)
+    assert len(ca.classic_orders) == 2, ca.classic_orders
+    classic.unlink()
+    released = time.time()
+    ca.ari_release.set()
+    wait_for(
+        lambda: len(ca.classic_orders) >= 3,
+        proc,
+        ca,
+        log,
+        "the due classical certificate was not ordered after the GET",
+        timeout=20,
+    )
+    assert ca.classic_orders[2][0] == THIRD, ca.classic_orders
+    ordered = ca.classic_orders[2][1]
+    assert ordered >= released, (ordered, released)
+    # The GET for THIRD follows the classical order, never precedes it.
+    wait_for(
+        lambda: len(ca.ari_gets) >= 2,
+        proc,
+        ca,
+        log,
+        "second renewalInfo GET",
+        timeout=40,
+    )
+    assert [get for get, _ in ca.ari_gets] == ids, (ca.ari_gets, ids)
+    assert ordered <= ca.ari_gets[1][1], (
+        "an optional GET started before the due classical order",
+        ordered,
+        ca.ari_gets,
+    )
+    wait_for(
+        lambda: classic.is_file(),
+        proc,
+        ca,
+        log,
+        "classical order not stored",
+    )
+    time.sleep(3)
+    assert len(ca.classic_orders) == 3 and len(ca.pq_names) == 2, (
+        ca.classic_orders,
+        ca.pq_names,
+    )
+    assert not ca.failures, ca.failures
+    print(
+        "PASS ari-classical-due: classical order ahead of the next GET",
+        flush=True,
+    )
+
+
 def check_ari(path, ca, nginx_args, proc, cleanup):
     """PQC-11c: the RFC 9773 renewal hint moves PQ renewal earlier, never later."""
     if ca.scenario == "ari-teardown-inflight":
@@ -3382,6 +3550,9 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
         return
     if ca.scenario == "ari-fresh-ahead-due":
         check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup)
+        return
+    if ca.scenario == "ari-classical-due":
+        check_ari_classical(path, ca, nginx_args, proc, cleanup)
         return
     scenario = ca.scenario
     log = path / "error.log"
@@ -3407,7 +3578,7 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
     start = len(text())
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
-    ari_restart_in_time(ca)
+    ari_restart_in_time(ca, proc, log, start)
 
     if scenario in ARI_NO_GET:
         wait_for(
@@ -7777,6 +7948,8 @@ def run_case(nginx, root, cert, key, scenario):
             if scenario == "ari-chain-due-first"
             else (OTHER, THIRD, NAME)
             if scenario == "ari-fresh-ahead-due"
+            else (OTHER, THIRD)
+            if scenario == "ari-classical-due"
             else (NAME,)
         )
         ca = cleanup.enter_context(running_ca(path, scenario, cert, key, names))

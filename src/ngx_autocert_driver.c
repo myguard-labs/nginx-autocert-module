@@ -2334,6 +2334,13 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     ngx_destroy_pool(req->pool);
 
     if (!ngx_autocert_ari_starting) {
+        /* The GET held the one transport slot, and the classical cursor sat
+         * at its end meanwhile: a certificate that fell due during the GET
+         * is scanned now, before the PQ cursor resumes (as after a PQ
+         * order). */
+        ngx_autocert_sched_ca = 0;
+        ngx_autocert_sched_index = 0;
+        ngx_autocert_sched_kt = 0;
         ngx_autocert_sched_pump(cycle);
     }
 }
