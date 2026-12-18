@@ -63,6 +63,7 @@ PORT_BASES=(
     # ports are listed here only so max-port.sh's budget ceiling covers them.
     18396 18397
     14090 15590
+    14092 15592 18092
 )
 
 set_port() {
@@ -108,6 +109,7 @@ SCRIPTS=(
   ipv4-directory.sh
   ipv4-issue.sh
   ipv6-directory.sh
+  acme-connect-af-fallback.sh
   account-migration.sh
   dns01-order.sh
   dns01-exec-hook.sh

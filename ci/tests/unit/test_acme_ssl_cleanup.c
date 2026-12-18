@@ -488,7 +488,13 @@ static int run_all(ngx_autocert_acme_client_t *client)
         { "ip_boundary_skips_sni", NGX_OK, 1, 0, 0, 1, 1, 1, NGX_OK, 1, 0 },
         { "pre_ssl_new_failure", NGX_ERROR, 0, 0, 0, 0, 1, 0, 999, 0, 0 },
         { "async_connect_timeout_before_tls", NGX_OK, 0, 0, 0, 0, 1, 1, NGX_ERROR, 1, 0 },
-        { "peer_declined_before_tls", NGX_ERROR, 0, 0, 0, 0, 0, 0, 999, 0, 0 },
+        /* A synchronous connect failure is reported as NGX_DECLINED so the
+         * resolve handler can try the next address. No connection exists
+         * (ngx_event_connect_peer freed it), so nothing is closed, finalized
+         * or published. */
+        { "peer_declined_before_tls", NGX_DECLINED, 0, 0, 0, 0, 0, 0, 999, 0, 0 },
+        { "peer_error_before_tls", NGX_DECLINED, 0, 0, 0, 0, 0, 0, 999, 0, 0 },
+        { "peer_busy_before_tls", NGX_DECLINED, 0, 0, 0, 0, 0, 0, 999, 0, 0 },
     };
     ngx_autocert_acme_request_t request;
     int rc, prior, failures = 0;
@@ -549,6 +555,16 @@ static int run_all(ngx_autocert_acme_client_t *client)
     connect_result = NGX_DECLINED;
     rc = ngx_autocert_acme_connect(&request, NULL, 0);
     failures += inspect_end(&checks[6], &request, rc, 1);
+
+    reset_case(&request, client, "ca.example");
+    connect_result = NGX_ERROR;
+    rc = ngx_autocert_acme_connect(&request, NULL, 0);
+    failures += inspect_end(&checks[7], &request, rc, 1);
+
+    reset_case(&request, client, "ca.example");
+    connect_result = NGX_BUSY;
+    rc = ngx_autocert_acme_connect(&request, NULL, 0);
+    failures += inspect_end(&checks[8], &request, rc, 1);
 
     printf("SUMMARY cases=%zu failures=%d\n", sizeof(checks) / sizeof(*checks),
            failures);

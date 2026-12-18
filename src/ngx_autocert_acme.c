@@ -51,6 +51,12 @@
 #endif
 
 
+typedef struct {
+    ngx_sockaddr_t  sockaddr;
+    socklen_t       socklen;
+} ngx_autocert_acme_addr_t;
+
+
 static ngx_int_t ngx_autocert_acme_parse_url(ngx_autocert_acme_request_t *r);
 static ngx_int_t ngx_autocert_acme_check_origin(ngx_autocert_acme_request_t *r);
 static ngx_str_t ngx_autocert_acme_log_safe(ngx_pool_t *pool, ngx_str_t *src);
@@ -450,6 +456,7 @@ ngx_autocert_acme_cancel_inflight(void)
 ngx_int_t
 ngx_autocert_acme_request(ngx_autocert_acme_request_t *r)
 {
+    ngx_int_t            rc;
     ngx_resolver_ctx_t  *ctx, temp;
 
     if (r->method.len == 0) {
@@ -496,7 +503,18 @@ ngx_autocert_acme_request(ngx_autocert_acme_request_t *r)
                            "autocert: host %V is a literal IP, skip resolve",
                            &r->host);
             ngx_inet_set_port(addr.sockaddr, r->port);
-            return ngx_autocert_acme_connect(r, addr.sockaddr, addr.socklen);
+
+            rc = ngx_autocert_acme_connect(r, addr.sockaddr, addr.socklen);
+
+            if (rc == NGX_DECLINED) {
+                /* A literal IP has no other address to fall back to. */
+                ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                              "autocert: connect to \"%V\" failed",
+                              &r->host);
+                return NGX_ERROR;
+            }
+
+            return rc;
         }
     }
 
@@ -781,10 +799,11 @@ static void
 ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx)
 {
     ngx_autocert_acme_request_t  *r = ctx->data;
-    struct sockaddr              *sockaddr;
-    socklen_t                     socklen;
-    socklen_t                     len;
-    ngx_uint_t                    naddr;
+    ngx_int_t                     rc;
+    ngx_uint_t                    i, k, n, start;
+    ngx_str_t                     text;
+    ngx_autocert_acme_addr_t     *addrs;
+    u_char                        buf[NGX_SOCKADDR_STRLEN];
 
     if (ctx->state) {
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
@@ -813,33 +832,107 @@ ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx)
                    &r->host, ctx->naddrs);
 
     /*
-     * Pick a random address (like nginx upstream does) rather than always
-     * addrs[0]: a multi-homed ACME CA whose first record points at a dead/stale
-     * PoP would otherwise fail every order on the same address. Spreading the
-     * choice lets the scheduled retry land on a different PoP. Copy it out
-     * before releasing the resolver ctx.
+     * Copy EVERY resolved address out (one pool array, port set) before
+     * releasing the resolver ctx, so a synchronous connect failure on one
+     * address can fall through to the next: on an IPv4-only host a dual-stack
+     * CA's AAAA fails connect() at once (ENETUNREACH -> NGX_DECLINED) while
+     * its A record works. Oversized sockaddrs (a resolver contract violation)
+     * are dropped rather than truncated.
      */
-    naddr = (ngx_uint_t) ngx_random() % ctx->naddrs;
-    socklen = ctx->addrs[naddr].socklen;
-
-    sockaddr = ngx_palloc(r->pool, socklen);
-    if (sockaddr == NULL) {
+    if (ctx->naddrs > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_autocert_acme_addr_t)) {
+        ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                      "autocert: resolve \"%V\" returned too many addresses",
+                      &r->host);
         ngx_resolve_name_done(ctx);
         r->resolve = NULL;
         ngx_autocert_acme_finalize(r, NGX_ERROR);
         return;
     }
 
-    ngx_memcpy(sockaddr, ctx->addrs[naddr].sockaddr, socklen);
-    ngx_inet_set_port(sockaddr, r->port);
-    len = socklen;
+    addrs = ngx_palloc(r->pool, ctx->naddrs * sizeof(ngx_autocert_acme_addr_t));
+    if (addrs == NULL) {
+        ngx_resolve_name_done(ctx);
+        r->resolve = NULL;
+        ngx_autocert_acme_finalize(r, NGX_ERROR);
+        return;
+    }
+
+    n = 0;
+    for (i = 0; i < ctx->naddrs; i++) {
+        if (ctx->addrs[i].socklen == 0
+            || (size_t) ctx->addrs[i].socklen > sizeof(ngx_sockaddr_t))
+        {
+            continue;
+        }
+        ngx_memcpy(&addrs[n].sockaddr, ctx->addrs[i].sockaddr,
+                   ctx->addrs[i].socklen);
+        addrs[n].socklen = ctx->addrs[i].socklen;
+        ngx_inet_set_port(&addrs[n].sockaddr.sockaddr, r->port);
+        n++;
+    }
 
     ngx_resolve_name_done(ctx);
     r->resolve = NULL;
 
-    if (ngx_autocert_acme_connect(r, sockaddr, len) != NGX_OK) {
+    if (n == 0) {
+        ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                      "autocert: resolve \"%V\" returned no usable address",
+                      &r->host);
         ngx_autocert_acme_finalize(r, NGX_ERROR);
+        return;
     }
+
+    /*
+     * Start at a random address (like nginx upstream does) rather than always
+     * addrs[0]: a multi-homed ACME CA whose first record points at a dead/stale
+     * PoP would otherwise fail every order on the same address. On a
+     * synchronous connect failure walk the rest once, wrapping. An address
+     * whose connect is merely in progress (NGX_AGAIN) is committed to; its
+     * later failure takes the ordinary finalize/retry path.
+     */
+    start = (ngx_uint_t) ngx_random() % n;
+
+    for (i = 0; i < n; i++) {
+        k = (start + i) % n;
+
+        rc = ngx_autocert_acme_connect(r, &addrs[k].sockaddr.sockaddr,
+                                       addrs[k].socklen);
+
+        if (rc != NGX_DECLINED) {
+            /* NGX_OK: the request now belongs to its event handlers and may
+             * already have finalized inline (r->pool destroyed), so do not
+             * touch r. NGX_ERROR: setup failed after the connect, which is
+             * not an address problem. */
+            if (rc != NGX_OK) {
+                ngx_autocert_acme_finalize(r, NGX_ERROR);
+            }
+            return;
+        }
+
+        if (n > 1) {
+            text.len = ngx_sock_ntop(&addrs[k].sockaddr.sockaddr,
+                                     addrs[k].socklen, buf,
+                                     NGX_SOCKADDR_STRLEN, 0);
+            text.data = buf;
+
+            ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                          "autocert: connect to \"%V\" address %V failed%s",
+                          &r->host, &text,
+                          i + 1 < n ? ", trying next address" : "");
+        }
+    }
+
+    if (n > 1) {
+        ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                      "autocert: connect to \"%V\" failed on all %ui "
+                      "addresses", &r->host, n);
+
+    } else {
+        ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                      "autocert: connect to \"%V\" failed", &r->host);
+    }
+
+    ngx_autocert_acme_finalize(r, NGX_ERROR);
 }
 
 
@@ -861,9 +954,10 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
     rc = ngx_event_connect_peer(peer);
 
     if (rc == NGX_ERROR || rc == NGX_BUSY || rc == NGX_DECLINED) {
-        ngx_log_error(NGX_LOG_ERR, r->log, 0,
-                      "autocert: connect to \"%V\" failed", &r->host);
-        return NGX_ERROR;
+        /* Synchronous connect failure for THIS address: no connection, no
+         * event and no inflight publication exist yet, so the caller may try
+         * another address or report the failure (it logs). */
+        return NGX_DECLINED;
     }
 
     c = peer->connection;
