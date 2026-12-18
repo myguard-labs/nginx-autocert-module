@@ -2464,6 +2464,34 @@ ngx_autocert_ari_fetch(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
+/* PQC-11c: the first name before `upto` that is eligible and due for an
+ * order now, else `upto`. A passed name judged not due keeps its due time in
+ * next_due, so only one past it is read again: O(upto) integer compares per
+ * freed slot, a store read only for a name whose time has come. */
+static ngx_uint_t
+ngx_autocert_pqc_passed_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_ca_state_t *state, ngx_uint_t upto, time_t now)
+{
+    ngx_uint_t                   j;
+    ngx_str_t                   *names = state->entry->names->elts;
+    ngx_autocert_pqc_attempt_t  *attempt;
+
+    for (j = 0; j < upto; j++) {
+        attempt = &state->pqc[j];
+        if (attempt->backoff.next_eligible > now || attempt->next_due > now) {
+            continue;
+        }
+        if (ngx_autocert_pqc_due(cycle, acf, &names[j], attempt)
+            == NGX_AUTOCERT_PQC_DUE)
+        {
+            return j;
+        }
+    }
+
+    return upto;
+}
+
+
 /* Low-priority, worker-local orders for explicit names only. A single shared
  * transport slot still serializes the whole ACME state machine. Completion
  * never uses the classical cursor or the shared runtime requests ledger. */
@@ -2473,7 +2501,7 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
     ngx_autocert_ca_state_t     *state;
     ngx_autocert_pqc_attempt_t  *attempt;
     ngx_str_t                   *names;
-    ngx_uint_t                   i, n;
+    ngx_uint_t                   i, j, n;
     time_t                       now = ngx_time();
 
     if (ngx_autocert_pqc_paused != NULL) {
@@ -2521,6 +2549,18 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
                 if (ngx_autocert_ari_enabled(state, attempt)
                     && attempt->ari_next <= now && state->ari_hold <= now)
                 {
+                    /* A name the cursor already passed may have become due
+                     * during an earlier GET: its order goes before any
+                     * further optional GET. Rewind to it; the scan then
+                     * returns here, and a name that fails its start is held
+                     * by its backoff, so this cannot loop. */
+                    j = ngx_autocert_pqc_passed_due(cycle, acf, state, i,
+                                                    now);
+                    if (j < i) {
+                        ngx_autocert_pqc_index = j;
+                        continue;
+                    }
+
                     switch (ngx_autocert_ari_fetch(cycle, acf, state,
                                                    &names[i], attempt))
                     {
