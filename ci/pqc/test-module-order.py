@@ -59,6 +59,8 @@ ARI_SHORT = {
     "ari-5xx-local",
     "ari-serial-order",
 }
+# Bad-window cases also use a SHORT leaf: after the hint is discarded the
+# local renewal 15s away must still happen.
 ARI_BAD_WINDOW = {
     "ari-bad-window-past": "window outside the certificate lifetime",
     "ari-bad-window-inverted": "empty or inverted window",
@@ -617,6 +619,9 @@ class CA(HTTPServer):
         # issued PQ leaves in order.
         self.ari_gets = []
         self.ari_done = []
+        # The directory advertises renewalInfo only once the issuing process
+        # is stopped, so a slow fixture never counts a GET from that worker.
+        self.ari_open = False
         self.ari_hold_log = None
         self.ari_hold_end = None
         self.ari_hold_t = None
@@ -728,7 +733,11 @@ class CA(HTTPServer):
                 pq_hot_stamp(self.renew_not_after),
             ]
         elif (
-            (scenario == "pq-renew" or scenario in ARI_SHORT)
+            (
+                scenario == "pq-renew"
+                or scenario in ARI_SHORT
+                or scenario in ARI_BAD_WINDOW
+            )
             and pq
             and self.renew_not_after is None
         ):
@@ -1009,7 +1018,11 @@ class Handler(BaseHTTPRequestHandler):
         }
         if ca.scenario != "absent":
             value["meta"] = {"profiles": profiles}
-        if ca.scenario in ARI_CASES and ca.scenario != "ari-absent-no-get":
+        if (
+            ca.scenario in ARI_CASES
+            and ca.scenario != "ari-absent-no-get"
+            and ca.ari_open
+        ):
             value["renewalInfo"] = ca.base + "/renewal-info"
         body = json.dumps(value).encode()
         if ca.scenario == "duplicate":
@@ -3044,6 +3057,7 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
         "first PQ order not validated",
     )
     stop_nginx(proc)
+    ca.ari_open = True
     # Phase boundary: the held GET must come from the master's worker. Like
     # every other ARI scenario this relies on the standalone process not
     # fetching before it is stopped; a stale held GET would block the
@@ -3142,6 +3156,7 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
     # The order's own sweep never revisits its name; a restarted worker binds
     # the stored snapshot first, which is when the hint is fetched.
     stop_nginx(proc)
+    ca.ari_open = True
     start = len(text())
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
@@ -3171,12 +3186,16 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
         line = next(item for item in text().splitlines() if ARI_USABLE in item)
         assert f"(status 200, {ARI_BAD_WINDOW[scenario]})" in line, line
         assert ARI_ACCEPTED not in text(), "bad window accepted"
-        time.sleep(8)
+        found = PQ_NOT_DUE.findall(text()[start:])
+        assert found, "no PQ not-due decision after the restart"
+        local_due = int(found[0])
+        # A (wrongly) accepted hint would renew 2-4s after the GET: look
+        # past that but stop before the local window.
+        time.sleep(max(0, min(8, local_due - 2 - time.time())))
+        assert time.time() < local_due - 1, ("past the local window", local_due)
         assert ca.pq_names == [NAME], ("bad window renewed early", ca.pq_names)
         assert len(ca.ari_gets) == 1, ca.ari_gets
         assert not ca.failures, ca.failures
-        print(f"PASS {scenario}: discarded ({ARI_BAD_WINDOW[scenario]})", flush=True)
-        return
 
     if scenario in {"ari-valid-renews-early", "ari-retry-min"}:
         wait_for(
@@ -3232,6 +3251,8 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
     assert found, "no PQ not-due decision after the restart"
     due = int(found[0])
     na = ca.renew_not_after
+    if scenario in ARI_BAD_WINDOW:
+        assert ARI_ACCEPTED not in text(), "bad window accepted"
     if scenario == "ari-late-window-min":
         # W = 400s plus up to W/10 of jitter; a hint cannot pick before 300s.
         assert na - 441 <= due <= na - 399, (due, na)
@@ -3257,7 +3278,7 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
     if scenario in expected:
         assert expected[scenario] in text(), text()[-1500:]
         assert ARI_ACCEPTED not in text()
-    else:
+    elif scenario not in ARI_BAD_WINDOW:
         # A valid window later than the local one is not honoured.
         assert ARI_ACCEPTED in text(), text()[-1500:]
     if scenario == "ari-serial-order":
@@ -3279,6 +3300,14 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
     )
     assert ca.created == [CLASSIC, PQ, PQ], ca.created
     assert not ca.failures, ca.failures
+    if scenario in ARI_BAD_WINDOW:
+        print(
+            f"PASS {scenario}: discarded ({ARI_BAD_WINDOW[scenario]}), "
+            f"renewed at the local window (notAfter - "
+            f"{ca.renew_not_after - arrived:.0f}s)",
+            flush=True,
+        )
+        return
     print(
         f"PASS {scenario}: renewed at the local window "
         f"(notAfter - {ca.renew_not_after - arrived:.0f}s)",

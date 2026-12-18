@@ -2278,7 +2278,7 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     ngx_cycle_t                 *cycle = ctx->cycle;
     ngx_uint_t                   status;
     const char                  *reason;
-    time_t                       now, retry, start, end;
+    time_t                       now, retry, start = 0, end = 0;
 
     now = ngx_time();
     status = rc == NGX_OK ? req->status : 0;
@@ -2421,10 +2421,13 @@ ngx_autocert_ari_fetch(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return NGX_OK;
     }
 
-    /* RFC 9773 4.1: renewalInfo "/" CertID. */
+    /* RFC 9773 4.1: renewalInfo "/" CertID; a directory URL that already
+     * ends in "/" must not produce "//". */
     req->url.data = p;
     p = ngx_cpymem(p, base->data, base->len);
-    *p++ = '/';
+    if (base->len == 0 || base->data[base->len - 1] != '/') {
+        *p++ = '/';
+    }
     p = ngx_cpymem(p, certid.data, certid.len);
     req->url.len = p - req->url.data;
 
@@ -2449,6 +2452,9 @@ ngx_autocert_ari_fetch(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_autocert_ari_starting = 0;
 
     if (rc != NGX_OK) {
+        /* The transport never called the handler: apply its CA-wide hold
+         * for a transport error here, so the rest of the sweep skips ARI. */
+        state->ari_hold = now + ngx_autocert_ari_retry(NULL, now);
         ngx_autocert_ari_pool = NULL;
         ngx_destroy_pool(pool);
         return NGX_OK;
