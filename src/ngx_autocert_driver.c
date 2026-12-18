@@ -979,6 +979,8 @@ static ngx_uint_t ngx_autocert_sched_cur;    /* backoff slot in flight */
 static ngx_uint_t ngx_autocert_sched_runtime; /* in-flight order is runtime */
 static ngx_uint_t ngx_autocert_pqc_ca;         /* next CA in PQ sweep */
 static ngx_uint_t ngx_autocert_pqc_index;      /* next name in that CA */
+static ngx_uint_t ngx_autocert_pqc_revisit;    /* 1 + first name a due order
+                                                  jumped over, 0: none */
 static time_t     ngx_autocert_sched_sweep_start;
 
 /*
@@ -1146,6 +1148,7 @@ ngx_autocert_sched_handler(ngx_event_t *ev)
     if (ngx_autocert_pqc_paused == NULL) {
         ngx_autocert_pqc_ca = 0;
         ngx_autocert_pqc_index = 0;
+        ngx_autocert_pqc_revisit = 0;
     }
     ngx_autocert_sched_sweep_start = ngx_time();
     ngx_autocert_sched_pump(cycle);
@@ -2464,21 +2467,24 @@ ngx_autocert_ari_fetch(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
-/* PQC-11c: the first name before `upto` that is eligible and due for an
- * order now, else `upto`. A passed name judged not due keeps its due time in
- * next_due, so only one past it is read again: O(upto) integer compares per
- * freed slot, a store read only for a name whose time has come. */
+/* PQC-11c: the first name of the CA, other than `skip`, that is eligible and
+ * due for an order now, else the name count. A name judged not due keeps its
+ * due time in next_due, so only one past it is read again: O(names) integer
+ * compares per freed slot, a store read only for a name never judged or one
+ * whose time has come. */
 static ngx_uint_t
-ngx_autocert_pqc_passed_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
-    ngx_autocert_ca_state_t *state, ngx_uint_t upto, time_t now)
+ngx_autocert_pqc_first_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_ca_state_t *state, ngx_uint_t skip, time_t now)
 {
-    ngx_uint_t                   j;
+    ngx_uint_t                   j, n = state->entry->names->nelts;
     ngx_str_t                   *names = state->entry->names->elts;
     ngx_autocert_pqc_attempt_t  *attempt;
 
-    for (j = 0; j < upto; j++) {
+    for (j = 0; j < n; j++) {
         attempt = &state->pqc[j];
-        if (attempt->backoff.next_eligible > now || attempt->next_due > now) {
+        if (j == skip || attempt->backoff.next_eligible > now
+            || attempt->next_due > now)
+        {
             continue;
         }
         if (ngx_autocert_pqc_due(cycle, acf, &names[j], attempt)
@@ -2488,7 +2494,7 @@ ngx_autocert_pqc_passed_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         }
     }
 
-    return upto;
+    return n;
 }
 
 
@@ -2509,7 +2515,8 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
     }
 
     for ( ; ngx_autocert_pqc_ca < ngx_autocert_ca_states_n;
-         ngx_autocert_pqc_ca++, ngx_autocert_pqc_index = 0)
+         ngx_autocert_pqc_ca++, ngx_autocert_pqc_index = 0,
+         ngx_autocert_pqc_revisit = 0)
     {
         state = &ngx_autocert_ca_states[ngx_autocert_pqc_ca];
         if (!ngx_autocert_pqc_has_names(state)
@@ -2531,7 +2538,14 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
             }
         }
 
-        while (ngx_autocert_pqc_index < n) {
+        while (ngx_autocert_pqc_index < n || ngx_autocert_pqc_revisit != 0) {
+            if (ngx_autocert_pqc_index >= n) {
+                /* End of the CA: return to the names a due order jumped
+                 * over, so their optional GETs are not left to the next
+                 * sweep. */
+                ngx_autocert_pqc_index = ngx_autocert_pqc_revisit - 1;
+                ngx_autocert_pqc_revisit = 0;
+            }
             i = ngx_autocert_pqc_index++;
             attempt = &state->pqc[i];
             if (attempt->backoff.next_eligible > now) {
@@ -2549,14 +2563,19 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
                 if (ngx_autocert_ari_enabled(state, attempt)
                     && attempt->ari_next <= now && state->ari_hold <= now)
                 {
-                    /* A name the cursor already passed may have become due
-                     * during an earlier GET: its order goes before any
-                     * further optional GET. Rewind to it; the scan then
-                     * returns here, and a name that fails its start is held
-                     * by its backoff, so this cannot loop. */
-                    j = ngx_autocert_pqc_passed_due(cycle, acf, state, i,
-                                                    now);
-                    if (j < i) {
+                    /* Any name of the CA may be due: one the cursor passed
+                     * became due during an earlier GET, one ahead of it
+                     * reached its time while the slot was busy. A due order
+                     * goes before any further optional GET. Move the cursor
+                     * to it (the order's completion reads the name from the
+                     * cursor), and after a jump forward come back to this
+                     * name once the CA is done. A name that fails its start
+                     * is held by its backoff, so this cannot loop. */
+                    j = ngx_autocert_pqc_first_due(cycle, acf, state, i, now);
+                    if (j < n) {
+                        if (j > i && ngx_autocert_pqc_revisit == 0) {
+                            ngx_autocert_pqc_revisit = i + 1;
+                        }
                         ngx_autocert_pqc_index = j;
                         continue;
                     }

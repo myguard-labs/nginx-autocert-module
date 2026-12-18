@@ -64,6 +64,7 @@ ARI_SHORT = {
     "ari-5xx-local",
     "ari-serial-order",
     "ari-chain-due-first",
+    "ari-fresh-ahead-due",
 }
 # Bad-window cases also use a SHORT leaf: after the hint is discarded the
 # local renewal ARI_LEAD seconds away must still happen.
@@ -748,6 +749,9 @@ class CA(HTTPServer):
             )
             and pq
             and self.renew_not_after is None
+            # ari-fresh-ahead-due: NAME is the last name, so only its leaf
+            # is short and nothing but its own order is issued after it.
+            and (scenario != "ari-fresh-ahead-due" or name == NAME)
         ):
             # PQC-11a: a 600s lifetime. Its renewal time is the 300s margin
             # before notAfter: 15s from now (pq-renew), ARI_LEAD for PQC-11c.
@@ -1067,12 +1071,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, {}, nonce_header=False)
             ca.ari_done.append(time.time())
             return
-        if mode == "ari-chain-due-first":
-            # The second name's GET is held past the first name's local
-            # renewal time (NAME's leaf, notAfter - 300), so it becomes due
-            # while the scan is on a later name. Every GET answers 404: no
+        if mode in {"ari-chain-due-first", "ari-fresh-ahead-due"}:
+            # One GET is held past NAME's local renewal time (its leaf's
+            # notAfter - 300), so NAME becomes due while the scan is on
+            # another name: the second name's GET in the chain case, the
+            # first name's in the fresh-ahead case. Every GET answers 404: no
             # hint, so only the scan order decides what runs next.
-            second = "/renewal-info/" + ari_cert_id(ca.pq_leaves[1])
+            held = 1 if mode == "ari-chain-due-first" else 0
+            second = "/renewal-info/" + ari_cert_id(ca.pq_leaves[held])
             if self.path == second:
                 while time.time() < ca.renew_not_after - 300 + 3:
                     time.sleep(0.1)
@@ -1108,7 +1114,7 @@ class Handler(BaseHTTPRequestHandler):
             body = {"suggestedWindow": {"start": "tomorrow", "end": "never"}}
         if mode == "ari-oversize-local":
             body["explanationURL"] = "https://ari.example.test/" + "a" * 5000
-        if mode in {"ari-404-local", "ari-chain-due-first"}:
+        if mode in {"ari-404-local", "ari-chain-due-first", "ari-fresh-ahead-due"}:
             self.reply(
                 404,
                 {"type": "urn:ietf:params:acme:error:malformed"},
@@ -3288,6 +3294,84 @@ def check_ari_chain(path, ca, nginx_args, proc, cleanup):
     )
 
 
+def check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: a due name AHEAD of the cursor is ordered before the scan
+    starts an optional GET for a fresh name in front of it, and the names
+    the order jumped over still get their GET afterwards."""
+    log = path / "error.log"
+
+    def text():
+        return log.read_text()
+
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 3,
+        proc,
+        ca,
+        log,
+        "first PQ orders not validated",
+        timeout=60,
+    )
+    assert ca.pq_names == [OTHER, THIRD, NAME], ca.pq_names
+    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
+    assert len(ids) == 3 and len(set(ids)) == 3, ids
+    stop_nginx(proc)
+    ca.ari_open = True
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    ari_restart_in_time(ca)
+    local_due = ca.renew_not_after - 300
+
+    # OTHER: GET held past NAME's local time (NAME is the last, short-leaf
+    # name). The scan then holds a freed slot, a fresh fetch-eligible THIRD
+    # and, after it, a due NAME.
+    wait_for(
+        lambda: len(ca.renew_arrivals) >= 4,
+        proc,
+        ca,
+        log,
+        "due name was not renewed",
+        timeout=max(local_due - int(time.time()), 0) + 40,
+    )
+    assert ca.ari_hold_end is not None and ca.ari_hold_end >= local_due, (
+        ca.ari_hold_end,
+        local_due,
+    )
+    assert ca.pq_names[3] == NAME, ca.pq_names
+    renewed = ca.renew_arrivals[3][0]
+    before = [get for get, when in ca.ari_gets if when <= renewed]
+    assert before == [ids[0]], (
+        "an optional GET started before the due renewal",
+        before,
+        ca.ari_gets,
+    )
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 4,
+        proc,
+        ca,
+        log,
+        "due renewal not validated",
+    )
+    # The name the order jumped over still gets its GET in this sweep.
+    wait_for(
+        lambda: len(ca.ari_gets) >= 2,
+        proc,
+        ca,
+        log,
+        "second renewalInfo GET",
+        timeout=40,
+    )
+    assert [get for get, _ in ca.ari_gets] == ids[:2], (ca.ari_gets, ids)
+    assert ca.ari_gets[1][1] >= renewed, (ca.ari_gets, renewed)
+    time.sleep(3)
+    assert len(ca.ari_gets) == 2 and len(ca.pq_names) == 4, (ca.ari_gets, ca.pq_names)
+    assert not ca.failures, ca.failures
+    print(
+        "PASS ari-fresh-ahead-due: due name ahead of the cursor ordered "
+        "before the next GET",
+        flush=True,
+    )
+
+
 def check_ari(path, ca, nginx_args, proc, cleanup):
     """PQC-11c: the RFC 9773 renewal hint moves PQ renewal earlier, never later."""
     if ca.scenario == "ari-teardown-inflight":
@@ -3295,6 +3379,9 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
         return
     if ca.scenario == "ari-chain-due-first":
         check_ari_chain(path, ca, nginx_args, proc, cleanup)
+        return
+    if ca.scenario == "ari-fresh-ahead-due":
+        check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup)
         return
     scenario = ca.scenario
     log = path / "error.log"
@@ -7688,6 +7775,8 @@ def run_case(nginx, root, cert, key, scenario):
             if scenario in {"crossed-hold", "mixed-policy", "ari-retry-min"}
             else (NAME, OTHER, THIRD)
             if scenario == "ari-chain-due-first"
+            else (OTHER, THIRD, NAME)
+            if scenario == "ari-fresh-ahead-due"
             else (NAME,)
         )
         ca = cleanup.enter_context(running_ca(path, scenario, cert, key, names))
