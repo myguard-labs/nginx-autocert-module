@@ -63,6 +63,16 @@ void ngx_autocert_serve_reload(void);
 ngx_int_t ngx_autocert_pq_snapshot_validity(ngx_str_t *root,
     ngx_str_t *store, time_t *not_before, time_t *not_after, ngx_log_t *log);
 
+/*
+ * PQC-11c: RFC 9773 CertID of the same snapshot's leaf (pool-allocated) and
+ * the validity it was read from. NGX_OK; NGX_DECLINED: no CertID can be named
+ * (malformed snapshot, no AKI keyIdentifier); NGX_ERROR: transient, including
+ * an open or stat-policy failure of a snapshot that is being replaced.
+ */
+ngx_int_t ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
+    ngx_pool_t *pool, ngx_str_t *certid, time_t *not_before,
+    time_t *not_after, ngx_log_t *log);
+
 
 /*
  * Transactional lifecycle for the delegated cert_cb slot. HTTP

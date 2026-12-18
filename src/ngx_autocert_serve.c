@@ -16,6 +16,7 @@
 /* per-worker per-second handshake cert-load cap */
 #include "ngx_autocert_loadcap.h"
 #include "ngx_autocert_pqdue.h"
+#include "ngx_autocert_ari.h"
 #include "ngx_autocert_order.h"     /* NGX_AUTOCERT_ORDER_ALT_MAX */
 
 #include <ngx_http_ssl_module.h>
@@ -3203,6 +3204,179 @@ invalid:
                   "autocert: PQ standalone snapshot for \"%V\" is not usable "
                   "for renewal (%s); ordering", store, reason);
     return NGX_DECLINED;
+}
+
+
+/*
+ * PQC-11c: the RFC 9773 CertID of the stored standalone snapshot's leaf, with
+ * the validity it was read from so the caller binds a renewal hint to this
+ * exact snapshot. Same open, file policy, strict header parser and identifier
+ * check as ngx_autocert_pq_snapshot_validity(); reads the header and the
+ * chain only. Malformed counts can still place key bytes in the copy, so the
+ * header buffer and the copy are cleansed on every path. NGX_OK
+ * fills *certid (from pool) and both times; NGX_DECLINED when the snapshot
+ * cannot name a CertID (unsafe store key, malformed header, identifier or
+ * validity, no leaf, no AKI keyIdentifier, serial or key identifier out of
+ * range); NGX_ERROR for a transient failure, including a snapshot that
+ * cannot be opened or fails the stat policy: the caller read it moments ago,
+ * so it is being replaced and the next sweep judges the new file.
+ */
+ngx_int_t
+ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
+    ngx_pool_t *pool, ngx_str_t *certid, time_t *not_before,
+    time_t *not_after, ngx_log_t *log)
+{
+    int                         fd, der_len;
+    BIO                        *bio = NULL;
+    X509                       *leaf = NULL;
+    size_t                      want, need, off, slen;
+    ssize_t                     n;
+    u_char                     *data, *der = NULL, *p;
+    ngx_int_t                   rc;
+    const char                 *reason;
+    ngx_autocert_stat_t         st;
+    const ASN1_INTEGER         *serial;
+    ngx_autocert_pq_header_t    h;
+    const ASN1_OCTET_STRING    *keyid;
+    u_char                      path[NGX_MAX_PATH];
+    u_char                      buf[NGX_AUTOCERT_PQ_HEADER_MAX];
+
+    if (ngx_autocert_cache_pq_path(path, root, store, 0, log) != NGX_OK) {
+        return NGX_DECLINED;
+    }
+
+    fd = ngx_autocert_open_file_path((const char *) path,
+                                     O_RDONLY | O_NONBLOCK);
+    if (fd == -1) {
+        return NGX_ERROR;
+    }
+
+    if (ngx_autocert_fstat(fd, &st) == -1 || st.st_nlink == 0
+        || ngx_autocert_pq_stat_check(&st) != NULL)
+    {
+        ngx_autocert_close(fd);
+        return NGX_ERROR;
+    }
+
+    want = ngx_min((size_t) st.st_size, sizeof(buf));
+    n = ngx_autocert_read(fd, buf, want);
+
+    ngx_memzero(&h, sizeof(ngx_autocert_pq_header_t));
+    rc = n == (ssize_t) want ? NGX_OK : NGX_ERROR;
+    reason = NULL;
+
+    if (rc == NGX_OK) {
+        reason = ngx_autocert_pq_parse_header(buf, (size_t) st.st_size,
+                                              &ngx_autocert_pq_variants[0],
+                                              &h);
+    }
+    if (rc == NGX_OK && reason == NULL) {
+        reason = ngx_autocert_pq_identifier(&h.identifier, store);
+    }
+    if (rc == NGX_OK && reason == NULL
+        && (ngx_autocert_pq_time_parse(h.not_before.data, h.not_before.len,
+                                       not_before) != NGX_OK
+            || ngx_autocert_pq_time_parse(h.not_after.data, h.not_after.len,
+                                          not_after) != NGX_OK))
+    {
+        reason = "malformed validity";
+    }
+
+    data = NULL;
+    need = h.header_len + h.chain_bytes;
+
+    if (rc == NGX_OK && reason == NULL) {
+        /* Header and chain only: a short header leaves key bytes in buf,
+         * which are cleansed below and never copied. */
+        data = ngx_pnalloc(pool, need);
+        if (data == NULL) {
+            rc = NGX_ERROR;
+
+        } else {
+            off = ngx_min(want, need);
+            ngx_memcpy(data, buf, off);
+            if (need > off
+                && ngx_autocert_read(fd, data + off, need - off)
+                   != (ssize_t) (need - off))
+            {
+                rc = NGX_ERROR;
+            }
+        }
+    }
+
+    ngx_explicit_memzero(buf, sizeof(buf));
+    ngx_autocert_close(fd);
+
+    if (rc != NGX_OK) {
+        if (data != NULL) {
+            /* Malformed counts can place key bytes in the copy. */
+            ngx_explicit_memzero(data, need);
+        }
+        return NGX_ERROR;               /* short read or out of memory */
+    }
+    if (reason != NULL) {
+        ngx_log_debug2(NGX_LOG_DEBUG_CORE, log, 0,
+                       "autocert: no ARI CertID for \"%V\": %s", store,
+                       reason);
+        return NGX_DECLINED;
+    }
+
+    rc = NGX_ERROR;
+
+    bio = BIO_new_mem_buf(data + h.header_len, (int) h.chain_bytes);
+    if (bio == NULL) {
+        goto done;
+    }
+
+    ERR_clear_error();
+    leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
+                             NULL);
+    if (leaf == NULL) {
+        rc = ngx_http_autocert_openssl_error_transient(0) ? NGX_ERROR
+                                                          : NGX_DECLINED;
+        goto done;
+    }
+
+    rc = NGX_DECLINED;
+
+    keyid = X509_get0_authority_key_id(leaf);
+    serial = X509_get0_serialNumber(leaf);
+    if (keyid == NULL || serial == NULL) {
+        goto done;
+    }
+
+    /* The serial's DER content octets: strip the INTEGER tag and the
+     * short-form length (at most 21 content octets). */
+    der_len = i2d_ASN1_INTEGER(serial, &der);
+    if (der_len < 3 || der[0] != 0x02 || der[1] != (u_char) (der_len - 2)) {
+        rc = der_len <= 0 ? NGX_ERROR : NGX_DECLINED;
+        goto done;
+    }
+    p = der + 2;
+    slen = (size_t) der_len - 2;
+
+    certid->data = ngx_pnalloc(pool, NGX_AUTOCERT_ARI_CERTID_MAX);
+    if (certid->data == NULL) {
+        rc = NGX_ERROR;
+        goto done;
+    }
+
+    certid->len = ngx_autocert_ari_certid(certid->data,
+                                          NGX_AUTOCERT_ARI_CERTID_MAX,
+                                          ASN1_STRING_get0_data(keyid),
+                                          (size_t) ASN1_STRING_length(keyid),
+                                          p, slen);
+    rc = certid->len != 0 ? NGX_OK : NGX_DECLINED;
+
+done:
+
+    OPENSSL_free(der);
+    X509_free(leaf);
+    BIO_free(bio);
+    ngx_explicit_memzero(data, need);
+    ERR_clear_error();
+
+    return rc;
 }
 
 

@@ -81,6 +81,7 @@ struct ngx_autocert_account_s {
     ngx_str_t                        new_nonce_url;
     ngx_str_t                        new_account_url;
     ngx_str_t                        key_change_url;
+    ngx_str_t                        renewal_info_url; /* RFC 9773, "" */
     ngx_str_t                        nonce;          /* current Replay-Nonce */
     ngx_pool_t                      *nonce_pool;      /* holds nonce; reset on
                                                        * each refresh (M6a) so

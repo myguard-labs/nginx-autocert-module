@@ -269,6 +269,16 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 	"$NGX/objs/src/core/ngx_string.o" -o test_pqdue $SANITIZE_LIBS
 ./test_pqdue
 
+# PQC-11c: RFC 9773 ARI CertID encoder, RFC 3339 parser, suggestedWindow
+# validator and Retry-After clamp (ngx_autocert_ari.h). Header-only; needs the
+# JSON TU, pool/string/time objects and ngx_parse_time.o (HTTP-date).
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -o test_ari \
+	"$WORKSPACE/ci/tests/unit/test_ari.c" \
+	"$WORKSPACE/src/ngx_autocert_json.c" \
+	$BASE_OBJS "$NGX/objs/src/core/ngx_parse_time.o" $SANITIZE_LIBS
+./test_ari
+
 # A6 runtime-marker open semantics. Pure syscall-contract test (no nginx
 # objects): plants a FIFO / symlink at <store>/<seg>/.autocert-runtime and
 # asserts the driver's open flags refuse them WITHOUT blocking. A FIFO
