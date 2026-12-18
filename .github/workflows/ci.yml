@@ -1,4 +1,4 @@
-# sync-sha: e430b650be5ea5c73b91ac8c66aec89bea9e7f952fb8e5e2dc0a3bc31f3f1934
+# sync-sha: a19ce6b78b1f7b9e486187a28d8bf7b5a070d69b1d58c8854c75ee94fa7ffb5f
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
@@ -99,7 +99,7 @@ jobs:
   pqc-fixture:
     name: Experimental PQC fixture
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

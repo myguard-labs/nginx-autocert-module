@@ -2,12 +2,14 @@
 
 import argparse
 import base64
+import contextlib
 import datetime
 import hashlib
 import itertools
 import json
 import os
 import re
+import select
 import signal
 import socket
 import ssl
@@ -23,6 +25,7 @@ from pathlib import Path
 
 NAME = "order.example.test"
 OTHER = "other.example.test"
+THIRD = "third.example.test"
 PQ = "test-mldsa65"
 DESCRIPTION = "data:text/plain,Fixture%20ML-DSA-65"
 CLASSIC = "test-classic"
@@ -49,6 +52,42 @@ STORE_CASES = {
 # PQC-11b: only the first PQ order of this case returns an alternate.
 ALT_CRASH = "pq-store-noreplace-alt-crash"
 PQ_VALIDATED = "ML-DSA-65 order validated"
+# PQC-11c: RFC 9773 renewal hints. SHORT leaves live 600s with the 11a local
+# renewal ARI_LEAD seconds away (slack for the restart; at most 20s so a
+# GET held past that time stays inside the 30s transport timeout); LONG
+# leaves keep the default two-day lifetime.
+ARI_LEAD = 20
+ARI_SHORT = {
+    "ari-late-window-min",
+    "ari-404-local",
+    "ari-429-hold",
+    "ari-5xx-local",
+    "ari-serial-order",
+    "ari-chain-due-first",
+    "ari-fresh-ahead-due",
+}
+# Bad-window cases also use a SHORT leaf: after the hint is discarded the
+# local renewal ARI_LEAD seconds away must still happen.
+ARI_BAD_WINDOW = {
+    "ari-bad-window-past": "window outside the certificate lifetime",
+    "ari-bad-window-inverted": "empty or inverted window",
+    "ari-bad-window-garbage": "malformed window timestamp",
+    "ari-oversize-local": "oversized body",
+}
+ARI_NO_GET = {"ari-absent-no-get", "ari-no-aki-no-get"}
+# ari-retry-min: a second name whose PQ orders always fail keeps the sweep
+# running after the first name's hinted renewal, on its doubling backoff.
+ARI_CASES = (
+    ARI_SHORT
+    | set(ARI_BAD_WINDOW)
+    | ARI_NO_GET
+    | {
+        "ari-valid-renews-early",
+        "ari-retry-min",
+        "ari-teardown-inflight",
+        "ari-classical-due",
+    }
+)
 BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
 BAD_PROFILE = {"type": "urn:ietf:params:acme:error:invalidProfile"}
 ORDER_NOT_READY = {"type": "urn:ietf:params:acme:error:orderNotReady"}
@@ -588,6 +627,29 @@ class CA(HTTPServer):
         self.renew_arrivals = []
         self.pq_times = []
         self.renew_not_after = None
+        # PQC-11c: renewalInfo GETs as (path, wall time); completion times;
+        # issued PQ leaves in order.
+        self.ari_gets = []
+        self.ari_done = []
+        # The directory advertises renewalInfo only once the issuing process
+        # is stopped, so a slow fixture never counts a GET from that worker.
+        self.ari_open = False
+        self.ari_hold_log = None
+        self.ari_hold_end = None
+        self.ari_hold_t = None
+        # ari-teardown-inflight holds the renewalInfo GET until released.
+        self.ari_release = threading.Event()
+        # Wall time at which the client closed the held GET connection, and
+        # the request (1-based GET ordinal) each close belongs to. ari_alive
+        # maps a held request to the wall time of its last poll that still
+        # found the connection open.
+        self.ari_closed = []
+        self.ari_closed_req = []
+        self.ari_alive = {}
+        # ari-classical-due: (name, wall time) of each classical newOrder.
+        self.classic_orders = []
+        self.pq_other = []
+        self.pq_leaves = []
         self.failures = []
         self.orders = {}
         # Set while check_pq_handover needs order 4's alternate-1 held at
@@ -679,18 +741,55 @@ class CA(HTTPServer):
             return leaf
         issuer, issuer_key = self.cert, self.key
         validity = ["-days", 1 if scenario == "pq-alt-store-x509" else 2]
-        if scenario == "pq-renew" and pq and self.renew_not_after is None:
-            # PQC-11a: a 600s lifetime, 285s used. Its renewal time is the
-            # 300s margin before notAfter, 15s from now.
+        if scenario == "ari-late-window-min" and pq and self.renew_not_after is None:
+            # PQC-11c: L = 1200s: W = 400s beats the 300s margin, so the
+            # local renewal (notAfter - 400 - jitter) precedes the latest
+            # time a hint may pick (notAfter - 300).
             now = int(time.time())
-            self.renew_not_after = now + 315
+            self.renew_not_after = now + 435 + ARI_LEAD
             validity = [
                 "-not_before",
-                pq_hot_stamp(now - 285),
+                pq_hot_stamp(now - 765 + ARI_LEAD),
                 "-not_after",
                 pq_hot_stamp(self.renew_not_after),
             ]
+        elif (
+            (
+                scenario == "pq-renew"
+                or scenario in ARI_SHORT
+                or scenario in ARI_BAD_WINDOW
+            )
+            and pq
+            and self.renew_not_after is None
+            # ari-fresh-ahead-due: NAME is the last name, so only its leaf
+            # is short and nothing but its own order is issued after it.
+            and (scenario != "ari-fresh-ahead-due" or name == NAME)
+        ):
+            # PQC-11a: a 600s lifetime. Its renewal time is the 300s margin
+            # before notAfter: 15s from now (pq-renew), ARI_LEAD for PQC-11c.
+            lead = 15 if scenario == "pq-renew" else ARI_LEAD
+            now = int(time.time())
+            self.renew_not_after = now + 300 + lead
+            validity = [
+                "-not_before",
+                pq_hot_stamp(now - 300 + lead),
+                "-not_after",
+                pq_hot_stamp(self.renew_not_after),
+            ]
+        if self.scenario == "ari-classical-due" and not pq:
+            # (`scenario` is None for a classical order.) Per-name classical
+            # lifetimes: with the restart's renew_before
+            # (see check_ari_classical) only THIRD ever falls due. A THIRD
+            # reissue gets a long lifetime so it is fresh again.
+            reissued = sum(1 for ordered, _ in self.classic_orders if ordered == name)
+            validity = ["-days", 5 if reissued > 1 else 3 if name == OTHER else 2]
         extensions = ["-copy_extensions", "copy"]
+        if scenario in ARI_CASES:
+            # RFC 9773 CertID needs the AKI keyIdentifier: request it, or
+            # (no-aki scenario) explicitly suppress it, never rely on defaults.
+            aki = "none" if scenario == "ari-no-aki-no-get" else "keyid"
+            (self.path / "aki.ext").write_text(f"authorityKeyIdentifier={aki}\n")
+            extensions += ["-extfile", self.path / "aki.ext"]
         if scenario == "pq-key-mismatch":
             # A well-formed ML-DSA-65 request for the same name, another key.
             openssl(
@@ -845,6 +944,8 @@ class CA(HTTPServer):
             assert der.count(ECDSA_SHA256_OID) == 2, der.hex()
             leaf = der_pem(der.replace(ECDSA_SHA256_OID, MTC_PROOF_OID))
         chain = leaf + issuer.read_bytes()
+        if pq and scenario in ARI_CASES:
+            self.pq_leaves.append(leaf)
         if scenario in {"pq-store-chain-expiry", "pq-store-chain-notyet"} and pq:
             chain += self.cert.read_bytes()
         return chain
@@ -921,6 +1022,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.reply(204, b"", fresh=True)
             return
+        if self.path.startswith("/renewal-info/"):
+            self.renewal_info()
+            return
         assert self.path == "/directory", self.path
         profiles = {PQ: DESCRIPTION}
         if ca.scenario == "valid-uri":
@@ -946,6 +1050,12 @@ class Handler(BaseHTTPRequestHandler):
         }
         if ca.scenario != "absent":
             value["meta"] = {"profiles": profiles}
+        if (
+            ca.scenario in ARI_CASES
+            and ca.scenario != "ari-absent-no-get"
+            and ca.ari_open
+        ):
+            value["renewalInfo"] = ca.base + "/renewal-info"
         body = json.dumps(value).encode()
         if ca.scenario == "duplicate":
             body = body.replace(
@@ -955,6 +1065,103 @@ class Handler(BaseHTTPRequestHandler):
         if ca.scenario == "oversized":
             body = body.replace(DESCRIPTION.encode(), b"data:," + b"a" * 2048)
         self.reply(200, body)
+
+    def renewal_info(self):
+        """PQC-11c: the RFC 9773 renewalInfo GET, one mode per scenario."""
+        ca = self.server
+        ca.ari_gets.append((self.path, time.time()))
+        request = len(ca.ari_gets)
+        now = int(time.time())
+        mode = ca.scenario
+        if mode == "ari-teardown-inflight":
+            # Hold the GET open with no response: the worker is reloaded and
+            # quit while its renewalInfo request is in flight.
+            # Poll for the client closing its end, so the test can tell a
+            # live held GET from one the server merely never answered.
+            # Watch until the test releases the CA; the cap only bounds a
+            # failed run and exceeds check_ari_teardown's waits (~51s).
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline and not ca.ari_release.is_set():
+                if ari_client_closed(self.connection):
+                    ca.ari_closed_req.append(request)
+                    ca.ari_closed.append(time.time())
+                    break
+                ca.ari_alive[request] = time.time()
+                time.sleep(0.05)
+            # the torn-down worker closed the connection
+            with contextlib.suppress(OSError):
+                self.reply(200, {}, nonce_header=False)
+            ca.ari_done.append(time.time())
+            return
+        if mode in {"ari-chain-due-first", "ari-fresh-ahead-due"}:
+            # One GET is held past NAME's local renewal time (its leaf's
+            # notAfter - 300), so NAME becomes due while the scan is on
+            # another name: the second name's GET in the chain case, the
+            # first name's in the fresh-ahead case. Every GET answers 404: no
+            # hint, so only the scan order decides what runs next.
+            held = 1 if mode == "ari-chain-due-first" else 0
+            second = "/renewal-info/" + ari_cert_id(ca.pq_leaves[held])
+            if self.path == second:
+                while time.time() < ca.renew_not_after - 300 + 3:
+                    time.sleep(0.1)
+                ca.ari_hold_end = time.time()
+        if mode == "ari-classical-due" and self.path == (
+            "/renewal-info/" + ari_cert_id(ca.pq_leaves[0])
+        ):
+            # Hold the first name's GET (the one transport slot) until the
+            # test has made a classical certificate due; the cap stays under
+            # the 30s transport timeout.
+            ca.ari_release.wait(timeout=25)
+            ca.ari_hold_end = time.time()
+        window = (now + 2, now + 4)
+        if mode == "ari-bad-window-past":
+            window = (now + 2, now + 3 * PQ_RENEW_DAY)
+        elif mode == "ari-bad-window-inverted":
+            window = (now + 4, now + 2)
+        elif mode in {"ari-late-window-min", "ari-serial-order"}:
+            # Valid, inside the lifetime, but after the local renewal time.
+            window = (ca.renew_not_after - 200, ca.renew_not_after - 100)
+            if mode == "ari-late-window-min":
+                window = (ca.renew_not_after - 320, ca.renew_not_after - 300)
+            if mode == "ari-serial-order":
+                # Hold the transport slot past the local renewal time T the
+                # worker logged, so a scheduler tick sees the due name while
+                # this GET is open.
+                found = PQ_NOT_DUE.findall((ca.path / "error.log").read_text())
+                assert found, "no PQ not-due decision before the GET"
+                ca.ari_hold_t = int(found[-1])
+                while time.time() < ca.ari_hold_t + 6:
+                    time.sleep(0.1)
+                ca.ari_hold_log = (ca.path / "error.log").read_text()
+                ca.ari_hold_end = time.time()
+        body = {
+            "suggestedWindow": {
+                "start": pq_renew_stamp(window[0]),
+                "end": pq_renew_stamp(window[1]),
+            }
+        }
+        if mode == "ari-bad-window-garbage":
+            body = {"suggestedWindow": {"start": "tomorrow", "end": "never"}}
+        if mode == "ari-oversize-local":
+            body["explanationURL"] = "https://ari.example.test/" + "a" * 5000
+        if mode in {
+            "ari-404-local",
+            "ari-chain-due-first",
+            "ari-fresh-ahead-due",
+            "ari-classical-due",
+        }:
+            self.reply(
+                404,
+                {"type": "urn:ietf:params:acme:error:malformed"},
+                nonce_header=False,
+            )
+        elif mode == "ari-429-hold":
+            self.reply(429, {}, retry_after=1, nonce_header=False)
+        elif mode == "ari-5xx-local":
+            self.reply(503, {}, retry_after=2, nonce_header=False)
+        else:
+            self.reply(200, body, nonce_header=False)
+        ca.ari_done.append(time.time())
 
     def signed(self):
         ca = self.server
@@ -989,7 +1196,7 @@ class Handler(BaseHTTPRequestHandler):
                 + point
             )
             if ca.pub.exists():
-                assert ca.scenario in {*STORE_CASES, "pq-renew"}, (
+                assert ca.scenario in {*STORE_CASES, "pq-renew", *ARI_CASES}, (
                     "one account per directory"
                 )
                 assert ca.pub.read_bytes() == pub, "restart changed account key"
@@ -1040,6 +1247,10 @@ class Handler(BaseHTTPRequestHandler):
                     # Retryable refusal that creates no order and consumes
                     # no index or attempt count (pq_store_due guard).
                     ca.pq_refused += 1
+                    self.reply(500, {})
+                    return
+                if ca.scenario == "ari-retry-min" and name == OTHER:
+                    ca.pq_other.append(time.time())
                     self.reply(500, {})
                     return
                 ca.pq_posts.append((payload, nonce))
@@ -1107,6 +1318,11 @@ class Handler(BaseHTTPRequestHandler):
                     if attempt == 3:
                         self.reply(500, {})
                         return
+                if ca.scenario in ARI_CASES:
+                    ca.renew_arrivals.append((time.time(), None))
+                    assert ca.downloads.count(PQ) == ca.created.count(PQ), (
+                        "PQ renewal overlapped a live PQ order"
+                    )
                 if ca.scenario == "preallocation-hold":
                     ca.pq_started = time.monotonic()
                 if ca.scenario == "retry-after-max":
@@ -1122,6 +1338,7 @@ class Handler(BaseHTTPRequestHandler):
             elif ca.scenario != "baseline":
                 expected["profile"] = CLASSIC
                 ca.classic_attempts += 1
+                ca.classic_orders.append((name, time.time()))
                 if (
                     ca.scenario
                     in {
@@ -2860,6 +3077,726 @@ def check_pq_renew(path, ca, nginx_args, proc, cleanup):
     )
 
 
+def ari_cert_id(leaf):
+    """RFC 9773 4.1: base64url(AKI keyIdentifier) "." base64url(serial)."""
+    text, _ = openssl(
+        "x509", "-noout", "-serial", "-ext", "authorityKeyIdentifier", data=leaf
+    )
+    text = text.decode()
+    keyid = re.search(r"^\s+((?:[0-9A-F]{2}:)+[0-9A-F]{2})\s*$", text, re.MULTILINE)
+    serial = re.search(r"^serial=([0-9A-F]+)$", text, re.MULTILINE)
+    assert keyid and serial, text
+    raw = bytes.fromhex(serial.group(1))
+    if raw[0] & 0x80:
+        raw = b"\0" + raw
+    return b64url(bytes.fromhex(keyid.group(1).replace(":", ""))) + "." + b64url(raw)
+
+
+ARI_USABLE = "no usable renewal hint"
+# Only the accepted-hint notice has this tail; the "for another certificate;
+# dropped" notice does not.
+ARI_ACCEPTED = '": window '
+# PQC-11c debug line at each snapshot (re)bind; RETRY_MIN mirrors
+# NGX_AUTOCERT_ARI_RETRY_MIN (src/ngx_autocert_ari.h).
+ARI_NEXT = re.compile(
+    rf'ML-DSA-65 name "{re.escape(NAME)}" renewalInfo not before (\d+)'
+)
+ARI_RETRY_MIN = 3600
+
+
+def ari_client_closed(sock):
+    """True only on a real peer close (EOF); the GET sent no body.
+
+    Readability alone is not a close: a TLS socket can be readable for a
+    non-application record, so a TLS socket is read non-blocking and only
+    EOF or a closed descriptor counts. Plain sockets use a MSG_PEEK EOF check.
+    """
+    try:
+        ready, _, _ = select.select([sock], [], [], 0)
+        if not ready:
+            return False
+        if not isinstance(sock, ssl.SSLSocket):
+            return sock.recv(1, socket.MSG_PEEK) == b""
+        timeout = sock.gettimeout()
+        sock.settimeout(0.0)
+        try:
+            return sock.recv(1) == b""
+        finally:
+            sock.settimeout(timeout)
+    except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+        return False
+    except (
+        ssl.SSLZeroReturnError,
+        ssl.SSLEOFError,
+        ConnectionError,
+        OSError,
+        ValueError,
+    ):
+        return True
+
+
+ARI_TEARDOWN_BAD = (
+    "exited on signal",
+    "double free",
+    "free():",
+    "abort",
+    "Segmentation",
+    "corrupted",
+    "[alert]",
+)
+
+
+def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: reload and shutdown with a renewalInfo GET in flight tear down clean."""
+    log = path / "error.log"
+    cleanup.callback(ca.ari_release.set)
+    wait_for(
+        lambda: log.read_text().count(PQ_VALIDATED) == 1,
+        proc,
+        ca,
+        log,
+        "first PQ order not validated",
+    )
+    stop_nginx(proc)
+    ca.ari_open = True
+    # Phase boundary: the held GET must come from the master's worker. Like
+    # every other ARI scenario this relies on the standalone process not
+    # fetching before it is stopped; a stale held GET would block the
+    # single-threaded CA and fake an in-flight teardown.
+    time.sleep(0.5)
+    assert not ca.ari_gets, ("standalone process fetched renewalInfo", ca.ari_gets)
+    # A graceful reload needs a master and a fresh worker process.
+    config = (path / "nginx.conf").read_text()
+    assert config.count("master_process off;") == 1
+    conf = path / "master.conf"
+    conf.write_text(
+        config.replace(
+            "master_process off;",
+            "master_process on;\nuser root;",
+        ).replace(str(path / "nginx.pid"), str(path / "master.pid")),
+        encoding="ascii",
+    )
+    master = subprocess.Popen(
+        [*nginx_args[:3], "-c", str(conf), "-e", str(log)], stdout=subprocess.DEVNULL
+    )
+    cleanup.callback(stop_nginx, master)
+    wait_for(lambda: ca.ari_gets, master, ca, log, "no renewalInfo GET", timeout=40)
+    # The held request: the CA serves one connection at a time, so no other
+    # GET is read while this one is open.
+    held = len(ca.ari_gets)
+    assert held == 1, ca.ari_gets
+    assert not ca.ari_done, "the GET was answered; nothing in flight"
+    time.sleep(0.5)
+    assert not ca.ari_closed, "the worker closed the GET before the reload"
+    mark = len(log.read_bytes())
+
+    def since():
+        return log.read_bytes()[mark:].decode("utf-8", "replace")
+
+    master.send_signal(signal.SIGHUP)
+    wait_for(
+        lambda: "start worker process" in since(),
+        master,
+        ca,
+        log,
+        "reload did not start a new worker",
+        timeout=20,
+    )
+    # The held GET keeps the draining worker alive: a graceful exit would
+    # wait out the 30s request timeout, so end it with a fast shutdown. The
+    # old and the reloaded worker both exit through exit_process while their
+    # renewalInfo request is still in flight.
+    wait_for(
+        lambda: "worker process is shutting down" in since(),
+        master,
+        ca,
+        log,
+        "old worker was not draining",
+        timeout=20,
+    )
+    assert not ca.ari_done, "the GET was answered; nothing in flight"
+    # An empty ari_closed only means the CA has not polled EOF yet. Show the
+    # held request open right now: wait for a CA poll that began after this
+    # probe and still found the connection up.
+    probe = time.time()
+    wait_for(
+        lambda: ca.ari_alive.get(held, 0) > probe,
+        master,
+        ca,
+        log,
+        "the held GET was not shown open before the quit",
+        timeout=5,
+    )
+    assert not ca.ari_closed, "the GET connection closed before the quit"
+    # The 30s transport timeout cannot have closed it: a close that merely
+    # follows an expired request would not show shutdown cancelling it.
+    quit_at = time.time()
+    age = quit_at - ca.ari_gets[held - 1][1]
+    assert age < 25, ("harness timing error: the held GET is too old", age)
+    master.send_signal(signal.SIGTERM)
+    try:
+        code = master.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(
+            "master did not exit on term: " + since()[-1500:]
+        ) from None
+    exited_at = time.time()
+    assert code == 0, (code, since()[-1500:])
+    # The connection closed because nginx tore the worker down, not because
+    # the test released the CA; release only afterwards.
+    deadline = time.monotonic() + 10
+    while not ca.ari_closed and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert ca.ari_closed, "the held GET connection was not closed at shutdown"
+    # The first close is the held request's, after the quit and no later than
+    # the master's exit (the CA polls every 50ms): a close seen after the
+    # master left could be the release, a timeout or a later process exit.
+    # Worker exit closes the socket as well, so this ties the close to the
+    # shutdown without separating cancellation from process exit.
+    assert ca.ari_closed_req[0] == held, (ca.ari_closed_req, held)
+    assert quit_at <= ca.ari_closed[0] <= exited_at + 0.5, (
+        quit_at,
+        ca.ari_closed[0],
+        exited_at,
+    )
+    ca.ari_release.set()
+    after = log.read_text()
+    for bad in ARI_TEARDOWN_BAD:
+        assert bad not in after, (bad, [x for x in after.splitlines() if bad in x])
+    exits = since().count("exited with code 0")
+    assert exits == 2, ("worker exits", exits, since()[-1500:])
+    assert not ca.failures, ca.failures
+    assert ca.ari_gets and len(ca.pq_names) == 1, (ca.ari_gets, ca.pq_names)
+    print(
+        "PASS ari-teardown-inflight: reload and shutdown with the GET in flight",
+        flush=True,
+    )
+
+
+# Debug line at the start of each scheduler sweep (ngx_autocert_sched_handler).
+ARI_SWEEP_START = "autocert: scheduler sweep starting"
+# The first sweep must have started this long before the leaf's local renewal
+# time: its first name is judged within the same pump, in milliseconds.
+ARI_SWEEP_MARGIN = 3
+
+
+def ari_sweep_start_time(log, start):
+    """Upper bound (epoch seconds) of the first sweep-start debug line written
+    after `start`, or None while there is none. nginx stamps each line with
+    local time at one-second resolution, so the line was written within
+    [stamp, stamp + 1): take stamp + 1 so truncation never lets a late sweep
+    pass. This is the worker's own clock, not the moment the harness polled."""
+    for line in log.read_text()[start:].splitlines():
+        if ARI_SWEEP_START not in line:
+            continue
+        stamp = time.strptime(line[:19], "%Y/%m/%d %H:%M:%S")
+        return time.mktime(stamp) + 1
+    return None
+
+
+def ari_restart_in_time(ca, proc, log, start):
+    """The replacement's first sweep must start before the leaf's local
+    renewal time: a due snapshot is renewed with no renewalInfo GET, which is
+    a different scenario. The worker needs its kick timer, account bootstrap
+    and the initial sweep delay first, so a launch before the local time is
+    not enough: wait for the sweep (the debug line after `start` in the log)
+    and judge the time the worker logged for it. A late sweep is a harness
+    timing error."""
+    if ca.renew_not_after is None:
+        return  # a two-day leaf: its local window is a day away
+    wait_for(
+        lambda: ari_sweep_start_time(log, start) is not None,
+        proc,
+        ca,
+        log,
+        "the restarted worker did not start its first sweep",
+        timeout=30,
+    )
+    ready = ari_sweep_start_time(log, start)
+    # The earliest local time: notAfter - 300 (L = 600s), or notAfter - 400
+    # less up to W/10 of jitter for the 1200s late-window leaf.
+    earliest = ca.renew_not_after - (
+        441 if ca.scenario == "ari-late-window-min" else 300
+    )
+    assert ready < earliest - ARI_SWEEP_MARGIN, (
+        "harness timing error: the replacement's first sweep started "
+        f"{ready - earliest + ARI_SWEEP_MARGIN:.1f}s past its deadline "
+        f"({ARI_SWEEP_MARGIN}s before the leaf's local renewal time; slow runner)"
+    )
+
+
+def check_ari_chain(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: a name that falls due while a later name's GET is open is
+    ordered before the scan starts yet another optional GET."""
+    log = path / "error.log"
+
+    def text():
+        return log.read_text()
+
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 3,
+        proc,
+        ca,
+        log,
+        "first PQ orders not validated",
+        timeout=60,
+    )
+    assert ca.pq_names == [NAME, OTHER, THIRD], ca.pq_names
+    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
+    assert len(ids) == 3 and len(set(ids)) == 3, ids
+    stop_nginx(proc)
+    ca.ari_open = True
+    start = len(text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    ari_restart_in_time(ca, proc, log, start)
+    local_due = ca.renew_not_after - 300
+
+    # NAME: GET (not due). OTHER: GET held past NAME's local time. Then the
+    # scan holds a freed slot, a fresh fetch-eligible THIRD and a due NAME.
+    wait_for(
+        lambda: len(ca.renew_arrivals) >= 4,
+        proc,
+        ca,
+        log,
+        "due name was not renewed",
+        timeout=max(local_due - int(time.time()), 0) + 40,
+    )
+    wait_for(
+        lambda: len(ca.ari_gets) >= 3,
+        proc,
+        ca,
+        log,
+        "third renewalInfo GET",
+        timeout=40,
+    )
+    assert [get for get, _ in ca.ari_gets] == ids, (ca.ari_gets, ids)
+    assert ca.ari_hold_end is not None and ca.ari_hold_end >= local_due, (
+        ca.ari_hold_end,
+        local_due,
+    )
+    assert ca.pq_names[3] == NAME, ca.pq_names
+    renewed, third_get = ca.renew_arrivals[3][0], ca.ari_gets[2][1]
+    assert renewed <= third_get, (
+        "a later optional GET started before the due renewal",
+        renewed,
+        third_get,
+    )
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 4,
+        proc,
+        ca,
+        log,
+        "due renewal not validated",
+    )
+    time.sleep(3)
+    assert len(ca.ari_gets) == 3 and len(ca.pq_names) == 4, (ca.ari_gets, ca.pq_names)
+    assert not ca.failures, ca.failures
+    print(
+        "PASS ari-chain-due-first: due name ordered before the next GET",
+        flush=True,
+    )
+
+
+def check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: a due name AHEAD of the cursor is ordered before the scan
+    starts an optional GET for a fresh name in front of it, and the names
+    the order jumped over still get their GET afterwards."""
+    log = path / "error.log"
+
+    def text():
+        return log.read_text()
+
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 3,
+        proc,
+        ca,
+        log,
+        "first PQ orders not validated",
+        timeout=60,
+    )
+    assert ca.pq_names == [OTHER, THIRD, NAME], ca.pq_names
+    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
+    assert len(ids) == 3 and len(set(ids)) == 3, ids
+    stop_nginx(proc)
+    ca.ari_open = True
+    start = len(text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    ari_restart_in_time(ca, proc, log, start)
+    local_due = ca.renew_not_after - 300
+
+    # OTHER: GET held past NAME's local time (NAME is the last, short-leaf
+    # name). The scan then holds a freed slot, a fresh fetch-eligible THIRD
+    # and, after it, a due NAME.
+    wait_for(
+        lambda: len(ca.renew_arrivals) >= 4,
+        proc,
+        ca,
+        log,
+        "due name was not renewed",
+        timeout=max(local_due - int(time.time()), 0) + 40,
+    )
+    assert ca.ari_hold_end is not None and ca.ari_hold_end >= local_due, (
+        ca.ari_hold_end,
+        local_due,
+    )
+    assert ca.pq_names[3] == NAME, ca.pq_names
+    renewed = ca.renew_arrivals[3][0]
+    before = [get for get, when in ca.ari_gets if when <= renewed]
+    assert before == [ids[0]], (
+        "an optional GET started before the due renewal",
+        before,
+        ca.ari_gets,
+    )
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 4,
+        proc,
+        ca,
+        log,
+        "due renewal not validated",
+    )
+    # The name the order jumped over still gets its GET in this sweep.
+    wait_for(
+        lambda: len(ca.ari_gets) >= 2,
+        proc,
+        ca,
+        log,
+        "second renewalInfo GET",
+        timeout=40,
+    )
+    assert [get for get, _ in ca.ari_gets] == ids[:2], (ca.ari_gets, ids)
+    assert ca.ari_gets[1][1] >= renewed, (ca.ari_gets, renewed)
+    time.sleep(3)
+    assert len(ca.ari_gets) == 2 and len(ca.pq_names) == 4, (ca.ari_gets, ca.pq_names)
+    assert not ca.failures, ca.failures
+    print(
+        "PASS ari-fresh-ahead-due: due name ahead of the cursor ordered "
+        "before the next GET",
+        flush=True,
+    )
+
+
+def check_ari_classical(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: a classical certificate that falls due while a renewalInfo
+    GET holds the transport slot is ordered as soon as the GET frees it,
+    before the scan starts the next optional GET. The rescan is time based:
+    it reads every classical certificate, so a GET that frees the slot before
+    the earliest noted renewal time must not repeat it."""
+    log = path / "error.log"
+
+    def text():
+        return log.read_text()
+
+    cleanup.callback(ca.ari_release.set)
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 2,
+        proc,
+        ca,
+        log,
+        "first PQ orders not validated",
+        timeout=60,
+    )
+    assert ca.pq_names == [OTHER, THIRD], ca.pq_names
+    assert [name for name, _ in ca.classic_orders] == [OTHER, THIRD], ca.classic_orders
+    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
+    assert len(ids) == 2 and len(set(ids)) == 2, ids
+    classic = path / "store" / THIRD / "fullchain.pem"
+    assert classic.is_file(), "no classical certificate to make due"
+    before = classic.read_bytes()
+    stop_nginx(proc)
+    # Only THIRD (a two-day leaf; OTHER's lives three) falls due, ARI_LEAD
+    # seconds after the restart: renew_before is its remaining lifetime then.
+    dates, _ = openssl(
+        "x509", "-in", classic, "-noout", "-enddate", "-dateopt", "iso_8601"
+    )
+    not_after = datetime.datetime.fromisoformat(
+        dates.decode().strip().split("=", 1)[1].replace("Z", "+00:00")
+    ).timestamp()
+    due_at = int(time.time()) + ARI_LEAD
+    config = path / "nginx.conf"
+    conf = config.read_text()
+    assert conf.count("autocert_renew_before 1h;") == 1, conf
+    config.write_text(
+        conf.replace(
+            "autocert_renew_before 1h;",
+            f"autocert_renew_before {int(not_after) - due_at}s;",
+        )
+    )
+    ca.ari_open = True
+    start = len(text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    wait_for(
+        lambda: ari_sweep_start_time(log, start) is not None,
+        proc,
+        ca,
+        log,
+        "the restarted worker did not start its first sweep",
+        timeout=30,
+    )
+    assert ari_sweep_start_time(log, start) < due_at - ARI_SWEEP_MARGIN, (
+        "harness timing error: the first sweep started after THIRD fell due"
+    )
+
+    # OTHER's GET holds the slot, and the classical scan of this sweep is
+    # over. THIRD's classical certificate falls due while it is held, so it
+    # is due when the slot frees; a fresh fetch-eligible THIRD follows OTHER.
+    wait_for(lambda: ca.ari_gets, proc, ca, log, "no renewalInfo GET", timeout=40)
+    assert [get for get, _ in ca.ari_gets] == [ids[0]], (ca.ari_gets, ids)
+    assert len(ca.classic_orders) == 2, ca.classic_orders
+    time.sleep(max(0.0, due_at + 1.5 - time.time()))
+    released = time.time()
+    ca.ari_release.set()
+    wait_for(
+        lambda: len(ca.classic_orders) >= 3,
+        proc,
+        ca,
+        log,
+        "the due classical certificate was not ordered after the GET",
+        timeout=20,
+    )
+    assert ca.classic_orders[2][0] == THIRD, ca.classic_orders
+    ordered = ca.classic_orders[2][1]
+    assert ordered >= released, (ordered, released)
+    # The GET for THIRD follows the classical order, never precedes it.
+    wait_for(
+        lambda: len(ca.ari_gets) >= 2,
+        proc,
+        ca,
+        log,
+        "second renewalInfo GET",
+        timeout=40,
+    )
+    assert [get for get, _ in ca.ari_gets] == ids, (ca.ari_gets, ids)
+    assert ordered <= ca.ari_gets[1][1], (
+        "an optional GET started before the due classical order",
+        ordered,
+        ca.ari_gets,
+    )
+    wait_for(
+        lambda: classic.read_bytes() != before,
+        proc,
+        ca,
+        log,
+        "classical order not stored",
+    )
+    time.sleep(3)
+    assert len(ca.classic_orders) == 3 and len(ca.pq_names) == 2, (
+        ca.classic_orders,
+        ca.pq_names,
+    )
+    # OTHER's classical certificate is read by the sweep's own scan and by the
+    # one rescan after its GET, whose deadline had passed. THIRD's GET ends
+    # inside the retry noted for the order the rescan launched, so it reads
+    # nothing again (a rescan after every GET reads it a third time).
+    reads = text()[start:].count(f'cert for "{OTHER}" fresh until')
+    assert reads == 2, ("classical rescans", reads)
+    assert not ca.failures, ca.failures
+    print(
+        "PASS ari-classical-due: classical order ahead of the next GET, "
+        "one rescan per deadline",
+        flush=True,
+    )
+
+
+def check_ari(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: the RFC 9773 renewal hint moves PQ renewal earlier, never later."""
+    if ca.scenario == "ari-teardown-inflight":
+        check_ari_teardown(path, ca, nginx_args, proc, cleanup)
+        return
+    if ca.scenario == "ari-chain-due-first":
+        check_ari_chain(path, ca, nginx_args, proc, cleanup)
+        return
+    if ca.scenario == "ari-fresh-ahead-due":
+        check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup)
+        return
+    if ca.scenario == "ari-classical-due":
+        check_ari_classical(path, ca, nginx_args, proc, cleanup)
+        return
+    scenario = ca.scenario
+    log = path / "error.log"
+
+    def text():
+        return log.read_text()
+
+    def validated():
+        return text().count(PQ_VALIDATED)
+
+    wait_for(lambda: validated() == 1, proc, ca, log, "first PQ order not validated")
+    leaf = ca.pq_leaves[0]
+    want = None
+    if scenario != "ari-no-aki-no-get":
+        want = "/renewal-info/" + ari_cert_id(leaf)
+    else:
+        dump, _ = openssl("x509", "-noout", "-text", data=leaf)
+        assert b"Authority Key Identifier" not in dump, "leaf has an AKI"
+    # The order's own sweep never revisits its name; a restarted worker binds
+    # the stored snapshot first, which is when the hint is fetched.
+    stop_nginx(proc)
+    ca.ari_open = True
+    start = len(text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    ari_restart_in_time(ca, proc, log, start)
+
+    if scenario in ARI_NO_GET:
+        wait_for(
+            lambda: PQ_NOT_DUE.search(text()[start:]),
+            proc,
+            ca,
+            log,
+            "PQ snapshot was not judged",
+        )
+        time.sleep(3)
+        assert not ca.ari_gets, ("renewalInfo fetched", ca.ari_gets)
+        assert ARI_ACCEPTED not in text() and ARI_USABLE not in text()
+        if scenario == "ari-no-aki-no-get":
+            assert "has no RFC 9773 CertID" in text(), text()[-1500:]
+        assert len(ca.pq_names) == 1, ca.pq_names
+        print(f"PASS {scenario}: no renewalInfo GET", flush=True)
+        return
+
+    wait_for(lambda: ca.ari_done, proc, ca, log, "no renewalInfo GET", timeout=40)
+    assert [get for get, _ in ca.ari_gets] == [want], (ca.ari_gets, want)
+
+    if scenario in ARI_BAD_WINDOW:
+        wait_for(lambda: ARI_USABLE in text(), proc, ca, log, "hint not discarded")
+        line = next(item for item in text().splitlines() if ARI_USABLE in item)
+        assert f"(status 200, {ARI_BAD_WINDOW[scenario]})" in line, line
+        assert ARI_ACCEPTED not in text(), "bad window accepted"
+        found = PQ_NOT_DUE.findall(text()[start:])
+        assert found, "no PQ not-due decision after the restart"
+        local_due = int(found[0])
+        # A (wrongly) accepted hint would renew 2-4s after the GET: look
+        # past that but stop before the local window.
+        time.sleep(max(0, min(8, local_due - 2 - time.time())))
+        # Waking late is not a failure: the order arrival is checked against
+        # the local window below. Check for an early order only while still
+        # inside the window.
+        if time.time() < local_due - 1:
+            assert ca.pq_names == [NAME], ("bad window renewed early", ca.pq_names)
+        assert len(ca.ari_gets) == 1, ca.ari_gets
+        assert not ca.failures, ca.failures
+
+    if scenario in {"ari-valid-renews-early", "ari-retry-min"}:
+        wait_for(
+            lambda: validated() == 2,
+            proc,
+            ca,
+            log,
+            "hinted PQ renewal did not happen",
+            timeout=30,
+        )
+        assert ARI_ACCEPTED in text(), text()[-1500:]
+        first, second = (when for when, _ in ca.renew_arrivals)
+        assert second - first < 30, (first, second)
+        # The two-day lifetime puts the local window about a day ahead.
+        fields = pq_renew_header(pq_snapshot(path).read_bytes())
+        assert pq_renew_epoch(fields["not_after"]) - second > PQ_RENEW_DAY, fields
+        # The successor snapshot waits RETRY_MIN: one hint GET, no renew loop.
+        # Its rebind (logged before the order's validated notice) sets the
+        # next fetch to RETRY_MIN after the renewal, not just past this wait.
+        nexts = ARI_NEXT.findall(text()[start:])
+        assert nexts, "no renewalInfo deferral logged for the successor"
+        after = int(nexts[-1])
+        assert second - 1 + ARI_RETRY_MIN <= after <= second + ARI_RETRY_MIN + 30, (
+            after,
+            second,
+        )
+        time.sleep(9)
+        if scenario == "ari-retry-min":
+            # The failing second name keeps sweeping; each sweep re-judges the
+            # renewed first name. Its hold doubles per failure (test base 5s:
+            # 5 << min(fails - 1, 6), at most 320s), so wait for two further
+            # attempts within two maximal holds instead of a fixed window.
+            before = len(ca.pq_other)
+            wait_for(
+                lambda: len(ca.pq_other) - before >= 2,
+                proc,
+                ca,
+                log,
+                "no further sweeps after the hinted renewal",
+                timeout=2 * 320 + 10,
+            )
+        assert len(ca.pq_names) == 2 and len(ca.ari_gets) == 1, (
+            ca.pq_names,
+            ca.ari_gets,
+        )
+        assert not ca.failures, ca.failures
+        print(f"PASS {scenario}: renewed on the hint, once", flush=True)
+        return
+
+    # Short leaf: the local renewal is 15s away; every outcome renews there.
+    # The renewal time T is the one the worker logged, not a wall-clock guess.
+    found = PQ_NOT_DUE.findall(text()[start:])
+    assert found, "no PQ not-due decision after the restart"
+    due = int(found[0])
+    na = ca.renew_not_after
+    if scenario in ARI_BAD_WINDOW:
+        assert ARI_ACCEPTED not in text(), "bad window accepted"
+    if scenario == "ari-late-window-min":
+        # W = 400s plus up to W/10 of jitter; a hint cannot pick before 300s.
+        assert na - 441 <= due <= na - 399, (due, na)
+    else:
+        # L = 600s: W = 200s is under the 300s margin, so T = notAfter - 300.
+        assert na - 301 <= due <= na - 300, (due, na)
+    wait_for(
+        lambda: validated() == 2,
+        proc,
+        ca,
+        log,
+        "PQ renewal did not happen at the local window",
+        timeout=max(due - int(time.time()), 0) + 40,
+    )
+    arrived = ca.renew_arrivals[1][0]
+    # A hint is at least 80s later (control c), so this still catches it.
+    assert due - 1 <= arrived <= due + 20, (arrived, due)
+    expected = {
+        "ari-404-local": "(status 404, unexpected status)",
+        "ari-429-hold": "(status 429, unexpected status)",
+        "ari-5xx-local": "(status 503, unexpected status)",
+    }
+    if scenario in expected:
+        assert expected[scenario] in text(), text()[-1500:]
+        assert ARI_ACCEPTED not in text()
+    elif scenario not in ARI_BAD_WINDOW:
+        # A valid window later than the local one is not honoured.
+        assert ARI_ACCEPTED in text(), text()[-1500:]
+    if scenario == "ari-serial-order":
+        assert ca.ari_done[0] <= arrived, "order overlapped the renewalInfo GET"
+        assert ca.ari_hold_t == due, (ca.ari_hold_t, due)
+        assert ca.ari_hold_end is not None and ca.ari_hold_end >= due, (
+            ca.ari_hold_end,
+            due,
+        )
+        # Client side: while the GET was held (past T) the worker started no
+        # other ACME request. The GET request line itself is the last one.
+        held = ca.ari_hold_log[start:]
+        get_at = held.index("/renewal-info/")
+        assert "autocert: request " not in held[get_at:], held[get_at:][-1500:]
+    time.sleep(4)
+    assert len(ca.pq_names) == 2 and len(ca.ari_gets) == 1, (
+        ca.pq_names,
+        ca.ari_gets,
+    )
+    assert ca.created == [CLASSIC, PQ, PQ], ca.created
+    assert not ca.failures, ca.failures
+    if scenario in ARI_BAD_WINDOW:
+        print(
+            f"PASS {scenario}: discarded ({ARI_BAD_WINDOW[scenario]}), "
+            f"renewed at the local window (notAfter - "
+            f"{ca.renew_not_after - arrived:.0f}s)",
+            flush=True,
+        )
+        return
+    print(
+        f"PASS {scenario}: renewed at the local window "
+        f"(notAfter - {ca.renew_not_after - arrived:.0f}s)",
+        flush=True,
+    )
+
+
 def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, prior):
     standalone = pq_snapshot(ca.path)
     first, second = (alternate_snapshot(ca.path, n) for n in (1, 2))
@@ -3509,8 +4446,10 @@ KEY_CHANGE_UNCERTAIN_PROBLEMS = {
     "roll-problem-not-object": (400, b"[]"),
     "roll-problem-duplicate-type": (
         400,
-        b'{"type":"urn:ietf:params:acme:error:malformed",'
-        b'"type":"urn:ietf:params:acme:error:malformed"}',
+        (
+            b'{"type":"urn:ietf:params:acme:error:malformed",'
+            b'"type":"urn:ietf:params:acme:error:malformed"}'
+        ),
     ),
     "roll-problem-type-number": (400, {"type": 1}),
     "roll-problem-empty-type": (400, {"type": ""}),
@@ -7042,6 +7981,10 @@ def wait_for(predicate, proc, ca, log, explanation, timeout=14):
 
 
 def run_case(nginx, root, cert, key, scenario):
+    if scenario == "ari-bad-window-local":
+        for variant in ARI_BAD_WINDOW:
+            run_case(nginx, root, cert, key, variant)
+        return
     if scenario in MLDSA:
         run_mldsa_case(nginx, root, cert, key, scenario)
         return
@@ -7059,7 +8002,15 @@ def run_case(nginx, root, cert, key, scenario):
     log.touch()
     with ExitStack() as cleanup:
         names = (
-            (NAME, OTHER) if scenario in {"crossed-hold", "mixed-policy"} else (NAME,)
+            (NAME, OTHER)
+            if scenario in {"crossed-hold", "mixed-policy", "ari-retry-min"}
+            else (NAME, OTHER, THIRD)
+            if scenario == "ari-chain-due-first"
+            else (OTHER, THIRD, NAME)
+            if scenario == "ari-fresh-ahead-due"
+            else (OTHER, THIRD)
+            if scenario == "ari-classical-due"
+            else (NAME,)
         )
         ca = cleanup.enter_context(running_ca(path, scenario, cert, key, names))
         other = None
@@ -7114,6 +8065,7 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
             "classical-crossed-hold",
             "pq-alt-classical",
             "pq-renew",
+            *ARI_CASES,
         }
         else "1s"
     )
@@ -7257,6 +8209,9 @@ http {{
         return
     if scenario == "pq-renew":
         check_pq_renew(path, ca, nginx_args, proc, cleanup)
+        return
+    if scenario in ARI_CASES:
+        check_ari(path, ca, nginx_args, proc, cleanup)
         return
     if scenario in STORE_CASES:
         check_pq_store(path, ca, nginx_args, proc, cleanup)
@@ -7587,6 +8542,22 @@ http {{
     )
 
 
+def expand_scenarios(selected):
+    """Expand the ari-bad-window-local aggregate and drop repeats, in order.
+
+    run_case reuses one directory per scenario name, so a member named both
+    directly and through the aggregate would hit FileExistsError.
+    """
+    expanded = []
+    for scenario in selected:
+        for member in (
+            ARI_BAD_WINDOW if scenario == "ari-bad-window-local" else (scenario,)
+        ):
+            if member not in expanded:
+                expanded.append(member)
+    return expanded
+
+
 def main():
     if not __debug__:
         raise SystemExit("fixture requires assertions")
@@ -7618,12 +8589,14 @@ def main():
             "basicConstraints=critical,CA:TRUE",
             "-addext",
             "keyUsage=critical,digitalSignature,keyCertSign,cRLSign",
+            "-addext",
+            "subjectKeyIdentifier=hash",
             "-keyout",
             key,
             "-out",
             cert,
         )
-        for scenario in args.scenarios or (
+        for scenario in expand_scenarios(args.scenarios) or (
             "baseline",
             "bad-nonce",
             "bad-nonce-refresh-failure",
@@ -7668,6 +8641,7 @@ def main():
             "pq-select",
             "pq-hot",
             "pq-renew",
+            *sorted(ARI_CASES),
             "pq-store-noreplace",
             "pq-store-noreplace-crash",
             ALT_CRASH,
