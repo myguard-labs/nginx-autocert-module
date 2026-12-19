@@ -222,15 +222,22 @@ typedef struct {
 } ngx_autocert_serve_ip_t;
 
 
+enum {
+    NGX_AUTOCERT_PQ_SERVE_OFF,
+    NGX_AUTOCERT_PQ_SERVE_AUTO,
+#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST)
+    NGX_AUTOCERT_PQ_SERVE_REQUIRE,
+#endif
+    NGX_AUTOCERT_PQ_SERVE_POLICIES
+};
+
+
 typedef struct {
     ngx_autocert_serve_ctx_t   *serve;
     ngx_http_core_srv_conf_t   *owner;
     ngx_rbtree_t                ips;
     ngx_rbtree_node_t           sentinel;
-    ngx_uint_t                  pq_load; /* the server's autocert_pqc policy is
-                                          * not off: a cold miss may read the
-                                          * PQ snapshot. Off performs no PQ
-                                          * open or stat. */
+    ngx_uint_t                  pq_load; /* nonzero permits PQ snapshot I/O */
 } ngx_autocert_serve_vhost_t;
 
 
@@ -663,7 +670,7 @@ ngx_int_t
 ngx_http_autocert_serve_init(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf)
 {
-    ngx_uint_t                     s;
+    ngx_uint_t                     s, policy;
     ngx_http_core_srv_conf_t     **cscfp, *cscf;
     ngx_http_core_main_conf_t     *cmcf;
     ngx_http_autocert_srv_conf_t  *ascf;
@@ -690,18 +697,19 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     sctx->load_limit = amcf->handshake_load_limit;
 
     /*
-     * Two shared arguments: index 1 for servers whose autocert_pqc policy may
-     * use the PQ snapshot, index 0 for "autocert_pqc off". OpenSSL switches
-     * the cert_cb argument with the SNI-selected server's SSL_CTX, so the
-     * server that handles the handshake decides.
+     * Share one cert_cb argument per policy. OpenSSL switches the cert_cb
+     * argument with the SNI-selected server's SSL_CTX, so the server that
+     * handles the handshake decides.
      */
-    shared = ngx_pcalloc(cf->pool, 2 * sizeof(ngx_autocert_serve_vhost_t));
+    shared = ngx_pcalloc(cf->pool, NGX_AUTOCERT_PQ_SERVE_POLICIES
+                                  * sizeof(ngx_autocert_serve_vhost_t));
     if (shared == NULL) {
         return NGX_ERROR;
     }
-    shared[0].serve = sctx;
-    shared[1].serve = sctx;
-    shared[1].pq_load = 1;
+    for (policy = 0; policy < NGX_AUTOCERT_PQ_SERVE_POLICIES; policy++) {
+        shared[policy].serve = sctx;
+        shared[policy].pq_load = policy;
+    }
 
     /*
      * Build the enabled-slot mask from the configured key_type list so serving
@@ -882,8 +890,14 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
                            &cscf->server_name);
         }
 
-        vhost = ngx_http_autocert_serve_vhost(cf, cscf,
-                    &shared[ascf->pqc_mode != NGX_AUTOCERT_PQC_OFF]);
+        policy = ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF
+                 ? NGX_AUTOCERT_PQ_SERVE_OFF : NGX_AUTOCERT_PQ_SERVE_AUTO;
+#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST)
+        if (ascf->pqc_tls == NGX_AUTOCERT_PQC_REQUIRE_GROUPS) {
+            policy = NGX_AUTOCERT_PQ_SERVE_REQUIRE;
+        }
+#endif
+        vhost = ngx_http_autocert_serve_vhost(cf, cscf, &shared[policy]);
         if (vhost == NULL) {
             return NGX_ERROR;
         }
@@ -1377,6 +1391,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     const char                *servername;
     uint32_t                   hash, store_hash;
     ngx_uint_t                 runtime = 0;
+    ngx_uint_t                 require_standalone = 0;
 
     c = ngx_ssl_get_connection(ssl_conn);
     if (c == NULL) {
@@ -1424,6 +1439,19 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         return ngx_http_autocert_serve_alpn_cert(c, ssl_conn, sctx, &host);
     }
 
+#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST)
+    /* Scope this test policy to full, SNI-bearing HTTP handshakes over TCP.
+     * The challenge branch above retains its own credential policy. */
+    require_standalone = vhost->pq_load == NGX_AUTOCERT_PQ_SERVE_REQUIRE
+                         && servername != NULL && !SSL_session_reused(ssl_conn)
+                         && c->listening->type == SOCK_STREAM
+                         && (c->sockaddr->sa_family == AF_INET
+#if (NGX_HAVE_INET6)
+                             || c->sockaddr->sa_family == AF_INET6
+#endif
+                            );
+#endif
+
     /*
      * Consumer delegation (autolabel B3), BEFORE our own lookup but AFTER the
      * acme-tls/1 branch above: an ACME validation handshake must present the
@@ -1432,14 +1460,16 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      * A consumer installs no cert_cb of its own (OpenSSL would replace ours),
      * so this call is the only way its per-container certs reach the handshake.
      * It also runs when there is no SNI, before looking for a local IP leaf.
+     * A consumer can still reject a standalone-required connection. Serving
+     * it requires the managed snapshot below.
      */
     switch (ngx_http_autocert_cert_cb_delegate(ssl_conn, c)) {
 
     case NGX_OK:
-        return 1;                         /* consumer served it; hands off */
+        return !require_standalone;
 
     case NGX_ERROR:
-        return 0; /* consumer wants the handshake failed */
+        return 0;
 
     default:                              /* NGX_DECLINED: our turn */
         break;
@@ -1457,10 +1487,11 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         host.len = ngx_strlen(servername);
 
         if (host.len == 0 || host.len > 255) {
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
-                           "autocert: SNI length %uz out of range, "
-                           "keeping bootstrap cert", host.len);
-            return 1;
+            ngx_log_debug2(NGX_LOG_DEBUG_HTTP, c->log, 0,
+                           "autocert: SNI length %uz out of range%s", host.len,
+                           require_standalone ? ""
+                                              : ", keeping bootstrap cert");
+            return !require_standalone;
         }
         ngx_strlow(host_buf, host.data, host.len);
         host.data = host_buf;
@@ -1476,7 +1507,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         /* A connection log dies on disconnect, before this pool's reload. */
         ngx_autocert_cache_pool = ngx_create_pool(4096, ngx_cycle->log);
         if (ngx_autocert_cache_pool == NULL) {
-            return 1;
+            return !require_standalone;
         }
         ngx_rbtree_init(&ngx_autocert_cache_rbtree,
                         &ngx_autocert_cache_sentinel,
@@ -1624,10 +1655,11 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         }
 
         if (!matched) {
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
-                           "autocert: SNI \"%V\" not configured, keeping "
-                           "bootstrap cert", &host);
-            return 1;                     /* unconfigured SNI -> bootstrap */
+            ngx_log_debug2(NGX_LOG_DEBUG_HTTP, c->log, 0,
+                           "autocert: SNI \"%V\" not configured%s", &host,
+                           require_standalone ? ""
+                                              : ", keeping bootstrap cert");
+            return !require_standalone;
         }
     }
 
@@ -1635,7 +1667,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     cert = ngx_autocert_cache_get(&store, store_hash,
                                    runtime || sctx->names == NULL);
     if (cert == NULL) {
-        return 1;
+        return !require_standalone;
     }
 
     /*
@@ -1772,7 +1804,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
          * only for a TLS 1.3 client that shares ML-DSA-65 AND names an issuer
          * of that chain in certificate_authorities. An offer alone is not
          * trust: a client with no such CA name may not anchor the PQ chain,
-         * so it keeps EC/RSA. The generation must also be valid now and its
+         * so it cannot use the standalone. The generation must be valid and its
          * leaf cover the concrete name, as the classical slots are checked.
          * A policy-off server or a name with no standalone pays the first
          * test alone, before any OpenSSL query.
@@ -1789,7 +1821,8 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
             /* Exclusive, and in the classical loop's order: the chain binds
              * to the certificate the preceding use_certificate set. A failed
              * install leaves the SSL half set, so it is cleared again and
-             * logged, and the classical path below installs EC/RSA itself. */
+             * logged. Only a fallback-eligible connection can install EC/RSA.
+             */
             SSL_certs_clear(ssl_conn);
 
             if (SSL_use_certificate(ssl_conn, sl->cert) == 1
@@ -1806,7 +1839,12 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
             pq_failed = 1;
             ngx_ssl_error(NGX_LOG_ERR, c->log, 0,
                           "autocert: installing PQ standalone certificate "
-                          "for \"%V\" failed, serving EC/RSA", &host);
+                          "for \"%V\" failed%s", &host,
+                          require_standalone ? "" : ", serving EC/RSA");
+        }
+
+        if (require_standalone) {
+            return 0;
         }
 
         /* Reload failures retain the last-good slot, but time still advances.

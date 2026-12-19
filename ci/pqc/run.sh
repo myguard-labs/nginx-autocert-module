@@ -128,22 +128,32 @@ http { server { listen 127.0.0.1:18443 ssl; ssl_certificate $scratch/server.pem;
 CONFIG
 ./objs/nginx -V 2>&1
 ./objs/nginx -p "$scratch/run" -c "$scratch/run/nginx.conf" -t
-# Outbound ACME transport under "autocert_pqc require" (PQC-16). Only the
-# key-exchange-only test build accepts that mode, so configure a second build
-# directory against the same OpenSSL. Its install rule depends on the newly
-# generated Makefile; mark the finished install current instead of rebuilding.
-AUTOCERT_TEST=1 AUTOCERT_TEST_PQC_REQUIRE=1 ./configure --builddir=objs-require \
-  --with-debug --with-http_ssl_module --with-threads --add-module="$scratch/addon" \
-  --with-ld-opt="-L$scratch/openssl/.openssl/lib" \
-  --with-openssl="$scratch/openssl" --with-openssl-opt=no-tests
-touch "$scratch/openssl/.openssl/include/openssl/ssl.h"
-make -j "$jobs" -f objs-require/Makefile
-dependencies=$(ldd ./objs-require/nginx)
-if grep -E 'lib(crypto|ssl)\.so' <<<"$dependencies" >/dev/null; then
-  echo 'require build must not load a system OpenSSL library' >&2
-  exit 1
-fi
+build_require() {
+  local builddir=$1 standalone=$2 dependencies
+  AUTOCERT_TEST=1 AUTOCERT_TEST_PQC_REQUIRE=1 AUTOCERT_TEST_PQC_REQUIRE_STANDALONE="$standalone" \
+    ./configure --builddir="$builddir" \
+    --with-debug --with-http_ssl_module --with-threads --add-module="$scratch/addon" \
+    --with-ld-opt="-L$scratch/openssl/.openssl/lib" \
+    --with-openssl="$scratch/openssl" --with-openssl-opt=no-tests
+  # The OpenSSL install rule depends on the new Makefile. Reuse the finished
+  # pinned install for both test builds.
+  touch "$scratch/openssl/.openssl/include/openssl/ssl.h"
+  make -j "$jobs" -f "$builddir/Makefile"
+  dependencies=$(ldd "./$builddir/nginx")
+  if grep -E 'lib(crypto|ssl)\.so' <<<"$dependencies" >/dev/null; then
+    echo "$builddir must not load a system OpenSSL library" >&2
+    exit 1
+  fi
+  sha256sum "$builddir/nginx"
+}
+
+# Keep the outbound transport fixture on the key-exchange-only build.
+build_require objs-require 0
 sha256sum "$root/ci/pqc/test-acme-transport.py"
 PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/test-acme-transport.py" \
   "$scratch/nginx/objs-require/nginx"
+
+build_require objs-require-standalone 1
+PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" \
+  python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs-require-standalone/nginx" pq-select-strict
 printf '%s\n' "contract: nginx=$NGINX_VERSION openssl=$openssl_commit ietf=$ietf_commit backend-fixtures=plants-06 ietf-demo=plants-07"

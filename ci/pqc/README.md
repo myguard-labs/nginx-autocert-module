@@ -212,8 +212,8 @@ check as well.
 The candidate must keep rejecting `autocert_pqc require`. To check the strict
 key exchange path, also build the module with `AUTOCERT_TEST=1` and
 `AUTOCERT_TEST_PQC_REQUIRE=1`. Pass that server as `PQC_GROUPS_REQUIRE_BIN`
-and, if dynamic, its module as `PQC_GROUPS_REQUIRE_SO`. Only that test build
-accepts `require`, and it enforces key exchange only. Each connection routed
+and, if dynamic, its module as `PQC_GROUPS_REQUIRE_SO`. Use the key-exchange-only
+test build for this matrix. Each connection routed
 to a strict server is limited to TLS 1.3 and the hybrid groups in
 `NGX_AUTOCERT_REQUIRE_GROUPS`. The suite verifies hybrid negotiation, with
 and without SNI and through a HelloRetryRequest. It checks a handshake
@@ -231,6 +231,29 @@ resumes with a hybrid key share; the client offers early data and the server
 rejects it. Operator groups, a TLS 1.2-only server and an unsupported
 backend are rejected at configuration time. PQ credential and trust-path
 selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
+
+## Standalone authentication under `autocert_pqc require`
+
+For `pq-select-strict`, configure the pinned nginx build with `AUTOCERT_TEST=1`,
+`AUTOCERT_TEST_PQC_REQUIRE=1` and `AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1`.
+The experimental CI job runs this scenario against its separate standalone
+test build. For a focused local run, use the matching OpenSSL CLI in an offline
+container.
+
+```bash
+PQC_OPENSSL=/abs/pinned/openssl python3 ci/pqc/test-module-order.py \
+    /abs/standalone-test/nginx pq-select-strict
+```
+
+This test build requires the eligible standalone snapshot on full managed
+HTTP TLS handshakes with SNI over TCP. The fixture verifies the configured
+local trust root and hostname, the exact leaf, the ML-DSA-65 handshake signature,
+and the negotiated `X25519MLKEM768` group before checking the HTTP response.
+Separate controls cover an advertised root absent from the trusted store, an
+ineligible or missing standalone, and a classical sibling on the same socket.
+The fixture uses a locally constructed snapshot. Issuance provenance and
+production config acceptance remain with PQC-18. The key-exchange and ACME
+transport fixtures use the build with only the first two flags.
 
 ## ACME transport under `autocert_pqc require`
 

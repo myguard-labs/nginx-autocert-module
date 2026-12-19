@@ -27,11 +27,13 @@ fi
 # authorization the :80 handler would serve.
 if [ "${AUTOCERT_TEST:-}" = "1" ]; then
     CFLAGS="$CFLAGS -DNGX_AUTOCERT_TEST=1"
-    # Key-exchange-only "autocert_pqc require" for the focused handshake
-    # matrix in ci/tests/e2e/pqc-groups.sh. It enforces no PQ credential or
-    # ACME policy, so it is never part of a production build.
+    # Test-only "autocert_pqc require". The default here is the independent
+    # key exchange matrix. Opt in separately to standalone authentication.
     if [ "${AUTOCERT_TEST_PQC_REQUIRE:-}" = "1" ]; then
         CFLAGS="$CFLAGS -DNGX_AUTOCERT_TEST_PQC_REQUIRE=1"
+        if [ "${AUTOCERT_TEST_PQC_REQUIRE_STANDALONE:-}" = "1" ]; then
+            CFLAGS="$CFLAGS -DNGX_AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1"
+        fi
     fi
 fi
 

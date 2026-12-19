@@ -2718,6 +2718,154 @@ def check_pq_select(path, ca, nginx_args, proc):
     print("PASS pq-select: standalone leaf only for ML-DSA-65 + issuer match")
 
 
+def pq_strict_client(port, name, trust, *, groups, advertise=None):
+    cmd = [
+        os.environ.get("PQC_OPENSSL", "openssl"), "s_client",
+        "-connect", f"127.0.0.1:{port}", "-servername", name,
+        "-tls1_3", "-groups", groups, "-showcerts", "-state", "-ign_eof",
+        "-verify_hostname", name, "-verify_return_error",
+        "-no-CAfile", "-no-CApath", "-no-CAstore", "-verifyCAfile", str(trust),
+    ]  # fmt: skip
+    if advertise is not None:
+        cmd += ["-requestCAfile", str(advertise)]
+    return subprocess.run(
+        cmd,
+        input=f"GET / HTTP/1.0\r\nHost: {name}\r\n\r\n".encode("ascii"),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+
+
+def check_pq_strict(path, ca, nginx_args, proc):
+    """PQC-14a: full managed TLS over TCP with an independently verified root."""
+    snapshot = pq_snapshot(path)
+    wait_for(
+        lambda: PQ_VALIDATED in (path / "error.log").read_text(),
+        proc, ca, path / "error.log", "standalone snapshot was not published",
+    )  # fmt: skip
+    stop_nginx(proc)
+    root, leaf, key = pq_select_chain(path, "PQS Strict Root", "strict")
+    snapshot.write_bytes(
+        pq_snapshot_rebuild(
+            snapshot.read_bytes(), chain=leaf.read_bytes(), key=key.read_bytes()
+        )
+    )
+
+    for name in (OTHER, THIRD):
+        store = path / "store" / name
+        store.mkdir(mode=0o700)
+        openssl(
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes", "-keyout", store / "privkey.pem", "-out", store / "fullchain.pem",
+            "-subj", f"/CN={name}", "-addext", f"subjectAltName=DNS:{name}", "-days", 1,
+        )  # fmt: skip
+
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+
+    conf, log = path / "strict.conf", path / "strict.log"
+    conf.write_text(
+        f"""
+daemon off;
+master_process off;
+pid {path}/strict.pid;
+error_log {log} debug;
+events {{ worker_connections 64; }}
+http {{
+    ssl_protocols TLSv1.3;
+    ssl_session_cache off;
+    ssl_session_tickets off;
+    autocert_store_path {path}/store;
+    autocert_ca {ca.base}/directory;
+    autocert_ca_trusted_certificate {path}/missing-acme-trust.pem;
+    server {{ listen 127.0.0.1:{port} ssl default_server;
+        server_name {THIRD};
+        autocert on;
+        return 200 "ordinary sibling";
+    }}
+    server {{ listen 127.0.0.1:{port} ssl;
+        server_name {NAME} {OTHER};
+        autocert on;
+        autocert_pqc require;
+        return 200 "strict standalone";
+    }}
+}}
+""",
+        encoding="ascii",
+    )
+
+    def listening():
+        with socket.socket() as probe:
+            return probe.connect_ex(("127.0.0.1", port)) == 0
+
+    def verify_wire(result, label, expected_leaf, group_line, auth, body):
+        wire = result.stdout
+        assert result.returncode == 0, (label, result.stderr.decode())
+        assert b"Verify return code: 0 (ok)" in wire, (label, wire[-1600:])
+        assert pem_der(wire) == pem_der(expected_leaf.read_bytes()), label
+        assert b"New, TLSv1.3" in wire, (label, wire[-1600:])
+        assert group_line in wire.splitlines(), (label, wire[-1600:])
+        assert f"Peer signature type: {auth}\n".encode() in wire, (label, wire[-1600:])
+        assert b"HTTP/1.1 200 OK" in wire and body in wire, (label, wire[-1600:])
+        print(
+            f"PASS pq-select-strict {label}: verified {auth} leaf, "
+            f"{group_line.decode()}, HTTP 200"
+        )
+
+    def reject_wire(result, label, error):
+        assert result.returncode != 0, f"{label}: TLS unexpectedly succeeded"
+        assert error in result.stderr, (label, result.stderr.decode())
+        assert b"HTTP/1." not in result.stdout, (label, result.stdout[-1600:])
+        print(f"PASS pq-select-strict {label}: {error.decode()}, no HTTP response")
+
+    hybrid = "X25519MLKEM768"
+    fatal = b"alert read:fatal:internal error"
+    child = subprocess.Popen(
+        [*nginx_args[:3], "-c", str(conf), "-e", str(log)], stdout=subprocess.DEVNULL
+    )
+    try:
+        wait_for(listening, child, ca, log, "TCP listener not ready")
+        result = pq_strict_client(port, NAME, root, groups=hybrid, advertise=root)
+        verify_wire(
+            result,
+            "standalone",
+            leaf,
+            b"Negotiated TLS1.3 group: X25519MLKEM768",
+            "mldsa65",
+            b"strict standalone",
+        )
+
+        result = pq_strict_client(port, NAME, ca.cert, groups=hybrid, advertise=root)
+        reject_wire(result, "advertised-root-untrusted", b"certificate verify failed")
+
+        # A classical fallback would validate with these trust files.
+        result = pq_strict_client(port, NAME, ca.cert, groups=hybrid)
+        reject_wire(result, "standalone-ineligible-without-ca-name", fatal)
+
+        missing_classic = path / "store" / OTHER / "fullchain.pem"
+        result = pq_strict_client(
+            port, OTHER, missing_classic, groups=hybrid, advertise=root
+        )
+        reject_wire(result, "standalone-absent", fatal)
+
+        sibling = path / "store" / THIRD / "fullchain.pem"
+        result = pq_strict_client(port, THIRD, sibling, groups="P-256")
+        verify_wire(
+            result,
+            "classical-sibling",
+            sibling,
+            b"Peer Temp Key: ECDH, prime256v1, 256 bits",
+            "ecdsa_secp256r1_sha256",
+            b"ordinary sibling",
+        )
+    finally:
+        stop_nginx(child)
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+    assert not ca.failures, ca.failures
+
+
 def pq_hot_snapshot(path, valid, label, not_after=None):
     """Swap in a fresh self-signed ML-DSA-65 leaf and key for NAME."""
     key, leaf = path / f"{label}.key", path / f"{label}.pem"
@@ -8314,6 +8462,9 @@ http {{
         return
     if scenario == "pq-select":
         check_pq_select(path, ca, nginx_args, proc)
+        return
+    if scenario == "pq-select-strict":
+        check_pq_strict(path, ca, nginx_args, proc)
         return
     if scenario == "pq-hot":
         check_pq_hot(path, ca, nginx_args, proc)
