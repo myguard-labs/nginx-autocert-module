@@ -1,0 +1,42 @@
+# sync-sha: 406cdc825dc5e2c82ae234f4fc39d629873367b7cfc9d4fed1f681ada455a207
+name: Magnolia live
+
+on:
+  pull_request:
+    branches: [master]
+  schedule:
+    - cron: '17 4 * * *'
+
+concurrency:
+  group: magnolia-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  magnolia:
+    name: Magnolia issuance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout module
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build and fixture dependencies
+        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+        with:
+          packages: >-
+            build-essential ca-certificates curl libpcre2-dev libssl-dev
+            openssl python3 python3-cryptography wget zlib1g-dev
+      - name: Build nginx and module
+        run: bash ci/tools/ci-build.sh release
+      - name: Magnolia issuance
+        env:
+          SERVER_BIN: ${{ github.workspace }}/nginx-${{ env.NGINX_VERSION }}/objs/nginx
+          NGX_BUILD_DIR: ${{ github.workspace }}/nginx-${{ env.NGINX_VERSION }}
+        run: bash ci/tests/e2e/magnolia-live.sh

@@ -1,6 +1,6 @@
 # Continuous integration
 
-`ci.yml` is the pull request entry point. It calls `build-test.yml`,
+`ci.yml` is the required pull request entry point. It calls `build-test.yml`,
 `security-scanners.yml`, `fuzzing.yml`, `lint.yml` and `codeql.yml` once
 per PR. The sections below show which checks are required and which run
 on another trigger.
@@ -39,6 +39,7 @@ calls them.
 
 | Workflow | Cadence | Coverage |
 |---|---|---|
+| `magnolia-live.yml` | PRs + daily | Advisory EC and RSA issuance |
 | `ci-deep.yml` | monthly (day 2) + release/dispatch | exhaustive fuzz (`FUZZ_SECS`, 3600s default), memcheck/helgrind soak, scanners, non-blocking coverage, angie Pebble e2e |
 | `valgrind.yml` | manual dispatch | 30s Memcheck-lite soak of the HTTP-01 serve path |
 | `asan.yml` | weekly (Sunday 03:45 UTC) + manual | 30s ASan/UBSan soak of the HTTP-01 serve path |

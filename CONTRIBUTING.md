@@ -16,7 +16,7 @@ requirement is unclear.
 - [ ] Code follows nginx style and matches the code around it.
 - [ ] Every new feature or bugfix ships a test in the same PR.
 - [ ] README updated in the same PR if behaviour changed.
-- [ ] All CI checks green. No skipping, no "it works on my machine".
+- [ ] Required CI checks pass. Investigate advisory failures.
 - [ ] Commit messages: imperative subject, body explains *why*.
       No AI co-author trailers.
 
@@ -56,10 +56,12 @@ Run everything over the whole tree, not just staged files, with
 
 ## How CI works here
 
-`ci.yml` is the single PR entry point: it calls the members below as
-`workflow_call` jobs, so a PR asks for one run rather than several
-independent ones. They exist to catch the classes of bugs that C code in a
-web server cannot afford:
+`ci.yml` runs the main PR suite through reusable workflows. The separate
+Magnolia workflow runs on PRs to `master` and daily at 04:17 UTC. It skips
+issuance when the test service is unavailable and reports fixture failures
+as an advisory check.
+
+The CI members catch classes of bugs that C code in a web server cannot afford:
 
 - **Build & Test** — builds the module against current nginx (and, where
   applicable, Angie) and runs the unit tests under **ASan/UBSan**.
@@ -88,8 +90,9 @@ on manual dispatch in `ci-deep.yml`, not on your PR. Some modules also run
 an extra runtime test suite; check the repo's `.github/workflows/` and the
 badges at the top of the README for the exact set.
 
-Your PR merges when **all** checks are green. If a gate fails and you
-believe the gate is wrong, say so in the PR — with evidence, not vibes.
+Your PR must pass the required checks before merge. Investigate advisory
+failures too. If you believe a check failed incorrectly, include the
+evidence in the PR.
 
 Before pushing a parser or fuzz-harness change, fuzz locally first:
 `ci/fuzz/build.sh` compiles every `ci/fuzz/fuzz_*.c` with `-Werror`, so a stale
