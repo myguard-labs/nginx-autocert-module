@@ -145,8 +145,8 @@ a test will not be merged, and yes, we check.
   PRs grow moss while we find an afternoon to do them justice.
 - **Update the README in the same PR** when behaviour, directives, or
   defaults change. The README must never lag the default branch.
-- The default branch is protected by convention: changes land via PR with
-  green CI, not direct push.
+- Changes to the default branch go through a PR. Pass the required checks
+  and investigate advisory failures before merging.
 
 ## Commits
 

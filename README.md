@@ -1113,8 +1113,8 @@ pings Discord on failure; `notify-scheduled-failure.yml` files/updates a
 tracking issue when a scheduled `build-test.yml` run fails; nothing else
 notifies.
 
-`ci.yml` is the orchestrator and calls the PR-time members below, so a PR asks
-for one run rather than several independent ones.
+`ci.yml` runs the workflows listed as “via `ci.yml`” below. The advisory
+Magnolia issuance workflow runs separately on pull requests.
 
 | Workflow | Trigger | Gates |
 |---|---|---|
