@@ -1113,8 +1113,8 @@ pings Discord on failure; `notify-scheduled-failure.yml` files/updates a
 tracking issue when a scheduled `build-test.yml` run fails; nothing else
 notifies.
 
-`ci.yml` is the orchestrator and calls the PR-time members below, so a PR asks
-for one run rather than several independent ones.
+`ci.yml` runs the workflows listed as “via `ci.yml`” below. The advisory
+Magnolia issuance workflow runs separately on pull requests.
 
 | Workflow | Trigger | Gates |
 |---|---|---|
@@ -1125,6 +1125,7 @@ for one run rather than several independent ones.
 | `valgrind.yml` | manual | 30s memcheck soak |
 | `codeql.yml` | PR (via `ci.yml`), monthly | CodeQL over the module TU |
 | `asan.yml` | weekly (Sun 03:45 UTC), manual | 30s ASan+UBSan request-storm soak. Two nginx-inherent checks are off: ODR (nginx generates `ngx_module_names` into both the binary and the `.so`) and LSan (worker shutdown orphans stock event arrays, while the self-hosted LXC runner blocks LSan's `ptrace`). Valgrind owns leak detection; UAF, overflow and all UBSan checks stay armed |
+| `magnolia-live.yml` | PRs + daily | Advisory EC and RSA issuance |
 | `ci-deep.yml` | monthly, manual | long fuzz, memcheck + helgrind soaks, security scanners, angie Pebble e2e |
 | `dependabot-automerge.yml` | schedule, manual | Verify pins, repair stamps |
 | `windows-build.yml` | PR touching `src/`, `config`, the pins or the workflow itself; push to master; manual | native win32 build gate: MSVC x64 static link against the pinned nginx, then assert the module reached `objs/ngx_modules.c` and that `nginx -t` accepts `autocert_store_path` while rejecting a bogus directive. Then **starts `nginx.exe`** and verifies the HTTP-01 challenge-serve path (exact key authorization, 404s for unknown/nested tokens, `Content-Length`, and keepalive framing after a GET-with-body), the multi-worker singleton guarantee, and full RFC 8738 IPv4-literal ACME **issuance** against a native `pebble-windows-amd64` binary (no Docker), and a second-issuance **renewal** lane that reissues over an existing live generation and requires a changed certificate serial (win32 has no `RENAME_EXCHANGE`, so the renewal commit path differs from POSIX and needs its own coverage) |
