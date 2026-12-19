@@ -4,9 +4,9 @@
 #
 # M3 moves the account key from the flat <store>/account.key to a per-CA
 # <store>/accounts/<ca_hash>/account.key, and migrates an existing flat key into
-# the new location ONCE at startup. The migration (mkdir + rename) runs in the
-# driver BEFORE it contacts the CA, so an unreachable CA is fine — we only assert
-# the move, not issuance.
+# the new location ONCE at startup in an ordinary-only configuration.
+# Startup with a Magnolia preset group preserves the flat key and creates
+# independent per-group keys. Both checks run before any CA contact.
 #
 # Inputs (env): SERVER_BIN (required), NGX_BUILD_DIR.
 
@@ -18,9 +18,13 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-acct-migrate}"
+mixed="$PREFIX/mixed"
 
 cleanup() {
     "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s stop 2>/dev/null || true
+    if [ -f "$mixed/logs/nginx.pid" ]; then
+        "$SERVER_BIN" -p "$mixed" -c "$mixed/conf/nginx.conf" -s stop 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT
 
@@ -103,5 +107,66 @@ cmp -s "$PREFIX/expected-account-key.next" "$PREFIX/store/account.key.next" \
 dperms=$(stat -c '%a' "$(dirname "$new_key")")
 [ "$dperms" = "700" ] || { echo "::error::per-CA dir perms $dperms, expected 700"; exit 1; }
 echo "✓ per-CA account dir is 0700"
+
+echo "== mixed startup preserves the flat key and creates independent scoped keys =="
+mkdir -p "$mixed/logs" "$mixed/conf" "$mixed/store"
+chmod 0700 "$mixed/store"
+# The flat marker needs no real key material. The two scoped keys must be real.
+printf '%s\n' "$LEGACY_CONTENT" > "$mixed/expected-flat"
+cp "$mixed/expected-flat" "$mixed/store/account.key"
+chmod 0600 "$mixed/store/account.key"
+directory="https://acme.insecure.exp.magnolia-ca.dev/directory"
+
+cat > "$mixed/conf/nginx.conf" <<EOF
+load_module $HTTP_SO;
+error_log $mixed/logs/error.log notice;
+pid $mixed/logs/nginx.pid;
+user root;
+events {}
+http {
+    # No resolver: both groups stop locally after preparing their account keys.
+    autocert on;
+    autocert_store_path $mixed/store;
+    server {
+        listen ${AC_PORT_8081:-8081};
+        server_name ordinary.example.com;
+        autocert_ca $directory;
+    }
+    server {
+        listen ${AC_PORT_8081:-8081};
+        server_name preset.example.com;
+        autocert_staging magnolia;
+    }
+}
+EOF
+
+"$SERVER_BIN" -t -p "$mixed" -c "$mixed/conf/nginx.conf"
+"$SERVER_BIN" -p "$mixed" -c "$mixed/conf/nginx.conf"
+
+hash=$(printf '%s' "$directory" | sha256sum)
+ordinary_key="$mixed/store/accounts/${hash:0:16}/account.key"
+preset_key="$mixed/store/accounts/magnolia-${hash:0:16}/account.key"
+for _ in $(seq 1 20); do
+    if [ -s "$ordinary_key" ] && [ -s "$preset_key" ]; then
+        break
+    fi
+    sleep 0.3
+done
+
+cmp -s "$mixed/expected-flat" "$mixed/store/account.key" \
+    || { echo "::error::mixed startup changed the legacy flat account key"; exit 1; }
+[ "$(stat -c '%a' "$mixed/store/account.key")" = 600 ] \
+    || { echo "::error::mixed startup changed the legacy flat key permissions"; exit 1; }
+for key in "$ordinary_key" "$preset_key"; do
+    openssl pkey -in "$key" -noout \
+        || { echo "::error::mixed startup did not create a valid key at $key"; exit 1; }
+    [ "$(stat -c '%a' "$key")" = 600 ] \
+        || { echo "::error::mixed startup created a key with incorrect permissions"; exit 1; }
+done
+if cmp -s "$ordinary_key" "$preset_key"; then
+    echo "::error::ordinary and Magnolia groups share a scoped key"
+    exit 1
+fi
+echo "✓ mixed startup retained the flat key and created two distinct scoped keys"
 
 echo "ALL ACCOUNT-MIGRATION CHECKS PASSED"

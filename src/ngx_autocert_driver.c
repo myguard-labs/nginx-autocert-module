@@ -154,6 +154,7 @@ typedef struct {
     ngx_uint_t                   account_declined; /* until worker exit */
     ngx_uint_t                   account_pqc;   /* actual live signing key */
     ngx_uint_t                   rollover_attempted;
+    ngx_uint_t                   migrate_flat_key;
     /* Dual-cert: one backoff slot per (name, keytype). Flat array sized
      * names*backoff_nkt; slot index = name_i*backoff_nkt + kt_i. */
     ngx_autocert_backoff_t      *backoff;
@@ -303,18 +304,13 @@ ngx_autocert_mkdirat_secure(ngx_cycle_t *cycle, int pfd, const char *leaf)
 }
 
 /*
- * M3/M5: ensure the per-CA account dir <path>/accounts/<ca_hash>/ exists (0700)
- * and migrate the legacy flat <path>/account.key into it ONCE (rename only if
- * the new key is absent and the old one is present). `ca` is the ca_list entry
- * this engine drives. Returns the per-CA key path (aliases the config-pool
- * string ca->account_key_path), or NULL on a hard failure.
+ * Ensure the CA group's account directory exists (0700)
+ * and, when allowed, migrate the legacy flat <path>/account.key into it ONCE
+ * (rename only if the new key is absent and the old one is present).
+ * `ca` is the ca_list entry this engine drives. Returns the per-CA key path
+ * (aliases the config-pool string ca->account_key_path), or NULL on failure.
  *
- * M5: the legacy-flat migration only makes sense for the PRIMARY CA (the one a
- * single-CA deploy used). `migrate` gates it so the second+ CA never tries to
- * rename the one shared flat key into its own dir (it would migrate to the
- * wrong CA's account dir, or — once the primary already took it — find it
- * absent and silently generate a fresh per-CA key, which is the correct
- * behavior anyway).
+ * `migrate` selects the primary legacy CA, which alone can claim the flat key.
  */
 static u_char *
 ngx_autocert_prepare_account_key(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
@@ -323,7 +319,6 @@ ngx_autocert_prepare_account_key(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     u_char                   *key_path, *base, *p;
     int                       bfd, accfd, cafd;
     ngx_autocert_stat_t       st;
-    char                      hash[NGX_AUTOCERT_CA_HASH_HEX + 1];
 
     key_path = ca->account_key_path.data; /* config pool; outlives worker */
 
@@ -345,7 +340,7 @@ ngx_autocert_prepare_account_key(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return NULL;
     }
 
-    /* <path>/accounts then <path>/accounts/<ca_hash>, each pinned NOFOLLOW. */
+    /* Open accounts and the group's subdirectory with NOFOLLOW. */
     accfd = ngx_autocert_mkdirat_secure(cycle, bfd, "accounts");
     if (accfd == -1) {
         (void) ngx_autocert_close(bfd);
@@ -360,10 +355,7 @@ ngx_autocert_prepare_account_key(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return NULL;
     }
 
-    ngx_memcpy(hash, ca->ca_hash, NGX_AUTOCERT_CA_HASH_HEX);
-    hash[NGX_AUTOCERT_CA_HASH_HEX] = '\0';
-
-    cafd = ngx_autocert_mkdirat_secure(cycle, accfd, hash);
+    cafd = ngx_autocert_mkdirat_secure(cycle, accfd, (char *) ca->account_dir);
     (void) ngx_autocert_close(accfd);
     if (cafd == -1) {
         (void) ngx_autocert_close(bfd);
@@ -378,9 +370,7 @@ ngx_autocert_prepare_account_key(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return NULL;
     }
 
-    /* One-time migration of the legacy flat key — PRIMARY CA only (M5). A
-     * single-CA deploy's flat <path>/account.key belongs to the first CA; a
-     * second CA must not claim it. */
+    /* Only the primary legacy CA can migrate <path>/account.key. */
     if (!migrate) {
         (void) ngx_autocert_close(cafd);
         (void) ngx_autocert_close(bfd);
@@ -407,7 +397,7 @@ ngx_autocert_prepare_account_key(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return NULL;
     }
 
-    /* Migrate <path>/account.key -> <path>/accounts/<ca_hash>/account.key,
+    /* Migrate <path>/account.key to the group's account directory,
      * both relative to pinned dir fds. RENAME_NOREPLACE never clobbers a key
      * that raced into the destination after our absence check. */
     if ( ngx_autocert_fstatat( cafd, "account.key", &st,
@@ -626,7 +616,7 @@ ngx_autocert_kick_handler(ngx_event_t *ev)
     if (ngx_autocert_ca_states == NULL) {
         ngx_autocert_ca_entry_t  *entries = acf.ca_list->elts;
         ngx_uint_t                n = acf.ca_list->nelts;
-        ngx_uint_t                i;
+        ngx_uint_t                i, migrate_flat_key;
 
         if (n > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_autocert_ca_state_t)) {
             ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
@@ -640,9 +630,19 @@ ngx_autocert_kick_handler(ngx_event_t *ev)
             ngx_add_timer(ev, NGX_AUTOCERT_KICK_RETRY);
             return;
         }
+        /*
+         * Ordinary-only configurations keep first-group migration. A flat key
+         * carries no CA identity, so a group switching to the Magnolia preset
+         * could otherwise leave its legacy key for a different group to claim.
+         */
+        migrate_flat_key = 1;
         for (i = 0; i < n; i++) {
             ngx_autocert_ca_states[i].entry = &entries[i];
+            if (entries[i].ca_conf.staging == NGX_AUTOCERT_STAGING_MAGNOLIA) {
+                migrate_flat_key = 0;
+            }
         }
+        ngx_autocert_ca_states[0].migrate_flat_key = migrate_flat_key;
         ngx_autocert_ca_states_n = n;
         ngx_autocert_cycle = cycle;
 
@@ -720,15 +720,15 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
                 ngx_autocert_sec_to_msec_clamped(acf.resolver_timeout);
 
             /*
-             * Pin the outbound client to the configured directory origin so the
-             * CA cannot redirect account-signed requests to another trusted
-             * HTTPS origin (SSRF-shaped hardening). The configured CA URL was
-             * already validated at postconfig, so a parse failure here is a
-             * hard startup error, not a skip. cycle->pool owns the host copy
-             * (worker lifetime, same as the client).
+             * Pin the directory origin and apply this group's preset and PQ
+             * transport policy. cycle->pool owns the host copy for the
+             * lifetime of the client.
              */
             if (ngx_autocert_acme_client_set_origin(&state->client, cycle->pool,
-                    &state->entry->ca_conf.ca)
+                    &state->entry->ca_conf.ca,
+                    state->entry->ca_conf.staging
+                    == NGX_AUTOCERT_STAGING_MAGNOLIA,
+                    state->entry->pqc_modes & NGX_AUTOCERT_PQC_REQUIRE)
                 != NGX_OK)
             {
                 ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
@@ -774,10 +774,8 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
         acct->handler = ngx_autocert_account_done;
         acct->data = state;             /* chain key: which CA engine this is */
 
-        /* M3/M5: per-CA account key <path>/accounts/<ca_hash>/account.key. Only
-         * the first CA (ca_idx 0) migrates the legacy flat key into its dir. */
         acct->key_path.data = ngx_autocert_prepare_account_key(cycle, &acf,
-                                  state->entry, ca_idx == 0, pool);
+                                  state->entry, state->migrate_flat_key, pool);
         if (acct->key_path.data == NULL) {
             ngx_destroy_pool(pool);
             ca_idx++;

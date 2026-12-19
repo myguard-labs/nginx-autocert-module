@@ -902,15 +902,14 @@ ngx_autocert_account_directory_done(ngx_autocert_acme_request_t *req,
 
             /* PQC-11c: RFC 9773 renewalInfo, optional. The CertID is
              * appended as a path segment and the GET goes through the
-             * origin-pinned client, so the URL passes the keyChange gates
-             * and carries no query. Anything else leaves ARI off for this
+             * origin-pinned client, so the URL must use an allowed origin
+             * and carry no query. Anything else leaves ARI off for this
              * CA; the local renewal window still applies. */
             if (ngx_autocert_json_object_str(root, "renewalInfo", &ri)
                    == NGX_OK
                 && ngx_autocert_account_json_safe(&ri)
                 && ngx_strlchr(ri.data, ri.data + ri.len, '?') == NULL
-                && ngx_autocert_acme_same_origin(req->pool, &ri,
-                                                 &acct->directory_url)
+                && ngx_autocert_acme_url_allowed(acct->client, req->pool, &ri)
                 && ngx_autocert_account_url_comparable(&ri))
             {
                 (void) ngx_autocert_account_dup(acct, &acct->renewal_info_url,

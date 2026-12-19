@@ -492,4 +492,74 @@ for bad in exa..mple.com -- _foo __; do
     echo "✓ catch-all (e): server_name $bad still rejected"
 done
 
+# autocert_staging presets: off | on | letsencrypt | magnolia. "on" stays the
+# Let's Encrypt staging alias; "magnolia" selects the Magnolia Insecure MTC CA.
+expect_reject "autocert_staging unknown preset" \
+    "    autocert_staging bogus;" \
+    "invalid value \"bogus\""
+expect_reject "autocert_staging duplicate" \
+    "    autocert_staging magnolia; autocert_staging on;" \
+    "is duplicate"
+expect_reject "autocert_staging magnolia + autocert_ca" \
+    "    autocert_staging magnolia; autocert_ca https://127.0.0.1:1/ca;" \
+    "mutually exclusive"
+
+# Write two vhosts with separate CA selectors. By default they claim the
+# same name so a conflict reports both effective URLs.
+write_staging_pair() {
+    write_catchall "autocert on;" \
+"    server { listen $PORT; server_name s.example.com; $1; }
+    server { listen $PORT; server_name ${3:-s.example.com}; $2; }"
+}
+
+MAGNOLIA_URL="https://acme.insecure.exp.magnolia-ca.dev/directory"
+LE_STAGING_URL="https://acme-staging-v02.api.letsencrypt.org/directory"
+
+write_staging_pair "autocert_staging magnolia" "autocert_staging letsencrypt"
+rc=0
+out=$("$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" 2>&1) || rc=$?
+if [ "$rc" -eq 0 ]; then
+    echo "::error::autocert_staging magnolia vs letsencrypt: same name accepted"
+    exit 1
+fi
+for want in "\"$MAGNOLIA_URL\"" "\"$LE_STAGING_URL\""; do
+    if ! grep -qF "$want" <<<"$out"; then
+        echo "::error::autocert_staging preset did not resolve to $want"
+        printf '%s\n' "$out" | sed 's/^/    /'
+        exit 1
+    fi
+done
+echo "✓ autocert_staging magnolia and letsencrypt resolve to their directories"
+
+# "on" and "letsencrypt" are one CA URL, so the shared name is not a conflict.
+write_staging_pair "autocert_staging on" "autocert_staging letsencrypt"
+expect_accept "autocert_staging on == letsencrypt"
+write_staging_pair "autocert_staging letsencrypt" "autocert_ca $LE_STAGING_URL"
+expect_accept "autocert_staging letsencrypt == explicit LE staging"
+write_staging_pair "autocert_staging magnolia" "autocert_staging magnolia"
+expect_accept "autocert_staging magnolia"
+write_staging_pair "autocert_staging off" "autocert_staging off"
+expect_accept "autocert_staging off"
+
+for first in "autocert_staging magnolia" "autocert_ca $MAGNOLIA_URL"; do
+    if [ "$first" = "autocert_staging magnolia" ]; then
+        second="autocert_ca $MAGNOLIA_URL"
+    else
+        second="autocert_staging magnolia"
+    fi
+    write_staging_pair "$first" "$second" explicit.example.com
+    run_catchall
+    [ "$CATCHALL_RC" -eq 0 ] || catchall_fail "mixed Magnolia: $first first"
+    expect_line_count "mixed Magnolia: $first first" 1 \
+        "[notice] autocert: 2 name(s) enabled for issuance across 2 CA(s)"
+done
+echo "✓ Magnolia preset and explicit directory use separate CA groups in both orders"
+
+write_staging_pair "autocert_staging magnolia" "autocert_ca $MAGNOLIA_URL"
+run_catchall
+[ "$CATCHALL_RC" -ne 0 ] || catchall_fail "mixed Magnolia: shared name accepted"
+expect_match_count "mixed Magnolia: shared name conflict" 1 \
+    "different origin policies for CA"
+echo "✓ Magnolia preset and explicit directory cannot claim the same name"
+
 echo "✓✓ config-time rejection checks verified"
