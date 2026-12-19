@@ -156,5 +156,6 @@ PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/test-acme-tra
 build_require objs-require-standalone 1
 PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" \
   python3 "$root/ci/pqc/test-module-order.py" \
-  "$scratch/nginx/objs-require-standalone/nginx" pq-select-strict pq-strict-routing
+  "$scratch/nginx/objs-require-standalone/nginx" \
+  pq-select-strict pq-strict-routing pq-strict-credentials
 printf '%s\n' "contract: nginx=$NGINX_VERSION openssl=$openssl_commit ietf=$ietf_commit backend-fixtures=plants-06 ietf-demo=plants-07"

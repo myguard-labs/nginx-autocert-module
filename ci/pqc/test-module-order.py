@@ -2728,6 +2728,7 @@ def pq_strict_client(
     address="127.0.0.1",
     send_sni=True,
     verify_ip=None,
+    client=None,
 ):
     cmd = [
         os.environ.get("PQC_OPENSSL", "openssl"), "s_client",
@@ -2741,6 +2742,9 @@ def pq_strict_client(
     )
     if advertise is not None:
         cmd += ["-requestCAfile", str(advertise)]
+    if client is not None:
+        cert, key = client
+        cmd += ["-cert", str(cert), "-key", str(key)]
     return subprocess.run(
         cmd,
         input=f"GET / HTTP/1.0\r\nHost: {name}\r\n\r\n".encode("ascii"),
@@ -2750,7 +2754,9 @@ def pq_strict_client(
     )
 
 
-def pq_strict_verify(result, label, expected_leaf, group_line, auth, body):
+def pq_strict_verify(
+    result, label, expected_leaf, group_line, auth, body, *, status=200
+):
     wire = result.stdout
     assert result.returncode == 0, (label, result.stderr.decode())
     assert b"Verify return code: 0 (ok)" in wire, (label, wire[-1600:])
@@ -2758,8 +2764,11 @@ def pq_strict_verify(result, label, expected_leaf, group_line, auth, body):
     assert b"New, TLSv1.3" in wire, (label, wire[-1600:])
     assert group_line in wire.splitlines(), (label, wire[-1600:])
     assert f"Peer signature type: {auth}\n".encode() in wire, (label, wire[-1600:])
-    assert b"HTTP/1.1 200 OK" in wire and body in wire, (label, wire[-1600:])
-    print(f"PASS {label}: verified {auth} leaf, {group_line.decode()}, HTTP 200")
+    assert f"HTTP/1.1 {status} ".encode() in wire and body in wire, (
+        label,
+        wire[-1600:],
+    )
+    print(f"PASS {label}: verified {auth} leaf, {group_line.decode()}, HTTP {status}")
 
 
 def pq_strict_reject(result, label, error):
@@ -2884,7 +2893,7 @@ http {{
     assert not ca.failures, ca.failures
 
 
-def plant_pq_routing_snapshot(path, name, root, leaf, key):
+def plant_pq_standalone_snapshot(path, name, root, leaf, key):
     """Write a local snapshot with the real leaf validity and trust anchor."""
     snapshot = path / "store" / ".pqc" / name / "standalone"
     snapshot.parent.parent.mkdir(mode=0o700, exist_ok=True)
@@ -2920,10 +2929,10 @@ def check_pq_strict_routing(nginx, path):
     ip_credential = pq_select_chain(
         path, "Routing IP Root", "routing-ip", san=f"IP:{ip}"
     )
-    plant_pq_routing_snapshot(path, NAME, *dns_credential)
-    plant_pq_routing_snapshot(path, ip, *ip_credential)
+    plant_pq_standalone_snapshot(path, NAME, *dns_credential)
+    plant_pq_standalone_snapshot(path, ip, *ip_credential)
     # The identifier and key are consistent, but the DNS-only leaf has no IP SAN.
-    plant_pq_routing_snapshot(path, wrong_ip, *dns_credential)
+    plant_pq_standalone_snapshot(path, wrong_ip, *dns_credential)
     dns_root, dns_leaf, _ = dns_credential
     ip_root, ip_leaf, _ = ip_credential
 
@@ -3068,6 +3077,239 @@ http {{
             result, f"{label} auto-default-no-sni", ordinary,
             classical_line, "ecdsa_secp256r1_sha256", b"ordinary sibling",
         )  # fmt: skip
+    finally:
+        stop_nginx(child)
+
+
+def pq_fixture_peer(port, name, groups, *, alpn=None):
+    """Read the peer of a fixture protocol with its own certificate checks."""
+    opts = ["-alpn", alpn] if alpn else []
+    wire, _ = openssl(
+        "s_client", "-connect", f"127.0.0.1:{port}", "-servername", name,
+        "-tls1_3", "-groups", groups, "-showcerts", "-no-CAfile", "-no-CApath",
+        "-no-CAstore", *opts, data=b"",
+    )  # fmt: skip
+    assert b"New, TLSv1.3" in wire, wire[-1600:]
+    return wire, der_pem(pem_der(wire))
+
+
+def check_pq_seeded_alpn(port, keyauth):
+    groups = "P-256:X25519MLKEM768"
+    wire, peer = pq_fixture_peer(port, NAME, groups, alpn="acme-tls/1")
+    assert b"ALPN protocol: acme-tls/1" in wire and b"HTTP/1." not in wire
+    san, _ = openssl("x509", "-noout", "-ext", "subjectAltName", data=peer)
+    assert san.splitlines()[-1].strip() == f"DNS:{NAME}".encode(), san
+    parsed, _ = openssl("asn1parse", data=peer)
+    digest = sha256(keyauth.encode()).upper().encode()
+    assert re.search(
+        rb"OBJECT *:1\.3\.6\.1\.5\.5\.7\.1\.31\n[^\n]*BOOLEAN *:255\n"
+        rb"[^\n]*OCTET STRING *\[HEX DUMP\]:0420" + digest + rb"$",
+        parsed,
+        re.MULTILINE,
+    ), parsed
+    print("PASS pq-strict-credentials acme-tls/1: SAN and critical acmeIdentifier")
+
+
+def check_pq_strict_credentials(nginx, path, source, client_ca, client_ca_key):
+    """PQC-14d: configured fallback sources and independent callback outcomes."""
+    path.mkdir(parents=True)
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    credential = pq_select_chain(
+        path, "Credentials Root", "server", san=f"DNS:{NAME},DNS:{THIRD}"
+    )
+    plant_pq_standalone_snapshot(path, NAME, *credential)
+    pq_root, pq_leaf, _ = credential
+
+    fallback = path / "fallback.pem"
+    fallback_key = path / "fallback.key"
+    cert_config = ""
+    if source != "bootstrap":
+        openssl(
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes", "-keyout", fallback_key, "-out", fallback, "-days", 1,
+            "-subj", f"/CN={OTHER}", "-addext", f"subjectAltName=DNS:{OTHER}",
+        )  # fmt: skip
+        cert_config = f"ssl_certificate {fallback}; ssl_certificate_key {fallback_key};"
+
+    client = untrusted_client = None
+    client_config = ""
+    if source == "inherited":
+        client_cert, client_key = path / "client.pem", path / "client.key"
+        csr, ext = path / "client.csr", path / "client.ext"
+        ext.write_text("extendedKeyUsage=clientAuth\n", encoding="ascii")
+        openssl(
+            "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes", "-keyout", client_key, "-out", csr, "-subj", "/CN=Fixture Client",
+        )  # fmt: skip
+        openssl(
+            "x509", "-req", "-in", csr, "-CA", client_ca, "-CAkey", client_ca_key,
+            "-out", client_cert, "-extfile", ext, "-set_serial", 1, "-days", 1,
+        )  # fmt: skip
+        client = (client_cert, client_key)
+        untrusted_cert, untrusted_key = path / "untrusted.pem", path / "untrusted.key"
+        openssl(
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes", "-keyout", untrusted_key, "-out", untrusted_cert, "-days", 1,
+            "-subj", "/CN=Untrusted Fixture Client",
+            "-addext", "extendedKeyUsage=clientAuth",
+        )  # fmt: skip
+        untrusted_client = (untrusted_cert, untrusted_key)
+        client_config = f"ssl_client_certificate {client_ca}; ssl_verify_client on;"
+
+    with socket.socket() as primary, socket.socket() as secondary:
+        primary.bind(("127.0.0.1", 0))
+        secondary.bind(("127.0.0.1", 0))
+        strict_port, auto_port = primary.getsockname()[1], secondary.getsockname()[1]
+
+    keyauth = "fixture-token.0123456789abcdef0123456789abcdef0123456789ab"
+    alpn_config = reject_vhost = ""
+    if source == "static":
+        plant_pq_standalone_snapshot(path, THIRD, *credential)
+        alpn_config = (
+            f"autocert_challenge tls-alpn-01; autocert_test_alpn {NAME} {keyauth};"
+        )
+        reject_vhost = f"""
+    server {{
+        listen 127.0.0.1:{strict_port} ssl;
+        server_name {THIRD};
+        {cert_config}
+        autocert on;
+        autocert_pqc require;
+        ssl_reject_handshake on;
+        return 200 "rejected server";
+    }}
+"""
+
+    local_cert = cert_config if source == "static" else ""
+    inherited_cert = cert_config if source == "inherited" else ""
+    body = f"strict {source}"
+    response = f"{body} $ssl_client_verify" if client else body
+    conf, log = path / "credentials.conf", path / "credentials.log"
+    log.touch()
+    conf.write_text(
+        f"""
+daemon off;
+master_process off;
+pid {path}/credentials.pid;
+error_log {log} debug;
+events {{ worker_connections 64; }}
+http {{
+    ssl_protocols TLSv1.3;
+    ssl_session_cache off;
+    ssl_session_tickets off;
+    {inherited_cert}
+    autocert_store_path {path}/store;
+    autocert_ca https://127.0.0.1:9/directory;
+    autocert_ca_trusted_certificate {path}/missing-acme-trust.pem;
+    {alpn_config}
+    server {{
+        listen 127.0.0.1:{strict_port} ssl default_server;
+        server_name {NAME} {OTHER};
+        {local_cert}
+        {client_config}
+        autocert on;
+        autocert_pqc require;
+        return 200 "{response}";
+    }}
+    server {{
+        listen 127.0.0.1:{auto_port} ssl default_server;
+        server_name {OTHER};
+        {local_cert}
+        autocert on;
+        autocert_pqc auto;
+        return 200 "auto {source}";
+    }}
+    {reject_vhost}
+}}
+""",
+        encoding="ascii",
+    )
+
+    hybrid = "X25519MLKEM768"
+    hybrid_line = f"Negotiated TLS1.3 group: {hybrid}".encode()
+    label = f"pq-strict-credentials {source}"
+    child = subprocess.Popen(
+        [nginx, "-p", str(path), "-c", str(conf), "-e", str(log)],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        wait_for(
+            lambda: "autocert: failed to build ACME client" in log.read_text(),
+            child, None, log, "ACME isolation check did not become ready",
+        )  # fmt: skip
+        assert str(path / "missing-acme-trust.pem") in log.read_text()
+
+        result = pq_strict_client(
+            strict_port, NAME, pq_root, groups=hybrid, advertise=pq_root, client=client
+        )
+        expected = f"{body} SUCCESS" if client else body
+        pq_strict_verify(
+            result, label, pq_leaf, hybrid_line, "mldsa65", expected.encode()
+        )
+
+        # OTHER has no managed snapshot. The generated bootstrap leaf is
+        # self-signed and has a localhost common name, with no DNS SAN.
+        if source == "bootstrap":
+            _, peer = pq_fixture_peer(auto_port, OTHER, "P-256")
+            fallback.write_bytes(peer)
+            names, _ = openssl("x509", "-noout", "-subject", "-issuer", data=peer)
+            assert names == b"subject=CN=localhost\nissuer=CN=localhost\n", names
+            openssl("verify", "-check_ss_sig", "-CAfile", fallback, fallback)
+            assert (
+                f'no usable cert for "{OTHER}", keeping bootstrap cert'
+                in log.read_text()
+            )
+            print(f"PASS {label} auto: served self-signed localhost bootstrap")
+        else:
+            result = pq_strict_client(auto_port, OTHER, fallback, groups="P-256")
+            pq_strict_verify(
+                result, f"{label} auto", fallback,
+                b"Peer Temp Key: ECDH, prime256v1, 256 bits",
+                "ecdsa_secp256r1_sha256", f"auto {source}".encode(),
+            )  # fmt: skip
+
+        result = pq_strict_client(
+            strict_port,
+            OTHER,
+            fallback,
+            groups=hybrid,
+            advertise=pq_root,
+            client=client,
+        )
+        pq_strict_reject(
+            result, f"{label} no snapshot", b"alert read:fatal:internal error"
+        )
+        assert b"-----BEGIN CERTIFICATE-----" not in result.stdout, label
+
+        if client:
+            for kind, cert_pair, message in (
+                ("missing", None, b"No required SSL certificate was sent"),
+                ("untrusted", untrusted_client, b"The SSL certificate error"),
+            ):
+                result = pq_strict_client(
+                    strict_port, NAME, pq_root, groups=hybrid,
+                    advertise=pq_root, client=cert_pair,
+                )  # fmt: skip
+                pq_strict_verify(
+                    result, f"{label} {kind} client cert", pq_leaf, hybrid_line,
+                    "mldsa65", message, status=400,
+                )  # fmt: skip
+        if source == "static":
+            result = pq_strict_client(
+                strict_port, THIRD, pq_root, groups=hybrid, advertise=pq_root
+            )
+            pq_strict_reject(
+                result,
+                f"{label} ssl_reject_handshake",
+                b"alert read:fatal:unrecognized name",
+            )
+            assert b"-----BEGIN CERTIFICATE-----" not in result.stdout, label
+            wait_for(
+                lambda: "autocert: seeded test tls-alpn-01 cert" in log.read_text(),
+                child, None, log, "TLS-ALPN fixture was not seeded",
+            )  # fmt: skip
+            check_pq_seeded_alpn(strict_port, keyauth)
     finally:
         stop_nginx(child)
 
@@ -8452,6 +8694,12 @@ def run_case(nginx, root, cert, key, scenario):
         return
     if scenario == "pq-strict-routing":
         check_pq_strict_routing(nginx, root / scenario)
+        return
+    if scenario == "pq-strict-credentials":
+        for source in ("static", "inherited", "bootstrap"):
+            check_pq_strict_credentials(
+                nginx, root / scenario / source, source, cert, key
+            )
         return
     if scenario in MLDSA:
         run_mldsa_case(nginx, root, cert, key, scenario)
