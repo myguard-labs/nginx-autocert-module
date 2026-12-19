@@ -520,6 +520,8 @@ cache_peer_ca_list(const SSL *ssl)
 #define ngx_autocert_close cache_close
 /* Keep the read fault and descriptor probes on the shared PEM reader. */
 #include "../../../src/ngx_http_autocert_crypto.c"
+/* Exercise strict selection in this private copy of the serve callback. */
+#define NGX_AUTOCERT_REQUIRE_STANDALONE_TEST 1
 #include "../../../src/ngx_autocert_serve.c"
 #undef SSL_version
 #undef SSL_get_shared_sigalgs
@@ -3164,6 +3166,85 @@ check_pq_trusts(void)
     check_step = NULL;
 }
 
+static ngx_int_t
+strict_consumer(SSL *ssl, void *arg)
+{
+    ngx_int_t *input = arg;
+    ngx_int_t verdict = *input;
+
+    *input = NGX_AGAIN;                 /* prove the callback was invoked */
+    if (verdict == NGX_OK) {
+        CHECK(SSL_use_certificate(ssl, leaf) == 1);
+        CHECK(SSL_use_PrivateKey(ssl, leaf_key) == 1);
+    }
+    return verdict;
+}
+
+
+static void
+check_pq_strict_callback(ngx_autocert_slot_t *slot)
+{
+    static const struct {
+        const char *label;
+        ngx_int_t verdict;
+        int accepted, bad_key;
+    } cases[] = {
+        { "strict consumer NGX_ERROR", NGX_ERROR, 0, 0 },
+        { "strict consumer NGX_OK", NGX_OK, 0, 0 },
+        { "strict consumer NGX_DECLINED", NGX_DECLINED, 1, 0 },
+        { "strict standalone install failure", NGX_DECLINED, 0, 1 },
+    };
+    struct sockaddr peer = { .sa_family = AF_INET };
+    ngx_listening_t listener = { .type = SOCK_STREAM };
+    ngx_connection_t connection = {
+        .log = &connection_log, .listening = &listener, .sockaddr = &peer
+    };
+    SSL *ssl;
+    EVP_PKEY *good = slot->key;
+    EVP_PKEY *wrong = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+    unsigned i;
+
+    CHECK(wrong != NULL);
+    CHECK(ngx_autocert_cert_cb_next == NULL);
+    vhost.pq_load = NGX_AUTOCERT_PQ_SERVE_REQUIRE;
+    ngx_autocert_cert_cb_next = strict_consumer;
+    ngx_autocert_cert_cb_next_cycle = &cycle;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ngx_int_t verdict = cases[i].verdict;
+
+        check_step = cases[i].label;
+        ngx_autocert_cert_cb_next_arg = &verdict;
+        slot->key = cases[i].bad_key ? wrong : good;
+        pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+        ssl = SSL_new(ssl_ctx);
+        CHECK(ssl != NULL && SSL_set_tlsext_host_name(ssl, PQS) == 1);
+        CHECK(SSL_set_ex_data(ssl, ngx_ssl_connection_index, &connection) == 1);
+        CHECK(ngx_http_autocert_cert_cb(ssl, &vhost) == cases[i].accepted);
+        CHECK(verdict == NGX_AGAIN);
+        CHECK(fake_version_calls == (cases[i].verdict == NGX_DECLINED ? 1U : 0U));
+        if (cases[i].accepted) {
+            CHECK(SSL_get_certificate(ssl) == slot->cert);
+            CHECK(pqs_certs(ssl) == 1);
+        } else if (cases[i].verdict == NGX_OK) {
+            CHECK(SSL_get_certificate(ssl) == leaf);
+        } else if (cases[i].bad_key) {
+            CHECK(SSL_get_certificate(ssl) == NULL && pqs_certs(ssl) == 0);
+        }
+        SSL_free(ssl);
+        ERR_clear_error();
+        printf("PASS %s\n", cases[i].label);
+    }
+    ngx_autocert_cert_cb_next_arg = NULL;
+    ngx_autocert_cert_cb_next_cycle = NULL;
+    ngx_autocert_cert_cb_next = NULL;
+    slot->key = good;
+    EVP_PKEY_free(wrong);
+    vhost.pq_load = NGX_AUTOCERT_PQ_SERVE_AUTO;
+    pqs_client(0, NULL, 0, NULL);
+    check_step = NULL;
+}
+
+
 /*
  * PQC-13a through the real callback: the held standalone replaces the
  * classical slot only for TLS 1.3, a shared mldsa65 AND a CA name issuing its
@@ -3206,6 +3287,7 @@ check_pq_select(void)
     CHECK(fake_chain_calls == 1 && fake_chain_x == c->pq[0].slot.cert
           && fake_chain_pk == c->pq[0].slot.key
           && fake_chain_sk == c->pq[0].slot.chain);
+    check_pq_strict_callback(&c->pq[0].slot);
     pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_ROOT));
     SSL_free(pqs_serve("select: mldsa65, the intermediate's issuer", PQS, 1));
 

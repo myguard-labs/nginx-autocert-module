@@ -47,10 +47,13 @@
 #define NGX_AUTOCERT_REQUIRE_GROUPS                                            \
     "X25519MLKEM768:?SecP256r1MLKEM768:?SecP384r1MLKEM1024"
 
-/* Accept "autocert_pqc require" with key exchange enforcement only. This
- * does not enforce PQ credentials or ACME policy, so it stays test-only. */
+/* Accept "autocert_pqc require" in test builds for key exchange and, with
+ * a separate opt-in, scoped standalone authentication. */
 #if (NGX_AUTOCERT_TEST && NGX_AUTOCERT_TEST_PQC_REQUIRE)
-#define NGX_AUTOCERT_REQUIRE_KEX_ONLY  1
+#define NGX_AUTOCERT_REQUIRE_TEST  1
+#if (NGX_AUTOCERT_TEST_PQC_REQUIRE_STANDALONE)
+#define NGX_AUTOCERT_REQUIRE_STANDALONE_TEST  1
+#endif
 #endif
 
 

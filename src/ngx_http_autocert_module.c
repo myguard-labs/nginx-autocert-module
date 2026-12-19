@@ -1399,18 +1399,27 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     ascf->pqc_acme = ngx_http_autocert_pqc_acme(amcf, &ascf->ca_conf, caps);
 
     if (ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE) {
-#if (NGX_AUTOCERT_REQUIRE_KEX_ONLY)
+#if (NGX_AUTOCERT_REQUIRE_TEST)
         if (ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS) {
+#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST)
+            const char *test_policy = "key exchange and standalone "
+                "authentication for full managed HTTP TLS handshakes "
+                "with SNI over TCP";
+#else
+            const char *test_policy = "key exchange only";
+#endif
+
             /* The ClientHello callback limits each connection routed here
              * to TLS 1.3 and the strict hybrid groups. */
             ascf->pqc_tls = NGX_AUTOCERT_PQC_REQUIRE_GROUPS;
             amcf->pqc_require = 1;
             ngx_log_error(NGX_LOG_WARN, cf->log, 0,
                           "autocert: pqc server \"%V\" mode=require tls=%s "
-                          "acme=classic(%s): test build enforces key "
-                          "exchange only", &cscf->server_name,
+                          "acme=classic(%s): test build enforces %s",
+                          &cscf->server_name,
                           ngx_http_autocert_pqc_reason(ascf->pqc_tls),
-                          ngx_http_autocert_pqc_reason(ascf->pqc_acme));
+                          ngx_http_autocert_pqc_reason(ascf->pqc_acme),
+                          test_policy);
             return NGX_OK;
         }
 #endif
