@@ -1,5 +1,6 @@
 /*
- * Unit test for the URL comparison behind the 409 keyChange decision:
+ * Unit tests for the client origin pin and the URL comparison behind the
+ * 409 keyChange decision:
  *   ngx_autocert_acme_compare_resource()  same / different / unknown
  *   ngx_autocert_account_url_comparable() refuses URLs that prove nothing
  *
@@ -90,6 +91,75 @@ comparable(const char *url)
 }
 
 
+static ngx_int_t
+check_origin(ngx_autocert_acme_client_t *client, const char *url)
+{
+    ngx_autocert_acme_request_t  req;
+
+    ngx_memzero(&req, sizeof(req));
+    req.client = client;
+    req.pool = pool;
+    req.log = pool->log;
+    req.url = str(url);
+
+    if (ngx_autocert_acme_parse_url(&req) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    return ngx_autocert_acme_check_origin(&req);
+}
+
+
+static void
+test_magnolia_origins(void)
+{
+    ngx_autocert_acme_client_t  preset, explicit, le;
+    ngx_str_t                   directory, le_directory, renewal;
+    const char                 *resource =
+        "https://insecure.exp.magnolia-ca.dev/cert/1";
+
+    ngx_memzero(&preset, sizeof(preset));
+    ngx_memzero(&explicit, sizeof(explicit));
+    ngx_memzero(&le, sizeof(le));
+    directory = str("https://acme.insecure.exp.magnolia-ca.dev/directory");
+    le_directory = str("https://acme-staging-v02.api.letsencrypt.org/directory");
+    renewal = str("https://insecure.exp.magnolia-ca.dev/renewal-info");
+
+    CHECK(!ngx_autocert_acme_url_allowed(&preset, pool, &renewal),
+          "renewalInfo: rejects the resource URL before the client is pinned");
+    CHECK(ngx_autocert_acme_client_set_origin(&preset, pool, &directory, 1, 0)
+          == NGX_OK, "Magnolia preset: set the directory origin");
+    CHECK(ngx_autocert_acme_client_set_origin(&explicit, pool, &directory, 0, 0)
+          == NGX_OK, "explicit Magnolia URL: set the same directory origin");
+    CHECK(ngx_autocert_acme_client_set_origin(&le, pool, &le_directory, 0, 0)
+          == NGX_OK, "LE staging: set the directory origin");
+    CHECK(check_origin(&preset, "https://acme.insecure.exp.magnolia-ca.dev/nonce")
+          == NGX_OK, "Magnolia preset: accepts the directory origin");
+    CHECK(check_origin(&preset, resource) == NGX_OK,
+          "Magnolia preset: accepts certificate URL on the resource origin");
+    CHECK(check_origin(&preset, "https://INSECURE.exp.magnolia-ca.dev:443/cert/1")
+          == NGX_OK, "Magnolia preset: accepts host case and explicit port 443");
+    CHECK(ngx_autocert_acme_url_allowed(&preset, pool, &renewal),
+          "Magnolia preset: accepts renewalInfo on the resource origin");
+    CHECK(check_origin(&explicit, "https://acme.insecure.exp.magnolia-ca.dev/nonce")
+          == NGX_OK, "explicit Magnolia URL: accepts the directory origin");
+    CHECK(check_origin(&explicit, resource) == NGX_ERROR,
+          "explicit Magnolia URL: rejects the preset resource origin");
+    CHECK(!ngx_autocert_acme_url_allowed(&explicit, pool, &renewal),
+          "explicit Magnolia URL: rejects renewalInfo on the resource origin");
+    CHECK(check_origin(&le, "https://acme-staging-v02.api.letsencrypt.org/nonce")
+          == NGX_OK, "LE staging: accepts the directory origin");
+    CHECK(check_origin(&le, resource) == NGX_ERROR,
+          "LE staging: rejects the Magnolia resource origin");
+    CHECK(check_origin(&preset, "https://third.example/cert/1") == NGX_ERROR,
+          "Magnolia preset: rejects a third origin");
+    CHECK(check_origin(&preset, "http://insecure.exp.magnolia-ca.dev/cert/1")
+          == NGX_ERROR, "Magnolia preset: rejects HTTP on the resource host");
+    CHECK(check_origin(&preset, "https://insecure.exp.magnolia-ca.dev:444/cert/1")
+          == NGX_ERROR, "Magnolia preset: rejects a different resource port");
+}
+
+
 /* The 409 decision in rollover_done: a Location outside the account's
  * origin stays unknown (kid already passed that check against the directory
  * URL), only a byte-identical Location promotes, and only a comparison of
@@ -153,6 +223,8 @@ main(void)
         fprintf(stderr, "FAIL: could not create pool\n");
         return 1;
     }
+
+    test_magnolia_origins();
 
     /* compare_resource: three states. */
     CHECK(compare(kid, kid) == NGX_OK, "compare: identical URLs are the same");

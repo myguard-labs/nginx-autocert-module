@@ -46,6 +46,12 @@
 #define NGX_HTTP_AUTOCERT_STAGING_CA \
     "https://acme-staging-v02.api.letsencrypt.org/directory"
 
+/* Magnolia "Insecure" experimental MTC CA (Geomys): no domain validation,
+ * challenges succeed at once, issues untrusted Merkle Tree Certificates. CI
+ * and client testing only; best effort, no availability promise. */
+#define NGX_HTTP_AUTOCERT_STAGING_MAGNOLIA_CA \
+    "https://acme.insecure.exp.magnolia-ca.dev/directory"
+
 #define NGX_HTTP_AUTOCERT_WK_PREFIX  "/.well-known/acme-challenge/"
 
 /* Challenge token store zone: small; one node per in-flight authorization. */
@@ -126,6 +132,14 @@ static ngx_conf_enum_t ngx_http_autocert_pqc_modes[] = {
     { ngx_null_string, 0 }
 };
 
+static ngx_conf_enum_t ngx_http_autocert_staging_presets[] = {
+    { ngx_string("off"), NGX_AUTOCERT_STAGING_OFF },
+    { ngx_string("on"), NGX_AUTOCERT_STAGING_LETSENCRYPT },
+    { ngx_string("letsencrypt"), NGX_AUTOCERT_STAGING_LETSENCRYPT },
+    { ngx_string("magnolia"), NGX_AUTOCERT_STAGING_MAGNOLIA },
+    { ngx_null_string, 0 }
+};
+
 static ngx_command_t ngx_http_autocert_commands[] = {
 
     /*
@@ -172,13 +186,14 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       ngx_conf_set_str_slot, NGX_HTTP_SRV_CONF_OFFSET,
       offsetof( ngx_http_autocert_srv_conf_t, ca_conf.ca ), NULL },
 
-    /* Shorthand for the LE staging directory URL; mutually exclusive with
+    /* Shorthand for a test CA directory URL; mutually exclusive with
      * autocert_ca. Use in CI/CD to exercise the full issuance flow without
      * consuming production rate limits. */
     { ngx_string( "autocert_staging" ),
-      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_FLAG,
-      ngx_conf_set_flag_slot, NGX_HTTP_SRV_CONF_OFFSET,
-      offsetof( ngx_http_autocert_srv_conf_t, ca_conf.staging ), NULL },
+      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
+      ngx_conf_set_enum_slot, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof( ngx_http_autocert_srv_conf_t, ca_conf.staging ),
+      &ngx_http_autocert_staging_presets },
 
     /*
      * D5 (#16): declare wildcard SAN(s) for this scope without putting a
@@ -907,10 +922,9 @@ ngx_http_autocert_create_srv_conf(ngx_conf_t *cf)
     ascf->pqc_mode = NGX_CONF_UNSET_UINT;
     ascf->pqc_prefer_hybrid = NGX_CONF_UNSET;
 
-    /* M1 prep: per-server CA knobs unset until M4 wires SRV-scope directives +
-     * merge. ca_conf str fields are zeroed by pcalloc (= unset); only the flag
-     * needs an explicit UNSET so a future merge_value can detect "not set". */
-    ascf->ca_conf.staging = NGX_CONF_UNSET;
+    /* pcalloc leaves the CA strings unset. The staging preset needs an
+     * explicit sentinel so the merge can distinguish unset from off. */
+    ascf->ca_conf.staging = NGX_CONF_UNSET_UINT;
 
     /* D5: UNSET_PTR so merge can tell "no autocert_wildcard here" from "empty".
      */
@@ -957,15 +971,16 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
     {
         ngx_flag_t  inherit_selector;
 
-        /* staging starts NGX_CONF_UNSET (create_srv_conf); ca starts NULL. */
+        /* staging starts NGX_CONF_UNSET_UINT; ca starts NULL. */
         inherit_selector = (conf->ca_conf.ca.data == NULL
-                            && conf->ca_conf.staging == NGX_CONF_UNSET);
+                            && conf->ca_conf.staging == NGX_CONF_UNSET_UINT);
 
         if (inherit_selector) {
             conf->ca_conf.ca = prev->ca_conf.ca;
             conf->ca_conf.staging = prev->ca_conf.staging;
         }
-        ngx_conf_init_value(conf->ca_conf.staging, 0);
+        ngx_conf_init_uint_value(conf->ca_conf.staging,
+                                 NGX_AUTOCERT_STAGING_OFF);
 
         if (inherit_selector) {
             if (conf->ca_conf.ca_certificate.data == NULL) {
@@ -1018,19 +1033,25 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
  * staging<->ca mutual exclusion, default/staging CA URL, ca_certificate made
  * absolute (the worker-0 driver loads it with a plain OpenSSL call from an
  * undefined CWD), and EAB key-id<->HMAC both-or-neither. Run per distinct
- * effective server ca_conf in postconfig, before grouping names by CA URL.
+ * effective server ca_conf in postconfig, before grouping names.
  */
 static ngx_int_t
 ngx_http_autocert_resolve_ca_conf(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac)
 {
-    if (cac->staging) {
+    if (cac->staging != NGX_AUTOCERT_STAGING_OFF) {
         if (cac->ca.data != NULL) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                 "\"autocert_staging\" and \"autocert_ca\" are mutually "
                 "exclusive");
             return NGX_ERROR;
         }
-        ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_STAGING_CA);
+
+        if (cac->staging == NGX_AUTOCERT_STAGING_MAGNOLIA) {
+            ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_STAGING_MAGNOLIA_CA);
+
+        } else {
+            ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_STAGING_CA);
+        }
 
     } else if (cac->ca.data == NULL) {
         ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_DEFAULT_CA);
@@ -1421,13 +1442,24 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
 }
 
 
+/* Only the Magnolia preset changes the origin policy for a given URL. */
+static ngx_uint_t
+ngx_http_autocert_same_ca_group(ngx_autocert_ca_conf_t *a,
+    ngx_autocert_ca_conf_t *b)
+{
+    return (a->staging == NGX_AUTOCERT_STAGING_MAGNOLIA)
+           == (b->staging == NGX_AUTOCERT_STAGING_MAGNOLIA)
+           && a->ca.len == b->ca.len
+           && ngx_strncmp(a->ca.data, b->ca.data, a->ca.len) == 0;
+}
+
+
 static void
 ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
 {
     ngx_http_core_srv_conf_t     **cscfp = servers->elts;
     ngx_autocert_ca_entry_t       *entries = groups->elts;
     ngx_http_autocert_srv_conf_t  *ascf;
-    ngx_str_t                     *url;
     ngx_uint_t                     s, n;
 
     /* Catch-all vhosts may add no name but still contribute policy to an
@@ -1438,11 +1470,9 @@ ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
             continue;
         }
 
-        url = &ascf->ca_conf.ca;
         for (n = 0; n < groups->nelts; n++) {
-            if (entries[n].ca_conf.ca.len != url->len
-                || ngx_strncmp(entries[n].ca_conf.ca.data, url->data, url->len)
-                   != 0)
+            if (!ngx_http_autocert_same_ca_group(&entries[n].ca_conf,
+                                                &ascf->ca_conf))
             {
                 continue;
             }
@@ -1459,9 +1489,8 @@ ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
 
 
 /*
- * M2: find (or create) the ca_list entry for a CA, keyed by its canonical
- * directory URL. ca_hash = SHA-256(url)[:8] as 16 lowercase hex, used by M3 for
- * the per-CA account dir. Returns NULL on alloc failure.
+ * Find or create the entry for a CA group. Returns NULL on allocation failure
+ * or conflicting settings within a group.
  */
 static ngx_autocert_ca_entry_t *
 ngx_http_autocert_ca_entry(ngx_conf_t *cf,
@@ -1470,25 +1499,19 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
     static const u_char       hex[] = "0123456789abcdef";
     ngx_autocert_ca_entry_t  *e;
     ngx_uint_t                i;
+    size_t                    dir_len;
+    u_char                   *dir;
     u_char                    md[SHA256_DIGEST_LENGTH];
 
     e = amcf->ca_list->elts;
     for (i = 0; i < amcf->ca_list->nelts; i++) {
-        if ( e[i].ca_conf.ca.len != cac->ca.len ||
-             ngx_strncmp( e[i].ca_conf.ca.data, cac->ca.data, cac->ca.len ) !=
-                 0 ) {
+        if (!ngx_http_autocert_same_ca_group(&e[i].ca_conf, cac)) {
             continue;
         }
 
         /*
-         * Same CA URL => same ACME account (account dir is keyed on the URL
-         * hash). The CA-bound ancillary knobs must therefore agree too: the
-         * group resolves to ONE trust bundle + ONE EAB credential, and grouping
-         * keys only on the URL, so two vhosts that name the same CA URL with a
-         * different trust bundle, issuance certificate or EAB would share
-         * one CA account group, so the second configuration could not take
-         * effect.
-         * Reject the conflict.
+         * Each group uses a single account, trust bundle, issuance anchor and
+         * EAB credential. Reject conflicting settings in the same group.
          */
         /*
          * Compare lengths first, and only ngx_strncmp() when the shared length
@@ -1521,7 +1544,7 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
                 "autocert: CA \"%V\" is configured with conflicting "
                 "\"autocert_ca_trusted_certificate\" / "
                 "\"autocert_ca_issuance_certificate\" / \"autocert_eab_*\" "
-                "across servers; one CA URL must use one trust bundle, one "
+                "across servers; one CA group must use one trust bundle, one "
                 "issuance anchor and one EAB credential", &cac->ca);
             return NULL;
         }
@@ -1540,26 +1563,29 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
         return NULL;
     }
 
-    /*
-     * Per-CA account-dir key: leading 64 bits of SHA-256(canonical CA URL),
-     * 16 lowercase hex. crc32/hex8 was too short — two distinct CA URLs could
-     * collide and then share one accounts/<hash>/account.key, breaking the
-     * promised per-CA key isolation. 64 bits makes that collision infeasible.
-     */
+    /* Prefix only the new preset's account directory so explicit URLs keep
+     * their existing paths and never share rollover state with the preset. */
     if (SHA256(cac->ca.data, cac->ca.len, md) == NULL) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "autocert: SHA256() failed hashing CA URL \"%V\"",
                            &cac->ca);
         return NULL;
     }
-    for (i = 0; i < NGX_AUTOCERT_CA_HASH_HEX / 2; i++) {
-        e->ca_hash[2 * i]     = hex[md[i] >> 4];
-        e->ca_hash[2 * i + 1] = hex[md[i] & 0xf];
+    dir = e->account_dir;
+    if (cac->staging == NGX_AUTOCERT_STAGING_MAGNOLIA) {
+        dir = ngx_cpymem(dir, NGX_AUTOCERT_CA_MAGNOLIA_PREFIX,
+                         sizeof(NGX_AUTOCERT_CA_MAGNOLIA_PREFIX) - 1);
     }
-    e->ca_hash[NGX_AUTOCERT_CA_HASH_HEX] = '\0';
+
+    for (i = 0; i < NGX_AUTOCERT_CA_HASH_HEX / 2; i++) {
+        *dir++ = hex[md[i] >> 4];
+        *dir++ = hex[md[i] & 0xf];
+    }
+    *dir = '\0';
+    dir_len = dir - e->account_dir;
 
     /*
-     * M3: per-CA account key path = <path>/accounts/<ca_hash>/account.key.
+     * Per-group account key: <path>/accounts/<account_dir>/account.key.
      * amcf->path is already absolute here (init_main_conf ran first). The
      * driver mkdir's the dirs + migrates the old flat <path>/account.key at
      * runtime.
@@ -1569,7 +1595,7 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
         size_t   len;
 
         len = amcf->path.len + sizeof("/accounts/") - 1
-              + NGX_AUTOCERT_CA_HASH_HEX + sizeof("/account.key") - 1;
+              + dir_len + sizeof("/account.key") - 1;
         p = ngx_pnalloc(cf->pool, len + 1);
         if (p == NULL) {
             return NULL;
@@ -1578,7 +1604,7 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
         e->account_key_path.len = len;
         p = ngx_cpymem(p, amcf->path.data, amcf->path.len);
         p = ngx_cpymem(p, "/accounts/", sizeof("/accounts/") - 1);
-        p = ngx_cpymem(p, e->ca_hash, NGX_AUTOCERT_CA_HASH_HEX);
+        p = ngx_cpymem(p, e->account_dir, dir_len);
         p = ngx_cpymem(p, "/account.key", sizeof("/account.key") - 1);
         *p = '\0';
     }
@@ -1835,10 +1861,19 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
         }
 
         if (owner != NULL
-            && (owner->ca_conf.ca.len != cac->ca.len
-                || ngx_strncmp(owner->ca_conf.ca.data, cac->ca.data,
-                               cac->ca.len) != 0))
+            && !ngx_http_autocert_same_ca_group(&owner->ca_conf, cac))
         {
+            if (owner->ca_conf.ca.len == cac->ca.len
+                && ngx_strncmp(owner->ca_conf.ca.data, cac->ca.data,
+                               cac->ca.len) == 0)
+            {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                    "autocert: server name \"%V\" is claimed by two vhosts "
+                    "with different origin policies for CA \"%V\"",
+                    &name, &cac->ca);
+                return NGX_ERROR;
+            }
+
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                 "autocert: server name \"%V\" is claimed by two vhosts "
                 "with different CAs (\"%V\" vs \"%V\"); one name issues "
@@ -2109,10 +2144,9 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
 
         amain = ngx_http_conf_get_module_srv_conf(cf, ngx_http_autocert_module);
         dflt = amain->ca_conf;
-        /* main-level srv_conf is never a merge child, so staging is still
-         * NGX_CONF_UNSET (truthy!) when the directive was absent — default it
-         * before resolve, exactly as merge_srv_conf does for real servers. */
-        ngx_conf_init_value(dflt.staging, 0);
+        /* The main-level srv_conf never goes through the child merge.
+         * Apply the same default here before resolving its CA. */
+        ngx_conf_init_uint_value(dflt.staging, NGX_AUTOCERT_STAGING_OFF);
         if (ngx_http_autocert_resolve_ca_conf(cf, &dflt) != NGX_OK) {
             return NGX_ERROR;
         }
@@ -2148,7 +2182,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         /* M4: this server's effective (merged) CA config, resolved + validated
          * in place — defaults the CA URL, applies staging<->ca exclusion, makes
          * ca_certificate absolute, enforces EAB both-or-neither. Must run
-         * before the ca_list lookup, which keys on the resolved cac->ca URL.
+         * before looking up the CA group.
          * The ca_list entry itself is created LAZILY below, only when a
          * globally-new name actually joins it, so a skip-only / duplicate-only
          * server never makes an empty CA group (the invariant M5 relies on). */

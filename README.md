@@ -141,7 +141,7 @@ http {
                                                  #   with a 400 invalidContact.
     autocert_ca         https://acme-v02.api.letsencrypt.org/directory;
                                                  # http,server | default: LE production (mutually exclusive with autocert_staging)
-    autocert_staging    off;                     # http,server | default: off          (on = LE staging directory)
+    autocert_staging    off;                     # http,server | default: off (on or letsencrypt = LE staging, magnolia = Magnolia test CA)
     autocert_store_path       /var/lib/autocert;       # http only   | default: autocert     (relative → resolved against nginx prefix)
     autocert_store_layout      default;                 # http only   | default: default       (default | certbot)
     autocert_key_type   p384;                     # http only   | default: p384          (p384 | p256 | rsa2048 | rsa3072(=rsa) | rsa4096; list up to one EC + one RSA for a dual cert)
@@ -238,8 +238,8 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert on\|off` | http, server | `off` | Master switch. A `server{}`-level `autocert on` is what seeds the empty cert arrays so a cert-less vhost still builds an SSL_CTX. |
 | `autocert_contact <email>` | http, server | (none) | ACME account contact email — a **bare** address, no `mailto:` prefix (the module adds one). One `@`, non-empty both sides. Picked per CA group — the first non-empty contact from a vhost in that group. (Was the optional 2nd arg of `autocert on`.) |
 | `autocert_wildcard *.rest [*.rest …]` | http, server | (none) | Declare wildcard SAN(s) for this scope **without** putting `*.` in `server_name` (which would also make the vhost a subdomain catch-all). In `http{}` it applies to every enabled vhost; a `server{}` occurrence adds to that vhost. **dns-01 only.** A concrete `server_name` the wildcard covers (one leading label, e.g. `a.example.com` under `*.example.com`) is served from the wildcard cert, not issued separately. Repeatable; sole-leading-label form only. |
-| `autocert_ca <url>` | http, server | LE production `https://acme-v02.api.letsencrypt.org/directory` | ACME directory URL to issue against. Distinct effective URLs become distinct CA groups. Mutually exclusive with `autocert_staging`. |
-| `autocert_staging on\|off` | http, server | `off` | Shorthand for the LE staging directory (`https://acme-staging-v02.api.letsencrypt.org/directory`). For CI; no production rate limits. Mutually exclusive with `autocert_ca`. |
+| `autocert_ca <url>` | http, server | LE production `https://acme-v02.api.letsencrypt.org/directory` | ACME directory URL to issue against. Distinct effective URLs become distinct CA groups. An explicit URL keeps the single-origin pin. Mutually exclusive with selecting a staging CA. |
+| `autocert_staging off\|on\|letsencrypt\|magnolia` | http, server | `off` | Shorthand for a test CA directory. `on` and `letsencrypt` select LE staging (`https://acme-staging-v02.api.letsencrypt.org/directory`). `magnolia` selects the [Magnolia Insecure test CA](#magnolia-test-ca). |
 | `autocert_ca_trusted_certificate <file>` | http, server | (none) | PEM trust bundle verifying a private CA's TLS endpoint. CA-bound: a server that overrides the CA does **not** inherit it. Made absolute against the nginx prefix. |
 | `autocert_ca_issuance_certificate <file>` | http, server | (none) | PEM trust anchor the **issued certificate chain** must verify against, checked before a new cert can replace the live one. Defence in depth against a buggy or compromised CA. Unset = no chain verification (the default; the check is opt-in). **Not** the same as `autocert_ca_trusted_certificate` — that anchors the CA's TLS *endpoint*, and a CA may serve its API under one root while signing certificates under another, in which case pointing this at the transport bundle rejects every issuance. Point it at the CA's issuing certificate or its root; an intermediate is accepted as the terminating anchor. CA-bound; made absolute against the nginx prefix. |
 | `autocert_eab_kid <key-id>` | http, server | (none) | EAB key identifier ([RFC 8555 §7.3.4](https://datatracker.ietf.org/doc/html/rfc8555#section-7.3.4)) for CAs requiring External Account Binding. Both-or-neither with `autocert_eab_hmac_key`. CA-bound. |
@@ -696,6 +696,33 @@ certificate while a matching managed certificate is unavailable.
 
 ---
 
+## Magnolia test CA
+
+`autocert_staging magnolia;` selects the Insecure service of the Magnolia
+experimental Merkle Tree Certificate (MTC) CA run by Geomys
+(`https://acme.insecure.exp.magnolia-ca.dev/directory`). Use this service
+only for tests. The service skips domain validation, so the test name needs
+no public address or DNS records.
+
+```nginx
+autocert_staging      magnolia;
+autocert_renew_before 2d;
+```
+
+The preset permits ACME requests to its directory origin and to
+`https://insecure.exp.magnolia-ca.dev:443`, which serves resources such as
+certificates and `renewalInfo`. TLS endpoint verification applies to both
+origins. An explicit `autocert_ca` using the same directory URL keeps the
+directory-only pin and uses a separate ACME client and account. A certificate
+name can belong to only one group.
+
+The opt-in `ci/tests/e2e/magnolia-live.sh` fixture checks live EC and RSA
+issuance. It requires outbound HTTPS and Python 3 with the `cryptography`
+package. nginx sends DNS queries directly to literal nameservers from the runner’s
+`/etc/resolv.conf`; those servers must resolve the CA hosts and be reachable from
+the runner. Set `MAGNOLIA_RESOLV_CONF` to an alternate resolver file when needed.
+The fixture requests IPv4 answers and stays outside the default test suite.
+
 ## Store layout
 
 The store root is `autocert_store_path` (default `autocert`, resolved against the nginx
@@ -813,15 +840,25 @@ flush and atomic NTFS file replacement.
 **Account keys** (per CA, both layouts):
 
 ```
-<path>/accounts/<ca_hash>/account.key      # 0600, unencrypted PKCS#8 PEM
+<path>/accounts/<account_dir>/account.key  # 0600, unencrypted PKCS#8 PEM
 <path>/accounts/                            # 0700
-<path>/accounts/<ca_hash>/                  # 0700
+<path>/accounts/<account_dir>/              # 0700
 ```
 
-`<ca_hash>` is the leading 64 bits of `SHA-256(<canonical CA URL>)` as 16 lowercase
-hex chars. Staging and production are different URLs → different hashes → fully
-isolated accounts. The account key is rejected on load unless it is a regular file,
-owned by the worker's euid, with no group/other permission bits.
+`<account_dir>` uses the leading 64 bits of `SHA-256(<canonical CA URL>)` as 16
+lowercase hex digits. The Magnolia preset adds the prefix `magnolia-` to its
+directory name. The account key is rejected on load unless it is a regular
+file owned by the worker's effective user, with no group or other permission
+bits. With a Magnolia preset group active, a legacy flat `<path>/account.key`
+stays in place and each group uses its scoped key. In configurations without
+the preset, the first CA group can still migrate that flat key at startup.
+Before enabling a Magnolia group on an existing store with a legacy flat key,
+start the established ordinary-only configuration and let its owning ordinary
+CA migrate the eligible legacy key. Verify that the intended CA has its
+established scoped account key before enabling Magnolia. In a mixed startup,
+if that scoped key is absent, a fresh account key is created. A CA requiring
+the original account may reject registration or renewal. Preserve the ordinary
+CA configuration during this staged upgrade.
 
 **Permissions — the store must be writable by the worker user.** Worker 0 creates
 and writes everything under `autocert_store_path`, so that tree must be owned by the
@@ -879,12 +916,13 @@ If a previous run created the store as root, fix it once with
    Use `autocert_staging on;` to exercise issuance against staging.
    This uses a separate ACME account and keeps test orders outside
    production rate limits. Staging certificates require staging trust.
+   For tests without a publicly reachable server, see
+   [Magnolia test CA](#magnolia-test-ca).
 5. **Keep ACME requests on the configured origin.** The HTTPS scheme,
    host and port in `autocert_ca` also apply to the URLs returned by the
    CA. The client refuses other origins before sending an
-   account-signed JWS. TLS endpoint verification still applies.
-   Let's Encrypt, ZeroSSL and Pebble serve their ACME resources from
-   their directory's origin.
+   account-signed JWS. The [Magnolia preset](#magnolia-test-ca) also permits a
+   fixed resource origin. TLS endpoint verification applies to every request.
 
 This module exposes **no nginx variables** — it is purely a cert/challenge-serving
 module.

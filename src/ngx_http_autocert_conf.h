@@ -126,6 +126,11 @@ typedef enum {
     NGX_AUTOCERT_PQC_REQUIRE_GROUPS
 } ngx_autocert_pqc_status_e;
 
+/* autocert_staging presets. "on" is an alias for LETSENCRYPT. */
+#define NGX_AUTOCERT_STAGING_OFF          0
+#define NGX_AUTOCERT_STAGING_LETSENCRYPT  1
+#define NGX_AUTOCERT_STAGING_MAGNOLIA     2
+
 /*
  * multi-CA M1 (#15 residual): the CA-identifying knobs grouped into one struct
  * so they live per-server (autocert_ca / _staging / _ca_certificate / _eab_kid
@@ -135,7 +140,8 @@ typedef enum {
  */
 typedef struct {
     ngx_str_t    ca;                /* ACME directory URL */
-    ngx_flag_t   staging;           /* autocert_staging on|off */
+    ngx_uint_t   staging;           /* autocert_staging preset, see
+                                     * NGX_AUTOCERT_STAGING_* */
     ngx_str_t    ca_certificate;    /* PEM trust bundle to verify the CA, "" */
     ngx_str_t    issuance_certificate;
                                     /* PEM trust anchor for the ISSUED chain,
@@ -149,22 +155,17 @@ typedef struct {
 } ngx_autocert_ca_conf_t;
 
 /*
- * multi-CA M2: one entry per distinct CA the instance issues against. Built at
- * postconfig by grouping enabled server_names by their effective CA. In the
- * M1/M2 world (directives still http{}-global) there is exactly ONE entry
- * holding every name; M4 (SRV-scope) makes per-vhost CAs produce several.
- * ca_hash is the leading 64 bits of SHA-256(canonical CA URL) as 16 lowercase
- * hex + NUL, used by M3 for the per-CA account dir
- * (<path>/accounts/<hash>/account.key). account_key_path is filled by M3; "" in
- * M2. (Was crc32/hex8 — too short to rule out two distinct CA URLs aliasing
- * onto one account.key, which would break per-CA key isolation.)
+ * One entry per CA group, keyed by directory URL and whether the Magnolia
+ * preset selected it. account_dir is the leading 64 bits of SHA-256 of the
+ * URL (16 lowercase hex digits), prefixed with "magnolia-" for the preset.
  */
 #define NGX_AUTOCERT_CA_HASH_HEX  16
+#define NGX_AUTOCERT_CA_MAGNOLIA_PREFIX  "magnolia-"
 typedef struct {
     ngx_autocert_ca_conf_t  ca_conf;          /* resolved CA config */
     ngx_array_t            *names;             /* ngx_str_t under this CA */
-    u_char                  ca_hash[NGX_AUTOCERT_CA_HASH_HEX + 1];
-    /* sha256(ca url)[:8] hex16 + NUL */
+    u_char                  account_dir[NGX_AUTOCERT_CA_HASH_HEX
+                                + sizeof(NGX_AUTOCERT_CA_MAGNOLIA_PREFIX)];
     ngx_str_t               account_key_path;  /* M3 fills; "" in M2 */
     /*
      * Per-CA account contact. Each CA has its own ACME account, so each gets
@@ -199,8 +200,9 @@ typedef struct {
     /* M4: per-server CA knobs. The CA directives are MAIN+SRV scope and write
      * here via SRV_CONF_OFFSET; merge_srv_conf folds the http{} default into
      * each server, postconfig resolves + validates each effective ca_conf and
-     * groups names by CA URL into main_conf.ca_list. staging starts UNSET (set
-     * in create_srv_conf) so merge can tell "not set" from "off". */
+     * groups names by CA URL and Magnolia preset selection into
+     * main_conf.ca_list. staging starts UNSET_UINT so merge can tell
+     * "not set" from "off". */
     ngx_autocert_ca_conf_t  ca_conf;
 
     /* D5 (#16): explicit wildcard SANs (autocert_wildcard *.example.com ...).

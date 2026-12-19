@@ -48,13 +48,12 @@ typedef struct {
      * Origin pin (SSRF-shaped hardening). Parsed once from the configured ACME
      * directory URL: every subsequent resource URL the CA hands back (newOrder,
      * finalize, authorizations, challenge, certificate, ...) MUST resolve to
-     * the same scheme(https)/host/port, so a malicious or compromised directory
-     * cannot redirect the account-signed JWS client at an arbitrary HTTPS
-     * origin that merely happens to be in the trust store. host is a
-     * NUL-terminated pool copy; host.len == 0 means "not pinned" (pin
-     * disabled). Match is case-insensitive on host and exact on port;
-     * host_is_ipv6 distinguishes a bracketed IPv6 authority. Set with
-     * ngx_autocert_acme_client_set_origin().
+     * the pinned HTTPS origin. The Magnolia preset also permits its fixed
+     * resource origin. This keeps account-signed requests away from arbitrary
+     * HTTPS origins that happen to be in the trust store. host is a
+     * NUL-terminated pool copy. Host matching is case-insensitive and port
+     * matching is exact. host_is_ipv6 identifies a bracketed authority.
+     * Set with ngx_autocert_acme_client_set_origin().
      */
     ngx_str_t        origin_host;
     in_port_t        origin_port;
@@ -67,6 +66,7 @@ typedef struct {
      */
     unsigned         origin_is_ipv6:1;
     unsigned         origin_pinned:1;
+    unsigned         magnolia_preset:1;
     /*
      * A vhost of this CA group runs "autocert_pqc require" (test builds
      * only until PQC-18). Each handshake must then prove a hybrid ML-KEM
@@ -74,7 +74,6 @@ typedef struct {
      * any request byte is written. Set by ..._client_set_origin().
      */
     unsigned         pqc_require:1;
-    ngx_cycle_t     *cycle;          /* holds the CA group's PQ policy */
 } ngx_autocert_acme_client_t;
 
 
@@ -188,22 +187,21 @@ void ngx_autocert_acme_client_destroy(ngx_autocert_acme_client_t *client);
 /*
  * Pin the client's ACME origin to the configured directory URL. Parses dir_url
  * (must be an absolute https:// URL) and records its host/port so every later
- * request through this client is required to stay on that origin. pool owns the
- * NUL-terminated host copy (worker-lifetime). Returns NGX_OK, or NGX_ERROR if
- * dir_url is not a parseable https:// URL (caller should fail startup). Passing
- * this is optional: a client with no origin set accepts any https:// URL (the
- * pre-pin behavior), which is what an explicit multi-origin opt-out selects.
+ * request must use an allowed origin. The Magnolia preset also permits its
+ * fixed resource origin. pool owns the NUL-terminated host copy (worker
+ * lifetime). A client with no origin set accepts any parseable https:// URL.
  *
- * The directory URL also keys the CA group, so this records the group's PQ
- * transport policy too. A group with a "require" vhost fails here when the
- * TLS backend cannot report the negotiated group and peer signature. A client
- * that skips this call therefore carries no PQ policy either: the driver
- * always calls it and skips the CA when it fails, and any future unpinned
- * opt-out must load the group's policy itself before sending a request.
+ * The caller supplies the same CA group's PQ transport policy. Returns
+ * NGX_ERROR if dir_url cannot be parsed or the TLS backend cannot report the
+ * negotiated group and peer signature required by that policy.
  */
-ngx_int_t
-ngx_autocert_acme_client_set_origin( ngx_autocert_acme_client_t *client,
-                                     ngx_pool_t *pool, ngx_str_t *dir_url );
+ngx_int_t ngx_autocert_acme_client_set_origin(
+    ngx_autocert_acme_client_t *client, ngx_pool_t *pool, ngx_str_t *dir_url,
+    ngx_uint_t magnolia_preset, ngx_uint_t pqc_require);
+
+/* Return 1 when url parses and its origin is allowed by this pinned client. */
+ngx_uint_t ngx_autocert_acme_url_allowed(ngx_autocert_acme_client_t *client,
+    ngx_pool_t *pool, ngx_str_t *url);
 
 /*
  * Return 1 when both URLs are absolute https:// URLs with the same host

@@ -15,10 +15,8 @@
 
 #include <ngx_config.h>
 #include <ngx_core.h>
-#include <ngx_http.h>
 
 #include "ngx_autocert_acme.h"
-#include "ngx_http_autocert_conf.h"
 
 #include <openssl/x509v3.h>
 
@@ -67,8 +65,6 @@ static ngx_int_t ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
 static void ngx_autocert_acme_connect_handler(ngx_event_t *ev);
 static ngx_int_t ngx_autocert_acme_ssl_init(ngx_autocert_acme_request_t *r);
 static void ngx_autocert_acme_ssl_handshake_handler(ngx_connection_t *c);
-static ngx_uint_t ngx_autocert_acme_ca_requires_pqc(ngx_cycle_t *cycle,
-    ngx_str_t *dir_url);
 #if (NGX_AUTOCERT_ACME_PQC_VERIFY)
 static ngx_int_t ngx_autocert_acme_verify_pqc(ngx_autocert_acme_request_t *r,
     SSL *ssl);
@@ -172,12 +168,11 @@ ngx_autocert_acme_client_create(ngx_autocert_acme_client_t *client,
     client->connect_timeout = timeout;
     client->timeout = timeout;
     client->log = cycle->log;
-    client->cycle = cycle;
-
     ngx_str_null(&client->origin_host);
     client->origin_port = 0;
     client->origin_is_ipv6 = 0;
     client->origin_pinned = 0;
+    client->magnolia_preset = 0;
     client->pqc_require = 0;
 
     return NGX_OK;
@@ -186,7 +181,8 @@ ngx_autocert_acme_client_create(ngx_autocert_acme_client_t *client,
 
 ngx_int_t
 ngx_autocert_acme_client_set_origin(ngx_autocert_acme_client_t *client,
-    ngx_pool_t *pool, ngx_str_t *dir_url)
+    ngx_pool_t *pool, ngx_str_t *dir_url, ngx_uint_t magnolia_preset,
+    ngx_uint_t pqc_require)
 {
     ngx_autocert_acme_request_t  probe;
 
@@ -208,9 +204,8 @@ ngx_autocert_acme_client_set_origin(ngx_autocert_acme_client_t *client,
     client->origin_port = probe.port;
     client->origin_is_ipv6 = probe.host_is_ipv6 ? 1 : 0;
     client->origin_pinned = 1;
-
-    client->pqc_require =
-        ngx_autocert_acme_ca_requires_pqc(client->cycle, dir_url) ? 1 : 0;
+    client->magnolia_preset = magnolia_preset ? 1 : 0;
+    client->pqc_require = pqc_require ? 1 : 0;
 
 #if !(NGX_AUTOCERT_ACME_PQC_VERIFY)
     if (client->pqc_require) {
@@ -352,44 +347,6 @@ ngx_autocert_acme_compare_resource(ngx_pool_t *pool, ngx_str_t *a,
     ngx_str_t *b)
 {
     return ngx_autocert_acme_compare_url(pool, a, b, 1);
-}
-
-
-/*
- * The CA groups are keyed by their exact directory URL (see
- * ngx_http_autocert_ca_entry()), so the URL the driver pins names exactly one
- * group. Its pqc_modes is the union over the group's vhosts: one "require"
- * vhost makes every request to this CA prove PQ transport, because the
- * account and orders of that vhost travel over it.
- *
- * This is the ACME client's one read of HTTP module state: it couples the
- * client to ngx_http_autocert_main_conf_t, so client->cycle must be the cycle
- * whose configuration built ca_list (the driver passes the running cycle). A
- * cycle without an http{} block or CA list yields "not required".
- */
-static ngx_uint_t
-ngx_autocert_acme_ca_requires_pqc(ngx_cycle_t *cycle, ngx_str_t *dir_url)
-{
-    ngx_http_autocert_main_conf_t  *amcf;
-    ngx_autocert_ca_entry_t        *entry;
-    ngx_uint_t                      i;
-
-    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
-    if (amcf == NULL || amcf->ca_list == NULL) {
-        return 0;
-    }
-
-    entry = amcf->ca_list->elts;
-    for (i = 0; i < amcf->ca_list->nelts; i++) {
-        if (entry[i].ca_conf.ca.len == dir_url->len
-            && ngx_strncmp(entry[i].ca_conf.ca.data, dir_url->data,
-                           dir_url->len) == 0)
-        {
-            return (entry[i].pqc_modes & NGX_AUTOCERT_PQC_REQUIRE) != 0;
-        }
-    }
-
-    return 0;
 }
 
 
@@ -729,17 +686,6 @@ ngx_autocert_acme_parse_url(ngx_autocert_acme_request_t *r)
     return NGX_OK;
 }
 
-/*
- * Origin pin (SSRF-shaped hardening). Once the client has recorded the
- * configured directory origin, refuse any resource URL that leaves it
- * (different host/port, or an IPv4-vs-IPv6 authority mismatch). The scheme is
- * already forced to https by parse_url. A compromised or malicious directory
- * document cannot then point the account-signed JWS client at another trusted
- * HTTPS origin. A client with no pin (origin opt-out / probe) accepts any
- * https:// URL. Kept out of parse_url so the fuzz harness can lift the pure URL
- * splitter without the client type. Assumes parse_url has already populated
- * host/port.
- */
 /* Cap logged length so a hostile/misbehaving CA cannot flood the error log,
  * and JSON-escape control bytes (CR/LF included) so it cannot forge log
  * lines. ngx_escape_json's growth factor is bounded (worst case "\uXXXX",
@@ -766,6 +712,50 @@ ngx_autocert_acme_log_safe(ngx_pool_t *pool, ngx_str_t *src)
     return out;
 }
 
+/* parse_url has already verified the HTTPS scheme and split the authority.
+ * The Magnolia preset uses a second host for certificates and renewalInfo. */
+static ngx_uint_t
+ngx_autocert_acme_origin_matches(ngx_autocert_acme_request_t *r)
+{
+    ngx_autocert_acme_client_t  *c = r->client;
+    static const ngx_str_t      magnolia_host =
+        ngx_string("insecure.exp.magnolia-ca.dev");
+
+    if (r->port == c->origin_port
+        && (r->host_is_ipv6 ? 1 : 0) == (c->origin_is_ipv6 ? 1 : 0)
+        && r->host.len == c->origin_host.len
+        && ngx_strncasecmp(r->host.data, c->origin_host.data,
+                           r->host.len) == 0)
+    {
+        return 1;
+    }
+
+    return c->magnolia_preset && !r->host_is_ipv6 && r->port == 443
+           && r->host.len == magnolia_host.len
+           && ngx_strncasecmp(r->host.data, magnolia_host.data,
+                              r->host.len) == 0;
+}
+
+
+ngx_uint_t
+ngx_autocert_acme_url_allowed(ngx_autocert_acme_client_t *client,
+    ngx_pool_t *pool, ngx_str_t *url)
+{
+    ngx_autocert_acme_request_t  probe;
+
+    if (client == NULL || !client->origin_pinned) {
+        return 0;
+    }
+
+    ngx_memzero(&probe, sizeof(ngx_autocert_acme_request_t));
+    probe.client = client;
+    probe.pool = pool;
+    probe.url = *url;
+
+    return ngx_autocert_acme_parse_url(&probe) == NGX_OK
+           && ngx_autocert_acme_origin_matches(&probe);
+}
+
 
 static ngx_int_t
 ngx_autocert_acme_check_origin(ngx_autocert_acme_request_t *r)
@@ -776,11 +766,7 @@ ngx_autocert_acme_check_origin(ngx_autocert_acme_request_t *r)
         return NGX_OK;
     }
 
-    if (r->port != c->origin_port
-        || (r->host_is_ipv6 ? 1 : 0) != (c->origin_is_ipv6 ? 1 : 0)
-        || r->host.len != c->origin_host.len
-        || ngx_strncasecmp(r->host.data, c->origin_host.data, r->host.len) != 0)
-    {
+    if (!ngx_autocert_acme_origin_matches(r)) {
         ngx_str_t  safe_url = ngx_autocert_acme_log_safe(r->pool, &r->url);
 
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
