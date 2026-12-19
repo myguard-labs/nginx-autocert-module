@@ -109,6 +109,7 @@ static ngx_uint_t ngx_autocert_sched_runtime, ngx_autocert_sched_cur_ca;
 static ngx_uint_t ngx_autocert_sched_cur;
 static ngx_autocert_order_t *ngx_autocert_order;
 static ngx_pool_t *ngx_autocert_order_pool;
+static ngx_pool_t *ngx_autocert_ari_pool;
 static ngx_autocert_conf_t test_conf;
 static ngx_event_t ngx_autocert_sched_timer;
 static ngx_uint_t ngx_autocert_runtime_poll_order;

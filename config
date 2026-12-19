@@ -69,10 +69,12 @@ AUTOCERT_DEPS="$ngx_addon_dir/src/ngx_autocert_driver.h \
                $ngx_addon_dir/src/ngx_autocert_order.h \
                $ngx_addon_dir/src/ngx_autocert_challenge.h \
                $ngx_addon_dir/src/ngx_autocert_alpn.h \
+               $ngx_addon_dir/src/ngx_autocert_ari.h \
                $ngx_addon_dir/src/ngx_autocert_serve.h \
                $ngx_addon_dir/src/ngx_autocert_requests.h \
                $ngx_addon_dir/src/ngx_autocert_loadcap.h \
                $ngx_addon_dir/src/ngx_autocert_ident.h \
+               $ngx_addon_dir/src/ngx_autocert_pqdue.h \
                $ngx_addon_dir/src/ngx_autocert_ratecap.h \
                $ngx_addon_dir/src/ngx_autocert_timeconv.h \
                $ngx_addon_dir/src/ngx_http_autocert_crypto.h \
@@ -94,6 +96,25 @@ elif [ "${NGX_PLATFORM:-}" != win32 ]; then
     ngx_feature_path=
     ngx_feature_libs="$NGX_LIBDL"
     ngx_feature_test="Dl_info info; dladdr(dlsym(RTLD_DEFAULT, \"SSL_CTX_new\"), &info)"
+    . auto/feature
+fi
+
+# Sub-second mtime and the change time narrow the identity serve.c records
+# for a PQ snapshot file, where struct stat carries them (POSIX.1-2008).
+# Without them the identity stays the mtime second, size and inode.
+if [ "${NGX_PLATFORM:-}" != win32 ]; then
+    ngx_feature="struct stat st_mtim and st_ctim for autocert"
+    ngx_feature_name=NGX_AUTOCERT_HAVE_STAT_NSEC
+    ngx_feature_run=no
+    ngx_feature_incs="#include <sys/stat.h>"
+    ngx_feature_path=
+    ngx_feature_libs=
+    ngx_feature_test="struct stat st;
+                      if (stat(\".\", &st) == 0) {
+                          return (int) (st.st_mtim.tv_nsec
+                                        + st.st_ctim.tv_nsec
+                                        + (long) st.st_ctim.tv_sec);
+                      }"
     . auto/feature
 fi
 

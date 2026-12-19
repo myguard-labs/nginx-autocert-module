@@ -260,6 +260,25 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 	"$NGX/objs/src/core/ngx_string.o" -o test_timeconv $SANITIZE_LIBS
 ./test_timeconv
 
+# PQC-11a: pure ML-DSA-65 snapshot renewal-window arithmetic
+# (ngx_autocert_pqdue.h). Header-only; links ONLY ngx_string.o, same idiom as
+# test_timeconv.c above.
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
+	"$WORKSPACE/ci/tests/unit/test_pqdue.c" \
+	"$NGX/objs/src/core/ngx_string.o" -o test_pqdue $SANITIZE_LIBS
+./test_pqdue
+
+# PQC-11c: RFC 9773 ARI CertID encoder, RFC 3339 parser, suggestedWindow
+# validator and Retry-After clamp (ngx_autocert_ari.h). Header-only; needs the
+# JSON TU, pool/string/time objects and ngx_parse_time.o (HTTP-date).
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -o test_ari \
+	"$WORKSPACE/ci/tests/unit/test_ari.c" \
+	"$WORKSPACE/src/ngx_autocert_json.c" \
+	$BASE_OBJS "$NGX/objs/src/core/ngx_parse_time.o" $SANITIZE_LIBS
+./test_ari
+
 # A6 runtime-marker open semantics. Pure syscall-contract test (no nginx
 # objects): plants a FIFO / symlink at <store>/<seg>/.autocert-runtime and
 # asserts the driver's open flags refuse them WITHOUT blocking. A FIFO
@@ -505,6 +524,21 @@ bash ci/tests/unit/extract_acme_logsafe.sh
 	"$NGX/objs/src/core/ngx_palloc.o" \
 	"$NGX/objs/src/os/unix/ngx_alloc.o" $SANITIZE_LIBS
 "$BUILD_DIR/test_acme_logsafe"
+
+# Slice the URL comparison helpers from the shipped acme and account sources.
+# A 409 keyChange reply discards the pending account key only when its
+# Location is shown to name another account; a failed comparison or a URL
+# outside the RFC 3986 grammar stays unknown. The test wraps ngx_pnalloc to
+# fail one allocation. Same stub-link idiom as test_acme_logsafe.c.
+bash ci/tests/unit/extract_acme_urlcmp.sh
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -Ici/tests/unit $CORE_INC \
+	-o "$BUILD_DIR/test_acme_urlcmp" \
+	"$WORKSPACE/ci/tests/unit/test_acme_urlcmp.c" \
+	"$NGX/objs/src/core/ngx_string.o" \
+	"$NGX/objs/src/core/ngx_palloc.o" \
+	"$NGX/objs/src/os/unix/ngx_alloc.o" $SANITIZE_LIBS
+"$BUILD_DIR/test_acme_urlcmp"
 
 # Cert-cache freshness key (audit MINOR): mtime alone is whole-second
 # resolution and blind to an atomic rename landing a different file with a

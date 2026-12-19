@@ -267,7 +267,10 @@ def run():
                     else (json.dumps(payload).encode() if payload is not None else b"")
                 )
                 self.send_response(code)
-                self.send_header("Replay-Nonce", f"nonce-{next(nonces)}")
+                nonce = base64.urlsafe_b64encode(
+                    f"nonce-{next(nonces)}".encode("ascii")
+                ).rstrip(b"=")
+                self.send_header("Replay-Nonce", nonce.decode("ascii"))
                 self.send_header(
                     "Content-Type",
                     "application/pem-certificate-chain" if pem else "application/json",

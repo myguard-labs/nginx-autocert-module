@@ -250,11 +250,12 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert_challenge http-01\|tls-alpn-01\|dns-01` | http | `http-01` | ACME challenge type. `dns-01` is required for wildcards and requires both DNS hooks. |
 | `autocert_renew_before <time>` | http | `7d` | Renew this long before a cert's `notAfter`. Must be `> 0` and `≤ 89d` — a larger value would push the renew point before issuance and reissue every sweep (self-DoS / CA rate-limit), so it is rejected at config load. |
 | `autocert_runtime_ttl <time>` | http | `7d` | Idle TTL for **runtime-requested** names (the bounded shared registry a consumer module fills — see [Runtime cert requests](#runtime-cert-api-for-other-modules)). A node idle longer than this is evicted, freeing its cap slot and closing its SNI serve gate; its on-disk cert is kept (a re-learned host reuses it). "Idle" means no consumer `ensure()` and no driver activity (issuance outcome / renewal) — a live host is refreshed by both, so only de-labelled hosts age out. `0` disables eviction (learned hosts persist until restart; the 64-name cap can then wedge). Config names are never swept. |
-| `autocert_handshake_load_limit <n>` | http | `64` | Maximum **synchronous certificate loads a worker performs on the TLS handshake path in any one second**, across all names. Serving a cached certificate costs nothing and is not charged; only a name whose cache entry has not been refreshed this second is, and such a refresh is charged **one unit per config-enabled key type** — a dual-key (EC + RSA) deployment therefore spends 2 units per name, so `64` admits 32 name refreshes a second, not 64. Beyond the budget the load is **deferred**: the handshake installs the certificate already cached for that exact name (or, if it has none, lets nginx serve the server's configured/bootstrap certificate, as it does before issuance) and retries on the next handshake in the next second. Another name's certificate is never served and the handshake is never failed. This exists because the per-name once-per-second reload throttle cannot bound a flood of **distinct** SNIs — each is a fresh cache entry and so a fresh open + read + PEM parse on the event loop, with the client choosing how many. The instance-wide ceiling is `worker_processes` × this value loads/second, since each worker enforces its own independent budget. `0` disables the cap (unbounded, pre-1.x behaviour). A worker with more configured names than the budget allows takes `ceil(names / (limit / enabled key types))` seconds to warm its whole cache after start or reload, serving the bootstrap certificate for not-yet-warmed names meanwhile — correct and self-healing, but a real behavior change from the old unbounded default; operators with large name sets may want to raise the limit. Setting the limit *below* the enabled key-type count does not stall: one name still refreshes per second, using that whole second's budget. **Fairness:** a quarter of each second's budget (at least one unit, whenever the limit is 2 or more) is reserved for names a previous second's budget already deferred. In the second a flood starts, its names have never been loaded and so are all first attempts: they can only spend the other three quarters and cannot touch the reserve at all. From the next second onward the flood's own names have themselves been deferred and do compete for the reserve — but only a name this server is configured to serve (directly, by wildcard, or already issued at runtime) ever gets a cache entry, so the set of deferred names is bounded by **your** configured name set and cannot be inflated by however many distinct SNIs a client invents. A deferred name is therefore retried within a small number of seconds, rather than being pushed back for as long as the flood lasts at any size. The guarantee weakens once the deferred set exceeds what one second's budget can refresh: past that point a name that consistently arrives last in each second can still be pushed back, so **size the limit above your configured name count times the number of enabled key types** if you want the strong property. A deferred name that draws on the reserve is not charged twice, and the total per second never exceeds the configured limit. On a worker that is not at its budget the reserve is never reached, so the split has no effect. This retry-only split itself only holds when the limit can fit one whole batch beside the reserve — `limit >= (enabled key types) + reserve`, i.e. `limit >= 3` for a dual EC+RSA deployment (2 key types + 1-unit reserve). Below that threshold a single name's refresh batch does not fit in the general share alone, so it is admitted once per second charged against **both** pools regardless of retry status, and there is no fairness split at that limit. |
+| `autocert_handshake_load_limit <n>` | http | `64` | Per-worker **budget of synchronous certificate loads on the TLS handshake path per second**, across all names; a budget, not a hard cap (see below). Serving a cached certificate costs nothing and is not charged; only a name whose cache entry has not been refreshed this second is, and such a refresh is charged **one unit per config-enabled key type** — a dual-key (EC + RSA) deployment therefore spends 2 units per name, so `64` admits at most 32 name refreshes a second, not 64: 24 in a second of first attempts, which cannot use the 16-unit reserve, and up to 32 in a second of retries (see below). Beyond the budget the load is **deferred**: the handshake installs the certificate already cached for that exact name (or, if it has none, lets nginx serve the server's configured/bootstrap certificate, as it does before issuance) and retries on the next handshake in the next second. Another name's certificate is never served and the handshake is never failed. This exists because the per-name once-per-second reload throttle cannot bound a flood of **distinct** SNIs — each is a fresh cache entry and so a fresh open + read + PEM parse on the event loop, with the client choosing how many. Each worker enforces its own independent budget. It is not a hard cap: a refresh batch that does not fit the general share is still admitted once a second, using that whole second's budget (the below-threshold rule under **Fairness**), even when the batch is larger than the limit. On a PQ-enabled server that batch can include one owed PQ snapshot read, so at limit 1 with one key type a classical load and a PQ read run in the same second; the limit does not bound that extra read. A worker therefore performs at most the larger of the limit and the enabled key types + 1 loads a second (the larger of the limit and the enabled key types when no PQ read is owed), and the instance-wide estimate is `worker_processes` × that. `0` disables the cap (unbounded, pre-1.x behaviour). A worker with more configured names than the budget allows serves the bootstrap certificate for not-yet-warmed names after start or reload, until each name's first load is admitted. Under sustained traffic above the budget, with every name handshaking each second in the same order, the names warmed first spend the general share again every second, so a name that arrives late can stay deferred, serving the bootstrap certificate, for as long as that traffic lasts. This is a real behavior change from the old unbounded default; size the limit by the rule under **Fairness** to stay out of that regime. For a classical-only deployment (`autocert_pqc off`) a refresh batch is indivisible and a first attempt cannot use the reserve, so `floor((limit - reserve) / enabled key types)` is the first-attempt throughput: how many not-yet-deferred names one second can warm. It is not a bound on the whole warm-up time. From the next second the names it deferred are retries, which take the general share first and then the reserve, one whole batch at a time, so a second of retries can warm up to `floor((limit - reserve) / enabled key types) + floor(reserve / enabled key types)` names. Limit 8 with 2 key types (general share 6, reserve 2) warms seven names in 2 seconds when the 3 names warmed first do not handshake again in the second: 3 in the first, then 3 deferred names in the general share and a fourth in the reserve. If those 3 handshake every second, they spend the general share each time, and the deferred names share the single reserve batch. Limit 3 with 2 key types (general share 2, reserve 1, which fits no batch) warms one name a second, so 3 names take 3 seconds when the names warmed first do not handshake again in the next seconds. If a warmed name handshakes first every second, it spends the general share each time and the deferred names stay deferred for as long as that traffic lasts. When the general share fits no whole batch (limit 2 with 2 key types, or any limit below the enabled key-type count) the first-attempt throughput is zero, yet nothing stalls: one name is still admitted each second, using that whole second's budget (the below-threshold rule under **Fairness**). On a PQ-enabled server these figures are only upper bounds: concurrent PQ snapshot reads and PQ-only seconds (below) take units from the same budget, and the unit paid for a refresh is not refunded when no read follows. **Fairness:** a quarter of each second's budget (at least one unit, whenever the limit is 2 or more) is reserved for names a previous second's budget already deferred. In the second a flood starts, its names have never been loaded and so are all first attempts: they can only spend the other three quarters and cannot touch the reserve at all. From the next second onward the flood's own names have themselves been deferred and do compete for the reserve — but only a name this server is configured to serve (directly, by wildcard, or already issued at runtime) ever gets a cache entry, so the set of deferred names is bounded by **your** configured name set and cannot be inflated by however many distinct SNIs a client invents. A deferred name is therefore retried within a small number of seconds, rather than being pushed back for as long as the flood lasts at any size. The guarantee weakens once the deferred set exceeds what one second's budget can refresh: past that point a name that consistently arrives last in each second can still be pushed back, so, on a classical-only deployment, **size the limit above your configured name count times the number of enabled key types** if you want the strong property. On a PQ-enabled server that rule is not enough: PQ snapshot reads and the non-refundable unit paid for PQ work draw on the same general share, so leave headroom for them. At limit 8 with three dual-key names (6 units), one name's refresh plus three new PQ snapshot reads takes 5 of the 6 general units; the other two names then fit neither the unit left nor, both at once, the 2-unit reserve, so at least one of them is deferred. A deferred name that draws on the reserve is not charged twice, and the units charged per second never exceed the configured limit. On a worker that is not at its budget the reserve is never reached, so the split has no effect. This retry-only split itself only holds when the limit can fit one whole batch beside the reserve — `limit >= (enabled key types) + reserve`, i.e. `limit >= 3` for a dual EC+RSA deployment (2 key types + 1-unit reserve). Below that threshold a single name's refresh batch does not fit in the general share alone, so it is admitted once per second charged against **both** pools regardless of retry status, and there is no fairness split at that limit. **PQ snapshots:** on a server whose `autocert_pqc` policy is not `off`, the worker loads a name's PQ standalone snapshot and up to two alternates (`alternate-1`, `alternate-2`). Every actual read of a new or changed snapshot costs one more unit, taken only from the non-reserved share, never from the reserve: the unit paid for the refresh covers the first read, each further read in that second costs one more unit, and a read the budget denies waits for a later second, whose paid unit goes first to the snapshot the last scan denied first, then on in scan order; a denied snapshot waits for at most two reads of that name's other snapshots, so a snapshot that keeps changing cannot hold back the others. An unchanged or absent snapshot adds no unit of its own. The unit paid for the refresh is charged when that refresh is admitted, whenever the name's snapshots have not been checked yet or an earlier read was denied, and is not refunded when no read follows (every snapshot absent, unchanged, backing off or refused by the byte cap below), so count it when sizing a small limit. At limit = enabled key types + reserve (`2` with one key type, `3` with two) one name's classical refresh fills that share by itself, so once that name serves a usable certificate such a PQ read takes its own second; PQ-only and classical seconds for that name then strictly alternate, so a PQ-only second is always followed by a classical refresh of that name. When the limit cannot fit a batch beside a reserve (`1`, or `2` with two key types), the read rides that name's next once-per-second refresh. Each worker holds at most 32 MiB of PQ snapshots, enough for a full set of any one name; a snapshot that would exceed it is refused with a "PQ cache byte budget full" warning, adds no unit of its own, keeps that variant's last good generation and is retried with backoff (1, 2, 4 ... 64 s). Other names' snapshots are never evicted to make room. |
 | `autocert_profile <name>` | http | (none) | ACME issuance profile requested in the order (ACME Profiles draft). Let's Encrypt requires `shortlived` to issue an IP-address certificate. Omitted when unset (CA default profile). Restricted to `A-Z a-z 0-9 . _ -`. |
 | `autocert_pqc auto\|off\|require` | http, server | `auto` | Draft policy. |
 | `autocert_pqc_prefer_hybrid on\|off` | http, server | `off` | TLS opt-in. |
 | `autocert_pqc_profile <url> <profile> ML-DSA-65` | http | (none) | Lab only. |
+| `autocert_pqc_account_rollover on\|off` | http | `off` | Lab only. |
 | `autocert_pqc_mtc_ca <file> [landmarks=<file> subtrees=<file>]` | http | (none) | Lab only. MTC CA anchors and optional landmark trust for a PQ Merkle Tree Certificate proof. Requires `autocert_pqc_profile`. Built with the MTC API, the module needs the same libcrypto at run time. |
 | `autocert_resolver <addr> [addr…]` | http | falls back to core `resolver` | DNS resolver(s) used to reach the CA host. Same `address[:port] valid= ipv6=` syntax as core `resolver`. |
 | `autocert_resolver_timeout <time>` | http | `30s` | Timeout for that DNS resolution. Must be `<= 3600s` — rejected at config load rather than silently capped at runtime. |
@@ -275,6 +276,25 @@ set an instance-wide default in `http{}` that each `server{}` may override.
   email → emerg (one CA URL = one trust bundle, one EAB, one account).
 - One `server_name` claimed by two vhosts pinned to different CAs → emerg
   (one name = one cert from one CA).
+- A `server_name` that is neither an IP address nor a valid hostname
+  (`exa..mple.com`, `_foo`) → emerg, except the catch-all placeholders below.
+- `autocert on` inside a `server{}` whose `server_name` includes `_` but has no
+  name to issue (only placeholders, regex names, leading-dot names such as
+  `.example.com`, or wildcard names under a non-dns-01 challenge), and that
+  declares no `autocert_wildcard` → emerg (nothing to issue). With only `""`,
+  or no `server_name`, it loads with the notice below.
+
+**Catch-all servers (`server_name _` or `""`):**
+
+With `autocert on` in `http{}`, a server named `_` or `""`, or with no
+`server_name`, still loads. Autocert requests no certificate for the
+placeholder and logs one notice per such server, naming its listen addresses.
+Other names on the same server are issued as usual. The server stays enabled
+for runtime-issued certificates. Catch-all matching comes from
+`listen ... default_server`, not from `_`, so you can add the listen IP address
+to `server_name` and it stays the catch-all. Autocert then issues an
+[IP-address certificate](#ip-address-certificates) for direct-IP clients
+without SNI.
 
 **PQC policy in this draft:**
 
@@ -327,14 +347,95 @@ Each alternate has its own poll budget of six requests. A `202` waits for its
 `Retry-After`, or five seconds without one, plus up to 10% jitter. An invalid
 `Retry-After`, a `4xx` answer including `429` or a certificate that fails the
 same checks quarantines that alternate. A wait longer than an hour, or a spent
-budget, abandons it. Neither outcome affects the standalone certificate, which
-is reported before any alternate is polled. If memory runs out while the links
-are read, the order skips alternates and keeps the standalone certificate.
-Between polls the order releases
-the shared slot, so classical renewals keep running. The draft never
-stores or installs a passing certificate; it is discarded when the order
-ends, and keeping it for publication is a later step. It has no built-in
-public CA mapping.
+budget, abandons it. The module publishes the validated standalone certificate
+to a private snapshot before polling any alternate. A publication failure stops
+that order's alternate polls. If memory runs out while
+the links are read, the order skips alternates and keeps the standalone
+certificate. Each validated alternate is published to its own private snapshot.
+The order releases the shared slot between polls so classical renewals keep
+running. Serving still uses the classical store. Configure the CA mapping
+explicitly.
+
+The stored standalone snapshot decides when a name gets its next PQ order;
+`autocert_renew_before` does not apply. With the snapshot's lifetime
+L = notAfter - notBefore, the renewal window is W = L/3, clamped to 60
+seconds .. 30 days. A name is due at notAfter - W, moved earlier by a
+per-name jitter of up to W/10, and never later than five minutes (300
+seconds) before notAfter. An absent or unusable snapshot is due at once. A
+snapshot whose notBefore lies more than five minutes in the future is not
+renewed before it becomes valid. A restart reads the snapshot again rather
+than ordering. An order that fails, or that leaves the name still due, takes
+the next backoff step. When the CA declines the PQ order (profile not
+advertised or `invalidProfile`), the name is not asked again for 12 hours.
+
+Set `autocert_pqc_account_rollover on;` in `http` to migrate a P-256 or P-384
+ACME account to ML-DSA-65 before the module starts any orders. The directive
+requires `autocert_pqc_profile` and applies to its exact HTTPS directory when
+every managed vhost in that CA group uses `auto`, nginx is built with
+`--with-threads`, the backend supports ML-DSA-65, and the directory advertises
+`keyChange` on its own origin. A
+`keyChange` URL on another origin, or one that is not a plain request target
+(a fragment, an invalid `%` escape, a dot segment or a non-URI byte), counts
+as missing. Enable it for a CA that
+accepts ML-DSA-65 ACME signatures. A fresh store registers with P-384 first.
+Rollover keeps the original ACME account URL and any External Account Binding.
+
+The module records the original account URL in the pending PEM and durably
+saves it as `account.key.next` before it sends the change. A definitive
+rejection of the initial request leaves the classical account available.
+If the module cannot start the change locally (it cannot generate, encode or
+save the replacement key, cannot send the request, or cannot verify the
+account URL), nothing reaches the CA: it removes any pending key, keeps the
+classical account in service and starts orders. If it cannot remove that key
+or rule out another pending key, orders for that CA wait instead. The next
+nginx start or reload tries again.
+A rejection is definitive when it is a 4xx response whose problem document
+has one non-empty string `type`, or a 409 whose problem type is neither
+badNonce nor ambiguous (a duplicate or non-string `type` member) and whose
+`Location` is one safe, same-origin URL of another account, when both it and
+the account URL are well-formed: only URI characters, valid percent escapes,
+no dot segment and no fragment. 408, other 409 responses, badNonce or
+ambiguous problem types of any status (a 400 badNonce is retried once first),
+5xx, transport failures and 4xx responses without such a type are uncertain.
+A 409 whose problem type is neither badNonce nor ambiguous and whose
+`Location` is exactly the account URL shows that the CA already bound the
+replacement key to the
+account, so the module promotes that key; another spelling of that URL stays
+uncertain. After an interrupted or uncertain change, orders wait until the
+CA confirms the replacement key for the original account. The next eligible bootstrap can retry with that same
+pending key if the CA still accepts the old key. A rejected retry never
+settles the earlier request, so both keys stay. If the CA rejects the old
+key's algorithm or the old public key itself (`badPublicKey`) during
+recovery, or the old key names another account URL, the module checks the
+pending key instead, without a retry.
+A recovery probe accepts another spelling of the account URL when both URLs
+are well-formed.
+If the CA rejects the pending key's algorithm as well, nginx stops
+registering with that CA and keeps both files until it is reloaded or
+restarted.
+Keep both files and use a build with rollover recovery while the change is
+pending.
+A change the CA never applied can stay pending: each bootstrap then logs
+`pending account rollover unresolved` and orders for that CA keep waiting.
+Setting the directive to `off` stops keyChange retries but does not release
+orders. To move the pending key aside, first stop nginx and wait until every
+worker process that can use this account has exited, so no further change can
+be sent. Then obtain the CA's confirmation both that the original key still
+controls the account and that no change sent with the pending key can still
+take effect. Only then move `account.key.next` out of the key directory and
+start nginx again. With the directive still `on`, the new
+process generates another replacement key and sends a new change; set
+`autocert_pqc_account_rollover off;` before starting nginx when no new
+attempt is wanted. A lookup with the old key alone is not
+enough, because the CA can still apply a delayed change, and the pending key
+is then the only key for the account. Without both confirmations, keep both
+files: once the change takes effect, the module promotes the pending key when
+the CA confirms it for the original account URL.
+
+After confirmation, the module durably promotes `account.key.next` to
+`account.key`. A successful migration persists across reloads even with the
+directive set to `off`. A build without ML-DSA-65 support refuses the migrated
+key file.
 
 A Merkle Tree Certificate (MTC) is checked against the MTC CA anchors in
 `autocert_pqc_mtc_ca <file>;`. The file holds one or more PEM `CERTIFICATE`
@@ -599,7 +700,11 @@ certificate while a matching managed certificate is unavailable.
 
 The store root is `autocert_store_path` (default `autocert`, resolved against the nginx
 prefix). On disk a domain maps to a segment: literal names use themselves; a
-wildcard `*.rest` is stored under `_wildcard_.rest`; an IPv6 address under
+wildcard `*.rest` uses `_wildcard_.rest` while that name fits a 255-byte
+filesystem component, then uses `_wildcard_sha256_<digest>` for longer names.
+The writer shortens only the staging sibling when `.tmp` would overflow;
+existing wildcard live directories keep their names. An IPv6
+address is stored under
 `_ip6_<normalized-hex>` (IPv4 verbatim). Certificates are committed
 atomically via `renameat2` on Linux ≥ 3.15: the whole per-domain directory is
 swapped in one syscall, so a half-written pair is never served. On a POSIX
@@ -618,9 +723,8 @@ brief window between the two renames sees a key/cert mismatch, which is
 rejected and retried rather than served; a crash in that window self-heals,
 because a corrupt stored cert is treated as due for reissue.
 
-For a wildcard the cache entry, store dir, and the
-≤1 stat/sec throttle are keyed by the shared `_wildcard_.<rest>` segment — one
-entry for all subdomains, not per concrete SNI.
+For a wildcard the cache entry, store dir, and the ≤1 stat/sec throttle use
+the same mapped segment — one entry for all subdomains, not per concrete SNI.
 
 **`default`** — files live directly under `<path>` (the module's own hardened layout):
 
@@ -650,6 +754,61 @@ stored alongside it with a `.rsa.` infix — `privkey.rsa.pem` / `fullchain.rsa.
 directory. A single `autocert_key_type rsa…;` writes only the `.rsa.` files; a dual
 EC+RSA config writes both sets side by side. The suffix is keyed on the key type,
 not on single-vs-dual.
+
+**PQ snapshots.** Both layouts use
+`<path>/.pqc/<domain>/standalone` (`0600`, inside `0700` directories), under
+the existing store singleton lock. The private file contains a versioned
+header, the downloaded PEM chain with any embedded proof, and its matching
+PKCS#8 private key. The header records the leaf's UTC validity interval,
+the ACME profile, the configured challenge and whether the CA reused an
+authorization. A challenge rejected as already valid records `unknown`, since
+the recovery poll cannot establish when the CA accepted it. SHA-256 digests
+identify the directory, order and certificate
+URLs without storing their text.
+
+Alternates use the same format in the same directory, with `alternate-1` or
+`alternate-2` as the filename and variant field, based on the position among
+accepted Link targets. Each snapshot records the alternate's own signed
+certificate URL digest, certificate, validity, proof and trust provenance.
+An order can update either slot even as the CA changes its certificate URLs
+or the module generates a new key. The writer builds the replacement entirely
+from the validated download and current order, so a malformed prior header
+supplies no metadata. A delayed or failed alternate leaves any prior
+snapshot in its slot, the standalone snapshot and the other slot available.
+
+Each worker caches up to three variants per name (the standalone and the
+two alternates; a policy-off worker loads none, and a name with only a
+standalone holds one). Every variant is validated, kept, removed, expired
+and backed off independently, and its header variant field must equal its
+file name.
+
+On a server whose `autocert_pqc` policy is not `off` (the default `auto`
+included), a TLS 1.3 client that offers ML-DSA-65 and names, in its
+`certificate_authorities` extension, the CA that issued the standalone leaf
+or one of its intermediates gets the standalone certificate and its chain
+alone, provided the leaf is valid and covers the requested name. Every other
+client, including one that offers ML-DSA-65 without naming such a CA, keeps
+the EC/RSA certificates. Alternates are not installed; landmark (TAI)
+selection is pending.
+
+The trust record distinguishes ACME-only delivery, an X.509 issuance anchor
+(the verified chain terminator's DER SHA-256), and successful MTC proof
+verification (SHA-256 of the loaded MTC CA bundle and, when loaded, the
+landmark and subtree files). A backend that accepts an MTC proof without
+verifying it records that fact separately from the issuance trust result.
+
+The writer flushes the file before publication. On POSIX, it normally uses a
+single rename. If the first install cannot use `RENAME_NOREPLACE`, it instead
+links the staged file into the live name, removes the staging name, and flushes
+the directory. A failed removal may leave a complete live snapshot and two
+names for the same inode while the order reports failure. The next writer
+removes the linked stage only after verifying that it is the private,
+same-inode pair. A failure before installation keeps the previous snapshot;
+the next writer discards any other private staging file left after an
+interruption. The writer rechecks both validity bounds immediately before
+installation. A post-install directory flush error reports an installed
+snapshot whose crash durability is uncertain. Windows uses the store's file
+flush and atomic NTFS file replacement.
 
 **Account keys** (per CA, both layouts):
 

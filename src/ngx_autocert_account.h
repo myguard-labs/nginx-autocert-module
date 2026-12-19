@@ -15,13 +15,17 @@
  *
  * Load the account key from its account.key file. Existing P-256, P-384, and
  * ML-DSA-65 keys select their own JWS algorithm. Generate and persist a P-384
- * key with mode 0600 when the file is absent. The registered account holds
+ * key with mode 0600 when both key files are absent. When account.key.next
+ * exists, recover via existing-account lookups before serving orders. An
+ * opted-in bootstrap may publish a pending key and attempt ACME keyChange
+ * before releasing the account to the driver.
+ * The registered account holds
  * the key and kid used to sign subsequent ACME POST requests.
  *
  * Single in-flight account bootstrap per helper; the steps chain through the
  * client's completion callbacks on the helper event loop. The caller is
  * notified once via the handler with NGX_OK (acct->kid valid), NGX_DECLINED
- * (the CA rejected ML-DSA-65 at newAccount), or NGX_ERROR (other failures).
+ * (terminal rejection or unresolved recovery), or NGX_ERROR (other failures).
  */
 
 #ifndef _NGX_AUTOCERT_ACCOUNT_H_INCLUDED_
@@ -35,8 +39,16 @@
 
 #include "ngx_autocert_acme.h"
 
+#if (NGX_THREADS)
+void ngx_autocert_account_pool_initialized(ngx_cycle_t *cycle);
+#endif
+
+
+#define NGX_AUTOCERT_ACCOUNT_KEY_NEXT  "account.key.next"
+
 
 typedef struct ngx_autocert_account_s  ngx_autocert_account_t;
+typedef struct ngx_autocert_account_recovery_s  ngx_autocert_account_recovery_t;
 
 typedef void (*ngx_autocert_account_handler_pt)(ngx_autocert_account_t *acct,
     ngx_int_t rc);
@@ -50,6 +62,8 @@ struct ngx_autocert_account_s {
     ngx_str_t                        directory_url;  /* ACME directory */
     ngx_str_t                        key_path;       /* <path>/account.key */
     ngx_uint_t                       key_type;       /* crypto curve enum */
+    ngx_uint_t                       rollover;       /* qualified CA opt-in */
+    ngx_uint_t                       rollover_new;   /* may make a new key */
     ngx_str_t                        email;          /* account contact, "" */
     ngx_str_t                        eab_kid; /* EAB key id, "" if none */
     ngx_str_t                        eab_hmac_key;   /* base64url EAB key, "" */
@@ -60,11 +74,14 @@ struct ngx_autocert_account_s {
     /* outputs (valid on handler NGX_OK) */
     EVP_PKEY                        *key;            /* account key (owned) */
     ngx_str_t                        kid;            /* account URL (pool) */
+    ngx_uint_t                       rollover_attempted;
 
     /* internals */
     ngx_pool_t                      *pool;           /* whole-bootstrap pool */
     ngx_str_t                        new_nonce_url;
     ngx_str_t                        new_account_url;
+    ngx_str_t                        key_change_url;
+    ngx_str_t                        renewal_info_url; /* RFC 9773, "" */
     ngx_str_t                        nonce;          /* current Replay-Nonce */
     ngx_pool_t                      *nonce_pool;      /* holds nonce; reset on
                                                        * each refresh (M6a) so
@@ -90,6 +107,7 @@ struct ngx_autocert_account_s {
      * owned by the caller), or freed on the success terminal. */
     ngx_pool_t                      *post_fail_pool;
     ngx_autocert_acme_request_t     *post_fail_req;
+    ngx_autocert_account_recovery_t *recovery;    /* pending rollover, if any */
 };
 
 

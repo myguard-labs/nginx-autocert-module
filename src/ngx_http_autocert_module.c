@@ -113,6 +113,11 @@ static ngx_int_t ngx_http_autocert_name_covered(ngx_str_t *name,
 static ngx_int_t ngx_http_autocert_add_name(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf, ngx_autocert_ca_conf_t *cac,
     ngx_http_autocert_srv_conf_t *ascf, ngx_str_t name);
+static ngx_flag_t ngx_http_autocert_placeholder(ngx_str_t *name);
+static ngx_int_t ngx_http_autocert_catchall(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_http_core_srv_conf_t *cscf,
+    ngx_http_autocert_srv_conf_t *ascf, ngx_uint_t placeholders,
+    ngx_uint_t underscores, ngx_uint_t issued);
 
 static ngx_conf_enum_t ngx_http_autocert_pqc_modes[] = {
     { ngx_string("auto"), NGX_AUTOCERT_PQC_AUTO },
@@ -229,6 +234,11 @@ static ngx_command_t ngx_http_autocert_commands[] = {
     { ngx_string( "autocert_pqc_profile" ),
       NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE3, ngx_http_autocert_pqc_profile,
       NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
+
+    { ngx_string( "autocert_pqc_account_rollover" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_FLAG, ngx_conf_set_flag_slot,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      offsetof( ngx_http_autocert_main_conf_t, pqc_account_rollover ), NULL },
 
     { ngx_string( "autocert_pqc_mtc_ca" ),
       NGX_HTTP_MAIN_CONF | NGX_CONF_1MORE, ngx_http_autocert_pqc_mtc_ca,
@@ -381,6 +391,12 @@ ngx_http_autocert_init_process(ngx_cycle_t *cycle)
         if (ngx_process == NGX_PROCESS_SINGLE) {
             ngx_http_autocert_single_started = 1;
         }
+#if (NGX_THREADS)
+        /* nginx initializes its thread pools earlier in this process hook.
+         * A single-process reload creates a new cycle without rerunning that
+         * hook, so its newly configured pools cannot be used. */
+        ngx_autocert_account_pool_initialized(cycle);
+#endif
         ngx_autocert_driver_init_process(cycle);
     }
 
@@ -548,6 +564,8 @@ ngx_http_autocert_create_main_conf(ngx_conf_t *cf)
     amcf->dns_propagation_delay = NGX_CONF_UNSET;
     amcf->dns_hook_timeout = NGX_CONF_UNSET;
 
+    amcf->pqc_account_rollover = NGX_CONF_UNSET;
+
     amcf->runtime_ttl = NGX_CONF_UNSET;
     amcf->handshake_load_limit = NGX_CONF_UNSET_UINT;
 
@@ -605,14 +623,18 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
      * bounds the handshake-path disk work a worker can be made to do to a small
      * fraction of a second while sitting far above any legitimate burst — the
      * budget is only ever charged by a name whose entry has NOT been refreshed
-     * this second, so steady-state serving of cached certs charges nothing at
-     * all, and even a cold start with 64 configured names clears in one second.
-     * A worker with MORE than `limit` configured names takes ceil(names/limit)
-     * seconds to warm its whole cache after start or reload (a fresh worker's
-     * cache is empty, same as cold start), serving the bootstrap certificate
-     * for not-yet-warmed names meanwhile — correct and self-healing, but a real
-     * behavior difference from the old unbounded default for large name counts.
-     * Operators with large name sets may want to raise the limit.
+     * this second, so serving a cached cert again within the same second
+     * charges nothing; a refresh costs one unit per enabled key type, so a
+     * cold start clears in one second only when names x key types fit the
+     * general share (3/4 of the limit).
+     * A worker with more configured names than one second's budget can
+     * refresh serves the bootstrap
+     * certificate for not-yet-warmed names after start or reload (a fresh
+     * worker's cache is empty, same as cold start) until each name's first
+     * load is admitted. Under sustained traffic above the budget the names
+     * warmed first spend the general share again every second, so a late name
+     * can stay deferred while that traffic lasts. Size the limit by the README
+     * Fairness rule to stay out of that regime.
      */
     ngx_conf_init_uint_value(amcf->handshake_load_limit, 64);
 
@@ -647,6 +669,22 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
             }
         }
     }
+
+    ngx_conf_init_value(amcf->pqc_account_rollover, 0);
+    if (amcf->pqc_account_rollover && amcf->pqc_profile.len == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "autocert_pqc_account_rollover requires "
+                           "autocert_pqc_profile");
+        return NGX_CONF_ERROR;
+    }
+
+#if !(NGX_THREADS)
+    if (amcf->pqc_account_rollover) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "autocert_pqc_account_rollover needs nginx threads "
+                           "to generate a replacement key");
+    }
+#endif
 
     if (amcf->pqc_profile.len != 0
         && amcf->profile.len == amcf->pqc_profile.len
@@ -1862,11 +1900,172 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
 }
 
 
+/* Does this listen address route to server cscf? */
+static ngx_flag_t
+ngx_http_autocert_addr_serves(ngx_http_conf_addr_t *addr,
+    ngx_http_core_srv_conf_t *cscf)
+{
+    ngx_uint_t                  k;
+    ngx_http_core_srv_conf_t  **srv;
+
+    srv = addr->servers.elts;
+
+    for (k = 0; k < addr->servers.nelts; k++) {
+        if (srv[k] == cscf) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * Join the listen addresses of server cscf, marking the ones it is the default
+ * server for, from the http{} listen table (still unoptimized at postconfig).
+ * Two passes: size, then copy into cf->temp_pool.
+ */
+static ngx_int_t
+ngx_http_autocert_listen_text(ngx_conf_t *cf, ngx_http_core_main_conf_t *cmcf,
+    ngx_http_core_srv_conf_t *cscf, ngx_str_t *text)
+{
+    size_t                 len;
+    u_char                *p;
+    ngx_uint_t             i, j, pass;
+    ngx_http_conf_port_t  *port;
+    ngx_http_conf_addr_t  *addr;
+
+    len = 0;
+    p = NULL;
+    text->data = NULL;
+    port = cmcf->ports ? cmcf->ports->elts : NULL;
+
+    for (pass = 0; pass < 2 && port != NULL; pass++) {
+
+        for (i = 0; i < cmcf->ports->nelts; i++) {
+            addr = port[i].addrs.elts;
+
+            for (j = 0; j < port[i].addrs.nelts; j++) {
+                if (!ngx_http_autocert_addr_serves(&addr[j], cscf)) {
+                    continue;
+                }
+
+                if (pass == 0) {
+                    len += sizeof(", ") - 1 + addr[j].opt.addr_text.len
+                           + sizeof(" default_server") - 1;
+                    continue;
+                }
+
+                if (p != text->data) {
+                    p = ngx_cpymem(p, ", ", 2);
+                }
+
+                p = ngx_cpymem(p, addr[j].opt.addr_text.data,
+                               addr[j].opt.addr_text.len);
+
+                if (addr[j].default_server == cscf) {
+                    p = ngx_cpymem(p, " default_server",
+                                   sizeof(" default_server") - 1);
+                }
+            }
+        }
+
+        if (pass == 0) {
+            if (len == 0) {
+                break;      /* serves no listen address: nothing to copy */
+            }
+
+            text->data = ngx_pnalloc(cf->temp_pool, len);
+            if (text->data == NULL) {
+                return NGX_ERROR;
+            }
+
+            p = text->data;
+        }
+    }
+
+    if (text->data == NULL) {
+        ngx_str_set(text, "(none)");
+
+    } else {
+        text->len = p - text->data;
+    }
+
+    return NGX_OK;
+}
+
+
+/* "_" and "" are nginx's catch-all placeholders, never certificate names. */
+static ngx_flag_t
+ngx_http_autocert_placeholder(ngx_str_t *name)
+{
+    return name->len == 0 || (name->len == 1 && name->data[0] == '_');
+}
+
+
+/*
+ * The name loop skips the placeholders instead of failing the LDH gate and
+ * counts them here (placeholders, of which underscores are "_"). Log one
+ * NOTICE per server naming its listen addresses. A server that says
+ * "autocert on" itself, whose server_name has at least one "_" but no name
+ * that reaches add_name (issued == 0: only placeholders, regex, leading-dot
+ * or non-dns-01 wildcard names), and that declares no autocert_wildcard is an
+ * emerg: the operator asked for a certificate it cannot get, and "_" failed
+ * the LDH gate before, so no config that loaded is broken. Only "" (also
+ * nginx's default when server_name is absent) stays accepted there, as does
+ * an inherited http{} enable, so runtime issuance for a catch-all gateway
+ * keeps working.
+ */
+static ngx_int_t
+ngx_http_autocert_catchall(ngx_conf_t *cf, ngx_http_core_main_conf_t *cmcf,
+    ngx_http_core_srv_conf_t *cscf, ngx_http_autocert_srv_conf_t *ascf,
+    ngx_uint_t placeholders, ngx_uint_t underscores, ngx_uint_t issued)
+{
+    u_char       *file;
+    ngx_str_t     listen;
+    ngx_array_t  *wc;
+
+    if (placeholders == 0) {
+        return NGX_OK;
+    }
+
+    file = cscf->file_name ? cscf->file_name : (u_char *) "(unknown)";
+    wc = (ascf->wildcards == NGX_CONF_UNSET_PTR) ? NULL : ascf->wildcards;
+
+    if (ascf->enable_local && underscores != 0
+        && issued == 0
+        && (wc == NULL || wc->nelts == 0))
+    {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+            "autocert: \"autocert on\" is set in a server whose server_name "
+            "includes \"_\" but has no name to issue (only placeholders, "
+            "regex, leading-dot or non-dns-01 wildcard names); add a "
+            "hostname or the listen IP address to server_name in %s:%ui",
+            file, cscf->line);
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_autocert_listen_text(cf, cmcf, cscf, &listen) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+        "autocert: catch-all server_name \"_\" or \"\" gets no certificate "
+        "(listen %V); catch-all matching comes from \"listen ... "
+        "default_server\", not from \"_\": add the listen IP address to "
+        "server_name to issue an IP certificate for direct-IP clients "
+        "without SNI, or a hostname for clients that send it in %s:%ui",
+        &listen, file, cscf->line);
+
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 ngx_http_autocert_postconfig(ngx_conf_t *cf)
 {
     ngx_str_t                       name;
-    ngx_uint_t                      s, n;
+    ngx_uint_t                      s, n, placeholders, underscores, issued;
     ngx_flag_t                      pqc_probed = 0;
     ngx_autocert_tls_caps_t          pqc_caps;
     ngx_http_server_name_t         *sn;
@@ -1982,6 +2181,10 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
             return NGX_ERROR;
         }
 
+        placeholders = 0;
+        underscores = 0;
+        issued = 0;
+
         for (n = 0; n < cscf->server_names.nelts; n++) {
             name = sn[n].name;
 
@@ -1994,14 +2197,20 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
              * http-01/ tls-alpn-01 for a wildcard). Any other '*' (suffix ".*",
              *    embedded, or a leading wildcard under a non-dns-01 challenge)
              *    is rejected. A leading '.' (".rest") is never a concrete name.
-             *  - the empty catch-all "".
+             *  - the catch-all placeholders "" and "_" (counted for the
+             *    notice below, never sent to the LDH gate in add_name).
              */
 #if (NGX_PCRE)
             if (sn[n].regex != NULL) {
                 continue;
             }
 #endif
-            if (name.len == 0 || name.data[0] == '.') {
+            if (ngx_http_autocert_placeholder(&name)) {
+                placeholders++;
+                underscores += name.len;    /* "_" is the 1-byte one */
+                continue;
+            }
+            if (name.data[0] == '.') {
                 continue;
             }
             if (ngx_strlchr(name.data, name.data + name.len, '*') != NULL) {
@@ -2044,6 +2253,14 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
             {
                 return NGX_ERROR;
             }
+            issued++;
+        }
+
+        if (ngx_http_autocert_catchall(cf, cmcf, cscf, ascf, placeholders,
+                                       underscores, issued)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
         }
 
         /* D5: add the wildcard SAN(s) declared via autocert_wildcard. They run
@@ -2110,6 +2327,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
             && entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO)
         {
             entries[n].pqc_profile = amcf->pqc_profile;
+            entries[n].pqc_account_rollover = amcf->pqc_account_rollover;
             entries[n].pqc_mtc_ca = amcf->pqc_mtc_ca;
             entries[n].pqc_mtc_landmarks = amcf->pqc_mtc_landmarks;
             entries[n].pqc_mtc_subtrees = amcf->pqc_mtc_subtrees;
@@ -2144,8 +2362,9 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
 
 #if (NGX_THREADS)
     for (n = 0; n < amcf->ca_list->nelts; n++) {
-        if (entries[n].pqc_profile.len != 0 && entries[n].names != NULL
-            && entries[n].names->nelts != 0)
+        if (entries[n].pqc_account_rollover
+            || (entries[n].pqc_profile.len != 0 && entries[n].names != NULL
+                && entries[n].names->nelts != 0))
         {
             if (ngx_thread_pool_add(cf, NULL) == NULL) {
                 return NGX_ERROR;
@@ -2541,6 +2760,7 @@ ngx_http_autocert(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     if (ngx_strcasecmp(value[1].data, (u_char *) "on") == 0) {
         ascf->enable = 1;
+        ascf->enable_local = 1;
 
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, cf->log, 0,
                        "autocert: directive parsed: on (cmd_type %xi)",

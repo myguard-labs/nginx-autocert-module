@@ -2,26 +2,92 @@
 
 import argparse
 import base64
+import contextlib
+import datetime
 import hashlib
 import itertools
 import json
 import os
 import re
+import select
+import signal
+import socket
 import ssl
 import stat
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.request
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 NAME = "order.example.test"
 OTHER = "other.example.test"
+THIRD = "third.example.test"
 PQ = "test-mldsa65"
 DESCRIPTION = "data:text/plain,Fixture%20ML-DSA-65"
 CLASSIC = "test-classic"
+ALT_STORE_CASES = {"pq-alt-store-default", "pq-alt-store-certbot"}
+CERTBOT_CASES = {"pq-store-certbot", "pq-alt-store-certbot"}
+STORE_CASES = {
+    "pq-cache",
+    "pq-select",
+    "pq-hot",
+    "pq-store-default",
+    "pq-store-certbot",
+    "pq-store-unanchored",
+    "pq-store-recovery",
+    "pq-store-first-crash",
+    "pq-store-chain-expiry",
+    "pq-store-chain-notyet",
+    "pq-store-noreplace",
+    "pq-store-noreplace-crash",
+    "pq-store-noreplace-alt-crash",
+    "pq-store-noreplace-race",
+    "pq-store-noreplace-cleanup",
+    "pq-store-noreplace-cleanup-flush",
+} | ALT_STORE_CASES
+# PQC-11b: only the first PQ order of this case returns an alternate.
+ALT_CRASH = "pq-store-noreplace-alt-crash"
+PQ_VALIDATED = "ML-DSA-65 order validated"
+# PQC-11c: RFC 9773 renewal hints. SHORT leaves live 600s with the 11a local
+# renewal ARI_LEAD seconds away (slack for the restart; at most 20s so a
+# GET held past that time stays inside the 30s transport timeout); LONG
+# leaves keep the default two-day lifetime.
+ARI_LEAD = 20
+ARI_SHORT = {
+    "ari-late-window-min",
+    "ari-404-local",
+    "ari-429-hold",
+    "ari-5xx-local",
+    "ari-serial-order",
+    "ari-chain-due-first",
+    "ari-fresh-ahead-due",
+}
+# Bad-window cases also use a SHORT leaf: after the hint is discarded the
+# local renewal ARI_LEAD seconds away must still happen.
+ARI_BAD_WINDOW = {
+    "ari-bad-window-past": "window outside the certificate lifetime",
+    "ari-bad-window-inverted": "empty or inverted window",
+    "ari-bad-window-garbage": "malformed window timestamp",
+    "ari-oversize-local": "oversized body",
+}
+ARI_NO_GET = {"ari-absent-no-get", "ari-no-aki-no-get"}
+# ari-retry-min: a second name whose PQ orders always fail keeps the sweep
+# running after the first name's hinted renewal, on its doubling backoff.
+ARI_CASES = (
+    ARI_SHORT
+    | set(ARI_BAD_WINDOW)
+    | ARI_NO_GET
+    | {
+        "ari-valid-renews-early",
+        "ari-retry-min",
+        "ari-teardown-inflight",
+        "ari-classical-due",
+    }
+)
 BAD_NONCE = {"type": "urn:ietf:params:acme:error:badNonce"}
 BAD_PROFILE = {"type": "urn:ietf:params:acme:error:invalidProfile"}
 ORDER_NOT_READY = {"type": "urn:ietf:params:acme:error:orderNotReady"}
@@ -39,6 +105,7 @@ PQ_REJECTED = {
 }
 # PQC-08b alternates: polls per alternate, which validate, and log counts.
 ALT_EXPECT = {
+    "pq-alt-publish-fail": {},
     "pq-alt-valid": {
         "polls": {1: 2, 2: 1},
         "valid": {1, 2},
@@ -543,6 +610,8 @@ class CA(HTTPServer):
         self.lost_nonce = None
         self.failed_renonce = False
         self.created = []
+        self.refuse_pq_orders = False
+        self.pq_refused = 0
         self.finalized = []
         self.downloads = []
         self.download_at = None
@@ -555,10 +624,43 @@ class CA(HTTPServer):
         self.pq_first_poll_after_hold = None
         self.pq_first_poll_after_hold_wall = None
         self.pq_invalid_sent = False
+        self.renew_arrivals = []
+        self.pq_times = []
+        self.renew_not_after = None
+        # PQC-11c: renewalInfo GETs as (path, wall time); completion times;
+        # issued PQ leaves in order.
+        self.ari_gets = []
+        self.ari_done = []
+        # The directory advertises renewalInfo only once the issuing process
+        # is stopped, so a slow fixture never counts a GET from that worker.
+        self.ari_open = False
+        self.ari_hold_log = None
+        self.ari_hold_end = None
+        self.ari_hold_t = None
+        # ari-teardown-inflight holds the renewalInfo GET until released.
+        self.ari_release = threading.Event()
+        # Wall time at which the client closed the held GET connection, and
+        # the request (1-based GET ordinal) each close belongs to. ari_alive
+        # maps a held request to the wall time of its last poll that still
+        # found the connection open.
+        self.ari_closed = []
+        self.ari_closed_req = []
+        self.ari_alive = {}
+        # ari-classical-due: (name, wall time) of each classical newOrder.
+        self.classic_orders = []
+        self.pq_other = []
+        self.pq_leaves = []
         self.failures = []
         self.orders = {}
+        # Set while check_pq_handover needs order 4's alternate-1 held at
+        # 202; the handler only reads it, so it never blocks.
+        self.alt1_hold = threading.Event()
         self.mtc = None
-        if scenario in MTC_EXPECT or scenario in MTC_CONFIG:
+        if (
+            scenario in MTC_EXPECT
+            or scenario in MTC_CONFIG
+            or (scenario in ALT_STORE_CASES and mtc_expect() == "verify")
+        ):
             self.mtc = MTCIssuer(path)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
@@ -638,8 +740,56 @@ class CA(HTTPServer):
                 self.mtc.add_subtree(0, 2, root)
             return leaf
         issuer, issuer_key = self.cert, self.key
-        validity = ["-days", 2]
+        validity = ["-days", 1 if scenario == "pq-alt-store-x509" else 2]
+        if scenario == "ari-late-window-min" and pq and self.renew_not_after is None:
+            # PQC-11c: L = 1200s: W = 400s beats the 300s margin, so the
+            # local renewal (notAfter - 400 - jitter) precedes the latest
+            # time a hint may pick (notAfter - 300).
+            now = int(time.time())
+            self.renew_not_after = now + 435 + ARI_LEAD
+            validity = [
+                "-not_before",
+                pq_hot_stamp(now - 765 + ARI_LEAD),
+                "-not_after",
+                pq_hot_stamp(self.renew_not_after),
+            ]
+        elif (
+            (
+                scenario == "pq-renew"
+                or scenario in ARI_SHORT
+                or scenario in ARI_BAD_WINDOW
+            )
+            and pq
+            and self.renew_not_after is None
+            # ari-fresh-ahead-due: NAME is the last name, so only its leaf
+            # is short and nothing but its own order is issued after it.
+            and (scenario != "ari-fresh-ahead-due" or name == NAME)
+        ):
+            # PQC-11a: a 600s lifetime. Its renewal time is the 300s margin
+            # before notAfter: 15s from now (pq-renew), ARI_LEAD for PQC-11c.
+            lead = 15 if scenario == "pq-renew" else ARI_LEAD
+            now = int(time.time())
+            self.renew_not_after = now + 300 + lead
+            validity = [
+                "-not_before",
+                pq_hot_stamp(now - 300 + lead),
+                "-not_after",
+                pq_hot_stamp(self.renew_not_after),
+            ]
+        if self.scenario == "ari-classical-due" and not pq:
+            # (`scenario` is None for a classical order.) Per-name classical
+            # lifetimes: with the restart's renew_before
+            # (see check_ari_classical) only THIRD ever falls due. A THIRD
+            # reissue gets a long lifetime so it is fresh again.
+            reissued = sum(1 for ordered, _ in self.classic_orders if ordered == name)
+            validity = ["-days", 5 if reissued > 1 else 3 if name == OTHER else 2]
         extensions = ["-copy_extensions", "copy"]
+        if scenario in ARI_CASES:
+            # RFC 9773 CertID needs the AKI keyIdentifier: request it, or
+            # (no-aki scenario) explicitly suppress it, never rely on defaults.
+            aki = "none" if scenario == "ari-no-aki-no-get" else "keyid"
+            (self.path / "aki.ext").write_text(f"authorityKeyIdentifier={aki}\n")
+            extensions += ["-extfile", self.path / "aki.ext"]
         if scenario == "pq-key-mismatch":
             # A well-formed ML-DSA-65 request for the same name, another key.
             openssl(
@@ -671,6 +821,82 @@ class CA(HTTPServer):
                 "-not_after",
                 "20200102000000Z",
             ]
+        if scenario in {"pq-store-chain-expiry", "pq-store-chain-notyet"} and pq:
+            issuer = self.path / "short-intermediate.pem"
+            issuer_key = self.path / "short-intermediate.key"
+            if scenario == "pq-store-chain-notyet":
+                root_dates, _ = openssl(
+                    "x509",
+                    "-in",
+                    self.cert,
+                    "-noout",
+                    "-startdate",
+                    "-dateopt",
+                    "iso_8601",
+                )
+                root_start = datetime.datetime.fromisoformat(
+                    root_dates.decode().strip().split("=", 1)[1].replace("Z", "+00:00")
+                )
+                validity = [
+                    "-not_before",
+                    root_start.strftime("%Y%m%d%H%M%SZ"),
+                    "-days",
+                    2,
+                ]
+            if not issuer.is_file():
+                signing_request = self.path / "short-intermediate.csr"
+                extensions_file = self.path / "short-intermediate.ext"
+                extensions_file.write_text(
+                    "basicConstraints=critical,CA:TRUE\n"
+                    "keyUsage=critical,keyCertSign,cRLSign\n"
+                )
+                openssl(
+                    "req",
+                    "-new",
+                    "-newkey",
+                    "ec",
+                    "-nodes",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:P-256",
+                    "-subj",
+                    "/CN=Short intermediate",
+                    "-keyout",
+                    issuer_key,
+                    "-out",
+                    signing_request,
+                )
+                issuer_start = []
+                if scenario == "pq-store-chain-notyet":
+                    intermediate_start = root_start + datetime.timedelta(seconds=1)
+                    delay = (
+                        intermediate_start
+                        - datetime.datetime.now(datetime.timezone.utc)
+                    ).total_seconds()
+                    if delay >= 0:
+                        time.sleep(delay + 0.1)
+                    issuer_start = [
+                        "-not_before",
+                        intermediate_start.strftime("%Y%m%d%H%M%SZ"),
+                    ]
+                openssl(
+                    "x509",
+                    "-req",
+                    "-in",
+                    signing_request,
+                    "-CA",
+                    self.cert,
+                    "-CAkey",
+                    self.key,
+                    "-set_serial",
+                    9001,
+                    "-days",
+                    1,
+                    *issuer_start,
+                    "-extfile",
+                    extensions_file,
+                    "-out",
+                    issuer,
+                )
         if scenario == "pq-anchor-mismatch":
             issuer, issuer_key = self.path / "wrong-ca.pem", self.path / "wrong-ca.key"
             openssl(
@@ -717,7 +943,12 @@ class CA(HTTPServer):
             der = pem_der(leaf)
             assert der.count(ECDSA_SHA256_OID) == 2, der.hex()
             leaf = der_pem(der.replace(ECDSA_SHA256_OID, MTC_PROOF_OID))
-        return leaf + issuer.read_bytes()
+        chain = leaf + issuer.read_bytes()
+        if pq and scenario in ARI_CASES:
+            self.pq_leaves.append(leaf)
+        if scenario in {"pq-store-chain-expiry", "pq-store-chain-notyet"} and pq:
+            chain += self.cert.read_bytes()
+        return chain
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -732,16 +963,21 @@ class Handler(BaseHTTPRequestHandler):
         fresh=False,
         retry_after=None,
         headers=(),
+        nonce_header=True,
+        nonce_value=None,
     ):
         ca = self.server
         ca.clock += 1
-        nonce = f"loopback-{ca.server_port}-nonce-{ca.clock}"
-        ca.nonces.add(nonce)
-        if fresh:
-            ca.fresh.add(nonce)
+        nonce = b64url(f"loopback-{ca.server_port}-nonce-{ca.clock}".encode())
+        sent_nonce = nonce if nonce_value is None else nonce_value
+        if nonce_header:
+            ca.nonces.add(sent_nonce)
+            if fresh:
+                ca.fresh.add(sent_nonce)
         body = value if isinstance(value, bytes) else json.dumps(value).encode()
         self.send_response(status)
-        self.send_header("Replay-Nonce", nonce)
+        if nonce_header:
+            self.send_header("Replay-Nonce", sent_nonce)
         if retry_after is not None:
             self.send_header("Retry-After", str(retry_after))
         if status >= 400:
@@ -756,11 +992,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if body:
             self.wfile.write(body)
+        return sent_nonce
 
     def reply_headers_only(self, status, value, location):
         ca = self.server
         ca.clock += 1
-        nonce = f"loopback-{ca.server_port}-nonce-{ca.clock}"
+        nonce = b64url(f"loopback-{ca.server_port}-nonce-{ca.clock}".encode())
         ca.nonces.add(nonce)
         body = json.dumps(value).encode()
         self.send_response(status)
@@ -784,6 +1021,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(500, {})
                 return
             self.reply(204, b"", fresh=True)
+            return
+        if self.path.startswith("/renewal-info/"):
+            self.renewal_info()
             return
         assert self.path == "/directory", self.path
         profiles = {PQ: DESCRIPTION}
@@ -810,6 +1050,12 @@ class Handler(BaseHTTPRequestHandler):
         }
         if ca.scenario != "absent":
             value["meta"] = {"profiles": profiles}
+        if (
+            ca.scenario in ARI_CASES
+            and ca.scenario != "ari-absent-no-get"
+            and ca.ari_open
+        ):
+            value["renewalInfo"] = ca.base + "/renewal-info"
         body = json.dumps(value).encode()
         if ca.scenario == "duplicate":
             body = body.replace(
@@ -819,6 +1065,103 @@ class Handler(BaseHTTPRequestHandler):
         if ca.scenario == "oversized":
             body = body.replace(DESCRIPTION.encode(), b"data:," + b"a" * 2048)
         self.reply(200, body)
+
+    def renewal_info(self):
+        """PQC-11c: the RFC 9773 renewalInfo GET, one mode per scenario."""
+        ca = self.server
+        ca.ari_gets.append((self.path, time.time()))
+        request = len(ca.ari_gets)
+        now = int(time.time())
+        mode = ca.scenario
+        if mode == "ari-teardown-inflight":
+            # Hold the GET open with no response: the worker is reloaded and
+            # quit while its renewalInfo request is in flight.
+            # Poll for the client closing its end, so the test can tell a
+            # live held GET from one the server merely never answered.
+            # Watch until the test releases the CA; the cap only bounds a
+            # failed run and exceeds check_ari_teardown's waits (~51s).
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline and not ca.ari_release.is_set():
+                if ari_client_closed(self.connection):
+                    ca.ari_closed_req.append(request)
+                    ca.ari_closed.append(time.time())
+                    break
+                ca.ari_alive[request] = time.time()
+                time.sleep(0.05)
+            # the torn-down worker closed the connection
+            with contextlib.suppress(OSError):
+                self.reply(200, {}, nonce_header=False)
+            ca.ari_done.append(time.time())
+            return
+        if mode in {"ari-chain-due-first", "ari-fresh-ahead-due"}:
+            # One GET is held past NAME's local renewal time (its leaf's
+            # notAfter - 300), so NAME becomes due while the scan is on
+            # another name: the second name's GET in the chain case, the
+            # first name's in the fresh-ahead case. Every GET answers 404: no
+            # hint, so only the scan order decides what runs next.
+            held = 1 if mode == "ari-chain-due-first" else 0
+            second = "/renewal-info/" + ari_cert_id(ca.pq_leaves[held])
+            if self.path == second:
+                while time.time() < ca.renew_not_after - 300 + 3:
+                    time.sleep(0.1)
+                ca.ari_hold_end = time.time()
+        if mode == "ari-classical-due" and self.path == (
+            "/renewal-info/" + ari_cert_id(ca.pq_leaves[0])
+        ):
+            # Hold the first name's GET (the one transport slot) until the
+            # test has made a classical certificate due; the cap stays under
+            # the 30s transport timeout.
+            ca.ari_release.wait(timeout=25)
+            ca.ari_hold_end = time.time()
+        window = (now + 2, now + 4)
+        if mode == "ari-bad-window-past":
+            window = (now + 2, now + 3 * PQ_RENEW_DAY)
+        elif mode == "ari-bad-window-inverted":
+            window = (now + 4, now + 2)
+        elif mode in {"ari-late-window-min", "ari-serial-order"}:
+            # Valid, inside the lifetime, but after the local renewal time.
+            window = (ca.renew_not_after - 200, ca.renew_not_after - 100)
+            if mode == "ari-late-window-min":
+                window = (ca.renew_not_after - 320, ca.renew_not_after - 300)
+            if mode == "ari-serial-order":
+                # Hold the transport slot past the local renewal time T the
+                # worker logged, so a scheduler tick sees the due name while
+                # this GET is open.
+                found = PQ_NOT_DUE.findall((ca.path / "error.log").read_text())
+                assert found, "no PQ not-due decision before the GET"
+                ca.ari_hold_t = int(found[-1])
+                while time.time() < ca.ari_hold_t + 6:
+                    time.sleep(0.1)
+                ca.ari_hold_log = (ca.path / "error.log").read_text()
+                ca.ari_hold_end = time.time()
+        body = {
+            "suggestedWindow": {
+                "start": pq_renew_stamp(window[0]),
+                "end": pq_renew_stamp(window[1]),
+            }
+        }
+        if mode == "ari-bad-window-garbage":
+            body = {"suggestedWindow": {"start": "tomorrow", "end": "never"}}
+        if mode == "ari-oversize-local":
+            body["explanationURL"] = "https://ari.example.test/" + "a" * 5000
+        if mode in {
+            "ari-404-local",
+            "ari-chain-due-first",
+            "ari-fresh-ahead-due",
+            "ari-classical-due",
+        }:
+            self.reply(
+                404,
+                {"type": "urn:ietf:params:acme:error:malformed"},
+                nonce_header=False,
+            )
+        elif mode == "ari-429-hold":
+            self.reply(429, {}, retry_after=1, nonce_header=False)
+        elif mode == "ari-5xx-local":
+            self.reply(503, {}, retry_after=2, nonce_header=False)
+        else:
+            self.reply(200, body, nonce_header=False)
+        ca.ari_done.append(time.time())
 
     def signed(self):
         ca = self.server
@@ -842,17 +1185,26 @@ class Handler(BaseHTTPRequestHandler):
             ca.nonces.remove(meta["nonce"])
         if self.path == "/account":
             assert set(meta) == {"jwk", "alg", "nonce", "url"}
-            assert not ca.pub.exists(), "one account per directory"
             jwk = meta["jwk"]
             assert set(jwk) == {"kty", "crv", "x", "y"}
             assert (jwk["kty"], jwk["crv"]) == ("EC", "P-384")
             point = b64(jwk["x"]) + b64(jwk["y"])
             assert len(point) == 96
             # DER SubjectPublicKeyInfo header for a P-384 uncompressed point.
-            ca.pub.write_bytes(
+            pub = (
                 bytes.fromhex("3076301006072a8648ce3d020106052b8104002203620004")
                 + point
             )
+            if ca.pub.exists():
+                assert ca.scenario in {
+                    *STORE_CASES,
+                    "pq-renew",
+                    "pq-renew-multiworker",
+                    *ARI_CASES,
+                }, "one account per directory"
+                assert ca.pub.read_bytes() == pub, "restart changed account key"
+            else:
+                ca.pub.write_bytes(pub)
         else:
             assert set(meta) == {"kid", "alg", "nonce", "url"}
             assert meta["kid"] == ca.base + "/account-id"
@@ -875,6 +1227,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         ca = self.server
+        # Decided on arrival, before signed() runs openssl: a request that
+        # arrived while refusal was set stays refused even if refusal is
+        # lifted before the handler reaches the check below.
+        refused_at_arrival = ca.refuse_pq_orders
         payload, nonce = self.signed()
         data = json.loads(payload) if payload else None
         if self.path == "/account":
@@ -890,8 +1246,19 @@ class Handler(BaseHTTPRequestHandler):
             if profile == PQ:
                 expected["profile"] = PQ
                 assert data == expected
+                if refused_at_arrival:
+                    # Retryable refusal that creates no order and consumes
+                    # no index or attempt count (pq_store_due guard).
+                    ca.pq_refused += 1
+                    self.reply(500, {})
+                    return
+                if ca.scenario == "ari-retry-min" and name == OTHER:
+                    ca.pq_other.append(time.time())
+                    self.reply(500, {})
+                    return
                 ca.pq_posts.append((payload, nonce))
                 ca.pq_names.append(name)
+                ca.pq_times.append(time.monotonic())
                 attempt = ca.pq_names.count(name)
                 if ca.scenario == "bad-nonce-refresh-failure" and attempt == 2:
                     assert ca.failed_renonce, (
@@ -934,6 +1301,40 @@ class Handler(BaseHTTPRequestHandler):
                         # when OTHER starts this order. Hold the serial slot
                         # beyond that deadline before we let the sweep rearm.
                         time.sleep(6)
+                if ca.scenario == "pq-renew":
+                    snapshot = pq_snapshot(ca.path)
+                    ca.renew_arrivals.append(
+                        (
+                            time.time(),
+                            sha256(snapshot.read_bytes())
+                            if snapshot.exists()
+                            else None,
+                        )
+                    )
+                    # One PQ order at a time: each created one has finished.
+                    assert ca.downloads.count(PQ) == ca.created.count(PQ), (
+                        "PQ renewal overlapped a live PQ order"
+                    )
+                    if attempt == 2:
+                        self.reply(429, {}, retry_after=7)
+                        return
+                    if attempt == 3:
+                        self.reply(500, {})
+                        return
+                if ca.scenario == "pq-renew-multiworker":
+                    # PQC-11 "dubbele timer": the seed order, then one renewal
+                    # however many workers see the due snapshot.
+                    assert attempt <= 2, (
+                        f"duplicate PQ newOrder across workers: {ca.pq_names}"
+                    )
+                    assert ca.downloads.count(PQ) == ca.created.count(PQ), (
+                        "PQ renewal overlapped a live PQ order"
+                    )
+                if ca.scenario in ARI_CASES:
+                    ca.renew_arrivals.append((time.time(), None))
+                    assert ca.downloads.count(PQ) == ca.created.count(PQ), (
+                        "PQ renewal overlapped a live PQ order"
+                    )
                 if ca.scenario == "preallocation-hold":
                     ca.pq_started = time.monotonic()
                 if ca.scenario == "retry-after-max":
@@ -949,6 +1350,7 @@ class Handler(BaseHTTPRequestHandler):
             elif ca.scenario != "baseline":
                 expected["profile"] = CLASSIC
                 ca.classic_attempts += 1
+                ca.classic_orders.append((name, time.time()))
                 if (
                     ca.scenario
                     in {
@@ -980,7 +1382,12 @@ class Handler(BaseHTTPRequestHandler):
             ca.orders[index] = {
                 "profile": profile,
                 "name": name,
-                "approved": False,
+                "approved": (
+                    ca.scenario in STORE_CASES
+                    and profile == PQ
+                    and index > 1
+                    and not (ca.scenario == "pq-store-recovery" and index == 1)
+                ),
                 "leaf": None,
                 "finalize_attempts": 0,
                 "polls": 0,
@@ -1073,6 +1480,9 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "challenge":
             assert data == {}
             order["approved"] = True
+            if ca.scenario == "pq-store-recovery" and order["profile"] == PQ:
+                self.reply(400, {"status": "valid"})
+                return
             self.reply(200, {"status": "valid"})
         elif action == "finalize":
             assert order["approved"] and set(data) == {"csr"}
@@ -1195,10 +1605,13 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, valid)
         elif action.startswith("alt-"):
             assert payload == b"" and order["profile"] == PQ, action
-            assert ca.scenario in ALT_EXPECT and order["leaf"] is not None
+            assert (
+                ca.scenario in ALT_EXPECT
+                or ca.scenario in ALT_STORE_CASES
+                or ca.scenario == ALT_CRASH
+            ) and order["leaf"] is not None
             if ca.alt_standalone_first is None:
-                notes = (ca.path / "error.log").read_text()
-                ca.alt_standalone_first = "standalone candidate ready" in notes
+                ca.alt_standalone_first = pq_snapshot(ca.path).is_file()
             variant = int(action[4:])
             ca.alt_urls.setdefault(variant, []).append(self.signed_url)
             polls = ca.alt_polls.setdefault(variant, [])
@@ -1228,12 +1641,78 @@ class Handler(BaseHTTPRequestHandler):
         ca = self.server
         scenario = ca.scenario
         leaf = order["leaf"]
-        if scenario == "pq-alt-valid":
+        if scenario == ALT_CRASH:
+            assert index == 1 and variant == 1, (index, variant)
+            alternate = ca.issue(
+                index + 100, order["csr"], order["name"], True, "pq-alt-store-x509"
+            )
+            order.setdefault("alternates", {})[variant] = (self.signed_url, alternate)
+            self.reply(200, alternate)
+        elif scenario in ALT_STORE_CASES:
+            assert variant in {1, 2}
+            live = pq_snapshot(ca.path)
+            if "standalone_at_poll" not in order:
+                order["standalone_at_poll"] = sha256(live.read_bytes())
+            if index == 1 and variant == 1 and poll == 1:
+                assert not alternate_snapshot(ca.path, variant).exists()
+                self.reply(202, b"", retry_after=2)
+                return
+            if index == 3 and variant == 2:
+                self.reply(404, {})
+                return
+            # PQC-11b renewal: a late alternate-1 and a wrong-issuer
+            # alternate-2 after the new standalone was published. `poll`
+            # counts the variant across orders; this one counts this order.
+            polled = order.setdefault("alt_polled", {})
+            polled[variant] = polled.get(variant, 0) + 1
+            if (
+                index == 4
+                and variant == 1
+                and (polled[variant] == 1 or ca.alt1_hold.is_set())
+            ):
+                order.setdefault(
+                    "alt1_at_wait",
+                    sha256(alternate_snapshot(ca.path, 1).read_bytes()),
+                )
+                self.reply(202, b"", retry_after=4)
+                return
+            if index == 4 and variant == 2:
+                order["alt2_at_poll"] = sha256(
+                    alternate_snapshot(ca.path, 2).read_bytes()
+                )
+                self.reply(
+                    200,
+                    ca.issue(
+                        index + 200,
+                        order["csr"],
+                        order["name"],
+                        True,
+                        "pq-anchor-mismatch",
+                    ),
+                )
+                return
+            kind = (
+                "pq-mtc-good"
+                if variant == 1 and ca.mtc is not None
+                else "pq-alt-store-x509"
+            )
+            alternate = ca.issue(
+                index + 100 * variant, order["csr"], order["name"], True, kind
+            )
+            assert alternate != leaf
+            order.setdefault("alternates", {})[variant] = (self.signed_url, alternate)
+            self.reply(200, alternate)
+        elif scenario == "pq-alt-valid":
             if variant == 1 and poll == 1:
                 self.reply(202, b"", retry_after=2)
                 return
             assert variant in {1, 2}, variant
-            self.reply(200, leaf)
+            if variant == 1:
+                alternate = ca.issue(index + 100, order["csr"], order["name"], True)
+                assert alternate != leaf
+                self.reply(200, alternate)
+            else:
+                self.reply(200, leaf)
         elif scenario == "pq-alt-classical":
             assert variant == 1, variant
             if ca.classic_download_at is None:
@@ -1369,8 +1848,10 @@ def alt_links(ca, index):
         # A test build fails the allocation for this target (out of memory).
         nomem = f'</alt-nomem/{index}>;rel="alternate"'
         return [("Link", f"{two}, {nomem}")]
-    if scenario in ALT_EXPECT:
+    if scenario in ALT_EXPECT or scenario in ALT_STORE_CASES:
         return [("Link", two)]
+    if scenario == ALT_CRASH and index == 1:
+        return [("Link", f'</alt-1/{index}>;rel="alternate"')]
     return ()
 
 
@@ -1489,6 +1970,2259 @@ def check_mtc_config(scenario, nginx_args, log, anchor):
     print(f"PASS {scenario}: {expected}")
 
 
+def pq_snapshot(path):
+    return path / "store" / ".pqc" / NAME / "standalone"
+
+
+def alternate_snapshot(path, variant):
+    return pq_snapshot(path).with_name(f"alternate-{variant}")
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_pq_snapshot(
+    ca, path, index, trust, anchor, proof="absent", *, alternate=None
+):
+    assert path.is_file(), f"validated certificate has no private snapshot: {path.name}"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    for directory in (path.parent, path.parent.parent):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    data = path.read_bytes()
+    header, marker, payload = data.partition(b"\n\n")
+    assert marker and header.startswith(b"autocert-pq 1\n")
+    fields = dict(
+        line.split("=", 1) for line in header.decode("ascii").splitlines()[1:]
+    )
+    chain_len, key_len = map(int, (fields["chain_bytes"], fields["key_bytes"]))
+    assert chain_len > 0 and key_len > 0 and len(payload) == chain_len + key_len
+    chain, key = payload[:chain_len], payload[chain_len:]
+    order = ca.orders[index]
+    url, expected_chain = (
+        (ca.cert_url(index), order["leaf"])
+        if alternate is None
+        else order["alternates"][alternate]
+    )
+    assert chain == expected_chain, "snapshot changed the downloaded chain or proof"
+    cert_key, _ = openssl("x509", "-pubkey", "-noout", data=chain)
+    private_key, _ = openssl("pkey", "-pubout", data=key)
+    assert cert_key == private_key, "snapshot private key differs from certificate key"
+    dates, _ = openssl("x509", "-noout", "-dates", "-dateopt", "iso_8601", data=chain)
+    validity = [
+        line.split("=", 1)[1].replace(" ", "T") for line in dates.decode().splitlines()
+    ]
+    assert [fields["not_before"], fields["not_after"]] == validity
+    assert fields["identifier"] == NAME and fields["algorithm"] == "ML-DSA-65"
+    expected_variant = (
+        "standalone"
+        if alternate is None
+        else alternate_snapshot(ca.path, alternate).name
+    )
+    assert fields["variant"] == expected_variant and fields["profile"] == PQ
+    assert fields["challenge"] == "http-01"
+    authorization = (
+        "unknown"
+        if ca.scenario == "pq-store-recovery" and index == 1
+        else "reused"
+        if ca.scenario in STORE_CASES and index > 1
+        else "fresh"
+    )
+    assert fields["authorization"] == authorization
+    for field, source_url in (
+        ("directory_sha256", ca.base + "/directory"),
+        ("order_sha256", ca.base + f"/order/{index}"),
+        ("certificate_url_sha256", url),
+    ):
+        assert fields[field] == sha256(source_url.encode("ascii")), field
+    assert (fields["trust"], fields["proof"], fields["anchor_sha256"]) == (
+        trust,
+        proof,
+        anchor,
+    )
+    for field, filename in (
+        ("landmarks_sha256", "mtc-landmarks.txt"),
+        ("subtrees_sha256", "mtc-subtrees.txt"),
+    ):
+        expected = (
+            sha256((ca.path / filename).read_bytes())
+            if trust == "mtc" and ca.scenario in MTC_LANDMARK
+            else "-"
+        )
+        assert fields[field] == expected, field
+    return sha256(data)
+
+
+def unix_listening(path):
+    # nginx binds the socket path before listen(): a refused connect is not ready.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        try:
+            probe.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return False
+    return True
+
+
+def classical_tls(path, ca, chain):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cafile=str(ca.cert))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(4)
+        conn.connect(str(path))
+        with ctx.wrap_socket(conn, server_hostname=NAME) as tls:
+            assert tls.getpeercert(binary_form=True) == pem_der(chain), (
+                "classical reader did not select its original certificate"
+            )
+
+
+def pq_store_due(snapshot):
+    """PQC-11a: age the stored header into its renewal window.
+
+    A new generation no longer re-orders a fresh snapshot; a test that needs
+    another PQ order makes the stored one due first. Only the header's
+    validity changes (L = 2d + 1h, 1h left, W = 16h20m). Returns the digest.
+    """
+    now = int(time.time())
+    aged = pq_snapshot_rebuild(
+        snapshot.read_bytes(),
+        not_before=pq_renew_stamp(now - 2 * PQ_RENEW_DAY),
+        not_after=pq_renew_stamp(now + 3600),
+    )
+    snapshot.write_bytes(aged)
+    return sha256(aged)
+
+
+def check_pq_store(path, ca, nginx_args, proc, cleanup):
+    snapshot = pq_snapshot(path)
+    stage = snapshot.with_name("standalone.tmp")
+    config = (path / "nginx.conf").read_text()
+    anchored = ca.scenario != "pq-store-unanchored"
+    trust = "x509" if anchored else "acme-only"
+    anchor = sha256(pem_der(ca.cert.read_bytes())) if anchored else "-"
+
+    def start(label, env=None):
+        # Same locked store and CA, independent pid, socket, log and config.
+        new_log = path / f"{label}.log"
+        new_conf = path / f"{label}.conf"
+        new_sock = path / f"{label[:2]}.sock"
+        new_conf.write_text(
+            config.replace(str(path / "nginx.pid"), str(path / f"{label}.pid"))
+            .replace(str(path / "nginx.sock"), str(new_sock))
+            .replace(str(path / "error.log"), str(new_log)),
+            encoding="ascii",
+        )
+        child = subprocess.Popen(
+            [*nginx_args[:3], "-c", str(new_conf), "-e", str(new_log)],
+            env=env,
+            stdout=subprocess.DEVNULL,
+        )
+        cleanup.callback(stop_nginx, child)
+        return child, new_log, new_sock
+
+    def wait_log(child, log, message):
+        wait_for(
+            lambda: log.is_file() and message in log.read_text(),
+            child,
+            ca,
+            log,
+            message,
+        )
+
+    def verify_publication(child, log, index):
+        wait_log(child, log, PQ_VALIDATED)
+        return check_pq_snapshot(ca, snapshot, index, trust, anchor)
+
+    prior = verify_publication(proc, path / "error.log", 1)
+    assert not stage.exists()
+    if ca.scenario in {"pq-store-chain-expiry", "pq-store-chain-notyet"}:
+        interposer = path / "standalone-crash.so"
+        subprocess.run(
+            [
+                "cc",
+                "-shared",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-o",
+                interposer,
+                Path(__file__).with_name("standalone-crash.c"),
+                "-ldl",
+            ],
+            check=True,
+            timeout=15,
+        )
+        stop_nginx(proc)
+        prior = pq_store_due(snapshot)
+        chain_notyet = ca.scenario == "pq-store-chain-notyet"
+        if chain_notyet:
+            # A missing classical chain queues exactly one fresh order so the
+            # second PQ candidate reaches the post-stage clock boundary.
+            (path / "store" / NAME / "fullchain.pem").unlink()
+        rejected, rejected_log, _ = start(
+            "notyet-chain" if chain_notyet else "expired-chain",
+            os.environ
+            | {
+                "LD_PRELOAD": str(interposer),
+                "PQC_FIXTURE_CRASH": "atstart" if chain_notyet else "chainexpire",
+            },
+        )
+        wait_log(rejected, rejected_log, "ML-DSA-65 order failed")
+        assert (
+            "PQ candidate not currently valid before publication"
+            in rejected_log.read_text()
+        )
+        expected = [CLASSIC, PQ, CLASSIC, PQ] if chain_notyet else [CLASSIC, PQ, PQ]
+        assert ca.created == ca.finalized == ca.downloads == expected
+        assert sha256(snapshot.read_bytes()) == prior and not stage.exists()
+        assert not ca.failures, ca.failures
+        reason = "not-yet-valid" if chain_notyet else "expired"
+        print(f"PASS {ca.scenario}: {reason} intermediate kept prior snapshot")
+        return
+    classic = path / "store"
+    if ca.scenario in CERTBOT_CASES:
+        classic /= "live"
+    classic /= NAME
+    classical_files = {file: sha256(file.read_bytes()) for file in classic.iterdir()}
+    expected_files = {"privkey.pem", "fullchain.pem"}
+    if ca.scenario in CERTBOT_CASES:
+        expected_files.update(("cert.pem", "chain.pem"))
+    assert {file.name for file in classical_files} == expected_files
+    chain = (classic / "fullchain.pem").read_bytes()
+    classical_tls(path / "nginx.sock", ca, chain)
+
+    if ca.scenario in ALT_STORE_CASES:
+        check_pq_variant_store(
+            ca, proc, start, verify_publication, chain, anchor, prior
+        )
+        assert all(
+            sha256(file.read_bytes()) == digest
+            for file, digest in classical_files.items()
+        )
+        return
+
+    if not anchored:
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+        print(f"PASS {ca.scenario}: standalone publication with ACME-only provenance")
+        return
+
+    successor, successor_log, successor_sock = start("successor")
+    wait_log(successor, successor_log, "ACME driver lock held by prior generation")
+    wait_log(successor, successor_log, "ACME driver relock still held")
+    assert ca.created == [CLASSIC, PQ] and sha256(snapshot.read_bytes()) == prior
+    assert "acquired driver lock" not in successor_log.read_text()
+    if ca.scenario == "pq-store-certbot":
+        classical_tls(successor_sock, ca, chain)
+    # The successor polls the lock every 5s, so the header is aged while the
+    # old process still holds it; stopping first would race that poll. The old
+    # process's sweep re-reads the header on every tick (autocert_runtime_ttl
+    # 1s), so it could start order index 2 between aging and its stop. The CA
+    # therefore refuses new PQ orders (retryable 500, no index consumed),
+    # decided on request arrival, until the old process is gone and the CA has
+    # drained every request it accepted earlier. The CA serves one request at
+    # a time in FIFO order, so a synchronous probe answered proves an
+    # in-flight order from the dead process has finished (and was refused).
+    # A successor that reaches the CA before the refusal lifts just backs off
+    # and retries.
+    created = list(ca.created)
+    ca.refuse_pq_orders = True
+    pq_store_due(snapshot)
+    stop_nginx(proc)
+    drain = ssl.create_default_context()
+    drain.check_hostname, drain.verify_mode = False, ssl.CERT_NONE
+    try:
+        urllib.request.urlopen(ca.base + "/directory", timeout=30, context=drain).read()
+    except OSError as exc:
+        raise AssertionError(f"CA did not drain accepted requests: {exc}") from exc
+    assert ca.created == created, (
+        f"old process ordered after the header aged (pq_refused={ca.pq_refused})"
+    )
+    ca.refuse_pq_orders = False
+    successor_generation = verify_publication(successor, successor_log, 2)
+    assert successor_generation != prior and not stage.exists()
+    assert "acquired driver lock" in successor_log.read_text()
+    classical_tls(successor_sock, ca, chain)
+    stop_nginx(successor)
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+
+    if ca.scenario == "pq-store-default":
+        interposer = path / "standalone-crash.so"
+        subprocess.run(
+            [
+                "cc",
+                "-shared",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-o",
+                interposer,
+                Path(__file__).with_name("standalone-crash.c"),
+                "-ldl",
+            ],
+            check=True,
+            timeout=15,
+        )
+        successor_generation = pq_store_due(snapshot)
+        before, _, _ = start(
+            "before",
+            os.environ | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "before"},
+        )
+        assert before.wait(timeout=15) == 70, "pre-rename boundary was not reached"
+        assert sha256(snapshot.read_bytes()) == successor_generation
+        assert check_pq_snapshot(ca, stage, 3, trust, anchor) != successor_generation
+
+        after, _, _ = start(
+            "after",
+            os.environ | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "after"},
+        )
+        assert after.wait(timeout=15) == 71, "post-rename boundary was not reached"
+        after_generation = check_pq_snapshot(ca, snapshot, 4, trust, anchor)
+        assert after_generation != successor_generation and not stage.exists()
+        after_generation = pq_store_due(snapshot)
+
+        target = path / "reserved-target"
+        target.write_bytes(b"fixture data")
+        stage.symlink_to(target)
+        refusal, refusal_log, _ = start("refusal")
+        wait_log(refusal, refusal_log, "publication failed")
+        assert 'refusing reserved PQ file "standalone.tmp"' in refusal_log.read_text()
+        assert "publication failed" in refusal_log.read_text()
+        assert stage.is_symlink() and target.read_bytes() == b"fixture data"
+        assert sha256(snapshot.read_bytes()) == after_generation
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, *([PQ] * 5)]
+
+        stop_nginx(refusal)
+        stage.unlink()
+        flush, flush_log, _ = start(
+            "flush",
+            os.environ | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "flush"},
+        )
+        wait_log(flush, flush_log, "ML-DSA-65 order failed")
+        assert "installed; durability uncertain" in flush_log.read_text()
+        flush_generation = check_pq_snapshot(ca, snapshot, 6, trust, anchor)
+        assert flush_generation != after_generation and not stage.exists()
+        stop_nginx(flush)
+        flush_generation = pq_store_due(snapshot)
+
+        expiry, expiry_log, _ = start(
+            "expiry",
+            os.environ | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "expire"},
+        )
+        wait_log(expiry, expiry_log, "ML-DSA-65 order failed")
+        assert (
+            "PQ candidate not currently valid before publication"
+            in expiry_log.read_text()
+        )
+        assert "publication failed" in expiry_log.read_text()
+        assert sha256(snapshot.read_bytes()) == flush_generation
+        assert not stage.exists()
+        stop_nginx(expiry)
+
+        notyet, notyet_log, _ = start(
+            "notyet",
+            os.environ | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "notyet"},
+        )
+        wait_log(notyet, notyet_log, "ML-DSA-65 order failed")
+        assert (
+            "PQ candidate not currently valid before publication"
+            in notyet_log.read_text()
+        )
+        assert "publication failed" in notyet_log.read_text()
+        assert sha256(snapshot.read_bytes()) == flush_generation
+        assert not stage.exists()
+        stop_nginx(notyet)
+
+        atstart, atstart_log, _ = start(
+            "atstart",
+            os.environ
+            | {"LD_PRELOAD": str(interposer), "PQC_FIXTURE_CRASH": "atstart"},
+        )
+        wait_log(atstart, atstart_log, PQ_VALIDATED)
+        assert check_pq_snapshot(ca, snapshot, 9, trust, anchor) != flush_generation
+        assert not stage.exists()
+        stop_nginx(atstart)
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, *([PQ] * 9)]
+
+    assert not ca.failures, ca.failures
+    assert all(
+        sha256(file.read_bytes()) == digest for file, digest in classical_files.items()
+    )
+    print(
+        f"PASS {ca.scenario}: first publish, serialized replacement and classical TLS"
+    )
+    if ca.scenario == "pq-store-default":
+        print(
+            "PASS pq-store-default: crash, flush, validity and reserved-path controls"
+        )
+
+
+PQ_CACHE_MAX = 1152 + 256 * 1024 + 16 * 1024
+
+
+def pq_snapshot_rebuild(data, first=None, chain=None, key=None, **fields):
+    """Rebuild a standalone snapshot, recounting replaced payloads."""
+    header, _, payload = data.partition(b"\n\n")
+    lines = header.decode("ascii").split("\n")
+    values = dict(line.split("=", 1) for line in lines[1:])
+    old_chain = int(values["chain_bytes"])
+    chain = payload[:old_chain] if chain is None else chain
+    key = payload[old_chain:] if key is None else key
+    values |= {"chain_bytes": str(len(chain)), "key_bytes": str(len(key))}
+    values |= {name: str(value) for name, value in fields.items()}
+    text = "\n".join(
+        [first or lines[0], *(f"{name}={value}" for name, value in values.items())]
+    )
+    return text.encode("ascii") + b"\n\n" + chain + key
+
+
+def check_pq_cache(path, ca, nginx_args, proc):
+    """PQC-10a: a cold cache miss reads the standalone snapshot into a PQ slot."""
+    snapshot = pq_snapshot(path)
+    anchor = sha256(pem_der(ca.cert.read_bytes()))
+    wait_for(
+        lambda: PQ_VALIDATED in (path / "error.log").read_text(),
+        proc,
+        ca,
+        path / "error.log",
+        "standalone snapshot was not published",
+    )
+    check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
+    stop_nginx(proc)
+    valid = snapshot.read_bytes()
+    chain = (path / "store" / NAME / "fullchain.pem").read_bytes()
+    header, _, payload = valid.partition(b"\n\n")
+    chain_len = int(
+        dict(line.split("=", 1) for line in header.decode("ascii").split("\n")[1:])[
+            "chain_bytes"
+        ]
+    )
+    leaf_pem, key_pem = payload[:chain_len], payload[chain_len:]
+    other_key, _ = openssl("genpkey", "-algorithm", "ML-DSA-65")
+    expired_key, expired_leaf = path / "expired.key", path / "expired.pem"
+    openssl(
+        "req",
+        "-x509",
+        "-newkey",
+        "ML-DSA-65",
+        "-nodes",
+        "-keyout",
+        expired_key,
+        "-out",
+        expired_leaf,
+        "-subj",
+        f"/CN={NAME}",
+        "-addext",
+        f"subjectAltName=DNS:{NAME}",
+        "-not_before",
+        "20200101000000Z",
+        "-not_after",
+        "20200102000000Z",
+    )
+    # A serve-only instance: no PQ order, so only the cache touches .pqc.
+    config = re.sub(
+        r"autocert_pqc_profile [^;]*;", "", (path / "nginx.conf").read_text()
+    )
+    assert "autocert_pqc" not in config and config.count("autocert on;") == 1
+    loaded = f'loaded PQ standalone snapshot for "{NAME}" ({len(valid)} bytes)'
+    reading = f'reading PQ standalone snapshot for "{NAME}"'
+    ignored = f'ignoring PQ standalone snapshot for "{NAME}": '
+    version2 = pq_snapshot_rebuild(valid, first="autocert-pq 2")
+    cases = (
+        ("valid", valid, None),
+        ("absent", None, None),
+        # Appended runs before truncated: without the size equality a short
+        # file would slice its key past the read buffer.
+        ("appended", valid + b"\n", "byte counts do not match the file size"),
+        ("truncated", valid[:-1], "byte counts do not match the file size"),
+        (
+            "split",
+            pq_snapshot_rebuild(
+                valid, chain_bytes=len(leaf_pem) + 5, key_bytes=len(key_pem) - 5
+            ),
+            "malformed private key",
+        ),
+        (
+            "oversized",
+            valid + b"#" * (PQ_CACHE_MAX + 1 - len(valid)),
+            "file size out of range",
+        ),
+        ("version", version2, "unsupported header version"),
+        (
+            "empty",
+            pq_snapshot_rebuild(valid, directory_sha256=""),
+            "malformed header field",
+        ),
+        (
+            "algorithm",
+            pq_snapshot_rebuild(valid, algorithm="ML-DSA-44"),
+            "unsupported algorithm",
+        ),
+        (
+            "identifier",
+            pq_snapshot_rebuild(valid, identifier=OTHER),
+            "identifier mismatch",
+        ),
+        (
+            "key",
+            pq_snapshot_rebuild(valid, key=other_key),
+            "private key does not match the leaf",
+        ),
+        (
+            "expired",
+            pq_snapshot_rebuild(
+                valid, chain=expired_leaf.read_bytes(), key=expired_key.read_bytes()
+            ),
+            "leaf is not currently valid",
+        ),
+        ("off", version2, None),
+        # One listener, opposite policies: the SNI-selected server decides,
+        # not the listener's default server.
+        ("shared-off", valid, None),
+        ("shared-auto", valid, None),
+    )
+    policies = {
+        "off": ("autocert on; autocert_pqc off;", None),
+        "shared-off": ("autocert on; autocert_pqc off;", "autocert on;"),
+        "shared-auto": ("autocert on;", "autocert on; autocert_pqc off;"),
+    }
+    listen = f"    server {{ listen unix:{path}/nginx.sock ssl;"
+    assert config.count(listen) == 1
+    for label, data, reason in cases:
+        if data is None:
+            snapshot.unlink()
+        else:
+            staged = snapshot.with_name("fixture.tmp")
+            staged.write_bytes(data)
+            staged.chmod(0o600)
+            staged.replace(snapshot)
+        log = path / f"cache-{label}.log"
+        sock = path / f"cache-{label}.sock"
+        conf = path / f"cache-{label}.conf"
+        policy, default = policies.get(label, ("autocert on;", None))
+        shared = config.replace("autocert on;", policy)
+        if default is not None:
+            shared = shared.replace(
+                listen, f'{listen}\n        server_name ""; {default}\n    }}\n{listen}'
+            )
+        conf.write_text(
+            shared.replace(str(path / "nginx.pid"), str(path / f"cache-{label}.pid"))
+            .replace(str(path / "nginx.sock"), str(sock))
+            .replace(str(path / "error.log"), str(log)),
+            encoding="ascii",
+        )
+        child = subprocess.Popen(
+            [*nginx_args[:3], "-c", str(conf), "-e", str(log)],
+            stdout=subprocess.DEVNULL,
+        )
+        try:
+            wait_for(
+                lambda sock=sock: unix_listening(sock),
+                child,
+                ca,
+                log,
+                f"{label}: listener not ready",
+            )
+            classical_tls(sock, ca, chain)
+            wait_for(
+                lambda log=log: f'loaded certificate for "{NAME}"' in log.read_text(),
+                child,
+                ca,
+                log,
+                f"{label}: classical certificate not loaded",
+            )
+        finally:
+            stop_nginx(child)
+        text = log.read_text()
+        if label in ("off", "shared-off"):
+            assert "reading PQ " not in text, (
+                f"{label}: PQ snapshot read under policy off"
+            )
+            assert ignored not in text and "PQ standalone snapshot" not in text
+        else:
+            assert text.count(reading) == 1, f"{label}: PQ snapshot read count"
+        if label in ("valid", "shared-auto"):
+            assert loaded in text, f"{label}: PQ snapshot not loaded"
+        else:
+            assert "loaded PQ standalone snapshot" not in text, f"{label}: adopted"
+        if label == "absent":
+            assert (
+                f'no PQ standalone snapshot for "{NAME}"' in text
+                and ignored not in text
+            )
+        if reason is not None:
+            assert ignored + reason in text, (
+                f"{label}: expected reject {reason!r}: "
+                + str([line for line in text.splitlines() if "PQ" in line][-4:])
+            )
+            assert text.count(ignored) == 1, f"{label}: one reject line"
+        print(f"PASS pq-cache {label}: classical leaf served")
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+    assert not ca.failures, ca.failures
+    print("PASS pq-cache: cold PQ snapshot load, rejects and per-SNI policy")
+
+
+PQ_SELECT_SIGALGS = "ECDSA+SHA256:ECDSA+SHA384:rsa_pss_rsae_sha256"
+
+
+def pq_select_chain(path, subject, label):
+    """A self-signed ML-DSA-65 CA and a leaf for NAME issued by it."""
+    ca_key, ca_pem = path / f"{label}-ca.key", path / f"{label}-ca.pem"
+    openssl(
+        "req", "-x509", "-newkey", "ML-DSA-65", "-nodes", "-keyout", ca_key,
+        "-out", ca_pem, "-subj", f"/CN={subject}", "-days", 1,
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign",
+    )  # fmt: skip
+    leaf_key, leaf_csr = path / f"{label}.key", path / f"{label}.csr"
+    leaf_pem, ext = path / f"{label}.pem", path / f"{label}.ext"
+    openssl(
+        "req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-keyout", leaf_key,
+        "-out", leaf_csr, "-subj", f"/CN={NAME}",
+    )  # fmt: skip
+    ext.write_text(f"subjectAltName=DNS:{NAME}\n", encoding="ascii")
+    openssl(
+        "x509", "-req", "-in", leaf_csr, "-CA", ca_pem, "-CAkey", ca_key,
+        "-out", leaf_pem, "-days", 1, "-extfile", ext, "-set_serial", 7,
+    )  # fmt: skip
+    return ca_pem, leaf_pem, leaf_key
+
+
+def pq_select_client(sock, name, sigalgs, *, version="-tls1_3", ca_file=None):
+    """One pinned s_client handshake: (first server certificate DER, text)."""
+    cmd = [
+        os.environ.get("PQC_OPENSSL", "openssl"), "s_client", "-unix", str(sock),
+        "-servername", name, version, "-sigalgs", sigalgs, "-showcerts",
+    ]  # fmt: skip
+    if ca_file is not None:
+        cmd += ["-requestCAfile", str(ca_file)]
+    done = subprocess.run(cmd, input=b"", capture_output=True, timeout=10, check=False)
+    text = (done.stdout + done.stderr).decode("utf-8", "replace")
+    assert done.returncode == 0, f"s_client rc={done.returncode}: {text[-1500:]}"
+    return pem_der(done.stdout), text
+
+
+def spki_sha256(cert_pem=None, key_pem=None):
+    if cert_pem is not None:
+        pub, _ = openssl("x509", "-pubkey", "-noout", data=cert_pem)
+    else:
+        pub, _ = openssl("pkey", "-pubout", data=key_pem)
+    der, _ = openssl("pkey", "-pubin", "-outform", "DER", data=pub)
+    return sha256(der)
+
+
+def check_pq_select(path, ca, nginx_args, proc):
+    """PQC-13a: the standalone leaf only goes to a TLS 1.3 client that offers
+    ML-DSA-65 and names the issuing CA; everyone else keeps EC/RSA."""
+    snapshot = pq_snapshot(path)
+    wait_for(
+        lambda: PQ_VALIDATED in (path / "error.log").read_text(),
+        proc,
+        ca,
+        path / "error.log",
+        "standalone snapshot was not published",
+    )
+    stop_nginx(proc)
+    valid = snapshot.read_bytes()
+    chain = (path / "store" / NAME / "fullchain.pem").read_bytes()
+    # The mock CA's PQ leaf has an empty issuer, which no client can name.
+    issuer_pem, leaf_pem, leaf_key = pq_select_chain(path, "PQS Select Root", "sel")
+    other_ca_pem, _, _ = pq_select_chain(path, "PQS Unrelated Root", "unr")
+    leaf_text, _ = openssl("x509", "-noout", "-issuer", data=leaf_pem.read_bytes())
+    assert b"PQS Select Root" in leaf_text, leaf_text
+    snapshot_data = pq_snapshot_rebuild(
+        valid, chain=leaf_pem.read_bytes(), key=leaf_key.read_bytes()
+    )
+    staged = snapshot.with_name("fixture.tmp")
+    staged.write_bytes(snapshot_data)
+    staged.chmod(0o600)
+    staged.replace(snapshot)
+    pq_spki = spki_sha256(key_pem=leaf_key.read_bytes())
+    assert pq_spki == spki_sha256(cert_pem=leaf_pem.read_bytes())
+    # A second configured name with its own classical certificate and no
+    # standalone snapshot, on the same listener and under the default policy.
+    other_dir = path / "store" / OTHER
+    other_dir.mkdir(mode=0o700)
+    openssl(
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-nodes", "-keyout", other_dir / "privkey.pem",
+        "-out", other_dir / "fullchain.pem", "-subj", f"/CN={OTHER}",
+        "-addext", f"subjectAltName=DNS:{OTHER}", "-days", 30,
+    )  # fmt: skip
+    other_chain = (other_dir / "fullchain.pem").read_bytes()
+    config = re.sub(
+        r"autocert_pqc_profile [^;]*;", "", (path / "nginx.conf").read_text()
+    )
+    assert "autocert_pqc" not in config and config.count("autocert on;") == 1
+    listen = f"    server {{ listen unix:{path}/nginx.sock ssl;"
+    assert config.count(listen) == 1
+    config = config.replace(
+        listen, f"{listen}\n        server_name {OTHER}; autocert on;\n    }}\n{listen}"
+    )
+    log, sock, conf = path / "select.log", path / "select.sock", path / "select.conf"
+    conf.write_text(
+        config.replace(str(path / "nginx.pid"), str(path / "select.pid"))
+        .replace(str(path / "nginx.sock"), str(sock))
+        .replace(str(path / "error.log"), str(log)),
+        encoding="ascii",
+    )
+    child = subprocess.Popen(
+        [*nginx_args[:3], "-c", str(conf), "-e", str(log)], stdout=subprocess.DEVNULL
+    )
+    try:
+        wait_for(lambda: unix_listening(sock), child, ca, log, "listener not ready")
+        classic = pem_der(chain)
+        pq_sigalgs = f"mldsa65:{PQ_SELECT_SIGALGS}"
+        # Cold load on the first handshake, then a refresh-free second one.
+        der, _ = pq_select_client(sock, NAME, pq_sigalgs)
+        assert der == classic, "warm-up without a trust signal got the PQ leaf"
+        loaded = f'loaded PQ standalone snapshot for "{NAME}"'
+        assert loaded in log.read_text(), "snapshot not loaded"
+        time.sleep(1.1)
+
+        der, text = pq_select_client(sock, NAME, pq_sigalgs, ca_file=issuer_pem)
+        assert spki_sha256(cert_pem=der_pem(der)) == pq_spki, "PQ leaf not selected"
+        assert re.search(r"Peer signature type: mldsa65", text), text[-1500:]
+        print("PASS pq-select selected: ML-DSA-65 client naming the issuer")
+
+        der, text = pq_select_client(sock, NAME, pq_sigalgs)
+        assert der == classic, "no trust signal got the PQ leaf"
+        assert "Peer signature type:" in text, text[-1500:]
+        assert "mldsa65" not in text.split("Peer signature type:")[-1][:40]
+        print("PASS pq-select no-signal: EC/RSA without certificate_authorities")
+
+        der, _ = pq_select_client(sock, NAME, pq_sigalgs, ca_file=other_ca_pem)
+        assert der == classic, "unrelated CA got the PQ leaf"
+        print("PASS pq-select unrelated-ca: EC/RSA")
+
+        der, _ = pq_select_client(sock, NAME, PQ_SELECT_SIGALGS, ca_file=issuer_pem)
+        assert der == classic, "classic-only client got the PQ leaf"
+        print("PASS pq-select classic-only: EC/RSA")
+
+        der, _ = pq_select_client(
+            sock, NAME, pq_sigalgs, version="-tls1_2", ca_file=issuer_pem
+        )
+        assert der == classic, "TLS 1.2 client got the PQ leaf"
+        print("PASS pq-select tls12: EC/RSA")
+
+        # The loader binds the snapshot to its store segment, so a real SNI
+        # mismatch on one entry is unreachable: this is the second-name check.
+        der, _ = pq_select_client(sock, OTHER, pq_sigalgs, ca_file=issuer_pem)
+        assert der == pem_der(other_chain), "second name did not get its own cert"
+        assert spki_sha256(cert_pem=der_pem(der)) != pq_spki
+        print("PASS pq-select cross-sni: second name never gets the PQ leaf")
+    finally:
+        stop_nginx(child)
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+    assert not ca.failures, ca.failures
+    print("PASS pq-select: standalone leaf only for ML-DSA-65 + issuer match")
+
+
+def pq_hot_snapshot(path, valid, label, not_after=None):
+    """Swap in a fresh self-signed ML-DSA-65 leaf and key for NAME."""
+    key, leaf = path / f"{label}.key", path / f"{label}.pem"
+    window = ["-days", 1]
+    if not_after is not None:
+        window = [
+            "-not_before",
+            pq_hot_stamp(not_after - 3600),
+            "-not_after",
+            pq_hot_stamp(not_after),
+        ]
+    openssl(
+        "req",
+        "-x509",
+        "-newkey",
+        "ML-DSA-65",
+        "-nodes",
+        "-keyout",
+        key,
+        "-out",
+        leaf,
+        "-subj",
+        f"/CN={NAME}",
+        "-addext",
+        f"subjectAltName=DNS:{NAME}",
+        *window,
+    )
+    return pq_snapshot_rebuild(valid, chain=leaf.read_bytes(), key=key.read_bytes())
+
+
+def pq_hot_stamp(when):
+    stamp = datetime.datetime.fromtimestamp(when, datetime.timezone.utc)
+    return stamp.strftime("%Y%m%d%H%M%SZ")
+
+
+def check_pq_hot(path, ca, nginx_args, proc):
+    """PQC-10b: the PQ slot follows replacement, removal, expiry and reload."""
+    snapshot = pq_snapshot(path)
+    wait_for(
+        lambda: PQ_VALIDATED in (path / "error.log").read_text(),
+        proc,
+        ca,
+        path / "error.log",
+        "standalone snapshot was not published",
+    )
+    stop_nginx(proc)
+    valid = snapshot.read_bytes()
+    chain = (path / "store" / NAME / "fullchain.pem").read_bytes()
+    fresh = pq_hot_snapshot(path, valid, "fresh")
+    assert len(fresh) != len(valid), "generations must differ in size"
+    # A serve-only instance: no PQ order, so only the cache touches .pqc.
+    config = re.sub(
+        r"autocert_pqc_profile [^;]*;", "", (path / "nginx.conf").read_text()
+    )
+    assert "autocert_pqc" not in config and config.count("autocert on;") == 1
+    # A master_process-off reload leaves the listener without an accept
+    # handler, so reload through a master and a fresh worker process.
+    assert config.count("master_process off;") == 1
+    config = config.replace("master_process off;", "master_process on;\nuser root;")
+    log, sock, conf = path / "hot.log", path / "hot.sock", path / "hot.conf"
+    conf.write_text(
+        config.replace(str(path / "nginx.pid"), str(path / "hot.pid"))
+        .replace(str(path / "nginx.sock"), str(sock))
+        .replace(str(path / "error.log"), str(log)),
+        encoding="ascii",
+    )
+    loaded = f'loaded PQ standalone snapshot for "{NAME}" ('
+    ignored = f'ignoring PQ standalone snapshot for "{NAME}": '
+    unchanged = f'PQ standalone snapshot for "{NAME}" unchanged'
+    replaced = f'PQ standalone snapshot for "{NAME}" replaced while opening'
+    dropped = f'dropped PQ standalone snapshot for "{NAME}": file removed'
+    purged = f'purged expired PQ standalone snapshot for "{NAME}"'
+    retired = " exited with code 0"
+    mark = [0]
+
+    def publish(data, name="fixture.tmp"):
+        staged = snapshot.with_name(name)
+        staged.write_bytes(data)
+        staged.chmod(0o600)
+        staged.replace(snapshot)
+
+    def sizes(text):
+        return [int(n) for n in re.findall(re.escape(loaded) + r"(\d+) bytes", text)]
+
+    def handshake(wait=1.1):
+        # cert_cb refreshes a name at most once per second: wait for a new one.
+        time.sleep(wait)
+        classical_tls(sock, ca, chain)
+        data = log.read_bytes()
+        segment, mark[0] = data[mark[0] :], len(data)
+        return segment.decode("utf-8", "replace")
+
+    def events(text):
+        return [
+            line.split("autocert: ", 1)[-1]
+            for line in text.splitlines()
+            if "PQ" in line
+        ]
+
+    def reload(count):
+        # The old worker must be gone so the new, cold one takes the handshake.
+        child.send_signal(signal.SIGHUP)
+        wait_for(
+            lambda: log.read_bytes().decode("utf-8", "replace").count(retired) == count,
+            child,
+            ca,
+            log,
+            "reload did not retire the old worker",
+        )
+
+    publish(valid)
+    child = subprocess.Popen(
+        [*nginx_args[:3], "-c", str(conf), "-e", str(log)], stdout=subprocess.DEVNULL
+    )
+    try:
+        wait_for(lambda: unix_listening(sock), child, ca, log, "listener not ready")
+        seg = handshake(0)
+        assert sizes(seg) == [len(valid)], f"cold: {events(seg)}"
+        print("PASS pq-hot cold: snapshot loaded on the first handshake")
+
+        seg = handshake()
+        assert unchanged in seg and loaded not in seg, f"unchanged: {events(seg)}"
+        assert ignored not in seg, f"unchanged: {events(seg)}"
+        print("PASS pq-hot unchanged: one stat, no read")
+
+        publish(fresh)
+        seg = handshake()
+        assert sizes(seg) == [len(fresh)], f"replace: {events(seg)}"
+        print("PASS pq-hot replace: new generation adopted")
+
+        publish(fresh[:-1])
+        seg = handshake()
+        assert ignored + "byte counts do not match the file size" in seg, (
+            f"corrupt: {events(seg)}"
+        )
+        assert loaded not in seg, f"corrupt: adopted {events(seg)}"
+        seg = handshake()
+        assert unchanged in seg and ignored not in seg, f"corrupt: {events(seg)}"
+        print("PASS pq-hot corrupt: rejected once, not re-read")
+
+        snapshot.unlink()
+        seg = handshake()
+        # Only a held generation logs the drop: the corrupt file kept it.
+        assert dropped in seg, f"removal: {events(seg)}"
+        seg = handshake()
+        assert f'no PQ standalone snapshot for "{NAME}"' in seg, (
+            f"removal: {events(seg)}"
+        )
+        assert dropped not in seg, f"removal: {events(seg)}"
+        print("PASS pq-hot removal: last good kept through corruption, then dropped")
+
+        publish(valid)
+        seg = handshake()
+        assert sizes(seg) == [len(valid)], f"republish: {events(seg)}"
+        reload(1)
+        seg = handshake(0.2)
+        # The file is unchanged, so only a cold cache reads it again.
+        assert sizes(seg) == [len(valid)], f"reload: {events(seg)}"
+        print("PASS pq-hot reload: the reloaded cache starts cold and reloads")
+
+        not_after = int(time.time()) + 6
+        short = pq_hot_snapshot(path, valid, "short", not_after)
+        publish(short)
+        seg = handshake()
+        assert sizes(seg) == [len(short)], f"expiry: {events(seg)}"
+        time.sleep(max(0.0, not_after + 1.2 - time.time()))
+        seg = handshake(0)
+        assert purged in seg and loaded not in seg, f"expiry: {events(seg)}"
+        assert ignored not in seg, f"expiry: {events(seg)}"
+        seg = handshake()
+        assert unchanged in seg and ignored not in seg, f"expiry: {events(seg)}"
+        assert purged not in seg, f"expiry: {events(seg)}"
+        print("PASS pq-hot expiry: generation purged, expired file not re-read")
+
+        # O_NOFOLLOW makes a symlink a transient open failure (ELOOP).
+        target = path / "hot-target"
+        target.write_bytes(valid)
+        target.chmod(0o600)
+        snapshot.unlink()
+        snapshot.symlink_to(target)
+        reload(2)
+        seg = handshake(0.2)
+        assert ignored + "open failed" in seg, f"transient: {events(seg)}"
+        failures = 0
+        for _ in range(4):
+            seg = handshake()
+            assert loaded not in seg, f"transient: {events(seg)}"
+            failures += seg.count(ignored + "open failed")
+        # Backoff: retried, but not on every refresh window.
+        assert 1 <= failures < 4, f"transient: {failures} retries in 4 windows"
+        publish(valid)
+        for _ in range(12):
+            seg = handshake()
+            if loaded in seg:
+                break
+        assert sizes(seg) == [len(valid)], f"transient: {events(seg)}"
+        print(f"PASS pq-hot transient: cold failure retried ({failures}/4), loaded")
+
+        stop, errors, published = threading.Event(), [], []
+
+        def writer():
+            try:
+                for data in itertools.cycle((valid, fresh)):
+                    if stop.is_set():
+                        return
+                    publish(data, "race.tmp")
+                    published.append(len(data))
+                    time.sleep(0.01)
+            except Exception as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        thread = threading.Thread(target=writer)
+        race = ""
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                race += handshake(0.15)
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+        assert not errors and not thread.is_alive(), errors
+        race += handshake()
+        seg = handshake()
+        adopted = sizes(race)
+        # A rename between the open and the fstat leaves the opened snapshot
+        # with no link: retried next window, never a warning. Any warning
+        # here (a content reject, a torn read) fails the race.
+        rejects = [e for e in events(race + seg) if ignored in e]
+        assert not rejects, f"race: {rejects[:3]}"
+        assert len(adopted) >= 2, f"race: {adopted}"
+        assert set(adopted) <= {len(valid), len(fresh)}, f"race: torn {adopted}"
+        assert adopted[-1] == published[-1], f"race: {adopted[-3:]} {published[-1]}"
+        assert unchanged in seg and loaded not in seg, f"race: {events(seg)}"
+        print(
+            f"PASS pq-hot race: {len(adopted)} adoptions over {len(published)} "
+            f"atomic publishes, none torn, {race.count(replaced)} replaced "
+            "while opening"
+        )
+    finally:
+        stop_nginx(child)
+    text = log.read_bytes().decode("utf-8", "replace")
+    assert "[alert]" not in text and "[emerg]" not in text, events(text)[-6:]
+    assert not ca.failures, ca.failures
+    print("PASS pq-hot: replacement, removal, expiry, reload and transient retry")
+
+
+PQ_NOT_DUE = re.compile(rf'ML-DSA-65 name "{re.escape(NAME)}" not due until (\d+)')
+PQ_RENEW_DAY = 86400
+
+
+def pq_renew_header(data):
+    lines = data.partition(b"\n\n")[0].decode("ascii").split("\n")
+    return dict(line.split("=", 1) for line in lines[1:])
+
+
+def pq_renew_epoch(value):
+    return int(
+        datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        .replace(tzinfo=datetime.timezone.utc)
+        .timestamp()
+    )
+
+
+def pq_renew_stamp(when):
+    stamp = datetime.datetime.fromtimestamp(when, datetime.timezone.utc)
+    return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pq_renew_next(text, not_after, lifetime):
+    """The logged next renewal time: W = L/3 (capped), jitter <= W/10."""
+    found = PQ_NOT_DUE.findall(text)
+    assert found, "no PQ not-due decision was logged"
+    window = min(lifetime // 3, 30 * PQ_RENEW_DAY)
+    due = int(found[-1])
+    assert not_after - window - window // 10 <= due <= not_after - window, (
+        due,
+        not_after,
+        window,
+    )
+    return due
+
+
+def check_pq_renew(path, ca, nginx_args, proc, cleanup):
+    """PQC-11a: the stored snapshot's lifetime schedules PQ renewal."""
+    log = path / "error.log"
+    snapshot = pq_snapshot(path)
+
+    def validated():
+        return log.read_text().count(PQ_VALIDATED)
+
+    wait_for(lambda: validated() == 1, proc, ca, log, "first PQ order not validated")
+    first = snapshot.read_bytes()
+    fields = pq_renew_header(first)
+    not_after = ca.renew_not_after
+    assert pq_renew_epoch(fields["not_after"]) == not_after, fields
+    assert not_after - pq_renew_epoch(fields["not_before"]) == 600, fields
+    # L = 600s: the 300s margin, not W = 200s, sets the renewal time.
+    renew_at = not_after - 300
+    # Renewal: 429 Retry-After 7, then a 5xx (backoff 5 << 1), then success.
+    wait_for(
+        lambda: validated() == 2,
+        proc,
+        ca,
+        log,
+        "short-lived PQ snapshot was not renewed",
+        timeout=60,
+    )
+    arrivals = ca.renew_arrivals
+    # Failed renewals left the served snapshot in place.
+    assert [sha for _, sha in arrivals] == [None, *[sha256(first)] * 3], arrivals
+    times = [when for when, _ in arrivals]
+    assert renew_at - 1 <= times[1] < not_after, (times, renew_at)
+    assert times[2] - times[1] > 6, ("Retry-After not honoured", times)
+    assert times[3] - times[2] > 9, ("second backoff step not taken", times)
+    assert ca.created == [CLASSIC, PQ, PQ], ca.created
+    renewed = snapshot.read_bytes()
+    assert renewed != first, "renewal did not replace the snapshot"
+    fields = pq_renew_header(renewed)
+    renewed_after = pq_renew_epoch(fields["not_after"])
+    lifetime = renewed_after - pq_renew_epoch(fields["not_before"])
+    assert lifetime == 2 * PQ_RENEW_DAY, fields
+    wait_for(
+        lambda: (
+            "scheduler sweep completed" in log.read_text().rpartition(PQ_VALIDATED)[2]
+        ),
+        proc,
+        ca,
+        log,
+        "scheduler did not rearm after the renewal",
+    )
+    pq_renew_next(log.read_text(), renewed_after, lifetime)
+    assert len(ca.pq_names) == 4, ca.pq_names
+    print(
+        "PASS pq-renew: short PQ snapshot renewed at its margin through 429 and 5xx",
+        flush=True,
+    )
+
+    # A restarted worker reads the stored lifetime instead of re-ordering.
+    stop_nginx(proc)
+    now = int(time.time())
+    fresh_after = now + 90 * PQ_RENEW_DAY
+    snapshot.write_bytes(
+        pq_snapshot_rebuild(
+            renewed,
+            not_before=pq_renew_stamp(now),
+            not_after=pq_renew_stamp(fresh_after),
+        )
+    )
+    start = len(log.read_text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    wait_for(
+        lambda: (
+            "scheduler sweep completed" in log.read_text()[start:]
+            and PQ_NOT_DUE.search(log.read_text()[start:])
+        ),
+        proc,
+        ca,
+        log,
+        "restarted worker did not judge the stored PQ snapshot",
+    )
+    assert len(ca.pq_names) == 4, ("restart re-ordered a fresh name", ca.pq_names)
+    pq_renew_next(log.read_text()[start:], fresh_after, 90 * PQ_RENEW_DAY)
+    assert ca.created == [CLASSIC, PQ, PQ], ca.created
+    assert not ca.failures, ca.failures
+    print(
+        "PASS pq-renew restart: a fresh stored snapshot is not re-ordered", flush=True
+    )
+
+
+PQ_SWEEP_DONE = "autocert: scheduler sweep completed"
+LOG_PID = re.compile(r"\] (\d+)#\d+: ")
+
+
+def log_pids(text, needle):
+    """Pids of the error-log lines that contain needle."""
+    return [
+        int(LOG_PID.search(line).group(1))
+        for line in text.splitlines()
+        if needle in line
+    ]
+
+
+def check_pq_renew_multiworker(path, ca, nginx_args, proc, cleanup):
+    """PQC-11 "dubbele timer": two workers renew a due PQ snapshot once."""
+    log = path / "error.log"
+    snapshot = pq_snapshot(path)
+    wait_for(
+        lambda: PQ_VALIDATED in log.read_text(),
+        proc,
+        ca,
+        log,
+        "seed PQ order not validated",
+    )
+    stop_nginx(proc)
+    assert ca.created == [CLASSIC, PQ], ca.created
+    seeded = snapshot.read_bytes()
+    pq_store_due(snapshot)
+    config = (path / "nginx.conf").read_text()
+    assert config.count("master_process off;") == 1
+    conf = path / "multiworker.conf"
+    conf.write_text(
+        config.replace(
+            "master_process off;",
+            "master_process on;\nworker_processes 2;\nuser root;",
+        ),
+        encoding="ascii",
+    )
+    start = len(log.read_text())
+    master = subprocess.Popen(
+        [*nginx_args[:3], "-c", str(conf), "-e", str(log)], stdout=subprocess.DEVNULL
+    )
+    cleanup.callback(stop_nginx, master)
+
+    def segment():
+        return log.read_text()[start:]
+
+    wait_for(
+        lambda: PQ_VALIDATED in segment(),
+        master,
+        ca,
+        log,
+        "due PQ snapshot was not renewed",
+        timeout=30,
+    )
+    # Past the renewal point: the driver timer fires twice more (5s test
+    # floor), so a second armed worker would have seen the due name too.
+    wait_for(
+        lambda: segment().rpartition(PQ_VALIDATED)[2].count(PQ_SWEEP_DONE) >= 2,
+        master,
+        ca,
+        log,
+        "scheduler did not sweep twice after the renewal",
+        timeout=30,
+    )
+    text = segment()
+    workers = [int(pid) for pid in re.findall(r"start worker process (\d+)", text)]
+    assert len(set(workers)) == 2, ("two workers did not start", workers)
+    assert not re.search(r"worker process \d+ exited", text), (
+        "a worker exited during the renewal window"
+    )
+    for pid in workers:
+        os.kill(pid, 0)
+    owners = log_pids(text, "autocert: acquired driver lock")
+    assert len(owners) == 1 and owners[0] in workers, (owners, workers)
+    sweepers = set(log_pids(text, PQ_SWEEP_DONE))
+    assert sweepers == set(owners), ("driver timer ran outside its owner", sweepers)
+    assert text.count(PQ_VALIDATED) == 1, "renewed PQ credential stored twice"
+    assert ca.pq_names == [NAME, NAME], ca.pq_names
+    assert ca.created == [CLASSIC, PQ, PQ], ca.created
+    renewed = snapshot.read_bytes()
+    assert renewed != seeded, "renewal did not replace the snapshot"
+    fields = pq_renew_header(renewed)
+    assert (fields["identifier"], fields["profile"]) == (NAME, PQ), fields
+    assert fields["variant"] == "standalone", fields
+    payload = renewed.partition(b"\n\n")[2]
+    assert payload[: int(fields["chain_bytes"])] == ca.orders[2]["leaf"], (
+        "stored snapshot is not the single renewal's certificate"
+    )
+    renewed_after = pq_renew_epoch(fields["not_after"])
+    lifetime = renewed_after - pq_renew_epoch(fields["not_before"])
+    assert lifetime == 2 * PQ_RENEW_DAY, fields
+    pq_renew_next(text, renewed_after, lifetime)
+    stop_nginx(master)
+    assert ca.pq_names == [NAME, NAME], ca.pq_names
+    assert not ca.failures, ca.failures
+    print("PASS pq-renew-multiworker: two workers, one PQ renewal newOrder", flush=True)
+
+
+def ari_cert_id(leaf):
+    """RFC 9773 4.1: base64url(AKI keyIdentifier) "." base64url(serial)."""
+    text, _ = openssl(
+        "x509", "-noout", "-serial", "-ext", "authorityKeyIdentifier", data=leaf
+    )
+    text = text.decode()
+    keyid = re.search(r"^\s+((?:[0-9A-F]{2}:)+[0-9A-F]{2})\s*$", text, re.MULTILINE)
+    serial = re.search(r"^serial=([0-9A-F]+)$", text, re.MULTILINE)
+    assert keyid and serial, text
+    raw = bytes.fromhex(serial.group(1))
+    if raw[0] & 0x80:
+        raw = b"\0" + raw
+    return b64url(bytes.fromhex(keyid.group(1).replace(":", ""))) + "." + b64url(raw)
+
+
+ARI_USABLE = "no usable renewal hint"
+# Only the accepted-hint notice has this tail; the "for another certificate;
+# dropped" notice does not.
+ARI_ACCEPTED = '": window '
+# PQC-11c debug line at each snapshot (re)bind; RETRY_MIN mirrors
+# NGX_AUTOCERT_ARI_RETRY_MIN (src/ngx_autocert_ari.h).
+ARI_NEXT = re.compile(
+    rf'ML-DSA-65 name "{re.escape(NAME)}" renewalInfo not before (\d+)'
+)
+ARI_RETRY_MIN = 3600
+
+
+def ari_client_closed(sock):
+    """True only on a real peer close (EOF); the GET sent no body.
+
+    Readability alone is not a close: a TLS socket can be readable for a
+    non-application record, so a TLS socket is read non-blocking and only
+    EOF or a closed descriptor counts. Plain sockets use a MSG_PEEK EOF check.
+    """
+    try:
+        ready, _, _ = select.select([sock], [], [], 0)
+        if not ready:
+            return False
+        if not isinstance(sock, ssl.SSLSocket):
+            return sock.recv(1, socket.MSG_PEEK) == b""
+        timeout = sock.gettimeout()
+        sock.settimeout(0.0)
+        try:
+            return sock.recv(1) == b""
+        finally:
+            sock.settimeout(timeout)
+    except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+        return False
+    except (
+        ssl.SSLZeroReturnError,
+        ssl.SSLEOFError,
+        ConnectionError,
+        OSError,
+        ValueError,
+    ):
+        return True
+
+
+ARI_TEARDOWN_BAD = (
+    "exited on signal",
+    "double free",
+    "free():",
+    "abort",
+    "Segmentation",
+    "corrupted",
+    "[alert]",
+)
+
+
+def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: reload and shutdown with a renewalInfo GET in flight tear down clean."""
+    log = path / "error.log"
+    cleanup.callback(ca.ari_release.set)
+    wait_for(
+        lambda: log.read_text().count(PQ_VALIDATED) == 1,
+        proc,
+        ca,
+        log,
+        "first PQ order not validated",
+    )
+    stop_nginx(proc)
+    ca.ari_open = True
+    # Phase boundary: the held GET must come from the master's worker. Like
+    # every other ARI scenario this relies on the standalone process not
+    # fetching before it is stopped; a stale held GET would block the
+    # single-threaded CA and fake an in-flight teardown.
+    time.sleep(0.5)
+    assert not ca.ari_gets, ("standalone process fetched renewalInfo", ca.ari_gets)
+    # A graceful reload needs a master and a fresh worker process.
+    config = (path / "nginx.conf").read_text()
+    assert config.count("master_process off;") == 1
+    conf = path / "master.conf"
+    conf.write_text(
+        config.replace(
+            "master_process off;",
+            "master_process on;\nuser root;",
+        ).replace(str(path / "nginx.pid"), str(path / "master.pid")),
+        encoding="ascii",
+    )
+    master = subprocess.Popen(
+        [*nginx_args[:3], "-c", str(conf), "-e", str(log)], stdout=subprocess.DEVNULL
+    )
+    cleanup.callback(stop_nginx, master)
+    wait_for(lambda: ca.ari_gets, master, ca, log, "no renewalInfo GET", timeout=40)
+    # The held request: the CA serves one connection at a time, so no other
+    # GET is read while this one is open.
+    held = len(ca.ari_gets)
+    assert held == 1, ca.ari_gets
+    assert not ca.ari_done, "the GET was answered; nothing in flight"
+    time.sleep(0.5)
+    assert not ca.ari_closed, "the worker closed the GET before the reload"
+    mark = len(log.read_bytes())
+
+    def since():
+        return log.read_bytes()[mark:].decode("utf-8", "replace")
+
+    master.send_signal(signal.SIGHUP)
+    wait_for(
+        lambda: "start worker process" in since(),
+        master,
+        ca,
+        log,
+        "reload did not start a new worker",
+        timeout=20,
+    )
+    # The held GET keeps the draining worker alive: a graceful exit would
+    # wait out the 30s request timeout, so end it with a fast shutdown. The
+    # old and the reloaded worker both exit through exit_process while their
+    # renewalInfo request is still in flight.
+    wait_for(
+        lambda: "worker process is shutting down" in since(),
+        master,
+        ca,
+        log,
+        "old worker was not draining",
+        timeout=20,
+    )
+    assert not ca.ari_done, "the GET was answered; nothing in flight"
+    # An empty ari_closed only means the CA has not polled EOF yet. Show the
+    # held request open right now: wait for a CA poll that began after this
+    # probe and still found the connection up.
+    probe = time.time()
+    wait_for(
+        lambda: ca.ari_alive.get(held, 0) > probe,
+        master,
+        ca,
+        log,
+        "the held GET was not shown open before the quit",
+        timeout=5,
+    )
+    assert not ca.ari_closed, "the GET connection closed before the quit"
+    # The 30s transport timeout cannot have closed it: a close that merely
+    # follows an expired request would not show shutdown cancelling it.
+    quit_at = time.time()
+    age = quit_at - ca.ari_gets[held - 1][1]
+    assert age < 25, ("harness timing error: the held GET is too old", age)
+    master.send_signal(signal.SIGTERM)
+    try:
+        code = master.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(
+            "master did not exit on term: " + since()[-1500:]
+        ) from None
+    exited_at = time.time()
+    assert code == 0, (code, since()[-1500:])
+    # The connection closed because nginx tore the worker down, not because
+    # the test released the CA; release only afterwards.
+    deadline = time.monotonic() + 10
+    while not ca.ari_closed and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert ca.ari_closed, "the held GET connection was not closed at shutdown"
+    # The first close is the held request's, after the quit and no later than
+    # the master's exit (the CA polls every 50ms): a close seen after the
+    # master left could be the release, a timeout or a later process exit.
+    # Worker exit closes the socket as well, so this ties the close to the
+    # shutdown without separating cancellation from process exit.
+    assert ca.ari_closed_req[0] == held, (ca.ari_closed_req, held)
+    assert quit_at <= ca.ari_closed[0] <= exited_at + 0.5, (
+        quit_at,
+        ca.ari_closed[0],
+        exited_at,
+    )
+    ca.ari_release.set()
+    after = log.read_text()
+    for bad in ARI_TEARDOWN_BAD:
+        assert bad not in after, (bad, [x for x in after.splitlines() if bad in x])
+    exits = since().count("exited with code 0")
+    assert exits == 2, ("worker exits", exits, since()[-1500:])
+    assert not ca.failures, ca.failures
+    assert ca.ari_gets and len(ca.pq_names) == 1, (ca.ari_gets, ca.pq_names)
+    print(
+        "PASS ari-teardown-inflight: reload and shutdown with the GET in flight",
+        flush=True,
+    )
+
+
+# Debug line at the start of each scheduler sweep (ngx_autocert_sched_handler).
+ARI_SWEEP_START = "autocert: scheduler sweep starting"
+# The first sweep must have started this long before the leaf's local renewal
+# time: its first name is judged within the same pump, in milliseconds.
+ARI_SWEEP_MARGIN = 3
+
+
+def ari_sweep_start_time(log, start):
+    """Upper bound (epoch seconds) of the first sweep-start debug line written
+    after `start`, or None while there is none. nginx stamps each line with
+    local time at one-second resolution, so the line was written within
+    [stamp, stamp + 1): take stamp + 1 so truncation never lets a late sweep
+    pass. This is the worker's own clock, not the moment the harness polled."""
+    for line in log.read_text()[start:].splitlines():
+        if ARI_SWEEP_START not in line:
+            continue
+        stamp = time.strptime(line[:19], "%Y/%m/%d %H:%M:%S")
+        return time.mktime(stamp) + 1
+    return None
+
+
+def ari_restart_in_time(ca, proc, log, start):
+    """The replacement's first sweep must start before the leaf's local
+    renewal time: a due snapshot is renewed with no renewalInfo GET, which is
+    a different scenario. The worker needs its kick timer, account bootstrap
+    and the initial sweep delay first, so a launch before the local time is
+    not enough: wait for the sweep (the debug line after `start` in the log)
+    and judge the time the worker logged for it. A late sweep is a harness
+    timing error."""
+    if ca.renew_not_after is None:
+        return  # a two-day leaf: its local window is a day away
+    wait_for(
+        lambda: ari_sweep_start_time(log, start) is not None,
+        proc,
+        ca,
+        log,
+        "the restarted worker did not start its first sweep",
+        timeout=30,
+    )
+    ready = ari_sweep_start_time(log, start)
+    # The earliest local time: notAfter - 300 (L = 600s), or notAfter - 400
+    # less up to W/10 of jitter for the 1200s late-window leaf.
+    earliest = ca.renew_not_after - (
+        441 if ca.scenario == "ari-late-window-min" else 300
+    )
+    assert ready < earliest - ARI_SWEEP_MARGIN, (
+        "harness timing error: the replacement's first sweep started "
+        f"{ready - earliest + ARI_SWEEP_MARGIN:.1f}s past its deadline "
+        f"({ARI_SWEEP_MARGIN}s before the leaf's local renewal time; slow runner)"
+    )
+
+
+def check_ari_chain(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: a name that falls due while a later name's GET is open is
+    ordered before the scan starts yet another optional GET."""
+    log = path / "error.log"
+
+    def text():
+        return log.read_text()
+
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 3,
+        proc,
+        ca,
+        log,
+        "first PQ orders not validated",
+        timeout=60,
+    )
+    assert ca.pq_names == [NAME, OTHER, THIRD], ca.pq_names
+    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
+    assert len(ids) == 3 and len(set(ids)) == 3, ids
+    stop_nginx(proc)
+    ca.ari_open = True
+    start = len(text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    ari_restart_in_time(ca, proc, log, start)
+    local_due = ca.renew_not_after - 300
+
+    # NAME: GET (not due). OTHER: GET held past NAME's local time. Then the
+    # scan holds a freed slot, a fresh fetch-eligible THIRD and a due NAME.
+    wait_for(
+        lambda: len(ca.renew_arrivals) >= 4,
+        proc,
+        ca,
+        log,
+        "due name was not renewed",
+        timeout=max(local_due - int(time.time()), 0) + 40,
+    )
+    wait_for(
+        lambda: len(ca.ari_gets) >= 3,
+        proc,
+        ca,
+        log,
+        "third renewalInfo GET",
+        timeout=40,
+    )
+    assert [get for get, _ in ca.ari_gets] == ids, (ca.ari_gets, ids)
+    assert ca.ari_hold_end is not None and ca.ari_hold_end >= local_due, (
+        ca.ari_hold_end,
+        local_due,
+    )
+    assert ca.pq_names[3] == NAME, ca.pq_names
+    renewed, third_get = ca.renew_arrivals[3][0], ca.ari_gets[2][1]
+    assert renewed <= third_get, (
+        "a later optional GET started before the due renewal",
+        renewed,
+        third_get,
+    )
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 4,
+        proc,
+        ca,
+        log,
+        "due renewal not validated",
+    )
+    time.sleep(3)
+    assert len(ca.ari_gets) == 3 and len(ca.pq_names) == 4, (ca.ari_gets, ca.pq_names)
+    assert not ca.failures, ca.failures
+    print(
+        "PASS ari-chain-due-first: due name ordered before the next GET",
+        flush=True,
+    )
+
+
+def check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: a due name AHEAD of the cursor is ordered before the scan
+    starts an optional GET for a fresh name in front of it, and the names
+    the order jumped over still get their GET afterwards."""
+    log = path / "error.log"
+
+    def text():
+        return log.read_text()
+
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 3,
+        proc,
+        ca,
+        log,
+        "first PQ orders not validated",
+        timeout=60,
+    )
+    assert ca.pq_names == [OTHER, THIRD, NAME], ca.pq_names
+    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
+    assert len(ids) == 3 and len(set(ids)) == 3, ids
+    stop_nginx(proc)
+    ca.ari_open = True
+    start = len(text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    ari_restart_in_time(ca, proc, log, start)
+    local_due = ca.renew_not_after - 300
+
+    # OTHER: GET held past NAME's local time (NAME is the last, short-leaf
+    # name). The scan then holds a freed slot, a fresh fetch-eligible THIRD
+    # and, after it, a due NAME.
+    wait_for(
+        lambda: len(ca.renew_arrivals) >= 4,
+        proc,
+        ca,
+        log,
+        "due name was not renewed",
+        timeout=max(local_due - int(time.time()), 0) + 40,
+    )
+    assert ca.ari_hold_end is not None and ca.ari_hold_end >= local_due, (
+        ca.ari_hold_end,
+        local_due,
+    )
+    assert ca.pq_names[3] == NAME, ca.pq_names
+    renewed = ca.renew_arrivals[3][0]
+    before = [get for get, when in ca.ari_gets if when <= renewed]
+    assert before == [ids[0]], (
+        "an optional GET started before the due renewal",
+        before,
+        ca.ari_gets,
+    )
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 4,
+        proc,
+        ca,
+        log,
+        "due renewal not validated",
+    )
+    # The name the order jumped over still gets its GET in this sweep.
+    wait_for(
+        lambda: len(ca.ari_gets) >= 2,
+        proc,
+        ca,
+        log,
+        "second renewalInfo GET",
+        timeout=40,
+    )
+    assert [get for get, _ in ca.ari_gets] == ids[:2], (ca.ari_gets, ids)
+    assert ca.ari_gets[1][1] >= renewed, (ca.ari_gets, renewed)
+    time.sleep(3)
+    assert len(ca.ari_gets) == 2 and len(ca.pq_names) == 4, (ca.ari_gets, ca.pq_names)
+    assert not ca.failures, ca.failures
+    print(
+        "PASS ari-fresh-ahead-due: due name ahead of the cursor ordered "
+        "before the next GET",
+        flush=True,
+    )
+
+
+def check_ari_classical(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: a classical certificate that falls due while a renewalInfo
+    GET holds the transport slot is ordered as soon as the GET frees it,
+    before the scan starts the next optional GET. The rescan is time based:
+    it reads every classical certificate, so a GET that frees the slot before
+    the earliest noted renewal time must not repeat it."""
+    log = path / "error.log"
+
+    def text():
+        return log.read_text()
+
+    cleanup.callback(ca.ari_release.set)
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 2,
+        proc,
+        ca,
+        log,
+        "first PQ orders not validated",
+        timeout=60,
+    )
+    assert ca.pq_names == [OTHER, THIRD], ca.pq_names
+    assert [name for name, _ in ca.classic_orders] == [OTHER, THIRD], ca.classic_orders
+    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
+    assert len(ids) == 2 and len(set(ids)) == 2, ids
+    classic = path / "store" / THIRD / "fullchain.pem"
+    assert classic.is_file(), "no classical certificate to make due"
+    before = classic.read_bytes()
+    stop_nginx(proc)
+    # Only THIRD (a two-day leaf; OTHER's lives three) falls due, ARI_LEAD
+    # seconds after the restart: renew_before is its remaining lifetime then.
+    dates, _ = openssl(
+        "x509", "-in", classic, "-noout", "-enddate", "-dateopt", "iso_8601"
+    )
+    not_after = datetime.datetime.fromisoformat(
+        dates.decode().strip().split("=", 1)[1].replace("Z", "+00:00")
+    ).timestamp()
+    due_at = int(time.time()) + ARI_LEAD
+    config = path / "nginx.conf"
+    conf = config.read_text()
+    assert conf.count("autocert_renew_before 1h;") == 1, conf
+    config.write_text(
+        conf.replace(
+            "autocert_renew_before 1h;",
+            f"autocert_renew_before {int(not_after) - due_at}s;",
+        )
+    )
+    ca.ari_open = True
+    start = len(text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    wait_for(
+        lambda: ari_sweep_start_time(log, start) is not None,
+        proc,
+        ca,
+        log,
+        "the restarted worker did not start its first sweep",
+        timeout=30,
+    )
+    assert ari_sweep_start_time(log, start) < due_at - ARI_SWEEP_MARGIN, (
+        "harness timing error: the first sweep started after THIRD fell due"
+    )
+
+    # OTHER's GET holds the slot, and the classical scan of this sweep is
+    # over. THIRD's classical certificate falls due while it is held, so it
+    # is due when the slot frees; a fresh fetch-eligible THIRD follows OTHER.
+    wait_for(lambda: ca.ari_gets, proc, ca, log, "no renewalInfo GET", timeout=40)
+    assert [get for get, _ in ca.ari_gets] == [ids[0]], (ca.ari_gets, ids)
+    assert len(ca.classic_orders) == 2, ca.classic_orders
+    time.sleep(max(0.0, due_at + 1.5 - time.time()))
+    released = time.time()
+    ca.ari_release.set()
+    wait_for(
+        lambda: len(ca.classic_orders) >= 3,
+        proc,
+        ca,
+        log,
+        "the due classical certificate was not ordered after the GET",
+        timeout=20,
+    )
+    assert ca.classic_orders[2][0] == THIRD, ca.classic_orders
+    ordered = ca.classic_orders[2][1]
+    assert ordered >= released, (ordered, released)
+    # The GET for THIRD follows the classical order, never precedes it.
+    wait_for(
+        lambda: len(ca.ari_gets) >= 2,
+        proc,
+        ca,
+        log,
+        "second renewalInfo GET",
+        timeout=40,
+    )
+    assert [get for get, _ in ca.ari_gets] == ids, (ca.ari_gets, ids)
+    assert ordered <= ca.ari_gets[1][1], (
+        "an optional GET started before the due classical order",
+        ordered,
+        ca.ari_gets,
+    )
+    wait_for(
+        lambda: classic.read_bytes() != before,
+        proc,
+        ca,
+        log,
+        "classical order not stored",
+    )
+    time.sleep(3)
+    assert len(ca.classic_orders) == 3 and len(ca.pq_names) == 2, (
+        ca.classic_orders,
+        ca.pq_names,
+    )
+    # OTHER's classical certificate is read by the sweep's own scan and by the
+    # one rescan after its GET, whose deadline had passed. THIRD's GET ends
+    # inside the retry noted for the order the rescan launched, so it reads
+    # nothing again (a rescan after every GET reads it a third time).
+    reads = text()[start:].count(f'cert for "{OTHER}" fresh until')
+    assert reads == 2, ("classical rescans", reads)
+    assert not ca.failures, ca.failures
+    print(
+        "PASS ari-classical-due: classical order ahead of the next GET, "
+        "one rescan per deadline",
+        flush=True,
+    )
+
+
+def check_ari(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: the RFC 9773 renewal hint moves PQ renewal earlier, never later."""
+    if ca.scenario == "ari-teardown-inflight":
+        check_ari_teardown(path, ca, nginx_args, proc, cleanup)
+        return
+    if ca.scenario == "ari-chain-due-first":
+        check_ari_chain(path, ca, nginx_args, proc, cleanup)
+        return
+    if ca.scenario == "ari-fresh-ahead-due":
+        check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup)
+        return
+    if ca.scenario == "ari-classical-due":
+        check_ari_classical(path, ca, nginx_args, proc, cleanup)
+        return
+    scenario = ca.scenario
+    log = path / "error.log"
+
+    def text():
+        return log.read_text()
+
+    def validated():
+        return text().count(PQ_VALIDATED)
+
+    wait_for(lambda: validated() == 1, proc, ca, log, "first PQ order not validated")
+    leaf = ca.pq_leaves[0]
+    want = None
+    if scenario != "ari-no-aki-no-get":
+        want = "/renewal-info/" + ari_cert_id(leaf)
+    else:
+        dump, _ = openssl("x509", "-noout", "-text", data=leaf)
+        assert b"Authority Key Identifier" not in dump, "leaf has an AKI"
+    # The order's own sweep never revisits its name; a restarted worker binds
+    # the stored snapshot first, which is when the hint is fetched.
+    stop_nginx(proc)
+    ca.ari_open = True
+    start = len(text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    ari_restart_in_time(ca, proc, log, start)
+
+    if scenario in ARI_NO_GET:
+        wait_for(
+            lambda: PQ_NOT_DUE.search(text()[start:]),
+            proc,
+            ca,
+            log,
+            "PQ snapshot was not judged",
+        )
+        time.sleep(3)
+        assert not ca.ari_gets, ("renewalInfo fetched", ca.ari_gets)
+        assert ARI_ACCEPTED not in text() and ARI_USABLE not in text()
+        if scenario == "ari-no-aki-no-get":
+            assert "has no RFC 9773 CertID" in text(), text()[-1500:]
+        assert len(ca.pq_names) == 1, ca.pq_names
+        print(f"PASS {scenario}: no renewalInfo GET", flush=True)
+        return
+
+    wait_for(lambda: ca.ari_done, proc, ca, log, "no renewalInfo GET", timeout=40)
+    assert [get for get, _ in ca.ari_gets] == [want], (ca.ari_gets, want)
+
+    if scenario in ARI_BAD_WINDOW:
+        wait_for(lambda: ARI_USABLE in text(), proc, ca, log, "hint not discarded")
+        line = next(item for item in text().splitlines() if ARI_USABLE in item)
+        assert f"(status 200, {ARI_BAD_WINDOW[scenario]})" in line, line
+        assert ARI_ACCEPTED not in text(), "bad window accepted"
+        found = PQ_NOT_DUE.findall(text()[start:])
+        assert found, "no PQ not-due decision after the restart"
+        local_due = int(found[0])
+        # A (wrongly) accepted hint would renew 2-4s after the GET: look
+        # past that but stop before the local window.
+        time.sleep(max(0, min(8, local_due - 2 - time.time())))
+        # Waking late is not a failure: the order arrival is checked against
+        # the local window below. Check for an early order only while still
+        # inside the window.
+        if time.time() < local_due - 1:
+            assert ca.pq_names == [NAME], ("bad window renewed early", ca.pq_names)
+        assert len(ca.ari_gets) == 1, ca.ari_gets
+        assert not ca.failures, ca.failures
+
+    if scenario in {"ari-valid-renews-early", "ari-retry-min"}:
+        wait_for(
+            lambda: validated() == 2,
+            proc,
+            ca,
+            log,
+            "hinted PQ renewal did not happen",
+            timeout=30,
+        )
+        assert ARI_ACCEPTED in text(), text()[-1500:]
+        first, second = (when for when, _ in ca.renew_arrivals)
+        assert second - first < 30, (first, second)
+        # The two-day lifetime puts the local window about a day ahead.
+        fields = pq_renew_header(pq_snapshot(path).read_bytes())
+        assert pq_renew_epoch(fields["not_after"]) - second > PQ_RENEW_DAY, fields
+        # The successor snapshot waits RETRY_MIN: one hint GET, no renew loop.
+        # Its rebind (logged before the order's validated notice) sets the
+        # next fetch to RETRY_MIN after the renewal, not just past this wait.
+        nexts = ARI_NEXT.findall(text()[start:])
+        assert nexts, "no renewalInfo deferral logged for the successor"
+        after = int(nexts[-1])
+        assert second - 1 + ARI_RETRY_MIN <= after <= second + ARI_RETRY_MIN + 30, (
+            after,
+            second,
+        )
+        time.sleep(9)
+        if scenario == "ari-retry-min":
+            # The failing second name keeps sweeping; each sweep re-judges the
+            # renewed first name. Its hold doubles per failure (test base 5s:
+            # 5 << min(fails - 1, 6), at most 320s), so wait for two further
+            # attempts within two maximal holds instead of a fixed window.
+            before = len(ca.pq_other)
+            wait_for(
+                lambda: len(ca.pq_other) - before >= 2,
+                proc,
+                ca,
+                log,
+                "no further sweeps after the hinted renewal",
+                timeout=2 * 320 + 10,
+            )
+        assert len(ca.pq_names) == 2 and len(ca.ari_gets) == 1, (
+            ca.pq_names,
+            ca.ari_gets,
+        )
+        assert not ca.failures, ca.failures
+        print(f"PASS {scenario}: renewed on the hint, once", flush=True)
+        return
+
+    # Short leaf: the local renewal is 15s away; every outcome renews there.
+    # The renewal time T is the one the worker logged, not a wall-clock guess.
+    found = PQ_NOT_DUE.findall(text()[start:])
+    assert found, "no PQ not-due decision after the restart"
+    due = int(found[0])
+    na = ca.renew_not_after
+    if scenario in ARI_BAD_WINDOW:
+        assert ARI_ACCEPTED not in text(), "bad window accepted"
+    if scenario == "ari-late-window-min":
+        # W = 400s plus up to W/10 of jitter; a hint cannot pick before 300s.
+        assert na - 441 <= due <= na - 399, (due, na)
+    else:
+        # L = 600s: W = 200s is under the 300s margin, so T = notAfter - 300.
+        assert na - 301 <= due <= na - 300, (due, na)
+    wait_for(
+        lambda: validated() == 2,
+        proc,
+        ca,
+        log,
+        "PQ renewal did not happen at the local window",
+        timeout=max(due - int(time.time()), 0) + 40,
+    )
+    arrived = ca.renew_arrivals[1][0]
+    # A hint is at least 80s later (control c), so this still catches it.
+    assert due - 1 <= arrived <= due + 20, (arrived, due)
+    expected = {
+        "ari-404-local": "(status 404, unexpected status)",
+        "ari-429-hold": "(status 429, unexpected status)",
+        "ari-5xx-local": "(status 503, unexpected status)",
+    }
+    if scenario in expected:
+        assert expected[scenario] in text(), text()[-1500:]
+        assert ARI_ACCEPTED not in text()
+    elif scenario not in ARI_BAD_WINDOW:
+        # A valid window later than the local one is not honoured.
+        assert ARI_ACCEPTED in text(), text()[-1500:]
+    if scenario == "ari-serial-order":
+        assert ca.ari_done[0] <= arrived, "order overlapped the renewalInfo GET"
+        assert ca.ari_hold_t == due, (ca.ari_hold_t, due)
+        assert ca.ari_hold_end is not None and ca.ari_hold_end >= due, (
+            ca.ari_hold_end,
+            due,
+        )
+        # Client side: while the GET was held (past T) the worker started no
+        # other ACME request. The GET request line itself is the last one.
+        held = ca.ari_hold_log[start:]
+        get_at = held.index("/renewal-info/")
+        assert "autocert: request " not in held[get_at:], held[get_at:][-1500:]
+    time.sleep(4)
+    assert len(ca.pq_names) == 2 and len(ca.ari_gets) == 1, (
+        ca.pq_names,
+        ca.ari_gets,
+    )
+    assert ca.created == [CLASSIC, PQ, PQ], ca.created
+    assert not ca.failures, ca.failures
+    if scenario in ARI_BAD_WINDOW:
+        print(
+            f"PASS {scenario}: discarded ({ARI_BAD_WINDOW[scenario]}), "
+            f"renewed at the local window (notAfter - "
+            f"{ca.renew_not_after - arrived:.0f}s)",
+            flush=True,
+        )
+        return
+    print(
+        f"PASS {scenario}: renewed at the local window "
+        f"(notAfter - {ca.renew_not_after - arrived:.0f}s)",
+        flush=True,
+    )
+
+
+def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, prior):
+    standalone = pq_snapshot(ca.path)
+    first, second = (alternate_snapshot(ca.path, n) for n in (1, 2))
+    stage = first.with_suffix(".tmp")
+    mtc = ca.mtc is not None
+    first_trust = (
+        ("mtc", sha256((ca.path / "mtc-ca.pem").read_bytes()), "verified")
+        if mtc
+        else ("x509", anchor, "absent")
+    )
+    initial_first = check_pq_snapshot(ca, first, 1, *first_trust, alternate=1)
+    initial_second = check_pq_snapshot(ca, second, 1, "x509", anchor, alternate=2)
+    assert ca.orders[1]["standalone_at_poll"] == prior
+    assert ca.alt_polls[1][1] - ca.alt_polls[1][0] >= 1.9
+    assert {file.name for file in standalone.parent.iterdir()} == {
+        standalone.name,
+        first.name,
+        second.name,
+    }
+
+    # A private directory cannot be used as the alternate's staging file.
+    # The other alternate is still independently replaceable after rollout.
+    stage.mkdir(mode=0o700)
+    stop_nginx(proc)
+    pq_store_due(standalone)
+    successor, successor_log, successor_sock = start("successor")
+    replacement = verify_publication(successor, successor_log, 2)
+    assert replacement == ca.orders[2]["standalone_at_poll"] and replacement != prior
+    assert sha256(first.read_bytes()) == initial_first and stage.is_dir()
+    assert f'refusing reserved PQ file "{stage.name}"' in successor_log.read_text()
+    new_second = check_pq_snapshot(ca, second, 2, "x509", anchor, alternate=2)
+    assert new_second != initial_second
+    assert ca.orders[2]["alternates"][2][0] != ca.orders[1]["alternates"][2][0]
+    classical_tls(successor_sock, ca, chain)
+    stop_nginx(successor)
+    pq_store_due(standalone)
+
+    stage.rmdir()
+    first.write_bytes(
+        b"autocert-pq 1\nvariant=standalone\ncertificate_url_sha256=invalid\n"
+        b"chain_bytes=999999\n\n"
+    )
+    repaired, repaired_log, repaired_sock = start("repaired")
+    repaired_standalone = verify_publication(repaired, repaired_log, 3)
+    assert repaired_standalone == ca.orders[3]["standalone_at_poll"]
+    assert repaired_standalone != replacement
+    assert check_pq_snapshot(ca, first, 3, *first_trust, alternate=1) != initial_first
+    assert ca.orders[3]["alternates"][1][0] != ca.orders[1]["alternates"][1][0]
+    assert sha256(second.read_bytes()) == new_second
+    assert "answered 404; quarantined" in repaired_log.read_text()
+    assert {file.name for file in standalone.parent.iterdir()} == {
+        standalone.name,
+        first.name,
+        second.name,
+    }
+    classical_tls(repaired_sock, ca, chain)
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ, PQ]
+    assert not ca.failures, ca.failures
+    print(f"PASS {ca.scenario}: isolated alternate snapshots, rollout and repair")
+    stop_nginx(repaired)
+    check_pq_handover(ca, start, verify_publication, chain, first_trust)
+
+
+def check_pq_handover(ca, start, verify_publication, chain, first_trust):
+    """PQC-11b: a renewal never leaves a variant without its last good file.
+
+    Order 4 publishes a new standalone, then alternate-1 answers 202 and
+    arrives late, and alternate-2 is issued by the wrong CA. While
+    alternate-1 waits, a fresh worker loads both previous alternates; after
+    the order, alternate-1 is the successor and alternate-2 keeps its
+    previous bytes and stays loaded.
+    """
+    standalone = pq_snapshot(ca.path)
+    first, second = (alternate_snapshot(ca.path, n) for n in (1, 2))
+    old_first, old_second = (sha256(f.read_bytes()) for f in (first, second))
+    # Keep alternate-1 at 202 until the old alternates are checked below.
+    ca.alt1_hold.set()
+    pq_store_due(standalone)
+    late, late_log, late_sock = start("late")
+    wait_for(
+        lambda: "alt1_at_wait" in ca.orders.get(4, {}),
+        late,
+        ca,
+        late_log,
+        "renewal did not reach the late alternate-1",
+    )
+    assert ca.orders[4]["alt1_at_wait"] == old_first
+    loaded = 'loaded PQ alternate-{} snapshot for "' + NAME + '"'
+    classical_tls(late_sock, ca, chain)
+    wait_for(
+        lambda: all(loaded.format(n) in late_log.read_text() for n in (1, 2)),
+        late,
+        ca,
+        late_log,
+        "previous alternates were not loaded during the hand-over",
+    )
+    notes = late_log.read_text()
+    assert "ML-DSA-65 alternate 1 candidate ready" not in notes, (
+        "alternate-1 was replaced before the previous one was checked"
+    )
+    assert sha256(first.read_bytes()) == old_first
+    ca.alt1_hold.clear()
+    verify_publication(late, late_log, 4)
+    wait_for(
+        lambda: (
+            f'PQ alternates for "{NAME}" settled, 1 of 2 valid' in late_log.read_text()
+        ),
+        late,
+        ca,
+        late_log,
+        "late alternate-1 did not settle",
+    )
+    notes = late_log.read_text()
+    assert f'PQ alternate 2 for "{NAME}" is not usable; quarantined' in notes
+    assert ca.orders[4]["alt2_at_poll"] == old_second
+    assert sha256(second.read_bytes()) == old_second
+    assert check_pq_snapshot(ca, first, 4, *first_trust, alternate=1) != old_first
+    # cert_cb refreshes a name at most once per second.
+    for _ in range(5):
+        time.sleep(1.1)
+        classical_tls(late_sock, ca, chain)
+        notes = late_log.read_text()
+        if notes.count(loaded.format(1)) == 2:
+            break
+    assert notes.count(loaded.format(1)) == 2, "late alternate-1 was not loaded"
+    assert loaded.format(2) in notes
+    for gone in ("dropped PQ alternate-2", "purged expired PQ alternate-2"):
+        assert gone not in notes, gone
+    assert {file.name for file in standalone.parent.iterdir()} == {
+        standalone.name,
+        first.name,
+        second.name,
+    }
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, *[PQ] * 4]
+    assert not ca.failures, ca.failures
+    print(f"PASS {ca.scenario}: late, wrong-issuer and kept alternates hand over")
+
+
+def check_pq_first_crash(path, ca, nginx_args, proc, cleanup):
+    snapshot = pq_snapshot(path)
+    stage = snapshot.with_name("standalone.tmp")
+    assert proc.wait(timeout=20) == 73, "first-publish stage boundary was not reached"
+    assert not snapshot.exists()
+    anchor = sha256(pem_der(ca.cert.read_bytes()))
+    check_pq_snapshot(ca, stage, 1, "x509", anchor)
+    stale_socket = path / "nginx.sock"
+    assert stat.S_ISSOCK(stale_socket.lstat().st_mode)
+    stale_socket.unlink()
+    recovered = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, recovered)
+    log = path / "error.log"
+    wait_for(
+        lambda: PQ_VALIDATED in log.read_text(),
+        recovered,
+        ca,
+        log,
+        "first publication did not recover",
+    )
+    check_pq_snapshot(ca, snapshot, 2, "x509", anchor)
+    assert not stage.exists()
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+    print("PASS pq-store-first-crash: private stage recovered on first publish")
+
+
+def check_pq_alt_crash(path, ca, nginx_args, proc, cleanup, anchor):
+    """PQC-11b: a crashed alternate link is recovered by the next publish.
+
+    The no-replace fallback crashes after linking alternate-1, leaving the
+    live name and its staging name on one inode (st_nlink 2), which a worker
+    refuses to load. The next order returns no alternate-1: its standalone
+    publish must still recover that pair, so the complete earlier alternate
+    becomes loadable with unchanged bytes.
+    """
+    snapshot = pq_snapshot(path)
+    alternate = alternate_snapshot(path, 1)
+    stage = alternate.with_suffix(".tmp")
+    log = path / "error.log"
+    assert proc.wait(timeout=30) == 75, "alternate linked-name crash not reached"
+    assert snapshot.stat().st_nlink == 1
+    assert alternate.stat().st_ino == stage.stat().st_ino
+    assert alternate.stat().st_nlink == stage.stat().st_nlink == 2
+    crashed = check_pq_snapshot(ca, alternate, 1, "x509", anchor, alternate=1)
+    (path / "nginx.sock").unlink()
+    pq_store_due(snapshot)
+    start = len(log.read_text())
+    recovered = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, recovered)
+    wait_for(
+        lambda: PQ_VALIDATED in log.read_text()[start:],
+        recovered,
+        ca,
+        log,
+        "renewal after the alternate crash did not complete",
+    )
+    check_pq_snapshot(ca, snapshot, 2, "x509", anchor)
+    assert not stage.exists() and alternate.stat().st_nlink == 1, (
+        "next publish did not recover the crashed alternate pair"
+    )
+    assert check_pq_snapshot(ca, alternate, 1, "x509", anchor, alternate=1) == crashed
+    assert 2 not in ca.orders or "alternates" not in ca.orders[2]
+    loaded = f'loaded PQ alternate-1 snapshot for "{NAME}"'
+    classic = path / "store" / NAME / "fullchain.pem"
+    classical_tls(path / "nginx.sock", ca, classic.read_bytes())
+    wait_for(
+        lambda: loaded in log.read_text()[start:],
+        recovered,
+        ca,
+        log,
+        "recovered alternate was not loaded",
+    )
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+
+
+def check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario):
+    snapshot = pq_snapshot(path)
+    stage = snapshot.with_name("standalone.tmp")
+    marker = snapshot.with_name(".fallback-tested")
+    anchor = sha256(pem_der(ca.cert.read_bytes()))
+    log = path / "error.log"
+    if scenario in {
+        "pq-store-noreplace-cleanup",
+        "pq-store-noreplace-cleanup-flush",
+    }:
+        wait_for(
+            lambda: "ML-DSA-65 order failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "linked staging cleanup did not fail",
+        )
+        notes = log.read_text()
+        assert "remove linked PQ staging file failed" in notes
+        assert "installed; durability uncertain" in notes
+        assert "publication failed" not in notes
+        assert marker.exists(), "fallback linkat was not called"
+        assert snapshot.stat().st_ino == stage.stat().st_ino
+        assert snapshot.stat().st_nlink == stage.stat().st_nlink == 2
+        assert snapshot.with_name(".post-link-flush").exists(), (
+            "live directory was not flushed after cleanup failure"
+        )
+        assert not snapshot.with_name(".clean-link-flush").exists(), (
+            "failed cleanup was reported as clean"
+        )
+        if scenario == "pq-store-noreplace-cleanup-flush":
+            assert "fsync(" in notes, "injected directory flush failure was not logged"
+        else:
+            assert "fsync(" not in notes, "live directory flush unexpectedly failed"
+        check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
+        stop_nginx(proc)
+        recovered = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+        cleanup.callback(stop_nginx, recovered)
+        wait_for(
+            lambda: PQ_VALIDATED in log.read_text(),
+            recovered,
+            ca,
+            log,
+            "linked first publication did not recover",
+        )
+        check_pq_snapshot(ca, snapshot, 2, "x509", anchor)
+        assert not stage.exists() and snapshot.stat().st_nlink == 1
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+    elif scenario == "pq-store-noreplace-crash":
+        assert proc.wait(timeout=20) == 74, "linked-name crash boundary not reached"
+        assert marker.exists(), "fallback linkat was not called"
+        assert snapshot.stat().st_ino == stage.stat().st_ino
+        assert snapshot.stat().st_nlink == stage.stat().st_nlink == 2
+        (path / "nginx.sock").unlink()
+        recovered = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+        cleanup.callback(stop_nginx, recovered)
+        wait_for(
+            lambda: PQ_VALIDATED in log.read_text(),
+            recovered,
+            ca,
+            log,
+            "linked first publication did not recover",
+        )
+        check_pq_snapshot(ca, snapshot, 2, "x509", anchor)
+        assert not stage.exists() and snapshot.stat().st_nlink == 1
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
+    elif scenario == ALT_CRASH:
+        check_pq_alt_crash(path, ca, nginx_args, proc, cleanup, anchor)
+    elif scenario == "pq-store-noreplace-race":
+        wait_for(
+            lambda: "publication failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "raced destination did not refuse publication",
+        )
+        assert snapshot.read_bytes() == b"sentinel"
+        assert marker.exists(), "fallback linkat was not called"
+        assert not stage.exists()
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+    else:
+        wait_for(
+            lambda: PQ_VALIDATED in log.read_text(),
+            proc,
+            ca,
+            log,
+            "unsupported rename did not publish",
+        )
+        check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
+        assert marker.exists(), "fallback linkat was not called"
+        assert not stage.exists() and snapshot.stat().st_nlink == 1
+        assert snapshot.with_name(".clean-link-flush").exists(), (
+            "live directory was not flushed after clean fallback cleanup"
+        )
+        assert not snapshot.with_name(".post-link-flush").exists(), (
+            "clean fallback was reported as failed cleanup"
+        )
+        assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
+    assert not ca.failures, ca.failures
+    print(f"PASS {scenario}: no-replace fallback and crash/race controls")
+
+
 def check_pq_download(scenario, log, proc, ca, hashes):
     """One PQ download per order; a rejected one never replaces anything."""
     mtc = scenario == "pq-mtc" or scenario in MTC_EXPECT
@@ -1502,7 +4236,7 @@ def check_pq_download(scenario, log, proc, ca, hashes):
     else:
         # Without the proof API only an issuance anchor still rejects an MTC.
         accepted = scenario != "pq-mtc-good-issuance"
-    outcome = "validated (not published)" if accepted else "ML-DSA-65 order failed"
+    outcome = PQ_VALIDATED if accepted else "ML-DSA-65 order failed"
     wait_for(
         lambda: outcome in log.read_text(),
         proc,
@@ -1516,7 +4250,7 @@ def check_pq_download(scenario, log, proc, ca, hashes):
     verified = "autocert: verified the MTC proof of the PQ certificate"
     unverified = f'MTC proof of the PQ certificate for "{NAME}" does not verify'
     if not accepted:
-        assert "validated (not published)" not in notes
+        assert PQ_VALIDATED not in notes
     if not mtc:
         assert PQ_REJECTED[scenario] in notes, notes[-2500:]
     elif not verify:
@@ -1556,6 +4290,21 @@ def check_pq_download(scenario, log, proc, ca, hashes):
         value == hashlib.sha256(chain.read_bytes()).digest()
         for chain, value in hashes.items()
     ), "a PQ download replaced the published classical certificate"
+    snapshot = pq_snapshot(ca.path)
+    if accepted:
+        (index,) = (i for i, order in ca.orders.items() if order["profile"] == PQ)
+        trust = "mtc" if verify else "acme-only"
+        anchor = sha256((ca.path / "mtc-ca.pem").read_bytes()) if verify else "-"
+        check_pq_snapshot(
+            ca,
+            snapshot,
+            index,
+            trust,
+            anchor,
+            proof="verified" if verify else "unverified",
+        )
+    else:
+        assert not snapshot.exists(), "rejected download was published"
     assert not ca.failures, ca.failures
     verdict = (
         ("verified" if verify else "accepted with warning") if accepted else "rejected"
@@ -1567,7 +4316,7 @@ def check_pq_alternates(scenario, log, proc, ca, hashes):
     """The standalone candidate stands; each alternate is bounded and isolated."""
     expect = ALT_EXPECT[scenario]
     wait_for(
-        lambda: "ML-DSA-65 order validated (not published)" in log.read_text(),
+        lambda: PQ_VALIDATED in log.read_text(),
         proc,
         ca,
         log,
@@ -1581,7 +4330,7 @@ def check_pq_alternates(scenario, log, proc, ca, hashes):
     if "polls" in expect:
         assert polls == expect["polls"], polls
     if ca.alt_polls:
-        assert ca.alt_standalone_first, "alternate polled before the standalone"
+        assert ca.alt_standalone_first, "alternate polled before standalone publication"
     for text, count in expect["logs"].items():
         assert notes.count(text) == count, (text, notes.count(text), notes[-3000:])
     for variant in (1, 2):
@@ -1623,6 +4372,14 @@ def check_pq_alternates(scenario, log, proc, ca, hashes):
         value == hashlib.sha256(chain.read_bytes()).digest()
         for chain, value in hashes.items()
     ), "a PQ alternate replaced the published classical certificate"
+    (index,) = (i for i, order in ca.orders.items() if order["profile"] == PQ)
+    check_pq_snapshot(
+        ca,
+        pq_snapshot(ca.path),
+        index,
+        "x509",
+        sha256(pem_der(ca.cert.read_bytes())),
+    )
     assert not ca.failures, ca.failures
     print(f"PASS {scenario}: alternates {polls}, valid {sorted(expect['valid'])}")
 
@@ -1644,6 +4401,100 @@ MLDSA = {
     "p384-account": "ES384",
     "p256-account": "ES256",
 }
+RECOVERY = (
+    "recovery-old",
+    "recovery-old-quiet",
+    "recovery-next",
+    "recovery-next-only",
+    "recovery-unknown",
+    "recovery-readable",
+    "recovery-symlink",
+    "recovery-transient",
+    "recovery-peer-closed",
+    "recovery-empty-response",
+    "recovery-nonobject-response",
+    "recovery-malformed-response",
+    "recovery-status-same-length-name",
+    "recovery-status-nonstring",
+    "recovery-status-duplicate",
+    "recovery-status-wrong-value",
+    "recovery-no-location",
+    "recovery-location-same-length-name",
+    "recovery-location-duplicate",
+    "recovery-location-other-origin",
+    "recovery-location-unsafe",
+    "recovery-no-nonce",
+    "recovery-empty-nonce",
+    "recovery-invalid-nonce",
+    "recovery-short-nonce",
+    "recovery-valid-nonce-symbols",
+    "recovery-bad-nonce-no-nonce",
+    "recovery-bad-nonce-empty",
+    "recovery-bad-nonce-invalid",
+    "recovery-deactivated",
+    "recovery-bad-alg",
+    "recovery-current-bad-alg",
+    "recovery-bad-alg-ec",
+    "recovery-next-rejected",
+    "recovery-bad-nonce",
+    "recovery-bad-nonce-twice",
+    "recovery-switch-after-bad-nonce",
+    "recovery-switch-after-bad-nonce-twice",
+    "recovery-switch-nonce-error",
+    "recovery-retry-nonce-error",
+    "recovery-register-nonce-error",
+    "recovery-switch-nonce-http-error",
+    "recovery-retry-nonce-http-error",
+    "recovery-register-nonce-http-error",
+    "recovery-accounts-dir-mode",
+    "recovery-per-ca-dir-mode",
+    "recovery-empty-key",
+    "recovery-key-open-error",
+    "recovery-key-create-error",
+    "recovery-key-recheck-error",
+    "recovery-recheck-nonregular",
+    "recovery-recheck-inode",
+    "recovery-recheck-mode",
+    "recovery-recheck-owner",
+    "recovery-pending-recheck-error",
+    "recovery-pending-stat-error",
+    "recovery-migration-stat-error",
+    "recovery-migration-stat-error-filtered",
+    "recovery-pending-inplace",
+    "recovery-pending-inplace-discard",
+    "recovery-current-inplace",
+    "recovery-current-inplace-promote",
+    "recovery-current-private-mismatch",
+    "recovery-pending-private-mismatch",
+    "recovery-pending-corrupt",
+    "recovery-pending-reopen-error",
+    "recovery-pending-swap",
+    "recovery-pending-fifo",
+    "recovery-rename-error",
+    "recovery-discard-error",
+    "recovery-register-contact",
+    "recovery-rename-crash",
+    "recovery-sync-interrupted",
+    "recovery-sync-error",
+    "recovery-key-open-error-filtered",
+    "recovery-symlink-filtered",
+    "recovery-next-only-filtered",
+    "recovery-key-recheck-error-filtered",
+    "recovery-rename-error-filtered",
+    "recovery-sync-error-filtered",
+    "recovery-unknown-filtered",
+)
+RECOVERY_NONCE_ERRORS = {
+    "recovery-switch-nonce-error",
+    "recovery-retry-nonce-error",
+    "recovery-register-nonce-error",
+}
+RECOVERY_NONCE_HTTP_ERRORS = {
+    "recovery-switch-nonce-http-error",
+    "recovery-retry-nonce-http-error",
+    "recovery-register-nonce-http-error",
+}
+ACCOUNT_NOT_FOUND = {"type": "urn:ietf:params:acme:error:accountDoesNotExist"}
 # RFC 9964 s5: ML-DSA-65 public key and signature sizes.
 MLDSA65_PUB, MLDSA65_SIG = 1952, 3309
 # DER SubjectPublicKeyInfo headers: ML-DSA-65 raw key, uncompressed EC points.
@@ -1666,6 +4517,88 @@ BAD_ALG = {
     "type": "urn:ietf:params:acme:error:badSignatureAlgorithm",
     "detail": "account key algorithm not accepted",
     "algorithms": ["ES256", "ES384"],
+}
+BAD_PUBLIC_KEY = {
+    "type": "urn:ietf:params:acme:error:badPublicKey",
+    "detail": "account key not accepted",
+}
+KEY_CHANGE_MALFORMED = {
+    "type": "urn:ietf:params:acme:error:malformed",
+    "detail": "keyChange request not accepted",
+}
+RATE_LIMITED = {
+    "type": "urn:ietf:params:acme:error:rateLimited",
+    "detail": "too many keyChange requests",
+}
+# Same length as the badPublicKey type, so only the bytes differ.
+UNAUTHORIZED = {
+    "type": "urn:ietf:params:acme:error:unauthorized",
+    "detail": "keyChange not authorized",
+}
+# Shorter than ":badNonce", with another four-letter member.
+SHORT_TYPE = {"type": "denied", "note": "fixture problem"}
+# Problem replies to the first keyChange, and to the replay after a 503.
+KEY_CHANGE_REJECTIONS = {
+    "roll-bad-public-key": (400, BAD_PUBLIC_KEY),
+    "roll-malformed": (400, KEY_CHANGE_MALFORMED),
+    "roll-rate-limited": (429, RATE_LIMITED),
+    "roll-unauthorized": (403, UNAUTHORIZED),
+    "roll-short-type": (400, SHORT_TYPE),
+}
+KEY_CHANGE_REPLAY_REJECTIONS = {
+    "roll-replay-bad-public-key": (400, BAD_PUBLIC_KEY),
+    "roll-replay-malformed": (400, KEY_CHANGE_MALFORMED),
+}
+# First keyChange replies that do not prove the CA refused the change.
+KEY_CHANGE_UNCERTAIN_PROBLEMS = {
+    "roll-problem-timeout": (408, KEY_CHANGE_MALFORMED),
+    "roll-problem-no-body": (400, b""),
+    "roll-problem-not-json": (400, b"{"),
+    "roll-problem-not-object": (400, b"[]"),
+    "roll-problem-duplicate-type": (
+        400,
+        (
+            b'{"type":"urn:ietf:params:acme:error:malformed",'
+            b'"type":"urn:ietf:params:acme:error:malformed"}'
+        ),
+    ),
+    "roll-problem-type-number": (400, {"type": 1}),
+    "roll-problem-empty-type": (400, {"type": ""}),
+}
+# Applied keyChanges answered with a badNonce problem the POST layer must
+# not retry: a status other than 400 (RFC 8555 s6.5), or a 400 whose
+# duplicate type members make the problem ambiguous.
+DUPLICATE_TYPE_BAD_NONCE = (
+    b'{"type":"urn:ietf:params:acme:error:badNonce",'
+    b'"type":"urn:ietf:params:acme:error:malformed"}'
+)
+KEY_CHANGE_APPLIED_BAD_NONCE = {
+    "roll-bad-nonce-408": (408, BAD_NONCE),
+    "roll-bad-nonce-500": (500, BAD_NONCE),
+    "roll-bad-nonce-duplicate-type": (400, DUPLICATE_TYPE_BAD_NONCE),
+}
+KEY_CHANGE_REJECTION_LOGS = {
+    "roll-bad-public-key": (
+        "keyChange badPublicKey, the CA refused the ML-DSA-65 account key"
+    ),
+    "roll-replay-bad-public-key": "keyChange badPublicKey, the CA refused",
+    "roll-malformed": (
+        'keyChange rejected, status 400, problem type "'
+        'urn:ietf:params:acme:error:malformed"'
+    ),
+    "roll-replay-malformed": (
+        'keyChange rejected, status 400, problem type "'
+        'urn:ietf:params:acme:error:malformed"'
+    ),
+    "roll-rate-limited": (
+        'keyChange rejected, status 429, problem type "'
+        'urn:ietf:params:acme:error:rateLimited"'
+    ),
+    "roll-unauthorized": (
+        'keyChange rejected, status 403, problem type "'
+        'urn:ietf:params:acme:error:unauthorized"'
+    ),
+    "roll-short-type": 'keyChange rejected, status 400, problem type "denied"',
 }
 EAB_KID = "kid-mldsa-fixture"
 # RFC 9964 Appendix A: the all-zero-seed ML-DSA-65 key and its thumbprint.
@@ -1778,13 +4711,13 @@ def public_spki(key):
     return der
 
 
-def plant_account_key(path, ca, alg):
-    """Write account.key where the module looks for this CA's account."""
+def plant_account_key(path, ca, alg, name="account.key"):
+    """Write a key where the module looks for this CA's account."""
     digest = hashlib.sha256(f"{ca.base}/directory".encode()).hexdigest()[:16]
     directory = path / "store" / "accounts" / digest
-    directory.mkdir(parents=True, mode=0o700)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     (path / "store" / "accounts").chmod(0o700)
-    key = directory / "account.key"
+    key = directory / name
     if alg in EC_JOSE:
         args = ("-algorithm", "EC", "-pkeyopt", f"ec_paramgen_curve:{EC_JOSE[alg][0]}")
     else:
@@ -1794,6 +4727,34 @@ def plant_account_key(path, ca, alg):
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(pem)
     return key
+
+
+def mismatched_ec_private(pem):
+    """Change only the EC private scalar inside a PKCS#8 key."""
+    label = b"PRIVATE KEY"
+    header = b"-----BEGIN " + label + b"-----"
+    footer = b"-----END " + label + b"-----"
+    match = re.fullmatch(
+        re.escape(header) + rb"\s+([A-Za-z0-9+/=\s]+)" + re.escape(footer) + rb"\s*",
+        pem,
+    )
+    assert match, "expected an unencrypted PKCS#8 key"
+    outer = der_items(base64.b64decode(match.group(1)))
+    assert len(outer) == 1 and outer[0][0] == 0x30
+    fields = der_items(outer[0][2])
+    assert [item[0] for item in fields[:3]] == [0x02, 0x30, 0x04]
+    ec = der_items(fields[2][2])
+    assert len(ec) == 1 and ec[0][0] == 0x30
+    ec_fields = der_items(ec[0][2])
+    assert [item[0] for item in ec_fields[:2]] == [0x02, 0x04]
+    scalar = bytearray(ec_fields[1][2])
+    assert len(scalar) == 48, "expected a P-384 scalar"
+    scalar[-1] ^= 1
+    ec_fields[1] = (0x04, der_tlv(0x04, bytes(scalar)), bytes(scalar))
+    fields[2] = (0x04, der_tlv(0x04, der_seq(*(item[1] for item in ec_fields))), b"")
+    der = der_seq(*(item[1] for item in fields))
+    body = base64.encodebytes(der).rstrip(b"\n")
+    return header + b"\n" + body + b"\n" + footer + b"\n"
 
 
 def fetch_key_authorization(path, token, name):
@@ -1824,7 +4785,7 @@ class MldsaHandler(Handler):
         ca = self.server
         assert self.headers["Content-Type"] == "application/jose+json"
         length = int(self.headers["Content-Length"])
-        assert 0 < length < 65536
+        assert 0 < length < ca.jws_limit
         env = json.loads(self.rfile.read(length))
         assert set(env) == {"protected", "payload", "signature"}
         self.protected = canonical_b64(env["protected"])
@@ -1837,19 +4798,27 @@ class MldsaHandler(Handler):
         if self.path == "/account":
             assert set(meta) == {"jwk", "alg", "nonce", "url"}
             account = (alg, meta["jwk"], jws_key(alg, meta["jwk"]))
-            assert ca.account in (None, account), "account key changed"
-            ca.account = account
         else:
             assert set(meta) == {"kid", "alg", "nonce", "url"}
-            assert meta["kid"] == ca.base + "/account-id"
+            assert meta["kid"] == ca.base + ca.account_path
             assert ca.account is not None and alg == ca.account[0], alg
-        assert alg == ca.expect_alg, (alg, ca.expect_alg)
+            account = ca.account
+        if ca.expect_alg is not None:
+            assert alg == ca.expect_alg, (alg, ca.expect_alg)
         signing_input = f"{env['protected']}.{env['payload']}".encode()
         signature = canonical_b64(env["signature"])
-        verify_jws(alg, ca.account[2], signing_input, signature, ca.path)
+        verify_jws(alg, account[2], signing_input, signature, ca.path)
+        if self.path == "/account":
+            self.account_key = account
+            self.record_account_key(account)
         ca.verified.append(alg)
         self.verified = canonical_b64(env["payload"]), meta["nonce"]
         return self.verified
+
+    def record_account_key(self, account):
+        ca = self.server
+        assert ca.account in (None, account), "account key changed"
+        ca.account = account
 
     def check_eab(self, data):
         import hmac
@@ -1917,7 +4886,7 @@ class MldsaCA(CA):
     def __init__(self, path, scenario, cert, key, names):
         super().__init__(path, scenario, cert, key, names)
         self.RequestHandlerClass = MldsaHandler
-        self.expect_alg = MLDSA[scenario]
+        self.expect_alg = MLDSA.get(scenario)
         self.account = None
         self.account_posts = []
         self.first_account_error = None
@@ -1926,6 +4895,1546 @@ class MldsaCA(CA):
         self.verified = []
         self.eab_key = os.urandom(32)
         self.eab_checked = 0
+        self.account_path = "/account-id"
+        self.jws_limit = 65536
+
+
+class RecoveryHandler(MldsaHandler):
+    def do_GET(self):
+        if self.path == "/nonce":
+            ca = self.server
+            ca.requests.append(("GET", "nonce"))
+            if ca.scenario in RECOVERY_NONCE_HTTP_ERRORS and ca.account_posts:
+                ca.nonce_errors += 1
+                self.reply(503, {})
+            else:
+                ca.nonce_gets.append(self.reply(204, b"", fresh=True))
+            return
+        super().do_GET()
+
+    def record_account_key(self, account):
+        # A probe never enrolls the key it presents.
+        assert account[2] in self.server.keys, (
+            "unexpected key reached recovery endpoint"
+        )
+
+    def do_POST(self):
+        if self.path != "/account":
+            if self.path == "/new-order" and self.server.scenario == (
+                "recovery-sync-interrupted"
+            ):
+                messages = (self.server.path / "error.log").read_text().splitlines()
+                assert messages.count("fixture interrupted directory fsync") == 1, (
+                    "order started before the directory fsync interruption"
+                )
+                assert messages.count("fixture completed directory fsync retry") == 1, (
+                    "order started before a successful directory fsync retry"
+                )
+            super().do_POST()
+            return
+
+        ca = self.server
+        self.verified = None
+        payload, nonce = self.signed()
+        data = json.loads(payload)
+        key = self.account_key[2]
+        ca.account_posts.append((ca.keys[key], payload, nonce))
+        ca.requests.append(("POST", ca.keys[key]))
+        if (
+            (ca.scenario == "recovery-current-inplace" and ca.keys[key] == "old")
+            or (
+                ca.scenario == "recovery-current-inplace-promote"
+                and ca.keys[key] == "next"
+            )
+            or (
+                ca.scenario == "recovery-current-private-mismatch"
+                and ca.keys[key] == "old"
+            )
+        ):
+            ca.current_key.write_bytes(ca.changed_current)
+        if ca.scenario == "recovery-pending-inplace-discard" and ca.keys[key] == "old":
+            ca.pending.write_bytes(ca.changed_pending)
+        if ca.keys[key] == "next":
+            if ca.scenario in {
+                "recovery-pending-corrupt",
+                "recovery-pending-private-mismatch",
+            }:
+                ca.pending.write_bytes(ca.changed_pending)
+            elif ca.scenario in {
+                "recovery-pending-reopen-error",
+                "recovery-pending-swap",
+                "recovery-pending-fifo",
+            }:
+                (ca.path / "fail-pending-recheck").touch()
+
+        if ca.pending.is_symlink() or ca.pending.exists():
+            assert data == {"onlyReturnExisting": True}, (
+                "plain newAccount sent while account.key.next exists"
+            )
+            assert data["onlyReturnExisting"] is True
+        else:
+            assert ca.scenario in {
+                "recovery-rename-crash",
+                "recovery-register-nonce-error",
+                "recovery-register-nonce-http-error",
+                "recovery-register-contact",
+            }
+            expected = {"termsOfServiceAgreed": True}
+            if ca.scenario == "recovery-register-contact":
+                expected["contact"] = ["mailto:fixture@example.test"]
+            assert data == expected, "newAccount did not send the configured payload"
+            assert data["termsOfServiceAgreed"] is True
+            assert key == ca.active_key, "restart used a different account key"
+
+        if ca.scenario in RECOVERY_NONCE_ERRORS:
+            (ca.path / "fail-next-ca-connect").touch()
+        if ca.scenario in {
+            "recovery-pending-recheck-error",
+            "recovery-recheck-nonregular",
+            "recovery-recheck-inode",
+            "recovery-recheck-mode",
+            "recovery-recheck-owner",
+        }:
+            (ca.path / "fail-pending-recheck").touch()
+
+        if (
+            ca.scenario
+            in {
+                "recovery-retry-nonce-error",
+                "recovery-register-nonce-error",
+                "recovery-register-nonce-http-error",
+                "recovery-bad-nonce-empty",
+                "recovery-bad-nonce-invalid",
+            }
+            or (
+                ca.scenario == "recovery-retry-nonce-http-error"
+                and len(ca.account_posts) == 1
+            )
+            or (
+                ca.scenario in {"recovery-bad-nonce", "recovery-bad-nonce-twice"}
+                and (
+                    len(ca.account_posts) == 1
+                    or ca.scenario == "recovery-bad-nonce-twice"
+                )
+            )
+            or (
+                ca.scenario
+                in {
+                    "recovery-switch-after-bad-nonce",
+                    "recovery-switch-after-bad-nonce-twice",
+                }
+                and (
+                    (ca.keys[key] == "old" and len(ca.account_posts) == 1)
+                    or (ca.keys[key] == "next" and len(ca.account_posts) == 3)
+                    or (
+                        ca.scenario == "recovery-switch-after-bad-nonce-twice"
+                        and ca.keys[key] == "next"
+                    )
+                )
+            )
+        ):
+            response_nonce = self.reply(
+                400,
+                {"type": "urn:ietf:params:acme:error:badNonce"},
+                nonce_header=ca.scenario != "recovery-bad-nonce-no-nonce",
+                nonce_value=(
+                    ""
+                    if ca.scenario == "recovery-bad-nonce-empty"
+                    else "bad+"
+                    if ca.scenario == "recovery-bad-nonce-invalid"
+                    else None
+                ),
+            )
+            if len(ca.account_posts) == 1:
+                ca.bad_nonce_response = response_nonce
+            elif ca.keys[key] == "next" and len(ca.account_posts) == 3:
+                ca.pending_bad_nonce_response = response_nonce
+        elif (
+            ca.scenario == "recovery-transient"
+            or ca.scenario == "recovery-retry-nonce-http-error"
+        ):
+            self.reply(503, {"type": "urn:ietf:params:acme:error:serverInternal"})
+        elif ca.scenario == "recovery-peer-closed":
+            self.close_connection = True
+        elif ca.scenario == "recovery-empty-response":
+            self.reply(200, b"", location="/account-id")
+        elif ca.scenario == "recovery-nonobject-response":
+            self.reply(200, [], location="/account-id")
+        elif ca.scenario == "recovery-malformed-response":
+            self.reply(200, b"{", location="/account-id")
+        elif ca.scenario == "recovery-status-same-length-name":
+            ca.account = self.account_key
+            self.reply(
+                200,
+                {"x": 1, "statux": "invalid", "status": "valid"},
+                location="/account-id",
+            )
+        elif ca.scenario == "recovery-status-nonstring":
+            self.reply(200, {"status": 1}, location="/account-id")
+        elif ca.scenario == "recovery-status-duplicate":
+            self.reply(
+                200, b'{"status":"valid","status":"valid"}', location="/account-id"
+            )
+        elif ca.scenario == "recovery-status-wrong-value":
+            self.reply(200, {"status": "vapid"}, location="/account-id")
+        elif ca.scenario == "recovery-location-same-length-name":
+            self.reply(
+                200,
+                {"status": "valid"},
+                headers=(("Locatiox", ca.base + "/account-id"),),
+            )
+        elif ca.scenario == "recovery-location-duplicate":
+            self.reply(
+                200,
+                {"status": "valid"},
+                location="/account-id",
+                headers=(("Location", ca.base + "/account-id"),),
+            )
+        elif ca.scenario == "recovery-location-other-origin":
+            self.reply(
+                200,
+                {"status": "valid"},
+                headers=(("Location", "https://other.example.test/account-id"),),
+            )
+        elif ca.scenario == "recovery-location-unsafe":
+            self.reply(200, {"status": "valid"}, location='/account-"id')
+        elif ca.scenario == "recovery-no-nonce":
+            ca.account = self.account_key
+            self.reply(
+                200, {"status": "valid"}, location="/account-id", nonce_header=False
+            )
+        elif ca.scenario == "recovery-empty-nonce":
+            ca.account = self.account_key
+            self.reply(200, {"status": "valid"}, location="/account-id", nonce_value="")
+        elif ca.scenario == "recovery-invalid-nonce":
+            ca.account = self.account_key
+            self.reply(
+                200, {"status": "valid"}, location="/account-id", nonce_value="bad+"
+            )
+        elif ca.scenario == "recovery-short-nonce":
+            ca.account = self.account_key
+            self.reply(
+                200, {"status": "valid"}, location="/account-id", nonce_value="A"
+            )
+        elif ca.scenario == "recovery-valid-nonce-symbols":
+            ca.account = self.account_key
+            self.reply(
+                200, {"status": "valid"}, location="/account-id", nonce_value="-_"
+            )
+        elif ca.scenario == "recovery-bad-nonce-no-nonce":
+            self.reply(
+                400,
+                {"type": "urn:ietf:params:acme:error:badNonce"},
+                nonce_header=False,
+            )
+        elif ca.scenario == "recovery-no-location":
+            self.reply(200, {"status": "valid"})
+        elif ca.scenario == "recovery-register-contact":
+            ca.account = self.account_key
+            self.reply(200, {"status": "valid"}, location="/account-id")
+        elif ca.scenario == "recovery-pending-inplace" and ca.keys[key] == "next":
+            ca.pending.write_bytes(ca.changed_pending)
+            ca.account = self.account_key
+            self.reply(200, {"status": "valid"}, location="/account-id")
+        elif (ca.scenario == "recovery-current-bad-alg" and ca.keys[key] == "old") or (
+            ca.scenario in {"recovery-bad-alg", "recovery-bad-alg-ec"}
+            and ca.keys[key] == "next"
+        ):
+            self.reply(400, BAD_ALG)
+        elif ca.scenario == "recovery-next-rejected" and ca.keys[key] == "next":
+            self.reply(400, {"type": "urn:ietf:params:acme:error:unauthorized"})
+        elif key != ca.active_key:
+            self.reply(400, ACCOUNT_NOT_FOUND)
+        else:
+            ca.account = self.account_key
+            status = "deactivated" if ca.scenario == "recovery-deactivated" else "valid"
+            self.reply(
+                200,
+                {"status": status, "orders": ca.base + "/account-id/orders"},
+                location="/account-id",
+            )
+
+
+class RecoveryCA(MldsaCA):
+    def __init__(self, path, scenario, cert, key, names):
+        super().__init__(path, scenario, cert, key, names)
+        self.RequestHandlerClass = RecoveryHandler
+        self.keys = {}
+        self.active_key = None
+        self.requests = []
+        self.nonce_gets = []
+        self.nonce_errors = 0
+
+
+def recovery_fault_hook(path, account_dir, pending_inode, fault, port):
+    """Inject a fault scoped to the fixture's account directory or CA socket."""
+    source = path / "recovery-fault.c"
+    library = path / "recovery-fault.so"
+    source.write_text(
+        r"""
+/* Match the Linux nginx build's large-file libc declarations. */
+#define _FILE_OFFSET_BITS 64
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#if defined(__GLIBC__)
+#define OPENAT_SYMBOL "openat64"
+#define FSTATAT_SYMBOL "fstatat64"
+#else
+#define OPENAT_SYMBOL "openat"
+#define FSTATAT_SYMBOL "fstatat"
+#endif
+
+static inline void report_fault(const char *marker, size_t length)
+{
+    (void) write(STDERR_FILENO, marker, length);
+}
+
+/* FAIL_STAGE selects one syscall on the pending key stage file. */
+#define STAGE_FCHMOD 1
+#define STAGE_WRITE 2
+#define STAGE_FSYNC 3
+#define STAGE_CLOSE 4
+#define STAGE_UNLINKAT 5
+
+#if defined(FAIL_KEY_OPEN) || defined(FAIL_KEY_CREATE) \
+    || defined(SWAP_PENDING_OPEN) \
+    || defined(FAIL_KEY_STAT) || defined(MUTATE_KEY_STAT) \
+    || defined(FAIL_PUBLISH_COLLISION) \
+    || defined(FAIL_DISCARD) \
+    || (defined(FAIL_STAGE) && STAGE_FAULT == STAGE_UNLINKAT)
+static int account_directory(int fd)
+{
+    struct stat st;
+
+    return fstat(fd, &st) == 0 && st.st_ino == ACCOUNT_DIR_INODE;
+}
+#endif
+
+#if defined(FAIL_KEY_OPEN) || defined(FAIL_KEY_CREATE) \
+    || defined(SWAP_PENDING_OPEN)
+int openat(int fd, const char *name, int flags, ...)
+{
+    mode_t mode = 0;
+    int (*open_next)(int, const char *, int, ...);
+#ifdef DEFER_KEY_OPEN
+    const char *trigger = getenv("RECOVERY_STAT_TRIGGER");
+    int armed = trigger != NULL && access(trigger, F_OK) == 0;
+#else
+    int armed = 1;
+#endif
+
+#ifdef SWAP_PENDING_OPEN
+    if (armed && strcmp(name, "account.key.next") == 0
+        && account_directory(fd))
+    {
+        const char swapped[] = "fixture swapped pending account key before reopen\n";
+
+        if (renameat(fd, "changed.key", fd, name) != 0) {
+            _exit(85);
+        }
+        report_fault(swapped, sizeof(swapped) - 1);
+    }
+#else
+    const char marker[] = "fixture failed account key openat\n";
+#ifndef OPEN_FAULT_NAME
+#define OPEN_FAULT_NAME "account.key"
+#endif
+    if (armed && (flags & O_CREAT) == OPEN_FAULT_MODE
+        && strcmp(name, OPEN_FAULT_NAME) == 0
+        && account_directory(fd))
+    {
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+    }
+#endif
+    if ((flags & O_CREAT) != 0) {
+        va_list args;
+
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    open_next = dlsym(RTLD_NEXT, OPENAT_SYMBOL);
+    if (open_next == NULL) {
+        _exit(85);
+    }
+    return open_next(fd, name, flags, mode);
+}
+#elif defined(FAIL_KEY_STAT) || defined(MUTATE_KEY_STAT)
+int fstatat(int fd, const char *name, struct stat *st, int flags)
+{
+    int (*stat_next)(int, const char *, struct stat *, int);
+#ifndef MUTATE_KEY_STAT
+    const char marker[] = "fixture failed account key fstatat\n";
+#endif
+
+#ifdef DEFER_KEY_STAT
+    const char *trigger = getenv("RECOVERY_STAT_TRIGGER");
+    int armed = trigger != NULL && access(trigger, F_OK) == 0;
+#else
+    int armed = 1;
+#endif
+
+    if (armed && strcmp(name, STAT_FAULT_NAME) == 0 && account_directory(fd)) {
+#ifdef MUTATE_KEY_STAT
+        stat_next = dlsym(RTLD_NEXT, FSTATAT_SYMBOL);
+        if (stat_next == NULL) {
+            _exit(85);
+        }
+        if (stat_next(fd, name, st, flags) != 0) {
+            return -1;
+        }
+#if STAT_MUTATION == 1
+        st->st_mode = (st->st_mode & ~S_IFMT) | S_IFDIR;
+#elif STAT_MUTATION == 2
+        st->st_ino++;
+#elif STAT_MUTATION == 3
+        st->st_mode |= S_IRGRP;
+#elif STAT_MUTATION == 4
+        st->st_uid++;
+#endif
+        {
+            const char marker[] = "fixture mutated account key fstatat\n";
+            report_fault(marker, sizeof(marker) - 1);
+        }
+        return 0;
+#else
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+#endif
+    }
+    stat_next = dlsym(RTLD_NEXT, FSTATAT_SYMBOL);
+    if (stat_next == NULL) {
+        _exit(85);
+    }
+    return stat_next(fd, name, st, flags);
+}
+#elif defined(FAIL_NONCE_CONNECT)
+int connect(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    int (*connect_next)(int, const struct sockaddr *, socklen_t);
+    const struct sockaddr_in *ca = (const struct sockaddr_in *) addr;
+    const char *trigger = getenv("RECOVERY_CONNECT_TRIGGER");
+    const char marker[] = "fixture refused account nonce connect\n";
+
+    if (len == sizeof(*ca) && addr->sa_family == AF_INET
+        && ca->sin_addr.s_addr == htonl(INADDR_LOOPBACK)
+        && ca->sin_port == htons(FIXTURE_CA_PORT)
+        && trigger != NULL && access(trigger, F_OK) == 0)
+    {
+        report_fault(marker, sizeof(marker) - 1);
+        errno = ECONNREFUSED;
+        return -1;
+    }
+    connect_next = dlsym(RTLD_NEXT, "connect");
+    if (connect_next == NULL) {
+        _exit(85);
+    }
+    return connect_next(fd, addr, len);
+}
+#elif defined(FAIL_DISCARD)
+int unlinkat(int fd, const char *name, int flags)
+{
+    int (*unlink_next)(int, const char *, int);
+    const char marker[] = "fixture failed pending account key unlinkat\n";
+
+    if (flags == 0 && strcmp(name, "account.key.next") == 0
+        && account_directory(fd))
+    {
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+    }
+    unlink_next = dlsym(RTLD_NEXT, "unlinkat");
+    if (unlink_next == NULL) {
+        _exit(85);
+    }
+    return unlink_next(fd, name, flags);
+}
+#elif defined(FAIL_PENDING_FSTAT)
+int fstat(int fd, struct stat *st)
+{
+    char descriptor[64], path[PATH_MAX];
+    const char *target = getenv("RECOVERY_STAT_TRIGGER");
+    int (*stat_next)(int, struct stat *);
+    ssize_t length;
+
+    (void) snprintf(descriptor, sizeof(descriptor), "/proc/self/fd/%d", fd);
+    length = readlink(descriptor, path, sizeof(path) - 1);
+    if (length >= 0) {
+        path[length] = '\0';
+        if (target != NULL && strcmp(path, target) == 0) {
+            const char marker[] = "fixture failed pending account key fstat\n";
+
+            report_fault(marker, sizeof(marker) - 1);
+            errno = EIO;
+            return -1;
+        }
+    }
+#if defined(__GLIBC__)
+    stat_next = dlsym(RTLD_NEXT, "fstat64");
+#else
+    stat_next = dlsym(RTLD_NEXT, "fstat");
+#endif
+    if (stat_next == NULL) {
+        _exit(85);
+    }
+    return stat_next(fd, st);
+}
+#elif defined(FAIL_PUBLISH_COLLISION)
+int linkat(int oldfd, const char *oldname, int newfd, const char *newname,
+           int flags)
+{
+    int (*link_next)(int, const char *, int, const char *, int);
+    int planted;
+    const char existing[] = "existing pending file";
+
+    if (strcmp(oldname, "account.key.next.tmp") == 0
+        && strcmp(newname, "account.key.next") == 0
+        && account_directory(newfd))
+    {
+        planted = openat(newfd, newname, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (planted == -1
+            || write(planted, existing, sizeof(existing) - 1)
+               != sizeof(existing) - 1
+            || close(planted) != 0)
+        {
+            _exit(85);
+        }
+    }
+    link_next = dlsym(RTLD_NEXT, "linkat");
+    if (link_next == NULL) {
+        _exit(85);
+    }
+    return link_next(oldfd, oldname, newfd, newname, flags);
+}
+#elif defined(FAIL_PARENT_SYNC)
+int fsync(int fd)
+{
+    struct stat directory;
+    int (*sync_next)(int);
+#ifdef PARENT_SYNC_EINTR
+    static int interrupted, retried;
+    int synced;
+#endif
+
+    if (fstat(fd, &directory) == 0 && directory.st_ino == PARENT_DIR_INODE) {
+#ifdef PARENT_SYNC_EINTR
+        if (!interrupted) {
+            const char marker[] = "fixture interrupted account key parent fsync\n";
+
+            interrupted = 1;
+            report_fault(marker, sizeof(marker) - 1);
+            errno = EINTR;
+            return -1;
+        }
+        if (!retried) {
+            /* Only the next fsync of this directory proves the retry. */
+            const char marker[] =
+                "fixture flushed account key parent after interrupt\n";
+
+            retried = 1;
+            sync_next = dlsym(RTLD_NEXT, "fsync");
+            if (sync_next == NULL) {
+                _exit(85);
+            }
+            synced = sync_next(fd);
+            if (synced == 0) {
+                report_fault(marker, sizeof(marker) - 1);
+            }
+            return synced;
+        }
+#else
+        const char marker[] = "fixture failed account key parent fsync\n";
+
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+#endif
+    }
+    sync_next = dlsym(RTLD_NEXT, "fsync");
+    if (sync_next == NULL) {
+        _exit(85);
+    }
+    return sync_next(fd);
+}
+#elif defined(FAIL_PENDING_SYNC)
+int fsync(int fd)
+{
+    struct stat directory, pending;
+    int (*sync_next)(int);
+
+    if (fstat(fd, &directory) == 0 && directory.st_ino == ACCOUNT_DIR_INODE
+        && fstatat(fd, "account.key.next", &pending, AT_SYMLINK_NOFOLLOW) == 0)
+    {
+        const char marker[] = "fixture failed pending account key directory fsync\n";
+
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+    }
+    sync_next = dlsym(RTLD_NEXT, "fsync");
+    if (sync_next == NULL) {
+        _exit(85);
+    }
+    return sync_next(fd);
+}
+#elif defined(FAIL_RENAME)
+int renameat(int from, const char *name, int to, const char *dest)
+{
+    struct stat key;
+    int (*rename_next)(int, const char *, int, const char *);
+
+    if (from == to && strcmp(name, "account.key.next") == 0
+        && strcmp(dest, "account.key") == 0
+        && fstatat(from, name, &key, AT_SYMLINK_NOFOLLOW) == 0
+        && key.st_ino == PENDING_INODE)
+    {
+        errno = EIO;
+        return -1;
+    }
+    rename_next = dlsym(RTLD_NEXT, "renameat");
+    if (rename_next == NULL) {
+        _exit(85);
+    }
+    return rename_next(from, name, to, dest);
+}
+#elif defined(FAIL_STAGE)
+static void *next_symbol(const char *name)
+{
+    void *symbol = dlsym(RTLD_NEXT, name);
+
+    if (symbol == NULL) {
+        _exit(85);
+    }
+    return symbol;
+}
+
+#if STAGE_FAULT == STAGE_UNLINKAT
+int unlinkat(int fd, const char *name, int flags)
+{
+    int (*unlink_next)(int, const char *, int) = next_symbol("unlinkat");
+
+    if (flags == 0 && strcmp(name, "account.key.next.tmp") == 0
+        && account_directory(fd))
+    {
+        const char marker[] = "fixture failed pending key stage unlinkat\n";
+
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+    }
+    return unlink_next(fd, name, flags);
+}
+#else
+/* RECOVERY_STAT_TRIGGER names the stage path; match its open descriptor. */
+static int stage_fd(int fd)
+{
+    char descriptor[64], path[PATH_MAX];
+    const char *target = getenv("RECOVERY_STAT_TRIGGER");
+    ssize_t length;
+
+    if (target == NULL) {
+        return 0;
+    }
+    (void) snprintf(descriptor, sizeof(descriptor), "/proc/self/fd/%d", fd);
+    length = readlink(descriptor, path, sizeof(path) - 1);
+    if (length < 0) {
+        return 0;
+    }
+    path[length] = '\0';
+    return strcmp(path, target) == 0;
+}
+
+#if STAGE_FAULT == STAGE_FCHMOD
+int fchmod(int fd, mode_t mode)
+{
+    int (*chmod_next)(int, mode_t) = next_symbol("fchmod");
+
+    if (stage_fd(fd)) {
+        const char marker[] = "fixture failed pending key stage fchmod\n";
+
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+    }
+    return chmod_next(fd, mode);
+}
+#elif STAGE_FAULT == STAGE_WRITE
+ssize_t write(int fd, const void *data, size_t size)
+{
+    static int interrupted;
+    ssize_t (*write_next)(int, const void *, size_t) = next_symbol("write");
+
+    if (stage_fd(fd)) {
+        if (!interrupted) {
+            const char marker[] = "fixture interrupted pending key stage write\n";
+
+            interrupted = 1;
+            (void) write_next(STDERR_FILENO, marker, sizeof(marker) - 1);
+            errno = EINTR;
+            return -1;
+        }
+        {
+            const char marker[] = "fixture failed pending key stage write\n";
+
+            (void) write_next(STDERR_FILENO, marker, sizeof(marker) - 1);
+        }
+        errno = EIO;
+        return -1;
+    }
+    return write_next(fd, data, size);
+}
+#elif STAGE_FAULT == STAGE_FSYNC
+int fsync(int fd)
+{
+    int (*sync_next)(int) = next_symbol("fsync");
+
+    if (stage_fd(fd)) {
+        const char marker[] = "fixture failed pending key stage fsync\n";
+
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+    }
+    return sync_next(fd);
+}
+#elif STAGE_FAULT == STAGE_CLOSE
+int close(int fd)
+{
+    int (*close_next)(int) = next_symbol("close");
+    int stage = stage_fd(fd);
+    int result = close_next(fd);
+
+    /* The descriptor is released; only the reported result fails. */
+    if (stage) {
+        const char marker[] = "fixture failed pending key stage close\n";
+
+        report_fault(marker, sizeof(marker) - 1);
+        errno = EIO;
+        return -1;
+    }
+    return result;
+}
+#else
+#error "unknown STAGE_FAULT"
+#endif
+#endif
+#else
+int fsync(int fd)
+{
+#if SYNC_FAULT == EINTR
+    static int interrupted;
+    static int completed;
+#endif
+    struct stat directory;
+    struct stat key, pending;
+    int (*sync_next)(int);
+    int target, result;
+
+    target = fstat(fd, &directory) == 0
+        && directory.st_ino == ACCOUNT_DIR_INODE
+        && fstatat(fd, "account.key", &key, AT_SYMLINK_NOFOLLOW) == 0
+        && key.st_ino == PENDING_INODE
+        && fstatat(fd, "account.key.next", &pending, AT_SYMLINK_NOFOLLOW) == -1
+        && errno == ENOENT;
+    if (target)
+    {
+#if SYNC_FAULT == EINTR
+        if (!interrupted) {
+            const char marker[] = "fixture interrupted directory fsync\n";
+
+            interrupted = 1;
+            report_fault(marker, sizeof(marker) - 1);
+            errno = EINTR;
+            return -1;
+        }
+#elif SYNC_FAULT == EIO
+        errno = EIO;
+        return -1;
+#else
+        _exit(84);
+#endif
+    }
+    sync_next = dlsym(RTLD_NEXT, "fsync");
+    if (sync_next == NULL) {
+        _exit(85);
+    }
+    result = sync_next(fd);
+#if SYNC_FAULT == EINTR
+    if (target && interrupted && !completed && result == 0) {
+        const char marker[] = "fixture completed directory fsync retry\n";
+
+        completed = 1;
+        report_fault(marker, sizeof(marker) - 1);
+    }
+#endif
+    return result;
+}
+#endif
+
+""".replace("PENDING_INODE", f"UINTMAX_C({pending_inode})")
+        .replace("PARENT_DIR_INODE", f"UINTMAX_C({account_dir.parent.stat().st_ino})")
+        .replace("ACCOUNT_DIR_INODE", f"UINTMAX_C({account_dir.stat().st_ino})")
+        .replace("FIXTURE_CA_PORT", str(port)),
+        encoding="ascii",
+    )
+    subprocess.run(
+        [
+            "cc",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            *fault,
+            "-fPIC",
+            "-shared",
+            source,
+            "-o",
+            library,
+            "-ldl",
+        ],
+        check=True,
+        timeout=10,
+    )
+    return {
+        **os.environ,
+        "LD_PRELOAD": str(library),
+        "RECOVERY_CONNECT_TRIGGER": str(path / "fail-next-ca-connect"),
+        "RECOVERY_STAT_TRIGGER": str(path / "fail-pending-recheck"),
+    }
+
+
+def run_recovery_case(nginx, root, cert, tls_key, scenario):
+    label = scenario
+    filtered = scenario.endswith("-filtered")
+    if filtered:
+        scenario = scenario.removesuffix("-filtered")
+    path = root / label
+    path.mkdir()
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    log = path / "error.log"
+    log.touch()
+    quiet = scenario == "recovery-old-quiet"
+    contact = scenario == "recovery-register-contact"
+    with ExitStack() as cleanup:
+        ca = cleanup.enter_context(
+            running_ca(path, scenario, cert, tls_key, (NAME,), factory=RecoveryCA)
+        )
+        key = plant_account_key(
+            path,
+            ca,
+            "ML-DSA-65"
+            if scenario == "recovery-current-bad-alg"
+            else "ES256"
+            if quiet
+            else "ES384",
+        )
+        pending = plant_account_key(
+            path,
+            ca,
+            "ES384"
+            if scenario
+            in {
+                "recovery-bad-alg-ec",
+                "recovery-current-bad-alg",
+                "recovery-pending-private-mismatch",
+            }
+            else "ML-DSA-65",
+            "account.key.next",
+        )
+        pending_inode = pending.stat().st_ino
+        old, new = key.read_bytes(), pending.read_bytes()
+        old_spki, next_spki = public_spki(key), public_spki(pending)
+        ca.keys = {old_spki: "old", next_spki: "next"}
+        ca.pending = pending
+        ca.current_key = key
+        if scenario in {
+            "recovery-current-inplace",
+            "recovery-current-inplace-promote",
+        }:
+            changed = plant_account_key(path, ca, "ES384", "changed-current.key")
+            ca.changed_current = changed.read_bytes()
+            changed.unlink()
+        elif scenario == "recovery-current-private-mismatch":
+            ca.changed_current = mismatched_ec_private(old)
+            candidate = key.with_name("mismatched.key")
+            candidate.write_bytes(ca.changed_current)
+            assert public_spki(candidate) == old_spki
+            candidate.unlink()
+        if scenario in {
+            "recovery-pending-inplace",
+            "recovery-pending-inplace-discard",
+        }:
+            changed = plant_account_key(path, ca, "ML-DSA-65", "changed.key")
+            ca.changed_pending = changed.read_bytes()
+            changed.unlink()
+        elif scenario == "recovery-pending-private-mismatch":
+            ca.changed_pending = mismatched_ec_private(new)
+            candidate = key.with_name("mismatched.key")
+            candidate.write_bytes(ca.changed_pending)
+            assert public_spki(candidate) == next_spki
+            candidate.unlink()
+        elif scenario == "recovery-pending-swap":
+            changed = pending.with_name("changed.key")
+            changed.write_bytes(new)
+            changed.chmod(0o600)
+            replacement_inode = changed.stat().st_ino
+            assert replacement_inode != pending_inode
+            assert changed.read_bytes() == new
+        elif scenario == "recovery-pending-corrupt":
+            ca.changed_pending = b"bad"
+        elif scenario == "recovery-pending-fifo":
+            os.mkfifo(pending.with_name("changed.key"), 0o600)
+        faults = {
+            "recovery-rename-error": ("-DFAIL_RENAME",),
+            "recovery-discard-error": ("-DFAIL_DISCARD",),
+            "recovery-rename-crash": ("-DSYNC_FAULT=0",),
+            "recovery-sync-interrupted": ("-DSYNC_FAULT=EINTR",),
+            "recovery-sync-error": ("-DSYNC_FAULT=EIO",),
+            "recovery-key-open-error": ("-DFAIL_KEY_OPEN", "-DOPEN_FAULT_MODE=0"),
+            "recovery-pending-reopen-error": (
+                "-DFAIL_KEY_OPEN",
+                "-DDEFER_KEY_OPEN",
+                '-DOPEN_FAULT_NAME="account.key.next"',
+                "-DOPEN_FAULT_MODE=0",
+            ),
+            "recovery-pending-swap": ("-DSWAP_PENDING_OPEN", "-DDEFER_KEY_OPEN"),
+            "recovery-pending-fifo": ("-DSWAP_PENDING_OPEN", "-DDEFER_KEY_OPEN"),
+            "recovery-key-create-error": (
+                "-DFAIL_KEY_CREATE",
+                "-DOPEN_FAULT_MODE=O_CREAT",
+            ),
+            "recovery-key-recheck-error": (
+                "-DFAIL_KEY_STAT",
+                '-DSTAT_FAULT_NAME="account.key"',
+            ),
+            **{
+                scenario: (
+                    "-DMUTATE_KEY_STAT",
+                    "-DDEFER_KEY_STAT",
+                    '-DSTAT_FAULT_NAME="account.key"',
+                    f"-DSTAT_MUTATION={index}",
+                )
+                for index, scenario in enumerate(
+                    (
+                        "recovery-recheck-nonregular",
+                        "recovery-recheck-inode",
+                        "recovery-recheck-mode",
+                        "recovery-recheck-owner",
+                    ),
+                    1,
+                )
+            },
+            "recovery-pending-stat-error": (
+                "-DFAIL_KEY_STAT",
+                '-DSTAT_FAULT_NAME="account.key.next"',
+            ),
+            "recovery-migration-stat-error": (
+                "-DFAIL_KEY_STAT",
+                '-DSTAT_FAULT_NAME="account.key.next"',
+            ),
+            "recovery-pending-recheck-error": (
+                "-DFAIL_KEY_STAT",
+                "-DDEFER_KEY_STAT",
+                '-DSTAT_FAULT_NAME="account.key.next"',
+            ),
+            **dict.fromkeys(RECOVERY_NONCE_ERRORS, ("-DFAIL_NONCE_CONNECT",)),
+        }
+        if scenario in {
+            "recovery-next",
+            "recovery-pending-private-mismatch",
+            "recovery-rename-error",
+            "recovery-rename-crash",
+            "recovery-sync-interrupted",
+            "recovery-sync-error",
+            "recovery-switch-nonce-error",
+            "recovery-switch-nonce-http-error",
+            "recovery-pending-inplace",
+            "recovery-current-inplace-promote",
+            "recovery-pending-corrupt",
+            "recovery-pending-reopen-error",
+            "recovery-pending-swap",
+            "recovery-pending-fifo",
+            "recovery-switch-after-bad-nonce",
+            "recovery-switch-after-bad-nonce-twice",
+        }:
+            ca.active_key = next_spki
+        elif scenario not in {
+            "recovery-unknown",
+            "recovery-bad-alg",
+            "recovery-bad-alg-ec",
+            "recovery-next-rejected",
+        }:
+            ca.active_key = old_spki
+
+        legacy = path / "store" / "account.key"
+        orphaned = scenario in {
+            "recovery-next-only",
+            "recovery-pending-stat-error",
+            "recovery-migration-stat-error",
+        }
+        if orphaned:
+            # A flat key must not hide an orphaned per-CA pending key.
+            key.rename(legacy)
+            if scenario == "recovery-migration-stat-error":
+                pending.unlink()
+        elif scenario == "recovery-readable":
+            pending.chmod(0o644)
+        elif scenario == "recovery-symlink":
+            target = pending.with_suffix(".source")
+            pending.rename(target)
+            pending.symlink_to(target.name)
+        elif scenario == "recovery-accounts-dir-mode":
+            key.parent.parent.chmod(0o770)
+        elif scenario == "recovery-per-ca-dir-mode":
+            key.parent.chmod(0o770)
+        elif scenario == "recovery-empty-key":
+            key.write_bytes(b"")
+            old = b""
+        elif scenario == "recovery-key-create-error":
+            key.unlink()
+            pending.unlink()
+        elif (
+            scenario
+            in {
+                "recovery-register-nonce-error",
+                "recovery-register-nonce-http-error",
+            }
+            or contact
+        ):
+            pending.unlink()
+
+        config = path / "nginx.conf"
+        log_level = "emerg" if filtered else ("error" if quiet else "debug")
+        contact_directive = "autocert_contact fixture@example.test;" if contact else ""
+        config.write_text(
+            f"""
+daemon off;
+master_process off;
+env RECOVERY_CONNECT_TRIGGER;
+env RECOVERY_STAT_TRIGGER;
+env AUTOCERT_TEST_BOOTSTRAP_COMPLETED;
+pid {path}/nginx.pid;
+error_log {log} {log_level};
+events {{ worker_connections 64; }}
+http {{
+    autocert_ca {ca.base}/directory;
+    autocert_ca_trusted_certificate {cert};
+    autocert_ca_issuance_certificate {cert};
+    autocert_store_path {path}/store;
+    {contact_directive}
+    autocert_profile {CLASSIC};
+    server {{ listen unix:{path}/nginx.sock ssl; listen unix:{path}/http.sock;
+        server_name {NAME}; autocert on;
+    }}
+}}
+""",
+            encoding="ascii",
+        )
+        args = [nginx, "-p", str(path), "-c", str(config), "-e", str(log)]
+        crash = scenario == "recovery-rename-crash"
+        fault = faults.get(scenario)
+        env = (
+            recovery_fault_hook(path, key.parent, pending_inode, fault, ca.server_port)
+            if fault is not None
+            else None
+        )
+        if filtered:
+            env = {**(env if env is not None else os.environ)}
+            env["AUTOCERT_TEST_BOOTSTRAP_COMPLETED"] = "1"
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, env=env)
+        cleanup.callback(stop_nginx, proc)
+
+        if filtered:
+            posts = {
+                "recovery-key-recheck-error": 1,
+                "recovery-rename-error": 2,
+                "recovery-sync-error": 2,
+                "recovery-unknown": 2,
+            }.get(scenario, 0)
+            wait_for(
+                lambda: (
+                    (path / "nginx.pid").exists() and len(ca.account_posts) >= posts
+                ),
+                proc,
+                ca,
+                log,
+                "filtered recovery reached its probe",
+            )
+            wait_for(
+                lambda: "autocert: test bootstrap pass completed" in log.read_text(),
+                proc,
+                ca,
+                log,
+                "filtered recovery completed its failure path",
+            )
+            if scenario == "recovery-sync-error":
+                deadline = time.monotonic() + 31.5
+                while time.monotonic() < deadline:
+                    assert proc.poll() is None, "nginx exited before retry deadline"
+                    assert len(ca.account_posts) == posts, (
+                        "failed directory sync retried account bootstrap"
+                    )
+                    assert not ca.failures, ca.failures
+                    time.sleep(0.1)
+            stop_nginx(proc)
+            assert len(ca.account_posts) == posts, ca.account_posts
+            assert not ca.orders, "filtered failure issued an order"
+            if orphaned:
+                assert not key.exists() and legacy.read_bytes() == old
+            else:
+                assert key.read_bytes() == (
+                    new if scenario == "recovery-sync-error" else old
+                )
+            assert pending.exists() == (
+                scenario not in {"recovery-sync-error", "recovery-migration-stat-error"}
+            )
+            filtered_error = {
+                "recovery-key-open-error": "open account key",
+                "recovery-symlink": "open pending account key",
+                "recovery-next-only": "pending account key has no account.key",
+                "recovery-key-recheck-error": (
+                    "account key files changed during recovery"
+                ),
+                "recovery-rename-error": "promote pending account key failed",
+                "recovery-sync-error": (
+                    "fsync account key directory after recovery failed"
+                ),
+                "recovery-unknown": "neither account key exists at the CA",
+                "recovery-migration-stat-error": "stat pending account key failed",
+            }[scenario]
+            assert filtered_error not in log.read_text(), (
+                "error passed the configured emerg log filter"
+            )
+            assert not ca.failures, ca.failures
+            print(f"PASS {label}: {posts} account POST(s), key state verified")
+            return
+
+        if crash:
+            assert proc.wait(timeout=14) == 84, (
+                "post-rename fsync fault was not reached"
+            )
+            assert not pending.exists() and key.read_bytes() == new
+            assert not ca.orders, "orders started before the directory sync"
+            assert "ACME account registered" not in log.read_text()
+            for sock in ("nginx.sock", "http.sock"):
+                (path / sock).unlink(missing_ok=True)
+            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL)
+            cleanup.callback(stop_nginx, proc)
+
+        expected = {
+            "recovery-next-only": "pending account key has no account.key",
+            "recovery-readable": "has group/other permissions",
+            "recovery-symlink": "open pending account key",
+            "recovery-unknown": "neither account key exists at the CA",
+            "recovery-transient": "account key recovery failed, status 503",
+            "recovery-peer-closed": "account key recovery failed, status 0",
+            "recovery-empty-response": "account key recovery failed, status 200",
+            "recovery-nonobject-response": "account key recovery failed, status 200",
+            "recovery-malformed-response": "account key recovery failed, status 200",
+            "recovery-status-same-length-name": None,
+            "recovery-status-nonstring": "account key recovery failed, status 200",
+            "recovery-status-duplicate": "account key recovery failed, status 200",
+            "recovery-status-wrong-value": "account key recovery failed, status 200",
+            "recovery-no-location": "account key recovery failed, status 200",
+            "recovery-location-same-length-name": (
+                "account key recovery failed, status 200"
+            ),
+            "recovery-location-duplicate": "account key recovery failed, status 200",
+            "recovery-location-other-origin": "account key recovery failed, status 200",
+            "recovery-location-unsafe": "account key recovery failed, status 200",
+            "recovery-no-nonce": "account key recovery failed, status 200",
+            "recovery-empty-nonce": "account key recovery failed, status 200",
+            "recovery-invalid-nonce": "account key recovery failed, status 200",
+            "recovery-short-nonce": "account key recovery failed, status 200",
+            "recovery-bad-nonce-no-nonce": "account key recovery failed, status 400",
+            "recovery-bad-nonce-empty": "account key recovery failed, status 400",
+            "recovery-bad-nonce-invalid": "account key recovery failed, status 400",
+            "recovery-deactivated": "account key recovery failed, status 200",
+            "recovery-bad-alg": "account key recovery failed, status 400",
+            "recovery-current-bad-alg": "account key recovery failed, status 400",
+            "recovery-bad-alg-ec": "account key recovery failed, status 400",
+            "recovery-next-rejected": "account key recovery failed, status 400",
+            "recovery-bad-nonce-twice": "account key recovery failed, status 400",
+            "recovery-switch-after-bad-nonce-twice": (
+                "account key recovery failed, status 400"
+            ),
+            "recovery-accounts-dir-mode": (
+                "accounts directory is writable by group/other"
+            ),
+            "recovery-per-ca-dir-mode": (
+                "per-CA account directory is writable by group/other"
+            ),
+            "recovery-empty-key": f'account key "{key}" bad size',
+            "recovery-key-open-error": f'open account key "{key}" failed',
+            "recovery-key-create-error": f'create account key "{key}" failed',
+            "recovery-key-recheck-error": "account key files changed during recovery",
+            "recovery-recheck-nonregular": "account key files changed during recovery",
+            "recovery-recheck-inode": "account key files changed during recovery",
+            "recovery-recheck-mode": "account key files changed during recovery",
+            "recovery-recheck-owner": "account key files changed during recovery",
+            "recovery-pending-recheck-error": (
+                "account key files changed during recovery"
+            ),
+            "recovery-pending-stat-error": (
+                "stat pending account key failed; refusing migration"
+            ),
+            "recovery-migration-stat-error": (
+                "stat pending account key failed; refusing migration"
+            ),
+            "recovery-pending-inplace": "account key files changed during recovery",
+            "recovery-pending-inplace-discard": (
+                "account key files changed during recovery"
+            ),
+            "recovery-current-inplace": "account key files changed during recovery",
+            "recovery-current-inplace-promote": (
+                "account key files changed during recovery"
+            ),
+            "recovery-current-private-mismatch": (
+                "account key files changed during recovery"
+            ),
+            "recovery-pending-private-mismatch": (
+                "account key files changed during recovery"
+            ),
+            "recovery-pending-corrupt": "account key files changed during recovery",
+            "recovery-pending-reopen-error": (
+                "account key files changed during recovery"
+            ),
+            "recovery-pending-swap": "account key files changed during recovery",
+            "recovery-pending-fifo": "account key files changed during recovery",
+            "recovery-rename-error": "promote pending account key failed",
+            "recovery-discard-error": "discard pending account key failed",
+            "recovery-sync-error": "fsync account key directory after recovery failed",
+        }.get(scenario)
+        fault_marker = {
+            "recovery-key-open-error": "fixture failed account key openat",
+            "recovery-key-create-error": "fixture failed account key openat",
+            "recovery-key-recheck-error": "fixture failed account key fstatat",
+            **dict.fromkeys(
+                (
+                    "recovery-recheck-nonregular",
+                    "recovery-recheck-inode",
+                    "recovery-recheck-mode",
+                    "recovery-recheck-owner",
+                ),
+                "fixture mutated account key fstatat",
+            ),
+            "recovery-pending-recheck-error": "fixture failed account key fstatat",
+            "recovery-pending-stat-error": "fixture failed account key fstatat",
+            "recovery-migration-stat-error": "fixture failed account key fstatat",
+            "recovery-pending-reopen-error": "fixture failed account key openat",
+            "recovery-pending-swap": (
+                "fixture swapped pending account key before reopen"
+            ),
+            "recovery-pending-fifo": (
+                "fixture swapped pending account key before reopen"
+            ),
+            "recovery-discard-error": "fixture failed pending account key unlinkat",
+        }.get(scenario)
+        if scenario in RECOVERY_NONCE_ERRORS:
+            expected = 'autocert: connect to "127.0.0.1" failed'
+            fault_marker = "fixture refused account nonce connect"
+        elif scenario in RECOVERY_NONCE_HTTP_ERRORS:
+            expected = (
+                "account key recovery failed, status 503"
+                if scenario == "recovery-retry-nonce-http-error"
+                else "no Replay-Nonce on newAccount retry"
+            )
+        if expected is not None:
+
+            def reported_failure():
+                messages = log.read_text()
+                if scenario in RECOVERY_NONCE_ERRORS | RECOVERY_NONCE_HTTP_ERRORS:
+                    limit = 2 if scenario == "recovery-retry-nonce-http-error" else 1
+                    assert len(ca.account_posts) <= limit, (
+                        "nonce failure allowed another account POST",
+                        ca.requests,
+                    )
+                if scenario == "recovery-key-create-error":
+                    assert not key.exists(), (
+                        "account key was created after a create failure"
+                    )
+                assert "ACME account registered" not in messages, (
+                    f"{scenario} registered before reporting the expected failure"
+                )
+                return expected in messages
+
+            wait_for(reported_failure, proc, ca, log, expected)
+            if scenario in faults and scenario not in {
+                "recovery-migration-stat-error",
+                "recovery-pending-stat-error",
+            }:
+                terminal_error = (
+                    "could not start ACME account registration for"
+                    if scenario
+                    in {
+                        "recovery-key-open-error",
+                        "recovery-key-create-error",
+                        "recovery-pending-stat-error",
+                    }
+                    else "ACME account registration failed for"
+                )
+                wait_for(
+                    lambda: terminal_error in log.read_text(),
+                    proc,
+                    ca,
+                    log,
+                    terminal_error,
+                )
+            retrying = "retrying bootstrap for the dead CA(s)"
+            if scenario == "recovery-rename-error":
+                wait_for(lambda: retrying in log.read_text(), proc, ca, log, retrying)
+            elif scenario in {"recovery-bad-alg", "recovery-current-bad-alg"}:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    assert proc.poll() is None, "nginx exited before retry observation"
+                    assert retrying not in log.read_text(), "rejected key type retried"
+                    time.sleep(0.1)
+                stop_nginx(proc)
+            elif scenario == "recovery-bad-alg-ec":
+                wait_for(lambda: retrying in log.read_text(), proc, ca, log, retrying)
+                stop_nginx(proc)
+            elif scenario == "recovery-sync-error":
+                stop_nginx(proc)
+                assert retrying not in log.read_text(), "failed directory sync retried"
+            if fault_marker is not None:
+                stop_nginx(proc)
+                assert log.read_text().splitlines().count(fault_marker) == 1, (
+                    f"expected one fault marker {fault_marker!r} in {scenario}"
+                )
+            assert "ACME account registered" not in log.read_text()
+            assert not ca.orders
+        else:
+
+            def issued():
+                if scenario == "recovery-sync-interrupted":
+                    assert "fsync account key directory after recovery failed" not in (
+                        log.read_text()
+                    ), "interrupted directory fsync did not retry"
+                certificate_ready = (path / "store" / NAME / "fullchain.pem").is_file()
+                if certificate_ready and scenario == "recovery-sync-interrupted":
+                    assert (
+                        log.read_text()
+                        .splitlines()
+                        .count("fixture completed directory fsync retry")
+                        == 1
+                    ), "issuance preceded a successful directory fsync retry"
+                return certificate_ready
+
+            wait_for(issued, proc, ca, log, "issue with recovered key")
+            assert ca.account[2] == ca.active_key
+            assert len(ca.orders) == 1
+
+        if scenario == "recovery-sync-interrupted":
+            marker = "fixture interrupted directory fsync"
+            assert log.read_text().splitlines().count(marker) == 1, (
+                "expected exactly one interrupted directory fsync"
+            )
+            marker = "fixture completed directory fsync retry"
+            assert log.read_text().splitlines().count(marker) == 1, (
+                "expected exactly one successful directory fsync retry"
+            )
+
+        probes = {
+            "recovery-old": ["old"],
+            "recovery-old-quiet": ["old"],
+            "recovery-next": ["old", "next"],
+            "recovery-unknown": ["old", "next"],
+            "recovery-transient": ["old"],
+            "recovery-peer-closed": ["old"],
+            "recovery-empty-response": ["old"],
+            "recovery-nonobject-response": ["old"],
+            "recovery-malformed-response": ["old"],
+            "recovery-status-same-length-name": ["old"],
+            "recovery-status-nonstring": ["old"],
+            "recovery-status-duplicate": ["old"],
+            "recovery-status-wrong-value": ["old"],
+            "recovery-no-location": ["old"],
+            "recovery-location-same-length-name": ["old"],
+            "recovery-location-duplicate": ["old"],
+            "recovery-location-other-origin": ["old"],
+            "recovery-location-unsafe": ["old"],
+            "recovery-no-nonce": ["old"],
+            "recovery-empty-nonce": ["old"],
+            "recovery-invalid-nonce": ["old"],
+            "recovery-short-nonce": ["old"],
+            "recovery-valid-nonce-symbols": ["old"],
+            "recovery-bad-nonce-no-nonce": ["old"],
+            "recovery-bad-nonce-empty": ["old"],
+            "recovery-bad-nonce-invalid": ["old"],
+            "recovery-deactivated": ["old"],
+            "recovery-bad-alg": ["old", "next"],
+            "recovery-current-bad-alg": ["old"],
+            "recovery-bad-alg-ec": ["old", "next"],
+            "recovery-next-rejected": ["old", "next"],
+            "recovery-bad-nonce": ["old", "old"],
+            "recovery-bad-nonce-twice": ["old", "old"],
+            "recovery-switch-after-bad-nonce": ["old", "old", "next", "next"],
+            "recovery-switch-after-bad-nonce-twice": ["old", "old", "next", "next"],
+            "recovery-switch-nonce-error": ["old"],
+            "recovery-retry-nonce-error": ["old"],
+            "recovery-register-nonce-error": ["old"],
+            "recovery-switch-nonce-http-error": ["old"],
+            "recovery-retry-nonce-http-error": ["old", "old"],
+            "recovery-register-nonce-http-error": ["old"],
+            "recovery-key-recheck-error": ["old"],
+            "recovery-recheck-nonregular": ["old"],
+            "recovery-recheck-inode": ["old"],
+            "recovery-recheck-mode": ["old"],
+            "recovery-recheck-owner": ["old"],
+            "recovery-pending-recheck-error": ["old"],
+            "recovery-pending-inplace": ["old", "next"],
+            "recovery-pending-inplace-discard": ["old"],
+            "recovery-current-inplace": ["old"],
+            "recovery-current-inplace-promote": ["old", "next"],
+            "recovery-current-private-mismatch": ["old"],
+            "recovery-pending-private-mismatch": ["old", "next"],
+            "recovery-pending-corrupt": ["old", "next"],
+            "recovery-pending-reopen-error": ["old", "next"],
+            "recovery-pending-swap": ["old", "next"],
+            "recovery-pending-fifo": ["old", "next"],
+            "recovery-rename-error": ["old", "next"],
+            "recovery-discard-error": ["old"],
+            "recovery-register-contact": ["old"],
+            "recovery-rename-crash": ["old", "next", "next"],
+            "recovery-sync-interrupted": ["old", "next"],
+            "recovery-sync-error": ["old", "next"],
+        }.get(scenario, [])
+        assert [name for name, _, _ in ca.account_posts] == probes, ca.account_posts
+        if scenario == "recovery-next":
+            # The reachable switch path must fetch a nonce before probing next.
+            assert ca.requests[:4] == [
+                ("GET", "nonce"),
+                ("POST", "old"),
+                ("GET", "nonce"),
+                ("POST", "next"),
+            ], ca.requests
+            assert ca.account_posts[1][2] == ca.nonce_gets[1]
+        elif scenario in RECOVERY_NONCE_HTTP_ERRORS:
+            if scenario == "recovery-retry-nonce-http-error":
+                assert ca.nonce_errors == 0
+                assert ca.requests == [
+                    ("GET", "nonce"),
+                    ("POST", "old"),
+                    ("POST", "old"),
+                ], ca.requests
+                assert ca.account_posts[1][2] == ca.bad_nonce_response
+            else:
+                assert ca.nonce_errors == 1
+                assert len(ca.nonce_gets) == 1
+                assert ca.requests == [
+                    ("GET", "nonce"),
+                    ("POST", "old"),
+                    ("GET", "nonce"),
+                ], ca.requests
+        elif scenario == "recovery-bad-nonce":
+            # A response nonce is reused directly; no newNonce GET intervenes.
+            assert ca.requests[:3] == [
+                ("GET", "nonce"),
+                ("POST", "old"),
+                ("POST", "old"),
+            ], ca.requests
+        elif scenario in {
+            "recovery-switch-after-bad-nonce",
+            "recovery-switch-after-bad-nonce-twice",
+        }:
+            assert ca.requests == [
+                ("GET", "nonce"),
+                ("POST", "old"),
+                ("POST", "old"),
+                ("GET", "nonce"),
+                ("POST", "next"),
+                ("POST", "next"),
+            ], ca.requests
+            assert ca.account_posts[1][2] == ca.bad_nonce_response
+            assert ca.account_posts[2][2] == ca.nonce_gets[1]
+            assert ca.account_posts[3][2] == ca.pending_bad_nonce_response
+        if scenario.startswith("recovery-bad-nonce") and scenario not in {
+            "recovery-bad-nonce-no-nonce",
+            "recovery-bad-nonce-empty",
+            "recovery-bad-nonce-invalid",
+        }:
+            assert ca.account_posts[1][2] == ca.bad_nonce_response
+        if crash:
+            restart_data = json.loads(ca.account_posts[-1][1])
+            assert restart_data == {"termsOfServiceAgreed": True}
+            assert restart_data["termsOfServiceAgreed"] is True
+        if orphaned:
+            assert not key.exists() and legacy.read_bytes() == old
+        elif scenario == "recovery-key-create-error":
+            assert not key.exists() and not legacy.exists()
+        else:
+            renamed = ca.active_key == next_spki and (
+                expected is None or scenario == "recovery-sync-error"
+            )
+            assert key.read_bytes() == (
+                ca.changed_current
+                if scenario
+                in {"recovery-current-inplace", "recovery-current-inplace-promote"}
+                or scenario == "recovery-current-private-mismatch"
+                else new
+                if renamed
+                else old
+            )
+            assert stat.S_IMODE(key.stat().st_mode) == 0o600
+        if expected is None or scenario in {
+            "recovery-sync-error",
+            "recovery-key-create-error",
+            "recovery-register-nonce-error",
+            "recovery-register-nonce-http-error",
+            "recovery-migration-stat-error",
+        }:
+            assert not pending.exists() and not pending.is_symlink()
+        elif scenario == "recovery-pending-fifo":
+            assert stat.S_ISFIFO(pending.stat().st_mode)
+            assert stat.S_IMODE(pending.stat().st_mode) == 0o600
+        else:
+            if scenario == "recovery-pending-swap":
+                assert pending.stat().st_ino == replacement_inode
+            assert pending.read_bytes() == (
+                ca.changed_pending
+                if scenario
+                in {
+                    "recovery-pending-inplace",
+                    "recovery-pending-inplace-discard",
+                    "recovery-pending-corrupt",
+                    "recovery-pending-private-mismatch",
+                }
+                else new
+            )
+            if scenario == "recovery-symlink":
+                assert pending.is_symlink()
+            else:
+                assert stat.S_IMODE(pending.stat().st_mode) == (
+                    0o644 if scenario == "recovery-readable" else 0o600
+                )
+        assert ("generating account key" in log.read_text()) == (
+            scenario == "recovery-key-create-error"
+        )
+        if quiet:
+            messages = log.read_text()
+            assert "grandfathered" not in messages, "account warning ignored log level"
+            assert "loaded account key" not in messages
+            assert "read account key PEM" not in messages
+        assert not ca.failures, ca.failures
+    print(
+        f"PASS {scenario}: {len(ca.account_posts)} account POST(s), key state verified"
+    )
 
 
 def mldsa_selftest(root):
@@ -2154,6 +6663,1393 @@ def check_mldsa_case(scenario, path, log, proc, ca, account_key, peers):
     assert grandfathered == (scenario == "p256-account"), grandfathered
 
 
+ROLLOVER_DISABLED = {
+    "roll-account-dup",
+    "roll-default",
+    "roll-off",
+    "roll-mixed",
+    "roll-other-ca",
+    "roll-no-endpoint",
+    "roll-foreign-url",
+    "roll-key-change-fragment",
+    "roll-key-change-bad-escape",
+    "roll-create-error",
+    "roll-dir-sync-error",
+    "roll-parent-sync-error",
+    "roll-stat-error",
+    "roll-post-start-error",
+    "roll-stage-restart",
+    "roll-stage-chmod-error",
+    "roll-stage-write-error",
+    "roll-stage-sync-error",
+    "roll-stage-close-error",
+    "roll-stage-unlink-error",
+    "roll-stage-cleanup-error",
+    "roll-long-kid",
+    "roll-jwk-error",
+    "roll-post-unavailable",
+    "roll-reload",
+}
+# Stage faults: (fixture STAGE_FAULT, source log line).
+ROLLOVER_STAGE_FAULTS = {
+    "roll-stage-chmod-error": ("STAGE_FCHMOD", "fchmod account key"),
+    "roll-stage-write-error": ("STAGE_WRITE", "write account key"),
+    "roll-stage-sync-error": ("STAGE_FSYNC", "fsync account key"),
+    "roll-stage-close-error": ("STAGE_CLOSE", "close account key"),
+    "roll-stage-unlink-error": ("STAGE_UNLINKAT", "remove pending key stage failed"),
+    "roll-stage-cleanup-error": (
+        "STAGE_UNLINKAT",
+        "remove incomplete pending key failed",
+    ),
+}
+# Faults that do not make the keyChange start fail.
+ROLLOVER_START_KEPT = {
+    "roll-recovery-start-error",
+    "roll-parent-sync-interrupted",
+    "roll-stage-cleanup-error",
+}
+ROLLOVER_CONFIG_ERRORS = {
+    "roll-no-profile": "autocert_pqc_account_rollover requires autocert_pqc_profile",
+    "roll-require": '"autocert_pqc require" cannot be enforced',
+}
+ROLLOVER_PQ = {
+    "roll-fresh",
+    "roll-late",
+    "roll-rebind",
+    "roll-error",
+    "roll-retry",
+    "roll-recovery-start-error",
+    "roll-nonce-limit",
+    "roll-p256",
+    "roll-eab",
+    "roll-bad-nonce",
+    "roll-bad-nonce-408",
+    "roll-bad-nonce-500",
+    "roll-bad-nonce-duplicate-type",
+    "roll-no-location",
+    "roll-same-conflict",
+    "roll-conflict-equivalent",
+    "roll-conflict-dot-segment",
+    "roll-conflict-bad-escape",
+    "roll-conflict-kid-dot-segment",
+    "roll-wrong-location",
+    "roll-duplicate-location",
+    "roll-crash",
+    "roll-parent-sync-interrupted",
+    "roll-old-alg-dropped",
+    "roll-pending-equivalent",
+    "roll-replay-equivalent",
+    "roll-key-change-query",
+}
+ROLLOVER_MARKERS = {
+    "roll-marker-other",
+    "roll-marker-version",
+    "roll-marker-classical",
+    "roll-marker-origin",
+    "roll-marker-unsafe",
+    "roll-unmarked-old-alg",
+    "roll-marker-both-alg",
+    "roll-marker-old-bad-key",
+    "roll-marker-both-bad-key",
+}
+ROLLOVER = sorted(
+    ROLLOVER_DISABLED
+    | ROLLOVER_CONFIG_ERRORS.keys()
+    | ROLLOVER_PQ
+    | {
+        "roll-unsupported",
+        "roll-no-algorithms",
+        "roll-conflict",
+        "roll-conflict-fragment",
+        "roll-conflict-invalid-byte",
+        "roll-conflict-compare-fault",
+        "roll-conflict-bad-nonce",
+        "roll-same-conflict-bad-nonce",
+        "roll-conflict-dup-type",
+        "roll-same-conflict-dup-type",
+        "roll-conflict-other-origin",
+        "roll-off-unresolved",
+        "roll-rebind-unapplied",
+        "roll-pending-other",
+        "roll-pending-kid-dot-segment",
+        "roll-publish-collision",
+        "roll-next-stat-error",
+        "roll-replay-sync-error",
+    }
+    | KEY_CHANGE_REJECTIONS.keys()
+    | KEY_CHANGE_REPLAY_REJECTIONS.keys()
+    | KEY_CHANGE_UNCERTAIN_PROBLEMS.keys()
+    | ROLLOVER_MARKERS
+)
+
+
+class RolloverHandler(MldsaHandler):
+    def do_GET(self):
+        ca = self.server
+        if self.path == "/nonce":
+            ca.nonce_gets.append(self.reply(204, b"", fresh=True))
+            return
+
+        assert self.path == "/directory"
+        directory = {
+            "newNonce": ca.base + "/nonce",
+            "newAccount": ca.base + "/account",
+            "newOrder": ca.base + "/new-order",
+        }
+        if ca.scenario != "roll-no-endpoint":
+            directory["keyChange"] = ca.base + ca.key_change_target
+        if ca.scenario == "roll-key-change-fragment":
+            # Not a request target: the module must treat it as missing.
+            directory["keyChange"] += "#roll"
+        if ca.scenario == "roll-key-change-bad-escape":
+            # "%ZZ" is no percent escape, so the URL is no request target.
+            directory["keyChange"] += "%ZZ"
+        if ca.scenario == "roll-foreign-url":
+            directory["keyChange"] = "https://127.0.0.1:1/key-change"
+        self.reply(200, directory)
+
+    def record_account_key(self, account):
+        ca = self.server
+        if ca.original_spki is None:
+            assert ca.scenario == "roll-fresh" and account[0] == "ES384"
+            ca.original_spki = public_spki(ca.key_file)
+            ca.original_pem = ca.key_file.read_bytes()
+        accepted = ca.applied_spki or ca.original_spki
+        if ca.account is None and account[2] == accepted:
+            ca.account = account
+
+    def account_lookup(self, payload):
+        ca = self.server
+        data = json.loads(payload)
+        only_existing = data == {"onlyReturnExisting": True}
+        ca.account_posts.append((only_existing, self.account_key[0]))
+        if (
+            (ca.scenario == "roll-old-alg-dropped" and ca.changes)
+            or ca.scenario == "roll-unmarked-old-alg"
+        ) and self.account_key[0] in EC_JOSE:
+            # The CA applied the change, then stopped accepting the old
+            # algorithm before nginx learned the outcome. Without a marker,
+            # the pending key was never submitted and must not be probed.
+            self.reply(400, {**BAD_ALG, "algorithms": ["ML-DSA-65"]})
+            return
+        if ca.scenario in {"roll-marker-old-bad-key", "roll-marker-both-bad-key"}:
+            # No probe may replace the old key before one confirms the
+            # pending key.
+            assert ca.key_file.read_bytes() == ca.original_pem, (
+                "old key replaced before a probe confirmed the pending key"
+            )
+            if (
+                ca.scenario == "roll-marker-both-bad-key"
+                or self.account_key[0] in EC_JOSE
+            ):
+                # RFC 8555 6.2: the CA refuses the old public key itself.
+                # In old-bad-key it applied the marked key; in
+                # both-bad-key it refuses the pending key too.
+                self.reply(400, BAD_PUBLIC_KEY)
+                return
+        if ca.scenario == "roll-marker-both-alg":
+            # The CA now accepts neither the old nor the pending algorithm.
+            self.reply(400, {**BAD_ALG, "algorithms": ["RS256"]})
+            return
+        if only_existing and ca.rebound and self.account_key[2] == ca.original_spki:
+            self.reply(200, {"status": "valid"}, location="/another-account")
+            return
+        if only_existing:
+            if self.account_key != ca.account:
+                self.reply(
+                    400, {"type": "urn:ietf:params:acme:error:accountDoesNotExist"}
+                )
+                return
+        else:
+            assert self.account_key == ca.account, (
+                "registration would create another account"
+            )
+            expected = {"termsOfServiceAgreed": True}
+            if ca.scenario == "roll-eab":
+                self.check_eab(data)
+                expected["externalAccountBinding"] = data["externalAccountBinding"]
+            assert data == expected
+        status = 201 if ca.scenario == "roll-fresh" and not only_existing else 200
+        headers = (
+            (("Location", ca.base + "/account-id"),)
+            if ca.scenario == "roll-account-dup"
+            else ()
+        )
+        location = ca.account_path
+        if ca.scenario == "roll-pending-other" and only_existing:
+            # The CA applied the change but names another account URL.
+            location = "/another-account"
+        if (
+            ca.scenario in {"roll-pending-equivalent", "roll-replay-equivalent"}
+            and only_existing
+        ):
+            # Probes name the account URL with an escaped unreserved
+            # character, which is the same account.
+            location = "/%61ccount-id"
+        if ca.scenario == "roll-pending-kid-dot-segment" and only_existing:
+            # The stored account URL in another spelling. Both URLs have a
+            # dot segment, so recovery cannot compare them.
+            location = "/x/%2E%2E/account-id"
+        ca.account_nonce = self.reply(
+            status, {"status": "valid"}, location=location, headers=headers
+        )
+
+    def verify_key_change(self, payload):
+        ca = self.server
+        env = json.loads(payload)
+        assert set(env) == {"protected", "payload", "signature"}
+        meta = json.loads(canonical_b64(env["protected"]))
+        assert set(meta) == {"url", "alg", "jwk"}, "inner JWS has unexpected members"
+        assert meta["url"] == ca.base + ca.key_change_target
+        assert meta["alg"] == "ML-DSA-65", "inner JWS algorithm is not ML-DSA-65"
+        spki = jws_key(meta["alg"], meta["jwk"])
+        data = json.loads(canonical_b64(env["payload"]))
+        assert data == {
+            "account": ca.base + ca.account_path,
+            "oldKey": ca.account[1],
+        }, "inner JWS does not bind the existing account and its old key"
+        verify_jws(
+            meta["alg"],
+            spki,
+            f"{env['protected']}.{env['payload']}".encode(),
+            canonical_b64(env["signature"]),
+            ca.path,
+        )
+
+        assert ca.account[0] in EC_JOSE and ca.original_spki == ca.account[2]
+        assert ca.key_file.read_bytes() == ca.original_pem, (
+            "old key changed before CA reply"
+        )
+        pending = ca.key_file.with_name("account.key.next")
+        assert stat.S_IMODE(pending.stat().st_mode) == 0o600
+        assert pending.read_bytes().startswith(
+            f"# nginx-autocert-keyChange 1 {ca.base}{ca.account_path}\n".encode()
+        ), "pending key does not retain the original account URL"
+        assert not pending.with_name("account.key.next.tmp").exists(), (
+            "incomplete pending key stage remained visible at submission"
+        )
+        assert public_spki(pending) == spki, "the submitted key is not the pending key"
+        return meta["alg"], meta["jwk"], spki
+
+    def key_change(self, payload, nonce):
+        ca = self.server
+        candidate = self.verify_key_change(payload)
+        ca.changes.append((payload, nonce))
+        assert not ca.order_attempts, "an order started before account rollover settled"
+        if ca.scenario == "roll-parent-sync-interrupted":
+            notes = (ca.path / "error.log").read_text()
+            assert "fixture flushed account key parent after interrupt" in notes, (
+                "keyChange sent before the interrupted parent fsync succeeded"
+            )
+        if ca.pending_account is None:
+            ca.pending_account = candidate
+        assert ca.pending_account == candidate, (
+            "keyChange replay generated a different key"
+        )
+        if (
+            ca.scenario in {"roll-bad-nonce", "roll-nonce-limit"}
+            and len(ca.changes) <= 2
+        ):
+            if len(ca.changes) == 1:
+                assert nonce == ca.account_nonce, "keyChange missed the account nonce"
+                self.reply(400, BAD_NONCE)
+                return
+            assert len(ca.changes) == 2, "keyChange exhausted its single retry"
+            check_nonce_retry(ca.changes[0], ca.changes[1], {ca.nonce_gets[-1]})
+            if ca.scenario == "roll-nonce-limit":
+                self.reply(400, BAD_NONCE)
+                return
+
+        if ca.scenario in {"roll-unsupported", "roll-no-algorithms"}:
+            algorithms = (
+                ["ES256", False, "line\nforge", "x" * 300, "ES384"]
+                if ca.scenario == "roll-unsupported"
+                else ["line\nforge", "x" * 300]
+            )
+            self.reply(400, {**BAD_ALG, "algorithms": algorithms})
+            return
+        rejection = KEY_CHANGE_REJECTIONS.get(
+            ca.scenario, KEY_CHANGE_UNCERTAIN_PROBLEMS.get(ca.scenario)
+        )
+        if len(ca.changes) == 2:
+            rejection = KEY_CHANGE_REPLAY_REJECTIONS.get(ca.scenario, rejection)
+        if rejection is not None:
+            self.reply(*rejection)
+            return
+        if ca.scenario in {
+            "roll-conflict",
+            "roll-conflict-fragment",
+            "roll-conflict-invalid-byte",
+            "roll-conflict-compare-fault",
+        }:
+            # A fragment or a byte outside the URI grammar makes the URL
+            # incomparable, so it proves nothing. In compare-fault the
+            # module's comparison fails as if out of memory.
+            location = {
+                "roll-conflict-fragment": "/another-account#frag",
+                "roll-conflict-invalid-byte": "/another|account",
+            }
+            self.reply(409, {}, location=location.get(ca.scenario, "/another-account"))
+            return
+        conflict_problem = {
+            "roll-conflict-bad-nonce": ("/another-account", BAD_NONCE),
+            "roll-same-conflict-bad-nonce": ("/account-id", BAD_NONCE),
+            "roll-conflict-dup-type": ("/another-account", DUPLICATE_TYPE_BAD_NONCE),
+            "roll-same-conflict-dup-type": ("/account-id", DUPLICATE_TYPE_BAD_NONCE),
+        }.get(ca.scenario)
+        if conflict_problem is not None:
+            # RFC 8555 s6.5 sends badNonce with 400. This nonconforming 409
+            # reports a nonce error, or a problem whose duplicate type
+            # members make it ambiguous, and the CA has not applied the
+            # change, whichever account its Location names.
+            location, problem = conflict_problem
+            self.reply(409, problem, location=location)
+            return
+        if ca.scenario == "roll-conflict-other-origin":
+            # Another origin cannot name an account of this CA, even when
+            # the CA has not applied the change.
+            other = f"https://localhost:{ca.server_port}/another-account"
+            self.reply(409, {}, headers=(("Location", other),))
+            return
+        if (
+            ca.scenario
+            in {
+                "roll-error",
+                "roll-retry",
+                "roll-recovery-start-error",
+                "roll-replay-sync-error",
+                "roll-replay-equivalent",
+                "roll-off-unresolved",
+                *KEY_CHANGE_REPLAY_REJECTIONS,
+            }
+            and len(ca.changes) == 1
+        ):
+            if ca.scenario == "roll-recovery-start-error":
+                (ca.path / "fail-next-ca-connect").touch()
+            self.reply(503, {})
+            return
+
+        if ca.scenario in {
+            "roll-late",
+            "roll-rebind",
+            "roll-rebind-unapplied",
+            "roll-pending-other",
+        }:
+            # The client connection goes away before commit. The test only
+            # lets the CA commit after answering both recovery probes. In the
+            # rebind scenarios the old key now names another account, and
+            # only roll-rebind applied the change. roll-pending-other applies
+            # it, and the pending key then names another account.
+            if ca.scenario in {"roll-rebind", "roll-pending-other"}:
+                ca.account = candidate
+            if ca.scenario in {"roll-rebind", "roll-rebind-unapplied"}:
+                ca.rebound = True
+            self.close_connection = True
+            return
+
+        ca.account = candidate
+        if ca.scenario in KEY_CHANGE_APPLIED_BAD_NONCE:
+            self.reply(*KEY_CHANGE_APPLIED_BAD_NONCE[ca.scenario])
+            return
+        if ca.scenario in {
+            "roll-old-alg-dropped",
+            "roll-pending-equivalent",
+            "roll-pending-kid-dot-segment",
+        }:
+            self.reply(503, {})
+            return
+        if ca.scenario == "roll-crash":
+            ca.applied.set()
+            assert ca.killed.wait(timeout=8), "nginx was not killed before promotion"
+            return
+
+        if ca.scenario == "roll-same-conflict":
+            self.reply(409, {}, location="/account-id")
+            return
+        if ca.scenario == "roll-conflict-equivalent":
+            # The account URL with an escaped unreserved character.
+            self.reply(409, {}, location="/%61ccount-id")
+            return
+        if ca.scenario in {"roll-conflict-dot-segment", "roll-conflict-bad-escape"}:
+            # Spellings that same_resource cannot compare: a dot segment
+            # (one dot escaped) and an invalid percent escape.
+            location = {
+                "roll-conflict-dot-segment": "/x/%2E./account-id",
+                "roll-conflict-bad-escape": "/account-id%ZZ",
+            }[ca.scenario]
+            self.reply(409, {}, location=location)
+            return
+        if ca.scenario == "roll-conflict-kid-dot-segment":
+            # The stored account URL has a dot segment, so the 409 naming
+            # the account in its normalized spelling cannot be compared.
+            self.reply(409, {}, location="/account-id")
+            return
+        if ca.scenario == "roll-duplicate-location":
+            headers = (("Location", ca.base + "/account-id"),)
+        else:
+            headers = ()
+        location = {
+            "roll-no-location": None,
+            "roll-wrong-location": "/another-account",
+        }.get(ca.scenario, "/account-id")
+        self.reply(200, {"status": "valid"}, location=location, headers=headers)
+
+    def do_POST(self):
+        ca = self.server
+        if self.path == "/new-order":
+            # Count before any check below can raise, so a refused order
+            # still shows up; ca.orders holds only accepted ones.
+            ca.order_attempts += 1
+        if self.path.startswith("/key-change"):
+            # Counted before signed() can refuse it; ca.changes holds only
+            # verified payloads.
+            ca.key_change_attempts += 1
+        self.verified = None
+        payload, nonce = self.signed()
+        if self.path == "/account":
+            self.account_lookup(payload)
+        elif self.path == ca.key_change_target:
+            self.key_change(payload, nonce)
+        else:
+            # Orders may authenticate only after the key they use is durable.
+            assert not ca.key_file.with_name("account.key.next").exists()
+            if self.path.startswith("/challenge/"):
+                index = int(self.path.rsplit("/", 1)[1])
+                token = f"token-{index}"
+                served = fetch_key_authorization(
+                    ca.path, token, ca.orders[index]["name"]
+                )
+                assert served == f"{token}.{jwk_thumbprint(ca.account[1])}"
+                ca.key_authorizations.append(served)
+            Handler.do_POST(self)
+
+
+class RolloverCA(MldsaCA):
+    def __init__(self, path, scenario, cert, key, names):
+        super().__init__(path, scenario, cert, key, names)
+        self.RequestHandlerClass = RolloverHandler
+        self.changes = []
+        self.order_attempts = 0
+        self.key_change_attempts = 0
+        self.applied_spki = None
+        self.key_change_target = (
+            # A valid escape keeps rollover on; the JWS url keeps its bytes.
+            "/key-change?roll=%31"
+            if scenario == "roll-key-change-query"
+            else "/key-change"
+        )
+        self.idle = 0
+        self.nonce_gets = []
+        self.pending_account = None
+        self.rebound = False
+        self.applied = threading.Event()
+        self.killed = threading.Event()
+        if scenario == "roll-long-kid":
+            # The pending marker would exceed the 64 KiB key file limit.
+            self.account_path = "/account-id/" + "k" * 65536
+            self.jws_limit = 1 << 20
+        elif scenario in {
+            "roll-conflict-kid-dot-segment",
+            "roll-pending-kid-dot-segment",
+        }:
+            # newAccount and every lookup name the account with a dot segment.
+            self.account_path = "/x/../account-id"
+
+    def handle_timeout(self):
+        # handle_request() found no connection to accept within its timeout.
+        self.idle += 1
+
+
+def drain_ca(ca):
+    """Wait until the CA has handled every connection nginx opened."""
+    # Two idle polls after the caller stopped nginx: the CA thread was then
+    # waiting with nothing queued, and nothing new can arrive.
+    idle = ca.idle
+    deadline = time.monotonic() + 10
+    while ca.idle < idle + 2:
+        assert time.monotonic() < deadline, "loopback CA did not drain"
+        time.sleep(0.05)
+
+
+TEARDOWN_ERRORS = {
+    "[Errno 32] Broken pipe",
+    "[Errno 104] Connection reset by peer",
+    # An HTTP-01 fetch connecting after nginx removed http.sock on exit.
+    # A missing file names its path, so a removed key still fails.
+    "[Errno 2] No such file or directory",
+}
+
+
+def assert_teardown_failures(ca):
+    """Allow only transport errors from stopping nginx, then clear them."""
+    # Call after drain_ca(): a CA handler that refused a late request, for
+    # example one signed() rejected, must still fail the scenario.
+    assert all(failure in TEARDOWN_ERRORS for failure in ca.failures), ca.failures
+    ca.failures.clear()
+
+
+def assert_orders_held(ca, proc=None, key_changes=None):
+    """Assert that no /new-order reached the CA while orders were held."""
+    # With proc, the phase ends in teardown: stop nginx and drain the CA
+    # first, so a late order cannot arrive after the check.
+    if proc is not None:
+        stop_nginx(proc)
+        drain_ca(ca)
+        assert_teardown_failures(ca)
+    assert ca.order_attempts == 0, (
+        f"{ca.order_attempts} order attempt(s) while orders were held"
+    )
+    assert not ca.orders, "an order was accepted while orders were held"
+    if key_changes is not None:
+        # Every /key-change POST, also one signed() refused: a phase that
+        # forbids more keyChange traffic must not send even an invalid one.
+        assert ca.key_change_attempts == key_changes, (
+            f"{ca.key_change_attempts} keyChange attempt(s), expected {key_changes}"
+        )
+
+
+def rollover_config(path, cert, ca):
+    scenario = ca.scenario
+    directory = "other-directory" if scenario == "roll-other-ca" else "directory"
+    profile = (
+        f"autocert_pqc_profile {ca.base}/{directory} {PQ} ML-DSA-65;"
+        if scenario != "roll-no-profile"
+        else ""
+    )
+    rollover = {
+        "roll-default": "",
+        "roll-off": "autocert_pqc_account_rollover off;",
+        "roll-stage-restart": "autocert_pqc_account_rollover off;",
+        "roll-stage-cleanup-error": "autocert_pqc_account_rollover off;",
+    }.get(scenario, "autocert_pqc_account_rollover on;")
+    mixed = (
+        f"""
+    server {{
+        listen unix:{path}/nginx.sock ssl;
+        listen unix:{path}/http.sock;
+        server_name {OTHER};
+        autocert on;
+        autocert_pqc off;
+    }}
+"""
+        if scenario == "roll-mixed"
+        else ""
+    )
+    eab = (
+        f'autocert_eab_kid "{EAB_KID}"; autocert_eab_hmac_key "{b64url(ca.eab_key)}";'
+        if scenario == "roll-eab"
+        else ""
+    )
+    mode = "autocert_pqc require;" if scenario == "roll-require" else ""
+    config = path / "nginx.conf"
+    config.write_text(
+        f"""
+daemon off;
+master_process off;
+pid {path}/nginx.pid;
+error_log {path}/error.log debug;
+env RECOVERY_CONNECT_TRIGGER;
+env RECOVERY_STAT_TRIGGER;
+env AUTOCERT_TEST_ROLLOVER;
+env AUTOCERT_TEST_BOOTSTRAP_COMPLETED;
+events {{ worker_connections 64; }}
+http {{
+    autocert_ca {ca.base}/directory;
+    autocert_ca_trusted_certificate {cert};
+    autocert_ca_issuance_certificate {cert};
+    autocert_store_path {path}/store;
+    autocert_profile {CLASSIC};
+    {profile}
+    {rollover}
+    {eab}
+    server {{
+        listen unix:{path}/nginx.sock ssl;
+        listen unix:{path}/http.sock;
+        server_name {NAME};
+        autocert on;
+        {mode}
+    }}
+    {mixed}
+}}
+""",
+        encoding="ascii",
+    )
+    return config
+
+
+def run_rollover_case(nginx, root, cert, tls_key, scenario):
+    path = root / scenario
+    path.mkdir()
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    log = path / "error.log"
+    log.touch()
+    names = (NAME, OTHER) if scenario == "roll-mixed" else (NAME,)
+    with ExitStack() as cleanup:
+        ca = cleanup.enter_context(
+            running_ca(path, scenario, cert, tls_key, names, factory=RolloverCA)
+        )
+        alg = "ES256" if scenario == "roll-p256" else "ES384"
+        ca.key_file = plant_account_key(path, ca, alg)
+        ca.original_pem = ca.key_file.read_bytes()
+        ca.original_spki = public_spki(ca.key_file)
+        if scenario == "roll-fresh":
+            ca.key_file.unlink()
+            ca.original_spki = None
+        pending = ca.key_file.with_name("account.key.next")
+        stage = pending.with_name("account.key.next.tmp")
+        marker_cases = ROLLOVER_MARKERS
+        if scenario in marker_cases:
+            key_alg = "ES384" if scenario == "roll-marker-classical" else "ML-DSA-65"
+            plant_account_key(path, ca, key_alg, "account.key.next")
+            marker = {
+                "roll-marker-other": f"# nginx-autocert-keyChange 1 {ca.base}"
+                "/another-account\n",
+                "roll-marker-version": "# nginx-autocert-keyChange 2 invalid\n",
+                "roll-marker-origin": "# nginx-autocert-keyChange 1 "
+                "https://127.0.0.1:1/account-id\n",
+                "roll-marker-unsafe": "# nginx-autocert-keyChange 1 "
+                f'{ca.base}/account-"id\n',
+                "roll-unmarked-old-alg": "",
+            }.get(scenario, f"# nginx-autocert-keyChange 1 {ca.base}/account-id\n")
+            pending.write_bytes(marker.encode() + pending.read_bytes())
+            pending.chmod(0o600)
+            planted_pending = pending.read_bytes()
+            if scenario == "roll-marker-old-bad-key":
+                ca.applied_spki = public_spki(pending)
+        if scenario in {"roll-stage-restart", "roll-stage-cleanup-error"}:
+            stage.write_bytes(b"incomplete pending key")
+            stage.chmod(0o600)
+        args = [nginx, "-p", path, "-c", rollover_config(path, cert, ca), "-e", log]
+        if scenario in ROLLOVER_CONFIG_ERRORS:
+            checked = subprocess.run(
+                [*args, "-t"], capture_output=True, timeout=10, check=False
+            )
+            notes = checked.stderr.decode() + log.read_text()
+            assert (
+                checked.returncode != 0 and ROLLOVER_CONFIG_ERRORS[scenario] in notes
+            ), notes
+            print(f"PASS {scenario}: nginx configuration refused")
+            return
+
+        env = None
+        fault = {
+            "roll-create-error": [
+                "-DFAIL_KEY_CREATE",
+                "-DOPEN_FAULT_MODE=O_CREAT",
+                '-DOPEN_FAULT_NAME="account.key.next.tmp"',
+            ],
+            "roll-dir-sync-error": ["-DFAIL_PENDING_SYNC"],
+            "roll-next-stat-error": ["-DFAIL_PENDING_SYNC"],
+            "roll-parent-sync-error": ["-DFAIL_PARENT_SYNC"],
+            "roll-publish-collision": ["-DFAIL_PUBLISH_COLLISION"],
+            "roll-stat-error": ["-DFAIL_PENDING_FSTAT"],
+            "roll-post-start-error": ["-DFAIL_NONCE_CONNECT"],
+            "roll-recovery-start-error": ["-DFAIL_NONCE_CONNECT"],
+            "roll-parent-sync-interrupted": [
+                "-DFAIL_PARENT_SYNC",
+                "-DPARENT_SYNC_EINTR",
+            ],
+        }.get(scenario)
+        if scenario in ROLLOVER_STAGE_FAULTS:
+            fault = [
+                "-DFAIL_STAGE",
+                f"-DSTAGE_FAULT={ROLLOVER_STAGE_FAULTS[scenario][0]}",
+            ]
+        if fault is not None:
+            env = recovery_fault_hook(path, pending.parent, 0, fault, ca.server_port)
+            if scenario == "roll-post-start-error":
+                env["RECOVERY_CONNECT_TRIGGER"] = str(pending)
+            if scenario == "roll-stat-error" or scenario in ROLLOVER_STAGE_FAULTS:
+                env["RECOVERY_STAT_TRIGGER"] = str(stage)
+        gate = path / "keygen-gate"
+        test_rollover = {
+            "roll-jwk-error": "jwk",
+            "roll-post-unavailable": "post",
+            "roll-next-stat-error": "next-stat",
+            "roll-conflict-compare-fault": "compare",
+            "roll-reload": f"gate:{gate}",
+        }.get(scenario)
+        if test_rollover is not None:
+            env = (os.environ if env is None else env) | {
+                "AUTOCERT_TEST_ROLLOVER": test_rollover
+            }
+        if scenario == "roll-marker-both-alg":
+            env = (os.environ if env is None else env) | {
+                "AUTOCERT_TEST_BOOTSTRAP_COMPLETED": "1"
+            }
+
+        def start():
+            child = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL)
+            cleanup.callback(stop_nginx, child)
+            return child
+
+        proc = start()
+        if scenario == "roll-publish-collision":
+            wait_for(
+                lambda: "ACME account registration failed" in log.read_text(),
+                proc,
+                ca,
+                log,
+                "pending-file collision did not block the account bootstrap",
+            )
+            assert pending.read_bytes() == b"existing pending file"
+            assert ca.key_file.read_bytes() == ca.original_pem
+            assert not stage.exists()
+            assert not ca.changes
+            assert ca.account_posts == [(False, alg)]
+            assert_orders_held(ca, proc, key_changes=0)
+            print("PASS roll-publish-collision: existing pending name retained")
+            return
+        if scenario == "roll-next-stat-error":
+            # The save failed, and a failed lookup cannot rule out a pending
+            # name, so the CA stays dead instead of releasing orders.
+            wait_for(
+                lambda: "retrying bootstrap for the dead CA(s)" in log.read_text(),
+                proc,
+                ca,
+                log,
+                "an unproven pending name released orders",
+            )
+            notes = log.read_text()
+            assert "fixture failed pending account key directory fsync" in notes
+            assert "stat pending account key after a failed save failed" in notes
+            assert (
+                "could not start ACME account keyChange; keeping the current key"
+                in notes
+            )
+            assert ca.key_file.read_bytes() == ca.original_pem
+            assert not pending.exists() and not stage.exists()
+            assert not ca.changes
+            assert ca.account_posts == [(False, alg)], ca.account_posts
+            assert_orders_held(ca, proc, key_changes=0)
+            print(f"PASS {scenario}: unproven pending name kept orders waiting")
+            return
+        if scenario == "roll-marker-old-bad-key":
+            # The old key's badPublicKey selects the pending-key probe,
+            # whose 200 confirms the original account: the pending key is
+            # promoted, and only then does the old key go.
+            chain = path / "store" / NAME / "fullchain.pem"
+            wait_for(
+                chain.is_file,
+                proc,
+                ca,
+                log,
+                "the confirmed pending key did not release orders",
+            )
+            notes = log.read_text()
+            assert "account key recovery failed" not in notes
+            assert not pending.exists()
+            assert ca.account[0] == "ML-DSA-65", ca.account[0]
+            assert public_spki(ca.key_file) == ca.applied_spki == ca.account[2]
+            assert ca.key_authorizations, "no verified HTTP-01 key authorization"
+            assert ca.account_posts[:2] == [(True, alg), (True, "ML-DSA-65")], (
+                ca.account_posts
+            )
+            assert not ca.changes
+            assert not ca.failures, ca.failures
+            # A challenge may still be validating when nginx stops.
+            stop_nginx(proc)
+            drain_ca(ca)
+            assert_teardown_failures(ca)
+            assert ca.key_change_attempts == 0, ca.key_change_attempts
+            print(f"PASS {scenario}: old key badPublicKey, pending key confirmed")
+            return
+        if scenario in marker_cases:
+            # The old key names /account-id, not the marker's URL, so it
+            # cannot prove the change unapplied: the pending key is probed.
+            marker = (
+                "pending account rollover unresolved"
+                if scenario == "roll-marker-other"
+                else "account key recovery failed"
+                if scenario
+                in {
+                    "roll-unmarked-old-alg",
+                    "roll-marker-both-alg",
+                    "roll-marker-both-bad-key",
+                }
+                else "marked pending key is not ML-DSA-65"
+                if scenario == "roll-marker-classical"
+                else "invalid pending account rollover marker"
+            )
+            wait_for(lambda: marker in log.read_text(), proc, ca, log, marker)
+            assert pending.read_bytes() == planted_pending
+            assert ca.key_file.read_bytes() == ca.original_pem
+            assert not ca.order_attempts and not ca.changes
+            expected_posts = (
+                [(True, alg), (True, "ML-DSA-65")]
+                if scenario
+                in {
+                    "roll-marker-other",
+                    "roll-marker-both-alg",
+                    "roll-marker-both-bad-key",
+                }
+                else [(True, alg)]
+                if scenario == "roll-unmarked-old-alg"
+                else []
+            )
+            assert ca.account_posts == expected_posts, ca.account_posts
+            rebind = "the old account key names another ACME account URL"
+            assert (rebind in log.read_text()) == (scenario == "roll-marker-other")
+            assert "neither account key exists" not in log.read_text()
+            if scenario == "roll-marker-both-alg":
+                # The pending key's badSignatureAlgorithm ends the CA for
+                # this worker: the bootstrap pass ends without a retry.
+                done = "autocert: test bootstrap pass completed"
+                wait_for(lambda: done in log.read_text(), proc, ca, log, done)
+                notes = log.read_text()
+                assert "account key recovery failed, status 400" in notes
+                assert "retrying bootstrap for the dead CA(s)" not in notes, (
+                    "a CA that rejects both key algorithms was retried"
+                )
+                assert ca.account_posts == expected_posts, ca.account_posts
+                assert pending.read_bytes() == planted_pending
+            if scenario == "roll-marker-both-bad-key":
+                # The pending key is refused too: no probe confirmed either
+                # key, so both files stay.
+                notes = log.read_text()
+                assert "account key recovery failed, status 400" in notes
+                assert "pending account rollover unresolved" not in notes
+            assert_orders_held(ca, proc, key_changes=0)
+            print(f"PASS {scenario}: original account and pending key retained")
+            return
+        if scenario == "roll-crash":
+            try:
+                wait_for(ca.applied.is_set, proc, ca, log, "CA did not apply keyChange")
+                assert not ca.order_attempts and pending.exists()
+                assert ca.key_file.read_bytes() == ca.original_pem
+                proc.kill()
+                proc.wait(timeout=5)
+            finally:
+                ca.killed.set()
+            drain_ca(ca)
+            assert_orders_held(ca, key_changes=1)
+            for sock in path.glob("*.sock"):
+                assert stat.S_ISSOCK(sock.lstat().st_mode)
+                sock.unlink()
+            proc = start()
+
+        if scenario == "roll-reload":
+            # Retire the account while its keygen thread is held; the late
+            # key is then released. A master_process-off reload cannot open
+            # outbound connections, so the new cycle sends no ACME traffic.
+            # It also never starts the new cycle's thread pools, and nginx
+            # crashes at exit destroying one. The new cycle therefore drops
+            # the PQC profile and rollover, which both add the default pool.
+            started = gate.with_name("keygen-gate.started")
+            wait_for(started.exists, proc, ca, log, "keygen did not reach its gate")
+            config = path / "nginx.conf"
+            classical, dropped = re.subn(
+                r"autocert_pqc_profile [^;]*;|autocert_pqc_account_rollover on;",
+                "",
+                config.read_text(),
+            )
+            assert dropped == 2, dropped
+            config.write_text(classical)
+            proc.send_signal(signal.SIGHUP)
+            # The driver logs this after the reload freed the old account,
+            # which detaches it from the keygen task.
+            rearmed = "re-arming driver against new cycle"
+            wait_for(
+                lambda: rearmed in log.read_text(),
+                proc,
+                ca,
+                log,
+                "the reload did not retire the old account",
+            )
+            gate.touch()
+            wait_for(
+                lambda: "released rollover key of a retired account" in log.read_text(),
+                proc,
+                ca,
+                log,
+                "the retired account's late key was not released",
+            )
+            assert proc.poll() is None, "nginx exited after the late key release"
+            assert not pending.exists() and not stage.exists()
+            assert ca.key_file.read_bytes() == ca.original_pem
+            assert ca.changes == [], ca.changes
+            assert ca.account_posts == [(False, alg)], ca.account_posts
+            assert not ca.failures, ca.failures
+            stop_nginx(proc)
+            assert proc.returncode == 0, proc.returncode
+            drain_ca(ca)
+            assert_orders_held(ca, key_changes=0)
+            print(f"PASS {scenario}: retired account's late rollover key released")
+            return
+
+        if scenario in {"roll-pending-other", "roll-pending-kid-dot-segment"}:
+            # A pending-key 200 naming another account URL, or a spelling
+            # of the account URL that cannot be compared, cannot promote
+            # that key, so recovery fails and both keys stay.
+            failed = "account key recovery failed, status 200"
+            wait_for(lambda: failed in log.read_text(), proc, ca, log, failed)
+            notes = log.read_text()
+            assert "the old account key names another ACME account URL" not in notes
+            assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+            assert public_spki(pending) == ca.pending_account[2]
+            assert len(ca.changes) == 1, len(ca.changes)
+            assert ca.account[0] == "ML-DSA-65", ca.account[0]
+            assert ca.account_posts == [
+                (False, alg),
+                (True, alg),
+                (True, "ML-DSA-65"),
+            ], ca.account_posts
+            assert_orders_held(ca, proc, key_changes=1)
+            print(f"PASS {scenario}: pending key naming another account kept both")
+            return
+
+        uncertain = {
+            "roll-late",
+            "roll-error",
+            "roll-retry",
+            "roll-nonce-limit",
+            "roll-replay-equivalent",
+        }
+        first_proc = proc
+        if scenario in uncertain or scenario in {
+            "roll-recovery-start-error",
+            "roll-replay-sync-error",
+            "roll-conflict-fragment",
+            "roll-conflict-invalid-byte",
+            "roll-conflict-compare-fault",
+            "roll-conflict-bad-nonce",
+            "roll-same-conflict-bad-nonce",
+            "roll-conflict-dup-type",
+            "roll-same-conflict-dup-type",
+            "roll-conflict-other-origin",
+            "roll-off-unresolved",
+            "roll-rebind-unapplied",
+            *KEY_CHANGE_REPLAY_REJECTIONS,
+            *KEY_CHANGE_UNCERTAIN_PROBLEMS,
+        }:
+            marker = (
+                "ACME account registration failed"
+                if scenario == "roll-recovery-start-error"
+                else "pending account rollover unresolved"
+            )
+            wait_for(
+                lambda: marker in log.read_text(),
+                proc,
+                ca,
+                log,
+                "uncertain rollover did not preserve the pending key",
+            )
+            assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+            assert public_spki(pending) == ca.pending_account[2]
+            assert not ca.order_attempts, (
+                "orders ran while the pending key remained unresolved"
+            )
+            if scenario == "roll-replay-sync-error":
+                # A crash after publishing .next may leave its name unflushed.
+                # The restarted replay must flush the directory before it can
+                # send the pending key to the CA, or keep both keys.
+                assert_orders_held(ca, proc, key_changes=1)
+                env = recovery_fault_hook(
+                    path, pending.parent, 0, ["-DFAIL_PENDING_SYNC"], ca.server_port
+                )
+                proc = start()
+                replay = "fsync pending account key directory before replay failed"
+                wait_for(
+                    lambda: replay in log.read_text() or len(ca.changes) > 1,
+                    proc,
+                    ca,
+                    log,
+                    "the replay did not report its failed directory flush",
+                )
+                assert len(ca.changes) == 1, "replay sent an unflushed pending key"
+                wait_for(
+                    lambda: (
+                        log.read_text().count("pending account rollover unresolved")
+                        >= 2
+                    ),
+                    proc,
+                    ca,
+                    log,
+                    "the declined replay did not leave recovery unresolved",
+                )
+                assert len(ca.changes) == 1, "replay sent an unflushed pending key"
+                assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+                assert public_spki(pending) == ca.pending_account[2]
+                assert ca.account[0] == alg, ca.account[0]
+                pair = [(True, alg), (True, "ML-DSA-65")]
+                assert ca.account_posts == [(False, alg), *pair, *pair], (
+                    ca.account_posts
+                )
+                assert_orders_held(ca, proc, key_changes=1)
+                print(f"PASS {scenario}: unflushed pending key kept, 1 keyChange")
+                return
+            if scenario in {
+                "roll-conflict-fragment",
+                "roll-conflict-invalid-byte",
+                "roll-conflict-compare-fault",
+                "roll-conflict-bad-nonce",
+                "roll-same-conflict-bad-nonce",
+                "roll-conflict-dup-type",
+                "roll-same-conflict-dup-type",
+                "roll-conflict-other-origin",
+            }:
+                # A 409 Location with a fragment or a byte outside the URI
+                # grammar, or on another origin, or a comparison that
+                # failed, cannot show another account, so it must not
+                # discard the pending key. A 409 reporting badNonce, or an
+                # ambiguous problem type, neither discards nor promotes it,
+                # whichever account it names.
+                notes = log.read_text()
+                assert "keyChange outcome is uncertain, status 409" in notes
+                assert "keyChange conflict names another ACME account" not in notes
+                assert len(ca.changes) == 1, len(ca.changes)
+                assert ca.account[0] == alg, ca.account[0]
+                assert ca.account_posts == [
+                    (False, alg),
+                    (True, alg),
+                    (True, "ML-DSA-65"),
+                ], ca.account_posts
+                assert_orders_held(ca, proc, key_changes=1)
+                print(f"PASS {scenario}: incomparable 409 Location kept both keys")
+                return
+            if scenario == "roll-rebind-unapplied":
+                # The old key names another account and the CA never
+                # applied the change: the pending key is probed, never
+                # replayed under the other account, and both keys stay.
+                rebind = "the old account key names another ACME account URL"
+                assert_orders_held(ca, proc, key_changes=1)
+                proc = start()
+                wait_for(
+                    lambda: (
+                        log.read_text().count("pending account rollover unresolved")
+                        >= 2
+                    ),
+                    proc,
+                    ca,
+                    log,
+                    "the restarted recovery did not stay unresolved",
+                )
+                notes = log.read_text()
+                assert notes.count(rebind) == 2, notes.count(rebind)
+                # The old key's 200 no longer fails recovery; each attempt
+                # ends on the pending key's accountDoesNotExist (status 400).
+                assert "account key recovery failed, status 200" not in notes
+                assert len(ca.changes) == 1, "replayed keyChange for another account"
+                assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+                assert public_spki(pending) == ca.pending_account[2]
+                assert ca.account[0] == alg, ca.account[0]
+                pair = [(True, alg), (True, "ML-DSA-65")]
+                assert ca.account_posts == [(False, alg), *pair, *pair], (
+                    ca.account_posts
+                )
+                assert_orders_held(ca, proc, key_changes=1)
+                print(f"PASS {scenario}: pending key probed, not replayed, both kept")
+                return
+            if scenario in KEY_CHANGE_UNCERTAIN_PROBLEMS:
+                # A reply without one usable problem type, or a 408, does
+                # not prove a refusal, so both keys stay.
+                notes = log.read_text()
+                status = KEY_CHANGE_UNCERTAIN_PROBLEMS[scenario][0]
+                assert f"keyChange outcome is uncertain, status {status}" in notes
+                assert "keyChange rejected" not in notes
+                assert len(ca.changes) == 1, len(ca.changes)
+                assert ca.account[0] == alg, ca.account[0]
+                assert ca.account_posts == [
+                    (False, alg),
+                    (True, alg),
+                    (True, "ML-DSA-65"),
+                ], ca.account_posts
+                assert_orders_held(ca, proc, key_changes=1)
+                print(f"PASS {scenario}: unproven problem kept both keys")
+                return
+            if scenario in KEY_CHANGE_REPLAY_REJECTIONS:
+                # A rejected replay cannot settle the first, uncertain
+                # submission, so both keys stay and orders keep waiting.
+                assert_orders_held(ca, proc, key_changes=1)
+                proc = start()
+                wait_for(
+                    lambda: (
+                        len(ca.changes) == 2
+                        and log.read_text().count("pending account rollover unresolved")
+                        >= 2
+                    ),
+                    proc,
+                    ca,
+                    log,
+                    "the rejected replay did not leave recovery unresolved",
+                )
+                notes = log.read_text()
+                assert KEY_CHANGE_REJECTION_LOGS[scenario] in notes
+                assert notes.count("keyChange outcome is uncertain") == 2
+                assert len(ca.changes) == 2, len(ca.changes)
+                assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+                assert public_spki(pending) == ca.pending_account[2]
+                assert ca.account[0] == alg, ca.account[0]
+                pair = [(True, alg), (True, "ML-DSA-65")]
+                assert ca.account_posts == [(False, alg), *pair, (True, alg), *pair], (
+                    ca.account_posts
+                )
+                assert_orders_held(ca, proc, key_changes=2)
+                print(f"PASS {scenario}: rejected replay kept both keys")
+                return
+            if scenario == "roll-off-unresolved":
+                # The first change failed without applying. With the
+                # directive off, recovery still probes both keys and holds
+                # orders, but sends no keyChange and no replay.
+                assert_orders_held(ca, proc, key_changes=1)
+                config = path / "nginx.conf"
+                config.write_text(
+                    config.read_text().replace(
+                        "autocert_pqc_account_rollover on;",
+                        "autocert_pqc_account_rollover off;",
+                    )
+                )
+                proc = start()
+                wait_for(
+                    lambda: (
+                        log.read_text().count("pending account rollover unresolved")
+                        >= 2
+                    ),
+                    proc,
+                    ca,
+                    log,
+                    "the directive-off restart did not keep recovery unresolved",
+                )
+                assert_orders_held(ca, proc, key_changes=1)
+                notes = log.read_text()
+                assert notes.count("keyChange outcome is uncertain") == 1
+                assert len(ca.changes) == 1, "keyChange or replay with rollover off"
+                assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+                assert public_spki(pending) == ca.pending_account[2]
+                assert ca.account[0] == alg, ca.account[0]
+                pair = [(True, alg), (True, "ML-DSA-65")]
+                assert ca.account_posts == [(False, alg), *pair, *pair], (
+                    ca.account_posts
+                )
+                print(f"PASS {scenario}: directive off kept both keys, no replay")
+                return
+            if scenario != "roll-retry":
+                assert_orders_held(ca, proc)
+            if scenario == "roll-recovery-start-error":
+                (path / "fail-next-ca-connect").unlink()
+            if scenario == "roll-late":
+                # Both probes ran with the old account state. The original
+                # change now takes effect, even though its connection closed.
+                assert ca.account_posts == [
+                    (False, alg),
+                    (True, alg),
+                    (True, "ML-DSA-65"),
+                ]
+                ca.account = ca.pending_account
+            if scenario == "roll-late":
+                config = path / "nginx.conf"
+                config.write_text(
+                    config.read_text().replace(
+                        "autocert_pqc_account_rollover on;",
+                        "autocert_pqc_account_rollover off;",
+                    )
+                )
+            if scenario != "roll-retry":
+                proc = start()
+
+        # roll-mixed also manages the autocert_pqc off server.
+        for name in ca.names:
+            chain = path / "store" / name / "fullchain.pem"
+            wait_for(
+                chain.is_file,
+                proc,
+                ca,
+                log,
+                f"rollover bootstrap did not publish the {name} certificate",
+                # The in-process retry waits for the 30 s bootstrap kick.
+                timeout=45 if scenario == "roll-retry" else 14,
+            )
+        if scenario == "roll-retry":
+            assert proc is first_proc and proc.poll() is None, "nginx restarted"
+            assert "retrying bootstrap for the dead CA(s)" in log.read_text()
+        expected = "ML-DSA-65" if scenario in ROLLOVER_PQ else alg
+        assert ca.account[0] == expected, (
+            f"keyChange did not make {expected} the active account"
+        )
+        assert not pending.exists()
+        if scenario == "roll-stage-restart":
+            assert not stage.exists(), "unpublished key stage survived bootstrap"
+        if scenario == "roll-stage-cleanup-error":
+            assert stage.read_bytes() == b"incomplete pending key"
+        elif scenario == "roll-stage-unlink-error":
+            assert stage.is_file(), "the failed stage unlink removed the stage"
+        elif scenario in ROLLOVER_STAGE_FAULTS:
+            assert not stage.exists(), "a failed pending key stage remained"
+        assert public_spki(ca.key_file) == ca.account[2]
+        assert ca.key_authorizations, "no verified HTTP-01 key authorization"
+        changes = (
+            0
+            if scenario in ROLLOVER_DISABLED
+            or scenario in {"roll-no-provider", "roll-no-threads"}
+            else 1
+        )
+        if scenario in {
+            "roll-bad-nonce",
+            "roll-error",
+            "roll-retry",
+            "roll-recovery-start-error",
+            "roll-replay-equivalent",
+        }:
+            changes = 2
+        if scenario == "roll-nonce-limit":
+            changes = 3
+        assert len(ca.changes) == changes, [nonce for _, nonce in ca.changes]
+        assert ca.key_change_attempts == changes, ca.key_change_attempts
+        if expected == alg:
+            assert ca.key_file.read_bytes() == ca.original_pem
+        notes = log.read_text()
+        if scenario == "roll-unsupported":
+            assert "badSignatureAlgorithm, CA algorithms: ES256 ES384\n" in notes
+        if scenario in KEY_CHANGE_REJECTIONS:
+            assert KEY_CHANGE_REJECTION_LOGS[scenario] in notes
+            assert "keyChange outcome is uncertain" not in notes
+        if scenario == "roll-conflict":
+            assert "keyChange conflict names another ACME account" in notes
+        if scenario in {
+            "roll-conflict-equivalent",
+            "roll-conflict-dot-segment",
+            "roll-conflict-bad-escape",
+            "roll-conflict-kid-dot-segment",
+        }:
+            assert "keyChange outcome is uncertain, status 409" in notes
+            assert "keyChange conflict names another ACME account" not in notes
+        if scenario in KEY_CHANGE_APPLIED_BAD_NONCE:
+            # Retrying would replace the uncertain reply to the applied
+            # change with the CA's answer to a stale old-key request.
+            status = KEY_CHANGE_APPLIED_BAD_NONCE[scenario][0]
+            assert f"keyChange outcome is uncertain, status {status}" in notes
+            assert "badNonce, re-fetching nonce and retrying POST" not in notes
+            assert "keyChange rejected" not in notes
+        if scenario == "roll-rebind":
+            # The pending key settles the change on the first boot.
+            assert (
+                "the old account key names another ACME account URL; "
+                "checking the pending key" in notes
+            )
+            assert "account key recovery failed" not in notes
+            assert proc is first_proc, "roll-rebind needed a restart"
+        if scenario in {"roll-pending-equivalent", "roll-replay-equivalent"}:
+            # Another spelling of the account URL names the same account:
+            # the pending key's 200 promotes it, and the old key's 200
+            # allows the replay. Every kid POST still signs with the stored
+            # account URL (RolloverHandler checks it).
+            assert "the old account key names another ACME account URL" not in notes
+            assert "account key recovery failed, status 200" not in notes
+            if scenario == "roll-pending-equivalent":
+                assert "account key recovery failed" not in notes
+                assert proc is first_proc, "the pending key was not promoted at once"
+        if scenario == "roll-long-kid":
+            assert "with its rollover marker exceeds 65536 bytes" in notes, (
+                "the size-limit failure was not logged"
+            )
+        if (
+            fault is not None or scenario in {"roll-jwk-error", "roll-long-kid"}
+        ) and scenario not in ROLLOVER_START_KEPT:
+            assert (
+                "could not start ACME account keyChange; keeping the current key"
+                in notes
+            )
+        if scenario == "roll-post-start-error":
+            # The first refused CA connect must be the keyChange POST itself,
+            # not a request sent before it.
+            refused = notes.index("fixture refused account nonce connect")
+            sent = re.findall(r'autocert: request \S+ "[^"]*"', notes[:refused])
+            assert sent and sent[-1] == (
+                f'autocert: request POST "{ca.base}/key-change"'
+            ), sent[-3:]
+        if scenario in ROLLOVER_STAGE_FAULTS:
+            assert ROLLOVER_STAGE_FAULTS[scenario][1] in notes, scenario
+        if scenario == "roll-stage-write-error":
+            assert notes.count("fixture interrupted pending key stage write") == 1
+            assert notes.count("fixture failed pending key stage write") == 1
+        if scenario == "roll-parent-sync-interrupted":
+            assert notes.count("fixture interrupted account key parent fsync") == 1
+            assert (
+                notes.count("fixture flushed account key parent after interrupt") == 1
+            )
+            assert "open or sync key dir component failed" not in notes
+        if scenario == "roll-dir-sync-error":
+            assert "fsync pending account key directory failed" in notes
+        if scenario == "roll-parent-sync-error":
+            assert "open or sync key dir component failed" in notes
+        if scenario == "roll-stat-error":
+            assert "stat pending account key failed" in notes
+        if scenario == "roll-account-dup":
+            assert "cannot roll over an unverified account URL" in notes
+        if scenario == "roll-post-unavailable":
+            assert "account rollover keygen thread unavailable" in notes
+        if scenario == "roll-no-algorithms":
+            assert "badSignatureAlgorithm, CA algorithms: (none usable)" in notes
+        if scenario == "roll-no-provider":
+            assert "acme=classic(backend-algorithms-unavailable)" in notes
+        if scenario == "roll-no-threads":
+            assert "autocert_pqc_account_rollover needs nginx threads" in notes
+            assert "acme=classic(not-implemented)" in notes
+
+        probes = []
+        if scenario in uncertain or scenario in {
+            "roll-crash",
+            "roll-rebind",
+            "roll-conflict-equivalent",
+            "roll-conflict-dot-segment",
+            "roll-conflict-bad-escape",
+            "roll-conflict-kid-dot-segment",
+            "roll-wrong-location",
+            "roll-duplicate-location",
+            "roll-old-alg-dropped",
+            "roll-pending-equivalent",
+            *KEY_CHANGE_APPLIED_BAD_NONCE,
+        }:
+            probes = [(True, alg), (True, "ML-DSA-65")]
+        if scenario in {
+            "roll-error",
+            "roll-retry",
+            "roll-nonce-limit",
+            "roll-recovery-start-error",
+            "roll-replay-equivalent",
+        }:
+            probes.append((True, alg))
+        if scenario == "roll-late":
+            probes.extend([(True, alg), (True, "ML-DSA-65")])
+        assert ca.account_posts == [(False, alg), *probes], ca.account_posts
+
+        if scenario in {"roll-p256", "roll-eab"}:
+            promoted = ca.key_file.read_bytes()
+            assert not ca.failures, ca.failures
+            stop_nginx(proc)
+            # Stopping nginx may close a CA response already in flight. These
+            # transport errors belong to the intentional restart boundary.
+            # Drain first, so none is recorded after the list is cleared.
+            drain_ca(ca)
+            assert_teardown_failures(ca)
+            config = path / "nginx.conf"
+            config.write_text(
+                config.read_text().replace(
+                    "autocert_pqc_account_rollover on;",
+                    "autocert_pqc_account_rollover off;",
+                )
+            )
+            proc = start()
+            wait_for(
+                lambda: (
+                    len(ca.account_posts) == 2
+                    and log.read_text().count("ACME account registered, kid") == 2
+                ),
+                proc,
+                ca,
+                log,
+                "restart did not register the existing ML-DSA-65 account",
+            )
+            assert ca.account_posts[-1] == (False, "ML-DSA-65")
+            assert ca.key_file.read_bytes() == promoted and not pending.exists()
+            assert len(ca.changes) == 1
+        assert ca.eab_checked == (2 if scenario == "roll-eab" else 0)
+        assert not ca.failures, ca.failures
+
+    print(f"PASS {scenario}: {changes} keyChange POST(s), active account {expected}")
+
+
 @contextmanager
 def running_ca(path, scenario, cert, key, names, factory=None):
     stopping = threading.Event()
@@ -2196,8 +8092,18 @@ def wait_for(predicate, proc, ca, log, explanation, timeout=14):
 
 
 def run_case(nginx, root, cert, key, scenario):
+    if scenario == "ari-bad-window-local":
+        for variant in ARI_BAD_WINDOW:
+            run_case(nginx, root, cert, key, variant)
+        return
     if scenario in MLDSA:
         run_mldsa_case(nginx, root, cert, key, scenario)
+        return
+    if scenario in RECOVERY:
+        run_recovery_case(nginx, root, cert, key, scenario)
+        return
+    if scenario in ROLLOVER or scenario in {"roll-no-provider", "roll-no-threads"}:
+        run_rollover_case(nginx, root, cert, key, scenario)
         return
     path = root / scenario
     path.mkdir()
@@ -2207,7 +8113,15 @@ def run_case(nginx, root, cert, key, scenario):
     log.touch()
     with ExitStack() as cleanup:
         names = (
-            (NAME, OTHER) if scenario in {"crossed-hold", "mixed-policy"} else (NAME,)
+            (NAME, OTHER)
+            if scenario in {"crossed-hold", "mixed-policy", "ari-retry-min"}
+            else (NAME, OTHER, THIRD)
+            if scenario == "ari-chain-due-first"
+            else (OTHER, THIRD, NAME)
+            if scenario == "ari-fresh-ahead-due"
+            else (OTHER, THIRD)
+            if scenario == "ari-classical-due"
+            else (NAME,)
         )
         ca = cleanup.enter_context(running_ca(path, scenario, cert, key, names))
         other = None
@@ -2261,11 +8175,15 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
             "retry-after-max",
             "classical-crossed-hold",
             "pq-alt-classical",
+            "pq-renew",
+            *ARI_CASES,
         }
         else "1s"
     )
     # An MTC proof is not an X.509 signature, so a chain anchor cannot pass it.
-    unanchored = {"pq-mtc", *MTC_EXPECT} - {"pq-mtc-good-issuance"}
+    unanchored = {"pq-mtc", "pq-store-unanchored", *MTC_EXPECT} - {
+        "pq-mtc-good-issuance"
+    }
     issuance = (
         "" if scenario in unanchored else f"autocert_ca_issuance_certificate {cert};"
     )
@@ -2312,6 +8230,7 @@ http {{
     {issuance}
     {mtc}
     autocert_store_path {path}/store;
+    autocert_store_layout {"certbot" if scenario in CERTBOT_CASES else "default"};
     autocert_renew_before 1h;
     autocert_runtime_ttl {ttl};
     {config_profile}
@@ -2347,8 +8266,85 @@ http {{
         )
         notes = checked.stderr.decode() + log.read_text()
         assert "acme=classic(backend-algorithms-unavailable)" in notes, notes
-    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    if scenario == "pq-alt-publish-fail":
+        reserved = pq_snapshot(path).with_name("standalone.tmp")
+        reserved.parent.parent.mkdir(mode=0o700)
+        reserved.parent.mkdir(mode=0o700)
+        target = path / "reserved-target"
+        target.write_bytes(b"fixture data")
+        reserved.symlink_to(target)
+    initial_env = None
+    if scenario == "pq-store-first-crash" or scenario.startswith("pq-store-noreplace"):
+        interposer = path / "standalone-crash.so"
+        subprocess.run(
+            [
+                "cc",
+                "-shared",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-o",
+                interposer,
+                Path(__file__).with_name("standalone-crash.c"),
+                "-ldl",
+            ],
+            check=True,
+            timeout=15,
+        )
+        mode = (
+            "stage"
+            if scenario == "pq-store-first-crash"
+            else scenario.removeprefix("pq-store-")
+        )
+        initial_env = os.environ | {
+            "LD_PRELOAD": str(interposer),
+            "PQC_FIXTURE_CRASH": mode,
+        }
+    proc = subprocess.Popen(nginx_args, env=initial_env, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
+    if scenario == "pq-store-first-crash":
+        check_pq_first_crash(path, ca, nginx_args, proc, cleanup)
+        return
+    if scenario.startswith("pq-store-noreplace"):
+        check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario)
+        return
+    if scenario == "pq-cache":
+        check_pq_cache(path, ca, nginx_args, proc)
+        return
+    if scenario == "pq-select":
+        check_pq_select(path, ca, nginx_args, proc)
+        return
+    if scenario == "pq-hot":
+        check_pq_hot(path, ca, nginx_args, proc)
+        return
+    if scenario == "pq-renew":
+        check_pq_renew(path, ca, nginx_args, proc, cleanup)
+        return
+    if scenario == "pq-renew-multiworker":
+        check_pq_renew_multiworker(path, ca, nginx_args, proc, cleanup)
+        return
+    if scenario in ARI_CASES:
+        check_ari(path, ca, nginx_args, proc, cleanup)
+        return
+    if scenario in STORE_CASES:
+        check_pq_store(path, ca, nginx_args, proc, cleanup)
+        return
+    if scenario == "pq-alt-publish-fail":
+        wait_for(
+            lambda: "ML-DSA-65 order failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            "standalone publication did not fail",
+        )
+        assert not pq_snapshot(path).exists()
+        assert reserved.is_symlink() and target.read_bytes() == b"fixture data"
+        assert not ca.alt_polls, "alternate polled after standalone failure"
+        assert 'refusing reserved PQ file "standalone.tmp"' in log.read_text()
+        assert "publication failed" in log.read_text()
+        print("PASS pq-alt-publish-fail: no alternate poll without publication")
+        return
     if scenario in {"classical-long-hold", "classical-download-hold"}:
         wait_for(
             lambda: ca.hold_started is not None,
@@ -2404,7 +8400,7 @@ http {{
             "paused PQ order contacted the CA during its hold"
         )
         wait_for(
-            lambda: "ML-DSA-65 order validated (not published)" in log.read_text(),
+            lambda: PQ_VALIDATED in log.read_text(),
             proc,
             ca,
             log,
@@ -2513,12 +8509,16 @@ http {{
         "pq-processing": 1,
         "classical-crossed-hold": 1,
         "alpn-crossed-hold": 1,
+        # PQC-11a: a PQ order that failed after creation is retried after
+        # its backoff step; here the retry succeeds.
+        "gateway-after-new-order": 1,
+        "lost-new-order-response": 1,
     }.get(scenario, 0)
     if scenario in {*MALFORMED, "oversized"}:
         pq_expected = 1
     if pq_expected:
         wait_for(
-            lambda: log.read_text().count("validated (not published)") == pq_expected,
+            lambda: log.read_text().count(PQ_VALIDATED) == pq_expected,
             proc,
             ca,
             log,
@@ -2535,6 +8535,20 @@ http {{
             log,
             "ambiguous poll status did not fail the PQ order",
         )
+    if scenario == "mismatch":
+        # PQC-11a: the CA keeps answering the wrong profile, so the created
+        # order fails again on its retry after the first backoff step.
+        wait_for(
+            lambda: log.read_text().count("ML-DSA-65 order failed") == 2,
+            proc,
+            ca,
+            log,
+            "mismatched PQ order was not retried after its backoff",
+        )
+    if scenario in {"mismatch", "gateway-after-new-order", "lost-new-order-response"}:
+        # NGX_AUTOCERT_TEST backoff base 5s, less ngx_time() truncation.
+        assert len(ca.pq_times) == 2, ca.pq_times
+        assert ca.pq_times[1] - ca.pq_times[0] > 4, ca.pq_times
     completed = "scheduler sweep completed"
     if scenario == "crossed-hold":
         notes = log.read_text()
@@ -2593,14 +8607,15 @@ http {{
             *(
                 [PQ]
                 * (
-                    1
+                    2
                     if scenario
                     in {
                         "mismatch",
-                        "ambiguous-poll-status",
                         "gateway-after-new-order",
                         "lost-new-order-response",
                     }
+                    else 1
+                    if scenario == "ambiguous-poll-status"
                     else pq_expected
                 )
             ),
@@ -2608,7 +8623,7 @@ http {{
     count = {
         "bad-nonce": 2,
         "bad-nonce-refresh-failure": 2,
-        "mismatch": 1,
+        "mismatch": 2,
         "rejected": 1,
         "ambiguous-type": 2,
         "valid-uri": 1,
@@ -2620,8 +8635,8 @@ http {{
         "retry-after-max": 1,
         "order-not-ready": 1,
         "ambiguous-poll-status": 1,
-        "gateway-after-new-order": 1,
-        "lost-new-order-response": 1,
+        "gateway-after-new-order": 2,
+        "lost-new-order-response": 2,
         "pq-processing": 1,
         "classical-crossed-hold": 1,
         "alpn-crossed-hold": 1,
@@ -2639,6 +8654,22 @@ http {{
         f"PASS {scenario}: classical P-384 published once per name, PQ POSTs={count}",
         flush=True,
     )
+
+
+def expand_scenarios(selected):
+    """Expand the ari-bad-window-local aggregate and drop repeats, in order.
+
+    run_case reuses one directory per scenario name, so a member named both
+    directly and through the aggregate would hit FileExistsError.
+    """
+    expanded = []
+    for scenario in selected:
+        for member in (
+            ARI_BAD_WINDOW if scenario == "ari-bad-window-local" else (scenario,)
+        ):
+            if member not in expanded:
+                expanded.append(member)
+    return expanded
 
 
 def main():
@@ -2672,16 +8703,20 @@ def main():
             "basicConstraints=critical,CA:TRUE",
             "-addext",
             "keyUsage=critical,digitalSignature,keyCertSign,cRLSign",
+            "-addext",
+            "subjectKeyIdentifier=hash",
             "-keyout",
             key,
             "-out",
             cert,
         )
-        for scenario in args.scenarios or (
+        for scenario in expand_scenarios(args.scenarios) or (
             "baseline",
             "bad-nonce",
             "bad-nonce-refresh-failure",
             *MLDSA,
+            *RECOVERY,
+            *ROLLOVER,
             "plain-description",
             "valid-uri",
             "valid-ipv6",
@@ -2715,6 +8750,26 @@ def main():
             "classical-download-hold",
             "pq-poll-exhausted",
             "mixed-policy",
+            "pq-store-default",
+            "pq-cache",
+            "pq-select",
+            "pq-hot",
+            "pq-renew",
+            "pq-renew-multiworker",
+            *sorted(ARI_CASES),
+            "pq-store-noreplace",
+            "pq-store-noreplace-crash",
+            ALT_CRASH,
+            "pq-store-noreplace-race",
+            "pq-store-noreplace-cleanup",
+            "pq-store-noreplace-cleanup-flush",
+            "pq-store-certbot",
+            "pq-store-unanchored",
+            "pq-store-recovery",
+            "pq-store-first-crash",
+            "pq-store-chain-expiry",
+            "pq-store-chain-notyet",
+            *sorted(ALT_STORE_CASES),
             *PQ_REJECTED,
             "pq-mtc",
             *MTC_EXPECT,

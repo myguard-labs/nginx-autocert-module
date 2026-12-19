@@ -290,4 +290,206 @@ http {
 EOF
 expect_accept "IP server_names + autocert_profile under http-01"
 
+# --- Catch-all placeholders "_" and "" ---------------------------------------
+
+# Under an inherited http{} `autocert on`, "_" and "" are skipped with one
+# NOTICE per server instead of the LDH emerg; a server{} that enables autocert
+# itself with only placeholders, one of them "_", is an emerg.
+# Postconfiguration logs to the startup error log, not to the config's
+# error_log, and the notice and the "N name(s) enabled" summary never reach
+# stderr, so these cases pin that log with -e and read it. $1 is one
+# http-level line, so the first server is line 8.
+write_catchall() {
+    cat > "$PREFIX/conf/nginx.conf" <<EOF
+load_module $HTTP_SO;
+error_log $PREFIX/logs/error.log notice;
+events {}
+http {
+    autocert_contact a@b.com;
+    autocert_store_path $PREFIX/store;
+    $1
+$2
+}
+EOF
+}
+
+# Runs `-t` on the written config and leaves its error log in $CATCHALL_LOG,
+# stripped of the timestamp and pid, one "[level] message" per line.
+CATCHALL_RC=0
+CATCHALL_LOG=
+run_catchall() {
+    : > "$PREFIX/logs/error.log"
+    CATCHALL_RC=0
+    "$SERVER_BIN" -t -p "$PREFIX" -e "$PREFIX/logs/error.log" \
+        -c "$PREFIX/conf/nginx.conf" > "$PREFIX/logs/t.out" 2>&1 \
+        || CATCHALL_RC=$?
+    CATCHALL_LOG=$(sed -E 's/^[0-9/]+ [0-9:]+ \[([a-z]+)\] [0-9]+#[0-9]+: /[\1] /' \
+        "$PREFIX/logs/error.log")
+}
+
+catchall_fail() {
+    echo "::error::$1"
+    printf '%s\n' "$CATCHALL_LOG" | sed 's/^/    /'
+    sed 's/^/    out: /' "$PREFIX/logs/t.out"
+    return 1
+}
+
+# $1 label, $2 expected count, $3 exact log line.
+expect_line_count() {
+    local got
+    got=$(grep -cxF -- "$3" <<<"$CATCHALL_LOG" || true)
+    [ "$got" = "$2" ] || catchall_fail "$1: want $2 x [$3], got $got"
+}
+
+# $1 label, $2 expected count, $3 basic regex.
+expect_match_count() {
+    local got
+    got=$(grep -c -- "$3" <<<"$CATCHALL_LOG" || true)
+    [ "$got" = "$2" ] || catchall_fail "$1: want $2 x /$3/, got $got"
+}
+
+# $1 listen text, $2 line of the server block.
+catchall_notice() {
+    printf '%s' '[notice] autocert: catch-all server_name "_" or "" gets no' \
+        " certificate (listen $1); catch-all matching comes from" \
+        ' "listen ... default_server", not from "_": add the listen IP' \
+        ' address to server_name to issue an IP certificate for direct-IP' \
+        ' clients without SNI, or a hostname for clients that send it in' \
+        " $PREFIX/conf/nginx.conf:$2"
+}
+
+# Accepted, no emerg, $2 notices in total, $3 names collected.
+expect_catchall_ok() {
+    local label="$1" notices="$2" names="$3"
+    [ "$CATCHALL_RC" -eq 0 ] || catchall_fail "$label: rejected (rc=$CATCHALL_RC)"
+    expect_match_count "$label emerg" 0 '^\[emerg\]'
+    expect_match_count "$label notices" "$notices" \
+        '^\[notice\] autocert: catch-all'
+    expect_line_count "$label names" 1 \
+        "[notice] autocert: $names name(s) enabled for issuance across 1 CA(s)"
+}
+
+V4A="127.0.0.1:$PORT"
+V4B="127.0.0.2:$PORT"
+
+# (a) http-level on + `server_name _;` only: accepted, one notice naming both
+# listen addresses, "_" not collected (0 names).
+write_catchall "autocert on;" \
+"    server { listen $V4A default_server; listen $V4B; server_name _; }"
+run_catchall
+expect_catchall_ok "catch-all (a) _ only" 1 0
+expect_line_count "catch-all (a) notice" 1 \
+    "$(catchall_notice "$V4A default_server, $V4B default_server" 8)"
+echo "✓ catch-all (a): server_name _ under http-level autocert on skipped"
+
+# (b) "_" or "" next to real names: the real names are issued, the placeholder
+# is skipped, one notice per server; the second server is not the default.
+write_catchall "autocert on;" \
+"    server { listen $V4A default_server; server_name _ a.example.com; }
+    server { listen $V4A; server_name \"\" b.example.com; }"
+run_catchall
+expect_catchall_ok "catch-all (b) mixed" 2 2
+expect_line_count "catch-all (b) notice 1" 1 \
+    "$(catchall_notice "$V4A default_server" 8)"
+expect_line_count "catch-all (b) notice 2" 1 "$(catchall_notice "$V4A" 9)"
+echo "✓ catch-all (b): real names kept next to _ and \"\""
+
+# (c) `server_name "";` and a server with no server_name (nginx's default "")
+# behave like (a); a server that turns autocert off logs nothing.
+write_catchall "autocert on;" \
+"    server { listen $V4A; server_name \"\"; }
+    server { listen $V4B; }
+    server { listen 127.0.0.3:$PORT; server_name _; autocert off; }"
+run_catchall
+expect_catchall_ok "catch-all (c) empty name" 2 0
+expect_line_count "catch-all (c) notice 1" 1 \
+    "$(catchall_notice "$V4A default_server" 8)"
+expect_line_count "catch-all (c) notice 2" 1 \
+    "$(catchall_notice "$V4B default_server" 9)"
+echo "✓ catch-all (c): server_name \"\" and no server_name skipped"
+
+# (d) `autocert on` inside a server with a "_" and no name that can be issued
+# (only placeholders, regex, leading-dot or non-dns-01 wildcard names) asks for
+# a certificate that cannot be issued: emerg. "_" already failed the LDH gate
+# before, so no config that loaded breaks.
+CATCHALL_EMERG='[emerg] autocert: "autocert on" is set in a server whose'\
+' server_name includes "_" but has no name to issue (only placeholders,'\
+' regex, leading-dot or non-dns-01 wildcard names); add a hostname or the'\
+" listen IP address to server_name in $PREFIX/conf/nginx.conf:8"
+for sn in _ '_ ""' '_ ~^re\.example\.com$' '_ .example.com' \
+    '_ *.example.com' '_ ~^re\.example\.com$ .example.com'; do
+    write_catchall "" "    server { listen $V4A; server_name $sn; autocert on; }"
+    run_catchall
+    [ "$CATCHALL_RC" -ne 0 ] \
+        || catchall_fail "catch-all (d) server_name $sn: accepted"
+    expect_line_count "catch-all (d) server_name $sn" 1 "$CATCHALL_EMERG"
+    echo "✓ catch-all (d): server-level autocert on + server_name $sn rejected"
+done
+
+# (d2) server-level `autocert on` + `server_name "";` only was accepted before
+# (a runtime-only catch-all gateway): still accepted, with exactly one notice.
+write_catchall "" "    server { listen $V4A; server_name \"\"; autocert on; }"
+run_catchall
+expect_catchall_ok "catch-all (d2) local + \"\" only" 1 0
+expect_line_count "catch-all (d2) notice" 1 \
+    "$(catchall_notice "$V4A default_server" 8)"
+echo "✓ catch-all (d2): server-level autocert on + server_name \"\" accepted"
+
+# (d3) the same without a server_name directive (nginx's default ""): accepted.
+write_catchall "" "    server { listen $V4A; autocert on; }"
+run_catchall
+expect_catchall_ok "catch-all (d3) local + no server_name" 1 0
+expect_line_count "catch-all (d3) notice" 1 \
+    "$(catchall_notice "$V4A default_server" 8)"
+echo "✓ catch-all (d3): server-level autocert on without server_name accepted"
+
+# (d4) the same "_" + regex under an inherited http-level enable is not the
+# server's own request: accepted with the notice, nothing collected.
+write_catchall "autocert on;" \
+"    server { listen $V4A; server_name _ ~^re\\.example\\.com\$; }"
+run_catchall
+expect_catchall_ok "catch-all (d4) inherited + _ regex" 1 0
+echo "✓ catch-all (d4): inherited autocert on with _ and a regex name accepted"
+
+# (d) boundaries: a server-level enable with one real name next to "_", or
+# with an autocert_wildcard to issue, is accepted with the notice.
+write_catchall "" \
+"    server { listen $V4A; server_name _ a.example.com; autocert on; }"
+run_catchall
+expect_catchall_ok "catch-all (d) local + real name" 1 1
+write_catchall "autocert_challenge dns-01; autocert_dns_hook_add /bin/true;
+    autocert_dns_hook_remove /bin/true;" \
+"    server { listen $V4A; server_name _; autocert on;
+        autocert_wildcard *.example.com; }"
+run_catchall
+expect_catchall_ok "catch-all (d) local + wildcard" 1 1
+# "_" + a leading-label wildcard server_name under dns-01: that wildcard
+# reaches add_name, so it is the name to issue and there is no emerg.
+write_catchall "autocert_challenge dns-01; autocert_dns_hook_add /bin/true;
+    autocert_dns_hook_remove /bin/true;" \
+"    server { listen $V4A; server_name _ *.example.com; autocert on; }"
+run_catchall
+expect_catchall_ok "catch-all (d) local + _ dns-01 wildcard name" 1 1
+# "_" + a regex name next to a server autocert_wildcard: the wildcard is the
+# name to issue, so no emerg.
+write_catchall "autocert_challenge dns-01; autocert_dns_hook_add /bin/true;
+    autocert_dns_hook_remove /bin/true;" \
+"    server { listen $V4A; server_name _ ~^re\\.example\\.com\$; autocert on;
+        autocert_wildcard *.example.com; }"
+run_catchall
+expect_catchall_ok "catch-all (d) local + _ regex + wildcard" 1 1
+echo "✓ catch-all (d): server-level enable with a name to issue accepted"
+
+# (e) Negative control: any other non-LDH, non-IP name still fails the LDH
+# gate, so a typo is never silently dropped like a placeholder. That emerg
+# names the end of http{} (line 9), where postconfiguration runs.
+for bad in exa..mple.com -- _foo __; do
+    write_catchall "autocert on;" "    server { listen $V4A; server_name $bad; }"
+    run_catchall
+    [ "$CATCHALL_RC" -ne 0 ] || catchall_fail "catch-all (e) $bad: accepted"
+    expect_line_count "catch-all (e) $bad" 1 \
+        "[emerg] autocert: \"$bad\" is not a valid DNS name or IP address (bad or oversized LDH label, illegal character, or leading/trailing hyphen) in $PREFIX/conf/nginx.conf:9"
+    echo "✓ catch-all (e): server_name $bad still rejected"
+done
+
 echo "✓✓ config-time rejection checks verified"
