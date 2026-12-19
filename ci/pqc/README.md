@@ -234,26 +234,32 @@ selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
 
 ## Standalone authentication under `autocert_pqc require`
 
-For `pq-select-strict`, configure the pinned nginx build with `AUTOCERT_TEST=1`,
+For `pq-select-strict` and `pq-strict-routing`, configure the pinned nginx build
+with `AUTOCERT_TEST=1`,
 `AUTOCERT_TEST_PQC_REQUIRE=1` and `AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1`.
-The experimental CI job runs this scenario against its separate standalone
+The experimental CI job runs these scenarios against its separate standalone
 test build. For a focused local run, use the matching OpenSSL CLI in an offline
 container.
 
 ```bash
 PQC_OPENSSL=/abs/pinned/openssl python3 ci/pqc/test-module-order.py \
-    /abs/standalone-test/nginx pq-select-strict
+    /abs/standalone-test/nginx pq-select-strict pq-strict-routing
 ```
 
 This test build requires the eligible standalone snapshot on full managed
-HTTP TLS handshakes with SNI over TCP. The fixture verifies the configured
-local trust root and hostname, the exact leaf, the ML-DSA-65 handshake signature,
+HTTP TLS handshakes over TCP. The fixtures verify the configured local trust
+root and DNS or IP identity, the exact leaf, the ML-DSA-65 handshake signature,
 and the negotiated `X25519MLKEM768` group before checking the HTTP response.
 Separate controls cover an advertised root absent from the trusted store, an
 ineligible or missing standalone, and a classical sibling on the same socket.
-The fixture uses a locally constructed snapshot. Issuance provenance and
-production config acceptance remain with PQC-18. The key-exchange and ACME
-transport fixtures use the build with only the first two flags.
+The routing fixture checks a strict listener default without SNI, including an
+explicitly configured local IP, and a strict SNI route behind an auto default.
+It also checks an undeclared listener IP, IP-literal SNI, DNS/IP SAN mismatches,
+and classical auto handshakes both as the listener default and by SNI.
+The routing fixture plants local snapshots without an ACME server.
+Issuance provenance and production config acceptance remain with PQC-18.
+The key-exchange and ACME transport fixtures use the build with only the first
+two flags.
 
 ## ACME transport under `autocert_pqc require`
 

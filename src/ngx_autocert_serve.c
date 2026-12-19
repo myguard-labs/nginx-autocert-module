@@ -1440,10 +1440,10 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     }
 
 #if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST)
-    /* Scope this test policy to full, SNI-bearing HTTP handshakes over TCP.
+    /* Scope this test policy to full HTTP handshakes over TCP.
      * The challenge branch above retains its own credential policy. */
     require_standalone = vhost->pq_load == NGX_AUTOCERT_PQ_SERVE_REQUIRE
-                         && servername != NULL && !SSL_session_reused(ssl_conn)
+                         && !SSL_session_reused(ssl_conn)
                          && c->listening->type == SOCK_STREAM
                          && (c->sockaddr->sa_family == AF_INET
 #if (NGX_HAVE_INET6)
@@ -1479,7 +1479,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         if (sctx->names == NULL
             || ngx_http_autocert_local_ip(c, vhost, &host) != NGX_OK)
         {
-            return 1;                     /* keep listener fallback */
+            return !require_standalone;   /* no configured local identity */
         }
 
     } else {
@@ -1607,7 +1607,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         u_char     *dot;
 
         if (servername == NULL) {
-            return 1;                     /* local IP needs an exact name */
+            return !require_standalone;   /* local IP needs an exact name */
         }
 
         dot = ngx_strlchr(host.data, host.data + host.len, '.');

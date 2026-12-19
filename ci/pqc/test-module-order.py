@@ -2565,8 +2565,8 @@ def check_pq_cache(path, ca, nginx_args, proc):
 PQ_SELECT_SIGALGS = "ECDSA+SHA256:ECDSA+SHA384:rsa_pss_rsae_sha256"
 
 
-def pq_select_chain(path, subject, label):
-    """A self-signed ML-DSA-65 CA and a leaf for NAME issued by it."""
+def pq_select_chain(path, subject, label, *, san=f"DNS:{NAME}"):
+    """A self-signed ML-DSA-65 CA and a leaf issued by it."""
     ca_key, ca_pem = path / f"{label}-ca.key", path / f"{label}-ca.pem"
     openssl(
         "req", "-x509", "-newkey", "ML-DSA-65", "-nodes", "-keyout", ca_key,
@@ -2580,7 +2580,7 @@ def pq_select_chain(path, subject, label):
         "req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-keyout", leaf_key,
         "-out", leaf_csr, "-subj", f"/CN={NAME}",
     )  # fmt: skip
-    ext.write_text(f"subjectAltName=DNS:{NAME}\n", encoding="ascii")
+    ext.write_text(f"subjectAltName={san}\n", encoding="ascii")
     openssl(
         "x509", "-req", "-in", leaf_csr, "-CA", ca_pem, "-CAkey", ca_key,
         "-out", leaf_pem, "-days", 1, "-extfile", ext, "-set_serial", 7,
@@ -2718,14 +2718,27 @@ def check_pq_select(path, ca, nginx_args, proc):
     print("PASS pq-select: standalone leaf only for ML-DSA-65 + issuer match")
 
 
-def pq_strict_client(port, name, trust, *, groups, advertise=None):
+def pq_strict_client(
+    port,
+    name,
+    trust,
+    *,
+    groups,
+    advertise=None,
+    address="127.0.0.1",
+    send_sni=True,
+    verify_ip=None,
+):
     cmd = [
         os.environ.get("PQC_OPENSSL", "openssl"), "s_client",
-        "-connect", f"127.0.0.1:{port}", "-servername", name,
-        "-tls1_3", "-groups", groups, "-showcerts", "-state", "-ign_eof",
-        "-verify_hostname", name, "-verify_return_error",
+        "-connect", f"{address}:{port}", "-tls1_3", "-groups", groups,
+        "-showcerts", "-state", "-ign_eof", "-verify_return_error",
         "-no-CAfile", "-no-CApath", "-no-CAstore", "-verifyCAfile", str(trust),
     ]  # fmt: skip
+    cmd += ["-servername", name] if send_sni else ["-noservername"]
+    cmd += (
+        ["-verify_hostname", name] if verify_ip is None else ["-verify_ip", verify_ip]
+    )
     if advertise is not None:
         cmd += ["-requestCAfile", str(advertise)]
     return subprocess.run(
@@ -2735,6 +2748,25 @@ def pq_strict_client(port, name, trust, *, groups, advertise=None):
         timeout=10,
         check=False,
     )
+
+
+def pq_strict_verify(result, label, expected_leaf, group_line, auth, body):
+    wire = result.stdout
+    assert result.returncode == 0, (label, result.stderr.decode())
+    assert b"Verify return code: 0 (ok)" in wire, (label, wire[-1600:])
+    assert pem_der(wire) == pem_der(expected_leaf.read_bytes()), label
+    assert b"New, TLSv1.3" in wire, (label, wire[-1600:])
+    assert group_line in wire.splitlines(), (label, wire[-1600:])
+    assert f"Peer signature type: {auth}\n".encode() in wire, (label, wire[-1600:])
+    assert b"HTTP/1.1 200 OK" in wire and body in wire, (label, wire[-1600:])
+    print(f"PASS {label}: verified {auth} leaf, {group_line.decode()}, HTTP 200")
+
+
+def pq_strict_reject(result, label, error):
+    assert result.returncode != 0, f"{label}: TLS unexpectedly succeeded"
+    assert error in result.stderr, (label, result.stderr.decode())
+    assert b"HTTP/1." not in result.stdout, (label, result.stdout[-1600:])
+    print(f"PASS {label}: {error.decode()}, no HTTP response")
 
 
 def check_pq_strict(path, ca, nginx_args, proc):
@@ -2800,26 +2832,6 @@ http {{
         with socket.socket() as probe:
             return probe.connect_ex(("127.0.0.1", port)) == 0
 
-    def verify_wire(result, label, expected_leaf, group_line, auth, body):
-        wire = result.stdout
-        assert result.returncode == 0, (label, result.stderr.decode())
-        assert b"Verify return code: 0 (ok)" in wire, (label, wire[-1600:])
-        assert pem_der(wire) == pem_der(expected_leaf.read_bytes()), label
-        assert b"New, TLSv1.3" in wire, (label, wire[-1600:])
-        assert group_line in wire.splitlines(), (label, wire[-1600:])
-        assert f"Peer signature type: {auth}\n".encode() in wire, (label, wire[-1600:])
-        assert b"HTTP/1.1 200 OK" in wire and body in wire, (label, wire[-1600:])
-        print(
-            f"PASS pq-select-strict {label}: verified {auth} leaf, "
-            f"{group_line.decode()}, HTTP 200"
-        )
-
-    def reject_wire(result, label, error):
-        assert result.returncode != 0, f"{label}: TLS unexpectedly succeeded"
-        assert error in result.stderr, (label, result.stderr.decode())
-        assert b"HTTP/1." not in result.stdout, (label, result.stdout[-1600:])
-        print(f"PASS pq-select-strict {label}: {error.decode()}, no HTTP response")
-
     hybrid = "X25519MLKEM768"
     fatal = b"alert read:fatal:internal error"
     child = subprocess.Popen(
@@ -2828,9 +2840,9 @@ http {{
     try:
         wait_for(listening, child, ca, log, "TCP listener not ready")
         result = pq_strict_client(port, NAME, root, groups=hybrid, advertise=root)
-        verify_wire(
+        pq_strict_verify(
             result,
-            "standalone",
+            "pq-select-strict standalone",
             leaf,
             b"Negotiated TLS1.3 group: X25519MLKEM768",
             "mldsa65",
@@ -2838,23 +2850,29 @@ http {{
         )
 
         result = pq_strict_client(port, NAME, ca.cert, groups=hybrid, advertise=root)
-        reject_wire(result, "advertised-root-untrusted", b"certificate verify failed")
+        pq_strict_reject(
+            result,
+            "pq-select-strict advertised-root-untrusted",
+            b"certificate verify failed",
+        )
 
         # A classical fallback would validate with these trust files.
         result = pq_strict_client(port, NAME, ca.cert, groups=hybrid)
-        reject_wire(result, "standalone-ineligible-without-ca-name", fatal)
+        pq_strict_reject(
+            result, "pq-select-strict standalone-ineligible-without-ca-name", fatal
+        )
 
         missing_classic = path / "store" / OTHER / "fullchain.pem"
         result = pq_strict_client(
             port, OTHER, missing_classic, groups=hybrid, advertise=root
         )
-        reject_wire(result, "standalone-absent", fatal)
+        pq_strict_reject(result, "pq-select-strict standalone-absent", fatal)
 
         sibling = path / "store" / THIRD / "fullchain.pem"
         result = pq_strict_client(port, THIRD, sibling, groups="P-256")
-        verify_wire(
+        pq_strict_verify(
             result,
-            "classical-sibling",
+            "pq-select-strict classical-sibling",
             sibling,
             b"Peer Temp Key: ECDH, prime256v1, 256 bits",
             "ecdsa_secp256r1_sha256",
@@ -2864,6 +2882,194 @@ http {{
         stop_nginx(child)
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
     assert not ca.failures, ca.failures
+
+
+def plant_pq_routing_snapshot(path, name, root, leaf, key):
+    """Write a local snapshot with the real leaf validity and trust anchor."""
+    snapshot = path / "store" / ".pqc" / name / "standalone"
+    snapshot.parent.parent.mkdir(mode=0o700, exist_ok=True)
+    snapshot.parent.mkdir(mode=0o700)
+    chain, private_key = leaf.read_bytes(), key.read_bytes()
+    dates, _ = openssl("x509", "-noout", "-dates", "-dateopt", "iso_8601", data=chain)
+    before, after = (
+        line.split("=", 1)[1].replace(" ", "T") for line in dates.decode().splitlines()
+    )
+    anchor = sha256(pem_der(root.read_bytes()))
+    header = (
+        "autocert-pq 1\nvariant=standalone\nalgorithm=ML-DSA-65\n"
+        f"identifier={name}\nprofile={PQ}\nchallenge=tls-alpn-01\n"
+        "authorization=unknown\n"
+        f"directory_sha256={sha256(b'local directory')}\n"
+        f"order_sha256={sha256(b'local order')}\n"
+        f"certificate_url_sha256={sha256(b'local certificate')}\n"
+        f"not_before={before}\nnot_after={after}\ntrust=x509\nproof=absent\n"
+        f"anchor_sha256={anchor}\nlandmarks_sha256=-\nsubtrees_sha256=-\n"
+        f"chain_bytes={len(chain)}\nkey_bytes={len(private_key)}\n\n"
+    )
+    snapshot.write_bytes(header.encode("ascii") + chain + private_key)
+    snapshot.chmod(0o600)
+
+
+def check_pq_strict_routing(nginx, path):
+    """PQC-14c: distinguish TLS listener policy, SNI and the verified identity."""
+    path.mkdir()
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    ip, wrong_ip, undeclared_ip = "127.0.0.1", "127.0.0.2", "127.0.0.3"
+    dns_credential = pq_select_chain(path, "Routing DNS Root", "routing-dns")
+    ip_credential = pq_select_chain(
+        path, "Routing IP Root", "routing-ip", san=f"IP:{ip}"
+    )
+    plant_pq_routing_snapshot(path, NAME, *dns_credential)
+    plant_pq_routing_snapshot(path, ip, *ip_credential)
+    # The identifier and key are consistent, but the DNS-only leaf has no IP SAN.
+    plant_pq_routing_snapshot(path, wrong_ip, *dns_credential)
+    dns_root, dns_leaf, _ = dns_credential
+    ip_root, ip_leaf, _ = ip_credential
+
+    ordinary, ordinary_key = path / "ordinary.pem", path / "ordinary.key"
+    openssl(
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-nodes", "-keyout", ordinary_key, "-out", ordinary, "-days", 1,
+        "-subj", f"/CN={THIRD}",
+        "-addext",
+        f"subjectAltName=DNS:{THIRD},IP:{ip},IP:{wrong_ip},IP:{undeclared_ip}",
+    )  # fmt: skip
+
+    with socket.socket() as primary, socket.socket() as secondary:
+        primary.bind((ip, 0))
+        secondary.bind((ip, 0))
+        strict_port, auto_port = primary.getsockname()[1], secondary.getsockname()[1]
+
+    conf, log = path / "routing.conf", path / "routing.log"
+    conf.write_text(
+        f"""
+daemon off;
+master_process off;
+pid {path}/routing.pid;
+error_log {log} debug;
+events {{ worker_connections 64; }}
+http {{
+    ssl_protocols TLSv1.3;
+    ssl_session_cache off;
+    ssl_session_tickets off;
+    ssl_certificate {ordinary};
+    ssl_certificate_key {ordinary_key};
+    autocert_store_path {path}/store;
+    autocert_ca https://127.0.0.1:9/directory;
+    autocert_ca_trusted_certificate {path}/missing-acme-trust.pem;
+    server {{
+        listen {ip}:{strict_port} ssl default_server;
+        listen {wrong_ip}:{strict_port} ssl default_server;
+        listen {undeclared_ip}:{strict_port} ssl default_server;
+        listen {ip}:{auto_port} ssl;
+        server_name {NAME} {ip} {wrong_ip};
+        autocert on;
+        autocert_pqc require;
+        return 200 "strict listener";
+    }}
+    server {{
+        listen {ip}:{strict_port} ssl;
+        listen {ip}:{auto_port} ssl default_server;
+        server_name {THIRD};
+        autocert on;
+        autocert_pqc auto;
+        return 200 "ordinary sibling";
+    }}
+}}
+""",
+        encoding="ascii",
+    )
+
+    def listening():
+        with socket.socket() as probe:
+            return probe.connect_ex((ip, strict_port)) == 0
+
+    hybrid = "X25519MLKEM768"
+    hybrid_line = f"Negotiated TLS1.3 group: {hybrid}".encode()
+    classical_line = b"Peer Temp Key: ECDH, prime256v1, 256 bits"
+    fatal = b"alert read:fatal:internal error"
+    ip_route = {"send_sni": False, "verify_ip": ip}
+    label = "pq-strict-routing"
+    child = subprocess.Popen(
+        [nginx, "-p", str(path), "-c", str(conf), "-e", str(log)],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        wait_for(listening, child, None, log, "TCP listener not ready")
+        result = pq_strict_client(
+            strict_port, ip, ip_root, groups=hybrid, advertise=ip_root, **ip_route
+        )
+        pq_strict_verify(
+            result, f"{label} strict-default-ip", ip_leaf,
+            hybrid_line, "mldsa65", b"strict listener",
+        )  # fmt: skip
+
+        # A classical fallback could validate this IP under the supplied trust.
+        result = pq_strict_client(strict_port, ip, ordinary, groups=hybrid, **ip_route)
+        pq_strict_reject(result, f"{label} strict-default-without-ca-name", fatal)
+
+        result = pq_strict_client(
+            strict_port, wrong_ip, ordinary, address=wrong_ip, groups=hybrid,
+            advertise=dns_root, send_sni=False, verify_ip=wrong_ip,
+        )  # fmt: skip
+        pq_strict_reject(result, f"{label} dns-leaf-in-ip-slot", fatal)
+        assert (
+            f'ignoring PQ standalone snapshot for "{wrong_ip}": '
+            "leaf does not cover the identifier" in log.read_text()
+        ), wrong_ip
+
+        result = pq_strict_client(
+            strict_port, undeclared_ip, ordinary, address=undeclared_ip, groups=hybrid,
+            advertise=ip_root, send_sni=False, verify_ip=undeclared_ip,
+        )  # fmt: skip
+        pq_strict_reject(result, f"{label} strict-default-undeclared-ip", fatal)
+
+        result = pq_strict_client(
+            auto_port, ip, ip_root, groups=hybrid, advertise=ip_root, verify_ip=ip
+        )
+        pq_strict_reject(result, f"{label} ip-literal-sni", fatal)
+
+        result = pq_strict_client(
+            auto_port, NAME, dns_root, groups=hybrid, advertise=dns_root
+        )
+        pq_strict_verify(
+            result, f"{label} strict-sni-on-auto-default", dns_leaf,
+            hybrid_line, "mldsa65", b"strict listener",
+        )  # fmt: skip
+
+        result = pq_strict_client(
+            auto_port, NAME, dns_root, groups=hybrid, advertise=dns_root, verify_ip=ip
+        )
+        pq_strict_reject(
+            result, f"{label} dns-route-verified-as-ip", b"IP address mismatch"
+        )
+        result = pq_strict_client(
+            strict_port,
+            THIRD,
+            ip_root,
+            groups=hybrid,
+            advertise=ip_root,
+            send_sni=False,
+        )
+        pq_strict_reject(
+            result, f"{label} ip-route-verified-as-dns", b"hostname mismatch"
+        )
+
+        result = pq_strict_client(strict_port, THIRD, ordinary, groups="P-256")
+        pq_strict_verify(
+            result, f"{label} auto-sni-on-strict-default", ordinary,
+            classical_line, "ecdsa_secp256r1_sha256", b"ordinary sibling",
+        )  # fmt: skip
+        result = pq_strict_client(
+            auto_port, THIRD, ordinary, groups="P-256", **ip_route
+        )
+        pq_strict_verify(
+            result, f"{label} auto-default-no-sni", ordinary,
+            classical_line, "ecdsa_secp256r1_sha256", b"ordinary sibling",
+        )  # fmt: skip
+    finally:
+        stop_nginx(child)
 
 
 def pq_hot_snapshot(path, valid, label, not_after=None):
@@ -8231,7 +8437,7 @@ def wait_for(predicate, proc, ca, log, explanation, timeout=14):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         assert proc.poll() is None, f"nginx exited: {log.read_text()[-2500:]}"
-        assert not ca.failures, ca.failures
+        assert ca is None or not ca.failures, ca.failures
         if predicate():
             return
         time.sleep(0.05)
@@ -8243,6 +8449,9 @@ def run_case(nginx, root, cert, key, scenario):
     if scenario == "ari-bad-window-local":
         for variant in ARI_BAD_WINDOW:
             run_case(nginx, root, cert, key, variant)
+        return
+    if scenario == "pq-strict-routing":
+        check_pq_strict_routing(nginx, root / scenario)
         return
     if scenario in MLDSA:
         run_mldsa_case(nginx, root, cert, key, scenario)
