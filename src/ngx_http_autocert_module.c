@@ -1403,8 +1403,7 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
         if (ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS) {
 #if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST)
             const char *test_policy = "key exchange and standalone "
-                "authentication for full managed HTTP TLS handshakes "
-                "with SNI over TCP";
+                "authentication for full managed HTTP TLS handshakes over TCP";
 #else
             const char *test_policy = "key exchange only";
 #endif
