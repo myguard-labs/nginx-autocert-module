@@ -71,6 +71,46 @@ elif [ "${PQC_POLICY_HYBRID:-0}" = 1 ]; then
     tls_status='hybrid-groups-configured'
 fi
 
+check_count() {
+    if [ "$checks_run" -eq 0 ]; then
+        printf 'Unknown PQC policy check %s\n' "${PQC_POLICY_CASE:-}" >&2
+        exit 1
+    fi
+}
+
+# The pinned standalone test build has HTTP/3 and the strict TLS backend.
+if [ "${PQC_POLICY_QUIC:-0}" = 1 ]; then
+    quic="listen 127.0.0.1:$PORT quic;"
+    tcp="listen 127.0.0.1:$PORT ssl;"
+    strict='server_name strict.example.test; autocert_pqc require;'
+    refused='"autocert_pqc require" cannot be enforced for server "strict.example.test" on QUIC listener'
+    check quic-only-require reject "$static server { $quic $strict }" \
+        "$refused \"127.0.0.1:$PORT\""
+    check quic-mixed-require reject "$static server { $tcp $quic $strict }" \
+        "$refused \"127.0.0.1:$PORT\""
+    check quic-ipv6-require reject "$static
+        server { listen [::1]:$PORT quic; $strict }" "$refused \"[::1]:$PORT\""
+    check quic-ipv6-wildcard-require reject "$static
+        server { listen [::]:$PORT quic ipv6only=off; $strict }" "$refused \"[::]:$PORT\""
+    check quic-shared-inherited-require reject "$static autocert_pqc require;
+        server { listen $PORT quic default_server; server_name auto.example.test;
+                 autocert_pqc auto; }
+        server { listen $PORT quic; server_name strict.example.test; }" "$refused \"0.0.0.0:$PORT\""
+    check quic-auto accept "$static
+        server { $quic server_name auto.example.test; autocert_pqc auto; }" \
+        'pqc server "auto.example.test" mode=auto'
+    check quic-unmanaged-require accept "$static
+        server { $quic $strict autocert off; }" 'test is successful'
+    check quic-separate-transport accept "$static
+        server { $tcp $quic server_name auto.example.test; autocert_pqc auto; }
+        server { $tcp $strict }" \
+        'pqc server "strict.example.test" mode=require' \
+        'full managed HTTP TLS handshakes over TCP' \
+        'pqc server "auto.example.test" mode=auto'
+    check_count
+    exit 0
+fi
+
 check default-auto accept "$static server { $managed }" \
     'pqc server "managed.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme=' \
     "pqc CA group 1 mode=auto acme=$acme_fallback"
@@ -183,7 +223,4 @@ check runtime-only-group accept "$static
     'pqc CA group 1 mode=off acme=disabled' \
     '0 name(s) enabled for issuance across 1 CA(s)'
 
-if [ "$checks_run" -eq 0 ]; then
-    printf 'Unknown PQC policy check %s\n' "${PQC_POLICY_CASE:-}" >&2
-    exit 1
-fi
+check_count

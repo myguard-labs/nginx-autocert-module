@@ -502,6 +502,11 @@ strict PQC on HTTPS and ACME. It never allows an autocert-managed fallback to
 a classical credential. The directive has no effect on servers with
 `autocert off`, including their static TLS certificates.
 
+The standalone authentication test build accepts supported `require`
+configurations over TCP only. It rejects a managed `require` server on a
+QUIC listener at configuration validation, including a server configured
+for both TCP and QUIC.
+
 ---
 
 ## Challenges

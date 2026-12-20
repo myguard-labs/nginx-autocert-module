@@ -130,11 +130,12 @@ CONFIG
 ./objs/nginx -p "$scratch/run" -c "$scratch/run/nginx.conf" -t
 build_require() {
   local builddir=$1 standalone=$2 dependencies
+  shift 2
   AUTOCERT_TEST=1 AUTOCERT_TEST_PQC_REQUIRE=1 AUTOCERT_TEST_PQC_REQUIRE_STANDALONE="$standalone" \
     ./configure --builddir="$builddir" \
     --with-debug --with-http_ssl_module --with-threads --add-module="$scratch/addon" \
     --with-ld-opt="-L$scratch/openssl/.openssl/lib" \
-    --with-openssl="$scratch/openssl" --with-openssl-opt=no-tests
+    --with-openssl="$scratch/openssl" --with-openssl-opt=no-tests "$@"
   # The OpenSSL install rule depends on the new Makefile. Reuse the finished
   # pinned install for both test builds.
   touch "$scratch/openssl/.openssl/include/openssl/ssl.h"
@@ -153,7 +154,9 @@ sha256sum "$root/ci/pqc/test-acme-transport.py"
 PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/test-acme-transport.py" \
   "$scratch/nginx/objs-require/nginx"
 
-build_require objs-require-standalone 1
+build_require objs-require-standalone 1 --with-http_v3_module
+SERVER_BIN="$scratch/nginx/objs-require-standalone/nginx" \
+  PQC_POLICY_STATIC=1 PQC_POLICY_QUIC=1 bash "$root/ci/tests/e2e/pqc-policy.sh"
 PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" \
   python3 "$root/ci/pqc/test-module-order.py" \
   "$scratch/nginx/objs-require-standalone/nginx" \
