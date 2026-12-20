@@ -2104,6 +2104,58 @@ ngx_http_autocert_catchall(ngx_conf_t *cf, ngx_http_core_main_conf_t *cmcf,
 }
 
 
+#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST && NGX_HTTP_V3)
+
+static ngx_int_t
+ngx_http_autocert_check_quic_policy(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf)
+{
+    ngx_uint_t                     i, j, k;
+    ngx_http_conf_port_t          *port;
+    ngx_http_conf_addr_t          *addr;
+    ngx_http_core_srv_conf_t     **servers, *cscf;
+    ngx_http_autocert_srv_conf_t  *ascf;
+
+    if (cmcf->ports == NULL) {
+        return NGX_OK;
+    }
+
+    /*
+     * The unoptimized listen table separates TCP and UDP even on the same
+     * port. Each QUIC address has its own vhosts, including shared listeners
+     * whose default server may use a different policy.
+     */
+    port = cmcf->ports->elts;
+    for (i = 0; i < cmcf->ports->nelts; i++) {
+        addr = port[i].addrs.elts;
+        for (j = 0; j < port[i].addrs.nelts; j++) {
+            if (!addr[j].opt.quic) {
+                continue;
+            }
+
+            servers = addr[j].servers.elts;
+            for (k = 0; k < addr[j].servers.nelts; k++) {
+                cscf = servers[k];
+                ascf = cscf->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
+                if (ascf->enable == 1
+                    && ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE)
+                {
+                    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                        "\"autocert_pqc require\" cannot be enforced for "
+                        "server \"%V\" on QUIC listener \"%V\"",
+                        &cscf->server_name, &addr[j].opt.addr_text);
+                    return NGX_ERROR;
+                }
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+#endif
+
+
 static ngx_int_t
 ngx_http_autocert_postconfig(ngx_conf_t *cf)
 {
@@ -2122,6 +2174,12 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
 
     amcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_autocert_module);
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+
+#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST && NGX_HTTP_V3)
+    if (ngx_http_autocert_check_quic_policy(cf, cmcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+#endif
 
     amcf->names = ngx_array_create(cf->pool, 8, sizeof(ngx_str_t));
     if (amcf->names == NULL) {
