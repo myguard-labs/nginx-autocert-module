@@ -234,7 +234,8 @@ selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
 
 ## Standalone authentication under `autocert_pqc require`
 
-For `pq-select-strict` and `pq-strict-routing`, configure the pinned nginx build
+For `pq-select-strict`, `pq-strict-routing`, and `pq-strict-credentials`,
+configure the pinned nginx build
 with `AUTOCERT_TEST=1`,
 `AUTOCERT_TEST_PQC_REQUIRE=1` and `AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1`.
 The experimental CI job runs these scenarios against its separate standalone
@@ -243,7 +244,7 @@ container.
 
 ```bash
 PQC_OPENSSL=/abs/pinned/openssl python3 ci/pqc/test-module-order.py \
-    /abs/standalone-test/nginx pq-select-strict pq-strict-routing
+    /abs/standalone-test/nginx pq-select-strict pq-strict-routing pq-strict-credentials
 ```
 
 This test build requires the eligible standalone snapshot on full managed
@@ -256,7 +257,15 @@ The routing fixture checks a strict listener default without SNI, including an
 explicitly configured local IP, and a strict SNI route behind an auto default.
 It also checks an undeclared listener IP, IP-literal SNI, DNS/IP SAN mismatches,
 and classical auto handshakes both as the listener default and by SNI.
-The routing fixture plants local snapshots without an ACME server.
+The credentials fixture covers a server-level static certificate, an inherited
+HTTP certificate, and a module-generated bootstrap leaf. For each, the strict
+listener serves a verified standalone leaf when one is eligible and fails
+before sending a certificate when the snapshot is absent. The auto listener
+serves the corresponding fallback. The fixture also checks the configured
+`ssl_reject_handshake` alert, nginx client authentication with trusted, missing
+or untrusted client certificates, and the seeded `acme-tls/1` handshake
+including the challenge SAN and critical `acmeIdentifier` extension.
+The routing and credentials fixtures plant local snapshots without an ACME server.
 Issuance provenance and production config acceptance remain with PQC-18.
 The key-exchange and ACME transport fixtures use the build with only the first
 two flags.
