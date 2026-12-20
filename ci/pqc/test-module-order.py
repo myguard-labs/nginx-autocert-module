@@ -2754,8 +2754,37 @@ def pq_strict_client(
     )
 
 
+def pq_lifecycle_body_matches(wire, status, body):
+    marker = f"HTTP/1.1 {status} ".encode()
+    start = wire.find(marker)
+    if start < 0:
+        return False
+    _, separator, actual_body = wire[start:].partition(b"\r\n\r\n")
+    # s_client appends its own close notification after the server response.
+    return bool(separator) and actual_body == body + b"closed\n"
+
+
+def pq_lifecycle_worker_exited(log, start, worker):
+    return (
+        re.search(
+            rf"worker process {worker} exited with code 0[ \t]*\r?\n",
+            log[start:],
+            re.MULTILINE,
+        )
+        is not None
+    )
+
+
 def pq_strict_verify(
-    result, label, expected_leaf, group_line, auth, body, *, status=200
+    result,
+    label,
+    expected_leaf,
+    group_line,
+    auth,
+    body,
+    *,
+    status=200,
+    exact_body=False,
 ):
     wire = result.stdout
     assert result.returncode == 0, (label, result.stderr.decode())
@@ -2768,6 +2797,8 @@ def pq_strict_verify(
         label,
         wire[-1600:],
     )
+    if exact_body:
+        assert pq_lifecycle_body_matches(wire, status, body), (label, wire[-1600:])
     print(f"PASS {label}: verified {auth} leaf, {group_line.decode()}, HTTP {status}")
 
 
@@ -3108,6 +3139,142 @@ def check_pq_seeded_alpn(port, keyauth):
         re.MULTILINE,
     ), parsed
     print("PASS pq-strict-credentials acme-tls/1: SAN and critical acmeIdentifier")
+
+
+def check_pq_strict_lifecycle(nginx, path):
+    """Exercise the same local snapshot across restart and graceful reload."""
+    path.mkdir(parents=True)
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    credential = pq_select_chain(path, "Lifecycle Root", "lifecycle")
+    plant_pq_standalone_snapshot(path, NAME, *credential)
+    root, leaf, _ = credential
+    ordinary, ordinary_key = path / "ordinary.pem", path / "ordinary.key"
+    openssl(
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-nodes", "-keyout", ordinary_key, "-out", ordinary, "-days", 1,
+        "-subj", f"/CN={THIRD}", "-addext", f"subjectAltName=DNS:{THIRD}",
+    )  # fmt: skip
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    conf, log = path / "lifecycle.conf", path / "lifecycle.log"
+    log.touch()
+
+    def configure(marker):
+        worker_user = "user root;" if os.geteuid() == 0 else ""
+        conf.write_text(
+            f"""
+daemon off;
+{worker_user}
+pid {path}/nginx.pid;
+error_log {log} notice;
+events {{ worker_connections 64; }}
+http {{
+    ssl_protocols TLSv1.3;
+    ssl_session_cache off;
+    ssl_session_tickets off;
+    ssl_certificate {ordinary};
+    ssl_certificate_key {ordinary_key};
+    autocert_store_path {path}/store;
+    autocert_ca https://127.0.0.1:9/directory;
+    autocert_ca_trusted_certificate {path}/missing-acme-trust.pem;
+    server {{
+        listen 127.0.0.1:{port} ssl default_server;
+        server_name {NAME} {OTHER};
+        autocert on;
+        autocert_pqc require;
+        return 200 "strict {marker}";
+    }}
+    server {{
+        listen 127.0.0.1:{port} ssl;
+        server_name {THIRD};
+        autocert on;
+        autocert_pqc auto;
+        return 200 "classical {marker}";
+    }}
+}}
+""",
+            encoding="ascii",
+        )
+
+    def start():
+        return subprocess.Popen(
+            [nginx, "-p", str(path), "-c", str(conf), "-e", str(log)],
+            stdout=subprocess.DEVNULL,
+        )
+
+    def worker_count():
+        return log.read_text().count("start worker process ")
+
+    def ready(child, previous, log_start):
+        wait_for(lambda: worker_count() > previous, child, None, log, "new worker")
+        wait_for(
+            lambda: (
+                "autocert: failed to build ACME client" in log.read_text()[log_start:]
+            ),
+            child,
+            None,
+            log,
+            "ACME isolation",
+        )
+
+    def verify(phase, marker):
+        result = pq_strict_client(
+            port, NAME, root, groups="X25519MLKEM768", advertise=root
+        )
+        pq_strict_verify(
+            result, f"lifecycle strict {phase}", leaf,
+            b"Negotiated TLS1.3 group: X25519MLKEM768", "mldsa65",
+            f"strict {marker}".encode(), exact_body=True,
+        )  # fmt: skip
+        result = pq_strict_client(port, THIRD, ordinary, groups="P-256")
+        pq_strict_verify(
+            result, f"lifecycle classical {phase}", ordinary,
+            b"Peer Temp Key: ECDH, prime256v1, 256 bits", "ecdsa_secp256r1_sha256",
+            f"classical {marker}".encode(), exact_body=True,
+        )  # fmt: skip
+        result = pq_strict_client(
+            port, OTHER, ordinary, groups="X25519MLKEM768", advertise=root
+        )
+        pq_strict_reject(
+            result, f"lifecycle missing {phase}", b"alert read:fatal:internal error"
+        )
+        assert b"-----BEGIN CERTIFICATE-----" not in result.stdout
+
+    configure("initial")
+    log_start = len(log.read_text())
+    child = start()
+    try:
+        ready(child, 0, log_start)
+        verify("initial", "initial")
+        previous, old_pid = worker_count(), child.pid
+        stop_nginx(child)
+        assert child.poll() is not None, "old master did not exit"
+        log_start = len(log.read_text())
+        child = start()
+        assert child.pid != old_pid, "restart reused master process"
+        ready(child, previous, log_start)
+        verify("restarted", "initial")
+        previous = worker_count()
+        old_worker = re.findall(r"start worker process (\d+)", log.read_text())[-1]
+        configure("reloaded")
+        log_start = len(log.read_text())
+        os.kill(child.pid, signal.SIGHUP)
+        ready(child, previous, log_start)
+        wait_for(
+            lambda: pq_lifecycle_worker_exited(log.read_text(), log_start, old_worker),
+            child, None, log, "old worker did not exit",
+        )  # fmt: skip
+
+        def reloaded():
+            result = pq_strict_client(port, THIRD, ordinary, groups="P-256")
+            return b"classical reloaded" in result.stdout
+
+        wait_for(reloaded, child, None, log, "new configuration not serving")
+        verify("reloaded", "reloaded")
+    finally:
+        stop_nginx(child)
 
 
 def check_pq_strict_credentials(nginx, path, source, client_ca, client_ca_key):
@@ -8694,6 +8861,9 @@ def run_case(nginx, root, cert, key, scenario):
         return
     if scenario == "pq-strict-routing":
         check_pq_strict_routing(nginx, root / scenario)
+        return
+    if scenario == "pq-strict-lifecycle":
+        check_pq_strict_lifecycle(nginx, root / scenario)
         return
     if scenario == "pq-strict-credentials":
         for source in ("static", "inherited", "bootstrap"):

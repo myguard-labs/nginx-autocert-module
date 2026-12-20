@@ -234,7 +234,7 @@ selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
 
 ## Standalone authentication under `autocert_pqc require`
 
-For `pq-select-strict`, `pq-strict-routing`, and `pq-strict-credentials`,
+For `pq-select-strict`, `pq-strict-routing`, `pq-strict-credentials`, and `pq-strict-lifecycle`,
 configure the pinned nginx build
 with `AUTOCERT_TEST=1`,
 `AUTOCERT_TEST_PQC_REQUIRE=1` and `AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1`.
@@ -244,7 +244,8 @@ container.
 
 ```bash
 PQC_OPENSSL=/abs/pinned/openssl python3 ci/pqc/test-module-order.py \
-    /abs/standalone-test/nginx pq-select-strict pq-strict-routing pq-strict-credentials
+    /abs/standalone-test/nginx pq-select-strict pq-strict-routing \
+    pq-strict-credentials pq-strict-lifecycle
 ```
 
 This test build requires the eligible standalone snapshot on full managed
@@ -253,6 +254,9 @@ root and DNS or IP identity, the exact leaf, the ML-DSA-65 handshake signature,
 and the negotiated `X25519MLKEM768` group before checking the HTTP response.
 Separate controls cover an advertised root absent from the trusted store, an
 ineligible or missing standalone, and a classical sibling on the same socket.
+
+The lifecycle scenario verifies the same stored leaf and a classical sibling
+before and after a server restart and a graceful configuration reload.
 The routing fixture checks a strict listener default without SNI, including an
 explicitly configured local IP, and a strict SNI route behind an auto default.
 It also checks an undeclared listener IP, IP-literal SNI, DNS/IP SAN mismatches,
