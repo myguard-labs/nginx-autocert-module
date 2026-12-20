@@ -216,6 +216,8 @@ ngx_int_t ngx_autocert_order_start(ngx_autocert_order_t *order);
 ngx_int_t ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
     ngx_uint_t variant, const ngx_autocert_pqc_validation_t *validation);
 
+ngx_uint_t ngx_autocert_order_leaf_is_mtc(X509 *leaf);
+
 /*
  * Config-time check of MTC anchors and optional landmark trust files.
  * The paths are NUL-terminated. Logs any configuration or load error.

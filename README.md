@@ -353,8 +353,24 @@ that order's alternate polls. If memory runs out while
 the links are read, the order skips alternates and keeps the standalone
 certificate. Each validated alternate is published to its own private snapshot.
 The order releases the shared slot between polls so classical renewals keep
-running. Serving still uses the classical store. Configure the CA mapping
-explicitly.
+running. Configure the CA mapping explicitly.
+
+With `autocert_pqc auto`, a TLS 1.3 client can get a current ML-DSA-65
+credential if it supports that signature algorithm and signals trust in the
+certificate path. Annotated X.509 paths need compatible algorithms for every
+certificate signature the client verifies. The module checks ECDSA using the
+issuer keys in the stored path. An ECDSA issuer omitted from that path,
+including an omitted trust anchor, leaves that signature's curve unknown
+and triggers classical fallback. RSASSA-PSS and other unrecognized signature
+schemes also use classical fallback. On a shared TLS backend with
+per-connection Trust Anchor Identifier support, the CA response can include
+a leading `CERTIFICATE PROPERTIES` block for a single certification path.
+A matching TAI request prefers a verified MTC alternate for that name, then
+an annotated standalone credential. A client can also signal trust in the
+standalone chain by naming an issuer with `certificate_authorities`. EC/RSA
+remains available when no eligible PQ path matches. Selection uses the
+validated per-name cache and needs no additional file reads. This
+experimental path has a local package-backed interoperability fixture.
 
 The stored standalone snapshot decides when a name gets its next PQ order;
 `autocert_renew_before` does not apply. With the snapshot's lifetime

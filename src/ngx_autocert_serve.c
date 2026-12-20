@@ -27,11 +27,13 @@
 #include <ngx_http_v3.h>
 #endif
 
+#include <openssl/ec.h>
 #include <openssl/ssl.h>
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
 
 #include <fcntl.h>
+#include <limits.h>
 #if !(NGX_WIN32)
 #include <sys/stat.h>
 #endif
@@ -128,12 +130,12 @@ typedef struct {
 /* One PQ snapshot variant. Each is validated, adopted, kept, removed, purged
  * and backed off on its own: one variant's state never changes another's. */
 typedef struct {
-    ngx_autocert_slot_t slot;    /* the private ML-DSA-65 generation. Only
-                                  * the standalone (index 0) is ever
-                                  * installed, by the PQC-13a selection in
-                                  * cert_cb; mtime/size/uniq record the
-                                  * loaded file and size is the byte tally
-                                  * charge. */
+    ngx_autocert_slot_t slot;    /* ML-DSA-65 generation and file identity */
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    SSL_CREDENTIAL     *credential; /* same generation, with TAI properties */
+    ngx_uint_t          cert_schemes; /* signature schemes for the whole path */
+    unsigned            mtc:1;
+#endif
     time_t              seen_mtime; /* PQC-10b: identity of the last */
     off_t               seen_size;  /* snapshot file given a final */
     ngx_file_uniq_t     seen_uniq;  /* verdict (adopted or rejected) */
@@ -332,7 +334,46 @@ static ngx_uint_t ngx_autocert_pq_client_trusts(SSL *ssl_conn,
 static ngx_uint_t ngx_autocert_pq_selectable(ngx_autocert_slot_t *sl,
     ngx_str_t *host, ngx_uint_t sni, time_t now);
 static ngx_uint_t ngx_autocert_pq_chain_ok(SSL *ssl_conn,
-    ngx_autocert_slot_t *sl, ngx_log_t *log);
+    ngx_autocert_pq_variant_t *pv, ngx_log_t *log);
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+static ngx_autocert_tls_credential_api_t  ngx_autocert_credential_api;
+static int  ngx_autocert_sigalgs_conn_index = -1;
+
+/* TLS 1.3 signature schemes supported for annotated certificate paths. */
+static const struct {
+    int       key;
+    int       curve;
+    int       hash;
+    unsigned  wire;
+} ngx_autocert_cert_schemes[] = {
+    { EVP_PKEY_EC, NID_X9_62_prime256v1, NID_sha256, 0x0403 },
+    { EVP_PKEY_EC, NID_secp384r1, NID_sha384, 0x0503 },
+    { EVP_PKEY_EC, NID_secp521r1, NID_sha512, 0x0603 },
+    { EVP_PKEY_EC, NID_brainpoolP256r1, NID_sha256, 0x081a },
+    { EVP_PKEY_EC, NID_brainpoolP384r1, NID_sha384, 0x081b },
+    { EVP_PKEY_EC, NID_brainpoolP512r1, NID_sha512, 0x081c },
+    { EVP_PKEY_RSA, NID_undef, NID_sha256, 0x0401 },
+    { EVP_PKEY_RSA, NID_undef, NID_sha384, 0x0501 },
+    { EVP_PKEY_RSA, NID_undef, NID_sha512, 0x0601 },
+    { EVP_PKEY_ED25519, NID_undef, NID_undef, 0x0807 },
+    { EVP_PKEY_ED448, NID_undef, NID_undef, 0x0808 },
+    { NID_ML_DSA_44, NID_undef, NID_undef, 0x0904 },
+    { NID_ML_DSA_65, NID_undef, NID_undef, NGX_AUTOCERT_TLS_SIGALG_MLDSA65 },
+    { NID_ML_DSA_87, NID_undef, NID_undef, 0x0906 }
+};
+
+#define NGX_AUTOCERT_CERT_SCHEMES (sizeof(ngx_autocert_cert_schemes) \
+                                  / sizeof(ngx_autocert_cert_schemes[0]))
+#define NGX_AUTOCERT_CERT_SIGALGS_PRESENT      1u
+#define NGX_AUTOCERT_CERT_SIGALGS_UNSUPPORTED  2u
+#define ngx_autocert_cert_scheme_bit(i)        ((ngx_uint_t) 1 << ((i) + 2))
+
+typedef char ngx_autocert_cert_schemes_fit[
+    (NGX_AUTOCERT_CERT_SCHEMES + 2 <= sizeof(ngx_uint_t) * CHAR_BIT) ? 1 : -1];
+
+static void ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
+    ngx_str_t *host, ngx_uint_t sni, time_t now, ngx_log_t *log);
+#endif
 static ngx_int_t ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c,
     ngx_uint_t slot, ngx_str_t *host, ngx_str_t *verify,
     ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log);
@@ -361,14 +402,76 @@ static int ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c,
     SSL *ssl_conn, ngx_autocert_serve_ctx_t *sctx, ngx_str_t *host);
 
 
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+static ngx_uint_t
+ngx_autocert_cert_scheme(unsigned wire)
+{
+    size_t  i;
+
+    for (i = 0; i < NGX_AUTOCERT_CERT_SCHEMES; i++) {
+        if (wire == ngx_autocert_cert_schemes[i].wire) {
+            return ngx_autocert_cert_scheme_bit(i);
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * OpenSSL validates signature_algorithms_cert. Keep a compact set of its
+ * offers for the exact path check in cert_cb.
+ */
+static ngx_uint_t
+ngx_autocert_pq_cert_sigalgs(const u_char *p, size_t len)
+{
+    ngx_uint_t  flags = NGX_AUTOCERT_CERT_SIGALGS_PRESENT;
+    size_t      i;
+
+    if (len < 2 || (len & 1) != 0 || ((size_t) p[0] << 8) + p[1] != len - 2) {
+        return flags;
+    }
+
+    for (i = 2; i < len; i += 2) {
+        flags |= ngx_autocert_cert_scheme(((unsigned) p[i] << 8) | p[i + 1]);
+    }
+
+    return flags;
+}
+#endif
+
+
 static int
-ngx_http_autocert_record_acme_alpn(SSL *ssl_conn, int *ad, void *arg)
+ngx_http_autocert_record_client_hello(SSL *ssl_conn, int *ad, void *arg)
 {
     const unsigned char  *p;
     size_t                len, i, n;
     void                 *flag = NULL;
 
-    (void) arg;
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    if (ngx_autocert_sigalgs_conn_index != -1) {
+        /* cert_cb cannot read raw ClientHello extensions. */
+        if (SSL_client_hello_get0_ext(ssl_conn,
+                                      TLSEXT_TYPE_signature_algorithms_cert,
+                                      &p, &len))
+        {
+            flag = (void *) (uintptr_t) ngx_autocert_pq_cert_sigalgs(p, len);
+        }
+
+        if (flag != SSL_get_ex_data(ssl_conn, ngx_autocert_sigalgs_conn_index)
+            && SSL_set_ex_data(ssl_conn, ngx_autocert_sigalgs_conn_index, flag)
+               != 1)
+        {
+            *ad = SSL_AD_INTERNAL_ERROR;
+            return SSL_CLIENT_HELLO_ERROR;
+        }
+        flag = NULL;
+    }
+#endif
+
+    if (arg == NULL) {
+        return SSL_CLIENT_HELLO_SUCCESS;
+    }
 
     /* OpenSSL asks for a certificate before selecting ALPN in TLS 1.2.
      * Read the length-prefixed ALPN extension before either callback runs.
@@ -458,9 +561,9 @@ ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
     c = ngx_ssl_get_connection(ssl_conn);
     cb = SSL_CTX_get_ex_data(c->ssl->session_ctx,
                              ngx_ssl_client_hello_arg_index);
-    if (cb->alpn
-        && ngx_http_autocert_record_acme_alpn(ssl_conn, ad, NULL)
-           != SSL_CLIENT_HELLO_SUCCESS)
+    if (ngx_http_autocert_record_client_hello(ssl_conn, ad,
+                                               cb->alpn ? cb : NULL)
+        != SSL_CLIENT_HELLO_SUCCESS)
     {
         return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
@@ -677,6 +780,7 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     ngx_http_ssl_srv_conf_t       *sscf;
     ngx_autocert_serve_ctx_t      *sctx;
     ngx_autocert_serve_vhost_t    *shared, *vhost;
+    ngx_flag_t                     observe_sigalgs = 0;
 #if (NGX_AUTOCERT_HAVE_NATIVE_CLIENT_HELLO)
     ngx_flag_t                     pqc, require;
 #endif
@@ -695,6 +799,20 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     sctx->requests_zone =
         amcf->requests_zone; /* A4: NULL unless autolabel wired */
     sctx->load_limit = amcf->handshake_load_limit;
+
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    ngx_autocert_tls_credential_api(&ngx_autocert_credential_api);
+    observe_sigalgs = ngx_autocert_credential_api.add != NULL;
+    if (observe_sigalgs && ngx_autocert_sigalgs_conn_index == -1) {
+        ngx_autocert_sigalgs_conn_index =
+            SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
+        if (ngx_autocert_sigalgs_conn_index == -1) {
+            ngx_ssl_error(NGX_LOG_EMERG, cf->log, 0,
+                          "autocert: SSL_get_ex_new_index() failed");
+            return NGX_ERROR;
+        }
+    }
+#endif
 
     /*
      * Share one cert_cb argument per policy. OpenSSL switches the cert_cb
@@ -803,7 +921,7 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
             pqc = 0;
             require = 0;
 #endif
-            if ((sctx->alpn_zone != NULL || pqc || require)
+            if ((sctx->alpn_zone != NULL || pqc || require || observe_sigalgs)
                 && ngx_http_autocert_chain_client_hello(cf, sscf->ssl.ctx,
                                                         sctx->alpn_zone != NULL,
                                                         pqc, require)
@@ -812,10 +930,10 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
                 return NGX_ERROR;
             }
 #else
-            if (sctx->alpn_zone != NULL) {
+            if (sctx->alpn_zone != NULL || observe_sigalgs) {
                 SSL_CTX_set_client_hello_cb(sscf->ssl.ctx,
-                                            ngx_http_autocert_record_acme_alpn,
-                                            NULL);
+                                         ngx_http_autocert_record_client_hello,
+                                         sctx->alpn_zone);
             }
 #endif
         }
@@ -1051,6 +1169,12 @@ ngx_autocert_cache_free(ngx_autocert_cert_t *c)
 static void
 ngx_autocert_cache_pq_drop(ngx_autocert_pq_variant_t *pv)
 {
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    if (pv->credential != NULL) {
+        ngx_autocert_credential_api.release(pv->credential);
+        pv->credential = NULL;
+    }
+#endif
     if (pv->slot.cert != NULL) {
         ngx_autocert_cache_pq_bytes -= pv->slot.size;
     }
@@ -1770,10 +1894,8 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                                                       sctx, c->log);
             }
 
-            /* The private PQ variants (only the standalone is installed,
-             * below): a cold load or owed warm read the admission paid for,
-             * or a warm stat-and-reload that charges only actual reads
-             * (PQC-10b, PQC-10c). */
+            /* The private PQ variants: the admission paid for a cold load
+             * or an owed warm read. Warm refreshes charge only actual reads. */
             if (pq != NGX_AUTOCERT_PQ_UNPAID
                 || (vhost->pq_load && cert->pq_checked))
             {
@@ -1785,7 +1907,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                 /* No PQ file work here (a policy-off server, or an unpaid
                  * cold load), but a generation an earlier PQ server loaded
                  * must not outlive its certificate: purge it in memory.
-                 * The PQC-13a selection below still gates any install on
+                 * The selection below still gates any install on
                  * the SNI server's policy and the generation's validity. */
                 ngx_autocert_cache_pq_purge(cert, &store, now, c->log);
             }
@@ -1798,6 +1920,13 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                            "autocert: handshake load budget exhausted, "
                            "serving cached cert for \"%V\"", &host);
         }
+
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+        if (vhost->pq_load == NGX_AUTOCERT_PQ_SERVE_AUTO) {
+            ngx_autocert_pq_offer_tai(ssl_conn, cert, &host,
+                                      servername != NULL, now, c->log);
+        }
+#endif
 
         /*
          * PQC-13a: the held standalone chain replaces every classical slot
@@ -1814,7 +1943,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
             && ngx_autocert_pq_client_trusts(ssl_conn, &cert->pq[0].slot)
             && ngx_autocert_pq_selectable(&cert->pq[0].slot, &host,
                                           servername != NULL, now)
-            && ngx_autocert_pq_chain_ok(ssl_conn, &cert->pq[0].slot, c->log))
+            && ngx_autocert_pq_chain_ok(ssl_conn, &cert->pq[0], c->log))
         {
             ngx_autocert_slot_t  *sl = &cert->pq[0].slot;
 
@@ -2018,6 +2147,44 @@ ngx_autocert_pq_client_trusts(SSL *ssl_conn, ngx_autocert_slot_t *sl)
 }
 
 
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+/*
+ * Without signature_algorithms_cert, TLS 1.3 uses signature_algorithms for
+ * certificate signatures too. Compare the entire cached path with the
+ * applicable peer list, independently of the CertificateVerify offer.
+ */
+static ngx_uint_t
+ngx_autocert_pq_path_sigalgs(SSL *ssl_conn, ngx_uint_t required)
+{
+    int            i;
+    unsigned char  raw_sign, raw_hash;
+    ngx_uint_t     offered;
+
+    if (required & NGX_AUTOCERT_CERT_SIGALGS_UNSUPPORTED) {
+        return 0;
+    }
+
+    offered = (ngx_uint_t) (uintptr_t) SSL_get_ex_data(ssl_conn,
+                                              ngx_autocert_sigalgs_conn_index);
+    if (offered != 0) {
+        return (offered & required) == required;
+    }
+
+    for (i = 0;
+         required != 0
+         && SSL_get_sigalgs(ssl_conn, i, NULL, NULL, NULL, &raw_sign, &raw_hash)
+            > 0;
+         i++)
+    {
+        required &= ~ngx_autocert_cert_scheme(((unsigned) raw_hash << 8)
+                                               | raw_sign);
+    }
+
+    return required == 0;
+}
+#endif
+
+
 /*
  * PQC-13a: does this peer accept the held chain? SSL_check_chain() is the
  * public cert_cb-time check (tls1_check_chain(), idx -1, ssl/t1_lib.c): with
@@ -2027,22 +2194,32 @@ ngx_autocert_pq_client_trusts(SSL *ssl_conn, ngx_autocert_slot_t *sl)
  * check_cert_usable()), CERT_PKEY_CA_SIGNATURE when every chain certificate's
  * signature does (tls1_check_sig_alg(); a client with no _cert list is held to
  * signature_algorithms), and CERT_PKEY_VALID once the leaf's signature and
- * parameter flags hold. Anything less keeps the classical slots.
+ * parameter flags hold. For annotated paths, the cached scheme check
+ * replaces the separate CA_SIGNATURE predicate. The latter misses issuer
+ * curves and can reject pure signatures without a combined NID.
  */
 static ngx_uint_t
-ngx_autocert_pq_chain_ok(SSL *ssl_conn, ngx_autocert_slot_t *sl,
+ngx_autocert_pq_chain_ok(SSL *ssl_conn, ngx_autocert_pq_variant_t *pv,
     ngx_log_t *log)
 {
-    int  rv;
+    int                  rv;
+    ngx_uint_t           sigalgs_ok;
+    ngx_autocert_slot_t  *sl = &pv->slot;
 
     /* The probe leaves the error queue as it found it. */
     ERR_set_mark();
     rv = SSL_check_chain(ssl_conn, sl->cert, sl->key, sl->chain);
     ERR_pop_to_mark();
 
-    if (!(rv & CERT_PKEY_VALID) || !(rv & CERT_PKEY_EE_SIGNATURE)
-        || (sl->chain != NULL && sk_X509_num(sl->chain) > 0
-            && !(rv & CERT_PKEY_CA_SIGNATURE)))
+    sigalgs_ok = sk_X509_num(sl->chain) <= 0 || (rv & CERT_PKEY_CA_SIGNATURE);
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    if (pv->credential != NULL && !pv->mtc && (rv & CERT_PKEY_VALID)) {
+        sigalgs_ok = ngx_autocert_pq_path_sigalgs(ssl_conn, pv->cert_schemes);
+    }
+#endif
+
+    if (!sigalgs_ok || !(rv & CERT_PKEY_VALID)
+        || !(rv & CERT_PKEY_EE_SIGNATURE))
     {
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
                        "autocert: PQ chain not acceptable to the peer "
@@ -2102,6 +2279,54 @@ done:
 
     return rc;
 }
+
+
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+/*
+ * libssl compares the ClientHello's requested anchors with the credential's
+ * properties and checks its signing key when it chooses a CertificateVerify
+ * algorithm. An unmatched request still uses the legacy slots below cert_cb.
+ * SSL_certs_clear() only clears those legacy slots. The SSL keeps a reference
+ * to every attached credential, so a later cache refresh can release its own.
+ */
+static void
+ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
+    ngx_str_t *host, ngx_uint_t sni, time_t now, ngx_log_t *log)
+{
+    ngx_uint_t                  i, v, shared = 0;
+    ngx_autocert_pq_variant_t  *pv;
+
+    /* A matching alternate takes precedence over a matching standalone. */
+    for (i = 1; i <= NGX_AUTOCERT_PQ_NVARIANTS; i++) {
+        v = (i == NGX_AUTOCERT_PQ_NVARIANTS) ? 0 : i;
+        pv = &cert->pq[v];
+
+        if (pv->credential == NULL) {
+            continue;
+        }
+
+        if (!shared) {
+            shared = ngx_autocert_pq_client_mldsa(ssl_conn);
+            if (!shared) {
+                return;
+            }
+        }
+
+        if (!ngx_autocert_pq_selectable(&pv->slot, host, sni, now)
+            || (!pv->mtc && !ngx_autocert_pq_chain_ok(ssl_conn, pv, log)))
+        {
+            continue;
+        }
+
+        if (ngx_autocert_credential_api.add(ssl_conn, pv->credential) != 1) {
+            ngx_ssl_error(NGX_LOG_ERR, log, 0,
+                          "autocert: attaching PQ credential "
+                          "for \"%V\" failed",
+                          host);
+        }
+    }
+}
+#endif
 
 
 /*
@@ -2464,6 +2689,8 @@ typedef char ngx_autocert_pq_variants_match_alt_max[
 #define NGX_AUTOCERT_PQ_F_IDENTIFIER  2
 #define NGX_AUTOCERT_PQ_F_NOT_BEFORE  9
 #define NGX_AUTOCERT_PQ_F_NOT_AFTER   10
+#define NGX_AUTOCERT_PQ_F_TRUST       11
+#define NGX_AUTOCERT_PQ_F_PROOF       12
 #define NGX_AUTOCERT_PQ_F_CHAIN       16
 #define NGX_AUTOCERT_PQ_F_KEY         17
 #define NGX_AUTOCERT_PQ_NFIELDS       18
@@ -2486,6 +2713,10 @@ typedef struct {
     size_t      header_len;   /* including the blank terminator line */
     size_t      chain_bytes;
     size_t      key_bytes;
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    ngx_uint_t  mtc;
+    ngx_uint_t  x509;
+#endif
 } ngx_autocert_pq_header_t;
 
 
@@ -2596,6 +2827,14 @@ ngx_autocert_pq_check_header(ngx_str_t *value, size_t len,
     h->identifier = value[NGX_AUTOCERT_PQ_F_IDENTIFIER];
     h->not_before = value[NGX_AUTOCERT_PQ_F_NOT_BEFORE];
     h->not_after = value[NGX_AUTOCERT_PQ_F_NOT_AFTER];
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    h->mtc = ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_TRUST], "mtc")
+             && ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_PROOF],
+                                         "verified");
+    h->x509 = ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_TRUST], "x509")
+              && ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_PROOF],
+                                          "absent");
+#endif
     return NULL;
 }
 
@@ -2903,6 +3142,205 @@ ngx_autocert_pq_stat_check(ngx_autocert_stat_t *st)
 }
 
 
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+/*
+ * Permit one annotated path, with the same CERTIFICATE blocks the slot
+ * parsed, and only the slot's validated private key. The backend's PEM
+ * parser also accepts multiple paths and inline keys. Keep those out so the
+ * cached credential cannot differ from the leaf and chain checked above.
+ */
+static ngx_int_t
+ngx_autocert_pq_tai_path(BIO *bio, int blocks)
+{
+    int            i, ok;
+    char          *name, *header;
+    u_char        *der;
+    long           len;
+    unsigned long  err;
+
+    for (i = 0; i <= blocks; i++) {
+        ERR_clear_error();
+        if (PEM_read_bio(bio, &name, &header, &der, &len) != 1) {
+            err = ERR_peek_last_error();
+            if (i == blocks && ERR_GET_LIB(err) == ERR_LIB_PEM
+                && ERR_GET_REASON(err) == PEM_R_NO_START_LINE)
+            {
+                return NGX_OK;
+            }
+
+            return ngx_http_autocert_openssl_error_transient(0)
+                   ? NGX_ERROR : NGX_DECLINED;
+        }
+
+        ok = header[0] == '\0'
+             && ngx_strcmp(name, (i == 0 ? "CERTIFICATE PROPERTIES"
+                                         : "CERTIFICATE")) == 0;
+        OPENSSL_clear_free(der, (size_t) len);
+        OPENSSL_free(header);
+        OPENSSL_free(name);
+
+        if (!ok) {
+            return NGX_DECLINED;
+        }
+    }
+
+    return NGX_DECLINED;
+}
+
+
+static ngx_int_t
+ngx_autocert_pq_tai_credential(u_char *data, ngx_autocert_pq_header_t *h,
+    ngx_autocert_slot_t *sl, ngx_uint_t variant, SSL_CREDENTIAL **credential)
+{
+    BIO                        *bio;
+    STACK_OF(EVP_PKEY)         *keys = NULL;
+    STACK_OF(SSL_CREDENTIAL)   *creds = NULL;
+    int                         certs;
+    ngx_int_t                   rc;
+    static const char           start[] =
+        "-----BEGIN CERTIFICATE PROPERTIES-----";
+
+    *credential = NULL;
+    if (ngx_autocert_credential_api.add == NULL
+        || h->chain_bytes < sizeof(start) - 1
+        || ngx_memcmp(data, start, sizeof(start) - 1) != 0)
+    {
+        return NGX_DECLINED;
+    }
+
+    /* A landmark proves the MTC leaf directly against the client's MTC CA. */
+    certs = sk_X509_num(sl->chain);
+    if (h->mtc) {
+        if (certs != 0 || !ngx_autocert_order_leaf_is_mtc(sl->cert)) {
+            return NGX_DECLINED;
+        }
+
+    } else if (variant != 0 || !h->x509) {
+        return NGX_DECLINED;
+    }
+
+    bio = BIO_new_mem_buf(data, (int) h->chain_bytes);
+    if (bio == NULL) {
+        ERR_clear_error();
+        return NGX_ERROR;
+    }
+
+    rc = ngx_autocert_pq_tai_path(bio, 2 + certs);
+    if (rc != NGX_OK) {
+        goto done;
+    }
+
+    rc = NGX_ERROR;
+    ERR_clear_error();
+    keys = sk_EVP_PKEY_new_null();
+    creds = sk_SSL_CREDENTIAL_new_null();
+    if (keys == NULL || creds == NULL || sk_EVP_PKEY_push(keys, sl->key) <= 0
+        || BIO_reset(bio) != 1)
+    {
+        goto done;
+    }
+
+    if (ngx_autocert_credential_api.parse(bio, keys, creds) != 1) {
+        rc = ngx_http_autocert_openssl_error_transient(0)
+             ? NGX_ERROR : NGX_DECLINED;
+
+    } else if (sk_SSL_CREDENTIAL_num(creds) == 1) {
+        *credential = sk_SSL_CREDENTIAL_pop(creds);
+        rc = NGX_OK;
+
+    } else {
+        rc = NGX_DECLINED;
+    }
+
+done:
+
+    sk_SSL_CREDENTIAL_pop_free(creds, ngx_autocert_credential_api.release);
+    sk_EVP_PKEY_free(keys);
+    BIO_free(bio);
+    ERR_clear_error();
+
+    return rc;
+}
+
+
+/*
+ * Bind ECDSA to the authenticated issuer key's curve as well as the digest
+ * in the certificate. If the issuer is absent or the scheme cannot be
+ * established, the annotated path is ineligible. This includes RSA-PSS,
+ * which needs both the issuer SPKI form and the signature parameters.
+ */
+static ngx_uint_t
+ngx_autocert_pq_read_cert_scheme(X509 *cert, X509 *issuer)
+{
+    int        hash, sign, curve = NID_undef;
+    size_t     i;
+    EVP_PKEY  *key = NULL;
+    char       group[80];
+
+    if (X509_self_signed(cert, 1) == 1) {
+        return 0;
+    }
+
+    if (!X509_get_signature_info(cert, &hash, &sign, NULL, NULL)) {
+        return NGX_AUTOCERT_CERT_SIGALGS_UNSUPPORTED;
+    }
+
+    if (sign == EVP_PKEY_EC) {
+        if (issuer == NULL || X509_check_issued(issuer, cert) != X509_V_OK) {
+            return NGX_AUTOCERT_CERT_SIGALGS_UNSUPPORTED;
+        }
+
+        key = X509_get0_pubkey(issuer);
+        if (key == NULL || !EVP_PKEY_is_a(key, "EC")
+            || EVP_PKEY_get_group_name(key, group, sizeof(group), NULL) != 1)
+        {
+            return NGX_AUTOCERT_CERT_SIGALGS_UNSUPPORTED;
+        }
+
+        curve = OBJ_txt2nid(group);
+        if (curve == NID_undef) {
+            curve = EC_curve_nist2nid(group);
+        }
+    }
+
+    for (i = 0; i < NGX_AUTOCERT_CERT_SCHEMES; i++) {
+        if (sign == ngx_autocert_cert_schemes[i].key
+            && hash == ngx_autocert_cert_schemes[i].hash
+            && curve == ngx_autocert_cert_schemes[i].curve)
+        {
+            return key == NULL || X509_verify(cert, key) == 1
+                   ? ngx_autocert_cert_scheme_bit(i)
+                   : NGX_AUTOCERT_CERT_SIGALGS_UNSUPPORTED;
+        }
+    }
+
+    return NGX_AUTOCERT_CERT_SIGALGS_UNSUPPORTED;
+}
+
+
+/* The backend sends the same leaf-first path that was parsed and cached. */
+static ngx_uint_t
+ngx_autocert_pq_read_path_schemes(ngx_autocert_slot_t *sl)
+{
+    int         i, n;
+    X509       *cert = sl->cert, *issuer;
+    ngx_uint_t  schemes = 0;
+
+    n = sk_X509_num(sl->chain);
+    for (i = 0; cert != NULL; i++) {
+        issuer = (i < n) ? sk_X509_value(sl->chain, i) : NULL;
+        schemes |= ngx_autocert_pq_read_cert_scheme(cert, issuer);
+        if (schemes & NGX_AUTOCERT_CERT_SIGALGS_UNSUPPORTED) {
+            break;
+        }
+        cert = issuer;
+    }
+
+    return schemes;
+}
+#endif
+
+
 /*
  * Read, verify and adopt the snapshot open on `fd` (described by `st`) into
  * variant `v`, reading into the caller's st_size buffer `buf`. Returns NULL on
@@ -2923,6 +3361,11 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     ngx_str_t                 data;
     ngx_autocert_slot_t       sl;
     ngx_autocert_pq_header_t  h;
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    ngx_int_t                  tai;
+    SSL_CREDENTIAL            *credential = NULL;
+    ngx_uint_t                 cert_schemes = 0;
+#endif
 
     *final = 0;
 
@@ -2951,6 +3394,25 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         }
     }
 
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    if (reason == NULL) {
+        tai = ngx_autocert_pq_tai_credential(data.data + h.header_len,
+                                             &h, &sl, v, &credential);
+        if (credential != NULL && !h.mtc) {
+            cert_schemes = ngx_autocert_pq_read_path_schemes(&sl);
+            if (ngx_http_autocert_openssl_error_transient(0)) {
+                ngx_autocert_credential_api.release(credential);
+                tai = NGX_ERROR;
+            }
+        }
+        if (tai == NGX_ERROR) {
+            ngx_autocert_slot_release(&sl);
+            *final = 0;
+            reason = "could not prepare PQ credential";
+        }
+    }
+#endif
+
     if (reason == NULL) {
         /* Generation swap: the previous one is released only now. */
         ngx_autocert_cache_pq_drop(pv);
@@ -2958,6 +3420,11 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         sl.size = st->st_size;
         sl.uniq = st->st_ino;
         pv->slot = sl;
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+        pv->credential = credential;
+        pv->cert_schemes = cert_schemes;
+        pv->mtc = h.mtc != 0;
+#endif
         ngx_autocert_cache_pq_bytes += st->st_size;
 
         ngx_log_error(NGX_LOG_NOTICE, log, 0,

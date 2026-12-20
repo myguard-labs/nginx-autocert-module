@@ -74,7 +74,7 @@ ngx_autocert_tls_symbol_owner(uintptr_t address)
     return owner;
 }
 
-static int
+static uintptr_t
 ngx_autocert_tls_backend_symbol(uintptr_t anchor, const char *name)
 {
     FARPROC  symbol;
@@ -88,7 +88,8 @@ ngx_autocert_tls_backend_symbol(uintptr_t anchor, const char *name)
     /* A PE export can forward to a different DLL. */
     symbol = GetProcAddress(backend, name);
     return symbol != NULL
-           && ngx_autocert_tls_symbol_owner((uintptr_t) symbol) == backend;
+           && ngx_autocert_tls_symbol_owner((uintptr_t) symbol) == backend
+           ? (uintptr_t) symbol : 0;
 }
 
 #define ngx_autocert_tls_ssl_symbol(symbol)                                    \
@@ -98,7 +99,7 @@ ngx_autocert_tls_backend_symbol(uintptr_t anchor, const char *name)
 
 #elif (NGX_AUTOCERT_HAVE_DLADDR)
 
-static int
+static uintptr_t
 ngx_autocert_tls_backend_symbol(const char *anchor, const char *name)
 {
     int      available;
@@ -131,7 +132,7 @@ ngx_autocert_tls_backend_symbol(const char *anchor, const char *name)
         (void) dlclose(handle);
     }
 
-    return available;
+    return available ? (uintptr_t) symbol : 0;
 }
 
 /* Look only in the images supplying the baseline SSL and crypto APIs. */
@@ -144,6 +145,33 @@ ngx_autocert_tls_backend_symbol(const char *anchor, const char *name)
 #define ngx_autocert_tls_ssl_symbol(symbol)     0
 #define ngx_autocert_tls_crypto_symbol(symbol)  0
 #endif
+#endif
+
+
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+void
+ngx_autocert_tls_credential_api(ngx_autocert_tls_credential_api_t *api)
+{
+    memset(api, 0, sizeof(*api));
+
+    if (!ngx_autocert_tls_ssl_symbol(SSL_set1_requested_trust_anchors)
+        || !ngx_autocert_tls_ssl_symbol(SSL_CTX_set1_requested_trust_anchors))
+    {
+        return;
+    }
+
+    api->parse = (int (*)(BIO *, STACK_OF(EVP_PKEY) *,
+                          STACK_OF(SSL_CREDENTIAL) *))
+                 ngx_autocert_tls_ssl_symbol(
+                     SSL_parse_certificates_with_properties);
+    api->release = (void (*)(SSL_CREDENTIAL *))
+                   ngx_autocert_tls_ssl_symbol(SSL_CREDENTIAL_free);
+
+    if (api->parse != NULL && api->release != NULL) {
+        api->add = (int (*)(SSL *, const SSL_CREDENTIAL *))
+                   ngx_autocert_tls_ssl_symbol(SSL_add1_credential);
+    }
+}
 #endif
 
 

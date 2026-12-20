@@ -7,6 +7,7 @@
 #define _NGX_AUTOCERT_TLS_CAPS_H_INCLUDED_
 
 #include <openssl/obj_mac.h>
+#include <openssl/ssl.h>
 #include <openssl/types.h>
 #include <openssl/x509_vfy.h>
 
@@ -19,6 +20,22 @@
 #if defined(NID_mtcProof_draft_experimental)                                   \
     && defined(X509_V_ERR_MTC_BAD_PROOF)
 #define NGX_AUTOCERT_TLS_HAVE_PROOF       1
+#endif
+
+#if defined(sk_SSL_CREDENTIAL_new_null) && defined(TLSEXT_TYPE_trust_anchors) \
+    && defined(NID_mtcProof_draft_experimental) \
+    && !NGX_AUTOCERT_STATIC_OPENSSL
+#define NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS  1
+
+typedef struct {
+    int   (*add)(SSL *ssl, const SSL_CREDENTIAL *cred);
+    int   (*parse)(BIO *in, STACK_OF(EVP_PKEY) *keys,
+                   STACK_OF(SSL_CREDENTIAL) *out);
+    void  (*release)(SSL_CREDENTIAL *cred);
+} ngx_autocert_tls_credential_api_t;
+
+/* Bind to the shared libssl already in use, or leave the API empty. */
+void ngx_autocert_tls_credential_api(ngx_autocert_tls_credential_api_t *api);
 #endif
 
 #define NGX_AUTOCERT_MLKEM_512            0x01u
