@@ -2950,6 +2950,186 @@ def plant_pq_standalone_snapshot(path, name, root, leaf, key):
     snapshot.chmod(0o600)
 
 
+def check_pq_strict_separate_listeners(nginx, path):
+    """Verify isolated strict and auto TCP listener contracts offline."""
+    path.mkdir(mode=0o700)
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    strict_name, classical_name = NAME, THIRD
+    strict_root, strict_leaf, strict_key = pq_select_chain(
+        path, "Separate Listener Root", "strict"
+    )
+    plant_pq_standalone_snapshot(
+        path, strict_name, strict_root, strict_leaf, strict_key
+    )
+    ordinary, ordinary_key = path / "ordinary.pem", path / "ordinary.key"
+    openssl(
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-days",
+        1,
+        "-keyout",
+        ordinary_key,
+        "-out",
+        ordinary,
+        "-subj",
+        f"/CN={classical_name}",
+        "-addext",
+        f"subjectAltName=DNS:{classical_name}",
+    )
+
+    loopback = "127.0.0.1"
+    conf, log = path / "listeners.conf", path / "listeners.log"
+    command = [str(nginx), "-p", str(path), "-c", str(conf), "-e", str(log)]
+
+    def configuration_for(strict_port, classical_port, pid):
+        return f"""
+    daemon off;
+    master_process off;
+    pid {pid};
+    error_log {log} debug;
+    events {{ worker_connections 64; }}
+    http {{
+        ssl_protocols TLSv1.3;
+        ssl_session_cache off;
+        ssl_session_tickets off;
+        ssl_certificate {ordinary};
+        ssl_certificate_key {ordinary_key};
+        autocert_store_path {path}/store;
+        autocert_ca https://127.0.0.1:9/directory;
+        autocert_ca_trusted_certificate {path}/absent-acme-trust.pem;
+        server {{
+            listen {loopback}:{strict_port} ssl default_server;
+            server_name {strict_name};
+            autocert on;
+            autocert_pqc require;
+            return 200 "standalone TCP";
+        }}
+        server {{
+            listen {loopback}:{classical_port} ssl default_server;
+            server_name {classical_name};
+            autocert on;
+            autocert_pqc auto;
+            return 200 "classical TCP";
+        }}
+    }}
+    """
+
+    def check_configuration(text, required_error=None):
+        conf.write_text(text, encoding="ascii")
+        result = subprocess.run(
+            [*command, "-t"], capture_output=True, timeout=10, check=False
+        )
+        if required_error is None:
+            assert result.returncode == 0, result.stderr.decode()
+        else:
+            assert result.returncode != 0, "unsupported strict configuration passed"
+            assert required_error in result.stderr, result.stderr.decode()
+
+    child = None
+    for attempt in range(3):
+        pid = path / f"nginx-{attempt}.pid"
+        with socket.socket() as primary, socket.socket() as secondary:
+            primary.bind((loopback, 0))
+            secondary.bind((loopback, 0))
+            strict_port, classical_port = (
+                primary.getsockname()[1],
+                secondary.getsockname()[1],
+            )
+            configuration = configuration_for(strict_port, classical_port, pid)
+            check_configuration(configuration)
+            unsupported = configuration.replace(
+                "autocert_pqc require;", "autocert_pqc require; ssl_protocols TLSv1.2;"
+            )
+            check_configuration(unsupported, b"tls13-disabled")
+            check_configuration(
+                unsupported.replace("autocert_pqc require;", "autocert_pqc auto;")
+            )
+            check_configuration(configuration)
+        log.write_text("", encoding="ascii")
+        child = subprocess.Popen(command, stdout=subprocess.DEVNULL)
+        deadline = time.monotonic() + 14
+        while time.monotonic() < deadline:
+            if child.poll() is not None:
+                break
+            if pid.exists() and pid.read_text().strip() == str(child.pid):
+                break
+            time.sleep(0.05)
+        else:
+            stop_nginx(child)
+            raise AssertionError("dedicated TCP listeners did not start")
+        if child.poll() is None:
+            break
+        errors = [line for line in log.read_text().splitlines() if "[emerg]" in line]
+        if (
+            errors
+            and all(
+                "(98: Address already in use)" in line
+                or "still could not bind()" in line
+                for line in errors
+            )
+            and any("(98: Address already in use)" in line for line in errors)
+            and attempt < 2
+        ):
+            continue
+        raise AssertionError(f"dedicated TCP listeners failed: {errors}")
+
+    print("PASS strict TLS 1.2-only refusal and auto acceptance")
+
+    def check_body(result, label, expected):
+        marker = b"HTTP/1.1 200 "
+        response = result.stdout[result.stdout.index(marker) :]
+        _, separator, body = response.partition(b"\r\n\r\n")
+        assert separator and body == expected + b"closed\n", (label, body)
+
+    client = pq_strict_client
+    verify = pq_strict_verify
+    try:
+        result = client(
+            strict_port,
+            strict_name,
+            strict_root,
+            groups="X25519MLKEM768",
+            advertise=strict_root,
+        )
+        check_body(result, "standalone TCP", b"standalone TCP")
+        verify(
+            result,
+            "standalone TCP",
+            strict_leaf,
+            b"Negotiated TLS1.3 group: X25519MLKEM768",
+            "mldsa65",
+            b"standalone TCP",
+        )
+
+        result = client(strict_port, strict_name, strict_root, groups="X25519MLKEM768")
+        pq_strict_reject(
+            result,
+            "standalone TCP with missing issuer signal",
+            b"alert read:fatal:internal error",
+        )
+
+        result = client(classical_port, classical_name, ordinary, groups="P-256")
+        check_body(result, "classical TCP after strict refusal", b"classical TCP")
+        verify(
+            result,
+            "classical TCP after strict refusal",
+            ordinary,
+            b"Peer Temp Key: ECDH, prime256v1, 256 bits",
+            "ecdsa_secp256r1_sha256",
+            b"classical TCP",
+        )
+    finally:
+        stop_nginx(child)
+
+    print("PASS pq-strict-separate-listeners: verified strict and auto TCP identities")
+
+
 def check_pq_strict_routing(nginx, path):
     """PQC-14c: distinguish TLS listener policy, SNI and the verified identity."""
     path.mkdir()
@@ -8858,6 +9038,9 @@ def run_case(nginx, root, cert, key, scenario):
     if scenario == "ari-bad-window-local":
         for variant in ARI_BAD_WINDOW:
             run_case(nginx, root, cert, key, variant)
+        return
+    if scenario == "pq-strict-separate-listeners":
+        check_pq_strict_separate_listeners(nginx, root / scenario)
         return
     if scenario == "pq-strict-routing":
         check_pq_strict_routing(nginx, root / scenario)
