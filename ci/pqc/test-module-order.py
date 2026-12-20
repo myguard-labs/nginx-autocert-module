@@ -2754,8 +2754,37 @@ def pq_strict_client(
     )
 
 
+def pq_lifecycle_body_matches(wire, status, body):
+    marker = f"HTTP/1.1 {status} ".encode()
+    start = wire.find(marker)
+    if start < 0:
+        return False
+    _, separator, actual_body = wire[start:].partition(b"\r\n\r\n")
+    # s_client appends its own close notification after the server response.
+    return bool(separator) and actual_body == body + b"closed\n"
+
+
+def pq_lifecycle_worker_exited(log, start, worker):
+    return (
+        re.search(
+            rf"worker process {worker} exited with code 0[ \t]*\r?\n",
+            log[start:],
+            re.MULTILINE,
+        )
+        is not None
+    )
+
+
 def pq_strict_verify(
-    result, label, expected_leaf, group_line, auth, body, *, status=200
+    result,
+    label,
+    expected_leaf,
+    group_line,
+    auth,
+    body,
+    *,
+    status=200,
+    exact_body=False,
 ):
     wire = result.stdout
     assert result.returncode == 0, (label, result.stderr.decode())
@@ -2768,6 +2797,8 @@ def pq_strict_verify(
         label,
         wire[-1600:],
     )
+    if exact_body:
+        assert pq_lifecycle_body_matches(wire, status, body), (label, wire[-1600:])
     print(f"PASS {label}: verified {auth} leaf, {group_line.decode()}, HTTP {status}")
 
 
@@ -3195,13 +3226,13 @@ http {{
         pq_strict_verify(
             result, f"lifecycle strict {phase}", leaf,
             b"Negotiated TLS1.3 group: X25519MLKEM768", "mldsa65",
-            f"strict {marker}".encode(),
+            f"strict {marker}".encode(), exact_body=True,
         )  # fmt: skip
         result = pq_strict_client(port, THIRD, ordinary, groups="P-256")
         pq_strict_verify(
             result, f"lifecycle classical {phase}", ordinary,
             b"Peer Temp Key: ECDH, prime256v1, 256 bits", "ecdsa_secp256r1_sha256",
-            f"classical {marker}".encode(),
+            f"classical {marker}".encode(), exact_body=True,
         )  # fmt: skip
         result = pq_strict_client(
             port, OTHER, ordinary, groups="X25519MLKEM768", advertise=root
@@ -3232,7 +3263,7 @@ http {{
         os.kill(child.pid, signal.SIGHUP)
         ready(child, previous, log_start)
         wait_for(
-            lambda: f"worker process {old_worker} exited" in log.read_text(),
+            lambda: pq_lifecycle_worker_exited(log.read_text(), log_start, old_worker),
             child, None, log, "old worker did not exit",
         )  # fmt: skip
 
