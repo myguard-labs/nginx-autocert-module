@@ -1,4 +1,4 @@
-# sync-sha: a19ce6b78b1f7b9e486187a28d8bf7b5a070d69b1d58c8854c75ee94fa7ffb5f
+# sync-sha: 4d7579313625e10d4d4654844a74ae3556611803df892cb8c8a4a0cb247e3cb7
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
@@ -113,6 +113,24 @@ jobs:
         run: bash ci/pqc/test-controls.sh
       - name: Build and verify local fixture
         run: bash ci/pqc/run.sh
+
+  pqc-package:
+    name: Experimental PQC package fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+        with:
+          packages: build-essential libpcre2-dev zlib1g-dev perl python3 curl ripgrep
+      - name: Verify package input controls
+        run: bash ci/pqc/test-package-controls.sh
+      - name: Build and verify package fixture
+        run: bash ci/pqc/run-package.sh
 
   pqc-distro:
     name: PQC distro OpenSSL policy
