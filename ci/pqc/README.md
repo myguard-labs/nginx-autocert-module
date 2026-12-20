@@ -320,3 +320,15 @@ PQC_OPENSSL=/abs/openssl PQC_TMPDIR=/abs/scratch \
 `run.sh` builds that second tree against the pinned OpenSSL and runs every
 scenario. On a backend without the OpenSSL 3.5 peer signature getter, the
 driver skips a CA group that requires PQ transport and never contacts it.
+
+## Experimental package fixture
+
+`bash ci/pqc/run-package.sh` tests the published Jammy amd64 MyGuard runtime
+and development packages identified by their SHA-256 pins. It extracts them
+into a private directory and checks that nginx and each client oracle resolve
+both shared libraries there. A separately pinned source build supplies the CLI
+and MTC test data. The lane uses local test credentials and loopback services;
+it makes no public CA orders and does not qualify the package for production.
+`PQC_PACKAGE_SOURCE_DIR` supplies all four pinned files offline; missing or
+changed inputs fail without network fallback. The original source and distro
+fixtures remain independent.

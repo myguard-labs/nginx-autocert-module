@@ -22,6 +22,7 @@ on another trigger.
 | `lint.yml` | `Lint / Linters` | ci/linter/ shell, nginx-convention and workflow-syntax checks (excludes the C lens; that's `security-scanners.yml`'s job) |
 | `codeql.yml` | `CodeQL / Analyze C` | CodeQL security-extended C/C++ queries, SARIF uploaded to code scanning |
 | `ci.yml` | `Experimental PQC fixture` | isolated pinned OpenSSL and nginx build with a local test CA; no MTC interoperability claim |
+| `ci.yml` | `Experimental PQC package fixture` | pinned shared package backend, nginx and local interoperability controls |
 
 † These job names embed a `${{ }}` expression (the resolved nginx/Angie
 version, or the e2e matrix flavor), so the surfaced check name changes with
