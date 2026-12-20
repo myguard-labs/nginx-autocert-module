@@ -56,7 +56,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -DNGX_AUTOCERT_STATIC_OPENSSL=0 \
 check_link "$scratch/capabilities" "$lib"
 "$scratch/capabilities" fixture
 PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/acme-fixture.py"
-PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" \
+PQC_TEST_TAI=1 PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" \
   python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs/nginx" pq-select
 "$openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
   -subj /CN=PQC-local-test-CA -addext basicConstraints=critical,CA:TRUE \

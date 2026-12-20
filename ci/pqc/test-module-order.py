@@ -385,12 +385,12 @@ def der_items(data):
     return items
 
 
-def der_validity():
+def der_validity(not_after=None):
     now = time.time()
     return der_seq(
         *(
             der_tlv(0x17, time.strftime("%y%m%d%H%M%SZ", time.gmtime(when)).encode())
-            for when in (now - 3600, now + 2 * 86400)
+            for when in (now - 3600, not_after or now + 2 * 86400)
         )
     )
 
@@ -461,6 +461,7 @@ class MTCIssuer:
         corrupt=False,
         proof_oid=MTC_PROOF_OID,
         landmark=None,
+        not_after=None,
     ):
         """Issue the request's key and extensions with a cosigned or landmark proof."""
         index, end = landmark or (0, 2)
@@ -478,7 +479,7 @@ class MTCIssuer:
             der_uint((MTC_LOG << 48) | index),
             algorithm,
             self.name(self.ident(issuer)),
-            der_validity(),
+            der_validity(not_after),
             subject,
             spki,
             extensions,
@@ -2565,11 +2566,13 @@ def check_pq_cache(path, ca, nginx_args, proc):
 PQ_SELECT_SIGALGS = "ECDSA+SHA256:ECDSA+SHA384:rsa_pss_rsae_sha256"
 
 
-def pq_select_chain(path, subject, label, *, san=f"DNS:{NAME}"):
-    """A self-signed ML-DSA-65 CA and a leaf issued by it."""
+def pq_select_chain(
+    path, subject, label, *, san=f"DNS:{NAME}", issuer_key=("ML-DSA-65",), signopts=()
+):
+    """A self-signed CA and an ML-DSA-65 leaf issued by it."""
     ca_key, ca_pem = path / f"{label}-ca.key", path / f"{label}-ca.pem"
     openssl(
-        "req", "-x509", "-newkey", "ML-DSA-65", "-nodes", "-keyout", ca_key,
+        "req", "-x509", "-newkey", *issuer_key, "-nodes", "-keyout", ca_key,
         "-out", ca_pem, "-subj", f"/CN={subject}", "-days", 1,
         "-addext", "basicConstraints=critical,CA:TRUE",
         "-addext", "keyUsage=critical,keyCertSign",
@@ -2583,7 +2586,7 @@ def pq_select_chain(path, subject, label, *, san=f"DNS:{NAME}"):
     ext.write_text(f"subjectAltName={san}\n", encoding="ascii")
     openssl(
         "x509", "-req", "-in", leaf_csr, "-CA", ca_pem, "-CAkey", ca_key,
-        "-out", leaf_pem, "-days", 1, "-extfile", ext, "-set_serial", 7,
+        "-out", leaf_pem, "-days", 1, "-extfile", ext, "-set_serial", 7, *signopts,
     )  # fmt: skip
     return ca_pem, leaf_pem, leaf_key
 
@@ -2609,6 +2612,419 @@ def spki_sha256(cert_pem=None, key_pem=None):
         pub, _ = openssl("pkey", "-pubout", data=key_pem)
     der, _ = openssl("pkey", "-pubin", "-outform", "DER", data=pub)
     return sha256(der)
+
+
+def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, other):
+    """Run only with the registered shared package server and pinned test CLI."""
+    issuer_pem, leaf_pem, leaf_key = standalone
+    trusted = path / "tai-trusted.pem"
+    trusted.write_bytes(ca.cert.read_bytes() + issuer_pem.read_bytes() + der_pem(other))
+
+    issuer = MTCIssuer(path)
+    mtc_ca = path / "tai-mtc-ca.pem"
+    mtc_ca.write_bytes(issuer.anchor())
+    landmarks = path / "tai-landmarks.txt"
+    landmarks.write_text(f"1\n3 {int(time.time()) + 600}\n0 0\n", encoding="ascii")
+    landmark_tai = f"{MTC_CA_ID}.1.{MTC_LOG}.3"
+    standalone_tai = "32473.2"
+
+    def decorate(leaf, tai):
+        chain = path / "tai-chain.pem"
+        chain.write_bytes(leaf)
+        decorated, _ = openssl("generate_tai_chain", "-chain", chain, "-oid", tai)
+        return decorated
+
+    def publish(target, chain, key, **fields):
+        staged = target.with_name("tai-stage.tmp")
+        staged.write_bytes(
+            pq_snapshot_rebuild(snapshot, chain=chain, key=key, **fields)
+        )
+        staged.chmod(0o600)
+        staged.replace(target)
+
+    def landmark(variant, tai, not_after=None):
+        key = path / f"tai-{variant}.key"
+        csr, _ = openssl(
+            "req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-keyout", key,
+            "-subj", f"/CN={NAME}", "-addext", f"subjectAltName=DNS:{NAME}",
+            "-outform", "DER",
+        )  # fmt: skip
+        leaf, root = issuer.leaf(csr, landmark=(2, 3), not_after=not_after)
+        subtrees = path / f"tai-{variant}-subtrees.txt"
+        subtrees.write_text(
+            f"{MTC_CA_ID} {MTC_LOG} 2 3 {base64.b64encode(root).decode('ascii')}\n",
+            encoding="ascii",
+        )
+        publish(
+            alternate_snapshot(path, variant), decorate(leaf, tai), key.read_bytes(),
+            variant=f"alternate-{variant}", trust="mtc", proof="verified",
+            anchor_sha256=sha256(pem_der(mtc_ca.read_bytes())),
+            landmarks_sha256=sha256(landmarks.read_bytes()),
+            subtrees_sha256=sha256(subtrees.read_bytes()),
+        )  # fmt: skip
+        return pem_der(leaf), subtrees
+
+    def client(
+        label,
+        expected,
+        *args,
+        name=NAME,
+        listener=sock,
+        signature="ecdsa_secp384r1_sha384",
+        bad_proof=False,
+        offered_sigalgs=None,
+        expected_intermediates=None,
+    ):
+        cmd = [
+            os.environ["PQC_OPENSSL"], "s_client", "-unix", str(listener),
+            "-tls1_3", "-showcerts", "-verify_return_error",
+            "-verify_hostname", name or NAME, "-CAfile", str(trusted), "-no-CApath",
+            "-no-CAstore", "-sigalgs", f"mldsa65:{PQ_SELECT_SIGALGS}", *args,
+        ]  # fmt: skip
+        cmd += ["-noservername"] if name is None else ["-servername", name]
+        result = subprocess.run(
+            cmd, input=b"", capture_output=True, timeout=10, check=False
+        )
+        notes = (result.stdout + result.stderr).decode("utf-8", "replace")
+        if bad_proof:
+            assert result.returncode != 0 and "Verify return code: 110 " in notes, notes
+            print(f"PASS pq-tai {label}: verify=110")
+            return
+        assert result.returncode == 0, f"{label}: {notes}"
+        if offered_sigalgs is not None:
+            hello = notes.split("ClientHello,", 1)[1].split("Received Record", 1)[0]
+            assert "extension_type=signature_algorithms_cert(50)" not in hello, hello
+            sigalgs = hello.split("extension_type=signature_algorithms(13)", 1)[
+                1
+            ].split("extension_type=", 1)[0]
+            assert "(0x0905)" in sigalgs, sigalgs  # mldsa65 (CertificateVerify)
+            for scheme, offered in offered_sigalgs.items():
+                assert (f"(0x{scheme:04x})" in sigalgs) == offered, sigalgs
+        observed = sha256(pem_der(result.stdout))
+        assert observed == sha256(expected), (
+            f"{label}: unexpected leaf SHA-256 {observed}, expected {sha256(expected)}"
+            f"\n{notes[-1000:]}\n{log.read_text()[-4500:]}"
+        )
+        if expected_intermediates is not None:
+            _, _, transmitted = result.stdout.partition(b"\nCertificate chain\n")
+            chain = re.findall(
+                rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+                transmitted.partition(b"\n---\n")[0],
+                re.DOTALL,
+            )
+            assert [pem_der(cert) for cert in chain[1:]] == [
+                pem_der(cert.read_bytes()) for cert in expected_intermediates
+            ], label
+        assert "Verify return code: 0 (ok)" in notes, notes
+        assert f"Peer signature type: {signature}" in notes, notes
+        print(
+            f"PASS pq-tai {label}: leaf SHA-256={observed}, verify=0, sig={signature}"
+        )
+
+    def mtc_trust(subtrees):
+        return (
+            "-mtc_cas", str(mtc_ca), "-mtc_landmarks",
+            f"{MTC_CA_ID}:{MTC_LOG}:{landmarks}", "-mtc_subtrees", str(subtrees),
+        )  # fmt: skip
+
+    landmark_der, subtrees = landmark(1, landmark_tai)
+    standalone_der = pem_der(leaf_pem.read_bytes())
+    publish(
+        pq_snapshot(path), decorate(leaf_pem.read_bytes(), standalone_tai),
+        leaf_key.read_bytes(), trust="x509", proof="absent",
+        anchor_sha256=sha256(pem_der(issuer_pem.read_bytes())),
+    )  # fmt: skip
+    time.sleep(1.1)
+    client(
+        "matching-landmark",
+        landmark_der,
+        "-request-tais",
+        landmark_tai,
+        *mtc_trust(subtrees),
+        signature="mldsa65",
+    )
+    client(
+        "TAI-standalone",
+        standalone_der,
+        "-request-tais",
+        standalone_tai,
+        signature="mldsa65",
+    )
+    client(
+        "landmark-preferred",
+        landmark_der,
+        "-request-tais",
+        f"{standalone_tai},{landmark_tai}",
+        *mtc_trust(subtrees),
+        signature="mldsa65",
+    )
+    client("no-TAI", classic)
+    client("unmatched-TAI", classic, "-request-tais", "32473.3")
+    client(
+        "unmatched-TAI-issuer-fallback",
+        standalone_der,
+        "-request-tais",
+        "32473.3",
+        "-requestCAfile",
+        str(issuer_pem),
+        signature="mldsa65",
+    )
+    client(
+        "classic-only",
+        classic,
+        "-request-tais",
+        landmark_tai,
+        *mtc_trust(subtrees),
+        "-sigalgs",
+        PQ_SELECT_SIGALGS,
+    )
+    client(
+        "same-context-neighbor",
+        other,
+        "-request-tais",
+        landmark_tai,
+        *mtc_trust(subtrees),
+        name=OTHER,
+        signature="ecdsa_secp256r1_sha256",
+    )
+    client(
+        "no-SNI",
+        classic,
+        "-request-tais",
+        landmark_tai,
+        *mtc_trust(subtrees),
+        name=None,
+    )
+    client(
+        "off-policy",
+        classic,
+        "-request-tais",
+        landmark_tai,
+        *mtc_trust(subtrees),
+        listener=off_sock,
+    )
+
+    # A different valid local fixture leaf has another proof for the same
+    # log/index; its subtree cannot verify the selected landmark credential.
+    expires = int(time.time()) + 10
+    short_tai = f"{MTC_CA_ID}.1.{MTC_LOG}.4"
+    short_der, other_subtrees = landmark(2, short_tai, not_after=expires)
+    client(
+        "wrong-proof",
+        None,
+        "-request-tais",
+        landmark_tai,
+        *mtc_trust(other_subtrees),
+        bad_proof=True,
+    )
+    time.sleep(1.1)
+    client(
+        "before-expiry",
+        short_der,
+        "-request-tais",
+        short_tai,
+        *mtc_trust(other_subtrees),
+        signature="mldsa65",
+    )
+    time.sleep(max(0, expires + 0.1 - time.time()))
+    client(
+        "expired-alternate",
+        classic,
+        "-request-tais",
+        short_tai,
+        *mtc_trust(other_subtrees),
+    )
+    assert f'purged expired PQ alternate-2 snapshot for "{NAME}"' in log.read_text()
+
+    # Keep the CertificateVerify offer constant while changing the offer that
+    # covers the leaf's issuer signature when signature_algorithms_cert is absent.
+    root, signed, pq_key = pq_select_chain(
+        path, "PQS Ed25519 Issuer", "ed25519-issuer", issuer_key=("ED25519",),
+    )  # fmt: skip
+    openssl(
+        "verify",
+        "-purpose",
+        "sslserver",
+        "-verify_hostname",
+        NAME,
+        "-CAfile",
+        root,
+        signed,
+    )
+    cert_text, _ = openssl("x509", "-noout", "-text", "-in", signed)
+    assert b"Signature Algorithm: ED25519" in cert_text, cert_text
+    trusted.write_bytes(trusted.read_bytes() + root.read_bytes())
+    publish(
+        pq_snapshot(path), decorate(signed.read_bytes(), standalone_tai),
+        pq_key.read_bytes(), trust="x509", proof="absent",
+        anchor_sha256=sha256(pem_der(root.read_bytes())),
+    )  # fmt: skip
+    time.sleep(1.1)
+    base_sigalgs = f"mldsa65:{PQ_SELECT_SIGALGS}"
+    client(
+        "issuer-compatible", pem_der(signed.read_bytes()), "-trace",
+        "-request-tais", standalone_tai,
+        "-sigalgs", base_sigalgs + ":ed25519",
+        signature="mldsa65", offered_sigalgs={0x0807: True},
+    )  # fmt: skip
+    client(
+        "issuer-unoffered", classic, "-trace", "-request-tais", standalone_tai,
+        "-sigalgs", base_sigalgs, offered_sigalgs={0x0807: False},
+    )  # fmt: skip
+    client(
+        "issuer-unoffered-with-ca-name", classic, "-trace",
+        "-request-tais", standalone_tai, "-requestCAfile", str(root),
+        "-sigalgs", base_sigalgs, offered_sigalgs={0x0807: False},
+    )  # fmt: skip
+
+    # A P-256 intermediate signs the same ML-DSA leaf with each digest. Both
+    # signatures are valid X.509, but the TLS P-384+SHA384 offer covers only
+    # that curve, while P-256+SHA256 cannot cover a SHA384 signature.
+    pss_ca, pss_leaf, pss_key = pq_select_chain(
+        path, "PQS RSA Issuer", "pss-issuer", issuer_key=("rsa:2048",),
+        signopts=("-sha256", "-sigopt", "rsa_padding_mode:pss",
+                  "-sigopt", "rsa_pss_saltlen:digest"),
+    )  # fmt: skip
+    rsa_key = path / "pss-issuer-ca.key"
+    trust_bundle = trusted.read_bytes() + pss_ca.read_bytes()
+    trusted.write_bytes(trust_bundle)
+    curve_sigalgs = base_sigalgs + ":rsa_pkcs1_sha256"
+    schemes = {0x0401: True, 0x0403: True, 0x0503: True}
+    ext = path / "curve-ca.ext"
+    ext.write_text(
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n",
+        encoding="ascii",
+    )
+
+    def ec_request(label):
+        csr, key = path / f"{label}.csr", path / f"{label}.key"
+        openssl(
+            "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-keyout", key, "-out", csr, "-subj", f"/CN={label}",
+        )  # fmt: skip
+        return csr, key
+
+    def issue_ca(label, csr, parent, parent_key, serial, *sigopts):
+        cert = path / f"{label}.pem"
+        openssl(
+            "x509", "-req", "-in", csr, "-CA", parent, "-CAkey", parent_key,
+            "-out", cert, "-days", 1, "-extfile", ext, "-set_serial", serial,
+            *sigopts,
+        )  # fmt: skip
+        return cert
+
+    ec_csr, ec_key = ec_request("curve-ca")
+    ec_ca = issue_ca("curve-ca", ec_csr, pss_ca, rsa_key, 10, "-sha256")
+
+    def verify_curve_path(leaf, intermediates, anchor=pss_ca):
+        chain = path / "curve-path.pem"
+        chain.write_bytes(b"".join(cert.read_bytes() for cert in intermediates))
+        openssl(
+            "verify", "-purpose", "sslserver", "-verify_hostname", NAME, "-CAfile",
+            anchor, "-untrusted", chain, leaf,
+        )  # fmt: skip
+
+    def publish_curve_leaf(leaf, intermediates=(), anchor=pss_ca):
+        chain = leaf.read_bytes() + b"".join(
+            cert.read_bytes() for cert in intermediates
+        )
+        publish(
+            pq_snapshot(path), decorate(chain, standalone_tai), pq_key.read_bytes(),
+            trust="x509", proof="absent",
+            anchor_sha256=sha256(pem_der(anchor.read_bytes())),
+        )  # fmt: skip
+        time.sleep(1.1)
+
+    def signed_by_curve(digest, serial):
+        leaf = path / f"curve-{digest}.pem"
+        openssl(
+            "x509", "-req", "-in", path / "ed25519-issuer.csr",
+            "-CA", ec_ca, "-CAkey", ec_key, f"-{digest}", "-set_serial", serial,
+            "-extfile", path / "ed25519-issuer.ext", "-days", 1, "-out", leaf,
+        )  # fmt: skip
+        verify_curve_path(leaf, (ec_ca,))
+        return leaf
+
+    matching = signed_by_curve("sha256", 2)
+    expected = pem_der(matching.read_bytes())
+    publish_curve_leaf(matching, (ec_ca,))
+    client(
+        "issuer-curve-matching", expected, "-trace", "-request-tais", standalone_tai,
+        "-sigalgs", curve_sigalgs, signature="mldsa65", offered_sigalgs=schemes,
+    )  # fmt: skip
+    publish_curve_leaf(signed_by_curve("sha384", 3), (ec_ca,))
+    client(
+        "issuer-curve-mismatched", classic, "-trace", "-request-tais", standalone_tai,
+        "-sigalgs", curve_sigalgs, offered_sigalgs=schemes,
+    )  # fmt: skip
+    trusted.write_bytes(trust_bundle + ec_ca.read_bytes())
+    publish_curve_leaf(matching)
+    client(
+        "issuer-curve-missing", classic, "-trace", "-request-tais", standalone_tai,
+        "-sigalgs", curve_sigalgs, offered_sigalgs=schemes,
+    )  # fmt: skip
+    trusted.write_bytes(trust_bundle)
+
+    # Keep the leaf and its exact scheme fixed while varying the certificate
+    # signature of the immediate issuer. The RSA trust anchor stays off wire.
+    parent_csr, parent_key = ec_request("curve-parent")
+    parent = issue_ca("curve-parent", parent_csr, pss_ca, rsa_key, 11, "-sha256")
+    exact = issue_ca("intermediate-exact", ec_csr, parent, parent_key, 12, "-sha256")
+    wrong = issue_ca("intermediate-mismatch", ec_csr, parent, parent_key, 13, "-sha384")
+    for label, immediate, leaf, intermediates, sig in (
+        ("intermediate-curve-matching", exact, expected, (exact, parent), "mldsa65"),
+        (
+            "intermediate-curve-mismatched",
+            wrong,
+            classic,
+            None,
+            "ecdsa_secp384r1_sha384",
+        ),
+    ):
+        verify_curve_path(matching, (immediate, parent))
+        publish_curve_leaf(matching, (immediate, parent))
+        client(
+            label, leaf, "-trace", "-request-tais", standalone_tai,
+            "-sigalgs", curve_sigalgs, offered_sigalgs=schemes,
+            signature=sig, expected_intermediates=intermediates,
+        )  # fmt: skip
+
+    trusted.write_bytes(trust_bundle + parent.read_bytes())
+    publish_curve_leaf(matching, (exact,))
+    client(
+        "intermediate-issuer-curve-missing", classic, "-trace", "-request-tais",
+        standalone_tai, "-sigalgs", curve_sigalgs, offered_sigalgs=schemes,
+    )  # fmt: skip
+    trusted.write_bytes(trust_bundle)
+
+    pure = issue_ca(
+        "intermediate-ed25519", ec_csr, root, path / "ed25519-issuer-ca.key", 14
+    )
+    verify_curve_path(matching, (pure,), root)
+    publish_curve_leaf(matching, (pure,), root)
+    client(
+        "intermediate-ed25519-matching", expected, "-trace",
+        "-request-tais", standalone_tai,
+        "-sigalgs", base_sigalgs + ":ed25519", signature="mldsa65",
+        offered_sigalgs={0x0807: True}, expected_intermediates=(pure,),
+    )  # fmt: skip
+    client(
+        "intermediate-ed25519-unoffered", classic, "-trace",
+        "-request-tais", standalone_tai,
+        "-sigalgs", base_sigalgs, offered_sigalgs={0x0807: False},
+    )  # fmt: skip
+
+    openssl("verify", "-CAfile", pss_ca, pss_leaf)
+    publish(
+        pq_snapshot(path), decorate(pss_leaf.read_bytes(), standalone_tai),
+        pss_key.read_bytes(), trust="x509", proof="absent",
+        anchor_sha256=sha256(pem_der(pss_ca.read_bytes())),
+    )  # fmt: skip
+    time.sleep(1.1)
+    client(
+        "issuer-pss-ambiguous", classic, "-trace", "-request-tais", standalone_tai,
+        "-sigalgs", base_sigalgs, offered_sigalgs={0x0804: True},
+    )  # fmt: skip
 
 
 def check_pq_select(path, ca, nginx_args, proc):
@@ -2654,12 +3070,23 @@ def check_pq_select(path, ca, nginx_args, proc):
         r"autocert_pqc_profile [^;]*;", "", (path / "nginx.conf").read_text()
     )
     assert "autocert_pqc" not in config and config.count("autocert on;") == 1
-    listen = f"    server {{ listen unix:{path}/nginx.sock ssl;"
-    assert config.count(listen) == 1
-    config = config.replace(
-        listen, f"{listen}\n        server_name {OTHER}; autocert on;\n    }}\n{listen}"
-    )
+    names = f"server_name {NAME};"
+    assert config.count(names) == 1
+    config = config.replace(names, f"server_name {NAME} {OTHER};")
     log, sock, conf = path / "select.log", path / "select.sock", path / "select.conf"
+    off_sock = path / "select-off.sock"
+    if os.environ.get("PQC_TEST_TAI") == "1":
+        fallback = path / "store" / NAME
+        config = config.replace(
+            f"server_name {NAME} {OTHER};",
+            f"server_name {NAME} {OTHER}; ssl_certificate {fallback}/fullchain.pem;"
+            f" ssl_certificate_key {fallback}/privkey.pem;",
+        )
+        off = (
+            f"    server {{ listen unix:{off_sock} ssl;"
+            f"        server_name {NAME}; autocert on; autocert_pqc off; }}\n"
+        )
+        config = config.rstrip().removesuffix("}") + off + "}\n"
     conf.write_text(
         config.replace(str(path / "nginx.pid"), str(path / "select.pid"))
         .replace(str(path / "nginx.sock"), str(sock))
@@ -2711,6 +3138,11 @@ def check_pq_select(path, ca, nginx_args, proc):
         assert der == pem_der(other_chain), "second name did not get its own cert"
         assert spki_sha256(cert_pem=der_pem(der)) != pq_spki
         print("PASS pq-select cross-sni: second name never gets the PQ leaf")
+        if os.environ.get("PQC_TEST_TAI") == "1":
+            check_pq_tai(
+                path, sock, off_sock, log, ca, valid, (issuer_pem, leaf_pem, leaf_key),
+                classic, pem_der(other_chain),
+            )  # fmt: skip
     finally:
         stop_nginx(child)
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]

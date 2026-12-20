@@ -332,3 +332,19 @@ it makes no public CA orders and does not qualify the package for production.
 `PQC_PACKAGE_SOURCE_DIR` supplies all four pinned files offline; missing or
 changed inputs fail without network fallback. The original source and distro
 fixtures remain independent.
+
+The package lane's `pq-select` test also runs TLS 1.3 handshakes against nginx
+with local annotated ML-DSA-65 snapshots. It compares the peer leaf's SHA-256
+fingerprint and CertificateVerify algorithm and requires successful client
+verification. It checks landmark preference, standalone selection via both
+trust signals, and EC fallback for unmatched or absent TAI and classical-only
+signature offers. It also checks a neighboring name on the same SSL context,
+a connection without SNI, policy off, a proof that fails verification against
+the client's local landmark, and an alternate that expires after being served.
+For a client without `signature_algorithms_cert`, it verifies that an
+X.509 leaf's issuer signature must be in `signature_algorithms` even when
+the client can verify the leaf's ML-DSA-65 CertificateVerify.
+It also verifies the exact ECDSA issuer curve and digest combination and
+classical fallback for a missing ECDSA issuer or an ambiguous RSA-PSS scheme.
+The same checks cover intermediate certificates, with controls for an exact
+ECDSA signature, a curve mismatch, an omitted issuer and Ed25519 offers.

@@ -3059,7 +3059,7 @@ ngx_autocert_order_download(ngx_autocert_order_t *order)
  * too. Both compare as text, so a backend without a NID for either still
  * classifies the leaf.
  */
-static ngx_uint_t
+ngx_uint_t
 ngx_autocert_order_leaf_is_mtc(X509 *leaf)
 {
     const X509_ALGOR   *algs[2];
