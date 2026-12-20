@@ -234,7 +234,8 @@ selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
 
 ## Standalone authentication under `autocert_pqc require`
 
-For `pq-select-strict`, `pq-strict-routing`, `pq-strict-credentials`, and `pq-strict-lifecycle`,
+For `pq-select-strict`, `pq-strict-routing`, `pq-strict-credentials`,
+`pq-strict-lifecycle`, and `pq-strict-separate-listeners`,
 configure the pinned nginx build
 with `AUTOCERT_TEST=1`,
 `AUTOCERT_TEST_PQC_REQUIRE=1` and `AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1`.
@@ -245,7 +246,7 @@ container.
 ```bash
 PQC_OPENSSL=/abs/pinned/openssl python3 ci/pqc/test-module-order.py \
     /abs/standalone-test/nginx pq-select-strict pq-strict-routing \
-    pq-strict-credentials pq-strict-lifecycle
+    pq-strict-credentials pq-strict-lifecycle pq-strict-separate-listeners
 ```
 
 This test build requires the eligible standalone snapshot on full managed
@@ -254,6 +255,10 @@ root and DNS or IP identity, the exact leaf, the ML-DSA-65 handshake signature,
 and the negotiated `X25519MLKEM768` group before checking the HTTP response.
 Separate controls cover an advertised root absent from the trusted store, an
 ineligible or missing standalone, and a classical sibling on the same socket.
+
+The separate-listener scenario verifies strict and auto servers on distinct loopback
+ports, including a missing issuer-signal refusal and TLS 1.2-only configuration
+controls. The landmark positive remains dependent on PQC-14b.
 
 The lifecycle scenario verifies the same stored leaf and a classical sibling
 before and after a server restart and a graceful configuration reload.
