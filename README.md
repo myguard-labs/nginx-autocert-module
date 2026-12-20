@@ -830,14 +830,12 @@ standalone holds one). Every variant is validated, kept, removed, expired
 and backed off independently, and its header variant field must equal its
 file name.
 
-On a server whose `autocert_pqc` policy is not `off` (the default `auto`
-included), a TLS 1.3 client that offers ML-DSA-65 and names, in its
-`certificate_authorities` extension, the CA that issued the standalone leaf
-or one of its intermediates gets the standalone certificate and its chain
-alone, provided the leaf is valid and covers the requested name. Every other
-client, including one that offers ML-DSA-65 without naming such a CA, keeps
-the EC/RSA certificates. Alternates are not installed; landmark (TAI)
-selection is pending.
+With `autocert_pqc auto`, a TLS 1.3 client can select an eligible MTC
+alternate by requesting a matching Trust Anchor Identifier on a backend
+that supports per-connection selection. A matching TAI or an issuer name
+in `certificate_authorities` can select an eligible standalone credential.
+A credential must be valid and cover the requested name. Clients without
+an eligible PQ path keep EC/RSA.
 
 The trust record distinguishes ACME-only delivery, an X.509 issuance anchor
 (the verified chain terminator's DER SHA-256), and successful MTC proof
