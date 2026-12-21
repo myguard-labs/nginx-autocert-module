@@ -481,14 +481,19 @@ expect_catchall_ok "catch-all (d) local + _ regex + wildcard" 1 1
 echo "✓ catch-all (d): server-level enable with a name to issue accepted"
 
 # (e) Negative control: any other non-LDH, non-IP name still fails the LDH
-# gate, so a typo is never silently dropped like a placeholder. That emerg
-# names the end of http{} (line 9), where postconfiguration runs.
+# gate, so a typo is never silently dropped like a placeholder. nginx reports
+# the closing brace (line 9). Angie's deferred postconfiguration restores the
+# location of the opening brace (line 4).
+http_context_line=9
+if [[ $("$SERVER_BIN" -v 2>&1) == "Angie version: "* ]]; then
+    http_context_line=4
+fi
 for bad in exa..mple.com -- _foo __; do
     write_catchall "autocert on;" "    server { listen $V4A; server_name $bad; }"
     run_catchall
     [ "$CATCHALL_RC" -ne 0 ] || catchall_fail "catch-all (e) $bad: accepted"
     expect_line_count "catch-all (e) $bad" 1 \
-        "[emerg] autocert: \"$bad\" is not a valid DNS name or IP address (bad or oversized LDH label, illegal character, or leading/trailing hyphen) in $PREFIX/conf/nginx.conf:9"
+        "[emerg] autocert: \"$bad\" is not a valid DNS name or IP address (bad or oversized LDH label, illegal character, or leading/trailing hyphen) in $PREFIX/conf/nginx.conf:$http_context_line"
     echo "✓ catch-all (e): server_name $bad still rejected"
 done
 

@@ -344,6 +344,10 @@ typedef struct {
 
     ngx_flag_t       pqc_groups;    /* any vhost opts into hybrid TLS */
     ngx_flag_t       pqc_require;   /* any vhost enforces PQ key exchange */
+
+#if (NGX_THREADS)
+    ngx_uint_t       keygen_pool_flags;  /* parse-time enable and key type */
+#endif
 } ngx_http_autocert_main_conf_t;
 
 
