@@ -13,11 +13,11 @@ trap 'rm -rf -- "$scratch"' EXIT
 ln -s -- "$root" "$scratch/addon"
 fetch="$root/.github/scripts/fetch-verify.sh"
 base=https://deb.myguard.nl/pool/main/o/openssl-myguard
-version=4.1.1+mtc.20261220-1myguard1~jammy
+version=4.1.1+mtc.20261220-1myguard3~resolute
 runtime="libssl-myguard4_${version}_amd64.deb"
 dev="libssl-myguard-dev_${version}_amd64.deb"
 inputs=("$runtime" "$dev" openssl.tar.gz nginx.tar.gz)
-hashes=(8ef4e56da3d8295762e7a70965ca4fb378c5addcd39221d56a0ca385de810c8f 14612968d1018cb8e159de41addf5d94de66fc7a3fdf9522d1ab6b0c5aa1fbab 004b52bd4d8438713a85376d0aee9d77b612a97b45d09a9d78e4aaf0fe338fee "$NGINX_VERSION_SHA256")
+hashes=(6432e7b96d7798b8c16b1aa2569bf649533f60df50eea9726f9fdd5affe448f4 159a92195a7aae3533f7cc5072362d01c47aa3c7963a8a44439cbecadce88601 004b52bd4d8438713a85376d0aee9d77b612a97b45d09a9d78e4aaf0fe338fee "$NGINX_VERSION_SHA256")
 urls=("$base/$runtime" "$base/$dev" https://codeload.github.com/openssl/openssl/tar.gz/a6c30526dc4e019ec65cb4e33c2828ae725c99d6 "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz")
 for i in "${!inputs[@]}"; do
   if [[ -n ${PQC_PACKAGE_SOURCE_DIR:-} ]]; then

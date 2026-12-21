@@ -322,7 +322,7 @@ driver skips a CA group that requires PQ transport and never contacts it.
 
 ## Experimental package fixture
 
-`bash ci/pqc/run-package.sh` tests the published Jammy amd64 MyGuard runtime
+`bash ci/pqc/run-package.sh` tests the published Resolute amd64 MyGuard runtime
 and development packages identified by their SHA-256 pins. It extracts them
 into a private directory and checks that nginx and each client oracle resolve
 both shared libraries there. A separately pinned source build supplies the CLI
