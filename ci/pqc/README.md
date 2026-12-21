@@ -220,15 +220,13 @@ and without SNI and through a HelloRetryRequest. It checks a handshake
 failure for a classical-only client and a `protocol_version` alert for
 TLS 1.2. Unmanaged, `off` and `auto` servers on the same listeners stay
 classical. A strict server behind a listener default with operator groups is
-still enforced. With operator options for PSK-only resumption, a strict
-server still sends a hybrid key share on resumption, which the client checks
-in the ServerHello. An `off` server with the same options serves as the
-control and resumes without one. With `ssl_early_data on`, a strict server
-never accepts 0-RTT data, which would precede the fresh key exchange. An
-`off` server with the same setting accepts it as the control. A ticket that
-permits 0-RTT, issued before a restart that makes the server strict, still
-resumes with a hybrid key share; the client offers early data and the server
-rejects it. Operator groups, a TLS 1.2-only server and an unsupported
+still enforced. The strict connections issue no resumable tickets, including
+with `ssl_session_tickets on` and `ssl_early_data on`. A neighboring `off`
+server still resumes on its own route with early data. The verified
+`pq-strict-routing` fixture also checks the absence of tickets on strict
+ML-DSA-65 connections and same-vhost TLS 1.3 resumption on `auto`, before and
+after a reload that switches from a shared cache and early data to ordinary
+ticket settings. Operator groups, a TLS 1.2-only server and an unsupported
 backend are rejected at configuration time. PQ credential and trust-path
 selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
 

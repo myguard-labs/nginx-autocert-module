@@ -68,11 +68,17 @@ PQC_TEST_TAI=1 PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch
   -addext keyUsage=critical,keyCertSign,cRLSign -keyout "$scratch/ca.key" -out "$scratch/ca.pem"
 "$openssl" req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
   -subj /CN=localhost -keyout "$scratch/server.key" -out "$scratch/server.csr"
+printf 'subjectAltName=DNS:localhost\n' > "$scratch/server.ext"
 "$openssl" x509 -req -in "$scratch/server.csr" -CA "$scratch/ca.pem" -CAkey "$scratch/ca.key" \
-  -set_serial 1 -days 1 -out "$scratch/server.pem"
+  -extfile "$scratch/server.ext" -set_serial 1 -days 1 -out "$scratch/server.pem"
 "$openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
   -subj /CN=PQC-wrong-test-CA -addext basicConstraints=critical,CA:TRUE \
   -addext keyUsage=critical,keyCertSign,cRLSign -keyout "$scratch/wrong-ca.key" -out "$scratch/wrong-ca.pem"
+cc -std=c11 -O2 -Wall -Wextra -Werror -I"$inc" -I"$scratch/pkg/usr/include" -I"$root/src" \
+  "$root/ci/pqc/fresh-strict-session.c" -L"$lib" -Wl,-rpath,"$lib" \
+  -Wl,--no-as-needed -lssl-myguard -lcrypto-myguard -o "$scratch/fresh-strict-session"
+check_link "$scratch/fresh-strict-session" "$lib"
+"$scratch/fresh-strict-session" "$scratch/server.pem" "$scratch/server.key" "$scratch/ca.pem"
 for oracle in oracle mtc-oracle; do
   cc -std=c11 -Wall -Wextra -Werror -I"$inc" -I"$scratch/pkg/usr/include" "$root/ci/pqc/$oracle.c" \
     -L"$lib" -Wl,-rpath,"$lib" -Wl,--no-as-needed -lssl-myguard -lcrypto-myguard -ldl -pthread -o "$scratch/$oracle"
@@ -103,4 +109,5 @@ check_link ./objs-landmark/nginx "$lib"
 stat -c '%n %s bytes %y' ./objs-landmark/nginx
 sha256sum ./objs-landmark/nginx
 PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" \
-  python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs-landmark/nginx" pq-strict-landmark
+  python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs-landmark/nginx" \
+  pq-strict-landmark pq-strict-routing
