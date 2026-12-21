@@ -2614,55 +2614,79 @@ def spki_sha256(cert_pem=None, key_pem=None):
     return sha256(der)
 
 
+def pq_tai_chain(path, leaf, tai):
+    chain = path / "tai-chain.pem"
+    chain.write_bytes(leaf)
+    decorated, _ = openssl("generate_tai_chain", "-chain", chain, "-oid", tai)
+    return decorated
+
+
+def pq_tai_publish(snapshot, target, chain, key, **fields):
+    staged = target.with_name("tai-stage.tmp")
+    staged.write_bytes(pq_snapshot_rebuild(snapshot, chain=chain, key=key, **fields))
+    staged.chmod(0o600)
+    staged.replace(target)
+
+
+class PQLandmarkFixture:
+    def __init__(self, path, snapshot):
+        self.path = path
+        self.snapshot = snapshot
+        self.issuer = MTCIssuer(path)
+        self.anchor = path / "tai-mtc-ca.pem"
+        self.anchor.write_bytes(self.issuer.anchor())
+        self.landmarks = path / "tai-landmarks.txt"
+        self.landmarks.write_text(
+            f"1\n3 {int(time.time()) + 600}\n0 0\n", encoding="ascii"
+        )
+
+    def publish(self, variant, tai, *, not_after=None):
+        key = self.path / f"tai-{variant}.key"
+        csr, _ = openssl(
+            "req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-keyout", key,
+            "-subj", f"/CN={NAME}", "-addext", f"subjectAltName=DNS:{NAME}",
+            "-outform", "DER",
+        )  # fmt: skip
+        leaf, root = self.issuer.leaf(csr, landmark=(2, 3), not_after=not_after)
+        cert = self.path / f"tai-{variant}.pem"
+        cert.write_bytes(leaf)
+        subtrees = self.path / f"tai-{variant}-subtrees.txt"
+        subtrees.write_text(
+            f"{MTC_CA_ID} {MTC_LOG} 2 3 {base64.b64encode(root).decode('ascii')}\n",
+            encoding="ascii",
+        )
+        pq_tai_publish(
+            self.snapshot, alternate_snapshot(self.path, variant),
+            pq_tai_chain(self.path, leaf, tai), key.read_bytes(),
+            variant=f"alternate-{variant}", trust="mtc", proof="verified",
+            anchor_sha256=sha256(pem_der(self.anchor.read_bytes())),
+            landmarks_sha256=sha256(self.landmarks.read_bytes()),
+            subtrees_sha256=sha256(subtrees.read_bytes()),
+        )  # fmt: skip
+        return cert, subtrees
+
+    def trust(self, subtrees):
+        return (
+            "-mtc_cas", str(self.anchor), "-mtc_landmarks",
+            f"{MTC_CA_ID}:{MTC_LOG}:{self.landmarks}", "-mtc_subtrees", str(subtrees),
+        )  # fmt: skip
+
+
 def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, other):
     """Run only with the registered shared package server and pinned test CLI."""
     issuer_pem, leaf_pem, leaf_key = standalone
     trusted = path / "tai-trusted.pem"
     trusted.write_bytes(ca.cert.read_bytes() + issuer_pem.read_bytes() + der_pem(other))
 
-    issuer = MTCIssuer(path)
-    mtc_ca = path / "tai-mtc-ca.pem"
-    mtc_ca.write_bytes(issuer.anchor())
-    landmarks = path / "tai-landmarks.txt"
-    landmarks.write_text(f"1\n3 {int(time.time()) + 600}\n0 0\n", encoding="ascii")
+    fixture = PQLandmarkFixture(path, snapshot)
     landmark_tai = f"{MTC_CA_ID}.1.{MTC_LOG}.3"
     standalone_tai = "32473.2"
 
     def decorate(leaf, tai):
-        chain = path / "tai-chain.pem"
-        chain.write_bytes(leaf)
-        decorated, _ = openssl("generate_tai_chain", "-chain", chain, "-oid", tai)
-        return decorated
+        return pq_tai_chain(path, leaf, tai)
 
     def publish(target, chain, key, **fields):
-        staged = target.with_name("tai-stage.tmp")
-        staged.write_bytes(
-            pq_snapshot_rebuild(snapshot, chain=chain, key=key, **fields)
-        )
-        staged.chmod(0o600)
-        staged.replace(target)
-
-    def landmark(variant, tai, not_after=None):
-        key = path / f"tai-{variant}.key"
-        csr, _ = openssl(
-            "req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-keyout", key,
-            "-subj", f"/CN={NAME}", "-addext", f"subjectAltName=DNS:{NAME}",
-            "-outform", "DER",
-        )  # fmt: skip
-        leaf, root = issuer.leaf(csr, landmark=(2, 3), not_after=not_after)
-        subtrees = path / f"tai-{variant}-subtrees.txt"
-        subtrees.write_text(
-            f"{MTC_CA_ID} {MTC_LOG} 2 3 {base64.b64encode(root).decode('ascii')}\n",
-            encoding="ascii",
-        )
-        publish(
-            alternate_snapshot(path, variant), decorate(leaf, tai), key.read_bytes(),
-            variant=f"alternate-{variant}", trust="mtc", proof="verified",
-            anchor_sha256=sha256(pem_der(mtc_ca.read_bytes())),
-            landmarks_sha256=sha256(landmarks.read_bytes()),
-            subtrees_sha256=sha256(subtrees.read_bytes()),
-        )  # fmt: skip
-        return pem_der(leaf), subtrees
+        pq_tai_publish(snapshot, target, chain, key, **fields)
 
     def client(
         label,
@@ -2721,13 +2745,8 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
             f"PASS pq-tai {label}: leaf SHA-256={observed}, verify=0, sig={signature}"
         )
 
-    def mtc_trust(subtrees):
-        return (
-            "-mtc_cas", str(mtc_ca), "-mtc_landmarks",
-            f"{MTC_CA_ID}:{MTC_LOG}:{landmarks}", "-mtc_subtrees", str(subtrees),
-        )  # fmt: skip
-
-    landmark_der, subtrees = landmark(1, landmark_tai)
+    landmark_leaf, subtrees = fixture.publish(1, landmark_tai)
+    landmark_der = pem_der(landmark_leaf.read_bytes())
     standalone_der = pem_der(leaf_pem.read_bytes())
     publish(
         pq_snapshot(path), decorate(leaf_pem.read_bytes(), standalone_tai),
@@ -2740,7 +2759,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         landmark_der,
         "-request-tais",
         landmark_tai,
-        *mtc_trust(subtrees),
+        *fixture.trust(subtrees),
         signature="mldsa65",
     )
     client(
@@ -2755,7 +2774,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         landmark_der,
         "-request-tais",
         f"{standalone_tai},{landmark_tai}",
-        *mtc_trust(subtrees),
+        *fixture.trust(subtrees),
         signature="mldsa65",
     )
     client("no-TAI", classic)
@@ -2774,7 +2793,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         classic,
         "-request-tais",
         landmark_tai,
-        *mtc_trust(subtrees),
+        *fixture.trust(subtrees),
         "-sigalgs",
         PQ_SELECT_SIGALGS,
     )
@@ -2783,7 +2802,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         other,
         "-request-tais",
         landmark_tai,
-        *mtc_trust(subtrees),
+        *fixture.trust(subtrees),
         name=OTHER,
         signature="ecdsa_secp256r1_sha256",
     )
@@ -2792,7 +2811,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         classic,
         "-request-tais",
         landmark_tai,
-        *mtc_trust(subtrees),
+        *fixture.trust(subtrees),
         name=None,
     )
     client(
@@ -2800,7 +2819,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         classic,
         "-request-tais",
         landmark_tai,
-        *mtc_trust(subtrees),
+        *fixture.trust(subtrees),
         listener=off_sock,
     )
 
@@ -2808,13 +2827,14 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
     # log/index; its subtree cannot verify the selected landmark credential.
     expires = int(time.time()) + 10
     short_tai = f"{MTC_CA_ID}.1.{MTC_LOG}.4"
-    short_der, other_subtrees = landmark(2, short_tai, not_after=expires)
+    short_leaf, other_subtrees = fixture.publish(2, short_tai, not_after=expires)
+    short_der = pem_der(short_leaf.read_bytes())
     client(
         "wrong-proof",
         None,
         "-request-tais",
         landmark_tai,
-        *mtc_trust(other_subtrees),
+        *fixture.trust(other_subtrees),
         bad_proof=True,
     )
     time.sleep(1.1)
@@ -2823,7 +2843,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         short_der,
         "-request-tais",
         short_tai,
-        *mtc_trust(other_subtrees),
+        *fixture.trust(other_subtrees),
         signature="mldsa65",
     )
     time.sleep(max(0, expires + 0.1 - time.time()))
@@ -2832,7 +2852,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         classic,
         "-request-tais",
         short_tai,
-        *mtc_trust(other_subtrees),
+        *fixture.trust(other_subtrees),
     )
     assert f'purged expired PQ alternate-2 snapshot for "{NAME}"' in log.read_text()
 
@@ -3161,12 +3181,14 @@ def pq_strict_client(
     send_sni=True,
     verify_ip=None,
     client=None,
+    trust_anchors=None,
+    landmark_trust=(),
 ):
     cmd = [
         os.environ.get("PQC_OPENSSL", "openssl"), "s_client",
         "-connect", f"{address}:{port}", "-tls1_3", "-groups", groups,
         "-showcerts", "-state", "-ign_eof", "-verify_return_error",
-        "-no-CAfile", "-no-CApath", "-no-CAstore", "-verifyCAfile", str(trust),
+        "-no-CApath", "-no-CAstore",
     ]  # fmt: skip
     cmd += ["-servername", name] if send_sni else ["-noservername"]
     cmd += (
@@ -3177,6 +3199,13 @@ def pq_strict_client(
     if client is not None:
         cert, key = client
         cmd += ["-cert", str(cert), "-key", str(key)]
+    if trust_anchors is not None:
+        cmd += ["-request-tais", trust_anchors]
+    if landmark_trust:
+        # The pinned CLI loads MTC trust into the default verification store.
+        cmd += ["-CAfile", str(trust), *landmark_trust]
+    else:
+        cmd += ["-no-CAfile", "-verifyCAfile", str(trust)]
     return subprocess.run(
         cmd,
         input=f"GET / HTTP/1.0\r\nHost: {name}\r\n\r\n".encode("ascii"),
@@ -3219,9 +3248,13 @@ def pq_strict_verify(
     exact_body=False,
 ):
     wire = result.stdout
-    assert result.returncode == 0, (label, result.stderr.decode())
+    assert result.returncode == 0, (label, result.stderr.decode(), wire[-1600:])
     assert b"Verify return code: 0 (ok)" in wire, (label, wire[-1600:])
-    assert pem_der(wire) == pem_der(expected_leaf.read_bytes()), label
+    observed = sha256(pem_der(wire))
+    expected = sha256(pem_der(expected_leaf.read_bytes()))
+    assert observed == expected, (
+        f"{label}: unexpected leaf SHA-256 {observed}, expected {expected}"
+    )
     assert b"New, TLSv1.3" in wire, (label, wire[-1600:])
     assert group_line in wire.splitlines(), (label, wire[-1600:])
     assert f"Peer signature type: {auth}\n".encode() in wire, (label, wire[-1600:])
@@ -3231,7 +3264,10 @@ def pq_strict_verify(
     )
     if exact_body:
         assert pq_lifecycle_body_matches(wire, status, body), (label, wire[-1600:])
-    print(f"PASS {label}: verified {auth} leaf, {group_line.decode()}, HTTP {status}")
+    print(
+        f"PASS {label}: verified {auth} leaf SHA-256={observed}, "
+        f"{group_line.decode()}, HTTP {status}"
+    )
 
 
 def pq_strict_reject(result, label, error):
@@ -3380,6 +3416,124 @@ def plant_pq_standalone_snapshot(path, name, root, leaf, key):
     )
     snapshot.write_bytes(header.encode("ascii") + chain + private_key)
     snapshot.chmod(0o600)
+
+
+def check_pq_strict_landmark(nginx, path):
+    """Verify strict managed authentication with the pinned shared backend."""
+    path.mkdir(mode=0o700)
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    root, standalone, key = pq_select_chain(path, "Strict Standalone Root", "strict")
+    plant_pq_standalone_snapshot(path, NAME, root, standalone, key)
+    snapshot = pq_snapshot(path)
+    fixture = PQLandmarkFixture(path, snapshot.read_bytes())
+    landmark_tai = f"{MTC_CA_ID}.1.{MTC_LOG}.3"
+    standalone_tai = "32473.2"
+    landmark, subtrees = fixture.publish(1, landmark_tai)
+    annotated = pq_tai_chain(path, standalone.read_bytes(), standalone_tai)
+    pq_tai_publish(fixture.snapshot, snapshot, annotated, key.read_bytes())
+
+    classical = {}
+    for name in (NAME, OTHER):
+        store = path / "store" / name
+        store.mkdir(mode=0o700)
+        classical[name] = store / "fullchain.pem"
+        openssl(
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes", "-keyout", store / "privkey.pem", "-out", classical[name],
+            "-subj", f"/CN={name}", "-addext", f"subjectAltName=DNS:{name}", "-days", 1,
+        )  # fmt: skip
+
+    trust = path / "trusted.pem"
+    trust.write_bytes(root.read_bytes() + classical[NAME].read_bytes())
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+
+    conf, log = path / "strict.conf", path / "strict.log"
+    conf.write_text(
+        f"""
+daemon off;
+master_process off;
+pid {path}/strict.pid;
+error_log {log} debug;
+events {{ worker_connections 64; }}
+http {{
+    ssl_protocols TLSv1.3;
+    ssl_session_cache off;
+    ssl_session_tickets off;
+    autocert_store_path {path}/store;
+    autocert_ca https://127.0.0.1:1/directory;
+    autocert_ca_trusted_certificate {path}/missing-acme-trust.pem;
+    server {{ listen 127.0.0.1:{port} ssl default_server;
+        server_name {OTHER};
+        autocert on;
+        autocert_pqc auto;
+        return 200 "ordinary sibling";
+    }}
+    server {{ listen 127.0.0.1:{port} ssl;
+        server_name {NAME};
+        autocert on;
+        autocert_pqc require;
+        return 200 "strict landmark fixture";
+    }}
+}}
+""",
+        encoding="ascii",
+    )
+
+    def listening():
+        with socket.socket() as probe:
+            return probe.connect_ex(("127.0.0.1", port)) == 0
+
+    def connect(tai, advertise=None):
+        # Loading local MTC trust also adds its IDs to the ClientHello.
+        mtc_trust = fixture.trust(subtrees) if tai == landmark_tai else ()
+        return pq_strict_client(
+            port, NAME, trust, groups="X25519MLKEM768", advertise=advertise,
+            trust_anchors=tai, landmark_trust=mtc_trust,
+        )  # fmt: skip
+
+    child = subprocess.Popen(
+        [nginx, "-p", str(path), "-c", str(conf), "-e", str(log)],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        wait_for(listening, child, None, log, "TCP listener not ready")
+        for label, tai, advertised, leaf in (
+            ("matching-preferred", landmark_tai, root, landmark),
+            ("matching-only", landmark_tai, None, landmark),
+            ("standalone-tai", standalone_tai, None, standalone),
+            ("mismatched-standalone", "32473.3", root, standalone),
+            ("absent-standalone", None, root, standalone),
+        ):
+            pq_strict_verify(
+                connect(tai, advertised), f"pq-strict-landmark {label}", leaf,
+                b"Negotiated TLS1.3 group: X25519MLKEM768", "mldsa65",
+                b"strict landmark fixture", exact_body=True,
+            )  # fmt: skip
+
+        # The client still trusts the classical leaf, so classical fallback
+        # would succeed even without an eligible PQ credential.
+        for label, tai in (("mismatched", "32473.3"), ("absent", None)):
+            result = connect(tai)
+            pq_strict_reject(
+                result, f"pq-strict-landmark {label}-no-eligible-standalone",
+                b"alert read:fatal:handshake failure",
+            )  # fmt: skip
+            assert b"-----BEGIN CERTIFICATE-----" not in result.stdout, label
+
+        sibling = pq_strict_client(
+            port, OTHER, classical[OTHER], groups="P-256",
+            trust_anchors=landmark_tai, landmark_trust=fixture.trust(subtrees),
+        )  # fmt: skip
+        pq_strict_verify(
+            sibling, "pq-strict-landmark classical-sibling", classical[OTHER],
+            b"Peer Temp Key: ECDH, prime256v1, 256 bits", "ecdsa_secp256r1_sha256",
+            b"ordinary sibling", exact_body=True,
+        )  # fmt: skip
+    finally:
+        stop_nginx(child)
 
 
 def check_pq_strict_separate_listeners(nginx, path):
@@ -9470,6 +9624,9 @@ def run_case(nginx, root, cert, key, scenario):
     if scenario == "ari-bad-window-local":
         for variant in ARI_BAD_WINDOW:
             run_case(nginx, root, cert, key, variant)
+        return
+    if scenario == "pq-strict-landmark":
+        check_pq_strict_landmark(nginx, root / scenario)
         return
     if scenario == "pq-strict-separate-listeners":
         check_pq_strict_separate_listeners(nginx, root / scenario)

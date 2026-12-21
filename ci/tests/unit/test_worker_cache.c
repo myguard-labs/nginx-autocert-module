@@ -3166,6 +3166,11 @@ check_pq_trusts(void)
     check_step = NULL;
 }
 
+#if defined(CACHE_TEST_EXPECT_STRICT) && !NGX_AUTOCERT_REQUIRE_AUTH_TEST
+#error "strict worker-cache fixture requires strict authentication"
+#endif
+
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
 static ngx_int_t
 strict_consumer(SSL *ssl, void *arg)
 {
@@ -3244,6 +3249,7 @@ check_pq_strict_callback(ngx_autocert_slot_t *slot)
     check_step = NULL;
 }
 
+#endif
 
 /*
  * PQC-13a through the real callback: the held standalone replaces the
@@ -3260,7 +3266,11 @@ check_pq_select(void)
     SSL *held;
 
     if (!pq_supported("PQ selection")) {
+#ifdef CACHE_TEST_EXPECT_STRICT
+        CHECK(0 && "strict fixture requires ML-DSA-65");
+#else
         return;
+#endif
     }
     check_pq_selectable();
     check_pq_trusts();
@@ -3287,7 +3297,9 @@ check_pq_select(void)
     CHECK(fake_chain_calls == 1 && fake_chain_x == c->pq[0].slot.cert
           && fake_chain_pk == c->pq[0].slot.key
           && fake_chain_sk == c->pq[0].slot.chain);
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
     check_pq_strict_callback(&c->pq[0].slot);
+#endif
     pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_ROOT));
     SSL_free(pqs_serve("select: mldsa65, the intermediate's issuer", PQS, 1));
 

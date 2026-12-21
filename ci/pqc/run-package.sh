@@ -39,9 +39,14 @@ ln -s libssl-myguard.so "$lib/libssl.so"
 ln -s libcrypto-myguard.so "$lib/libcrypto.so"
 export LD_LIBRARY_PATH="$lib"
 cd "$scratch/nginx"
-./configure --with-debug --with-http_ssl_module --with-threads \
-  --with-cc-opt="-DNGX_AUTOCERT_TEST=1 -I$inc -I$scratch/pkg/usr/include" --add-module="$scratch/addon" \
-  --with-ld-opt="-L$lib -Wl,-rpath,$lib -lssl-myguard -lcrypto-myguard" || { cat objs/autoconf.err >&2; exit 1; }
+configure_package() {
+  local builddir=$1
+  ./configure --builddir="$builddir" --with-debug --with-http_ssl_module --with-threads \
+    --with-cc-opt="-I$inc -I$scratch/pkg/usr/include" --add-module="$scratch/addon" \
+    --with-ld-opt="-L$lib -Wl,-rpath,$lib -lssl-myguard -lcrypto-myguard" ||
+    { cat "$builddir/autoconf.err" >&2; exit 1; }
+}
+AUTOCERT_TEST=1 AUTOCERT_TEST_PQC_REQUIRE=0 configure_package objs
 # Build a separately pinned CLI and fixtures for the local test CA.
 (cd "$scratch/openssl" && ./config no-shared no-tests --prefix="$scratch/cli" && make -j "$jobs" && make install_sw)
 openssl="$scratch/cli/bin/openssl"
@@ -90,3 +95,12 @@ d[-1] ^= 1
 (p / 'corrupt.pem').write_text(t[:m.start(2)] + base64.encodebytes(d).decode('ascii').strip() + t[m.end(2):], encoding='ascii')
 PY
 "$scratch/mtc-oracle" "$scratch/mtc-fixtures" "$scratch/ca.pem" "$scratch/server.pem" "$scratch/server.key"
+
+AUTOCERT_TEST=1 AUTOCERT_TEST_PQC_REQUIRE=1 AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=0 \
+  AUTOCERT_TEST_PQC_REQUIRE_LANDMARK=1 configure_package objs-landmark
+make -j "$jobs" -f objs-landmark/Makefile
+check_link ./objs-landmark/nginx "$lib"
+stat -c '%n %s bytes %y' ./objs-landmark/nginx
+sha256sum ./objs-landmark/nginx
+PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" \
+  python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs-landmark/nginx" pq-strict-landmark

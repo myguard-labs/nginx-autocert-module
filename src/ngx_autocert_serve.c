@@ -227,7 +227,7 @@ typedef struct {
 enum {
     NGX_AUTOCERT_PQ_SERVE_OFF,
     NGX_AUTOCERT_PQ_SERVE_AUTO,
-#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST)
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
     NGX_AUTOCERT_PQ_SERVE_REQUIRE,
 #endif
     NGX_AUTOCERT_PQ_SERVE_POLICIES
@@ -371,8 +371,9 @@ static const struct {
 typedef char ngx_autocert_cert_schemes_fit[
     (NGX_AUTOCERT_CERT_SCHEMES + 2 <= sizeof(ngx_uint_t) * CHAR_BIT) ? 1 : -1];
 
-static void ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
-    ngx_str_t *host, ngx_uint_t sni, time_t now, ngx_log_t *log);
+static ngx_uint_t ngx_autocert_pq_offer_tai(SSL *ssl_conn,
+    ngx_autocert_cert_t *cert, ngx_str_t *host, ngx_uint_t sni, time_t now,
+    ngx_log_t *log);
 #endif
 static ngx_int_t ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c,
     ngx_uint_t slot, ngx_str_t *host, ngx_str_t *verify,
@@ -814,6 +815,15 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     }
 #endif
 
+#if (NGX_AUTOCERT_REQUIRE_LANDMARK_TEST)
+    if (amcf->pqc_require && !observe_sigalgs) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "autocert: landmark require test needs a shared "
+                           "TLS backend with per-connection credentials");
+        return NGX_ERROR;
+    }
+#endif
+
     /*
      * Share one cert_cb argument per policy. OpenSSL switches the cert_cb
      * argument with the SNI-selected server's SSL_CTX, so the server that
@@ -1010,7 +1020,7 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
 
         policy = ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF
                  ? NGX_AUTOCERT_PQ_SERVE_OFF : NGX_AUTOCERT_PQ_SERVE_AUTO;
-#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST)
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
         if (ascf->pqc_tls == NGX_AUTOCERT_PQC_REQUIRE_GROUPS) {
             policy = NGX_AUTOCERT_PQ_SERVE_REQUIRE;
         }
@@ -1515,7 +1525,11 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     const char                *servername;
     uint32_t                   hash, store_hash;
     ngx_uint_t                 runtime = 0;
-    ngx_uint_t                 require_standalone = 0;
+    ngx_uint_t                 require_pq = 0;
+#if (NGX_AUTOCERT_REQUIRE_LANDMARK_TEST \
+     && NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    ngx_uint_t                 tai_attached = 0;
+#endif
 
     c = ngx_ssl_get_connection(ssl_conn);
     if (c == NULL) {
@@ -1563,17 +1577,17 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         return ngx_http_autocert_serve_alpn_cert(c, ssl_conn, sctx, &host);
     }
 
-#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST)
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
     /* Scope this test policy to full HTTP handshakes over TCP.
      * The challenge branch above retains its own credential policy. */
-    require_standalone = vhost->pq_load == NGX_AUTOCERT_PQ_SERVE_REQUIRE
-                         && !SSL_session_reused(ssl_conn)
-                         && c->listening->type == SOCK_STREAM
-                         && (c->sockaddr->sa_family == AF_INET
+    require_pq = vhost->pq_load == NGX_AUTOCERT_PQ_SERVE_REQUIRE
+                 && !SSL_session_reused(ssl_conn)
+                 && c->listening->type == SOCK_STREAM
+                 && (c->sockaddr->sa_family == AF_INET
 #if (NGX_HAVE_INET6)
-                             || c->sockaddr->sa_family == AF_INET6
+                     || c->sockaddr->sa_family == AF_INET6
 #endif
-                            );
+                    );
 #endif
 
     /*
@@ -1584,13 +1598,13 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      * A consumer installs no cert_cb of its own (OpenSSL would replace ours),
      * so this call is the only way its per-container certs reach the handshake.
      * It also runs when there is no SNI, before looking for a local IP leaf.
-     * A consumer can still reject a standalone-required connection. Serving
+     * A consumer can still reject a PQ-required connection. Serving
      * it requires the managed snapshot below.
      */
     switch (ngx_http_autocert_cert_cb_delegate(ssl_conn, c)) {
 
     case NGX_OK:
-        return !require_standalone;
+        return !require_pq;
 
     case NGX_ERROR:
         return 0;
@@ -1603,7 +1617,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         if (sctx->names == NULL
             || ngx_http_autocert_local_ip(c, vhost, &host) != NGX_OK)
         {
-            return !require_standalone;   /* no configured local identity */
+            return !require_pq;   /* no configured local identity */
         }
 
     } else {
@@ -1613,9 +1627,8 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         if (host.len == 0 || host.len > 255) {
             ngx_log_debug2(NGX_LOG_DEBUG_HTTP, c->log, 0,
                            "autocert: SNI length %uz out of range%s", host.len,
-                           require_standalone ? ""
-                                              : ", keeping bootstrap cert");
-            return !require_standalone;
+                           require_pq ? "" : ", keeping bootstrap cert");
+            return !require_pq;
         }
         ngx_strlow(host_buf, host.data, host.len);
         host.data = host_buf;
@@ -1631,7 +1644,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         /* A connection log dies on disconnect, before this pool's reload. */
         ngx_autocert_cache_pool = ngx_create_pool(4096, ngx_cycle->log);
         if (ngx_autocert_cache_pool == NULL) {
-            return !require_standalone;
+            return !require_pq;
         }
         ngx_rbtree_init(&ngx_autocert_cache_rbtree,
                         &ngx_autocert_cache_sentinel,
@@ -1731,7 +1744,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         u_char     *dot;
 
         if (servername == NULL) {
-            return !require_standalone;   /* local IP needs an exact name */
+            return !require_pq;   /* local IP needs an exact name */
         }
 
         dot = ngx_strlchr(host.data, host.data + host.len, '.');
@@ -1781,9 +1794,8 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         if (!matched) {
             ngx_log_debug2(NGX_LOG_DEBUG_HTTP, c->log, 0,
                            "autocert: SNI \"%V\" not configured%s", &host,
-                           require_standalone ? ""
-                                              : ", keeping bootstrap cert");
-            return !require_standalone;
+                           require_pq ? "" : ", keeping bootstrap cert");
+            return !require_pq;
         }
     }
 
@@ -1791,7 +1803,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     cert = ngx_autocert_cache_get(&store, store_hash,
                                    runtime || sctx->names == NULL);
     if (cert == NULL) {
-        return !require_standalone;
+        return !require_pq;
     }
 
     /*
@@ -1922,6 +1934,12 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         }
 
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+#if (NGX_AUTOCERT_REQUIRE_LANDMARK_TEST)
+        if (require_pq) {
+            tai_attached = ngx_autocert_pq_offer_tai(ssl_conn, cert, &host,
+                                          servername != NULL, now, c->log);
+        }
+#endif
         if (vhost->pq_load == NGX_AUTOCERT_PQ_SERVE_AUTO) {
             ngx_autocert_pq_offer_tai(ssl_conn, cert, &host,
                                       servername != NULL, now, c->log);
@@ -1969,10 +1987,19 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
             ngx_ssl_error(NGX_LOG_ERR, c->log, 0,
                           "autocert: installing PQ standalone certificate "
                           "for \"%V\" failed%s", &host,
-                          require_standalone ? "" : ", serving EC/RSA");
+                          require_pq ? "" : ", serving EC/RSA");
         }
 
-        if (require_standalone) {
+        if (require_pq) {
+#if (NGX_AUTOCERT_REQUIRE_LANDMARK_TEST \
+     && NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+            if (tai_attached) {
+                /* Let libssl select a matching attached credential. With
+                 * legacy slots cleared, an unmatched offer fails TLS. */
+                SSL_certs_clear(ssl_conn);
+                return 1;
+            }
+#endif
             return 0;
         }
 
@@ -2289,11 +2316,11 @@ done:
  * SSL_certs_clear() only clears those legacy slots. The SSL keeps a reference
  * to every attached credential, so a later cache refresh can release its own.
  */
-static void
+static ngx_uint_t
 ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
     ngx_str_t *host, ngx_uint_t sni, time_t now, ngx_log_t *log)
 {
-    ngx_uint_t                  i, v, shared = 0;
+    ngx_uint_t                  i, v, shared = 0, attached = 0;
     ngx_autocert_pq_variant_t  *pv;
 
     /* A matching alternate takes precedence over a matching standalone. */
@@ -2308,7 +2335,7 @@ ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
         if (!shared) {
             shared = ngx_autocert_pq_client_mldsa(ssl_conn);
             if (!shared) {
-                return;
+                return 0;
             }
         }
 
@@ -2323,8 +2350,13 @@ ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
                           "autocert: attaching PQ credential "
                           "for \"%V\" failed",
                           host);
+
+        } else {
+            attached = 1;
         }
     }
+
+    return attached;
 }
 #endif
 

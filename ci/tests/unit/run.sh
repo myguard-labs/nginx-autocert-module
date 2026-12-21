@@ -571,6 +571,12 @@ bash "$WORKSPACE/ci/tests/unit/extract_http_date.sh"
 env NGX_BUILD_DIR="$NGX" CC="$CC" SANITIZE_CFLAGS="$SANITIZE_CFLAGS" \
     SANITIZE_LIBS="$SANITIZE_LIBS" EXTRA_CFLAGS="$EXTRA_CFLAGS" \
     bash "$WORKSPACE/ci/tests/unit/test_worker_cache.sh"
+if [ "${WORKER_CACHE_STRICT:-0}" = 1 ]; then
+    env NGX_BUILD_DIR="$NGX" CC="$CC" SANITIZE_CFLAGS="$SANITIZE_CFLAGS" \
+        SANITIZE_LIBS="$SANITIZE_LIBS" \
+        EXTRA_CFLAGS="$EXTRA_CFLAGS -DCACHE_TEST_EXPECT_STRICT=1 -DNGX_AUTOCERT_TEST=1 -DNGX_AUTOCERT_TEST_PQC_REQUIRE=1 -DNGX_AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1" \
+        bash "$WORKSPACE/ci/tests/unit/test_worker_cache.sh"
+fi
 
 # dns-01 orphan-reap table (audit MAJOR/Robustness): ngx_autocert_order_free()
 # used to reap the SIGKILLed dns-01 hook child with a BLOCKING waitpid(), which

@@ -1401,7 +1401,10 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     if (ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE) {
 #if (NGX_AUTOCERT_REQUIRE_TEST)
         if (ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS) {
-#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST)
+#if (NGX_AUTOCERT_REQUIRE_LANDMARK_TEST)
+            const char *test_policy = "key exchange and landmark or standalone "
+                "authentication for full managed HTTP TLS handshakes over TCP";
+#elif (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
             const char *test_policy = "key exchange and standalone "
                 "authentication for full managed HTTP TLS handshakes over TCP";
 #else
@@ -2104,7 +2107,7 @@ ngx_http_autocert_catchall(ngx_conf_t *cf, ngx_http_core_main_conf_t *cmcf,
 }
 
 
-#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST && NGX_HTTP_V3)
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST && NGX_HTTP_V3)
 
 static ngx_int_t
 ngx_http_autocert_check_quic_policy(ngx_conf_t *cf,
@@ -2175,7 +2178,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
     amcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_autocert_module);
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
 
-#if (NGX_AUTOCERT_REQUIRE_STANDALONE_TEST && NGX_HTTP_V3)
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST && NGX_HTTP_V3)
     if (ngx_http_autocert_check_quic_policy(cf, cmcf) != NGX_OK) {
         return NGX_ERROR;
     }
