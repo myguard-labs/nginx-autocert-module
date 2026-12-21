@@ -103,4 +103,5 @@ check_link ./objs-landmark/nginx "$lib"
 stat -c '%n %s bytes %y' ./objs-landmark/nginx
 sha256sum ./objs-landmark/nginx
 PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" \
-  python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs-landmark/nginx" pq-strict-landmark
+  python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs-landmark/nginx" \
+  pq-strict-landmark pq-strict-routing

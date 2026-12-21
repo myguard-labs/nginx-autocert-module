@@ -523,6 +523,11 @@ configurations over TCP only. It rejects a managed `require` server on a
 QUIC listener at configuration validation, including a server configured
 for both TCP and QUIC.
 
+In strict TLS test builds, a managed `require` connection always performs a
+full TLS 1.3 handshake. It issues no session tickets, cannot resume a cached
+session, and disables early data even when the listener enables it. Other
+vhosts on the listener keep their configured session and early-data settings.
+
 ---
 
 ## Challenges

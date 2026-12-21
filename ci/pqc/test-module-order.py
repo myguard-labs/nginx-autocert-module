@@ -3183,6 +3183,8 @@ def pq_strict_client(
     client=None,
     trust_anchors=None,
     landmark_trust=(),
+    session_in=None,
+    session_out=None,
 ):
     cmd = [
         os.environ.get("PQC_OPENSSL", "openssl"), "s_client",
@@ -3206,6 +3208,10 @@ def pq_strict_client(
         cmd += ["-CAfile", str(trust), *landmark_trust]
     else:
         cmd += ["-no-CAfile", "-verifyCAfile", str(trust)]
+    if session_in is not None:
+        cmd += ["-sess_in", str(session_in)]
+    if session_out is not None:
+        cmd += ["-sess_out", str(session_out)]
     return subprocess.run(
         cmd,
         input=f"GET / HTTP/1.0\r\nHost: {name}\r\n\r\n".encode("ascii"),
@@ -3748,17 +3754,18 @@ def check_pq_strict_routing(nginx, path):
         strict_port, auto_port = primary.getsockname()[1], secondary.getsockname()[1]
 
     conf, log = path / "routing.conf", path / "routing.log"
-    conf.write_text(
-        f"""
+    worker_user = "user root;" if os.geteuid() == 0 else ""
+    configuration = f"""
 daemon off;
-master_process off;
+{worker_user}
 pid {path}/routing.pid;
 error_log {log} debug;
 events {{ worker_connections 64; }}
 http {{
     ssl_protocols TLSv1.3;
-    ssl_session_cache off;
-    ssl_session_tickets off;
+    ssl_session_cache shared:PqcRouting:1m;
+    ssl_session_tickets on;
+    ssl_early_data on;
     ssl_certificate {ordinary};
     ssl_certificate_key {ordinary_key};
     autocert_store_path {path}/store;
@@ -3783,9 +3790,8 @@ http {{
         return 200 "ordinary sibling";
     }}
 }}
-""",
-        encoding="ascii",
-    )
+"""
+    conf.write_text(configuration, encoding="ascii")
 
     def listening():
         with socket.socket() as probe:
@@ -3797,12 +3803,61 @@ http {{
     fatal = b"alert read:fatal:internal error"
     ip_route = {"send_sni": False, "verify_ip": ip}
     label = "pq-strict-routing"
+
+    def check_sessions(phase, *, early_data):
+        for port, name, trust, leaf, route in (
+            (strict_port, ip, ip_root, ip_leaf, ip_route),
+            (auto_port, NAME, dns_root, dns_leaf, {}),
+        ):
+            ticket = path / f"strict-{phase}-{port}.pem"
+            result = pq_strict_client(
+                port, name, trust, groups=hybrid, advertise=trust,
+                session_out=ticket, **route,
+            )  # fmt: skip
+            probe = f"{label} {phase} strict port {port}"
+            pq_strict_verify(
+                result, probe, leaf, hybrid_line, "mldsa65", b"strict listener"
+            )
+            assert not ticket.exists(), (
+                f"{probe}: strict handshake issued a session ticket"
+            )
+            assert b"Post-Handshake New Session Ticket" not in result.stdout, probe
+            print(f"PASS {probe}: no session ticket")
+
+        for port in (strict_port, auto_port):
+            ticket = path / f"ordinary-{phase}-{port}.pem"
+            result = pq_strict_client(
+                port, THIRD, ordinary, groups="P-256", session_out=ticket
+            )
+            probe = f"{label} {phase} auto port {port}"
+            pq_strict_verify(
+                result, probe, ordinary, classical_line, "ecdsa_secp256r1_sha256",
+                b"ordinary sibling",
+            )  # fmt: skip
+            assert ticket.is_file(), f"{probe}: no ordinary session ticket"
+            limits = re.findall(rb"Max Early Data: (\d+)", result.stdout)
+            assert limits and all((int(limit) > 0) == early_data for limit in limits), (
+                f"{probe}: unexpected early-data limits {limits}"
+            )
+            resumed = pq_strict_client(
+                port, THIRD, ordinary, groups="P-256", session_in=ticket
+            )
+            assert resumed.returncode == 0, (probe, resumed.stderr.decode())
+            assert b"Reused, TLSv1.3" in resumed.stdout, (
+                f"{probe}: session did not resume"
+            )
+            assert b"Verify return code: 0 (ok)" in resumed.stdout, probe
+            assert b"HTTP/1.1 200 " in resumed.stdout, probe
+            assert b"\r\n\r\nordinary sibling" in resumed.stdout, probe
+            print(f"PASS {probe}: same-vhost session resumed")
+
     child = subprocess.Popen(
         [nginx, "-p", str(path), "-c", str(conf), "-e", str(log)],
         stdout=subprocess.DEVNULL,
     )
     try:
         wait_for(listening, child, None, log, "TCP listener not ready")
+        check_sessions("shared-cache", early_data=True)
         result = pq_strict_client(
             strict_port, ip, ip_root, groups=hybrid, advertise=ip_root, **ip_route
         )
@@ -3874,6 +3929,21 @@ http {{
             result, f"{label} auto-default-no-sni", ordinary,
             classical_line, "ecdsa_secp256r1_sha256", b"ordinary sibling",
         )  # fmt: skip
+
+        old_log = log.read_text()
+        worker = re.findall(r"start worker process (\d+)", old_log)[-1]
+        conf.write_text(
+            configuration.replace("shared:PqcRouting:1m", "none").replace(
+                "ssl_early_data on;", "ssl_early_data off;"
+            ),
+            encoding="ascii",
+        )
+        child.send_signal(signal.SIGHUP)
+        wait_for(
+            lambda: pq_lifecycle_worker_exited(log.read_text(), len(old_log), worker),
+            child, None, log, "old session-policy worker did not exit after reload",
+        )  # fmt: skip
+        check_sessions("after-reload", early_data=False)
     finally:
         stop_nginx(child)
 

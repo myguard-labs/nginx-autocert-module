@@ -447,30 +447,8 @@ if [[ -n $require_bin ]]; then
     grep -Fq 'strict PQ key exchange needs TLS 1.3' "$log" || fail 'capped listener reason'
     stop
 
-    # An operator enabling PSK-only resumption must not skip key exchange.
-    begin_config "$require_so" ''
-    vhost off "listen 127.0.0.1:$port_a ssl default_server;" \
-        'autocert_pqc off; ssl_session_tickets on; ssl_conf_command Options AllowNoDHEKEX,PreferNoDHEKEX;'
-    vhost auto "listen 127.0.0.1:$port_a ssl;
-                listen 127.0.0.1:$port_b ssl default_server;" \
-        "$strict ssl_session_tickets on; ssl_conf_command Options AllowNoDHEKEX,PreferNoDHEKEX;"
-    printf '}\n' >> "$conf"
-    start "$require_bin" off "$classical"
-    PQC_GROUPS_RESUME=1 check 'require resumption keeps hybrid key exchange' \
-        "$port_b" auto.example.test 13 "$both" "$hybrid" auto
-    PQC_GROUPS_RESUME=1 check 'require SNI resumption behind PSK-only off default' \
-        "$port_a" auto.example.test 13 "$both" "$hybrid" auto
-    # Control: the same options resume without key exchange on an off vhost.
-    rc=0
-    PQC_GROUPS_RESUME=1 probe "$port_a" off.example.test 13 "$both" "$classical" off || rc=$?
-    if [[ $rc != 5 ]] || ! grep -Fxq \
-        "resumed group-mismatch expected=$classical actual=(none)" "$probe_log"; then
-        fail 'PSK-only resumption control did not skip key exchange'
-    fi
-    printf 'PASS PSK-only resumption control on off vhost (%s)\n' "$(<"$probe_log")"
-    stop
-
-    # 0-RTT data would precede the fresh hybrid key exchange.
+    # The strict route overrides ticket and early-data settings on both
+    # listener defaults. The ordinary route still resumes on the same host.
     begin_config "$require_so" ''
     vhost off "listen 127.0.0.1:$port_a ssl default_server;" \
         'autocert_pqc off; ssl_session_tickets on; ssl_early_data on;'
@@ -479,58 +457,14 @@ if [[ -n $require_bin ]]; then
         "$strict ssl_session_tickets on; ssl_early_data on;"
     printf '}\n' >> "$conf"
     start "$require_bin" off "$classical"
+    PQC_GROUPS_NO_TICKET=1 check 'require default issues no ticket' \
+        "$port_b" auto.example.test 13 "$hybrid:P-256" "$hybrid" auto
+    PQC_GROUPS_NO_TICKET=1 check 'require SNI behind off default issues no ticket' \
+        "$port_a" auto.example.test 13 "$hybrid:P-256" "$hybrid" auto
     PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 probe "$port_a" off.example.test 13 \
         "$both" "$classical" off || fail 'early data control on off vhost'
     grep -Fq 'early-data=accepted' "$probe_log" || fail 'off vhost did not accept early data'
     printf 'PASS early data control on off vhost (%s)\n' "$(<"$probe_log")"
-    # Offer the hybrid share first: an HRR would reject 0-RTT on its own.
-    PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 probe "$port_b" auto.example.test 13 \
-        "$hybrid:P-256" "$hybrid" auto || fail 'require resumption with early data'
-    grep -Eq "group=$hybrid early-data=(rejected|not-offered)\$" "$probe_log" \
-        || fail 'require vhost accepted early data'
-    printf 'PASS require rejects early data (%s)\n' "$(<"$probe_log")"
-    # Behind the off default, the connection starts with its 0-RTT settings.
-    PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 probe "$port_a" auto.example.test 13 \
-        "$hybrid:P-256" "$hybrid" auto || fail 'require SNI resumption with early data'
-    grep -Eq "group=$hybrid early-data=(rejected|not-offered)\$" "$probe_log" \
-        || fail 'require SNI vhost behind off default accepted early data'
-    printf 'PASS require SNI behind early-data default rejects early data (%s)\n' \
-        "$(tail -n 1 "$probe_log")"
-    stop
-
-    # A ticket that permits 0-RTT can outlive a policy change. The client must
-    # offer early data and the strict vhost must reject it on resumption.
-    head -c 80 /dev/urandom > "$prefix/ticket.key"
-    ticket=$prefix/early-ticket.pem
-    early_config() {
-        begin_config "$require_so" "ssl_session_ticket_key \"$prefix/ticket.key\";"
-        vhost off "listen 127.0.0.1:$port_a ssl default_server;" \
-            'autocert_pqc off; ssl_session_tickets on; ssl_early_data on;'
-        vhost auto "listen 127.0.0.1:$port_a ssl;
-                    listen 127.0.0.1:$port_b ssl default_server;" \
-            "$1 ssl_session_tickets on; ssl_early_data on;"
-        printf '}\n' >> "$conf"
-    }
-    early_config 'autocert_pqc off;'
-    start "$require_bin" off "$classical"
-    PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 PQC_GROUPS_SESSION_OUT=$ticket \
-        probe "$port_b" auto.example.test 13 "$both" "$classical" auto \
-        || fail 'early data ticket before the policy change'
-    grep -Fq 'early-data=accepted' "$probe_log" \
-        || fail 'vhost did not accept early data before the policy change'
-    printf 'PASS early data ticket before the policy change (%s)\n' "$(<"$probe_log")"
-    stop
-    early_config "$strict"
-    start "$require_bin" off "$classical"
-    for port in "$port_b" "$port_a"; do
-        PQC_GROUPS_RESUME=1 PQC_GROUPS_EARLY_DATA=1 PQC_GROUPS_SESSION_IN=$ticket \
-            probe "$port" auto.example.test 13 "$hybrid:P-256" "$hybrid" auto \
-            || fail "require resumption of an early data ticket on $port"
-        grep -Fxq "resumed=1 group=$hybrid early-data=rejected" "$probe_log" \
-            || fail "require vhost did not reject offered early data on $port"
-        printf 'PASS require rejects offered early data after the policy change on %s (%s)\n' \
-            "$port" "$(tail -n 1 "$probe_log")"
-    done
     stop
 
     for directive in 'ssl_ecdh_curve X25519MLKEM768;' 'ssl_conf_command Groups X25519MLKEM768;'; do

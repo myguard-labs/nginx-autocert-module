@@ -119,61 +119,40 @@ record_server_hello(int write_p, int version, int content_type, const void *buf,
     }
 }
 
-static SSL_SESSION *
-load_session(const char *path)
-{
-    SSL_SESSION *session = NULL;
-    FILE        *file = fopen(path, "r");
-
-    if (file != NULL) {
-        session = PEM_read_SSL_SESSION(file, NULL, NULL, NULL);
-        (void) fclose(file);
-    }
-    return session;
-}
-
 static int
-save_session(const char *path, SSL_SESSION *session)
+drain_response(SSL *ssl)
 {
-    FILE *file = fopen(path, "w");
-    int   ok;
+    static const char request[] = "GET / HTTP/1.0\r\n\r\n";
+    char              buf[512];
+    int               n;
 
-    if (file == NULL) {
+    if (SSL_write(ssl, request, (int) sizeof(request) - 1) <= 0) {
         return 0;
     }
-    ok = PEM_write_SSL_SESSION(file, session) == 1;
-    return fclose(file) == 0 && ok;
+    while ((n = SSL_read(ssl, buf, sizeof(buf))) > 0) {
+        /* Process post-handshake tickets before checking the session. */
+    }
+    return SSL_get_error(ssl, n) == SSL_ERROR_ZERO_RETURN;
 }
 
 /* PQC_GROUPS_RESUME=1: read a ticket, then resume offering psk_ke as well as
- * psk_dhe_ke. Report the resumed connection's key exchange group.
- * PQC_GROUPS_SESSION_OUT=<file> saves that ticket after the resumption check;
- * PQC_GROUPS_SESSION_IN=<file> resumes a saved ticket instead, so a ticket can
- * outlive a server restart under a different policy. */
+ * psk_dhe_ke on the same route. Report the resumed key exchange group. */
 static int
-resume_check(SSL_CTX *ctx, SSL *first, int fd, const struct sockaddr_in *addr,
+resume_check(SSL_CTX *ctx, SSL *first, const struct sockaddr_in *addr,
     const char *sni, const char *groups, const char *want_group)
 {
     static const char  request[] = "GET / HTTP/1.0\r\n\r\n";
-    char               buf[512];
-    const char        *group, *session_in, *session_out;
+    const char        *group;
     SSL_SESSION       *session = NULL;
     SSL               *ssl = NULL;
     int                rc = 1, next = -1, early, early_accepted = 0;
 
     early = env_flag("PQC_GROUPS_EARLY_DATA");
 
-    if (SSL_write(first, request, (int) sizeof(request) - 1) <= 0) {
+    if (!drain_response(first)) {
         return 1;
     }
-    while (SSL_read(first, buf, sizeof(buf)) > 0) {
-        /* Drain the response; tickets are processed along the way. */
-    }
-    (void) fd;
-
-    session_in = getenv("PQC_GROUPS_SESSION_IN");
-    session_out = getenv("PQC_GROUPS_SESSION_OUT");
-    session = session_in != NULL ? load_session(session_in) : SSL_get1_session(first);
+    session = SSL_get1_session(first);
     if (session == NULL || !SSL_SESSION_is_resumable(session)) {
         fprintf(stderr, "no resumable session ticket\n");
         goto done;
@@ -230,10 +209,6 @@ resume_check(SSL_CTX *ctx, SSL *first, int fd, const struct sockaddr_in *addr,
     } else {
         printf("resumed=1 group=%s\n", group);
     }
-    if (session_out != NULL && !save_session(session_out, session)) {
-        fprintf(stderr, "could not save session ticket\n");
-        goto done;
-    }
     rc = 0;
 
 done:
@@ -243,6 +218,23 @@ done:
         (void) close(next);
     }
     return rc;
+}
+
+static int
+no_ticket_check(SSL *ssl)
+{
+    const SSL_SESSION  *session;
+
+    if (!drain_response(ssl)) {
+        return 1;
+    }
+    session = SSL_get_session(ssl);
+    if (session != NULL && SSL_SESSION_is_resumable(session)) {
+        fprintf(stderr, "strict handshake issued a session ticket\n");
+        return 1;
+    }
+    printf("no resumable session ticket\n");
+    return 0;
 }
 
 static int
@@ -458,7 +450,9 @@ main(int argc, char **argv)
                expected != NULL ? "verified" : "challenge", want_alpn);
         rc = 0;
         if (env_flag("PQC_GROUPS_RESUME")) {
-            rc = resume_check(ctx, ssl, fd, &addr, argv[2], argv[4], argv[5]);
+            rc = resume_check(ctx, ssl, &addr, argv[2], argv[4], argv[5]);
+        } else if (env_flag("PQC_GROUPS_NO_TICKET")) {
+            rc = no_ticket_check(ssl);
         }
     }
 

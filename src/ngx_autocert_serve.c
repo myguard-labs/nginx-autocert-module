@@ -522,6 +522,12 @@ typedef struct {
 
 #if (NGX_AUTOCERT_HAVE_EARLY_SNI)
 
+/* nginx uses a SHA-1 digest for its session ID context. A different length
+ * reserves this context for strict connections, which never issue tickets. */
+static const unsigned char ngx_autocert_full_handshake_sid_ctx[] =
+    "autocert:strict:full-handshake";
+
+
 static ngx_flag_t
 ngx_http_autocert_offers_tls13(SSL *ssl_conn)
 {
@@ -604,10 +610,19 @@ ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
             return SSL_TLSEXT_ERR_ALERT_FATAL;
         }
 
-        /* PSK-only resumption would skip the key exchange entirely, and
-         * 0-RTT data would precede it. */
+        /* nginx keeps the initial listener's session context after SNI.
+         * Isolate session lookup on this SSL before OpenSSL checks for
+         * resumption. With no TLS 1.3 tickets, no resumable state is cached.
+         * Leave the listener's shared cache and ticket settings intact. */
         SSL_clear_options(ssl_conn, SSL_OP_ALLOW_NO_DHE_KEX);
-        if (SSL_set_max_early_data(ssl_conn, 0) != 1) {
+        if (SSL_set_session_id_context(ssl_conn,
+                ngx_autocert_full_handshake_sid_ctx,
+                sizeof(ngx_autocert_full_handshake_sid_ctx) - 1) != 1
+            || SSL_set_num_tickets(ssl_conn, 0) != 1
+            || SSL_set_max_early_data(ssl_conn, 0) != 1)
+        {
+            ngx_ssl_error(NGX_LOG_INFO, c->log, 0,
+                          "autocert: failed to disable strict TLS sessions");
             *ad = SSL_AD_INTERNAL_ERROR;
             return SSL_TLSEXT_ERR_ALERT_FATAL;
         }
