@@ -2113,7 +2113,6 @@ trailers:
                     && eol == p)
                 {
                     /* genuine empty line: end of trailers, end of message */
-                    p = eol + sizeof(CRLF) - 1;
                     break;
                 }
                 /* a trailer field line; skip it and look for the next one */
