@@ -1128,6 +1128,41 @@ ngx_http_autocert_pqc_reason(ngx_autocert_pqc_status_e status)
 }
 
 
+#if (NGX_THREADS)
+#define NGX_AUTOCERT_POOL_ENABLED  1
+#define NGX_AUTOCERT_POOL_NEEDED   2
+
+
+static ngx_int_t
+ngx_http_autocert_reserve_keygen_pool(ngx_conf_t *cf, ngx_uint_t flag)
+{
+    ngx_http_autocert_main_conf_t  *amcf;
+
+    amcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_autocert_module);
+
+    if (amcf->keygen_pool_flags & flag) {
+        return NGX_OK;
+    }
+
+    /*
+     * Angie initializes core thread pools before HTTP postconfiguration.
+     * Reserve the pool once parsing has seen both autocert on and a keygen
+     * option that uses it. Effective policy is resolved later. Core supplies
+     * the sizing or uses a thread_pool directive on either side of http{}.
+     */
+    amcf->keygen_pool_flags |= flag;
+    if (amcf->keygen_pool_flags
+        == (NGX_AUTOCERT_POOL_ENABLED | NGX_AUTOCERT_POOL_NEEDED)
+        && ngx_thread_pool_add(cf, NULL) == NULL)
+    {
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+#endif
+
+
 static char *
 ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -1188,6 +1223,14 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     {
         return "supports only ML-DSA-65";
     }
+
+#if (NGX_THREADS)
+    if (ngx_http_autocert_reserve_keygen_pool(cf, NGX_AUTOCERT_POOL_NEEDED)
+        != NGX_OK)
+    {
+        return NGX_CONF_ERROR;
+    }
+#endif
 
     amcf->pqc_directory = value[1];
     amcf->pqc_profile = value[2];
@@ -2463,50 +2506,6 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
                   "autocert: %ui name(s) enabled for issuance across %ui CA(s)",
                   amcf->names->nelts, amcf->ca_list->nelts);
 
-#if (NGX_THREADS)
-    for (n = 0; n < amcf->ca_list->nelts; n++) {
-        if (entries[n].pqc_account_rollover
-            || (entries[n].pqc_profile.len != 0 && entries[n].names != NULL
-                && entries[n].names->nelts != 0))
-        {
-            if (ngx_thread_pool_add(cf, NULL) == NULL) {
-                return NGX_ERROR;
-            }
-            break;
-        }
-    }
-
-    /*
-     * RSA leaf keygen runs on the thread pool (ngx_autocert_order.c) because a
-     * prime search stalls the worker's event loop for 100s of ms. Reserve the
-     * "default" pool HERE, at config time: ngx_thread_pool_get() at runtime
-     * only finds pools that were added during configuration, and only
-     * ngx_thread_pool_add() causes init_conf to give "default" its built-in
-     * 32-thread / 65536-queue sizing. Without this the order path would always
-     * take its inline fallback and the offload would never engage.
-     *
-     * Only when an RSA key type is actually configured: EC keygen is tens of
-     * microseconds and stays inline, so an EC-only configuration should not
-     * spawn 32 threads it will never use. A user-declared `thread_pool default
-     * ...` is returned as-is by _add(), so an explicit sizing still wins.
-     */
-    if (amcf->enabled_servers != 0 && amcf->key_types != NGX_CONF_UNSET_PTR) {
-        ngx_uint_t  *kt = amcf->key_types->elts;
-
-        for (n = 0; n < amcf->key_types->nelts; n++) {
-            if (kt[n] == NGX_HTTP_AUTOCERT_KEY_RSA2048
-                || kt[n] == NGX_HTTP_AUTOCERT_KEY_RSA3072
-                || kt[n] == NGX_HTTP_AUTOCERT_KEY_RSA4096)
-            {
-                if (ngx_thread_pool_add(cf, NULL) == NULL) {
-                    return NGX_ERROR;
-                }
-                break;
-            }
-        }
-    }
-#endif
-
     /*
      * autolabel A1: the runtime cert-request registry, shared BY NAME with a
      * consumer module. Added whenever autocert is ENABLED ON ANY VHOST — not
@@ -2865,6 +2864,14 @@ ngx_http_autocert(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         ascf->enable = 1;
         ascf->enable_local = 1;
 
+#if (NGX_THREADS)
+        if (ngx_http_autocert_reserve_keygen_pool(cf, NGX_AUTOCERT_POOL_ENABLED)
+            != NGX_OK)
+        {
+            return NGX_CONF_ERROR;
+        }
+#endif
+
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, cf->log, 0,
                        "autocert: directive parsed: on (cmd_type %xi)",
                        cf->cmd_type);
@@ -3053,6 +3060,16 @@ ngx_http_autocert_key_type(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         }
         *kt = kv;
     }
+
+#if (NGX_THREADS)
+    /* RSA leaf keygen also needs the pool reserved before core init. */
+    if (have_rsa
+        && ngx_http_autocert_reserve_keygen_pool(cf, NGX_AUTOCERT_POOL_NEEDED)
+           != NGX_OK)
+    {
+        return NGX_CONF_ERROR;
+    }
+#endif
 
     /* keep the scalar in sync for the not-yet-array-aware consumers */
     amcf->key_type = *(ngx_uint_t *) amcf->key_types->elts;
