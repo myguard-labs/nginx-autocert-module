@@ -258,7 +258,8 @@ ineligible or missing standalone, and a classical sibling on the same socket.
 
 The separate-listener scenario verifies strict and auto servers on distinct loopback
 ports, including a missing issuer-signal refusal and TLS 1.2-only configuration
-controls. The landmark positive remains dependent on PQC-14b.
+controls. The experimental shared package lane covers landmark authentication
+in a separate build.
 
 The lifecycle scenario verifies the same stored leaf and a classical sibling
 before and after a server restart and a graceful configuration reload.
@@ -348,3 +349,14 @@ It also verifies the exact ECDSA issuer curve and digest combination and
 classical fallback for a missing ECDSA issuer or an ambiguous RSA-PSS scheme.
 The same checks cover intermediate certificates, with controls for an exact
 ECDSA signature, a curve mismatch, an omitted issuer and Ed25519 offers.
+
+The package runner separately builds with `AUTOCERT_TEST=1`,
+`AUTOCERT_TEST_PQC_REQUIRE=1` and `AUTOCERT_TEST_PQC_REQUIRE_LANDMARK=1`.
+Its strict profile requires the shared per-connection credential API.
+The `pq-strict-landmark` scenario exercises full managed HTTP TLS 1.3 over TCP
+with local landmark trust and the `X25519MLKEM768` group. It verifies the
+expected leaf and ML-DSA-65 CertificateVerify through the HTTP response.
+Absent and mismatched Trust Anchor IDs permit an independently eligible
+standalone certificate. When neither credential is eligible, TLS fails.
+A neighboring auto vhost still serves its classical identity on the same
+listener. The standalone-only and key-exchange-only profiles remain separate.

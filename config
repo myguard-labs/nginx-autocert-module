@@ -28,10 +28,16 @@ fi
 if [ "${AUTOCERT_TEST:-}" = "1" ]; then
     CFLAGS="$CFLAGS -DNGX_AUTOCERT_TEST=1"
     # Test-only "autocert_pqc require". The default here is the independent
-    # key exchange matrix. Opt in separately to standalone authentication.
+    # key exchange matrix. Choose an authentication profile separately.
     if [ "${AUTOCERT_TEST_PQC_REQUIRE:-}" = "1" ]; then
         CFLAGS="$CFLAGS -DNGX_AUTOCERT_TEST_PQC_REQUIRE=1"
-        if [ "${AUTOCERT_TEST_PQC_REQUIRE_STANDALONE:-}" = "1" ]; then
+        if [ "${AUTOCERT_TEST_PQC_REQUIRE_LANDMARK:-}" = "1" ]; then
+            if [ "${AUTOCERT_TEST_PQC_REQUIRE_STANDALONE:-}" = "1" ]; then
+                echo "$0: error: select only one autocert PQ authentication test profile."
+                exit 1
+            fi
+            CFLAGS="$CFLAGS -DNGX_AUTOCERT_TEST_PQC_REQUIRE_LANDMARK=1"
+        elif [ "${AUTOCERT_TEST_PQC_REQUIRE_STANDALONE:-}" = "1" ]; then
             CFLAGS="$CFLAGS -DNGX_AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1"
         fi
     fi
