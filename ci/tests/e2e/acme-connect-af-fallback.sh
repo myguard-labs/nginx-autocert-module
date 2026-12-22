@@ -47,12 +47,16 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-connect-af-fallback}"
+ac_prefix_require "$PREFIX"
 CA_HOST="mockca-affallback.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14092:-14092}}"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15592:-15592}}"
@@ -105,7 +109,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "${PREFIX:?}"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/conf" "$PREFIX/logs"
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
@@ -286,7 +290,7 @@ done
 start_phase() {
     local phase="$1" main_extra="${2:-}"
     stop_nginx
-    rm -rf "${PREFIX:?}/store" "${PREFIX:?}/logs"
+    ac_rm_rf "$PREFIX/store" "$PREFIX/logs"
     mkdir -p "$PREFIX/store" "$PREFIX/logs"
     chmod 0700 "$PREFIX/store"
     echo "$phase" > "$MODE_FILE"

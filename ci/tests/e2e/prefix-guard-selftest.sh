@@ -43,11 +43,12 @@ expect_refuse "dotdot to sibling" "/tmp/ac-x/../other"
 expect_refuse "wrong name under /tmp" /tmp/notours
 expect_refuse "bare ac- name" /tmp/ac-
 
-# symlink escape: an ac-* name whose target is outside the safe roots
+# symlink escape: an ac-* name whose target is outside the safe roots. TMPDIR is
+# pinned because an inherited TMPDIR=/usr/local would make the target safe.
 ln -s /usr/local "$work/ac-link-out"
-expect_refuse "symlink to /usr/local" "$work/ac-link-out"
+TMPDIR=$work expect_refuse "symlink to /usr/local" "$work/ac-link-out"
 ln -s /usr/local "$work/ac-link-parent"
-expect_refuse "path through symlinked parent" "$work/ac-link-parent/ac-sub"
+TMPDIR=$work expect_refuse "path through symlinked parent" "$work/ac-link-parent/ac-sub"
 [ -L "$work/ac-link-out" ] || bad "symlink was removed"
 
 # the safe root itself is never a target, even when named ac-*
