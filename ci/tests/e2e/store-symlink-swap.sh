@@ -22,6 +22,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 # shellcheck source=ci/tests/e2e/image-pins.sh
 . "$(dirname "${BASH_SOURCE[0]}")/image-pins.sh"
 
@@ -32,6 +35,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-symswap}"
+ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14071:-14071}}"
 DNS_NAME="ac-ss-dns-$$"
@@ -46,7 +50,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$PREFIX"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store" "$PREFIX/escape"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
@@ -267,7 +271,7 @@ sleep 1
 # write.
 #
 echo "== certbot layout: symlink at <store>/live -> escape =="
-rm -rf "$PREFIX/store" "$PREFIX/escape"
+ac_rm_rf "$PREFIX/store" "$PREFIX/escape"
 mkdir -p "$PREFIX/store" "$PREFIX/escape"
 rm -f "$PREFIX/logs/error.log"
 ln -s "$PREFIX/escape" "$PREFIX/store/live"
@@ -300,7 +304,7 @@ sleep 1
 # O_NOFOLLOW on only the final <store> component would otherwise follow it.
 #
 echo "== ancestor component: <prefix>/parent -> escape =="
-rm -rf "$PREFIX/store" "$PREFIX/escape" "$PREFIX/parent"
+ac_rm_rf "$PREFIX/store" "$PREFIX/escape" "$PREFIX/parent"
 mkdir -p "$PREFIX/escape"
 ln -s "$PREFIX/escape" "$PREFIX/parent"
 rm -f "$PREFIX/logs/error.log"
