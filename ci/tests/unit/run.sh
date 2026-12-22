@@ -55,7 +55,8 @@ run_acme_ssl_cleanup() (
 	# shellcheck source=ci/tests/unit/lib/slice.sh
 	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
 	src="$WORKSPACE/src/ngx_autocert_acme.c"
-	for fn in ngx_autocert_acme_connect ngx_autocert_acme_connect_handler \
+	for fn in ngx_autocert_acme_connect_next ngx_autocert_acme_connect \
+		ngx_autocert_acme_connect_handler ngx_autocert_acme_connect_failed \
 		ngx_autocert_acme_ssl_init ngx_autocert_acme_finalize; do
 		if ! start="$(slice_find_start "$src" "$fn")" ||
 			! slice_function "$src" "$start" "$fn"; then
