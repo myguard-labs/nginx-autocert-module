@@ -25,11 +25,15 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 A_BIN="${A_BIN:?set A_BIN}"; B_BIN="${B_BIN:?set B_BIN}"
 A_BUILD="${A_BUILD:-$(cd "$(dirname "$A_BIN")/.." && pwd)}"
 B_BUILD="${B_BUILD:-$(cd "$(dirname "$B_BIN")/.." && pwd)}"
 
 PREFIX="${PREFIX:-/tmp/ac-abimatrix}"
+ac_prefix_require "$PREFIX"
 LDPATH="${LDPATH:-}"     # optional LD_LIBRARY_PATH for a relocated binary
 
 fails=0
@@ -72,7 +76,7 @@ EOF
 # run <label> <bin> <so> <expect: ok|guard>
 run_case() {
     local label="$1" bin="$2" so="$3" expect="$4"
-    local dir="$PREFIX/$label"; rm -rf "$dir"; make_conf "$so" "$dir"
+    local dir="$PREFIX/$label"; ac_rm_rf "$dir"; make_conf "$so" "$dir"
     local out rc=0
     if [ -n "$LDPATH" ]; then
         out=$(LD_LIBRARY_PATH="$LDPATH" "$bin" -t -p "$dir" -c "$dir/nginx.conf" 2>&1) || rc=$?

@@ -3,6 +3,9 @@
 # See ci/pqc/README.md for the exact candidate, baseline and legacy inputs.
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 if (( $# < 2 || $# > 3 )); then
     printf 'Usage: %s /abs/candidate /abs/unchanged-baseline [/abs/legacy-candidate]\n' "$0" >&2
     exit 2
@@ -30,7 +33,7 @@ stop() {
 
 cleanup() {
     stop
-    rm -rf -- "${prefix:?}"
+    ac_rm_rf "${prefix:?}"
 }
 trap cleanup EXIT
 

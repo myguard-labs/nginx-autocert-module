@@ -40,6 +40,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
@@ -49,6 +52,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 }
 
 PREFIX="${PREFIX:-/tmp/ac-dns-fake-peer}"
+ac_prefix_require "$PREFIX"
 CA_HOST="mockca-dnsfake.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14090:-14090}}"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15590:-15590}}"
@@ -93,7 +97,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "${PREFIX:?PREFIX must not be empty}"
+ac_rm_rf "${PREFIX:?PREFIX must not be empty}"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 chmod 0700 "$PREFIX/store"
 

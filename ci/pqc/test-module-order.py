@@ -590,6 +590,10 @@ def openssl(*args, data=None):
 class CA(HTTPServer):
     timeout = 0.1
 
+    def handle_timeout(self):
+        # handle_request() found no connection to accept within its timeout.
+        self.idle += 1
+
     def __init__(self, path, scenario, cert, key, names):
         super().__init__(("127.0.0.1", 0), Handler)
         self.path = path
@@ -600,6 +604,7 @@ class CA(HTTPServer):
         self.pub = path / "account.der"
         self.signature = path / "signature.der"
         self.clock = 0
+        self.idle = 0
         self.nonces = set()
         self.fresh = set()
         self.pq_posts = []
@@ -2153,7 +2158,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
             check=True,
             timeout=15,
         )
-        stop_nginx(proc)
+        stop_nginx_checked(proc, ca)
         prior = pq_store_due(snapshot)
         chain_notyet = ca.scenario == "pq-store-chain-notyet"
         if chain_notyet:
@@ -2228,6 +2233,8 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
     created = list(ca.created)
     ca.refuse_pq_orders = True
     pq_store_due(snapshot)
+    # The successor is live on this CA: clearing transport errors here could
+    # hide one of its failures, so no teardown allowlist.
     stop_nginx(proc)
     drain = ssl.create_default_context()
     drain.check_hostname, drain.verify_mode = False, ssl.CERT_NONE
@@ -2243,7 +2250,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
     assert successor_generation != prior and not stage.exists()
     assert "acquired driver lock" in successor_log.read_text()
     classical_tls(successor_sock, ca, chain)
-    stop_nginx(successor)
+    stop_nginx_checked(successor, ca)
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ]
 
     if ca.scenario == "pq-store-default":
@@ -2293,7 +2300,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         assert sha256(snapshot.read_bytes()) == after_generation
         assert ca.created == ca.finalized == ca.downloads == [CLASSIC, *([PQ] * 5)]
 
-        stop_nginx(refusal)
+        stop_nginx_checked(refusal, ca)
         stage.unlink()
         flush, flush_log, _ = start(
             "flush",
@@ -2303,7 +2310,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         assert "installed; durability uncertain" in flush_log.read_text()
         flush_generation = check_pq_snapshot(ca, snapshot, 6, trust, anchor)
         assert flush_generation != after_generation and not stage.exists()
-        stop_nginx(flush)
+        stop_nginx_checked(flush, ca)
         flush_generation = pq_store_due(snapshot)
 
         expiry, expiry_log, _ = start(
@@ -2318,7 +2325,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         assert "publication failed" in expiry_log.read_text()
         assert sha256(snapshot.read_bytes()) == flush_generation
         assert not stage.exists()
-        stop_nginx(expiry)
+        stop_nginx_checked(expiry, ca)
 
         notyet, notyet_log, _ = start(
             "notyet",
@@ -2332,7 +2339,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         assert "publication failed" in notyet_log.read_text()
         assert sha256(snapshot.read_bytes()) == flush_generation
         assert not stage.exists()
-        stop_nginx(notyet)
+        stop_nginx_checked(notyet, ca)
 
         atstart, atstart_log, _ = start(
             "atstart",
@@ -2342,7 +2349,7 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         wait_log(atstart, atstart_log, PQ_VALIDATED)
         assert check_pq_snapshot(ca, snapshot, 9, trust, anchor) != flush_generation
         assert not stage.exists()
-        stop_nginx(atstart)
+        stop_nginx_checked(atstart, ca)
         assert ca.created == ca.finalized == ca.downloads == [CLASSIC, *([PQ] * 9)]
 
     assert not ca.failures, ca.failures
@@ -2389,7 +2396,7 @@ def check_pq_cache(path, ca, nginx_args, proc):
         "standalone snapshot was not published",
     )
     check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     valid = snapshot.read_bytes()
     chain = (path / "store" / NAME / "fullchain.pem").read_bytes()
     header, _, payload = valid.partition(b"\n\n")
@@ -2532,8 +2539,11 @@ def check_pq_cache(path, ca, nginx_args, proc):
                 log,
                 f"{label}: classical certificate not loaded",
             )
+            assert not ca.failures, ca.failures
         finally:
             stop_nginx(child)
+        drain_ca(ca)
+        assert_teardown_failures(ca)
         text = log.read_text()
         if label in ("off", "shared-off"):
             assert "reading PQ " not in text, (
@@ -3058,7 +3068,7 @@ def check_pq_select(path, ca, nginx_args, proc):
         path / "error.log",
         "standalone snapshot was not published",
     )
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     valid = snapshot.read_bytes()
     chain = (path / "store" / NAME / "fullchain.pem").read_bytes()
     # The mock CA's PQ leaf has an empty issuer, which no client can name.
@@ -3163,8 +3173,11 @@ def check_pq_select(path, ca, nginx_args, proc):
                 path, sock, off_sock, log, ca, valid, (issuer_pem, leaf_pem, leaf_key),
                 classic, pem_der(other_chain),
             )  # fmt: skip
+        assert not ca.failures, ca.failures
     finally:
         stop_nginx(child)
+    drain_ca(ca)
+    assert_teardown_failures(ca)
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
     assert not ca.failures, ca.failures
     print("PASS pq-select: standalone leaf only for ML-DSA-65 + issuer match")
@@ -3290,7 +3303,7 @@ def check_pq_strict(path, ca, nginx_args, proc):
         lambda: PQ_VALIDATED in (path / "error.log").read_text(),
         proc, ca, path / "error.log", "standalone snapshot was not published",
     )  # fmt: skip
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     root, leaf, key = pq_select_chain(path, "PQS Strict Root", "strict")
     snapshot.write_bytes(
         pq_snapshot_rebuild(
@@ -3392,8 +3405,11 @@ http {{
             "ecdsa_secp256r1_sha256",
             b"ordinary sibling",
         )
+        assert not ca.failures, ca.failures
     finally:
         stop_nginx(child)
+    drain_ca(ca)
+    assert_teardown_failures(ca)
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
     assert not ca.failures, ca.failures
 
@@ -4362,7 +4378,7 @@ def check_pq_hot(path, ca, nginx_args, proc):
         path / "error.log",
         "standalone snapshot was not published",
     )
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     valid = snapshot.read_bytes()
     chain = (path / "store" / NAME / "fullchain.pem").read_bytes()
     fresh = pq_hot_snapshot(path, valid, "fresh")
@@ -4556,8 +4572,11 @@ def check_pq_hot(path, ca, nginx_args, proc):
             f"atomic publishes, none torn, {race.count(replaced)} replaced "
             "while opening"
         )
+        assert not ca.failures, ca.failures
     finally:
         stop_nginx(child)
+    drain_ca(ca)
+    assert_teardown_failures(ca)
     text = log.read_bytes().decode("utf-8", "replace")
     assert "[alert]" not in text and "[emerg]" not in text, events(text)[-6:]
     assert not ca.failures, ca.failures
@@ -4656,7 +4675,7 @@ def check_pq_renew(path, ca, nginx_args, proc, cleanup):
     )
 
     # A restarted worker reads the stored lifetime instead of re-ordering.
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     now = int(time.time())
     fresh_after = now + 90 * PQ_RENEW_DAY
     snapshot.write_bytes(
@@ -4712,7 +4731,7 @@ def check_pq_renew_multiworker(path, ca, nginx_args, proc, cleanup):
         log,
         "seed PQ order not validated",
     )
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     assert ca.created == [CLASSIC, PQ], ca.created
     seeded = snapshot.read_bytes()
     pq_store_due(snapshot)
@@ -4781,7 +4800,7 @@ def check_pq_renew_multiworker(path, ca, nginx_args, proc, cleanup):
     lifetime = renewed_after - pq_renew_epoch(fields["not_before"])
     assert lifetime == 2 * PQ_RENEW_DAY, fields
     pq_renew_next(text, renewed_after, lifetime)
-    stop_nginx(master)
+    stop_nginx_checked(master, ca)
     assert ca.pq_names == [NAME, NAME], ca.pq_names
     assert not ca.failures, ca.failures
     print("PASS pq-renew-multiworker: two workers, one PQ renewal newOrder", flush=True)
@@ -4867,7 +4886,7 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
         log,
         "first PQ order not validated",
     )
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     ca.ari_open = True
     # Phase boundary: the held GET must come from the master's worker. Like
     # every other ARI scenario this relies on the standalone process not
@@ -4943,6 +4962,7 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
     quit_at = time.time()
     age = quit_at - ca.ari_gets[held - 1][1]
     assert age < 25, ("harness timing error: the held GET is too old", age)
+    assert not ca.failures, ca.failures
     master.send_signal(signal.SIGTERM)
     try:
         code = master.wait(timeout=20)
@@ -4975,7 +4995,9 @@ def check_ari_teardown(path, ca, nginx_args, proc, cleanup):
         assert bad not in after, (bad, [x for x in after.splitlines() if bad in x])
     exits = since().count("exited with code 0")
     assert exits == 2, ("worker exits", exits, since()[-1500:])
-    assert not ca.failures, ca.failures
+    # The held GET was cut by shutdown: only transport errors are expected.
+    drain_ca(ca)
+    assert_teardown_failures(ca)
     assert ca.ari_gets and len(ca.pq_names) == 1, (ca.ari_gets, ca.pq_names)
     print(
         "PASS ari-teardown-inflight: reload and shutdown with the GET in flight",
@@ -5054,7 +5076,7 @@ def check_ari_chain(path, ca, nginx_args, proc, cleanup):
     assert ca.pq_names == [NAME, OTHER, THIRD], ca.pq_names
     ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
     assert len(ids) == 3 and len(set(ids)) == 3, ids
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     ca.ari_open = True
     start = len(text())
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
@@ -5128,7 +5150,7 @@ def check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup):
     assert ca.pq_names == [OTHER, THIRD, NAME], ca.pq_names
     ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
     assert len(ids) == 3 and len(set(ids)) == 3, ids
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     ca.ari_open = True
     start = len(text())
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
@@ -5214,7 +5236,7 @@ def check_ari_classical(path, ca, nginx_args, proc, cleanup):
     classic = path / "store" / THIRD / "fullchain.pem"
     assert classic.is_file(), "no classical certificate to make due"
     before = classic.read_bytes()
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     # Only THIRD (a two-day leaf; OTHER's lives three) falls due, ARI_LEAD
     # seconds after the restart: renew_before is its remaining lifetime then.
     dates, _ = openssl(
@@ -5343,7 +5365,7 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
         assert b"Authority Key Identifier" not in dump, "leaf has an AKI"
     # The order's own sweep never revisits its name; a restarted worker binds
     # the stored snapshot first, which is when the hint is fetched.
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     ca.ari_open = True
     start = len(text())
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
@@ -5530,7 +5552,7 @@ def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, p
     # A private directory cannot be used as the alternate's staging file.
     # The other alternate is still independently replaceable after rollout.
     stage.mkdir(mode=0o700)
-    stop_nginx(proc)
+    stop_nginx_checked(proc, ca)
     pq_store_due(standalone)
     successor, successor_log, successor_sock = start("successor")
     replacement = verify_publication(successor, successor_log, 2)
@@ -5541,7 +5563,7 @@ def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, p
     assert new_second != initial_second
     assert ca.orders[2]["alternates"][2][0] != ca.orders[1]["alternates"][2][0]
     classical_tls(successor_sock, ca, chain)
-    stop_nginx(successor)
+    stop_nginx_checked(successor, ca)
     pq_store_due(standalone)
 
     stage.rmdir()
@@ -5566,7 +5588,7 @@ def check_pq_variant_store(ca, proc, start, verify_publication, chain, anchor, p
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ, PQ]
     assert not ca.failures, ca.failures
     print(f"PASS {ca.scenario}: isolated alternate snapshots, rollout and repair")
-    stop_nginx(repaired)
+    stop_nginx_checked(repaired, ca)
     check_pq_handover(ca, start, verify_publication, chain, first_trust)
 
 
@@ -5755,7 +5777,7 @@ def check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario):
         else:
             assert "fsync(" not in notes, "live directory flush unexpectedly failed"
         check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
-        stop_nginx(proc)
+        stop_nginx_checked(proc, ca)
         recovered = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
         cleanup.callback(stop_nginx, recovered)
         wait_for(
@@ -7591,7 +7613,7 @@ http {{
                     )
                     assert not ca.failures, ca.failures
                     time.sleep(0.1)
-            stop_nginx(proc)
+            stop_nginx_checked(proc, ca)
             assert len(ca.account_posts) == posts, ca.account_posts
             assert not ca.orders, "filtered failure issued an order"
             if orphaned:
@@ -7804,15 +7826,15 @@ http {{
                     assert proc.poll() is None, "nginx exited before retry observation"
                     assert retrying not in log.read_text(), "rejected key type retried"
                     time.sleep(0.1)
-                stop_nginx(proc)
+                stop_nginx_checked(proc, ca)
             elif scenario == "recovery-bad-alg-ec":
                 wait_for(lambda: retrying in log.read_text(), proc, ca, log, retrying)
-                stop_nginx(proc)
+                stop_nginx_checked(proc, ca)
             elif scenario == "recovery-sync-error":
-                stop_nginx(proc)
+                stop_nginx_checked(proc, ca)
                 assert retrying not in log.read_text(), "failed directory sync retried"
             if fault_marker is not None:
-                stop_nginx(proc)
+                stop_nginx_checked(proc, ca)
                 assert log.read_text().splitlines().count(fault_marker) == 1, (
                     f"expected one fault marker {fault_marker!r} in {scenario}"
                 )
@@ -8737,7 +8759,6 @@ class RolloverCA(MldsaCA):
             if scenario == "roll-key-change-query"
             else "/key-change"
         )
-        self.idle = 0
         self.nonce_gets = []
         self.pending_account = None
         self.rebound = False
@@ -8753,10 +8774,6 @@ class RolloverCA(MldsaCA):
         }:
             # newAccount and every lookup name the account with a dot segment.
             self.account_path = "/x/../account-id"
-
-    def handle_timeout(self):
-        # handle_request() found no connection to accept within its timeout.
-        self.idle += 1
 
 
 def drain_ca(ca):
@@ -8785,6 +8802,16 @@ def assert_teardown_failures(ca):
     # example one signed() rejected, must still fail the scenario.
     assert all(failure in TEARDOWN_ERRORS for failure in ca.failures), ca.failures
     ca.failures.clear()
+
+
+def stop_nginx_checked(proc, ca):
+    """Stop nginx between phases: strict before, teardown-tolerant after."""
+    # A CA handler may fail on a request that nginx abandons while stopping;
+    # that is the stop boundary. A failure recorded before it still fails.
+    assert not ca.failures, ca.failures
+    stop_nginx(proc)
+    drain_ca(ca)
+    assert_teardown_failures(ca)
 
 
 def assert_orders_held(ca, proc=None, key_changes=None):

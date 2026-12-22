@@ -61,6 +61,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 
@@ -76,6 +79,7 @@ HAS_HTTP2=0
 # out from under its running master. action.yml therefore passes a
 # flavor-qualified PREFIX on both steps; the default below is for manual runs.
 PREFIX="${PREFIX:-${AC_E2E_PREFIX:-/tmp/ac-http01-authority}}"
+ac_prefix_require "$PREFIX"
 # action.yml passes AC_TEST_PORT explicitly. This script is not in run-all.sh's
 # SCRIPTS list, so run-all.sh never dispatches it and never exports a per-slot
 # AC_PORT_* for it; its ports are registered in PORT_BASES only so max-port.sh's
@@ -96,7 +100,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "${PREFIX:?PREFIX must not be empty}"
+ac_rm_rf "${PREFIX:?PREFIX must not be empty}"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 chmod 0700 "$PREFIX/store"
 
