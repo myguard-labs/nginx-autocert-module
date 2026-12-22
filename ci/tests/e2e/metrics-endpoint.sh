@@ -25,10 +25,15 @@
 # Inputs (env):
 #   SERVER_BIN    - path to the built nginx/angie binary (required)
 #   NGX_BUILD_DIR - build dir holding objs/*.so (defaults to dir of SERVER_BIN)
-#   PREFIX        - optional run directory; by default a fresh mktemp -d one
-#                   that is removed on exit
+#   PREFIX        - optional run directory (run-all.sh passes one; it is
+#                   wiped before use and kept afterwards). By default a fresh
+#                   mktemp -d one that is removed on exit. Either way it must
+#                   pass prefix-guard.sh.
 
 set -euo pipefail
+
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
 
 # shellcheck source=ci/tests/e2e/image-pins.sh
 . "$(dirname "${BASH_SOURCE[0]}")/image-pins.sh"
@@ -44,6 +49,7 @@ if [ -z "${PREFIX:-}" ]; then
     PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/ac-metrics.XXXXXX")
     OWN_PREFIX=1
 fi
+ac_prefix_require "$PREFIX"
 
 NET_NAME="acmet-net-$$"
 PEBBLE_NAME="acmet-pebble-$$"
@@ -63,11 +69,14 @@ cleanup() {
     docker rm -f "$PEBBLE_NAME" "$DNS_NAME" >/dev/null 2>&1 || true
     docker network rm "$NET_NAME" >/dev/null 2>&1 || true
     if [ -n "$OWN_PREFIX" ]; then
-        rm -rf -- "${PREFIX:?}"
+        ac_rm_rf "$PREFIX"
     fi
 }
 trap cleanup EXIT
 
+if [ -z "$OWN_PREFIX" ]; then
+    ac_rm_rf "$PREFIX"
+fi
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store" "$PREFIX/html"
 chmod 0700 "$PREFIX/store"
 
