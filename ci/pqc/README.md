@@ -104,6 +104,18 @@ DNS name and issuer signature. The control bypasses challenge validation and
 runs independently of the module. Its
 HTTPS certificate check is disabled solely for that loopback test server.
 
+Run it from the repository root:
+
+```bash
+. ci/tests/e2e/image-pins.sh
+docker run --rm -d --name pebble-control -p 127.0.0.1:14000:14000 \
+  -e PEBBLE_VA_ALWAYS_VALID=1 -e PEBBLE_WFE_NONCEREJECT=0 "$PEBBLE_IMAGE"
+curl -sk --retry 20 --retry-delay 1 --retry-all-errors -o /dev/null \
+  https://localhost:14000/dir
+python3 ci/pqc/pebble-control.py https://localhost:14000
+docker stop pebble-control
+```
+
 ## MTC proof verification
 
 `test-module-order.py` also contains a test MTC CA: an Ed25519 CA cosigner
