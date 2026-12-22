@@ -38,6 +38,7 @@
 #include "ngx_autocert_account.h" /* ngx_autocert_account_json_safe */
 #include "ngx_autocert_tls_caps.h"
 #include "ngx_autocert_timeconv.h" /* NGX_AUTOCERT_TIMECONV_CAP_SEC */
+#include "ngx_autocert_metrics.h"
 
 
 #define NGX_HTTP_AUTOCERT_DEFAULT_CA \
@@ -324,6 +325,11 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_sec_slot,
       NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, dns_hook_timeout ), NULL },
+
+    /* Prometheus text status for the certificate store and runtime registry
+     * (ngx_autocert_metrics.c). Location-only, off unless configured. */
+    { ngx_string( "autocert_metrics" ), NGX_HTTP_LOC_CONF | NGX_CONF_NOARGS,
+      ngx_http_autocert_metrics, NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
 
 #if (NGX_AUTOCERT_TEST)
     /* TEST-ONLY: seed one token->keyauth into the challenge store at startup so

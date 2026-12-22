@@ -263,6 +263,7 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert_dns_hook_remove <path>` | http | (none) | Absolute path to the executable that **removes** the TXT record after validation. Required when challenge is `dns-01`. |
 | `autocert_dns_propagation_delay <time>` | http | `10s` | Wait after add-hook before CA validation. `0` = no wait; cap: `3600s`. |
 | `autocert_dns_hook_timeout <time>` | http | `30s` | Per-hook timeout; must be `> 0`; cap: `3600s`. |
+| `autocert_metrics` | location | (off) | Serve Prometheus text metrics (certificate expiry and state per name, runtime registry) from this location. No arguments. Exposes every managed name: restrict it with `allow`/`deny`. See [Metrics](#metrics). |
 
 **Config-time rejections to know about:**
 
@@ -948,8 +949,33 @@ If a previous run created the store as root, fix it once with
    account-signed JWS. The [Magnolia preset](#magnolia-test-ca) also permits a
    fixed resource origin. TLS endpoint verification applies to every request.
 
-This module exposes **no nginx variables** — it is purely a cert/challenge-serving
-module.
+This module exposes **no nginx variables**. Apart from the opt-in
+[metrics](#metrics) location it is purely a cert/challenge-serving module.
+
+---
+
+## Metrics
+
+`autocert_metrics;` in a `location` serves Prometheus text metrics (format
+0.0.4): certificate expiry and state per name and key type, ML-DSA-65 snapshot
+expiry, and the runtime request registry. It is off unless configured, and the
+output names every managed host, so keep it on a restricted listener:
+
+```nginx
+server {
+    listen 127.0.0.1:9113;
+    autocert off;
+    location = /metrics {
+        autocert_metrics;
+        allow 127.0.0.1;
+        deny all;
+    }
+}
+```
+
+The metric list, scrape config, example alerts and their limits are in
+[docs/metrics.md](docs/metrics.md); a Grafana dashboard is in
+[docs/grafana-autocert-dashboard.json](docs/grafana-autocert-dashboard.json).
 
 ---
 
