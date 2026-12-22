@@ -919,7 +919,9 @@ If a previous run created the store as root, fix it once with
 
 1. **Start the driver.** Worker 0 bootstraps the ACME account, orders
    certificates and schedules renewal. With `master_process off`, the
-   single process runs the driver. A `flock` on `<path>/.driver.lock`
+   single process runs the driver, and a reload turns off background key
+   generation (RSA, ML-DSA-65) until nginx is restarted. A `flock` on
+   `<path>/.driver.lock`
    keeps it single across reload generations. The other workers serve
    challenges and certificates.
 2. **Serve the requested name.** The TLS callback checks SNI against the

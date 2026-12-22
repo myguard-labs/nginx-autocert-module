@@ -15,7 +15,11 @@
 #      engines/timers/order/cache and re-arming against the new cycle),
 #   2. the driver logs that it re-armed against the NEW cycle,
 #   3. the serve layer logs that it dropped its per-worker cache + name gate for
-#      rebuild against the new config.
+#      rebuild against the new config,
+#   4. after a reload into a config that needs the keygen thread pool, the
+#      process exits cleanly on a graceful quit. nginx starts thread pools only
+#      in init_process, but its exit hook destroys every configured one, so a
+#      pool added by such a reload crashed the exit.
 #
 # Why no post-reload network probe: nginx core does not cleanly re-establish a
 # listening socket after a single-process (`master_process off`) reload — both a
@@ -55,7 +59,9 @@ PORT="${AC_TEST_PORT:-${AC_PORT_8463:-8463}}"
 A="a.example.com"
 B="b.example.com"
 
+FG_PID=""
 cleanup() {
+    [ -z "$FG_PID" ] || kill -KILL "$FG_PID" 2>/dev/null || true
     "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s stop 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -77,16 +83,20 @@ gen_cert() {
 # A `listen ssl; autocert on;` server drives the serve gate + driver. $1 = the
 # autocert server_name; it changes across the reload so the issuance name set
 # changes, exercising driver_reload (new ca_list/names) + serve_reload (gate).
+# $2 = `daemon` value, $3 = extra http{} directives. The CA is a closed loopback
+# port, so no run contacts a real one.
 write_conf() {
     cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 error_log $PREFIX/logs/error.log notice;
 master_process off;
-daemon on;
+daemon ${2:-on};
 pid $PREFIX/logs/nginx.pid;
 events {}
 http {
     autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:1/directory;
+    ${3:-}
     server {
         listen $PORT ssl;
         server_name $1;
@@ -96,10 +106,17 @@ http {
 EOF
 }
 
+# kill -0 also succeeds on a zombie, so read the process state instead.
+pid_alive() {
+    local state
+    state="$(sed -n 's/^State:[[:space:]]*\(.\).*/\1/p' "/proc/$1/status" 2>/dev/null || true)"
+    [ -n "$state" ] && [ "$state" != Z ] && [ "$state" != X ]
+}
+
 alive() {
     local pid
     pid="$(cat "$PREFIX/logs/nginx.pid" 2>/dev/null || true)"
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+    [ -n "$pid" ] && pid_alive "$pid"
 }
 
 gen_cert "$A"
@@ -172,5 +189,77 @@ if [ "$n_rearm" -ge 2 ]; then
 else
     echo "::error::expected >=2 driver re-arms, saw $n_rearm"; exit 1
 fi
+
+"$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s stop
+for _ in $(seq 1 50); do alive || break; sleep 0.2; done
+if alive; then echo "::error::did not stop"; exit 1; fi
+
+# ---- graceful quit after a reload that needs the keygen thread pool ---------
+# An RSA key type makes the module use the "default" pool. nginx runs in the
+# foreground as our child, so `wait` reports its real exit status.
+LOG="$PREFIX/logs/error.log"
+RSA="autocert_key_type rsa2048;"
+WARNING="turned off background key generation; restart nginx to use it"
+
+fail() {
+    echo "::error::$1"
+    tail -20 "$LOG" | sed 's/^/    /'
+    exit 1
+}
+
+# wait_log PATTERN COUNT: wait until PATTERN is logged COUNT times.
+wait_log() {
+    local _
+    for _ in $(seq 1 50); do
+        [ "$(grep -c -- "$1" "$LOG" || true)" -ge "$2" ] && return 0
+        pid_alive "$FG_PID" || fail "nginx died waiting for: $1"
+        sleep 0.2
+    done
+    fail "not logged $2 time(s): $1"
+}
+
+# quit_after_reloads LABEL START_HTTP RELOAD_HTTP LOG_PER_RELOAD WARNINGS
+# Reloads twice (well inside the 30 s after which nginx itself crashes while
+# freeing the cycle of a second single-process reload), then quits.
+quit_after_reloads() {
+    local rc=0 n _
+    echo "== $1 =="
+    : > "$LOG"
+    write_conf "$A" off "$2"
+    "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" &
+    FG_PID=$!
+    wait_log "ACME driver armed on worker 0" 1
+    write_conf "$A" off "$3"
+    for n in 1 2; do
+        kill -HUP "$FG_PID"
+        wait_log "$4" "$n"
+    done
+
+    kill -QUIT "$FG_PID"
+    for _ in $(seq 1 50); do pid_alive "$FG_PID" || break; sleep 0.2; done
+    if pid_alive "$FG_PID"; then fail "nginx did not exit within 10 s of SIGQUIT"; fi
+    wait "$FG_PID" || rc=$?
+    FG_PID=""
+    [ "$rc" -eq 0 ] || fail "nginx exited with status $rc after SIGQUIT (139 = SIGSEGV)"
+
+    # nginx cannot open connections after a single-process reload and logs that
+    # as an alert; no other alert is expected.
+    if grep -E '\[alert\]|\[crit\]' "$LOG" \
+            | grep -v 'worker_connections are not enough'; then
+        fail "unexpected alert in the log"
+    fi
+    n="$(grep -c -- "$WARNING" "$LOG" || true)"
+    [ "$n" -eq "$5" ] || fail "expected $5 keygen warning(s), saw $n"
+    echo "✓ clean exit, $n keygen warning(s)"
+}
+
+quit_after_reloads "reloads that newly need the thread pool" \
+    "" "$RSA" "re-arming driver" 2
+quit_after_reloads "reloads with the thread pool already in use" \
+    "$RSA" "$RSA" "re-arming driver" 2
+quit_after_reloads "reloads that need no thread pool" \
+    "" "" "re-arming driver" 0
+quit_after_reloads "rejected reloads keep the running thread pool" \
+    "$RSA" "$RSA no_such_directive;" "unknown directive" 0
 
 echo "✓ master_process off reload verified (driver re-armed, gate rebuilt, no crash)"
