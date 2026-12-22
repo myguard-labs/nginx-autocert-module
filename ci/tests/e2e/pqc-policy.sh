@@ -38,7 +38,7 @@ check() {
 $load_module
 error_log $LOG notice;
 events {}
-http {
+http {  # ca-guard: -t only
     autocert on;
     autocert_store_path $PREFIX/store;
 $body

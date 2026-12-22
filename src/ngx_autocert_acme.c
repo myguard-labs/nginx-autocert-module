@@ -921,7 +921,23 @@ ngx_autocert_acme_connect_next(ngx_autocert_acme_request_t *r)
     ngx_autocert_acme_addr_t  *a;
     u_char                     buf[NGX_SOCKADDR_STRLEN];
 
+    /* Without a limit for the whole walk, N blackholed addresses would take
+     * N connect timeouts. */
+    if (r->addr_tried == 0) {
+        r->connect_deadline = ngx_current_msec
+                              + 2 * r->client->connect_timeout;
+    }
+
     while (r->addr_tried < r->naddrs) {
+        if ((ngx_msec_int_t) (r->connect_deadline - ngx_current_msec) <= 0) {
+            ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                          "autocert: connect to \"%V\" failed: time limit "
+                          "reached after %ui of %ui addresses",
+                          &r->host, r->addr_tried, r->naddrs);
+            ngx_autocert_acme_finalize(r, NGX_ERROR);
+            return;
+        }
+
         k = (r->addr_start + r->addr_tried) % r->naddrs;
         a = &r->addrs[k];
         r->addr_tried++;
@@ -948,6 +964,8 @@ ngx_autocert_acme_connect_next(ngx_autocert_acme_request_t *r)
                           "autocert: connect to \"%V\" address %V failed%s",
                           &r->host, &text,
                           r->addr_tried < r->naddrs
+                          && (ngx_msec_int_t)
+                             (r->connect_deadline - ngx_current_msec) > 0
                           ? ", trying next address" : "");
         }
     }
@@ -971,6 +989,7 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
     struct sockaddr *sockaddr, socklen_t socklen)
 {
     ngx_int_t              rc;
+    ngx_msec_t             timer, left, share, least;
     ngx_connection_t      *c;
     ngx_peer_connection_t *peer = &r->peer;
 
@@ -1017,7 +1036,29 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
     if (rc == NGX_AGAIN) {
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, r->log, 0,
                        "autocert: connect to \"%V\" in progress", &r->host);
-        ngx_add_timer(c->write, r->client->connect_timeout);
+        timer = r->client->connect_timeout;
+
+        /* A resolved address gets an equal share of the time left among the
+         * addresses still to try (this one included), at least 5s (a sixth of
+         * a shorter connect timeout), but never more than the connect timeout
+         * or the time left. A literal IP (naddrs 0) keeps the full timeout. */
+        if (r->naddrs > 1) {
+            left = r->connect_deadline - ngx_current_msec;
+            share = left / (r->naddrs - r->addr_tried + 1);
+            least = timer / 6 < 5000 ? timer / 6 : 5000;
+
+            if (share < least) {
+                share = least;
+            }
+            if (share < timer) {
+                timer = share;
+            }
+            if (left < timer) {
+                timer = left;
+            }
+        }
+
+        ngx_add_timer(c->write, timer);
         return NGX_OK;
     }
 
@@ -1163,7 +1204,10 @@ ngx_autocert_acme_connect_failed(ngx_autocert_acme_request_t *r,
     ngx_log_error(NGX_LOG_ERR, r->log, err,
                   "autocert: connect to \"%V\" address %V %s%s",
                   &r->host, &text, timedout ? "timed out" : "failed",
-                  r->addr_tried < r->naddrs ? ", trying next address" : "");
+                  r->addr_tried < r->naddrs
+                  && (ngx_msec_int_t)
+                     (r->connect_deadline - ngx_current_msec) > 0
+                  ? ", trying next address" : "");
 
     if (r->peer.connection) {
         ngx_close_connection(r->peer.connection);

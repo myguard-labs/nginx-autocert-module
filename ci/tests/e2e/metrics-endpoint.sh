@@ -133,11 +133,11 @@ check_body() {
     fi
 }
 
-docker network create "$NET_NAME" >/dev/null
+docker network create ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} "$NET_NAME" >/dev/null
 HOST_IP=$(docker network inspect "$NET_NAME" \
     -f '{{ (index .IPAM.Config 0).Gateway }}')
 
-docker run -d --name "$DNS_NAME" --network "$NET_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$DNS_NAME" --network "$NET_NAME" \
     -p "${DNS_PORT}":53/udp -p "${DNS_PORT}":53/tcp \
     -p "${MGMT_PORT}":8055 \
     "$CHALLTESTSRV_IMAGE" \
@@ -171,7 +171,7 @@ cat > "$PREFIX/pebble-config.json" <<EOF
 }
 EOF
 
-docker run -d --name "$PEBBLE_NAME" --network "$NET_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$PEBBLE_NAME" --network "$NET_NAME" \
     -p "${ACME_PORT}":14000 -p "${ACME_MGMT_PORT}":15000 \
     -e PEBBLE_VA_NOSLEEP=1 \
     -e PEBBLE_WFE_NONCEREJECT=0 \

@@ -51,7 +51,7 @@ mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 # group/other-writable store, and mkdir's mode is umask-filtered).
 chmod 0700 "$PREFIX/store"
 
-docker network create --ipv6 --label "myguard.run=$RUN_LABEL" "$NET_NAME"
+docker network create ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --ipv6 --label "myguard.run=$RUN_LABEL" "$NET_NAME"
 gateways=$(docker network inspect "$NET_NAME" \
     -f '{{range .IPAM.Config}}{{println .Gateway}}{{end}}')
 HOST_IP=$(awk '/\./ {print; exit}' <<< "$gateways")
@@ -65,7 +65,7 @@ echo "== host IPs reachable from containers: $HOST_IP and $HOST_IP6 =="
 echo "== starting challtestsrv (pebble -> 127.0.0.1 for the helper; order domain -> host) =="
 DNS_PORT="${DNS_PORT:-${AC_PORT_15453:-15453}}"
 MGMT_PORT=$((DNS_PORT + 1))
-docker run -d --name "$DNS_NAME" --label "myguard.run=$RUN_LABEL" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$DNS_NAME" --label "myguard.run=$RUN_LABEL" \
     --network "$NET_NAME" \
     -p "127.0.0.1:${DNS_PORT}":53/udp -p "127.0.0.1:${DNS_PORT}":53/tcp \
     -p "127.0.0.1:${MGMT_PORT}":8055 \
@@ -106,7 +106,7 @@ cat > "$PREFIX/pebble-config.json" <<EOF
 EOF
 
 echo "== starting Pebble (VA -> tls-alpn-01 on :${ALPN_PORT} at the order domain) =="
-docker run -d --name "$PEBBLE_NAME" --label "myguard.run=$RUN_LABEL" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$PEBBLE_NAME" --label "myguard.run=$RUN_LABEL" \
     --network "$NET_NAME" -p "127.0.0.1:${AC_PORT_14000:-14000}":14000 \
     -e PEBBLE_VA_NOSLEEP=1 \
     -e PEBBLE_WFE_NONCEREJECT=0 \

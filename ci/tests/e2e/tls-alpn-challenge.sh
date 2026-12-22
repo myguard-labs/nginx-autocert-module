@@ -84,6 +84,7 @@ events {}
 http {
     ssl_protocols TLSv1.2 TLSv1.3;
     autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:1/directory;
     # Stop ACME client setup before any provider connection from this fixture.
     autocert_ca_trusted_certificate $PREFIX/absent-ca.pem;
     $challenge_config

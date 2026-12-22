@@ -27,6 +27,8 @@ set -euo pipefail
 
 # shellcheck source=ci/tests/e2e/prefix-guard.sh
 . "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+# shellcheck source=ci/tests/e2e/pid-alive.sh
+. "$(dirname "${BASH_SOURCE[0]}")/pid-alive.sh"
 
 N="${NGX_BUILD_DIR:?set NGX_BUILD_DIR to the built nginx/angie tree}"
 SRV=nginx; [ -x "$N/objs/angie" ] && SRV=angie
@@ -68,12 +70,13 @@ http {
     autocert on;
     autocert_contact a@b.com;
     autocert_store_path $STORE;
+    autocert_ca https://127.0.0.1:1/directory;
     server { listen $PORT; server_name x.example.com; autocert on; }
 }
 EOF
 
 LOG="$P/logs/error.log"
-alive() { kill -0 "$1" 2>/dev/null; }
+alive() { pid_alive "$1"; }
 fail()  { echo "  $1: FAIL"; sed -n 's/^/    /p' "$LOG" 2>/dev/null | tail -25; exit 1; }
 
 # The pid in the most recent "ACME driver armed on worker 0, pid <P>" line.

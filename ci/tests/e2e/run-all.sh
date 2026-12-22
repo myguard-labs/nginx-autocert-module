@@ -168,6 +168,14 @@ bash "$HERE/prefix-guard-selftest.sh" >/dev/null || {
     exit 1
 }
 
+# Likewise the static guard and the Docker cleanup's ownership rules.
+for check in e2e-guard.sh e2e-reap-selftest.sh; do
+    bash "$HERE/$check" >/dev/null || {
+        echo "$check failed; refusing to run the suite" >&2
+        exit 1
+    }
+done
+
 PASS=(); FAIL=(); SKIP=()
 
 # Per-script wall-clock, as "<seconds>\t<label>" rows. Recorded for every script
@@ -214,6 +222,7 @@ invoke() {   # invoke <use_sudo> <script-abs> [extra env KEY=VAL ...]
                   "AC_PORT_OFFSET=$AC_PORT_OFFSET" \
                   "AC_EFFECTIVE_PORT_OFFSET=$AC_EFFECTIVE_PORT_OFFSET" \
                   "AC_E2E_RUN_TAG=$AC_E2E_RUN_TAG" \
+                  "AC_E2E_OWNER=${AC_E2E_OWNER:-}" \
                   "PREFIX=$AC_E2E_PREFIX" "$@")
     local name
     while IFS='=' read -r name _; do
@@ -228,31 +237,15 @@ invoke() {   # invoke <use_sudo> <script-abs> [extra env KEY=VAL ...]
     fi
 }
 
-# Self-hosted runners persist Docker state across job runs. A prior job
-# killed mid-e2e (runner OOM, workflow cancel) can leave an ac-* container
-# holding a UDP port binding; docker-proxy for that stale container then
-# collides with the next run's `-p ...:53/udp` and fails the whole script
-# with "address already in use" on an unrelated ephemeral port. Reap any
-# leftovers from a previous run before starting ours.
-#
-# This runs ONCE, before the first task starts, so intra-job concurrency
-# (AC_E2E_JOBS>1) is unaffected - no task of ours is alive yet.
-#
-# Container names are scoped by AC_E2E_RUN_TAG to distinguish concurrent e2e
-# jobs on the same self-hosted runner. We reap only containers that DON'T match
-# our tag, preserving live sibling jobs' resources while cleaning up stale
-# containers from previous runs.
-for pat in 'ac-dns-' 'ac-pebble-'; do
-    # Find all ac-* containers with this pattern, filter those that don't match our tag.
-    # Name format: ac-dns-${AC_E2E_RUN_TAG}-$$, ac-pebble-${AC_E2E_RUN_TAG}-$$, etc.
-    docker ps -a --filter "name=${pat}" --format "{{.Names}}" | \
-        grep -v -- "-${AC_E2E_RUN_TAG}-" | \
-        xargs -r docker rm -f >/dev/null 2>&1 || true
-done
-# Reap networks that don't match our tag (format: ac-net-${AC_E2E_RUN_TAG}-$$).
-docker network ls --filter 'name=ac-net-' --format "{{.Name}}" | \
-    grep -v -- "-${AC_E2E_RUN_TAG}-" | \
-    xargs -r docker network rm >/dev/null 2>&1 || true
+# Self-hosted runners persist Docker state across job runs, and several jobs
+# share one daemon. Label everything this run creates, clear leftovers only of
+# runs that are provably dead (e2e-reap.sh), and report the rest.
+# shellcheck source=ci/tests/e2e/e2e-reap.sh
+. "$HERE/e2e-reap.sh"
+AC_E2E_OWNER="$(e2e_owner $$)" || AC_E2E_OWNER=""
+export AC_E2E_OWNER
+e2e_reap_dead
+trap e2e_reap_own EXIT
 
 chmod +x "$SERVER_BIN" 2>/dev/null || true
 
@@ -332,7 +325,7 @@ case "$JOBS" in ''|*[!0-9]*|0) JOBS=1 ;; esac
 # suite green. Each task therefore writes its own result file and the parent
 # folds them in after wait.
 RESULT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ac-e2e-results-XXXXXX")"
-trap 'rm -rf "$RESULT_DIR"' EXIT
+trap 'rm -rf "$RESULT_DIR"; e2e_reap_own' EXIT
 
 echo "e2e ${FLAVOR}: ${#TASK_LABEL[@]} tasks, AC_E2E_JOBS=${JOBS}"
 

@@ -1,5 +1,12 @@
 Changes unreleased
 
+    *) Bugfix: connecting to an ACME server whose name resolves to several
+       unreachable addresses took one connect timeout (30s) per address, with
+       no overall limit. All attempts of a request now share a limit of two
+       connect timeouts: each address gets an equal share of the time left (at
+       least 5s, at most the connect timeout), and the request fails once the
+       limit is reached. With one or two addresses the timing is unchanged.
+
     *) Change: the catch-all server names "_" and "" no longer stop an
        http-level "autocert on". Such a server, which previously failed
        "nginx -t" with '"_" is not a valid DNS name', now loads; autocert

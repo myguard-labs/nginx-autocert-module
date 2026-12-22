@@ -72,7 +72,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
 # listens on 0.0.0.0:$CA_PORT on the host).
 docker network ls >/dev/null
 HOST_IP="127.0.0.1"
-docker run -d --name "$DNS_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$DNS_NAME" \
     -p "${DNS_PORT}":53/udp -p "${DNS_PORT}":53/tcp \
     "$CHALLTESTSRV_IMAGE" \
     -dnsserver :53 -management :8055 \

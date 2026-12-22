@@ -60,7 +60,7 @@ chmod 0700 "$PREFIX/store"
 
 # A user-defined bridge so we know its gateway = the host address the Pebble
 # container uses to reach nginx on the host's :80.
-docker network create "$NET_NAME" >/dev/null
+docker network create ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} "$NET_NAME" >/dev/null
 HOST_IP=$(docker network inspect "$NET_NAME" \
     -f '{{ (index .IPAM.Config 0).Gateway }}')
 echo "== host IP reachable from containers: $HOST_IP =="
@@ -73,7 +73,7 @@ echo "== starting challtestsrv (pebble -> 127.0.0.1 view for the helper; order d
 # the helper reaches Pebble through the published 14000 with host 'pebble'.
 DNS_PORT="${DNS_PORT:-${AC_PORT_15353:-15353}}"
 MGMT_PORT="${MGMT_PORT:-${AC_PORT_15354:-15354}}"
-docker run -d --name "$DNS_NAME" --network "$NET_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$DNS_NAME" --network "$NET_NAME" \
     -p "${DNS_PORT}":53/udp -p "${DNS_PORT}":53/tcp \
     -p "${MGMT_PORT}":8055 \
     "$CHALLTESTSRV_IMAGE" \
@@ -114,7 +114,7 @@ cat > "$PREFIX/pebble-config.json" <<EOF
 EOF
 
 echo "== starting Pebble (VA -> http :80 at the order domain, DNS via challtestsrv) =="
-docker run -d --name "$PEBBLE_NAME" --network "$NET_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$PEBBLE_NAME" --network "$NET_NAME" \
     -p "${AC_PORT_14000:-14000}":14000 -p "${AC_PORT_15000:-15000}":15000 \
     -e PEBBLE_VA_NOSLEEP=1 \
     -e PEBBLE_WFE_NONCEREJECT=0 \

@@ -234,6 +234,9 @@ MTC_LANDMARK = {
     "pq-mtc-landmark-good": None,
     "pq-mtc-landmark-other-subtree": "Merkle Tree Certificate subtree is not trusted",
     "pq-mtc-landmark-standalone": None,
+    # The landmark has expired by download time; the leaf has not. The loader
+    # drops the window, so its subtree hash no longer fits and nothing is kept.
+    "pq-mtc-landmark-expired": 'invalid MTC subtree file "',
 }
 # Real MTC orders: None = accepted by a verifying backend, else its rejection.
 MTC_EXPECT = {
@@ -738,12 +741,19 @@ class CA(HTTPServer):
                     in {
                         "pq-mtc-landmark-good",
                         "pq-mtc-landmark-other-subtree",
+                        "pq-mtc-landmark-expired",
                     }
                     else None
                 ),
             )
-            if scenario == "pq-mtc-landmark-good":
+            if scenario in {"pq-mtc-landmark-good", "pq-mtc-landmark-expired"}:
                 self.mtc.add_subtree(0, 2, root)
+            if scenario == "pq-mtc-landmark-expired":
+                # nginx started with a live landmark; it lapses before the
+                # download is verified. The leaf stays valid for two days.
+                self.mtc.path.joinpath("mtc-landmarks.txt").write_text(
+                    f"1\n3 {int(time.time()) - 1}\n0 0\n", encoding="ascii"
+                )
             return leaf
         issuer, issuer_key = self.cert, self.key
         validity = ["-days", 1 if scenario == "pq-alt-store-x509" else 2]
@@ -5895,6 +5905,7 @@ def check_pq_download(scenario, log, proc, ca, hashes):
             "pq-mtc-no-anchor",
             "pq-mtc-anchor-fifo",
             "pq-mtc-anchor-junk",
+            "pq-mtc-landmark-expired",
         }:
             assert unverified in notes, notes[-2500:]
     # A transport failure re-polls the durable order and downloads once more.

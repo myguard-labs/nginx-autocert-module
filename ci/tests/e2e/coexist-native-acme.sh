@@ -72,6 +72,7 @@ http {
 
     # This module.
     autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:1/directory;
     autocert_contact mailto:admin@example.com;
 
     # vhost driven by native acme.
