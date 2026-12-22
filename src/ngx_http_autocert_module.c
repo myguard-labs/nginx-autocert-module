@@ -75,6 +75,8 @@
 static void *ngx_http_autocert_create_main_conf(ngx_conf_t *cf);
 static char *ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf);
 static char *ngx_http_autocert_seed_ssl(ngx_conf_t *cf);
+static ngx_uint_t ngx_http_autocert_tls_listens(ngx_http_core_main_conf_t *cmcf,
+    ngx_http_core_srv_conf_t *cscf);
 static void *ngx_http_autocert_create_srv_conf(ngx_conf_t *cf);
 static char *ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent,
     void *child);
@@ -896,9 +898,10 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
  * config orders us before ngx_http_ssl_module. All directives have been parsed,
  * but SSL has not merged yet: leave operator arrays unset for native
  * inheritance
- * (including http{} certificates declared after server{}). Only explicit
- * server-level autocert on with no effective certificate gets an empty array,
- * making SSL build its fully wired SSL_CTX for our postconfig bootstrap cert.
+ * (including http{} certificates declared after server{}). Only a server with
+ * autocert on and no effective certificate gets an empty array, making SSL
+ * build its fully wired SSL_CTX for our postconfig bootstrap cert. When "on"
+ * is inherited from http{}, only servers on an ssl or quic listener are seeded.
  * Never seed the http{} template or replace independently configured keys.
  */
 static char *
@@ -907,9 +910,10 @@ ngx_http_autocert_seed_ssl(ngx_conf_t *cf)
     ngx_http_core_main_conf_t    *cmcf;
     ngx_http_core_srv_conf_t    **cscfp;
     ngx_http_ssl_srv_conf_t      *parent, *sscf;
-    ngx_http_autocert_srv_conf_t *ascf;
+    ngx_http_autocert_srv_conf_t *ascf, *amain;
     ngx_uint_t                   s;
 
+    amain = ngx_http_conf_get_module_srv_conf(cf, ngx_http_autocert_module);
     parent = ngx_http_conf_get_module_srv_conf(cf, ngx_http_ssl_module);
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
     cscfp = cmcf->servers.elts;
@@ -918,8 +922,19 @@ ngx_http_autocert_seed_ssl(ngx_conf_t *cf)
         ascf = cscfp[s]->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
         sscf = cscfp[s]->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
 
-        if (ascf->enable != 1
-            || sscf->certificates != NGX_CONF_UNSET_PTR
+        /* Server blocks are not merged yet: inherit "autocert on" by hand. */
+        if (ascf->enable == NGX_CONF_UNSET) {
+            if (amain->enable != 1
+                || !ngx_http_autocert_tls_listens(cmcf, cscfp[s]))
+            {
+                continue;
+            }
+
+        } else if (ascf->enable != 1) {
+            continue;
+        }
+
+        if (sscf->certificates != NGX_CONF_UNSET_PTR
             || (parent->certificates != NGX_CONF_UNSET_PTR
                 && parent->certificates != NULL))
         {
@@ -944,6 +959,41 @@ ngx_http_autocert_seed_ssl(ngx_conf_t *cf)
     }
 
     return NGX_CONF_OK;
+}
+
+
+/* Whether nginx's ssl module will want a certificate from this server. */
+static ngx_uint_t
+ngx_http_autocert_tls_listens(ngx_http_core_main_conf_t *cmcf,
+    ngx_http_core_srv_conf_t *cscf)
+{
+    ngx_uint_t                  p, a, s;
+    ngx_http_conf_port_t       *port;
+    ngx_http_conf_addr_t       *addr;
+    ngx_http_core_srv_conf_t  **cscfp;
+
+    if (cmcf->ports == NULL) {
+        return 0;
+    }
+
+    port = cmcf->ports->elts;
+    for (p = 0; p < cmcf->ports->nelts; p++) {
+        addr = port[p].addrs.elts;
+        for (a = 0; a < port[p].addrs.nelts; a++) {
+            if (!addr[a].opt.ssl && !addr[a].opt.quic) {
+                continue;
+            }
+
+            cscfp = addr[a].servers.elts;
+            for (s = 0; s < addr[a].servers.nelts; s++) {
+                if (cscfp[s] == cscf) {
+                    return 1;
+                }
+            }
+        }
+    }
+
+    return 0;
 }
 
 

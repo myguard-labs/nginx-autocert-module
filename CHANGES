@@ -9,6 +9,13 @@ Changes unreleased
        fails once the limit is reached. With one or two addresses the timing
        is unchanged.
 
+    *) Bugfix: "autocert on" set only at http{} level did not apply to a
+       "listen ... ssl" server without ssl_certificate: "nginx -t" failed
+       with 'no "ssl_certificate" is defined', or, behind a default server
+       with a certificate, the server never got its own. Such a server now
+       works as with a server-level "autocert on". "autocert off" and
+       configured certificates still take precedence.
+
     *) Change: the catch-all server names "_" and "" no longer stop an
        http-level "autocert on". Such a server, which previously failed
        "nginx -t" with '"_" is not a valid DNS name', now loads; autocert

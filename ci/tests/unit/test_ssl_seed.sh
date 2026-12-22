@@ -9,9 +9,11 @@ source "$DIR/lib/slice.sh"
 BUILD=$(mktemp -d)
 trap 'rm -rf "${BUILD:?}"' EXIT
 SRC="$WORKSPACE/src/ngx_http_autocert_module.c"
-FN=ngx_http_autocert_seed_ssl
-start=$(slice_find_start "$SRC" "$FN")
-slice_function "$SRC" "$start" "$FN" >"$BUILD/ssl_seed.inc"
+# The listener helper comes first: the fixture has no prototype for it.
+for FN in ngx_http_autocert_tls_listens ngx_http_autocert_seed_ssl; do
+	start=$(slice_find_start "$SRC" "$FN")
+	slice_function "$SRC" "$start" "$FN"
+done >"$BUILD/ssl_seed.inc"
 flags=(-O2 -g -Wall -Wextra -Werror)
 if [ -n "${SANITIZE:-}" ]; then
 	flags+=("-fsanitize=address,undefined" -fno-sanitize-recover=all)
