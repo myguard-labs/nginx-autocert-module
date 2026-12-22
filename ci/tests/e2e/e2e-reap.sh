@@ -39,19 +39,28 @@ e2e_proc_hidden() {
 }
 
 # Prints live, dead or unknown. Another boot or PID namespace is unknown: the
-# pid cannot be looked up from here.
+# pid cannot be looked up from here. So is any probe that fails.
 e2e_owner_state() {
-    local boot ns pid start host
+    local boot ns pid start host hidden=0 state now
     IFS=. read -r boot ns pid start <<< "$1"
     host="$(e2e_host_id)" || { echo unknown; return; }
     case "$pid" in ''|0*|*[!0-9]*) echo unknown; return ;; esac
     case "$start" in ''|*[!0-9]*) echo unknown; return ;; esac
-    if [ "$boot.$ns" != "$host" ] || e2e_proc_hidden; then
+    # Only "no match" (1) shows that /proc hides nothing; 2 is a read error.
+    e2e_proc_hidden || hidden=$?
+    if [ "$boot.$ns" != "$host" ] || [ "$hidden" -ne 1 ]; then
         echo unknown
-    elif pid_alive "$pid" && [ "$(e2e_start_time "$pid")" = "$start" ]; then
-        echo live
+        return
+    fi
+    state="$(pid_state "$pid")"
+    if [ "$state" != live ]; then
+        echo "$state"
+    elif now="$(e2e_start_time "$pid")" && [[ "$now" =~ ^[0-9]+$ ]]; then
+        if [ "$now" = "$start" ]; then echo live; else echo dead; fi
     else
-        echo dead
+        # The process may have exited since its state was read.
+        state="$(pid_state "$pid")"
+        if [ "$state" = dead ]; then echo dead; else echo unknown; fi
     fi
 }
 

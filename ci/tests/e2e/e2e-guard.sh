@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Static guard for the e2e scripts, run by run-all.sh before the suite:
 #   * every generated http{} config that uses autocert names its CA, so none
-#     falls back to Let's Encrypt production. A config only ever passed to
-#     `nginx -t` may instead say "# ca-guard: -t only" on its `http {` line.
+#     falls back to Let's Encrypt production ("autocert_staging off" selects it,
+#     so it names nothing). A config only ever passed to `nginx -t` may instead
+#     say "# ca-guard: -t only" on its `http {` line.
 #   * every container and network a script creates carries the owner label
 #     e2e-reap.sh relies on.
 # Per-server CA selection inside one http{} block is not checked.
@@ -21,12 +22,33 @@ check_dir() {
                     printf "%s:%d: autocert config without autocert_ca\n", file, start
                     bad = 1
                 }
-                start = 0
+                start = 0; part = ""
             }
             function scan(line) {
                 sub(/(^|[[:space:];{}])#.*/, "", line)
                 if (line ~ /autocert/) uses = 1
-                if (line ~ /autocert_(ca|staging)[[:space:]]/) named = 1
+                # Values may be quoted, and a directive may end on a later line.
+                gsub("[\"\047]", "", line)
+                line = part line
+                part = ""
+                if (line ~ /(^|[;{}])[[:space:]]*autocert_staging[^;]*$/) {
+                    part = line " "
+                    return
+                }
+                # Directive position only, not a word among the arguments.
+                if (line ~ /(^|[;{}])[[:space:]]*autocert_(ca[[:space:]]|staging[[:space:]]+(on|letsencrypt|magnolia)[[:space:]]*;)/)
+                    named = 1
+            }
+            # Hides ";", "&" and "|" inside quotes, except where the quoted text
+            # runs a command itself.
+            function mask(text,   out, q) {
+                while (match(text, "\"[^\"]*\"|\047[^\047]*\047")) {
+                    q = substr(text, RSTART, RLENGTH)
+                    if (q !~ /[$]\(|`/) gsub(/[;&|]/, "_", q)
+                    out = out substr(text, 1, RSTART - 1) q
+                    text = substr(text, RSTART + RLENGTH)
+                }
+                return out text
             }
             /^[[:space:]]*http[[:space:]]*\{/ {
                 done_unit()
@@ -43,11 +65,19 @@ check_dir() {
                 sub(/(^|[[:space:]])#.*/, "", line)
                 cmd = cmd line
                 if (sub(/\\$/, " ", cmd)) next
-                if (cmd ~ /docker (run|create|network create)[[:space:]]/ \
-                    && cmd !~ /--label "?myguard\.e2e\.owner=[$]AC_E2E_OWNER/)
-                {
-                    printf "%s:%d: docker resource without the owner label\n", file, first
-                    bad = 1
+                # Each invocation needs its own label: it ends at the next
+                # ";", "&&", "|" or docker creation command. Quoted text that
+                # creates one counts too, since "sh -c" may run it.
+                rest = mask(cmd)
+                while (match(rest, /docker (run|create|network create)[[:space:]]/)) {
+                    rest = substr(rest, RSTART + RLENGTH)
+                    one = rest
+                    if (match(one, /;|&&|[|]|docker (run|create|network create)[[:space:]]/))
+                        one = substr(one, 1, RSTART - 1)
+                    if (one !~ /--label "?myguard\.e2e\.owner=[$]AC_E2E_OWNER/) {
+                        printf "%s:%d: docker resource without the owner label\n", file, first
+                        bad = 1
+                    }
                 }
                 cmd = ""
             }
@@ -77,11 +107,38 @@ for f in ca space env note comment label create split inline; do
         exit 1
     fi
 done
-# and accept a config that names its CA on the same line.
+reject() {   # reject <name> <file content>
+    mkdir "$tmp/$1"
+    printf '%s\n' "$2" > "$tmp/$1/bad.sh"
+    if check_dir "$tmp/$1" >/dev/null; then
+        echo "e2e-guard: did not reject the $1 fixture" >&2
+        exit 1
+    fi
+}
+reject staging-off $'http {\n    autocert on;\n    autocert_staging off;\n}\nEOF'
+reject staging-off-quoted $'http {\n    autocert on;\n    autocert_staging "off";\n}\nEOF'
+reject staging-off-split $'http {\n    autocert on;\n    autocert_staging off\n    ;\n}\nEOF'
+reject log-format $'http {\n    log_format autocert_ca "x";\n    autocert on;\n}\nEOF'
+reject log-format-inline $'http { log_format autocert_ca "x";\n    autocert on;\n}\nEOF'
+# shellcheck disable=SC2016
+label='--label "myguard.e2e.owner=$AC_E2E_OWNER"'
+reject semicolon "docker run -d x; docker run -d $label x"
+reject and-list "docker run -d x && docker run -d $label x"
+reject second "docker run -d $label x; docker network create x"
+reject later-text "docker run -d x; echo $label"
+reject quoted-second "docker run -d --env 'A=a;b' x; docker run -d $label x"
+reject quoted-command "docker run -d $label x; sh -c 'docker run -d x'"
+# and accept configs that name a CA, and labelled docker commands.
 mkdir "$tmp/ok"
 printf 'http { autocert on; autocert_ca https://127.0.0.1:1/dir; }\nEOF\n' > "$tmp/ok/good.sh"
+printf 'http {\n    autocert on;\n    autocert_staging on;\n}\nEOF\n' > "$tmp/ok/staging.sh"
+printf 'http {\n    autocert on;\n    autocert_staging magnolia;\n}\nEOF\n' > "$tmp/ok/preset.sh"
+printf 'http {\n    autocert on;\n    autocert_staging "on";\n}\nEOF\n' > "$tmp/ok/quoted.sh"
+printf 'http {\n    autocert on;\n    autocert_staging\n        on\n    ;\n}\nEOF\n' > "$tmp/ok/lines.sh"
+printf 'docker run -d --env "A=a;b" --env '"'c&&d|e'"' %s x\n' "$label" > "$tmp/ok/env.sh"
+printf 'docker run -d \\\n    %s x && docker create %s x\n' "$label" "$label" > "$tmp/ok/docker.sh"
 if ! check_dir "$tmp/ok"; then
-    echo "e2e-guard: rejected the ok fixture" >&2
+    echo "e2e-guard: rejected an ok fixture" >&2
     exit 1
 fi
 

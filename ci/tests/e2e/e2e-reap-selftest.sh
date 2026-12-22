@@ -78,6 +78,21 @@ foreign="other-boot.1.$dead_pid.1"
 state="$(e2e_proc_hidden() { :; }; e2e_owner_state "$dead")"
 [ "$state" = unknown ] || fail "missing owner under hidepid not unknown"
 
+# A probe that fails says nothing about the owner.
+# shellcheck disable=SC2329
+state="$(sed() { return 1; }; e2e_owner_state "$live")"
+[ "$state" = unknown ] || fail "unreadable process state not unknown: $state"
+# shellcheck disable=SC2329
+state="$(sed() { return 1; }; e2e_owner_state "$dead")"
+[ "$state" = dead ] || fail "missing process not dead when the read fails: $state"
+# shellcheck disable=SC2329
+state="$(awk() { return 1; }; e2e_owner_state "$live")"
+[ "$state" = unknown ] || fail "unreadable start time not unknown: $state"
+# The real mounts probe, with its read failing.
+# shellcheck disable=SC1091,SC2329
+state="$(. "$HERE/e2e-reap.sh"; grep() { return 2; }; e2e_owner_state "$dead")"
+[ "$state" = unknown ] || fail "unreadable /proc/mounts not unknown: $state"
+
 rows() {
     printf '%s\n' "id1|ac-dns-own|$AC_E2E_OWNER" "id2|ac-dns-live|$live" \
         "id3|ac-dns-dead|$dead" "id4|ac-dns-foreign|$foreign" \
