@@ -170,7 +170,8 @@ bash "$HERE/prefix-guard-selftest.sh" >/dev/null || {
 
 # Likewise the static guard and the Docker cleanup's ownership rules.
 for check in e2e-guard.sh e2e-reap-selftest.sh; do
-    bash "$HERE/$check" >/dev/null || {
+    out="$(bash "$HERE/$check" 2>&1)" || {
+        printf '%s\n' "$out" >&2
         echo "$check failed; refusing to run the suite" >&2
         exit 1
     }

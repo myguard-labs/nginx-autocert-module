@@ -28,20 +28,18 @@ check_dir() {
                 start = 0; block = ""
             }
             function scan(line) {
+                line = hide(line, "[;{}#[:space:]]", "")
                 if (match(line, /(^|[[:space:];{}])#/))
                     line = substr(line, 1, RSTART + RLENGTH - 2)
-                # A "#" inside quotes was cut too, with the ";" after it.
-                q = line
-                if (gsub("[\"\047]", "", q) % 2) line = line ";"
                 gsub("[\"\047]", "", line)   # values may be quoted
                 block = block line " "
             }
-            # Hides ";", "&" and "|" inside quotes, except where the quoted text
-            # runs a command itself.
-            function mask(text,   out, q) {
-                while (match(text, "\"[^\"]*\"|\047[^\047]*\047")) {
+            # Replaces each of the characters by "_" inside quotes and after a
+            # backslash, except in quoted text that matches skip.
+            function hide(text, chars, skip,   out, q) {
+                while (match(text, "\\\\.|\"([^\"\\\\]|\\\\.)*\"|\047[^\047]*\047")) {
                     q = substr(text, RSTART, RLENGTH)
-                    if (q !~ /[$]\(|`/) gsub(/[;&|]/, "_", q)
+                    if (skip == "" || q !~ skip) gsub(chars, "_", q)
                     out = out substr(text, 1, RSTART - 1) q
                     text = substr(text, RSTART + RLENGTH)
                 }
@@ -64,17 +62,21 @@ check_dir() {
             {
                 if (cmd == "") first = NR
                 line = $0
-                sub(/(^|[[:space:]])#.*/, "", line)
+                if (match(hide(line, "#", ""), /(^|[[:space:]])#/))
+                    line = substr(line, 1, RSTART + RLENGTH - 2)
                 cmd = cmd line
                 if (sub(/\\$/, " ", cmd)) next
                 # Each invocation needs its own label: it ends at the next
-                # ";", "&&", "|" or docker creation command. Quoted text that
-                # creates one counts too, since "sh -c" may run it.
-                rest = mask(cmd)
+                # ";", "&", "|" or docker creation command. Quoted text that
+                # creates one counts too, since "sh -c" may run it, and so do
+                # separators in quoted text that runs a command. A label inside
+                # other quoted text does not count.
+                rest = hide(cmd, "[;&|[:space:]]", "[$][(]|`|docker (run|create|network create)[[:space:]]")
+                gsub(/[<>]&|&>/, " ", rest)   # redirections
                 while (match(rest, /docker (run|create|network create)[[:space:]]/)) {
                     rest = substr(rest, RSTART + RLENGTH)
                     one = rest
-                    if (match(one, /;|&&|[|]|docker (run|create|network create)[[:space:]]/))
+                    if (match(one, /[;&|]|docker (run|create|network create)[[:space:]]/))
                         one = substr(one, 1, RSTART - 1)
                     if (one !~ /--label "?myguard\.e2e\.owner=[$]AC_E2E_OWNER/) {
                         printf "%s:%d: docker resource without the owner label\n", file, first
@@ -126,10 +128,16 @@ reject http-argument $'http {\n    log_format x\nhttp\n;\n    autocert on;\n}\nE
 reject log-format-split $'http {\n    log_format x\n        autocert_ca "y";\n    autocert on;\n}\nEOF'
 reject log-format $'http {\n    log_format autocert_ca "x";\n    autocert on;\n}\nEOF'
 reject log-format-inline $'http { log_format autocert_ca "x";\n    autocert on;\n}\nEOF'
+reject log-format-quoted-ca $'http {\n    log_format x "; autocert_ca y;";\n    autocert on;\n}\nEOF'
+reject log-format-escaped $'http {\n    log_format x "a\\"b"; autocert on; # "; autocert_ca y;\n}\nEOF'
 # shellcheck disable=SC2016
 label='--label "myguard.e2e.owner=$AC_E2E_OWNER"'
 reject semicolon "docker run -d x; docker run -d $label x"
 reject and-list "docker run -d x && docker run -d $label x"
+reject background "docker run -d x & echo $label"
+reject quoted-label "docker run -d --env 'A= #b $label' x"
+reject escaped-quote "echo don\\'t; docker run -d x # it's $label"
+reject nested-background "sh -c 'docker run -d x & echo $label'"
 reject second "docker run -d $label x; docker network create x"
 reject later-text "docker run -d x; echo $label"
 reject quoted-second "docker run -d --env 'A=a;b' x; docker run -d $label x"
@@ -144,8 +152,11 @@ printf 'http {\n    autocert on;\n    autocert_staging\n        on\n    ;\n}\nEO
 printf 'http {\n    autocert on;\n    autocert_ca\n        https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/ca-lines.sh"
 printf 'http\n{\n    autocert on;\n    autocert_ca https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/brace.sh"
 printf 'http {# main\n    autocert on;# x\n    log_format x "a #b";\n    autocert_ca https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/comment.sh"
+printf 'http { autocert on; log_format x "a #b"; autocert_ca https://127.0.0.1:1/dir; }\nEOF\n' > "$tmp/ok/hash.sh"
 printf 'http # ca-guard: -t only\n{\n    autocert on;\n}\nEOF\n' > "$tmp/ok/note.sh"
 printf 'docker run -d --env "A=a;b" --env '"'c&&d|e'"' %s x\n' "$label" > "$tmp/ok/env.sh"
+printf 'docker run -d --env "A=\\"b\\"" %s x\n' "$label" > "$tmp/ok/escaped.sh"
+printf 'docker run -d --env "A=a #b" 2>&1 %s x\n' "$label" > "$tmp/ok/hash-env.sh"
 printf 'docker run -d \\\n    %s x && docker create %s x\n' "$label" "$label" > "$tmp/ok/docker.sh"
 if ! check_dir "$tmp/ok"; then
     echo "e2e-guard: rejected an ok fixture" >&2
