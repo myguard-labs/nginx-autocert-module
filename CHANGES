@@ -66,6 +66,11 @@ Changes unreleased
        ML-DSA-65 key, the worker stops registering with that CA until reload
        and leaves the account file as it is.
 
+    *) Bugfix: with "master_process off", nginx crashed on exit after a reload
+       if the new configuration used an RSA autocert_key_type or
+       autocert_pqc_profile. Such a reload now logs a warning and leaves
+       background key generation off until nginx is restarted.
+
     *) Bugfix: the handshake certificate-load budget no longer lets a flood of
        distinct SNI names starve a deferred one. autocert_handshake_load_limit
        bounded the synchronous loads a worker performs per second, but the

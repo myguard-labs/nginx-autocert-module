@@ -384,6 +384,37 @@ static ngx_command_t ngx_http_autocert_commands[] = {
 static ngx_uint_t  ngx_http_autocert_single_started;
 
 
+#if (NGX_THREADS)
+#define NGX_AUTOCERT_POOL_ENABLED  1
+#define NGX_AUTOCERT_POOL_NEEDED   2
+
+
+/*
+ * nginx starts thread pools only in init_process, so none works in a cycle
+ * created by a single-process reload.
+ */
+static void
+ngx_http_autocert_reload_pool(ngx_cycle_t *cycle)
+{
+    ngx_http_autocert_main_conf_t  *amcf;
+
+    /* The old cycle's address may be reused by a later cycle. */
+    ngx_autocert_account_pool_initialized(NULL);
+
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+
+    if (amcf != NULL
+        && amcf->keygen_pool_flags
+           == (NGX_AUTOCERT_POOL_ENABLED | NGX_AUTOCERT_POOL_NEEDED))
+    {
+        ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                      "autocert: reload (master_process off) turned off "
+                      "background key generation; restart nginx to use it");
+    }
+}
+#endif
+
+
 static ngx_int_t
 ngx_http_autocert_init_module(ngx_cycle_t *cycle)
 {
@@ -394,6 +425,9 @@ ngx_http_autocert_init_module(ngx_cycle_t *cycle)
         && ngx_http_autocert_single_started)
     {
         /* A reload in `master_process off`: rebuild against the new cycle. */
+#if (NGX_THREADS)
+        ngx_http_autocert_reload_pool(cycle);
+#endif
         ngx_autocert_serve_reload();
         ngx_autocert_driver_reload(cycle);
     }
@@ -414,8 +448,8 @@ ngx_http_autocert_init_process(ngx_cycle_t *cycle)
         }
 #if (NGX_THREADS)
         /* nginx initializes its thread pools earlier in this process hook.
-         * A single-process reload creates a new cycle without rerunning that
-         * hook, so its newly configured pools cannot be used. */
+         * A single-process reload does not rerun that hook; init_module
+         * clears this record there. */
         ngx_autocert_account_pool_initialized(cycle);
 #endif
         ngx_autocert_driver_init_process(cycle);
@@ -1135,10 +1169,6 @@ ngx_http_autocert_pqc_reason(ngx_autocert_pqc_status_e status)
 
 
 #if (NGX_THREADS)
-#define NGX_AUTOCERT_POOL_ENABLED  1
-#define NGX_AUTOCERT_POOL_NEEDED   2
-
-
 static ngx_int_t
 ngx_http_autocert_reserve_keygen_pool(ngx_conf_t *cf, ngx_uint_t flag)
 {
@@ -1155,10 +1185,15 @@ ngx_http_autocert_reserve_keygen_pool(ngx_conf_t *cf, ngx_uint_t flag)
      * Reserve the pool once parsing has seen both autocert on and a keygen
      * option that uses it. Effective policy is resolved later. Core supplies
      * the sizing or uses a thread_pool directive on either side of http{}.
+     *
+     * A single-process reload must not add the pool: nginx would not start
+     * it, but would still destroy it on exit and crash.
      */
     amcf->keygen_pool_flags |= flag;
     if (amcf->keygen_pool_flags
         == (NGX_AUTOCERT_POOL_ENABLED | NGX_AUTOCERT_POOL_NEEDED)
+        && !(ngx_process == NGX_PROCESS_SINGLE
+             && ngx_http_autocert_single_started)
         && ngx_thread_pool_add(cf, NULL) == NULL)
     {
         return NGX_ERROR;

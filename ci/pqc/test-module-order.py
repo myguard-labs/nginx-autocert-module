@@ -9159,19 +9159,14 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             # Retire the account while its keygen thread is held; the late
             # key is then released. A master_process-off reload cannot open
             # outbound connections, so the new cycle sends no ACME traffic.
-            # It also never starts the new cycle's thread pools, and nginx
-            # crashes at exit destroying one. The new cycle therefore drops
-            # the PQC profile and rollover, which both add the default pool.
+            # nginx never starts the new cycle's thread pools and would crash
+            # at exit destroying one, so the module must not add the default
+            # pool for the PQC profile and rollover that stay configured.
             started = gate.with_name("keygen-gate.started")
             wait_for(started.exists, proc, ca, log, "keygen did not reach its gate")
-            config = path / "nginx.conf"
-            classical, dropped = re.subn(
-                r"autocert_pqc_profile [^;]*;|autocert_pqc_account_rollover on;",
-                "",
-                config.read_text(),
-            )
-            assert dropped == 2, dropped
-            config.write_text(classical)
+            config = (path / "nginx.conf").read_text()
+            assert "autocert_pqc_profile " in config
+            assert "autocert_pqc_account_rollover on;" in config
             proc.send_signal(signal.SIGHUP)
             # The driver logs this after the reload freed the old account,
             # which detaches it from the keygen task.
@@ -9183,6 +9178,7 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
                 log,
                 "the reload did not retire the old account",
             )
+            assert "turned off background key generation" in log.read_text()
             gate.touch()
             wait_for(
                 lambda: "released rollover key of a retired account" in log.read_text(),
