@@ -91,6 +91,14 @@ Changes unreleased
        its budget never reaches the reserve, so the split is invisible outside
        an actual flood.
 
+    *) Bugfix: on Windows, replacing a stored certificate, account key or PQ
+       snapshot no longer fails because another process or worker has the old
+       file open for reading. The reader keeps the old contents and later
+       opens get the new file. This needs a Windows version and filesystem
+       with POSIX rename semantics (a current Windows 10 or later, on NTFS);
+       elsewhere the replacement behaves as before. A program that opens the file
+       without FILE_SHARE_DELETE can still block it, and the old file is kept.
+
     *) Bugfix: an HTTP-01 challenge is no longer shadowed by the vhost's own
        configuration. Any :80 vhost with a catch-all -- `location / { return
        301 https://...; }`, a proxy_pass, a fastcgi_pass, or a root plus the

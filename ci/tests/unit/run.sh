@@ -683,6 +683,18 @@ bash "$WORKSPACE/ci/tests/unit/extract_win32_readdir.sh"
 	"$WORKSPACE/ci/tests/unit/test_win32_readdir_err.c" $SANITIZE_LIBS
 "$BUILD_DIR/test_win32_readdir_err"
 
+# win32 file replacement while a reader has the live file open
+# (ngx_autocert_renameat2). Same host-slice approach as the test above: the
+# production function, its status tables and the wire-offset macro run against
+# a small in-memory model of NtSetInformationFile.
+bash "$WORKSPACE/ci/tests/unit/extract_win32_rename.sh"
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror \
+	-Ici/tests/unit \
+	-o "$BUILD_DIR/test_win32_rename_replace" \
+	"$WORKSPACE/ci/tests/unit/test_win32_rename_replace.c" $SANITIZE_LIBS
+"$BUILD_DIR/test_win32_rename_replace"
+
 # Config-time name/contact validation (audit MINOR): server_name/
 # autocert_wildcard values land verbatim, unescaped, in the ACME newOrder
 # JSON and as a filesystem path segment; autocert_contact's email is

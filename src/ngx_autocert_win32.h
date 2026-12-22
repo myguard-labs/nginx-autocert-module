@@ -836,6 +836,21 @@ typedef LONG  NTSTATUS;
 #ifndef STATUS_REPARSE_POINT_ENCOUNTERED
 #define STATUS_REPARSE_POINT_ENCOUNTERED ((NTSTATUS) 0xC0000280L)
 #endif
+#ifndef STATUS_NOT_IMPLEMENTED
+#define STATUS_NOT_IMPLEMENTED           ((NTSTATUS) 0xC0000002L)
+#endif
+#ifndef STATUS_INVALID_INFO_CLASS
+#define STATUS_INVALID_INFO_CLASS        ((NTSTATUS) 0xC0000003L)
+#endif
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER         ((NTSTATUS) 0xC000000DL)
+#endif
+#ifndef STATUS_INVALID_DEVICE_REQUEST
+#define STATUS_INVALID_DEVICE_REQUEST    ((NTSTATUS) 0xC0000010L)
+#endif
+#ifndef STATUS_NOT_SUPPORTED
+#define STATUS_NOT_SUPPORTED             ((NTSTATUS) 0xC00000BBL)
+#endif
 /*
  * STATUS_NO_MORE_FILES — NtQueryDirectoryFile's clean-end-of-enumeration
  * status (W12). A warning-severity code (top two bits 10), so NT_SUCCESS()
@@ -959,6 +974,11 @@ typedef struct {
 
 #define NGX_AUTOCERT_FILE_DISPOSITION_DELETE 0x00000001
 #define NGX_AUTOCERT_FILE_RENAME_REPLACE_IF_EXISTS 0x00000001
+#define NGX_AUTOCERT_FILE_RENAME_POSIX_SEMANTICS   0x00000002
+
+/* FILE_INFORMATION_CLASS values, fixed by the NT ABI. */
+#define NGX_AUTOCERT_FileRenameInformation    10
+#define NGX_AUTOCERT_FileRenameInformationEx  65
 
 typedef NTSTATUS (NTAPI *ngx_autocert_pfn_NtCreateFile_t)(
     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
@@ -2302,6 +2322,27 @@ ngx_autocert_closedir(ngx_autocert_dir_t *dh)
 
 
 /*
+ * True when FileRenameInformationEx itself was refused: the Windows version
+ * does not know the class, or the filesystem does not support its flags. Any
+ * other failure is a real answer about the rename and must not be retried.
+ */
+static ngx_inline ngx_uint_t
+ngx_autocert_win32_rename_ex_rejected(NTSTATUS status)
+{
+    switch (status) {
+    case STATUS_NOT_IMPLEMENTED:
+    case STATUS_INVALID_INFO_CLASS:
+    case (NTSTATUS) STATUS_INVALID_PARAMETER:  /* a DWORD in winnt.h */
+    case STATUS_INVALID_DEVICE_REQUEST:
+    case STATUS_NOT_SUPPORTED:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+
+/*
  * renameat2 -> FILE_RENAME_INFORMATION via NtSetInformationFile.
  *
  * RENAME_EXCHANGE has no win32 primitive (DESIGN § gap 1, W1's central review
@@ -2315,6 +2356,16 @@ ngx_autocert_closedir(ngx_autocert_dir_t *dh)
  * RENAME_NOREPLACE IS expressible: FILE_RENAME_INFORMATION's
  * ReplaceIfExists=FALSE is atomic create-or-fail against the destination,
  * the same guarantee renameat2(RENAME_NOREPLACE) gives on Linux.
+ *
+ * A replacing rename (flags == 0) asks for POSIX semantics first. The plain
+ * class refuses to replace a file while anyone has it open, even with
+ * FILE_SHARE_DELETE, so one reader of the live file would fail the rename.
+ * With POSIX semantics such a reader keeps the old file and the name moves to
+ * the new one. A reader that opened WITHOUT FILE_SHARE_DELETE still blocks it;
+ * that error is returned at once, because this runs on the event loop and must
+ * not sleep. Where the Ex class is refused, the plain class is used as before.
+ * Either way the rename is one kernel operation: on failure the destination is
+ * untouched.
  */
 static ngx_inline ngx_int_t
 ngx_autocert_renameat2(int oldfd, const char *oldp, int newfd,
@@ -2378,7 +2429,10 @@ ngx_autocert_renameat2(int oldfd, const char *oldp, int newfd,
          * rather than trusting a path string.
          */
         struct ngx_autocert_rename_hdr_s {
-            BOOLEAN  ReplaceIfExists;
+            union {
+                BOOLEAN  ReplaceIfExists;   /* FileRenameInformation */
+                ULONG    Flags;             /* FileRenameInformationEx */
+            } u;
             HANDLE   RootDirectory;
             ULONG    FileNameLength;
         } *hdr;
@@ -2412,14 +2466,29 @@ ngx_autocert_renameat2(int oldfd, const char *oldp, int newfd,
         }
 
         hdr = (void *) buf;
-        hdr->ReplaceIfExists = (flags & RENAME_NOREPLACE) ? FALSE : TRUE;
         hdr->RootDirectory = newdirh;
         hdr->FileNameLength = (ULONG) ((n - 1) * sizeof(wchar_t));
         ngx_memcpy(buf + name_off, wnewp, hdr->FileNameLength);
 
-        ngx_memzero(&iosb, sizeof(iosb));
-        status = ngx_autocert_pfn_NtSetInformationFile(oldh, &iosb, buf,
-            (ULONG) struct_len, 10 /* FileRenameInformation */);
+        status = STATUS_NOT_SUPPORTED;
+
+        if (!(flags & RENAME_NOREPLACE)) {
+            hdr->u.Flags = NGX_AUTOCERT_FILE_RENAME_REPLACE_IF_EXISTS
+                           | NGX_AUTOCERT_FILE_RENAME_POSIX_SEMANTICS;
+
+            ngx_memzero(&iosb, sizeof(iosb));
+            status = ngx_autocert_pfn_NtSetInformationFile(oldh, &iosb, buf,
+                (ULONG) struct_len, NGX_AUTOCERT_FileRenameInformationEx);
+        }
+
+        if (ngx_autocert_win32_rename_ex_rejected(status)) {
+            hdr->u.Flags = 0;
+            hdr->u.ReplaceIfExists = (flags & RENAME_NOREPLACE) ? FALSE : TRUE;
+
+            ngx_memzero(&iosb, sizeof(iosb));
+            status = ngx_autocert_pfn_NtSetInformationFile(oldh, &iosb, buf,
+                (ULONG) struct_len, NGX_AUTOCERT_FileRenameInformation);
+        }
     }
 
     _close(fd);
