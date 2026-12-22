@@ -270,6 +270,15 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 	"$NGX/objs/src/core/ngx_string.o" -o test_pqdue $SANITIZE_LIBS
 ./test_pqdue
 
+# autocert_metrics Prometheus text writer and label escaping
+# (ngx_autocert_metrics_fmt.h), checked by a strict 0.0.4 reader in the test.
+# Header-only; links ONLY ngx_string.o, same idiom as test_pqdue.c above.
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
+	"$WORKSPACE/ci/tests/unit/test_metrics.c" \
+	"$NGX/objs/src/core/ngx_string.o" -o test_metrics $SANITIZE_LIBS
+./test_metrics
+
 # PQC-11c: RFC 9773 ARI CertID encoder, RFC 3339 parser, suggestedWindow
 # validator and Retry-After clamp (ngx_autocert_ari.h). Header-only; needs the
 # JSON TU, pool/string/time objects and ngx_parse_time.o (HTTP-date).

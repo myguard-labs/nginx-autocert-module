@@ -68,6 +68,7 @@ AUTOCERT_SRCS="$ngx_addon_dir/src/ngx_http_autocert_module.c \
                $ngx_addon_dir/src/ngx_autocert_requests.c \
                $ngx_addon_dir/src/ngx_http_autocert_crypto.c \
                $ngx_addon_dir/src/ngx_autocert_tls_caps.c \
+               $ngx_addon_dir/src/ngx_autocert_metrics.c \
                $ngx_addon_dir/src/ngx_autocert_conf.c"
 
 AUTOCERT_DEPS="$ngx_addon_dir/src/ngx_autocert_driver.h \
@@ -90,6 +91,8 @@ AUTOCERT_DEPS="$ngx_addon_dir/src/ngx_autocert_driver.h \
                $ngx_addon_dir/src/ngx_autocert_tls_caps.h \
                $ngx_addon_dir/src/ngx_autocert_shared.h \
                $ngx_addon_dir/src/ngx_autocert_win32.h \
+               $ngx_addon_dir/src/ngx_autocert_metrics.h \
+               $ngx_addon_dir/src/ngx_autocert_metrics_fmt.h \
                $ngx_addon_dir/src/ngx_http_autocert_conf.h"
 
 # A bundled static backend has matching headers and archives. Dynamic POSIX

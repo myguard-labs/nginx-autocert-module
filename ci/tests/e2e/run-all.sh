@@ -147,6 +147,7 @@ SCRIPTS=(
   mock-origin-pin.sh:sudo
   store-certbot.sh:sudo
   store-symlink-swap.sh:sudo
+  metrics-endpoint.sh
 )
 
 # cert-validate-reject.sh exercises one rejection fixture per CERT_CASE; run all
