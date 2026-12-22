@@ -160,6 +160,13 @@ if [ -n "${AC_E2E_MAX_PORT_ONLY:-}" ]; then
     return 0
 fi
 
+# The rm -rf guard every script relies on must itself work before any script
+# runs; a broken guard is a suite failure, not a skipped check.
+bash "$HERE/prefix-guard-selftest.sh" >/dev/null || {
+    echo "prefix-guard-selftest.sh failed; refusing to run the suite" >&2
+    exit 1
+}
+
 PASS=(); FAIL=(); SKIP=()
 
 # Per-script wall-clock, as "<seconds>\t<label>" rows. Recorded for every script

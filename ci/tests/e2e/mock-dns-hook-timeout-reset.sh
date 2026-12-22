@@ -46,6 +46,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 # shellcheck source=ci/tests/e2e/image-pins.sh
 . "$(dirname "${BASH_SOURCE[0]}")/image-pins.sh"
 
@@ -58,6 +61,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 }
 
 PREFIX="${PREFIX:-/tmp/ac-dnshook-timeout-reset}"
+ac_prefix_require "$PREFIX"
 CA_HOST="mockca-timeout.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14021:-14021}}"
 DNS_NAME="ac-dnshto-dns-$$"
@@ -73,7 +77,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$PREFIX"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store" "$PREFIX/hooks"
 chmod 0700 "$PREFIX/store"
 

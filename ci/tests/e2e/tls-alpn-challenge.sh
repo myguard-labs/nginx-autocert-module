@@ -20,6 +20,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 
@@ -27,6 +30,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 if [ -n "${PREFIX:-}" ]; then
+    ac_prefix_require "$PREFIX"
     mkdir -m 700 "$PREFIX"
 else
     PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/ac-tls-alpn.XXXXXX")
@@ -52,7 +56,7 @@ stop_server() {
 
 cleanup() {
     if stop_server; then
-        rm -rf -- "$PREFIX"
+        ac_rm_rf "$PREFIX"
     fi
 }
 trap cleanup EXIT
