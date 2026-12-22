@@ -1,22 +1,26 @@
 # Continuous integration
 
-`ci.yml` is the required pull request entry point. It calls `build-test.yml`,
+`ci.yml` is the main pull request entry point. It calls `build-test.yml`,
 `security-scanners.yml`, `fuzzing.yml`, `lint.yml` and `codeql.yml` once
-per PR. The sections below show which checks are required and which run
-on another trigger.
+per PR.
+
+GitHub enforces one check on `master`: `Build&Test / Validation`. The branch
+must also be up to date with `master` before it can merge. GitHub does not
+block a merge on any other check, so look at the full list and fix failures
+before you merge.
 
 ## Runs on every PR (via ci.yml)
 
-| Workflow | Required check (exact name GitHub surfaces) | Coverage |
+| Workflow | Check name on GitHub | Coverage |
 |---|---|---|
-| `build-test.yml` | `Build&Test / Validation` | shell syntax, ShellCheck, cppcheck, whitespace, workflow lint |
+| `build-test.yml` | `Build&Test / Validation` (required) | shell syntax, ShellCheck, cppcheck, whitespace, workflow lint |
 | `build-test.yml` | `Build&Test / Resolve nginx + angie versions` | output plumbing only — pins the mainline nginx and Angie versions the build jobs consume |
 | `build-test.yml` | `Build&Test / Build & load (nginx …)` † | latest mainline nginx build, module load, config rejection, no-network serve/lifecycle tests |
 | `build-test.yml` | `Build&Test / Build & load (angie …)` † | latest Angie API compile drift guard |
 | `build-test.yml` | `Build&Test / Guard suite` | config-rejection and lifecycle guard assertions |
 | `build-test.yml` | `Build&Test / Unit tests` | JOSE, JWK, thumbprint, JWS signing, ACME JSON parser happy paths and malformed-input rejection |
 | `build-test.yml` | `Build&Test / Unit tests (ASan+UBSan)` | the same unit suite under AddressSanitizer and UBSan |
-| `build-test.yml` | `Build&Test / e2e suite (Pebble) [nginx]` † | Pebble account/order/issuance/renewal/backoff/rate-limit flows |
+| `build-test.yml` | `Build&Test / e2e suite (Pebble) [nginx]` | Pebble account/order/issuance/renewal/backoff/rate-limit flows |
 | `security-scanners.yml` | `Security scanners / Security scanners`, `Security scanners / gitleaks (full history)` | flawfinder gate plus clang-tidy and Semgrep reports |
 | `fuzzing.yml` | `Fuzzing / Fuzz regression (30s/target)` | 30s/target libFuzzer run of the JSON/HTTP/base64url ACME parsers |
 | `lint.yml` | `Lint / Linters` | ci/linter/ shell, nginx-convention and workflow-syntax checks (excludes the C lens; that's `security-scanners.yml`'s job) |
@@ -24,12 +28,9 @@ on another trigger.
 | `ci.yml` | `Experimental PQC fixture` | isolated pinned OpenSSL and nginx build with a local test CA; no MTC interoperability claim |
 | `ci.yml` | `Experimental PQC package fixture` | pinned shared package backend, nginx and local interoperability controls |
 
-† These job names embed a `${{ }}` expression (the resolved nginx/Angie
-version, or the e2e matrix flavor), so the surfaced check name changes with
-the pin. Branch protection cannot match a name that moves — require the
-stable checks above and treat these as informational, or pin them by the
-`ci.yml` caller job (`Build&Test`) instead — noting that the caller job gates
-every `build-test.yml` job at once, not only the daggered three.
+† These two job names contain the resolved nginx or Angie version, so the
+check name changes with the pin. A ruleset cannot match a name that moves, so
+do not add them as required checks.
 
 `build-test.yml`, `codeql.yml` and `security-scanners.yml` also carry their own
 bounded `push:`/`schedule:` triggers for direct master coverage; they
@@ -45,7 +46,7 @@ calls them.
 | `valgrind.yml` | manual dispatch | 30s Memcheck-lite soak of the HTTP-01 serve path |
 | `asan.yml` | weekly (Sunday 03:45 UTC) + manual | 30s ASan/UBSan soak of the HTTP-01 serve path |
 | `bump.yml` | weekly | checks nginx.org/angie.software for newer pins, opens a PR against `.github/versions.env` |
-| `windows-build.yml` | every PR touching win32 paths + push | MSVC compile/link and a runtime HTTP-01 challenge-serve smoke test on Windows -- the one workflow here that DOES gate a PR, via its own path filter rather than `ci.yml` |
+| `windows-build.yml` | every PR touching win32 paths + push | MSVC compile/link and a runtime HTTP-01 challenge-serve smoke test on Windows; runs through its own path filter, not `ci.yml`, and is not a required check |
 
 The PR gate runs `fuzzing.yml` for 30 seconds per target. The long
 campaign runs in `ci-deep.yml`, with `FUZZ_SECS` set to 3600 seconds by
