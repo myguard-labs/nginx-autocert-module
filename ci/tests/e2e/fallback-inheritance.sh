@@ -3,6 +3,9 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Native SSL inheritance, explicit ownership and bootstrap, before issuance.
 set -euo pipefail
+
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
@@ -18,7 +21,7 @@ stop_server() {
 }
 cleanup() {
 	stop_server
-	rm -rf -- "${PREFIX:?}"
+	ac_rm_rf "${PREFIX:?}"
 }
 trap cleanup EXIT
 mkdir -p "$PREFIX/logs" "$PREFIX/store"

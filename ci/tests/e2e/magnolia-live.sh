@@ -17,6 +17,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
@@ -108,7 +111,7 @@ stop_server() {
         sleep 0.5
     fi
 }
-trap 'stop_server; rm -rf -- "$PREFIX"' EXIT
+trap 'stop_server; ac_rm_rf "$PREFIX"' EXIT
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 chmod 0700 "$PREFIX/store"
 

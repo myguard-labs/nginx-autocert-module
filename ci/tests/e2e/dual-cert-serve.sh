@@ -19,6 +19,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 
@@ -26,6 +29,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-dual-serve}"
+ac_prefix_require "$PREFIX"
 PORT="${AC_TEST_PORT:-${AC_PORT_8463:-8463}}"
 DOMAIN="dual-serve.example.com"
 
@@ -34,7 +38,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$PREFIX"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store/$DOMAIN"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).

@@ -25,6 +25,9 @@
 # Build with AUTOCERT_TEST=1 for the idle-lock and test seed controls.
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 N="${NGX_BUILD_DIR:?set NGX_BUILD_DIR to the built nginx/angie tree}"
 SRV=nginx; [ -x "$N/objs/angie" ] && SRV=angie
 HTTP_SO="$N/objs/ngx_http_autocert_module.so"
@@ -41,11 +44,12 @@ cleanup() {
     local pid
     pid=$(ss -ltnp 2>/dev/null | grep ":$PORT " | grep -oP 'pid=\K[0-9]+') || true
     if [ -n "${pid:-}" ]; then kill -9 "$pid" 2>/dev/null || true; fi
-    rm -rf "$P"
+    ac_rm_rf "$P"
 }
+ac_prefix_require "$P"
 trap cleanup EXIT
 
-rm -rf "$P"; mkdir -p "$P/logs" "$P/conf" "$STORE"
+ac_rm_rf "$P"; mkdir -p "$P/logs" "$P/conf" "$STORE"
 
 # The driver refuses a store directory that group/other can WRITE, since that
 # is what would let another local user plant certificate material under it.
