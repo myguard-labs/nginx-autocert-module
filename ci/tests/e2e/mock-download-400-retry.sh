@@ -34,6 +34,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 # shellcheck source=ci/tests/e2e/image-pins.sh
 . "$(dirname "${BASH_SOURCE[0]}")/image-pins.sh"
 
@@ -44,6 +47,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-dl-400-retry}"
+ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14013:-14013}}"
 DNS_NAME="ac-dl-400-dns-$$"
@@ -58,7 +62,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$PREFIX"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).

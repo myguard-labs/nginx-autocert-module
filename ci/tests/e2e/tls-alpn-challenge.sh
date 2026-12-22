@@ -20,6 +20,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 
@@ -52,7 +55,7 @@ stop_server() {
 
 cleanup() {
     if stop_server; then
-        rm -rf -- "$PREFIX"
+        ac_rm_rf "$PREFIX"
     fi
 }
 trap cleanup EXIT
