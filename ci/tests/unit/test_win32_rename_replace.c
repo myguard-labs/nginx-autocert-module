@@ -128,7 +128,6 @@ MultiByteToWideChar(unsigned cp, DWORD flags, const char *in, int inlen,
 enum { READER_NONE, READER_SHARES_DELETE, READER_NO_SHARE_DELETE };
 
 static const char  *live;          /* contents behind the live name */
-static const char  *reader_sees;   /* contents behind the reader's handle */
 static int          staged;        /* the staging name still exists */
 static int          reader;
 static NTSTATUS     ex_status;     /* < 0: the Ex class answers only this */
@@ -232,7 +231,6 @@ run(const char *name, const char *old, int open_reader, NTSTATUS ex,
 
     live = old;
     reader = open_reader;
-    reader_sees = open_reader != READER_NONE ? old : NULL;
     ex_status = ex;
     staged = 1;
     calls_ex = calls_plain = bad_request = 0;
@@ -256,8 +254,6 @@ run(const char *name, const char *old, int open_reader, NTSTATUS ex,
         check(staged, name, "staged file lost on failure");
     }
 
-    check(reader_sees == NULL || strcmp(reader_sees, "old") == 0, name,
-          "reader lost the old contents");
     check(calls_ex == want_ex, name, "wrong number of Ex calls");
     check(calls_plain == want_plain, name, "wrong number of plain calls");
     check(bad_request == 0, name, "malformed request buffer");

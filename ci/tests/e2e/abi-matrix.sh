@@ -61,6 +61,7 @@ http {
     uwsgi_temp_path $dir/uwsgi;
     scgi_temp_path $dir/scgi;
     autocert_store_path $dir/store;
+    autocert_ca https://127.0.0.1:1/directory;
     autocert_contact a@b.com;
     server {
         listen 127.0.0.1:${AC_PORT_8444:-8444} ssl;

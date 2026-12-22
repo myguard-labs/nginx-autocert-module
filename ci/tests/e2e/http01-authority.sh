@@ -110,6 +110,7 @@ error_log $PREFIX/logs/error.log notice;
 events {}
 http {
     autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:1/directory;
     autocert_test_challenge $TOKEN "$KEYAUTH";
 
     server {

@@ -42,6 +42,8 @@ set -euo pipefail
 
 # shellcheck source=ci/tests/e2e/prefix-guard.sh
 . "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+# shellcheck source=ci/tests/e2e/pid-alive.sh
+. "$(dirname "${BASH_SOURCE[0]}")/pid-alive.sh"
 
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
@@ -687,7 +689,7 @@ snapshot_fds() {
 alive() {
 	local pid
 	pid="$(cat "$PREFIX/logs/nginx.pid" 2>/dev/null || true)"
-	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+	[ -n "$pid" ] && pid_alive "$pid"
 }
 
 echo "== start (master_process off): nginx with the fake DNS peer dropping every query =="

@@ -133,6 +133,7 @@ error_log $PREFIX/logs/neg.log notice;
 events {}
 http {
     autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:1/directory;
     map \$ssl_server_name \$cf { default /x.pem; }
     server {
         listen $PORT ssl; server_name $DOMAIN; autocert on;

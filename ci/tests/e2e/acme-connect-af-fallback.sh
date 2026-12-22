@@ -35,6 +35,8 @@
 #   async-bad      refused + blackholed only: every address tried exactly once
 #                  (each refused one fails, each blackholed one times out),
 #                  one failed pass, then the bootstrap backoff.
+#   async-many     14 blackholed addresses: the walk stops at its time limit
+#                  (2 x connect timeout) without trying them all.
 #   async-mixed    127.0.0.1 plus the 5 async-dead addresses: registered on
 #                  the first pass whatever the random start address.
 #   async-reload   blackholed only, `master_process off`, five fresh processes:
@@ -79,6 +81,8 @@ BAD_WINDOW_S=$((KICK_S + 6))
 ASYNC_REFUSED=3     # 127.0.0.2..4
 ASYNC_HOLES=2       # 127.0.0.5..6
 ASYNC_TOTAL=$((ASYNC_REFUSED + ASYNC_HOLES))
+MANY_HOLES=14       # 127.0.0.5..18, the first two shared with the phases above
+MANY_TIMEOUT_MS=1200
 CONNECT_TIMEOUT_MS=1000
 RELOADS=5
 
@@ -179,6 +183,7 @@ DEAD4 = ["239.255.0.%d" % (i + 1) for i in range(DEAD_V4)]
 DEAD6 = ["ff0e::%x" % (i + 1) for i in range(DEAD_V6)]
 REFUSED = ["127.0.0.%d" % (i + 2) for i in range(N_REFUSED)]
 HOLES = ["127.0.0.%d" % (i + 2 + N_REFUSED) for i in range(N_HOLES)]
+MANY = ["127.0.0.%d" % (i + 2 + N_REFUSED) for i in range(int(sys.argv[8]))]
 SETS = {
     "single": (LIVE_V4, []),
     "mixed": (LIVE_V4 + DEAD4, DEAD6),
@@ -188,6 +193,7 @@ SETS = {
     "async-bad": (REFUSED + HOLES, []),
     "async-mixed": (LIVE_V4 + REFUSED + HOLES, []),
     "async-reload": (HOLES, []),
+    "async-many": (MANY, []),
     # Cyclic refused, sync-failing, blackholed: every rotation has that run.
     "async-stale": ([x for t in zip(REFUSED[:2], DEAD4[:2], HOLES[:2]) for x in t], []),
 }
@@ -269,9 +275,9 @@ PYEOF
 
 echo single > "$MODE_FILE"
 python3 "$PREFIX/fakedns.py" "$DNS_PORT" "$CA_HOST" "$MODE_FILE" "$DEAD_V4" "$DEAD_V6" \
-    "$ASYNC_REFUSED" "$ASYNC_HOLES" &
+    "$ASYNC_REFUSED" "$ASYNC_HOLES" "$MANY_HOLES" &
 DNS_PID=$!
-python3 "$PREFIX/blackhole.py" "$CA_PORT" $((2 + ASYNC_REFUSED)) "$ASYNC_HOLES" \
+python3 "$PREFIX/blackhole.py" "$CA_PORT" $((2 + ASYNC_REFUSED)) "$MANY_HOLES" \
     "$PREFIX/hole-ready" &
 HOLE_PID=$!
 python3 "$PREFIX/mockca.py" &
@@ -280,7 +286,7 @@ MOCK_PID=$!
 . "$(dirname "${BASH_SOURCE[0]}")/mock-ca-readiness.sh"
 wait_for_mock_ca "$CA_HOST" "$CA_PORT" "$PREFIX/ca.pem" "$MOCK_PID" verify || exit 1
 kill -0 "$DNS_PID" 2>/dev/null || { echo "::error::fake DNS peer did not start"; exit 1; }
-for _ in $(seq 1 50); do
+for _ in $(seq 1 $((MANY_HOLES * 10))); do
     [ -s "$PREFIX/hole-ready" ] && break
     kill -0 "$HOLE_PID" 2>/dev/null || break
     sleep 0.2
@@ -445,6 +451,25 @@ for a in 127.0.0.5 127.0.0.6; do
         || fail "async-stale: blackholed $a did not time out exactly once in the connect phase"
 done
 echo "✓ async stale event: a reused connection slot ignores the previous socket's write event"
+
+# async-many: more blackholed addresses than the time limit has room for. Each
+# attempt waits the floor (a sixth of the connect timeout), so about 12 of the
+# 14 start; a late timer can only lower that.
+CONNECT_TIMEOUT_MS="$MANY_TIMEOUT_MS"
+start_phase async-many
+LIMIT_FINAL="$FINAL_FAIL: time limit reached after"
+wait_count "$LIMIT_FINAL" 1 15 || fail "async-many: the walk did not stop at its time limit"
+tried=$(sed -n "s/.*time limit reached after \([0-9]*\) of $MANY_HOLES addresses.*/\1/p" "$LOG" | head -1)
+per_addr=$(count "autocert: connect to \"$CA_HOST\" address .* timed out")
+echo "async-many: tried=$tried per-address=$per_addr"
+{ [ -n "$tried" ] && [ "$tried" -ge 6 ] && [ "$tried" -le 12 ]; } \
+    || fail "async-many: tried '$tried' of $MANY_HOLES addresses, want 6..12"
+[ "$per_addr" = "$tried" ] || fail "async-many: $per_addr timeouts for $tried attempts"
+[ "$(count 'trying next address')" = $((tried - 1)) ] \
+    || fail "async-many: want $((tried - 1)) fallbacks"
+[ "$(count "on all $MANY_HOLES addresses")" = 0 ] || fail "async-many: every address was tried"
+echo "✓ async many blackholed addresses: stopped at the time limit after $tried of $MANY_HOLES"
+CONNECT_TIMEOUT_MS=1000
 
 # async-mixed: one live address among refused and blackholed ones.
 start_phase async-mixed

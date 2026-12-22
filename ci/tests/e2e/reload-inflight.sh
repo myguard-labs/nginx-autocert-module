@@ -49,6 +49,8 @@ set -euo pipefail
 
 # shellcheck source=ci/tests/e2e/prefix-guard.sh
 . "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+# shellcheck source=ci/tests/e2e/pid-alive.sh
+. "$(dirname "${BASH_SOURCE[0]}")/pid-alive.sh"
 
 # shellcheck source=ci/tests/e2e/image-pins.sh
 . "$(dirname "${BASH_SOURCE[0]}")/image-pins.sh"
@@ -89,7 +91,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
 # challtestsrv answers every A/AAAA query with 127.0.0.1 (TTL>0 -> nginx caches
 # it, so the 2nd+ resolve of CA_HOST is a synchronous cache hit).
 docker network ls >/dev/null
-docker run -d --name "$DNS_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$DNS_NAME" \
     -p "${DNS_PORT}":53/udp -p "${DNS_PORT}":53/tcp \
     "$CHALLTESTSRV_IMAGE" \
     -dnsserver :53 -management :8055 \
@@ -254,7 +256,7 @@ sed -i 's/events {}/events { worker_connections 1024; }/' "$PREFIX/conf/nginx.co
 alive() {
     local pid
     pid="$(cat "$PREFIX/logs/nginx.pid" 2>/dev/null || true)"
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+    [ -n "$pid" ] && pid_alive "$pid"
 }
 
 echo "== config test (master_process off) =="

@@ -67,6 +67,7 @@ error_log $PREFIX/logs/error.log info;
 events {}
 http {
     autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:1/directory;
     # Both keytypes enabled so serving installs both slots. The serve path only
     # installs config-enabled slots, so this http-scope list must name both.
     autocert_key_type p384 rsa2048;

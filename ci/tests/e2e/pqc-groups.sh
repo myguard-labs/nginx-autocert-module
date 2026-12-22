@@ -106,6 +106,7 @@ http {
     access_log off;
     autocert on;
     autocert_store_path "$prefix/store";
+    autocert_ca https://127.0.0.1:1/directory;
     autocert_profile shortlived;
     # Prevent any account or provider call before ACME transport is created.
     # In startup checks we require this trust-loading failure, not a timeout.

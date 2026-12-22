@@ -150,6 +150,9 @@ struct ngx_autocert_acme_request_s {
     ngx_uint_t                    naddrs;
     ngx_uint_t                    addr_start;
     ngx_uint_t                    addr_tried;
+    /* Time limit (ngx_current_msec scale) for the whole address walk, set at
+     * its first attempt: no attempt starts or waits past it. */
+    ngx_msec_t                    connect_deadline;
 
     ngx_buf_t                    *send;
     ngx_buf_t                    *recv;

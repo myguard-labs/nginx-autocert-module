@@ -14,6 +14,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
+#include <stdarg.h>
 #include <stdint.h>
 #include <errno.h>
 #include <stdio.h>
@@ -25,6 +26,7 @@ typedef unsigned char u_char;
 typedef int ngx_int_t;
 typedef unsigned int ngx_uint_t;
 typedef unsigned long ngx_msec_t;
+typedef long ngx_msec_int_t;
 typedef int ngx_err_t;
 
 typedef union {
@@ -45,24 +47,45 @@ typedef union {
 #define NGX_SOCKADDR_STRLEN 64
 #define NGX_ENOTCONN ENOTCONN
 
+typedef struct {
+    size_t len;
+    u_char *data;
+} ngx_str_t;
+
+static ngx_msec_t ngx_current_msec;
+/* What the address walk logged, by format string. */
+static int time_limit_logs;
+static int all_failed_logs;
+static int next_address_logs;
+
 /* A function, not a no-op macro, so logged values count as used. */
 static void test_log_error(ngx_uint_t level, void *log, ngx_err_t err,
                            const char *fmt, ...)
 {
+    va_list args;
+    int i;
+
     (void) level;
     (void) log;
     (void) err;
-    (void) fmt;
+    time_limit_logs += strstr(fmt, "time limit reached") != NULL;
+    all_failed_logs += strstr(fmt, "failed on all") != NULL;
+    /* The per-address messages end in "%s", the fallback suffix. */
+    if (strstr(fmt, "address %V") != NULL) {
+        va_start(args, fmt);
+        (void) va_arg(args, ngx_str_t *);
+        (void) va_arg(args, ngx_str_t *);
+        for (i = strstr(fmt, "%V %s%s") != NULL; i > 0; i--) {
+            (void) va_arg(args, const char *);
+        }
+        next_address_logs += *va_arg(args, const char *) != '\0';
+        va_end(args);
+    }
 }
 
 #define ngx_log_error(level, log, err, ...) \
     test_log_error((level), (log), (err), __VA_ARGS__)
 #define ngx_log_debug1(...) ((void) 0)
-
-typedef struct {
-    size_t len;
-    u_char *data;
-} ngx_str_t;
 
 typedef struct ngx_event_s ngx_event_t;
 typedef struct ngx_connection_s ngx_connection_t;
@@ -131,6 +154,7 @@ struct ngx_autocert_acme_request_s {
     ngx_uint_t naddrs;
     ngx_uint_t addr_start;
     ngx_uint_t addr_tried;
+    ngx_msec_t connect_deadline;
     void *resolve;
     ngx_uint_t done;
     void (*handler)(ngx_autocert_acme_request_t *r, ngx_int_t rc);
@@ -160,6 +184,9 @@ static int invalid_close_state;
 static int invalid_completion_state;
 static int timer_arms;
 static int timer_deletes;
+static ngx_msec_t last_timer;
+/* The next N peer connects fail synchronously. */
+static int sync_failures;
 /* SO_ERROR and getpeername() errno the next connect-handler run observes. */
 static int so_error_value;
 static int getpeername_errno;
@@ -258,6 +285,10 @@ static ngx_int_t ngx_event_get_peer(void *pc, void *data)
 
 static ngx_int_t ngx_event_connect_peer(ngx_peer_connection_t *peer)
 {
+    if (sync_failures > 0) {
+        sync_failures--;
+        return NGX_DECLINED;
+    }
     if (connect_result == NGX_ERROR || connect_result == NGX_BUSY
         || connect_result == NGX_DECLINED)
     {
@@ -271,7 +302,7 @@ static void ngx_add_timer(ngx_event_t *event, ngx_msec_t timeout)
 {
     event->timer_set = 1;
     timer_arms++;
-    (void) timeout;
+    last_timer = timeout;
 }
 
 static int test_getsockopt(int fd, int level, int option, void *value,
@@ -470,6 +501,12 @@ static void reset_case(ngx_autocert_acme_request_t *request,
     invalid_completion_state = 0;
     timer_arms = 0;
     timer_deletes = 0;
+    last_timer = 0;
+    sync_failures = 0;
+    time_limit_logs = 0;
+    all_failed_logs = 0;
+    next_address_logs = 0;
+    ngx_current_msec = 1000;
     so_error_value = 0;
     getpeername_errno = 0;
     getpeername_calls = 0;
@@ -802,9 +839,148 @@ static int run_all(ngx_autocert_acme_client_t *client)
     return failures != 0;
 }
 
+#define WALK_MAX 16
+
+/* A walk over naddrs resolved addresses: the first sync_fail fail at connect(),
+ * every later one is blackholed (times out exactly when its timer says) unless
+ * it is attempt number good, which connects. */
+struct walk_case {
+    const char *name;
+    ngx_msec_t connect_timeout;
+    ngx_msec_t start;            /* ngx_current_msec at the first attempt */
+    ngx_uint_t naddrs;
+    int sync_fail;
+    ngx_uint_t good;             /* 1-based attempt, 0: none */
+    ngx_uint_t tried;            /* addresses attempted by the end */
+    ngx_msec_t first_timer;
+    ngx_msec_t last_timer;
+    ngx_msec_t elapsed;
+    int time_limit;
+};
+
+static int run_walk(ngx_autocert_acme_client_t *client,
+                    const struct walk_case *w)
+{
+    ngx_autocert_acme_addr_t addrs[WALK_MAX];
+    ngx_autocert_acme_request_t request;
+    ngx_msec_t first = 0, last = 0, elapsed;
+    int pass, expected_next, timeouts = 0;
+
+    reset_case(&request, client, "ca.example");
+    current_scenario = SCENARIO_SUCCESS;
+    connect_result = NGX_AGAIN;
+    client->connect_timeout = w->connect_timeout;
+    ngx_current_msec = w->start;
+    sync_failures = w->sync_fail;
+    fallback_closes = 1000;      /* every close below is a fallback or final */
+    set_addrs(&request, addrs, w->naddrs, 0);
+    ngx_autocert_acme_connect_next(&request);
+
+    while (!request.done && connection.ssl == NULL
+           && timeouts <= WALK_MAX)
+    {
+        last = last_timer;       /* this attempt's connect timer */
+        if (first == 0) {
+            first = last;
+        }
+        if (request.addr_tried == w->good) {
+            write_event.handler(&write_event);
+            break;
+        }
+        ngx_current_msec += last_timer;
+        write_event.timedout = 1;
+        timeouts++;
+        write_event.handler(&write_event);
+        write_event.timedout = 0;
+    }
+
+    elapsed = ngx_current_msec - w->start;
+    /* "trying next address" only when another attempt really follows. */
+    expected_next = w->tried > 0 ? (int) w->tried - 1 : 0;
+    pass = request.addr_tried == w->tried && first == w->first_timer
+           && last == w->last_timer && elapsed == w->elapsed
+           && time_limit_logs == w->time_limit
+           && all_failed_logs == (!w->time_limit && w->good == 0
+                                   && w->naddrs > 1)
+           && next_address_logs == expected_next
+           && (w->good == 0 ? request.done && completion_rc == NGX_ERROR
+                              && completion_calls == 1
+                            : !request.done && connection.ssl != NULL);
+
+    printf("WALK %s tried=%u first_timer=%lu last_timer=%lu elapsed=%lu "
+           "time_limit=%d all_failed=%d next=%d verdict=%s\n",
+           w->name, request.addr_tried, first, last, elapsed,
+           time_limit_logs, all_failed_logs, next_address_logs,
+           pass ? "PASS" : "FAIL");
+
+    if (!request.done) {
+        ngx_autocert_acme_finalize(&request, NGX_OK);
+    }
+    return !pass;
+}
+
+static int run_walks(ngx_autocert_acme_client_t *client)
+{
+    static const struct walk_case walks[] = {
+        { "one_blackholed", 30000, 1000, 1, 0, 0, 1, 30000, 30000, 30000, 0 },
+        { "two_blackholed", 30000, 1000, 2, 0, 0, 2, 30000, 30000, 60000, 0 },
+        { "four_share_the_limit", 30000, 1000, 4, 0, 0, 4,
+          15000, 15000, 60000, 0 },
+        { "sixteen_floor_and_limit", 30000, 1000, 16, 0, 0, 12,
+          5000, 5000, 60000, 1 },
+        { "good_address_last", 30000, 1000, 8, 0, 8, 8, 7500, 7500, 52500, 0 },
+        { "sync_failures_leave_the_time", 30000, 1000, 16, 14, 0, 16,
+          30000, 30000, 60000, 0 },
+        { "all_sync_failures", 30000, 1000, 16, 16, 0, 16, 0, 0, 0, 0 },
+        { "short_timeout_scales_floor", 1200, 1000, 16, 0, 0, 12,
+          200, 200, 2400, 1 },
+        { "clock_wrap", 30000, (ngx_msec_t) -7000, 16, 0, 0, 12,
+          5000, 5000, 60000, 1 },
+    };
+    ngx_autocert_acme_addr_t addrs[16];
+    ngx_autocert_acme_request_t request;
+    size_t i;
+    int failures = 0, pass;
+
+    for (i = 0; i < sizeof(walks) / sizeof(*walks); i++) {
+        failures += run_walk(client, &walks[i]);
+    }
+
+    /* 1ms before the limit an attempt still starts, and waits only that 1ms;
+     * at the limit none starts. */
+    for (i = 0; i < 2; i++) {
+        reset_case(&request, client, "ca.example");
+        current_scenario = SCENARIO_SUCCESS;
+        connect_result = NGX_AGAIN;
+        client->connect_timeout = 30000;
+        fallback_closes = 1000;
+        set_addrs(&request, addrs, 16, 0);
+        ngx_autocert_acme_connect_next(&request);
+        ngx_current_msec = request.connect_deadline - 1 + i;
+        write_event.timedout = 1;
+        write_event.handler(&write_event);
+        pass = i == 0 ? !request.done && request.addr_tried == 2
+                        && last_timer == 1 && time_limit_logs == 0
+                        && next_address_logs == 1
+                      : request.done && request.addr_tried == 1
+                        && timer_arms == 1 && time_limit_logs == 1
+                        && next_address_logs == 0
+                        && completion_rc == NGX_ERROR;
+        printf("WALK deadline_%s verdict=%s\n",
+               i == 0 ? "minus_1ms" : "reached", pass ? "PASS" : "FAIL");
+        failures += !pass;
+        if (!request.done) {
+            ngx_autocert_acme_finalize(&request, NGX_OK);
+        }
+    }
+
+    printf("SUMMARY walks failures=%d\n", failures);
+    return failures != 0;
+}
+
 int main(void)
 {
-    ngx_autocert_acme_client_t client = {0};
+    ngx_autocert_acme_client_t client = { .connect_timeout = 30000 };
     int rc;
 
     if (!CRYPTO_set_mem_functions(tracked_crypto_malloc,
@@ -824,6 +1000,7 @@ int main(void)
         return 2;
     }
     rc = run_all(&client);
+    rc |= run_walks(&client);
     SSL_CTX_free(client.ssl.ctx);
     return rc;
 }

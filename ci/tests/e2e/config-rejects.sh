@@ -40,7 +40,7 @@ expect_reject() {
 load_module $HTTP_SO;
 error_log $PREFIX/logs/error.log;
 events {}
-http {
+http {  # ca-guard: -t only
     autocert on;
     autocert_contact a@b.com;
     autocert_store_path $PREFIX/store;
@@ -119,7 +119,7 @@ cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 error_log $PREFIX/logs/error.log;
 events {}
-http {
+http {  # ca-guard: -t only
     autocert on;
     autocert_contact a@b.com;
     autocert_store_path $PREFIX/store;
@@ -161,7 +161,7 @@ cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 error_log $PREFIX/logs/error.log;
 events {}
-http {
+http {  # ca-guard: -t only
     autocert on;
     autocert_contact a@b.com;
     autocert_store_path $PREFIX/store;
@@ -190,7 +190,7 @@ cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 error_log $PREFIX/logs/error.log;
 events {}
-http {
+http {  # ca-guard: -t only
     autocert on;
     autocert_contact a@b.com;
     autocert_store_path $PREFIX/store;
@@ -215,7 +215,7 @@ cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 error_log $PREFIX/logs/error.log;
 events {}
-http {
+http {  # ca-guard: -t only
     autocert on;
     autocert_contact a@b.com;
     autocert_store_path $PREFIX/store;
@@ -237,7 +237,7 @@ expect_reject_ip() {
 load_module $HTTP_SO;
 error_log $PREFIX/logs/error.log;
 events {}
-http {
+http {  # ca-guard: -t only
     autocert on;
     autocert_contact a@b.com;
     autocert_store_path $PREFIX/store;
@@ -281,7 +281,7 @@ cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 error_log $PREFIX/logs/error.log;
 events {}
-http {
+http {  # ca-guard: -t only
     autocert on;
     autocert_contact a@b.com;
     autocert_store_path $PREFIX/store;
@@ -307,7 +307,7 @@ write_catchall() {
 load_module $HTTP_SO;
 error_log $PREFIX/logs/error.log notice;
 events {}
-http {
+http {  # ca-guard: -t only
     autocert_contact a@b.com;
     autocert_store_path $PREFIX/store;
     $1
