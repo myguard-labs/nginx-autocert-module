@@ -75,6 +75,11 @@ Changes unreleased
        ML-DSA-65 key, the worker stops registering with that CA until reload
        and leaves the account file as it is.
 
+    *) Bugfix: with "master_process off", a reload cancelled only one ACME
+       request. If a failed CA was being retried while another CA's order was
+       running, the reply to the other request was handled after its account
+       and order had been freed. Every request in flight is now cancelled.
+
     *) Bugfix: with "master_process off", nginx crashed on exit after a reload
        if the new configuration used an RSA autocert_key_type or
        autocert_pqc_profile. Such a reload now logs a warning and leaves

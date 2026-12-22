@@ -157,6 +157,8 @@ struct ngx_autocert_acme_request_s {
     ngx_buf_t                    *send;
     ngx_buf_t                    *recv;
     ngx_uint_t                    done;     /* handler already fired */
+    ngx_queue_t                   inflight; /* linked while armed; next is NULL
+                                             * otherwise, so zero the request */
 
     /* response parse state */
     ngx_uint_t                    headers_done;
@@ -244,10 +246,10 @@ ngx_int_t ngx_autocert_acme_compare_resource(ngx_pool_t *pool, ngx_str_t *a,
     ngx_str_t *b);
 
 /*
- * Cancel the single in-flight request (if any) WITHOUT calling its handler:
- * detach its pending resolver/socket event so it can't fire on memory the
- * caller is about to free. For the `master_process off` reload teardown. No-op
- * if idle.
+ * Cancel every in-flight request WITHOUT calling its handler: detach its
+ * pending resolver/socket event so it can't fire on memory the caller is about
+ * to free, and destroy its pool. For the driver teardown on a `master_process
+ * off` reload and at exit. No-op if idle.
  */
 void ngx_autocert_acme_cancel_inflight(void);
 

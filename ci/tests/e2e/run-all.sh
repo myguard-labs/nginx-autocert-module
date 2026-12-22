@@ -130,6 +130,7 @@ SCRIPTS=(
   single-process-reload.sh
   worker-cache-reload.sh
   reload-inflight.sh
+  reload-inflight-overlap.sh
   tls-alpn-issue.sh
   rsa-issue.sh
   dual-cert-serve.sh
