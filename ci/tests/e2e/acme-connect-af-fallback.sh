@@ -184,6 +184,8 @@ SETS = {
     "async-bad": (REFUSED + HOLES, []),
     "async-mixed": (LIVE_V4 + REFUSED + HOLES, []),
     "async-reload": (HOLES, []),
+    # Cyclic refused, sync-failing, blackholed: every rotation has that run.
+    "async-stale": ([x for t in zip(REFUSED[:2], DEAD4[:2], HOLES[:2]) for x in t], []),
 }
 
 def mode():
@@ -421,6 +423,25 @@ done
 [ "$(count "$TIMED_OUT")" = 0 ] || fail "async-bad: single-address timeout logged"
 echo "✓ async addresses dead: each refused/blackholed address tried once, one pass (backoff kept)"
 
+# async-stale: a refused connect wakes both the read and the write event. The
+# read side reconnects; a synchronous failure next takes and frees the same
+# connection slot again, so the slot's instance bit is back to the refused
+# socket's value when the blackholed address takes it. The refused socket's
+# pending write event then reaches the still-connecting socket and must not
+# start TLS there (which would wait out the I/O timeout instead).
+start_phase async-stale
+STALE_FINAL="$FINAL_FAIL on all 6 addresses"
+wait_count "$STALE_FINAL" 1 $((2 * CONNECT_TIMEOUT_MS / 1000 + 10)) \
+    || fail "async-stale: no request reported the all-addresses connect failure (stale write event started TLS?)"
+for a in 127.0.0.2 127.0.0.3 239.255.0.1 239.255.0.2; do
+    [ "$(count "address $a failed")" = 1 ] || fail "async-stale: $a not tried exactly once"
+done
+for a in 127.0.0.5 127.0.0.6; do
+    [ "$(count "address $a timed out")" = 1 ] \
+        || fail "async-stale: blackholed $a did not time out exactly once in the connect phase"
+done
+echo "✓ async stale event: a reused connection slot ignores the previous socket's write event"
+
 # async-mixed: one live address among refused and blackholed ones.
 start_phase async-mixed
 wait_registered async-mixed
@@ -453,6 +474,10 @@ for i in $(seq 1 "$RELOADS"); do
     # reload well inside that second connect timeout.
     wait_count 'timed out, trying next address' 1 10 \
         || fail "async-reload #$i: no timeout fallback before the reload"
+    # The cancelled request keeps its copied address list; requests after the
+    # reload resolve to the live CA, so only a missed cancel can log another
+    # timeout below.
+    echo single > "$MODE_FILE"
     "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s reload
     wait_count 're-arming driver' 1 5 || fail "async-reload #$i: reload not processed"
     # A connection the cancel missed would fire its connect timer on the freed

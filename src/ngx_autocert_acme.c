@@ -1088,6 +1088,30 @@ ngx_autocert_acme_connect_handler(ngx_event_t *ev)
         }
     }
 
+    /*
+     * SO_ERROR is also 0 while the connect is still in progress. That happens
+     * when a stale event reaches this connection: after an async failure the
+     * read side reconnects, and a synchronous failure in between frees and
+     * reuses the same connection slot again, so its instance bit is back to
+     * the failed socket's value and that socket's pending write event passes
+     * the stale check. Start TLS only once the socket has a peer; until then
+     * keep waiting, with the connect timer still armed.
+     */
+    {
+        ngx_sockaddr_t  sa;
+        socklen_t       len = sizeof(ngx_sockaddr_t);
+
+        if (getpeername(c->fd, &sa.sockaddr, &len) == -1) {
+            ngx_err_t  err = ngx_socket_errno;
+
+            if (err == NGX_ENOTCONN) {
+                return;
+            }
+            ngx_autocert_acme_connect_failed(r, err, 0);
+            return;
+        }
+    }
+
     if (ngx_handle_write_event(c->write, 0) != NGX_OK) {
         ngx_autocert_acme_finalize(r, NGX_ERROR);
         return;
