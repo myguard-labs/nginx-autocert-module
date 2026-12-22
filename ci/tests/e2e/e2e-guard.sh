@@ -17,27 +17,24 @@ check_dir() {
         [ -f "$f" ] || continue
         case "${f##*/}" in e2e-guard.sh|e2e-reap*.sh) continue ;; esac
         awk -v file="${f##*/}" '
+            # A directive may span lines, so the block is judged as one text. A
+            # CA counts in directive position only, not among the arguments.
             function done_unit() {
-                if (start && uses && !named) {
+                if (start && !named && block ~ /autocert/ \
+                    && block !~ /[;{}][[:space:]]*autocert_(ca[[:space:]]|staging[[:space:]]+(on|letsencrypt|magnolia)[[:space:]]*;)/) {
                     printf "%s:%d: autocert config without autocert_ca\n", file, start
                     bad = 1
                 }
-                start = 0; part = ""
+                start = 0; block = ""
             }
             function scan(line) {
-                sub(/(^|[[:space:];{}])#.*/, "", line)
-                if (line ~ /autocert/) uses = 1
-                # Values may be quoted, and a directive may end on a later line.
-                gsub("[\"\047]", "", line)
-                line = part line
-                part = ""
-                if (line ~ /(^|[;{}])[[:space:]]*autocert_staging[^;]*$/) {
-                    part = line " "
-                    return
-                }
-                # Directive position only, not a word among the arguments.
-                if (line ~ /(^|[;{}])[[:space:]]*autocert_(ca[[:space:]]|staging[[:space:]]+(on|letsencrypt|magnolia)[[:space:]]*;)/)
-                    named = 1
+                if (match(line, /(^|[[:space:];{}])#/))
+                    line = substr(line, 1, RSTART + RLENGTH - 2)
+                # A "#" inside quotes was cut too, with the ";" after it.
+                q = line
+                if (gsub("[\"\047]", "", q) % 2) line = line ";"
+                gsub("[\"\047]", "", line)   # values may be quoted
+                block = block line " "
             }
             # Hides ";", "&" and "|" inside quotes, except where the quoted text
             # runs a command itself.
@@ -50,12 +47,17 @@ check_dir() {
                 }
                 return out text
             }
-            /^[[:space:]]*http[[:space:]]*\{/ {
+            /^[[:space:]]*http[[:space:]]*\{/ || (head && /^[[:space:]]*\{/) {
                 done_unit()
-                start = NR; uses = 0; named = /ca-guard: -t only/
+                start = /http/ ? NR : head
+                named = (note $0) ~ /ca-guard: -t only/
+                head = 0; note = ""
                 scan($0)
                 next
             }
+            # The brace may follow on a later line.
+            /^[[:space:]]*http[[:space:]]*(#.*)?$/ { head = NR; note = $0 }
+            !/^[[:space:]]*(http[[:space:]]*)?(#.*)?$/ { head = 0; note = "" }
             start && /^(\}\}?|[A-Z_]+|.*""".*)[[:space:]]*$/ { done_unit() }
             start { scan($0) }
             # A docker command may continue over several lines.
@@ -118,6 +120,10 @@ reject() {   # reject <name> <file content>
 reject staging-off $'http {\n    autocert on;\n    autocert_staging off;\n}\nEOF'
 reject staging-off-quoted $'http {\n    autocert on;\n    autocert_staging "off";\n}\nEOF'
 reject staging-off-split $'http {\n    autocert on;\n    autocert_staging off\n    ;\n}\nEOF'
+reject brace-next-line $'http\n{\n    autocert on;\n}\nEOF'
+reject brace-after-comment $'http # main\n\n    # block\n{\n    autocert on;\n}\nEOF'
+reject http-argument $'http {\n    log_format x\nhttp\n;\n    autocert on;\n}\nEOF'
+reject log-format-split $'http {\n    log_format x\n        autocert_ca "y";\n    autocert on;\n}\nEOF'
 reject log-format $'http {\n    log_format autocert_ca "x";\n    autocert on;\n}\nEOF'
 reject log-format-inline $'http { log_format autocert_ca "x";\n    autocert on;\n}\nEOF'
 # shellcheck disable=SC2016
@@ -135,6 +141,10 @@ printf 'http {\n    autocert on;\n    autocert_staging on;\n}\nEOF\n' > "$tmp/ok
 printf 'http {\n    autocert on;\n    autocert_staging magnolia;\n}\nEOF\n' > "$tmp/ok/preset.sh"
 printf 'http {\n    autocert on;\n    autocert_staging "on";\n}\nEOF\n' > "$tmp/ok/quoted.sh"
 printf 'http {\n    autocert on;\n    autocert_staging\n        on\n    ;\n}\nEOF\n' > "$tmp/ok/lines.sh"
+printf 'http {\n    autocert on;\n    autocert_ca\n        https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/ca-lines.sh"
+printf 'http\n{\n    autocert on;\n    autocert_ca https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/brace.sh"
+printf 'http {# main\n    autocert on;# x\n    log_format x "a #b";\n    autocert_ca https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/comment.sh"
+printf 'http # ca-guard: -t only\n{\n    autocert on;\n}\nEOF\n' > "$tmp/ok/note.sh"
 printf 'docker run -d --env "A=a;b" --env '"'c&&d|e'"' %s x\n' "$label" > "$tmp/ok/env.sh"
 printf 'docker run -d \\\n    %s x && docker create %s x\n' "$label" "$label" > "$tmp/ok/docker.sh"
 if ! check_dir "$tmp/ok"; then

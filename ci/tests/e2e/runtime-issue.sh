@@ -268,8 +268,6 @@ echo "✓ ${RUNTIME_HOST} served the ACME-issued cert via cert_cb SNI fallback (
 # exercise A6, the shm segment must be destroyed, which only happens when the
 # master itself is gone. So: stop the whole master, prove nothing is left
 # holding the ports, then boot a fresh master over the retained store.
-#
-alive() { pid_alive "$1"; }
 
 echo "== true restart: stop the master (destroys the shm segment) =="
 # The test directive would re-seed RUNTIME_HOST as REQUESTED on the new master
@@ -281,8 +279,8 @@ grep -q autocert_test_runtime_request "$PREFIX/conf/nginx.conf" \
 echo "✓ test seed directive stripped from the restart config"
 
 "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s stop
-for _ in $(seq 1 100); do alive "$MASTER" || break; sleep 0.2; done
-alive "$MASTER" && { echo "::error::master $MASTER did not exit on -s stop"; exit 1; }
+for _ in $(seq 1 100); do if pid_gone "$MASTER"; then break; fi; sleep 0.2; done
+pid_gone "$MASTER" || { echo "::error::master $MASTER did not exit on -s stop"; exit 1; }
 
 # Nothing may still hold the shm/ports: any surviving process would keep the
 # old mapping alive and invalidate the whole point of this restart.

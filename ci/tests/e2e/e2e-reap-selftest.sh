@@ -60,6 +60,11 @@ grep -q '^State:.*Z' "/proc/$zombie/status" || fail "could not make a zombie"
 kill -0 "$zombie" || fail "kill -0 rejected the zombie"
 if pid_alive "$zombie"; then fail "zombie counted as alive"; fi
 pid_alive "$LIVE_PID" || fail "live process counted as dead"
+pid_gone "$zombie" || fail "zombie not counted as gone"
+if pid_gone "$LIVE_PID"; then fail "live process counted as gone"; fi
+if (pid_state() { echo unknown; }; pid_gone "$LIVE_PID"); then
+    fail "unreadable process state counted as gone"
+fi
 
 export AC_E2E_OWNER
 AC_E2E_OWNER="$(e2e_owner $$)"

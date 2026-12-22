@@ -172,8 +172,8 @@ for _ in $(seq 1 25); do [ -f "$P/logs/nginx.pid" ] || break; sleep 0.2; done
 [ -f "$P/logs/nginx.pid" ] && fail "pidfile remains, master still alive"
 echo "STOP: master exited (pidfile removed): OK"
 # the last re-armed worker must be gone
-for _ in $(seq 1 25); do alive "$AN" || break; sleep 0.2; done
-alive "$AN" && fail "driver worker $AN still alive after stop"
+for _ in $(seq 1 25); do if pid_gone "$AN"; then break; fi; sleep 0.2; done
+pid_gone "$AN" || fail "driver worker $AN still alive after stop"
 echo "  driver worker gone: OK"
 
 echo "✓ worker-0 ACME driver lifecycle (start/reload-handoff/crash-respawn/stop) verified"

@@ -17,3 +17,9 @@ pid_state() {
 pid_alive() {
     [ "$(pid_state "$1")" = live ]
 }
+
+# pid_gone PID -- true only for a process known to have exited. Use it to wait
+# for a stop: an unknown state is not proof of one.
+pid_gone() {
+    [ "$(pid_state "$1")" = dead ]
+}

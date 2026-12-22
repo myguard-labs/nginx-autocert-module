@@ -281,13 +281,13 @@ for _ in $(seq 1 100); do
     [ -e "$NGINX_PID_FILE" ] || break
     old_pid=$(cat "$NGINX_PID_FILE" 2>/dev/null || true)
     [ -n "$old_pid" ] || break
-    pid_alive "$old_pid" || break
+    if pid_gone "$old_pid"; then break; fi
     sleep 0.1
 done
 if [ -e "$NGINX_PID_FILE" ] \
    && old_pid=$(cat "$NGINX_PID_FILE" 2>/dev/null) \
-   && [ -n "$old_pid" ] && pid_alive "$old_pid"; then
-    echo "::error::nginx master $old_pid still alive 10s after -s stop"
+   && [ -n "$old_pid" ] && ! pid_gone "$old_pid"; then
+    echo "::error::nginx master $old_pid not seen to exit within 10s of -s stop"
     exit 1
 fi
 switch_renew_before 2h 60s "quiesce"
