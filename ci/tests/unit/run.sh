@@ -585,7 +585,7 @@ fi
 # The pid is now handed to a module-scoped table reaped by a standalone
 # WNOHANG timer. The table is static inside ngx_autocert_order.c -- the ACME
 # order state machine, far too heavy to include-shim -- so extract_orphan.sh
-# slices just the table, add() and reap() out of the shipped source. waitpid is
+# slices the table, add(), reap() and its timer out of the shipped source. waitpid is
 # injected, so "child that never exits" is modelled exactly, and the fake
 # waitpid FAILS the run if the reaper ever asks for a blocking wait. No nginx
 # objects: the slice touches only ngx_str/ngx_log declarations, and this TU

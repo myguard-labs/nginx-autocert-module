@@ -6933,9 +6933,8 @@ ngx_autocert_orphan_reap(ngx_autocert_waitpid_pt wp)
 }
 
 
-/* Timer state lives BELOW the table logic on purpose: everything above this
- * line is what ci/tests/unit/extract_orphan.sh slices, and that slice must
- * compile without a live nginx event loop. */
+/* ci/tests/unit/extract_orphan.sh slices from the table through the timer
+ * handler below, so this region must compile without the rest of the file. */
 static ngx_event_t  ngx_autocert_orphan_timer;
 
 static void ngx_autocert_orphan_timer_handler(ngx_event_t *ev);
@@ -6944,16 +6943,22 @@ static void ngx_autocert_orphan_timer_handler(ngx_event_t *ev);
 static void
 ngx_autocert_orphan_arm(void)
 {
+    /* The event core's debug log reads data as a connection to print its fd,
+     * so a timer without a connection needs a placeholder. */
+    static ngx_connection_t  dumb;
+
     if (ngx_autocert_orphan_timer.timer_set) {
         return;
     }
+
+    dumb.fd = (ngx_socket_t) -1;
 
     /* data/log are re-stamped on every arm: a reload replaces ngx_cycle, and
      * this timer must never point at a retired cycle's log. cancelable so a
      * pending reap never holds up shutdown — an unreaped pid at process exit
      * is reaped by init, which is acceptable; a dangling timer is not. */
     ngx_autocert_orphan_timer.handler = ngx_autocert_orphan_timer_handler;
-    ngx_autocert_orphan_timer.data = NULL;
+    ngx_autocert_orphan_timer.data = &dumb;
     ngx_autocert_orphan_timer.log = ngx_cycle->log;
     ngx_autocert_orphan_timer.cancelable = 1;
     ngx_add_timer(&ngx_autocert_orphan_timer, NGX_AUTOCERT_ORPHAN_TICK);
