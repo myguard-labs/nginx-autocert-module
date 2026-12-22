@@ -135,6 +135,19 @@ try:
     client = fixture.Client(f'http://127.0.0.1:{server.server_port}')
     status, _, body = client.request('/finalize', {'csr': 'YQ=='})
     assert status == 500 and json.loads(body)['error'] == 'OpenSSL timed out'
+    del ca.issue
+    failure = subprocess.CalledProcessError(1, 'openssl')
+    # A CSR that OpenSSL rejects is the client's fault; a failed signature is not.
+    with patch.object(fixture, 'openssl', side_effect=failure):
+        status, _, body = client.request('/finalize', {'csr': 'YQ=='})
+    assert status == 400 and json.loads(body)['error'] == 'malformed request'
+    with (
+        patch.object(fixture, 'openssl', side_effect=[b'', failure]) as run,
+        patch.object(fixture, 'has_algorithm', return_value=True),
+    ):
+        status, _, body = client.request('/finalize', {'csr': 'YQ=='})
+    assert run.call_count == 2
+    assert status == 500 and json.loads(body)['error'] == 'OpenSSL failed'
 finally:
     server.shutdown()
     thread.join()
