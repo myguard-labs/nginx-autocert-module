@@ -83,18 +83,43 @@ static void ngx_autocert_acme_finalize(ngx_autocert_acme_request_t *r,
     ngx_int_t rc);
 
 /*
- * The single in-flight ACME request, if any. The driver runs exactly one ACME
- * flow at a time (one order, sequential account bootstrap), so at most one
- * request is ever pending — once ngx_autocert_acme_request() returns NGX_OK an
- * async resolver/connect/read/write event is armed and owns *r, which lives in
- * a pool the driver will destroy. On a `master_process off` reload the driver
- * tears that pool down while the process keeps running, so a pending event
- * would fire on freed memory. We track the pending request here so reload can
- * cancel it (close its connection / stop its resolve) BEFORE the pool dies. Set
- * on each NGX_OK (event-armed) return, cleared in finalize (the one completion
- * choke point every request passes through exactly once).
+ * Every in-flight ACME request. There can be more than one: the retry kick
+ * registers a dead CA's account while an order of a live CA is running. Once
+ * ngx_autocert_acme_request() returns NGX_OK an async resolver/connect/read/
+ * write event is armed and owns *r, whose handler uses an account or order the
+ * driver will destroy. On a `master_process off` reload the driver tears those
+ * down while the process keeps running, so a pending event would fire on freed
+ * memory. Reload therefore cancels every request on this queue (close its
+ * connection / stop its resolve) BEFORE the pools die. A request is linked just
+ * before it can be armed and unlinked in finalize (the one completion choke
+ * point every request passes through exactly once), on a synchronous start
+ * failure, or by the cancel itself.
  */
-static ngx_autocert_acme_request_t  *ngx_autocert_acme_inflight;
+static ngx_queue_t  ngx_autocert_acme_inflight = {
+    &ngx_autocert_acme_inflight, &ngx_autocert_acme_inflight
+};
+
+
+/* The request structure is zeroed by its owner, so inflight.next is NULL
+ * exactly when the request is not linked. Both calls may be repeated. */
+static void
+ngx_autocert_acme_track(ngx_autocert_acme_request_t *r)
+{
+    if (r->inflight.next == NULL) {
+        ngx_queue_insert_tail(&ngx_autocert_acme_inflight, &r->inflight);
+    }
+}
+
+
+static void
+ngx_autocert_acme_untrack(ngx_autocert_acme_request_t *r)
+{
+    if (r->inflight.next != NULL) {
+        ngx_queue_remove(&r->inflight);
+        r->inflight.prev = NULL;
+        r->inflight.next = NULL;
+    }
+}
 
 
 ngx_int_t
@@ -382,52 +407,56 @@ ngx_autocert_acme_client_destroy(ngx_autocert_acme_client_t *client)
 
 
 /*
- * Cancel the single in-flight request (if any) WITHOUT invoking its completion
- * handler. Used by the `master_process off` reload path: the driver is about to
- * destroy the pools the request and its handler closure live in, so any pending
- * resolver/socket event must be detached first, and the handler (which would
- * touch the dead-cycle driver state) must NOT run. Mirrors the teardown half of
+ * Cancel every in-flight request WITHOUT invoking its completion handler. Used
+ * by the `master_process off` reload path: the driver is about to destroy the
+ * pools the handler closures live in, so any pending resolver/socket event must
+ * be detached first, and the handlers (which would touch the dead-cycle driver
+ * state) must NOT run. Mirrors the teardown half of
  * ngx_autocert_acme_finalize() but skips the r->handler call. Safe to call when
- * nothing is in flight (no-op).
+ * nothing is in flight (no-op). The queue head is read again for every request,
+ * so a teardown step may start or finish another one.
  */
 void
 ngx_autocert_acme_cancel_inflight(void)
 {
-    ngx_autocert_acme_request_t  *r = ngx_autocert_acme_inflight;
+    ngx_queue_t                  *q;
     ngx_connection_t             *c;
+    ngx_autocert_acme_request_t  *r;
 
-    if (r == NULL) {
-        return;
-    }
+    while (!ngx_queue_empty(&ngx_autocert_acme_inflight)) {
+        q = ngx_queue_head(&ngx_autocert_acme_inflight);
+        r = ngx_queue_data(q, ngx_autocert_acme_request_t, inflight);
 
-    ngx_autocert_acme_inflight = NULL;
-    r->done = 1;                       /* a late finalize must become a no-op */
+        ngx_autocert_acme_untrack(r);
+        r->done = 1;                   /* a late finalize must become a no-op */
 
-    if (r->resolve) {
-        ngx_resolve_name_done(r->resolve);
-        r->resolve = NULL;
-    }
-
-    c = r->peer.connection;
-    if (c) {
-        if (c->ssl) {
-            c->ssl->no_wait_shutdown = 1;
-            c->ssl->no_send_shutdown = 1;
-            (void) ngx_ssl_shutdown(c);
+        if (r->resolve) {
+            ngx_resolve_name_done(r->resolve);
+            r->resolve = NULL;
         }
-        ngx_close_connection(c);
-        r->peer.connection = NULL;
-    }
 
-    /*
-     * The request pool is normally destroyed by the step's *_done handler, but
-     * we suppress that handler here (done=1, no r->handler call). Nothing else
-     * aliases this pool once the connection is closed: c->pool == r->pool but
-     * ngx_close_connection() does not destroy c->pool. `r` itself lives in this
-     * pool, so this must be the last statement. Without it the pool leaks on
-     * every master_process-off reload that lands with a request in flight.
-     */
-    ngx_destroy_pool(r->pool);
+        c = r->peer.connection;
+        if (c) {
+            if (c->ssl) {
+                c->ssl->no_wait_shutdown = 1;
+                c->ssl->no_send_shutdown = 1;
+                (void) ngx_ssl_shutdown(c);
+            }
+            ngx_close_connection(c);
+            r->peer.connection = NULL;
+        }
+
+        /*
+         * The request pool is normally destroyed by the step's *_done handler,
+         * but we suppress that handler here (done=1, no r->handler call).
+         * Nothing else aliases this pool once the connection is closed:
+         * c->pool == r->pool but ngx_close_connection() does not destroy
+         * c->pool. `r` itself lives in this pool, so nothing may touch it after
+         * this. Without it the pool leaks on every master_process-off reload
+         * that lands with a request in flight.
+         */
+        ngx_destroy_pool(r->pool);
+    }
 }
 
 
@@ -536,25 +565,22 @@ ngx_autocert_acme_request(ngx_autocert_acme_request_t *r)
     r->resolve = ctx;
 
     /*
-     * Publish the inflight pointer NOW, before ngx_resolve_name(), for the same
-     * reason the connect path publishes before ssl_init (see the long comment
-     * at the ngx_autocert_acme_inflight assignment in
-     * ngx_autocert_acme_connect): nginx's resolver can invoke ctx->handler
-     * SYNCHRONOUSLY (cached/quick name) and still return NGX_OK, so
-     * resolve_handler -> connect -> ssl_init -> finalize can run inline on this
-     * stack and the *_done handler may destroy r->pool before
-     * ngx_resolve_name() returns. Writing `r` into the global AFTER the call
-     * (the old code did this below the call) was therefore a use-after-free: it
-     * republished a pointer into an already-freed pool. finalize clears the
-     * pointer on completion; the sync-start-failure path just below clears it
-     * explicitly before the caller frees the pool.
+     * Track the request NOW, before ngx_resolve_name(), for the same reason the
+     * connect path tracks it before ssl_init (see the long comment at the
+     * ngx_autocert_acme_track() call in ngx_autocert_acme_connect): nginx's
+     * resolver can invoke ctx->handler SYNCHRONOUSLY (cached/quick name) and
+     * still return NGX_OK, so resolve_handler -> connect -> ssl_init ->
+     * finalize can run inline on this stack and the *_done handler may destroy
+     * r->pool before ngx_resolve_name() returns. Tracking `r` AFTER the call
+     * would therefore be a use-after-free: it would link a request in an
+     * already-freed pool. finalize unlinks it on completion; the
+     * sync-start-failure path just below unlinks it explicitly before the
+     * caller frees the pool.
      */
-    ngx_autocert_acme_inflight = r;     /* armed; cancelable on reload */
+    ngx_autocert_acme_track(r);         /* armed; cancelable on reload */
 
     if (ngx_resolve_name(ctx) != NGX_OK) {
-        if (r == ngx_autocert_acme_inflight) {
-            ngx_autocert_acme_inflight = NULL;
-        }
+        ngx_autocert_acme_untrack(r);
         r->resolve = NULL;
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
                       "autocert: ngx_resolve_name() failed for \"%V\"",
@@ -1003,9 +1029,9 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
     rc = ngx_event_connect_peer(peer);
 
     if (rc == NGX_ERROR || rc == NGX_BUSY || rc == NGX_DECLINED) {
-        /* Synchronous connect failure for THIS address: no connection, no
-         * event and no inflight publication exist yet, so the caller may try
-         * another address or report the failure (it logs). */
+        /* Synchronous connect failure for THIS address: no connection and no
+         * event exist yet, so the caller may try another address or report the
+         * failure (it logs). */
         return NGX_DECLINED;
     }
 
@@ -1020,18 +1046,17 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
     c->read->handler = ngx_autocert_acme_connect_handler;
 
     /*
-     * Publish the inflight pointer NOW, before any call chain that can complete
-     * the request. On the fully-synchronous connect+handshake path
-     * ngx_autocert_acme_ssl_init() may drive the handshake (and, on a loopback
-     * / same-host CA, even the write + first read) inline, reaching
-     * ngx_autocert_acme_finalize() on this very stack; finalize clears the
-     * inflight pointer and the caller's handler may then destroy r->pool. So we
-     * must NOT write `r` into the global pointer AFTER such a chain returns
-     * (that was a use-after-free: the old code set it at the bottom of this
-     * function). Set it once here; finalize clears it; the sync-fail path below
-     * clears it explicitly before the caller frees the pool.
+     * Track the request NOW, before any call chain that can complete it. On the
+     * fully-synchronous connect+handshake path ngx_autocert_acme_ssl_init() may
+     * drive the handshake (and, on a loopback / same-host CA, even the write +
+     * first read) inline, reaching ngx_autocert_acme_finalize() on this very
+     * stack; finalize unlinks the request and the caller's handler may then
+     * destroy r->pool. So we must NOT track `r` AFTER such a chain returns
+     * (that would be a use-after-free). Track it once here (a no-op after a
+     * resolve, which already did); finalize unlinks it; the sync-fail path
+     * below unlinks it explicitly before the caller frees the pool.
      */
-    ngx_autocert_acme_inflight = r;       /* armed; cancelable on reload */
+    ngx_autocert_acme_track(r);           /* armed; cancelable on reload */
 
     if (rc == NGX_AGAIN) {
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, r->log, 0,
@@ -1070,13 +1095,11 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
      * here (before any event is pending), tear the connection down ourselves
      * and report start-failure: the caller (request/resolve path) destroys the
      * request pool on NGX_ERROR, so no live event handler may reference r after
-     * we return — clear the inflight pointer first so it never dangles.
-     * (The async + sync-finalize paths clear it via finalize instead.)
+     * we return — unlink it first so the queue never dangles.
+     * (The async + sync-finalize paths unlink it via finalize instead.)
      */
     if (ngx_autocert_acme_ssl_init(r) != NGX_OK) {
-        if (r == ngx_autocert_acme_inflight) {
-            ngx_autocert_acme_inflight = NULL;
-        }
+        ngx_autocert_acme_untrack(r);
         c = r->peer.connection;
         if (c) {
             if (c->ssl) {
@@ -1091,9 +1114,9 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
         return NGX_ERROR;
     }
 
-    /* ssl_init returned NGX_OK: either the handshake is pending (inflight stays
-     * set, handler fires later) or it finalized inline (finalize already
-     * cleared inflight). Either way do NOT touch the pointer here. */
+    /* ssl_init returned NGX_OK: either the handshake is pending (r stays
+     * tracked, handler fires later) or it finalized inline (finalize already
+     * unlinked r, and its pool may be gone). Either way do NOT touch r here. */
     return NGX_OK;
 }
 
@@ -1173,10 +1196,9 @@ ngx_autocert_acme_connect_handler(ngx_event_t *ev)
  * one address (or a literal IP) report it and finalize as before. Otherwise
  * log this address, drop its connection (ngx_close_connection() also removes
  * its timers and posted events) and connect to the next untried address. The
- * inflight pointer stays on r throughout: nothing returns to the event loop
- * between the close and the next connect, and the next connect republishes
- * it, so a reload cancel always sees the live connection. Callers must not
- * touch r afterwards.
+ * request stays tracked throughout: nothing returns to the event loop between
+ * the close and the next connect, so a reload cancel always sees the live
+ * connection. Callers must not touch r afterwards.
  */
 static void
 ngx_autocert_acme_connect_failed(ngx_autocert_acme_request_t *r,
@@ -1260,10 +1282,10 @@ ngx_autocert_acme_ssl_init(ngx_autocert_acme_request_t *r)
      * first NGX_AGAIN and finalize fires later from the event loop. But on a
      * loopback / same-host CA the response CAN already be buffered, in which
      * case read_handler reads it to completion and ngx_autocert_acme_finalize()
-     * runs on THIS stack. That is why ngx_autocert_acme_connect() publishes the
-     * inflight pointer BEFORE calling ssl_init and never writes it afterward
-     * (finalize clears it) — otherwise the inline-finalize path would leave a
-     * dangling global. Callers must therefore treat completion as signalled by
+     * runs on THIS stack. That is why ngx_autocert_acme_connect() tracks the
+     * request BEFORE calling ssl_init and never afterward (finalize unlinks
+     * it) — otherwise the inline-finalize path would leave a dangling queue
+     * link. Callers must therefore treat completion as signalled by
      * the handler, not by the return value of ngx_autocert_acme_request().
      */
     ngx_autocert_acme_ssl_handshake_handler(c);
@@ -2249,9 +2271,7 @@ ngx_autocert_acme_finalize(ngx_autocert_acme_request_t *r, ngx_int_t rc)
     }
     r->done = 1;
 
-    if (r == ngx_autocert_acme_inflight) {
-        ngx_autocert_acme_inflight = NULL;
-    }
+    ngx_autocert_acme_untrack(r);
 
     if (r->resolve) {
         ngx_resolve_name_done(r->resolve);
