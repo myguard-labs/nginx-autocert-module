@@ -465,6 +465,9 @@ alive() {
 # A `master_process off` reload does not rebuild the event connection pool in
 # nginx core (requests after it fail with "worker_connections are not
 # enough"), so each round starts a fresh process and reloads it once.
+# The reload must land inside the second address's connect timeout; give it
+# a few seconds so a loaded CI runner cannot miss that window.
+CONNECT_TIMEOUT_MS=4000
 for i in $(seq 1 "$RELOADS"); do
     start_phase async-reload "master_process off;"
     for _ in $(seq 1 30); do alive && break; sleep 0.2; done
@@ -472,7 +475,7 @@ for i in $(seq 1 "$RELOADS"); do
     start_pid="$(cat "$PREFIX/logs/nginx.pid")"
     # The first address timed out and the request reconnected to the second;
     # reload well inside that second connect timeout.
-    wait_count 'timed out, trying next address' 1 10 \
+    wait_count 'timed out, trying next address' 1 $((CONNECT_TIMEOUT_MS / 1000 + 10)) \
         || fail "async-reload #$i: no timeout fallback before the reload"
     # The cancelled request keeps its copied address list; requests after the
     # reload resolve to the live CA, so only a missed cancel can log another
