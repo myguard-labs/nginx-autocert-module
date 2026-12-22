@@ -55,7 +55,8 @@ run_acme_ssl_cleanup() (
 	# shellcheck source=ci/tests/unit/lib/slice.sh
 	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
 	src="$WORKSPACE/src/ngx_autocert_acme.c"
-	for fn in ngx_autocert_acme_connect ngx_autocert_acme_connect_handler \
+	for fn in ngx_autocert_acme_connect_next ngx_autocert_acme_connect \
+		ngx_autocert_acme_connect_handler ngx_autocert_acme_connect_failed \
 		ngx_autocert_acme_ssl_init ngx_autocert_acme_finalize; do
 		if ! start="$(slice_find_start "$src" "$fn")" ||
 			! slice_function "$src" "$start" "$fn"; then
@@ -594,7 +595,7 @@ fi
 # The pid is now handed to a module-scoped table reaped by a standalone
 # WNOHANG timer. The table is static inside ngx_autocert_order.c -- the ACME
 # order state machine, far too heavy to include-shim -- so extract_orphan.sh
-# slices just the table, add() and reap() out of the shipped source. waitpid is
+# slices the table, add(), reap() and its timer out of the shipped source. waitpid is
 # injected, so "child that never exits" is modelled exactly, and the fake
 # waitpid FAILS the run if the reaper ever asks for a blocking wait. No nginx
 # objects: the slice touches only ngx_str/ngx_log declarations, and this TU

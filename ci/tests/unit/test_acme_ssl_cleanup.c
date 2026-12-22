@@ -3,10 +3,12 @@
  * objects. Fail one OpenSSL allocation only while setting the SNI hostname.
  * An SSL ex-data callback independently observes SSL destruction.
  *
- * Peer connect, SO_ERROR, SSL wrapper creation and shutdown, timers, event
- * dispatch, connection close and post-TLS callbacks are modeled. No socket
- * or nginx backend is used. TLS success here means a pending handshake,
- * and the test supplies host_is_ip without exercising address parsing.
+ * Peer connect, SO_ERROR, getpeername, SSL wrapper creation and shutdown,
+ * timers, event dispatch, connection close and post-TLS callbacks are
+ * modeled. No socket or nginx backend is used. TLS success here means a
+ * pending handshake, and the test supplies host_is_ip without exercising
+ * address parsing. The resolved-address fallback (connect_next and
+ * connect_failed) is sliced too, and runs over a test-owned address array.
  */
 #include <openssl/crypto.h>
 #include <openssl/err.h>
@@ -23,6 +25,12 @@ typedef unsigned char u_char;
 typedef int ngx_int_t;
 typedef unsigned int ngx_uint_t;
 typedef unsigned long ngx_msec_t;
+typedef int ngx_err_t;
+
+typedef union {
+    struct sockaddr sockaddr;
+    struct sockaddr_storage storage;
+} ngx_sockaddr_t;
 
 #define NGX_OK 0
 #define NGX_ERROR (-1)
@@ -34,8 +42,21 @@ typedef unsigned long ngx_msec_t;
 #define NGX_LOG_DEBUG_CORE 0
 #define NGX_SSL_BUFFER 1
 #define NGX_SSL_CLIENT 2
+#define NGX_SOCKADDR_STRLEN 64
+#define NGX_ENOTCONN ENOTCONN
 
-#define ngx_log_error(...) ((void) 0)
+/* A function, not a no-op macro, so logged values count as used. */
+static void test_log_error(ngx_uint_t level, void *log, ngx_err_t err,
+                           const char *fmt, ...)
+{
+    (void) level;
+    (void) log;
+    (void) err;
+    (void) fmt;
+}
+
+#define ngx_log_error(level, log, err, ...) \
+    test_log_error((level), (log), (err), __VA_ARGS__)
 #define ngx_log_debug1(...) ((void) 0)
 
 typedef struct {
@@ -93,6 +114,12 @@ typedef struct {
     ngx_msec_t timeout;
 } ngx_autocert_acme_client_t;
 
+/* Same tag and layout as the address type in ngx_autocert_acme.c. */
+typedef struct ngx_autocert_acme_addr_s {
+    ngx_sockaddr_t sockaddr;
+    socklen_t socklen;
+} ngx_autocert_acme_addr_t;
+
 struct ngx_autocert_acme_request_s {
     ngx_autocert_acme_client_t *client;
     void *pool;
@@ -100,6 +127,10 @@ struct ngx_autocert_acme_request_s {
     ngx_str_t host;
     ngx_uint_t host_is_ip;
     ngx_peer_connection_t peer;
+    ngx_autocert_acme_addr_t *addrs;
+    ngx_uint_t naddrs;
+    ngx_uint_t addr_start;
+    ngx_uint_t addr_tried;
     void *resolve;
     ngx_uint_t done;
     void (*handler)(ngx_autocert_acme_request_t *r, ngx_int_t rc);
@@ -129,6 +160,16 @@ static int invalid_close_state;
 static int invalid_completion_state;
 static int timer_arms;
 static int timer_deletes;
+/* SO_ERROR and getpeername() errno the next connect-handler run observes. */
+static int so_error_value;
+static int getpeername_errno;
+static int getpeername_calls;
+/* Closes made by the address fallback while the request is still inflight,
+ * before the final close (or completion) of the case. */
+static int fallback_closes;
+static int inflight_lost_on_fallback_close;
+/* Closes that must have happened when the completion handler runs. */
+static int completion_closes;
 static int allocation_index;
 static int allocation_marker;
 static ngx_int_t completion_rc;
@@ -197,6 +238,12 @@ static long test_set_tlsext_host_name(SSL *ssl, const char *name)
 #define SSL_set_tlsext_host_name(ssl, name) \
     test_set_tlsext_host_name((ssl), (name))
 
+static ngx_int_t ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
+                                           struct sockaddr *sockaddr,
+                                           socklen_t socklen);
+static void ngx_autocert_acme_connect_failed(ngx_autocert_acme_request_t *r,
+                                             ngx_err_t err,
+                                             ngx_uint_t timedout);
 static ngx_int_t ngx_autocert_acme_ssl_init(ngx_autocert_acme_request_t *r);
 static void ngx_autocert_acme_finalize(ngx_autocert_acme_request_t *r,
                                        ngx_int_t rc);
@@ -230,21 +277,47 @@ static void ngx_add_timer(ngx_event_t *event, ngx_msec_t timeout)
 static int test_getsockopt(int fd, int level, int option, void *value,
                            socklen_t *length)
 {
-    int zero = 0;
+    int err = so_error_value;
 
     (void) fd;
     (void) level;
     (void) option;
-    if (*length >= sizeof(zero)) {
-        memcpy(value, &zero, sizeof(zero));
-        *length = sizeof(zero);
+    if (*length >= sizeof(err)) {
+        memcpy(value, &err, sizeof(err));
+        *length = sizeof(err);
         return 0;
     }
     errno = EINVAL;
     return -1;
 }
 
+static int test_getpeername(int fd, struct sockaddr *sa, socklen_t *length)
+{
+    (void) fd;
+    getpeername_calls++;
+    if (getpeername_errno != 0) {
+        errno = getpeername_errno;
+        return -1;
+    }
+    memset(sa, 0, *length);
+    return 0;
+}
+
+static size_t ngx_sock_ntop(struct sockaddr *sa, socklen_t socklen,
+                            u_char *text, size_t len, ngx_uint_t port)
+{
+    (void) sa;
+    (void) socklen;
+    (void) port;
+    if (len < 5) {
+        abort();
+    }
+    memcpy(text, "addr", 4);
+    return 4;
+}
+
 #define getsockopt test_getsockopt
+#define getpeername test_getpeername
 #define ngx_socket_errno errno
 
 static ngx_int_t ngx_handle_write_event(ngx_event_t *event, unsigned flags)
@@ -304,7 +377,8 @@ static ngx_int_t ngx_ssl_shutdown(ngx_connection_t *c)
     shutdown_calls++;
     if (c->ssl != NULL) {
         if (!c->ssl->no_wait_shutdown || !c->ssl->no_send_shutdown
-            || ngx_autocert_acme_inflight != NULL || close_calls != 0)
+            || ngx_autocert_acme_inflight != NULL
+            || close_calls != fallback_closes)
         {
             invalid_shutdown_state++;
         }
@@ -320,8 +394,18 @@ static ngx_int_t ngx_ssl_shutdown(ngx_connection_t *c)
 
 static void ngx_close_connection(ngx_connection_t *c)
 {
-    if (c->ssl != NULL || live_ssl_objects != 0 ||
-        ngx_autocert_acme_inflight != NULL || close_calls != 0)
+    if (close_calls < fallback_closes) {
+        /* Address fallback: no TLS yet, and the request stays published so
+         * a reload cancel still finds it while the next connect starts. */
+        if (c->ssl != NULL || live_ssl_objects != 0) {
+            invalid_close_state++;
+        }
+        if (ngx_autocert_acme_inflight == NULL) {
+            inflight_lost_on_fallback_close++;
+        }
+    } else if (c->ssl != NULL || live_ssl_objects != 0 ||
+               ngx_autocert_acme_inflight != NULL ||
+               close_calls != fallback_closes)
     {
         invalid_close_state++;
     }
@@ -343,7 +427,8 @@ static void ngx_resolve_name_done(void *resolve)
 static void completion_handler(ngx_autocert_acme_request_t *r, ngx_int_t rc)
 {
     if (!r->done || r->peer.connection != NULL ||
-        ngx_autocert_acme_inflight != NULL || close_calls != 1)
+        ngx_autocert_acme_inflight != NULL ||
+        close_calls != completion_closes)
     {
         invalid_completion_state++;
     }
@@ -385,6 +470,12 @@ static void reset_case(ngx_autocert_acme_request_t *request,
     invalid_completion_state = 0;
     timer_arms = 0;
     timer_deletes = 0;
+    so_error_value = 0;
+    getpeername_errno = 0;
+    getpeername_calls = 0;
+    fallback_closes = 0;
+    inflight_lost_on_fallback_close = 0;
+    completion_closes = 1;
     ERR_clear_error();
     ngx_autocert_acme_inflight = NULL;
 }
@@ -415,7 +506,8 @@ static int inspect_end(const struct expected_case *expected,
                    && !read_event.timer_set
                    && !write_event.timer_set;
     int invalid = invalid_free_notifications + invalid_shutdown_state
-                  + invalid_close_state + invalid_completion_state;
+                  + invalid_close_state + invalid_completion_state
+                  + inflight_lost_on_fallback_close;
     int pass = prior_state_ok && detached && invalid == 0
                && rc == expected->rc && ssl_new_calls == expected->ssl_new
                && sni_calls == expected->sni
@@ -459,14 +551,15 @@ static int check_pending_connect(const ngx_autocert_acme_request_t *request,
 }
 
 static int check_pending_tls(const ngx_autocert_acme_request_t *request,
-                             int rc, const char *expected_hostname)
+                             int rc, const char *expected_hostname,
+                             int closes)
 {
     const char *hostname;
 
     if (rc != NGX_OK || connection.ssl == NULL || request->done ||
         ngx_autocert_acme_inflight != request ||
         request->peer.connection != &connection || free_notifications != 0 ||
-        shutdown_calls != 0 || close_calls != 0 || completion_calls != 0 ||
+        shutdown_calls != 0 || close_calls != closes || completion_calls != 0 ||
         connection.ssl->handler != ngx_autocert_acme_ssl_handshake_handler ||
         !read_event.timer_set || write_event.timer_set || live_ssl_objects != 1)
     {
@@ -477,6 +570,40 @@ static int check_pending_tls(const ngx_autocert_acme_request_t *request,
                                   TLSEXT_NAMETYPE_host_name);
     return expected_hostname == NULL ? hostname == NULL
            : (hostname != NULL && strcmp(hostname, expected_hostname) == 0);
+}
+
+/* After a fallback the request waits on the next address's connect. */
+static int check_fallback_connect(const ngx_autocert_acme_request_t *request,
+                                  const ngx_autocert_acme_addr_t *next,
+                                  ngx_uint_t tried, int closes)
+{
+    return !request->done && ssl_new_calls == 0
+           && ngx_autocert_acme_inflight == request
+           && request->peer.connection == &connection
+           && request->peer.sockaddr == &next->sockaddr.sockaddr
+           && request->peer.socklen == next->socklen
+           && request->addr_tried == tried
+           && read_event.handler == ngx_autocert_acme_connect_handler
+           && write_event.handler == ngx_autocert_acme_connect_handler
+           && write_event.timer_set && !read_event.timer_set
+           && timer_arms == closes + 1 && close_calls == closes
+           && completion_calls == 0 && inflight_lost_on_fallback_close == 0;
+}
+
+static void set_addrs(ngx_autocert_acme_request_t *request,
+                      ngx_autocert_acme_addr_t *addrs, ngx_uint_t n,
+                      ngx_uint_t start)
+{
+    ngx_uint_t i;
+
+    memset(addrs, 0, n * sizeof(*addrs));
+    for (i = 0; i < n; i++) {
+        addrs[i].socklen = (socklen_t) sizeof(struct sockaddr);
+    }
+    request->addrs = addrs;
+    request->naddrs = n;
+    request->addr_start = start;
+    request->addr_tried = 0;
 }
 
 static int run_all(ngx_autocert_acme_client_t *client)
@@ -495,7 +622,21 @@ static int run_all(ngx_autocert_acme_client_t *client)
         { "peer_declined_before_tls", NGX_DECLINED, 0, 0, 0, 0, 0, 0, 999, 0, 0 },
         { "peer_error_before_tls", NGX_DECLINED, 0, 0, 0, 0, 0, 0, 999, 0, 0 },
         { "peer_busy_before_tls", NGX_DECLINED, 0, 0, 0, 0, 0, 0, 999, 0, 0 },
+        /* SO_ERROR is 0 but the socket has no peer yet (a stale write event
+         * on a reused slot): keep waiting, then start TLS once connected. */
+        { "stale_write_event_keeps_waiting", NGX_OK, 1, 1, 0, 1, 1, 1, NGX_OK, 2, 1 },
+        /* Async refusal on the first of two addresses (start index 1, so the
+         * walk wraps to index 0) connects to the next one and completes TLS
+         * there. */
+        { "async_refused_falls_back_to_next", NGX_OK, 1, 1, 0, 1, 2, 1, NGX_OK, 3, 1 },
+        /* Refusal, then timeout on the last address: finalize with error. */
+        { "async_failures_on_all_addresses", NGX_OK, 0, 0, 0, 0, 2, 1, NGX_ERROR, 2, 0 },
+        /* One address keeps the old behaviour: no fallback, finalize. */
+        { "async_refused_single_address", NGX_OK, 0, 0, 0, 0, 1, 1, NGX_ERROR, 1, 0 },
+        /* A getpeername() error other than ENOTCONN is a connect failure. */
+        { "getpeername_error_fails", NGX_OK, 0, 0, 0, 0, 1, 1, NGX_ERROR, 1, 0 },
     };
+    ngx_autocert_acme_addr_t addrs[2];
     ngx_autocert_acme_request_t request;
     int rc, prior, failures = 0;
 
@@ -518,7 +659,7 @@ static int run_all(ngx_autocert_acme_client_t *client)
     reset_case(&request, client, "ca.example");
     current_scenario = SCENARIO_SUCCESS;
     rc = ngx_autocert_acme_connect(&request, NULL, 0);
-    prior = check_pending_tls(&request, rc, "ca.example");
+    prior = check_pending_tls(&request, rc, "ca.example", 0);
     if (prior) {
         ngx_autocert_acme_finalize(&request, NGX_OK);
         ngx_autocert_acme_finalize(&request, NGX_ERROR);
@@ -529,7 +670,7 @@ static int run_all(ngx_autocert_acme_client_t *client)
     current_scenario = SCENARIO_SNI_ALLOC_FAIL;
     request.host_is_ip = 1;
     rc = ngx_autocert_acme_connect(&request, NULL, 0);
-    prior = check_pending_tls(&request, rc, NULL);
+    prior = check_pending_tls(&request, rc, NULL, 0);
     if (prior) {
         ngx_autocert_acme_finalize(&request, NGX_OK);
     }
@@ -565,6 +706,96 @@ static int run_all(ngx_autocert_acme_client_t *client)
     connect_result = NGX_BUSY;
     rc = ngx_autocert_acme_connect(&request, NULL, 0);
     failures += inspect_end(&checks[8], &request, rc, 1);
+
+    reset_case(&request, client, "ca.example");
+    current_scenario = SCENARIO_SUCCESS;
+    connect_result = NGX_AGAIN;
+    rc = ngx_autocert_acme_connect(&request, NULL, 0);
+    prior = check_pending_connect(&request, rc);
+    if (prior) {
+        getpeername_errno = ENOTCONN;
+        write_event.handler(&write_event);
+        prior = check_pending_connect(&request, rc) && getpeername_calls == 1;
+    }
+    if (prior) {
+        getpeername_errno = 0;
+        write_event.handler(&write_event);
+        prior = check_pending_tls(&request, rc, "ca.example", 0);
+    }
+    if (prior) {
+        ngx_autocert_acme_finalize(&request, NGX_OK);
+    }
+    failures += inspect_end(&checks[9], &request, rc, prior);
+
+    reset_case(&request, client, "ca.example");
+    current_scenario = SCENARIO_SUCCESS;
+    connect_result = NGX_AGAIN;
+    fallback_closes = 1;
+    completion_closes = 2;
+    set_addrs(&request, addrs, 2, 1);
+    ngx_autocert_acme_connect_next(&request);
+    rc = NGX_OK;
+    prior = check_fallback_connect(&request, &addrs[1], 1, 0);
+    if (prior) {
+        so_error_value = ECONNREFUSED;
+        write_event.handler(&write_event);
+        prior = check_fallback_connect(&request, &addrs[0], 2, 1)
+                && getpeername_calls == 0;
+    }
+    if (prior) {
+        so_error_value = 0;
+        write_event.handler(&write_event);
+        prior = check_pending_tls(&request, rc, "ca.example", 1);
+    }
+    if (prior) {
+        ngx_autocert_acme_finalize(&request, NGX_OK);
+    }
+    failures += inspect_end(&checks[10], &request, rc, prior);
+
+    reset_case(&request, client, "ca.example");
+    current_scenario = SCENARIO_SUCCESS;
+    connect_result = NGX_AGAIN;
+    fallback_closes = 2;
+    completion_closes = 2;
+    set_addrs(&request, addrs, 2, 0);
+    ngx_autocert_acme_connect_next(&request);
+    rc = NGX_OK;
+    prior = check_fallback_connect(&request, &addrs[0], 1, 0);
+    if (prior) {
+        so_error_value = ECONNREFUSED;
+        write_event.handler(&write_event);
+        prior = check_fallback_connect(&request, &addrs[1], 2, 1);
+    }
+    if (prior) {
+        so_error_value = 0;
+        write_event.timedout = 1;
+        write_event.handler(&write_event);
+    }
+    failures += inspect_end(&checks[11], &request, rc, prior);
+
+    reset_case(&request, client, "ca.example");
+    current_scenario = SCENARIO_SUCCESS;
+    connect_result = NGX_AGAIN;
+    set_addrs(&request, addrs, 1, 0);
+    ngx_autocert_acme_connect_next(&request);
+    rc = NGX_OK;
+    prior = check_pending_connect(&request, rc) && request.addr_tried == 1;
+    if (prior) {
+        so_error_value = ECONNREFUSED;
+        write_event.handler(&write_event);
+    }
+    failures += inspect_end(&checks[12], &request, rc, prior);
+
+    reset_case(&request, client, "ca.example");
+    current_scenario = SCENARIO_SUCCESS;
+    connect_result = NGX_AGAIN;
+    rc = ngx_autocert_acme_connect(&request, NULL, 0);
+    prior = check_pending_connect(&request, rc);
+    if (prior) {
+        getpeername_errno = EINVAL;
+        write_event.handler(&write_event);
+    }
+    failures += inspect_end(&checks[13], &request, rc, prior);
 
     printf("SUMMARY cases=%zu failures=%d\n", sizeof(checks) / sizeof(*checks),
            failures);

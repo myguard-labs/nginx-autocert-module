@@ -26,11 +26,13 @@
  * waitpid is injected (ngx_autocert_waitpid_pt), so a "stuck" child is modelled
  * exactly — no real process needs to be hung to test it.
  *
- * WHAT THIS DOES NOT COVER: the nginx-event-loop half — ngx_autocert_orphan_
- * arm()/the timer handler re-arming, and ngx_autocert_order_cancel_timers()
- * being called from ngx_autocert_driver_cancel_timers(). Those need a live
- * cycle and timer rbtree, which this suite has no harness for; they are
- * exercised by the module's integration path.
+ * It also covers ngx_autocert_orphan_arm() and the timer handler: the timer
+ * carries a connection the event core's debug log can read, re-arms while a
+ * child is outstanding and stops once the table drains.
+ *
+ * WHAT THIS DOES NOT COVER: ngx_autocert_order_cancel_timers() being called
+ * from ngx_autocert_driver_cancel_timers(), and expiry by a live event loop.
+ * The timer tree here is a stub that only counts insertions.
  *
  * The table is static in ngx_autocert_order.c, so this TU slices JUST it via
  * ci/tests/unit/extract_orphan.sh — the whole .c is the ACME order state
@@ -43,6 +45,7 @@
 
 #include <ngx_config.h>
 #include <ngx_core.h>
+#include <ngx_event.h>
 
 #include <signal.h>
 #include <stdio.h>
@@ -70,6 +73,27 @@ void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
 void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...)
 { (void) level; (void) log; (void) err; (void) fmt; }
+
+
+/* ngx_add_timer() is inline over these; the test fires the handler itself. */
+ngx_rbtree_t           ngx_event_timer_rbtree;
+volatile ngx_msec_t    ngx_current_msec;
+static ngx_uint_t      timer_inserts;
+
+void
+ngx_rbtree_insert(ngx_rbtree_t *tree, ngx_rbtree_node_t *node)
+{
+    (void) tree;
+    (void) node;
+    timer_inserts++;
+}
+
+void
+ngx_rbtree_delete(ngx_rbtree_t *tree, ngx_rbtree_node_t *node)
+{
+    (void) tree;
+    (void) node;
+}
 
 
 static int  failures;
@@ -293,6 +317,61 @@ main(void)
     CHECK(ngx_autocert_orphan_reap(fake_waitpid) == 2,
           "a mixed sweep reports exactly the still-running entries");
     CHECK(table_len() == 2, "only the exited entry was dropped");
+
+    /* --- 9. the reap timer is safe to log and follows the table ----------
+     * nginx's event debug log reads ev->data as a connection, so a NULL there
+     * crashes a --with-debug build at error_log debug. A real child is used
+     * because the handler binds the real waitpid(). */
+    {
+        pid_t      child;
+        siginfo_t  info;
+
+        reset_all();
+        test_log.log_level = NGX_LOG_DEBUG_ALL;
+
+        child = fork();
+        if (child == 0) {
+            alarm(60);    /* do not outlive a crashed test run */
+            for ( ;; ) {
+                pause();
+            }
+        }
+        CHECK(child > 0, "fork a child that stays alive");
+        if (child <= 0) {
+            return 1;
+        }
+
+        CHECK(ngx_autocert_orphan_add(child) == NGX_OK, "hand off the child");
+
+        ngx_autocert_orphan_arm();
+        CHECK(ngx_autocert_orphan_timer.timer_set && timer_inserts == 1,
+              "arm() schedules the reap timer");
+        CHECK(ngx_autocert_orphan_timer.data != NULL
+              && ngx_event_ident(ngx_autocert_orphan_timer.data) == -1,
+              "the timer carries a placeholder connection with fd -1");
+
+        ngx_autocert_orphan_arm();
+        CHECK(timer_inserts == 1, "arming a pending timer is a no-op");
+
+        ngx_autocert_orphan_timer.timer_set = 0;
+        ngx_autocert_orphan_timer.handler(&ngx_autocert_orphan_timer);
+        CHECK(ngx_autocert_orphan_timer.timer_set && timer_inserts == 2,
+              "the handler re-arms while the child is alive");
+
+        CHECK(kill(child, SIGKILL) == 0, "kill the child");
+        CHECK(waitid(P_PID, (id_t) child, &info, WEXITED | WNOWAIT) == 0,
+              "the child has exited and is still unreaped");
+
+        ngx_autocert_orphan_timer.timer_set = 0;
+        ngx_autocert_orphan_timer.handler(&ngx_autocert_orphan_timer);
+        CHECK(!ngx_autocert_orphan_timer.timer_set && timer_inserts == 2,
+              "the handler stops once the table drains");
+        CHECK(table_len() == 0, "the exited child was reaped");
+        CHECK(waitpid(child, NULL, WNOHANG) == -1 && errno == ECHILD,
+              "no zombie is left behind");
+
+        test_log.log_level = NGX_LOG_ERR;
+    }
 
     (void) sigprocmask(SIG_SETMASK, &empty, NULL);
 
