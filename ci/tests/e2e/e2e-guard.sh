@@ -23,18 +23,19 @@ check_dir() {
                 }
                 start = 0
             }
-            /^[[:space:]]*http[[:space:]]*\{/ {
-                done_unit()
-                start = NR; uses = 0; named = /ca-guard: -t only/
-                next
-            }
-            start && /^(\}\}?|[A-Z_]+|.*""".*)[[:space:]]*$/ { done_unit() }
-            start {
-                line = $0
+            function scan(line) {
                 sub(/(^|[[:space:];{}])#.*/, "", line)
                 if (line ~ /autocert/) uses = 1
                 if (line ~ /autocert_(ca|staging)[[:space:]]/) named = 1
             }
+            /^[[:space:]]*http[[:space:]]*\{/ {
+                done_unit()
+                start = NR; uses = 0; named = /ca-guard: -t only/
+                scan($0)
+                next
+            }
+            start && /^(\}\}?|[A-Z_]+|.*""".*)[[:space:]]*$/ { done_unit() }
+            start { scan($0) }
             # A docker command may continue over several lines.
             {
                 if (cmd == "") first = NR
@@ -59,9 +60,10 @@ check_dir() {
 # The guard must reject what it is meant to reject.
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/ac-guard.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-mkdir "$tmp/ca" "$tmp/space" "$tmp/env" "$tmp/note" "$tmp/comment" "$tmp/label" "$tmp/create" "$tmp/split"
+mkdir "$tmp/ca" "$tmp/space" "$tmp/env" "$tmp/note" "$tmp/comment" "$tmp/label" "$tmp/create" "$tmp/split" "$tmp/inline"
 printf 'http {\n    autocert on;\n}\nEOF\n' > "$tmp/ca/bad.sh"
 printf 'http {\n    autocert on; # no autocert_ca here\n}\nEOF\n' > "$tmp/comment/bad.sh"
+printf 'http { autocert on; }\nEOF\n' > "$tmp/inline/bad.sh"
 printf 'docker %s -d x\n' run > "$tmp/label/bad.sh"
 printf 'http\t{\n    autocert on;\n}\nEOF\n' > "$tmp/space/bad.sh"
 printf 'docker %s -d --env AC_E2E_OWNER=x x\n' run > "$tmp/env/bad.sh"
@@ -69,12 +71,19 @@ printf 'docker %s -d --env AC_E2E_OWNER=x x\n' run > "$tmp/env/bad.sh"
 printf 'docker %s -d x \\\n    # --label "myguard.e2e.owner=$AC_E2E_OWNER"\n' run > "$tmp/note/bad.sh"
 printf 'docker %s x\n' create > "$tmp/create/bad.sh"
 printf 'docker %s --rm \\\n    -d x\n' run > "$tmp/split/bad.sh"
-for f in ca space env note comment label create split; do
+for f in ca space env note comment label create split inline; do
     if check_dir "$tmp/$f" >/dev/null; then
         echo "e2e-guard: did not reject the $f fixture" >&2
         exit 1
     fi
 done
+# and accept a config that names its CA on the same line.
+mkdir "$tmp/ok"
+printf 'http { autocert on; autocert_ca https://127.0.0.1:1/dir; }\nEOF\n' > "$tmp/ok/good.sh"
+if ! check_dir "$tmp/ok"; then
+    echo "e2e-guard: rejected the ok fixture" >&2
+    exit 1
+fi
 
 check_dir "${1:-$(dirname "${BASH_SOURCE[0]}")}"
 echo "e2e-guard: ok"
