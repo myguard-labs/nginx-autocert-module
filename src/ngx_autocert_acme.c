@@ -49,7 +49,7 @@
 #endif
 
 
-typedef struct {
+typedef struct ngx_autocert_acme_addr_s {
     ngx_sockaddr_t  sockaddr;
     socklen_t       socklen;
 } ngx_autocert_acme_addr_t;
@@ -62,7 +62,10 @@ static ngx_int_t ngx_autocert_acme_url_part_safe(ngx_str_t *s);
 static void ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx);
 static ngx_int_t ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
     struct sockaddr *sockaddr, socklen_t socklen);
+static void ngx_autocert_acme_connect_next(ngx_autocert_acme_request_t *r);
 static void ngx_autocert_acme_connect_handler(ngx_event_t *ev);
+static void ngx_autocert_acme_connect_failed(ngx_autocert_acme_request_t *r,
+    ngx_err_t err, ngx_uint_t timedout);
 static ngx_int_t ngx_autocert_acme_ssl_init(ngx_autocert_acme_request_t *r);
 static void ngx_autocert_acme_ssl_handshake_handler(ngx_connection_t *c);
 #if (NGX_AUTOCERT_ACME_PQC_VERIFY)
@@ -167,6 +170,24 @@ ngx_autocert_acme_client_create(ngx_autocert_acme_client_t *client,
     client->resolver_timeout = 30000;
     client->connect_timeout = timeout;
     client->timeout = timeout;
+
+#if (NGX_AUTOCERT_TEST)
+    /* Test builds only: AUTOCERT_TEST_CONNECT_TIMEOUT_MS shortens the TCP
+     * connect timeout so e2e scenarios can walk several blackholed addresses
+     * well inside the driver's kick-retry window. */
+    {
+        const char  *value = getenv("AUTOCERT_TEST_CONNECT_TIMEOUT_MS");
+        ngx_int_t    ms;
+
+        if (value != NULL) {
+            ms = ngx_atoi((u_char *) value, ngx_strlen(value));
+            if (ms > 0) {
+                client->connect_timeout = (ngx_msec_t) ms;
+            }
+        }
+    }
+#endif
+
     client->log = cycle->log;
     ngx_str_null(&client->origin_host);
     client->origin_port = 0;
@@ -443,6 +464,10 @@ ngx_autocert_acme_request(ngx_autocert_acme_request_t *r)
     }
 
     r->content_length = -1;
+    r->addrs = NULL;
+    r->naddrs = 0;
+    r->addr_start = 0;
+    r->addr_tried = 0;
 
     /*
      * A literal IP host needs no DNS; ngx_parse_addr fast-paths it. Otherwise
@@ -785,11 +810,8 @@ static void
 ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx)
 {
     ngx_autocert_acme_request_t  *r = ctx->data;
-    ngx_int_t                     rc;
-    ngx_uint_t                    i, k, n, start;
-    ngx_str_t                     text;
+    ngx_uint_t                    i, n;
     ngx_autocert_acme_addr_t     *addrs;
-    u_char                        buf[NGX_SOCKADDR_STRLEN];
 
     if (ctx->state) {
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
@@ -819,11 +841,12 @@ ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx)
 
     /*
      * Copy EVERY resolved address out (one pool array, port set) before
-     * releasing the resolver ctx, so a synchronous connect failure on one
-     * address can fall through to the next: on an IPv4-only host a dual-stack
-     * CA's AAAA fails connect() at once (ENETUNREACH -> NGX_DECLINED) while
-     * its A record works. Oversized sockaddrs (a resolver contract violation)
-     * are dropped rather than truncated.
+     * releasing the resolver ctx, so a failed connect on one address can fall
+     * through to the next: on an IPv4-only host a dual-stack CA's AAAA fails
+     * connect() at once (ENETUNREACH -> NGX_DECLINED) while its A record
+     * works, and a dead PoP behind a blackholed route only fails later, from
+     * the connect handler. Oversized sockaddrs (a resolver contract
+     * violation) are dropped rather than truncated.
      */
     if (ctx->naddrs > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_autocert_acme_addr_t)) {
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
@@ -871,18 +894,39 @@ ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx)
     /*
      * Start at a random address (like nginx upstream does) rather than always
      * addrs[0]: a multi-homed ACME CA whose first record points at a dead/stale
-     * PoP would otherwise fail every order on the same address. On a
-     * synchronous connect failure walk the rest once, wrapping. An address
-     * whose connect is merely in progress (NGX_AGAIN) is committed to; its
-     * later failure takes the ordinary finalize/retry path.
+     * PoP would otherwise fail every order on the same address.
      */
-    start = (ngx_uint_t) ngx_random() % n;
+    r->addrs = addrs;
+    r->naddrs = n;
+    r->addr_start = (ngx_uint_t) ngx_random() % n;
+    r->addr_tried = 0;
 
-    for (i = 0; i < n; i++) {
-        k = (start + i) % n;
+    ngx_autocert_acme_connect_next(r);
+}
 
-        rc = ngx_autocert_acme_connect(r, &addrs[k].sockaddr.sockaddr,
-                                       addrs[k].socklen);
+
+/*
+ * Connect to the next untried resolved address, walking the rest once
+ * (wrapping) while connects fail synchronously. Finalizes the request when no
+ * address is left or post-connect setup fails. On return the request may
+ * already have finalized (and its pool been destroyed), so callers must not
+ * touch r afterwards.
+ */
+static void
+ngx_autocert_acme_connect_next(ngx_autocert_acme_request_t *r)
+{
+    ngx_int_t                  rc;
+    ngx_uint_t                 k;
+    ngx_str_t                  text;
+    ngx_autocert_acme_addr_t  *a;
+    u_char                     buf[NGX_SOCKADDR_STRLEN];
+
+    while (r->addr_tried < r->naddrs) {
+        k = (r->addr_start + r->addr_tried) % r->naddrs;
+        a = &r->addrs[k];
+        r->addr_tried++;
+
+        rc = ngx_autocert_acme_connect(r, &a->sockaddr.sockaddr, a->socklen);
 
         if (rc != NGX_DECLINED) {
             /* NGX_OK: the request now belongs to its event handlers and may
@@ -895,23 +939,23 @@ ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx)
             return;
         }
 
-        if (n > 1) {
-            text.len = ngx_sock_ntop(&addrs[k].sockaddr.sockaddr,
-                                     addrs[k].socklen, buf,
+        if (r->naddrs > 1) {
+            text.len = ngx_sock_ntop(&a->sockaddr.sockaddr, a->socklen, buf,
                                      NGX_SOCKADDR_STRLEN, 0);
             text.data = buf;
 
             ngx_log_error(NGX_LOG_ERR, r->log, 0,
                           "autocert: connect to \"%V\" address %V failed%s",
                           &r->host, &text,
-                          i + 1 < n ? ", trying next address" : "");
+                          r->addr_tried < r->naddrs
+                          ? ", trying next address" : "");
         }
     }
 
-    if (n > 1) {
+    if (r->naddrs > 1) {
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
                       "autocert: connect to \"%V\" failed on all %ui "
-                      "addresses", &r->host, n);
+                      "addresses", &r->host, r->naddrs);
 
     } else {
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
@@ -1020,9 +1064,7 @@ ngx_autocert_acme_connect_handler(ngx_event_t *ev)
     ngx_autocert_acme_request_t  *r = c->data;
 
     if (ev->timedout) {
-        ngx_log_error(NGX_LOG_ERR, r->log, 0,
-                      "autocert: connect to \"%V\" timed out", &r->host);
-        ngx_autocert_acme_finalize(r, NGX_ERROR);
+        ngx_autocert_acme_connect_failed(r, 0, 1);
         return;
     }
 
@@ -1041,9 +1083,31 @@ ngx_autocert_acme_connect_handler(ngx_event_t *ev)
             err = ngx_socket_errno;
         }
         if (err) {
-            ngx_log_error(NGX_LOG_ERR, r->log, err,
-                          "autocert: connect to \"%V\" failed", &r->host);
-            ngx_autocert_acme_finalize(r, NGX_ERROR);
+            ngx_autocert_acme_connect_failed(r, err, 0);
+            return;
+        }
+    }
+
+    /*
+     * SO_ERROR is also 0 while the connect is still in progress. That happens
+     * when a stale event reaches this connection: after an async failure the
+     * read side reconnects, and a synchronous failure in between frees and
+     * reuses the same connection slot again, so its instance bit is back to
+     * the failed socket's value and that socket's pending write event passes
+     * the stale check. Start TLS only once the socket has a peer; until then
+     * keep waiting, with the connect timer still armed.
+     */
+    {
+        ngx_sockaddr_t  sa;
+        socklen_t       len = sizeof(ngx_sockaddr_t);
+
+        if (getpeername(c->fd, &sa.sockaddr, &len) == -1) {
+            ngx_err_t  err = ngx_socket_errno;
+
+            if (err == NGX_ENOTCONN) {
+                return;
+            }
+            ngx_autocert_acme_connect_failed(r, err, 0);
             return;
         }
     }
@@ -1060,6 +1124,53 @@ ngx_autocert_acme_connect_handler(ngx_event_t *ev)
     if (ngx_autocert_acme_ssl_init(r) != NGX_OK) {
         ngx_autocert_acme_finalize(r, NGX_ERROR);
     }
+}
+
+
+/*
+ * An in-progress connect failed (err) or timed out. No TLS exists yet. With
+ * one address (or a literal IP) report it and finalize as before. Otherwise
+ * log this address, drop its connection (ngx_close_connection() also removes
+ * its timers and posted events) and connect to the next untried address. The
+ * inflight pointer stays on r throughout: nothing returns to the event loop
+ * between the close and the next connect, and the next connect republishes
+ * it, so a reload cancel always sees the live connection. Callers must not
+ * touch r afterwards.
+ */
+static void
+ngx_autocert_acme_connect_failed(ngx_autocert_acme_request_t *r,
+    ngx_err_t err, ngx_uint_t timedout)
+{
+    ngx_str_t  text;
+    u_char     buf[NGX_SOCKADDR_STRLEN];
+
+    if (r->naddrs <= 1) {
+        if (timedout) {
+            ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                          "autocert: connect to \"%V\" timed out", &r->host);
+        } else {
+            ngx_log_error(NGX_LOG_ERR, r->log, err,
+                          "autocert: connect to \"%V\" failed", &r->host);
+        }
+        ngx_autocert_acme_finalize(r, NGX_ERROR);
+        return;
+    }
+
+    text.len = ngx_sock_ntop(r->peer.sockaddr, r->peer.socklen, buf,
+                             NGX_SOCKADDR_STRLEN, 0);
+    text.data = buf;
+
+    ngx_log_error(NGX_LOG_ERR, r->log, err,
+                  "autocert: connect to \"%V\" address %V %s%s",
+                  &r->host, &text, timedout ? "timed out" : "failed",
+                  r->addr_tried < r->naddrs ? ", trying next address" : "");
+
+    if (r->peer.connection) {
+        ngx_close_connection(r->peer.connection);
+        r->peer.connection = NULL;
+    }
+
+    ngx_autocert_acme_connect_next(r);
 }
 
 
@@ -2026,7 +2137,6 @@ trailers:
                     && eol == p)
                 {
                     /* genuine empty line: end of trailers, end of message */
-                    p = eol + sizeof(CRLF) - 1;
                     break;
                 }
                 /* a trailer field line; skip it and look for the next one */

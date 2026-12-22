@@ -80,6 +80,9 @@ typedef struct {
 struct ngx_autocert_acme_request_s;
 typedef struct ngx_autocert_acme_request_s  ngx_autocert_acme_request_t;
 
+/* One resolved peer address (port set); private to ngx_autocert_acme.c. */
+struct ngx_autocert_acme_addr_s;
+
 /*
  * One captured response header, copied into the request pool (NOT aliased into
  * the recv buffer, which may be reallocated as the body streams in). Valid
@@ -137,6 +140,17 @@ struct ngx_autocert_acme_request_s {
     /* internals */
     ngx_peer_connection_t         peer;
     ngx_resolver_ctx_t           *resolve;
+
+    /* Resolved addresses (pool-owned, DNS path only; NULL/0 for a literal
+     * IP). Each is tried at most once, starting at addr_start and wrapping;
+     * addr_tried counts the attempts made so far. A synchronous connect
+     * failure and an in-progress connect that later fails or times out both
+     * move on to the next untried address. */
+    struct ngx_autocert_acme_addr_s  *addrs;
+    ngx_uint_t                    naddrs;
+    ngx_uint_t                    addr_start;
+    ngx_uint_t                    addr_tried;
+
     ngx_buf_t                    *send;
     ngx_buf_t                    *recv;
     ngx_uint_t                    done;     /* handler already fired */

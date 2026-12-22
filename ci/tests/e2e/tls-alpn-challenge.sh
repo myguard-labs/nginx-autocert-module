@@ -30,6 +30,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 if [ -n "${PREFIX:-}" ]; then
+    ac_prefix_require "$PREFIX"
     mkdir -m 700 "$PREFIX"
 else
     PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/ac-tls-alpn.XXXXXX")
