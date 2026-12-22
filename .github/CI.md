@@ -20,7 +20,7 @@ before you merge.
 | `build-test.yml` | `Build&Test / Guard suite` | config-rejection and lifecycle guard assertions |
 | `build-test.yml` | `Build&Test / Unit tests` | JOSE, JWK, thumbprint, JWS signing, ACME JSON parser happy paths and malformed-input rejection |
 | `build-test.yml` | `Build&Test / Unit tests (ASan+UBSan)` | the same unit suite under AddressSanitizer and UBSan |
-| `build-test.yml` | `Build&Test / e2e suite (Pebble) [nginx]` † | Pebble account/order/issuance/renewal/backoff/rate-limit flows |
+| `build-test.yml` | `Build&Test / e2e suite (Pebble) [nginx]` | Pebble account/order/issuance/renewal/backoff/rate-limit flows |
 | `security-scanners.yml` | `Security scanners / Security scanners`, `Security scanners / gitleaks (full history)` | flawfinder gate plus clang-tidy and Semgrep reports |
 | `fuzzing.yml` | `Fuzzing / Fuzz regression (30s/target)` | 30s/target libFuzzer run of the JSON/HTTP/base64url ACME parsers |
 | `lint.yml` | `Lint / Linters` | ci/linter/ shell, nginx-convention and workflow-syntax checks (excludes the C lens; that's `security-scanners.yml`'s job) |
@@ -28,10 +28,9 @@ before you merge.
 | `ci.yml` | `Experimental PQC fixture` | isolated pinned OpenSSL and nginx build with a local test CA; no MTC interoperability claim |
 | `ci.yml` | `Experimental PQC package fixture` | pinned shared package backend, nginx and local interoperability controls |
 
-† These job names embed a `${{ }}` expression (the resolved nginx/Angie
-version, or the e2e matrix flavor), so the surfaced check name changes with
-the pin. A ruleset cannot match a name that moves, so do not add these three
-as required checks.
+† These two job names contain the resolved nginx or Angie version, so the
+check name changes with the pin. A ruleset cannot match a name that moves, so
+do not add them as required checks.
 
 `build-test.yml`, `codeql.yml` and `security-scanners.yml` also carry their own
 bounded `push:`/`schedule:` triggers for direct master coverage; they
