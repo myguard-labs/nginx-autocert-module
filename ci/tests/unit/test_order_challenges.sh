@@ -42,6 +42,16 @@ done >"$build/order_challenges.inc"
 		slice_function "$src" "$start" "$name"
 	done
 } >"$build/order_poll.inc"
+{
+	grep -E '^#define NGX_AUTOCERT_ALT_WAIT_MAX ' "$src"
+	# download_done holds one on its stack.
+	sed -n '/^struct ngx_autocert_pqc_validation_s {/,/^};/p' "$src"
+	for fn in alt_next download_done; do
+		name="ngx_autocert_order_$fn"
+		start=$(slice_find_start "$src" "$name")
+		slice_function "$src" "$start" "$name"
+	done
+} >"$build/order_lost.inc"
 
 san_flags=()
 if [[ -n ${SANITIZE:-} ]]; then

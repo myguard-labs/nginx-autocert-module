@@ -3123,6 +3123,14 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
          * looping forever. A real 200 carrying "invalid" is NOT transient and
          * stays terminal below.
          */
+        if (transient && order->account->lost) {
+            /* Polling on would only delay the new registration. */
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: order poll for \"%V\": the CA no longer "
+                          "knows the account; giving up", &order->domain);
+            ngx_autocert_order_finish(order, NGX_ERROR);
+            return;
+        }
         if (transient) {
             ngx_log_error(NGX_LOG_WARN, order->log, 0,
                           "autocert: order poll for \"%V\" got no usable "
@@ -4263,9 +4271,9 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
          * poll_order_done sees "valid" and re-drives the download with a fresh
          * nonce. A 200 with an empty/garbage body, or a second failure, stays
          * terminal (the flag also gates against a CA that keeps failing the
-         * download forever).
+         * download forever). A lost account is terminal at once.
          */
-        if (!order->download_retried
+        if (!order->download_retried && !order->account->lost
             && (rc != NGX_OK || (req->status >= 400 && req->status != 404)))
         {
             order->download_retried = 1;
@@ -4989,6 +4997,20 @@ ngx_autocert_order_alt_next(ngx_autocert_order_t *order)
 {
     ngx_msec_int_t  wait, best;
     ngx_uint_t      i, found, valid;
+
+    /* A lost account can fetch no alternate, so none is waited for. */
+    if (order->account->lost) {
+        for (i = 0; i < order->alt_n; i++) {
+            if (order->alt[i].state != NGX_AUTOCERT_ALT_PENDING) {
+                continue;
+            }
+            order->alt[i].state = NGX_AUTOCERT_ALT_ABANDONED;
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: PQ alternate %ui for \"%V\": the CA no "
+                          "longer knows the account; abandoned",
+                          i + 1, &order->domain);
+        }
+    }
 
     /* The CA's hold covers every alternate. One longer than an alternate may
      * ask for itself is not waited out, as they are optional. The hold stays

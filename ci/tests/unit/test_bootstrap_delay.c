@@ -77,8 +77,13 @@ model_add_timer(ngx_event_t *ev, ngx_msec_t delay)
 
 
 #undef ngx_log_error
+#ifdef ngx_src_file
+#define ngx_log_error(level, log, ...)                                      \
+    ngx_log_error_core(level, log, ngx_src_file(), __VA_ARGS__)
+#else
 #define ngx_log_error(level, log, ...)                                      \
     ngx_log_error_core(level, log, __VA_ARGS__)
+#endif
 #undef ngx_log_debug2
 #define ngx_log_debug2(...)
 #undef ngx_add_timer

@@ -1,9 +1,9 @@
 /*
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
- * Run the real authorization and order poll callbacks, JSON reader and pool
- * copies; replace only the actions that would publish, make an ACME request,
- * arm a timer or finish an order.
+ * Run the real authorization, order poll and certificate download callbacks,
+ * JSON reader and pool copies; replace only the actions that would publish,
+ * make an ACME request, arm a timer or finish an order.
  */
 
 #include "ngx_autocert_alpn.h"
@@ -20,7 +20,8 @@
 
 
 enum { PUBLISHED_HTTP = 1, PUBLISHED_ALPN = 2, PUBLISHED_DNS = 4,
-       RESPONDED = 8, FINALIZED = 16, FAILED = 32, PAUSED = 64 };
+       RESPONDED = 8, FINALIZED = 16, FAILED = 32, PAUSED = 64,
+       SETTLED = 128 };
 
 static unsigned  actions, visits, rescans, copy_calls, fail_copy;
 static ngx_log_t test_log = { .log_level = NGX_LOG_INFO };
@@ -57,9 +58,9 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
 static void
 ngx_autocert_order_finish(ngx_autocert_order_t *order, ngx_int_t rc)
 {
-    (void) order;
-    assert(rc == NGX_ERROR);
-    actions |= FAILED;
+    /* The account may be freed with the order: poison it against later reads. */
+    order->account = NULL;
+    actions |= rc == NGX_OK ? SETTLED : FAILED;
 }
 
 
@@ -218,9 +219,11 @@ check_poll(const char *name, ngx_uint_t pqc, ngx_uint_t status,
     static const char            pending[] = "{\"status\":\"pending\"}";
     int                          ok;
     ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
     ngx_autocert_acme_request_t  req = {0};
 
     order.log = &test_log;
+    order.account = &account;
     order.pqc = pqc;
     order.retry_after = earlier_hold ? ngx_time() + earlier_hold : 0;
     ngx_str_set(&order.domain, "a.example.com");
@@ -263,6 +266,177 @@ check_poll_holds(void)
                          1, 0, 7200, NULL, 0, 7200000);
     failed |= check_poll("earlier hold does not end a good reply",
                          0, 200, 0, NULL, 7200, 7200000);
+    return failed;
+}
+
+
+/* Reached only past a successful download, which no case here has. */
+static ngx_int_t
+ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
+    ngx_str_t *url, ngx_autocert_pqc_validation_t *validation)
+{
+    (void) order; (void) chain; (void) url; (void) validation;
+    abort();
+}
+
+
+static ngx_int_t
+ngx_autocert_order_alt_collect(ngx_autocert_order_t *order,
+    ngx_autocert_acme_request_t *req)
+{
+    (void) order; (void) req;
+    abort();
+}
+
+
+static ngx_int_t
+ngx_autocert_order_store(ngx_autocert_order_t *order)
+{
+    (void) order;
+    abort();
+}
+
+
+static void
+ngx_autocert_order_poll_order_timer(ngx_event_t *ev)
+{
+    (void) ev;
+}
+
+
+static ngx_msec_t
+ngx_autocert_order_alt_jitter(ngx_msec_t base)
+{
+    return base;
+}
+
+
+static void
+ngx_autocert_order_alt_timer(ngx_event_t *ev)
+{
+    (void) ev;
+}
+
+
+volatile ngx_msec_t  ngx_current_msec;
+
+#include "order_lost.inc"
+
+
+/* A reply saying the CA lost the account; the account layer has flagged it. */
+static int
+check_lost_poll(const char *name, ngx_uint_t lost, ngx_uint_t status,
+    ngx_msec_t want_timer)
+{
+    int                          ok;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    account.lost = lost;
+    order.order_poll_tries = 1;
+    ngx_str_set(&order.domain, "a.example.com");
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(req.pool != NULL);
+    req.data = &order;
+    req.status = status;
+    retry_after_header.len = 0;
+    actions = 0;
+    timer = 0;
+    logged[0] = '\0';
+
+    ngx_autocert_order_poll_order_done(&req, NGX_OK);
+
+    ok = timer == want_timer
+         && actions == (want_timer ? PAUSED : FAILED)
+         && (strstr(logged, "no longer knows the account") != NULL) == !!lost;
+    printf("%s %s (actions=%u timer=%lu)\n", ok ? "PASS" : "FAIL", name,
+           actions, (unsigned long) timer);
+    return !ok;
+}
+
+
+static int
+check_lost_download(const char *name, ngx_uint_t lost, ngx_msec_t want_timer)
+{
+    int                          ok;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    account.lost = lost;
+    ngx_str_set(&order.domain, "a.example.com");
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(req.pool != NULL);
+    req.data = &order;
+    req.status = 400;
+    retry_after_header.len = 0;
+    actions = 0;
+    timer = 0;
+    logged[0] = '\0';
+
+    ngx_autocert_order_download_done(&req, NGX_OK);
+
+    ok = timer == want_timer
+         && actions == (want_timer ? PAUSED : FAILED);
+    printf("%s %s (actions=%u timer=%lu)\n", ok ? "PASS" : "FAIL", name,
+           actions, (unsigned long) timer);
+    return !ok;
+}
+
+
+/* One alternate is still waiting when another one's reply lost the account. */
+static int
+check_lost_alternates(const char *name, ngx_uint_t lost, ngx_msec_t want_timer)
+{
+    int                     ok;
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    account.lost = lost;
+    ngx_str_set(&order.domain, "a.example.com");
+    order.alt_n = 2;
+    order.alt[0].state = NGX_AUTOCERT_ALT_QUARANTINED;
+    order.alt[1].state = NGX_AUTOCERT_ALT_PENDING;
+    order.alt[1].due = 60000;
+    actions = 0;
+    timer = 0;
+    logged[0] = '\0';
+
+    ngx_autocert_order_alt_next(&order);
+
+    ok = timer == want_timer
+         && actions == (want_timer ? PAUSED : SETTLED)
+         && order.alt[1].state == (want_timer ? NGX_AUTOCERT_ALT_PENDING
+                                              : NGX_AUTOCERT_ALT_ABANDONED);
+    printf("%s %s (actions=%u timer=%lu)\n", ok ? "PASS" : "FAIL", name,
+           actions, (unsigned long) timer);
+    return !ok;
+}
+
+
+static int
+check_lost_account(void)
+{
+    int  failed;
+
+    failed = check_lost_poll("lost account ends the order after one poll",
+                             1, 400, 0);
+    failed |= check_lost_poll("plain 503 polls again", 0, 503,
+                              NGX_AUTOCERT_ORDER_FIN_DELAY);
+    failed |= check_lost_download("lost account ends the download", 1, 0);
+    failed |= check_lost_download("plain 400 download re-polls the order", 0,
+                                  NGX_AUTOCERT_ORDER_FIN_DELAY);
+    failed |= check_lost_alternates("lost account abandons pending alternates",
+                                    1, 0);
+    failed |= check_lost_alternates("pending alternate is waited for", 0,
+                                    60000);
     return failed;
 }
 
@@ -508,5 +682,6 @@ main(void)
     failed |= check("invalid response", "{", 0, 0, FAILED, 0, NULL);
     failed |= check("valid authorization", "{\"status\":\"valid\",\"challenges\":[]}",
                     0, 0, FINALIZED, 0, NULL);
-    return failed | check_offers() | check_poll_holds();
+    return failed | check_offers() | check_poll_holds()
+           | check_lost_account();
 }
