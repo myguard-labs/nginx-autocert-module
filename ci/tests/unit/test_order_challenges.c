@@ -1,8 +1,9 @@
 /*
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
- * Run the real authorization callback, JSON reader and pool copies; replace
- * only the actions that would publish, make an ACME request or finish an order.
+ * Run the real authorization and order poll callbacks, JSON reader and pool
+ * copies; replace only the actions that would publish, make an ACME request,
+ * arm a timer or finish an order.
  */
 
 #include "ngx_autocert_alpn.h"
@@ -14,11 +15,12 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 
 enum { PUBLISHED_HTTP = 1, PUBLISHED_ALPN = 2, PUBLISHED_DNS = 4,
-       RESPONDED = 8, FINALIZED = 16, FAILED = 32 };
+       RESPONDED = 8, FINALIZED = 16, FAILED = 32, PAUSED = 64 };
 
 static unsigned  actions, visits, rescans, copy_calls, fail_copy;
 static ngx_log_t test_log = { .log_level = NGX_LOG_INFO };
@@ -49,14 +51,6 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
     va_end(args);
     *p++ = '\n';
     *p = '\0';
-}
-
-
-static void
-ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
-    ngx_autocert_acme_request_t *req)
-{
-    (void) order; (void) req;
 }
 
 
@@ -157,6 +151,122 @@ order_alloc(ngx_pool_t *pool, size_t size)
 }
 
 
+static ngx_time_t      test_time = { .sec = 1000000 };
+volatile ngx_time_t   *ngx_cached_time = &test_time;
+static ngx_msec_t      timer;              /* 0: none armed */
+static ngx_str_t       retry_after_header;
+
+
+ngx_str_t *
+ngx_autocert_acme_header(ngx_autocert_acme_request_t *req, const char *name)
+{
+    (void) req; (void) name;
+    return retry_after_header.len ? &retry_after_header : NULL;
+}
+
+
+static void
+ngx_autocert_order_pause(ngx_autocert_order_t *order)
+{
+    (void) order;
+    actions |= PAUSED;
+}
+
+
+static ngx_int_t
+ngx_autocert_order_download(ngx_autocert_order_t *order)
+{
+    (void) order;
+    return NGX_ERROR;
+}
+
+
+/* Reached only by a PQ order's 200 reply, which no case here sends. */
+static ngx_int_t
+ngx_autocert_order_unique_string(ngx_autocert_json_value_t *object,
+    const ngx_str_t *key, ngx_str_t *value)
+{
+    (void) object; (void) key; (void) value;
+    abort();
+}
+
+
+static ngx_uint_t
+ngx_autocert_order_pqc_profile_matches(ngx_autocert_json_value_t *object,
+    const ngx_str_t *profile)
+{
+    (void) object; (void) profile;
+    abort();
+}
+
+
+static ngx_int_t ngx_autocert_order_dup(ngx_autocert_order_t *order,
+    ngx_str_t *dst, ngx_str_t *src);
+
+
+#undef ngx_add_timer
+#define ngx_add_timer(ev, ms)  (timer = (ms))
+#include "order_poll.inc"
+
+
+/* The order poll's answer to a CA hold, as the account layer reports it. */
+static int
+check_poll(const char *name, ngx_uint_t pqc, ngx_uint_t status,
+    ngx_int_t nonce_hold, const char *header, time_t earlier_hold,
+    ngx_msec_t want_timer)
+{
+    static const char            pending[] = "{\"status\":\"pending\"}";
+    int                          ok;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.pqc = pqc;
+    order.retry_after = earlier_hold ? ngx_time() + earlier_hold : 0;
+    ngx_str_set(&order.domain, "a.example.com");
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(req.pool != NULL);
+    req.data = &order;
+    req.status = status;
+    req.nonce_retry_after = nonce_hold;
+    req.body_out.data = (u_char *) pending;
+    req.body_out.len = status == 200 ? sizeof(pending) - 1 : 0;
+    retry_after_header.data = (u_char *) header;
+    retry_after_header.len = header ? strlen(header) : 0;
+    actions = 0;
+    timer = 0;
+    logged[0] = '\0';
+
+    ngx_autocert_order_poll_order_done(&req, status ? NGX_OK : NGX_ERROR);
+
+    ok = timer == want_timer
+         && actions == (want_timer ? PAUSED : FAILED)
+         && (strstr(logged, "long order poll hold") != NULL) == !want_timer;
+    printf("%s %s (actions=%u timer=%lu)\n", ok ? "PASS" : "FAIL", name,
+           actions, (unsigned long) timer);
+    return !ok;
+}
+
+
+static int
+check_poll_holds(void)
+{
+    int  failed;
+
+    failed = check_poll("long nonce hold ends a classical order",
+                        0, 0, 7200, NULL, 0, 0);
+    failed |= check_poll("short nonce hold polls again",
+                         0, 0, 5, NULL, 0, 5000);
+    failed |= check_poll("long 503 hold ends a classical order",
+                         0, 503, 0, "7200", 0, 0);
+    failed |= check_poll("long nonce hold keeps a PQ order polling",
+                         1, 0, 7200, NULL, 0, 7200000);
+    failed |= check_poll("earlier hold does not end a good reply",
+                         0, 200, 0, NULL, 7200, 7200000);
+    return failed;
+}
+
+
 /* Included before the probes, so the counts cover the selection loop only. */
 #include "order_offers.inc"
 
@@ -213,7 +323,8 @@ check(const char *name, const char *json, ngx_uint_t kind, unsigned fail_at,
     order.pool = ngx_create_pool(4096, &test_log);
     order.challenge = kind;
     order.http01_fallback = fallback_in;
-    ngx_str_set(&order.directory_url, "https://ca.example/dir");
+    /* The query can hold a secret: no log line may show it. */
+    ngx_str_set(&order.directory_url, "https://ca.example/dir?token=s3cr3t");
     ngx_str_set(&order.domain, "a.example.com");
     req.pool = ngx_create_pool(4096, &test_log);
     assert(order.pool != NULL && req.pool != NULL);
@@ -397,5 +508,5 @@ main(void)
     failed |= check("invalid response", "{", 0, 0, FAILED, 0, NULL);
     failed |= check("valid authorization", "{\"status\":\"valid\",\"challenges\":[]}",
                     0, 0, FINALIZED, 0, NULL);
-    return failed | check_offers();
+    return failed | check_offers() | check_poll_holds();
 }

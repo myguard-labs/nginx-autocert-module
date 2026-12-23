@@ -64,6 +64,7 @@ PORT_BASES=(
     18396 18397
     14090 15590
     14092 15592 18092
+    14093 14094 18093
 )
 
 set_port() {
@@ -149,6 +150,8 @@ SCRIPTS=(
   mock-dns-fake-peer.sh:sudo
   mock-freshness-wrong-domain.sh:sudo
   mock-origin-pin.sh:sudo
+  mock-account-backoff.sh
+  mock-account-lost.sh
   store-certbot.sh:sudo
   store-symlink-swap.sh:sudo
   metrics-endpoint.sh

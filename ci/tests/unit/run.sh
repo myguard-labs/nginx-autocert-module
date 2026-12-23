@@ -56,10 +56,12 @@ run_acme_ssl_cleanup() (
 	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
 	src="$WORKSPACE/src/ngx_autocert_acme.c"
 	for fn in ngx_autocert_acme_track ngx_autocert_acme_untrack \
+		ngx_autocert_acme_total_handler ngx_autocert_acme_ssl_msg \
 		ngx_autocert_acme_cancel_inflight \
 		ngx_autocert_acme_connect_next ngx_autocert_acme_connect \
 		ngx_autocert_acme_connect_handler ngx_autocert_acme_connect_failed \
-		ngx_autocert_acme_ssl_init ngx_autocert_acme_finalize; do
+		ngx_autocert_acme_ssl_init ngx_autocert_acme_finalize \
+		ngx_autocert_acme_request ngx_autocert_acme_resolve_handler; do
 		if ! start="$(slice_find_start "$src" "$fn")" ||
 			! slice_function "$src" "$start" "$fn"; then
 			echo "Could not slice $fn from $src" >&2
@@ -343,6 +345,14 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_pq_hooks.sh"
 
+# When a CA is asked for an account again: doubling, Retry-After, outages.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_bootstrap_delay.sh"
+
+# Stop or break the save of an account key at every step, then start again.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_account_key.sh"
+
 # Compare the publisher's diagnostic with the add-hook owner without spawning it.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_dns_notice.sh"
@@ -572,17 +582,19 @@ bash ci/tests/unit/extract_acme_logsafe.sh
 	"$NGX/objs/src/os/unix/ngx_alloc.o" $SANITIZE_LIBS
 "$BUILD_DIR/test_acme_logsafe"
 
-# Slice the URL comparison helpers from the shipped acme and account sources.
-# A 409 keyChange reply discards the pending account key only when its
+# Slice the URL comparison helpers from the shipped acme, account and order
+# sources. A 409 keyChange reply discards the pending account key only when its
 # Location is shown to name another account; a failed comparison or a URL
-# outside the RFC 3986 grammar stays unknown. The test wraps ngx_pnalloc to
-# fail one allocation. Same stub-link idiom as test_acme_logsafe.c.
+# outside the RFC 3986 grammar stays unknown. An alternate certificate link
+# outside that grammar takes no slot. The test wraps ngx_pnalloc to fail one
+# allocation. Same stub-link idiom as test_acme_logsafe.c.
 bash ci/tests/unit/extract_acme_urlcmp.sh
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -Ici/tests/unit $CORE_INC \
 	-o "$BUILD_DIR/test_acme_urlcmp" \
 	"$WORKSPACE/ci/tests/unit/test_acme_urlcmp.c" \
 	"$NGX/objs/src/core/ngx_string.o" \
+	"$NGX/objs/src/core/ngx_inet.o" \
 	"$NGX/objs/src/core/ngx_palloc.o" \
 	"$NGX/objs/src/os/unix/ngx_alloc.o" $SANITIZE_LIBS
 "$BUILD_DIR/test_acme_urlcmp"
@@ -605,13 +617,16 @@ bash "$WORKSPACE/ci/tests/unit/extract_slotfresh.sh"
 
 # Retry-After HTTP-date shape (PQ alternates): ngx_parse_http_time ignores the
 # zone and trailing text, so the order checks the exact RFC 9110 forms first.
-# Slices the two pure checks from the shipped ngx_autocert_order.c.
+# Slices the two pure checks and the delay taken from a Retry-After value from
+# the shipped ngx_autocert_order.c.
 bash "$WORKSPACE/ci/tests/unit/extract_http_date.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -Ici/tests/unit \
 	$CORE_INC \
 	-o "$BUILD_DIR/test_http_date" \
-	"$WORKSPACE/ci/tests/unit/test_http_date.c" $SANITIZE_LIBS
+	"$WORKSPACE/ci/tests/unit/test_http_date.c" \
+	"$NGX/objs/src/core/ngx_string.o" "$NGX/objs/src/core/ngx_parse_time.o" \
+	$SANITIZE_LIBS
 "$BUILD_DIR/test_http_date"
 
 # Actual cert callback + runtime TTL/GC churn, allocation faults and SSL refs.

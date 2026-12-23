@@ -27,6 +27,11 @@ Exercises the ACME HTTP-response parser over arbitrary byte sequences:
   code), header scan, `Content-Length` / `Transfer-Encoding: chunked` framing
 - `ngx_autocert_acme_dechunk()` — chunked-body decode (size arithmetic,
   overflow guard, CRLF framing), reached via `parse_response`
+- `ngx_autocert_acme_ipv6_addr()` and `ngx_autocert_acme_read_url()` — the
+  IPv6 literal check, compared with `inet_pton()`. An accepted literal must be
+  valid and name the same address. Two valid forms are unsupported, because
+  nginx's `ngx_inet6_addr()` refuses them: seven groups followed by `::`, and
+  a `255.255.255.255` tail. Refusing any other valid literal is a failure.
 
 The harness builds a minimal `ngx_autocert_acme_request_t` in the shim and
 feeds the whole input as the receive buffer in one shot — the way the read
@@ -70,8 +75,9 @@ the ACME integration tests.
 None of the three targets contains a copy of its parser. `extract_parser.sh`
 slices the JSON parser (types from `ngx_autocert_json.h` + bodies from
 `ngx_autocert_json.c`) into `generated_json.inc`, compiled against `ngx_shim.h`.
-`extract_http.sh` slices the six self-contained HTTP parser functions
-(`url_part_safe`, `parse_url`, `memmem`, `header`, `parse_response`, `dechunk`)
+`extract_http.sh` slices the self-contained HTTP parser functions
+(`url_part_safe`, `ipv6_addr`, `parse_url`, `read_url`, `memmem`, `header`,
+`parse_response`, `chunk_size`, `dechunk`)
 out of `ngx_autocert_acme.c` into `generated_http.inc`, compiled against
 `ngx_http_shim.h`. (The rest of `ngx_autocert_acme.c` is the event-driven TLS
 client — DNS / connect / handshake — which the parser functions never touch, so
@@ -87,7 +93,7 @@ code.
 parser reads (pool, url/host/port/uri, recv `ngx_buf_t`, headers array, the
 `headers_done` / `chunked` / `content_length` / `body_offset` framing fields)
 plus the `ngx_string` / `ngx_array` / `ngx_atoi` / `ngx_atoof` helpers, with
-identical semantics. The same shim + slice also back the standalone unit test
+identical semantics, and copies of nginx's two address parsers. The same shim + slice also back the standalone unit test
 `ci/tests/unit/test_http.c`.
 
 `ngx_shim.h` supplies the minimal nginx surface the JSON parser touches:
@@ -206,6 +212,7 @@ responses:
 | `bad_code` | non-numeric status code (reject path) |
 | `big_chunk` | oversized chunk-size line (framing arithmetic) |
 | `junk` | no CRLF at all (header-incomplete path) |
+| `ipv6_*` | IPv6 literals: full, `::`, IPv4 tail and the unsupported forms |
 
 `corpus_b64/` seeds the base64url target with JOSE/JWS-shaped tokens and the
 alphabet-boundary cases the strict decoder must reject:

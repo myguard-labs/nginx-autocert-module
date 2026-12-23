@@ -1,5 +1,10 @@
 Changes unreleased
 
+    *) Bugfix: an ACME renewalInfo suggestedWindow time was range checked
+       before its UTC offset was applied, and its fraction of a second was
+       ignored, so a window inside one second was discarded and one ending
+       a fraction after the certificate expires was accepted.
+
     *) Feature: autocert_ca accepts the names letsencrypt, google and
        magnolia besides a URL. autocert_staging accepts google, and
        "autocert_staging on" selects the staging directory of the named CA.
@@ -9,6 +14,85 @@ Changes unreleased
 
     *) Change: an autocert_ca value that is neither a URL nor a CA name now
        fails the configuration test.
+
+    *) Bugfix: a crash while the first ACME account key was being written
+       could leave a partial account.key, and every later start failed. The
+       key is now written to account.key.next.tmp and gets its final name
+       only when it is complete.
+
+    *) Bugfix: a failed ACME account registration was retried every 30
+       seconds, whatever the CA answered. The delay now doubles from 30
+       seconds up to one hour, separately for each CA, and a Retry-After in
+       the error response (at most 24 hours) can make it longer. While the
+       CA sends no HTTP answer at all, the delay stays at 60 seconds or less.
+
+    *) Bugfix: when a CA no longer knew the ACME account, every order failed
+       until the worker was restarted. The module now registers again with
+       the same account key, after the same delays as above, and goes on
+       issuing without a reload.
+
+    *) Bugfix: an order now honours the Retry-After of a 503 answer as it
+       does for 429, and that of a 429 or 503 answer to a request for a new
+       nonce. A Retry-After number too large to parse holds the name
+       for 24 hours instead of 60 seconds, and a malformed date is no longer
+       honoured as a wait. Optional PQ alternate certificates are given up
+       instead when the CA's hold is longer than one hour.
+
+    *) Bugfix: after a failed request for a new nonce, the next request to
+       the CA was sent with the nonce it had already refused. A new one is
+       now requested first.
+
+    *) Bugfix: the account key recovery after a restart gave up when a
+       badNonce error had no usable nonce. It now requests one and retries
+       once.
+
+    *) Change: when a directory, newNonce or renewalInfo request fails, the
+       HTTP status sent by the CA is now logged, as is a chunked reply that
+       cannot be decoded.
+
+    *) Security: a query or fragment in a CA URL can hold a token. It is now
+       left out of the errors, warnings and notices that name the URL,
+       including those for the URL set with "autocert_ca".
+
+    *) Bugfix: an interim reply from the CA, such as 103, was taken for the
+       final one, so the request failed. Interim replies are now skipped, up
+       to 16 KB of them. 101 is refused.
+
+    *) Bugfix: a CA reply without a length was accepted when the connection
+       was cut, so a certificate chain could be stored incomplete. Such a
+       reply now needs a proper TLS close; one with a length or chunked
+       coding does not.
+
+    *) Bugfix: a worker process could crash when the CA sent something, such
+       as a TLS 1.3 session ticket, while a long request to it was still
+       being sent.
+
+    *) Change: one request to the CA, from the name lookup to the end of the
+       reply, may take at most 150 seconds.
+
+    *) Bugfix: a certificate download asked the CA for "application/json".
+       It now sends "Accept: application/pem-certificate-chain", as RFC
+       8555 s7.4.2 describes.
+
+    *) Bugfix: a CA reply with a space or tab after the value of
+       Content-Length or "Transfer-Encoding: chunked" was refused.
+
+    *) Bugfix: after a badNonce error, the retry now uses the nonce sent with
+       the error (RFC 8555 s6.5) instead of always requesting another one.
+       A new nonce is requested only if the error has none that is usable.
+       The request is still retried at most once.
+
+    *) Bugfix: an ACME URL with an empty port, such as "https://host:/path",
+       was refused. It now means port 443.
+
+    *) Bugfix: two spellings of one IPv6 address in ACME URLs were taken for
+       different hosts, so valid CA URLs could be refused. IPv6 literals are
+       now compared by address. An ACME URL with anything else in brackets,
+       such as a name or a zone id, is refused.
+
+    *) Bugfix: an alternate certificate link with a character that a URI
+       cannot hold could take one of the two alternate slots and push out a
+       valid link. Such a link is now ignored.
 
     *) Bugfix: a stored certificate rewritten within one second, with the
        same size and inode, could be missed and the old one served until the
@@ -191,8 +275,8 @@ Changes unreleased
        change whose single type member is a non-empty string keeps the
        classical account, except 408, 409 and badNonce problems.
        So does a 409 whose problem type is neither badNonce nor ambiguous
-       (a duplicate or non-string type member) and whose Location is one
-       safe, same-origin URL of another account, when both it and the
+       (an empty, duplicate or non-string type member) and whose Location is
+       one safe, same-origin URL of another account, when both it and the
        account URL are well-formed (only URI characters, valid percent
        escapes, no dot segment or fragment). Such a 409 whose Location is
        exactly the account URL promotes the replacement key, as a 200

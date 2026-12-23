@@ -292,7 +292,7 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | Directive | Context | Default | Description |
 |---|---|---|---|
 | `autocert on\|off` | http, server | `off` | Master switch. Set in `http{}` or `server{}`, it lets a `listen ... ssl` vhost without `ssl_certificate` load. |
-| `autocert_contact <email>` | http, server | (none) | ACME account contact email — a **bare** address, no `mailto:` prefix (the module adds one). One `@`, non-empty both sides. Picked per CA group — the first non-empty contact from a vhost in that group. (Was the optional 2nd arg of `autocert on`.) |
+| `autocert_contact <email>` | http, server | (none) | ACME account contact email — a **bare** address, no `mailto:` prefix (the module adds one). One `@`, non-empty both sides. Picked per CA group — the first non-empty contact from a vhost in that group. Sent only when the account is created: a later change does not update an existing account (RFC 8555 s7.3.1). Update it at the CA with another ACME client that uses the same `account.key`, or start a new account: stop nginx, move that CA's `account.key` out of its directory and start again. A CA that requires EAB may want new EAB credentials for that. None of this applies while `account.key.next` exists: then follow the pending-rollover steps under `autocert_pqc_account_rollover` below instead. (Was the optional 2nd arg of `autocert on`.) |
 | `autocert_wildcard *.rest [*.rest …]` | http, server | (none) | Declare wildcard SAN(s) for this scope **without** putting `*.` in `server_name` (which would also make the vhost a subdomain catch-all). In `http{}` it applies to every enabled vhost; a `server{}` occurrence adds to that vhost. **dns-01 only.** A concrete `server_name` the wildcard covers (one leading label, e.g. `a.example.com` under `*.example.com`) is served from the wildcard cert, not issued separately. Repeatable; sole-leading-label form only. |
 | `autocert_ca <url\|name>` | http, server | `letsencrypt` | ACME directory URL, or one of the [CA names](#ca-names) `letsencrypt`, `google`, `magnolia`. Each distinct directory is its own CA group. A URL keeps the single-origin pin and cannot be combined with `autocert_staging` other than `off`. |
 | `autocert_staging off\|on\|letsencrypt\|google\|magnolia` | http, server | `off` | Use a test directory. `on` means the CA named in `autocert_ca`, or Let's Encrypt without one. A name selects that CA's staging directory and must match a name in `autocert_ca`. |
@@ -400,15 +400,16 @@ order fetches at most two of them after the standalone certificate passes.
 An alternate must be an `https` URL on the CA directory's host and port; an
 absolute path such as `</cert/1/alt>` resolves against the certificate URL.
 A link with an `anchor` parameter describes another resource and is
-skipped. A target with a fragment, a `.` or `..` path segment or an invalid
-percent escape is ignored.
+skipped. A target with a fragment, a `.` or `..` path segment, an invalid
+percent escape or a character that a URI cannot hold is ignored.
 Another spelling of the certificate URL or of an earlier alternate, such as an
 escaped unreserved character, takes no slot.
 Each alternate has its own poll budget of six requests. A `202` waits for its
 `Retry-After`, or five seconds without one, plus up to 10% jitter. An invalid
 `Retry-After`, a `4xx` answer including `429` or a certificate that fails the
 same checks quarantines that alternate. A wait longer than an hour, or a spent
-budget, abandons it. The module publishes the validated standalone certificate
+budget, abandons it. A CA hold longer than an hour (`Retry-After` on a `429`
+or `503`) abandons every alternate still pending. The module publishes the validated standalone certificate
 to a private snapshot before polling any alternate. A publication failure stops
 that order's alternate polls. If memory runs out while
 the links are read, the order skips alternates and keeps the standalone
@@ -468,7 +469,7 @@ or rule out another pending key, orders for that CA wait instead. The next
 nginx start or reload tries again.
 A rejection is definitive when it is a 4xx response whose problem document
 has one non-empty string `type`, or a 409 whose problem type is neither
-badNonce nor ambiguous (a duplicate or non-string `type` member) and whose
+badNonce nor ambiguous (an empty, duplicate or non-string `type` member) and whose
 `Location` is one safe, same-origin URL of another account, when both it and
 the account URL are well-formed: only URI characters, valid percent escapes,
 no dot segment and no fragment. 408, other 409 responses, badNonce or
@@ -988,7 +989,16 @@ flush and atomic NTFS file replacement.
 lowercase hex digits. The Magnolia preset adds the prefix `magnolia-` to its
 directory name. The account key is rejected on load unless it is a regular
 file owned by the worker's effective user, with no group or other permission
-bits. With a Magnolia preset group active, a legacy flat `<path>/account.key`
+bits.
+
+A new key is first written to `account.key.next.tmp` in the same directory and
+gets its final name only when it is complete, so a crash cannot leave a partial
+`account.key`. The next start removes a leftover stage file that the worker's
+user owns. Any other object under that name (a symlink, a directory, another
+user's file) is left alone and blocks the creation of a new key until you remove
+it.
+
+With a Magnolia preset group active, a legacy flat `<path>/account.key`
 stays in place and each group uses its scoped key. In configurations without
 the preset, the first CA group can still migrate that flat key at startup.
 Before enabling a Magnolia group on an existing store with a legacy flat key,
@@ -1069,7 +1079,19 @@ If a previous run created the store as root, fix it once with
    due. The default window is `7d`, or one third of the certificate's
    own lifetime when that is less. The timer schedules sweeps between 60
    seconds and 12 hours apart. On failure it backs off exponentially
-   from 60 seconds up to one hour and honours a CA's `429 Retry-After`.
+   from 60 seconds up to one hour. It honours a CA's `Retry-After` on
+   `429` and `503`, up to 24 hours; a `429` without a usable one holds
+   the name for 60 seconds.
+
+   A failed account registration is retried per CA after 30 seconds,
+   then twice as long each time, up to one hour. A `Retry-After` in the
+   CA's error response can lengthen the delay, up to 24 hours. While the
+   CA sends no HTTP answer at all (an outage), the delay is capped at 60
+   seconds. An issued certificate resets it.
+
+   If the CA answers that it does not know the account any more
+   (`accountDoesNotExist`), the module registers again with the same
+   account key, after the same delays. No reload is needed.
 4. **Test against staging.** Let's Encrypt production is the default.
    Use `autocert_staging on;` to exercise issuance against staging.
    This uses a separate ACME account and keeps test orders outside

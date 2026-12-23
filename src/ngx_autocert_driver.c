@@ -90,6 +90,12 @@
                                            * bootstrap failure (client build /
                                            * OOM / register start) so the driver
                                            * doesn't sit idle until reload */
+/* A CA that keeps failing its bootstrap is tried again after KICK_RETRY, then
+ * twice as long each time up to a maximum. Its own Retry-After can ask for
+ * more. The maximum is short while the CA sends no HTTP answer at all: that
+ * is an outage, and the retry costs the CA little. */
+#define NGX_AUTOCERT_KICK_RETRY_MAX  (60 * 60 * 1000) /* 1h, ms */
+#define NGX_AUTOCERT_KICK_RETRY_DOWN (60 * 1000)      /* 1m, ms */
 #define NGX_AUTOCERT_HTTP_TIMEOUT 30000   /* ms; per-request transport timeout \
                                            */
 
@@ -157,6 +163,7 @@ typedef struct {
  */
 typedef struct {
     ngx_autocert_ca_entry_t *entry; /* &ca_list[i]: ca_conf,names,hash,key */
+    ngx_str_t                    ca_log;        /* its CA URL, for logs */
     ngx_autocert_acme_client_t   client;       /* per-CA outbound client */
     ngx_uint_t                   client_ready;
     ngx_autocert_account_t      *account;      /* per-CA registered account */
@@ -166,6 +173,9 @@ typedef struct {
     ngx_uint_t                   account_pqc;   /* actual live signing key */
     ngx_uint_t                   rollover_attempted;
     ngx_uint_t                   migrate_flat_key;
+    ngx_msec_t                   bootstrap_at;    /* no attempt before this */
+    ngx_uint_t                   bootstrap_fails; /* until an order works */
+    ngx_uint_t                   bootstrap_told;  /* retry logged */
     /* Dual-cert: one backoff slot per (name, keytype). Flat array sized
      * names*backoff_nkt; slot index = name_i*backoff_nkt + kt_i. */
     ngx_autocert_backoff_t      *backoff;
@@ -197,6 +207,8 @@ static void ngx_autocert_relock_handler(ngx_event_t *ev);
 static void ngx_autocert_account_done(ngx_autocert_account_t *acct,
     ngx_int_t rc);
 static void ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx);
+static ngx_uint_t ngx_autocert_bootstrap_inflight(void);
+static void ngx_autocert_sched_ca_live(void);
 static void ngx_autocert_start_order(ngx_cycle_t *cycle);
 static void ngx_autocert_order_issued(ngx_autocert_order_t *order,
     ngx_int_t rc);
@@ -228,11 +240,16 @@ static ngx_autocert_order_t        *ngx_autocert_order;
 static ngx_pool_t                  *ngx_autocert_order_pool;
 static ngx_autocert_order_t        *ngx_autocert_pqc_paused;
 static ngx_pool_t                  *ngx_autocert_pqc_paused_pool;
+/* The account of a PQ order that was paused while the CA lost the account. The
+ * CA state no longer has it; it lives until that order ends. */
+static ngx_autocert_account_t      *ngx_autocert_pqc_account;
+static ngx_pool_t                  *ngx_autocert_pqc_account_pool;
 /*
- * PQC-11c: a renewalInfo GET shares the single ACME transport slot with the
- * order: while this pool is set no order starts, and its completion pumps
- * the scheduler again. ari_starting marks a completion that ran inline in
- * ngx_autocert_acme_request(), which the launcher handles itself.
+ * PQC-11c: a renewalInfo GET shares the scheduler cursors with the order:
+ * while this pool is set no order starts, and its completion pumps the
+ * scheduler again. An account bootstrap uses no cursor and another CA's
+ * client, so it may run beside either. ari_starting marks a completion that
+ * ran inline in ngx_autocert_acme_request(), which the launcher handles itself.
  */
 static ngx_pool_t                  *ngx_autocert_ari_pool;
 static ngx_uint_t                   ngx_autocert_ari_starting;
@@ -654,6 +671,9 @@ ngx_autocert_kick_handler(ngx_event_t *ev)
         migrate_flat_key = 1;
         for (i = 0; i < n; i++) {
             ngx_autocert_ca_states[i].entry = &entries[i];
+            ngx_autocert_ca_states[i].ca_log =
+                ngx_autocert_acme_log_url(cycle->pool, &entries[i].ca_conf.ca);
+            ngx_autocert_ca_states[i].bootstrap_at = ngx_current_msec;
             if (entries[i].ca_conf.staging == NGX_AUTOCERT_STAGING_MAGNOLIA) {
                 migrate_flat_key = 0;
             }
@@ -669,19 +689,13 @@ ngx_autocert_kick_handler(ngx_event_t *ev)
     /* Kick the SEQUENTIAL account bootstrap from the first CA (idempotent: if
      * CA[0] is already live/in-flight, bootstrap_ca short-circuits). The chain
      * (account_done -> next CA -> ... -> arm scheduler) takes it from here. */
-    if (ngx_autocert_ari_pool != NULL) {
-        /* A renewalInfo GET holds the single ACME transport slot; a
-         * bootstrap request now would run beside it. */
-        ngx_add_timer(ev, NGX_AUTOCERT_KICK_RETRY);
-        return;
-    }
-
     ngx_autocert_bootstrap_ca(cycle, 0);
 }
 
 /*
  * M5: bootstrap (build client + register account) for one CA engine, then
- * chain. Skips a CA that is already live or already has an in-flight bootstrap.
+ * chain. Skips a CA that is already live, already has an in-flight bootstrap
+ * or is waiting out its own retry delay.
  * On a transient failure to START this CA's bootstrap, SKIPS to the next CA (a
  * single bad CA must not wedge the others); the scheduler is armed once the
  * chain reaches the end with at least one live account, else the kick is
@@ -694,7 +708,8 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
     ngx_autocert_ca_state_t  *state;
     ngx_autocert_account_t   *acct;
     ngx_pool_t               *pool;
-    ngx_uint_t                i, any_live, any_retry;
+    ngx_uint_t                i, any_live, any_retry, any_new;
+    ngx_msec_int_t            wait, left;
 
     if (ngx_quit || ngx_terminate || ngx_exiting) {
         return;
@@ -713,6 +728,16 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
             continue;
         }
 
+        if ((ngx_msec_int_t) (state->bootstrap_at - ngx_current_msec) > 0) {
+            ca_idx++;
+            continue;
+        }
+
+        /* An attempt that fails before it reaches the CA is repeated at this
+         * fixed pace; account_done() sets the delay once the CA was asked. */
+        state->bootstrap_at = ngx_current_msec + NGX_AUTOCERT_KICK_RETRY;
+        state->bootstrap_told = 0;
+
         /* Build this CA's outbound client lazily. */
         if (!state->client_ready) {
             if (ngx_autocert_acme_client_create(&state->client, cycle,
@@ -722,7 +747,7 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
             {
                 ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                               "autocert: failed to build ACME client for %V; "
-                              "skipping this CA", &state->entry->ca_conf.ca);
+                              "skipping this CA", &state->ca_log);
                 ca_idx++;
                 continue;
             }
@@ -749,7 +774,7 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
             {
                 ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                               "autocert: cannot pin ACME origin for %V; "
-                              "skipping this CA", &state->entry->ca_conf.ca);
+                              "skipping this CA", &state->ca_log);
                 ngx_autocert_acme_client_destroy(&state->client);
                 ca_idx++;
                 continue;
@@ -804,14 +829,14 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
 
         ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
                       "autocert: registering ACME account via %V",
-                      &state->entry->ca_conf.ca);
+                      &state->ca_log);
 
         if (ngx_autocert_account_register(acct) != NGX_OK) {
             ngx_log_error(
                 NGX_LOG_ERR, cycle->log, 0,
                 "autocert: could not start ACME account registration "
                 "for %V; skipping this CA",
-                &state->entry->ca_conf.ca );
+                &state->ca_log);
             ngx_destroy_pool(pool);
             state->account = NULL;
             state->account_pool = NULL;
@@ -827,16 +852,27 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
     /*
      * Chain reached the end. Arm the renewal scheduler if at least one account
      * came up. Independently, re-arm the kick timer for any failed CA still
-     * eligible to retry, even if another CA is live. The kick revisits all CAs
-     * because client creation, allocation or registration can fail for any CA.
+     * eligible to retry, even if another CA is live. The timer is set for the
+     * CA that is due first, so one CA's long delay does not hold up another.
      */
     any_live = 0;
     any_retry = 0;
+    any_new = 0;
+    wait = 0;
     for (i = 0; i < ngx_autocert_ca_states_n; i++) {
         if (ngx_autocert_ca_states[i].account_live) {
             any_live = 1;
         } else if (!ngx_autocert_ca_states[i].account_declined) {
+            left = (ngx_msec_int_t) (ngx_autocert_ca_states[i].bootstrap_at
+                                     - ngx_current_msec);
+            if (!any_retry || left < wait) {
+                wait = left;
+            }
             any_retry = 1;
+            if (!ngx_autocert_ca_states[i].bootstrap_told) {
+                ngx_autocert_ca_states[i].bootstrap_told = 1;
+                any_new = 1;
+            }
         }
     }
 
@@ -848,11 +884,14 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
         && ngx_autocert_kick_timer.handler != NULL
         && !ngx_autocert_kick_timer.timer_set)
     {
-        ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
-                      "autocert: %s; retrying bootstrap for the dead CA(s)",
-                      any_live ? "some ACME accounts did not come up"
-                               : "no ACME account came up");
-        ngx_add_timer(&ngx_autocert_kick_timer, NGX_AUTOCERT_KICK_RETRY);
+        if (any_new) {
+            ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                          "autocert: %s; retrying bootstrap for the dead CA(s)",
+                          any_live ? "some ACME accounts did not come up"
+                                   : "no ACME account came up");
+        }
+        ngx_add_timer(&ngx_autocert_kick_timer,
+                      (ngx_msec_t) ngx_max(wait, NGX_AUTOCERT_KICK));
     }
 
 #if (NGX_AUTOCERT_TEST)
@@ -866,11 +905,44 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
 }
 
 /*
+ * How long to leave a CA alone after a failed bootstrap. *fails counts the
+ * failures in a row before this one and is updated: failures without an HTTP
+ * answer do not add up, so the first error after a long outage is not met with
+ * the longest delay. hint is the CA's own Retry-After in seconds, already
+ * capped at a day; it can lengthen the delay, never shorten it.
+ */
+static ngx_msec_t
+ngx_autocert_bootstrap_delay(ngx_uint_t *fails, ngx_uint_t answered,
+    ngx_int_t hint)
+{
+    ngx_uint_t  n;
+    ngx_msec_t  delay, max;
+
+    delay = NGX_AUTOCERT_KICK_RETRY;
+    max = answered ? NGX_AUTOCERT_KICK_RETRY_MAX
+                   : NGX_AUTOCERT_KICK_RETRY_DOWN;
+
+    for (n = *fails; n != 0 && delay < max; n--) {
+        delay *= 2;
+    }
+
+    delay = ngx_min(delay, max);
+
+    if (answered || *fails == 0) {
+        (*fails)++;
+    }
+
+    return ngx_max(delay, (ngx_msec_t) hint * 1000);
+}
+
+
+/*
  * Terminal callback of a CA's account bootstrap (M5: data == that CA's engine
  * state). On failure the account is freed and the CA is left dead (account_live
  * stays 0). On success the account is kept ALIVE as the ACME session for that
  * CA (it owns the kid, key and current nonce that every later kid-signed POST
- * is signed with). Either way the SEQUENTIAL bootstrap chain resumes at the
+ * is signed with), until the CA says that it does not know it
+ * (account_settle). Either way the SEQUENTIAL bootstrap chain resumes at the
  * NEXT CA (bootstrap_ca), which arms the renewal scheduler once the last CA is
  * handled with >=1 live account. The CI asserts on the success line emitted by
  * the account module.
@@ -881,6 +953,7 @@ ngx_autocert_account_done(ngx_autocert_account_t *acct, ngx_int_t rc)
     ngx_autocert_ca_state_t  *state = acct->data;
     ngx_cycle_t              *cycle = ngx_autocert_cycle;
     ngx_uint_t                next;
+    ngx_msec_t                delay;
 
     /* Recover this CA's index to resume the chain at the next one. */
     next = (ngx_uint_t) (state - ngx_autocert_ca_states) + 1;
@@ -889,9 +962,21 @@ ngx_autocert_account_done(ngx_autocert_account_t *acct, ngx_int_t rc)
 
     if (rc != NGX_OK) {
         state->account_declined = (rc == NGX_DECLINED);
-        ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                      "autocert: ACME account registration failed for %V",
-                      &state->entry->ca_conf.ca);
+        if (state->account_declined) {
+            ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                          "autocert: ACME account registration failed for %V",
+                          &state->ca_log);
+
+        } else {
+            delay = ngx_autocert_bootstrap_delay(&state->bootstrap_fails,
+                                                 acct->answered,
+                                                 acct->retry_after);
+            state->bootstrap_at = ngx_current_msec + delay;
+            ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                          "autocert: ACME account registration failed for %V, "
+                          "next attempt in %M s",
+                          &state->ca_log, delay / 1000);
+        }
         ngx_autocert_account_free(acct);            /* key + bootstrap pool */
         state->account = NULL;
         if (state->account_pool) {
@@ -904,7 +989,11 @@ ngx_autocert_account_done(ngx_autocert_account_t *acct, ngx_int_t rc)
     }
 
     state->account_pqc = EVP_PKEY_is_a(acct->key, "ML-DSA-65");
+    /* The count of failures stays until an order works, or a CA that accepts
+     * the registration and then denies the account would be asked every 30 s.
+     */
     state->account_live = 1;
+    ngx_autocert_sched_ca_live();
     ngx_log_debug2(NGX_LOG_DEBUG_CORE, acct->log, 0,
                    "autocert: ACME account ready, kid \"%V\", PQ %ui",
                    &acct->kid, state->account_pqc);
@@ -912,6 +1001,74 @@ ngx_autocert_account_done(ngx_autocert_account_t *acct, ngx_int_t rc)
     /* Account kept alive; resume the bootstrap chain at the next CA (the last
      * CA arms the renewal scheduler in bootstrap_ca). */
     ngx_autocert_bootstrap_ca(cycle, next);
+}
+
+
+/*
+ * An order on acct ended and is freed. If the CA answered that it does not know
+ * the account, drop it here and register again: with the key on disk, after
+ * the same delays as a failed registration. The CA counts as dead until then,
+ * so its other names are not tried with this account.
+ */
+static void
+ngx_autocert_account_settle(ngx_autocert_account_t *acct, ngx_int_t rc)
+{
+    ngx_autocert_ca_state_t  *state = acct->data;
+    ngx_msec_t                delay;
+
+    if (acct == ngx_autocert_pqc_account) {
+        /* Dropped before, while the PQ order that just ended was paused. */
+        ngx_autocert_account_free(acct);
+        ngx_destroy_pool(ngx_autocert_pqc_account_pool);
+        ngx_autocert_pqc_account = NULL;
+        ngx_autocert_pqc_account_pool = NULL;
+        return;
+    }
+
+    if (!acct->lost) {
+        if (rc == NGX_OK) {
+            state->bootstrap_fails = 0;
+        }
+        return;
+    }
+
+    delay = ngx_autocert_bootstrap_delay(&state->bootstrap_fails, 1,
+                                         acct->retry_after);
+    state->bootstrap_at = ngx_current_msec + delay;
+    state->bootstrap_told = 1;
+
+    ngx_log_error(NGX_LOG_WARN, acct->log, 0,
+                  "autocert: %V does not know the ACME account any more, "
+                  "registering again in %M s",
+                  &state->ca_log, delay / 1000);
+
+    if (ngx_autocert_pqc_paused != NULL
+        && ngx_autocert_pqc_paused->account == acct)
+    {
+        ngx_autocert_pqc_account = acct;
+        ngx_autocert_pqc_account_pool = state->account_pool;
+
+    } else {
+        ngx_autocert_account_free(acct);
+        ngx_destroy_pool(state->account_pool);
+    }
+
+    state->account = NULL;
+    state->account_pool = NULL;
+    state->account_live = 0;
+
+    if (ngx_quit || ngx_terminate || ngx_exiting
+        || ngx_autocert_bootstrap_inflight())
+    {
+        return;                 /* the end of the chain arms the kick timer */
+    }
+
+    if (!ngx_autocert_kick_timer.timer_set
+        || (ngx_msec_int_t) (ngx_autocert_kick_timer.timer.key
+                             - state->bootstrap_at) > 0)
+    {
+        ngx_add_timer(&ngx_autocert_kick_timer, delay);
+    }
 }
 
 /*
@@ -1252,6 +1409,28 @@ ngx_autocert_sched_tighten(void)
         > (ngx_msec_int_t) interval)
     {
         ngx_add_timer(&ngx_autocert_sched_timer, interval);
+    }
+}
+
+
+/* A CA got its account after the scheduler was armed. The last sweep skipped
+ * its names, and so may have the running one: sweep again soon. */
+static void
+ngx_autocert_sched_ca_live(void)
+{
+    if (ngx_autocert_sched_timer.handler == NULL) {
+        return;
+    }
+
+    if (!ngx_autocert_sched_timer.timer_set) {
+        ngx_autocert_sched_due_at = ngx_min(ngx_autocert_sched_due_at,
+                                            ngx_time());
+
+    } else if ((ngx_msec_int_t) (ngx_autocert_sched_timer.timer.key
+                                 - ngx_current_msec)
+               > NGX_AUTOCERT_SCHED_FLOOR)
+    {
+        ngx_add_timer(&ngx_autocert_sched_timer, NGX_AUTOCERT_SCHED_FLOOR);
     }
 }
 
@@ -2523,7 +2702,7 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     ngx_destroy_pool(req->pool);
 
     if (!ngx_autocert_ari_starting) {
-        /* The GET held the one transport slot, and the classical cursor sat
+        /* No order could start during the GET, and the classical cursor sat
          * at its end meanwhile: a certificate that fell due during the GET
          * is scanned now, before the PQ cursor resumes (as after a PQ
          * order). The scan reads every classical certificate and key, so it
@@ -2576,14 +2755,6 @@ ngx_autocert_ari_fetch(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     u_char                        seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
 
     now = ngx_time();
-
-    if (ngx_autocert_bootstrap_inflight()) {
-        /* An account bootstrap or rollover holds the single ACME transport
-         * slot: look again shortly, never past the local renewal time. */
-        attempt->ari_next = ngx_autocert_ari_next_at(attempt,
-                                       now + NGX_AUTOCERT_PQC_UNKNOWN_RETRY);
-        return NGX_OK;
-    }
 
     attempt->ari_next = ngx_autocert_ari_next_at(attempt,
                                        now + NGX_AUTOCERT_ARI_RETRY_DEFAULT);
@@ -2696,8 +2867,8 @@ ngx_autocert_pqc_first_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
-/* Low-priority, worker-local orders for explicit names only. A single shared
- * transport slot still serializes the whole ACME state machine. Completion
+/* Low-priority, worker-local orders for explicit names only. Still only one
+ * order or renewalInfo GET runs at a time in the whole worker. Completion
  * never uses the classical cursor or the shared runtime requests ledger. */
 static void
 ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
@@ -3341,6 +3512,7 @@ static void
 ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
 {
     ngx_cycle_t              *cycle = order->data;
+    ngx_autocert_account_t   *acct = order->account;
     ngx_autocert_ca_state_t  *state;
 
     /* A rate-limited classical order must not be followed by extra PQ work
@@ -3420,9 +3592,9 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         ngx_autocert_backoff_record( state, ngx_autocert_sched_cur,
                                      rc == NGX_OK );
 
-        /* If the CA rate-limited us (429), honour its Retry-After: hold this
-         * name at least until then, on top of the exponential backoff just
-         * recorded. */
+        /* If the CA rate-limited us (429, 503), honour its Retry-After:
+         * hold this name at least until then, on top of the exponential
+         * backoff just recorded. */
         if (rc != NGX_OK && order->retry_after > 0) {
             ngx_autocert_backoff_hold(state, ngx_autocert_sched_cur,
                                       order->retry_after);
@@ -3436,6 +3608,7 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         ngx_autocert_order_pool = NULL;
     }
 
+    ngx_autocert_account_settle(acct, rc);
     ngx_autocert_sched_order_done(cycle);
 }
 
@@ -3510,6 +3683,7 @@ static void
 ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
 {
     ngx_cycle_t                *cycle = order->data;
+    ngx_autocert_account_t     *acct = order->account;
     ngx_autocert_ca_state_t    *state;
     ngx_autocert_pqc_attempt_t *attempt;
     ngx_pool_t                 *pool = ngx_autocert_order_pool;
@@ -3592,6 +3766,8 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         ngx_destroy_pool(pool);
     }
     ngx_autocert_order_pool = NULL;
+
+    ngx_autocert_account_settle(acct, rc);
 
     /* A certificate may have entered its renewal window while this lab order
      * ran. Classical work gets a fresh scan before the next PQ name. */
@@ -4845,6 +5021,12 @@ ngx_autocert_driver_drop_order(void)
     if (ngx_autocert_pqc_paused_pool != NULL) {
         ngx_destroy_pool(ngx_autocert_pqc_paused_pool);
         ngx_autocert_pqc_paused_pool = NULL;
+    }
+    if (ngx_autocert_pqc_account != NULL) {
+        ngx_autocert_account_free(ngx_autocert_pqc_account);
+        ngx_destroy_pool(ngx_autocert_pqc_account_pool);
+        ngx_autocert_pqc_account = NULL;
+        ngx_autocert_pqc_account_pool = NULL;
     }
 
     /* PQC-11c: the caller cancelled the renewalInfo GET first, and

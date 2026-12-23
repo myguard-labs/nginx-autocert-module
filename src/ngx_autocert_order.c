@@ -286,81 +286,63 @@ ngx_autocert_order_token_safe(ngx_str_t *token)
 
 
 /*
- * Inspect a completed ACME response for an HTTP 429 (rate limited) and, if so,
- * stamp order->retry_after with the absolute time before which this name must
- * not be retried. RFC 7231 Retry-After is either delta-seconds or an HTTP-date;
- * we honour both. A 429 with no/unparsable Retry-After falls back to a 60s hold
- * so a rate-limited CA is never hammered. Called at the top of every response
- * handler (must run before req->pool is destroyed — the header aliases it).
- * Real Let's Encrypt enforces rate limits; honouring Retry-After avoids
- * compounding a block with our own exponential guess.
+ * If a completed ACME response is a 429 (rate limited) or a 503, or the POST
+ * failed because newNonce answered so, stamp
+ * order->retry_after with the absolute time before which this name must not be
+ * retried. A 429 without a usable Retry-After falls back to a 60s hold so a
+ * rate-limited CA is never hammered; a 503 without one keeps the caller's own
+ * retry delay. Called at the top of every response handler (must run before
+ * req->pool is destroyed: the header aliases it).
  */
 static void
 ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
     ngx_autocert_acme_request_t *req)
 {
-    ngx_str_t  *ra;
-    ngx_int_t   secs;
-    time_t      when, now;
+    ngx_str_t   *ra;
+    ngx_int_t    secs;
+    time_t       when, now;
+    const char  *why;
 
-    /* Cap any honoured Retry-After at a sane maximum: it bounds how long a name
-     * is held, keeps ngx_time()+delay clear of time_t overflow for absurd
-     * values, and no legitimate ACME rate limit needs longer than a day. */
-    enum { RETRY_AFTER_MAX = 24 * 60 * 60 };
-
-    if (req == NULL || req->status != 429) {
+    if (req == NULL) {
         return;
     }
 
     now = ngx_time();
-    ra = ngx_autocert_acme_header(req, "Retry-After");
 
-    if (ra != NULL && ra->len > 0) {
-        /* delta-seconds: an unsigned decimal count */
-        secs = ngx_atoi(ra->data, ra->len);
-        if (secs != NGX_ERROR) {
-            if (secs > RETRY_AFTER_MAX) {
-                secs = RETRY_AFTER_MAX;
-            }
-            when = now + secs;
-            if (when > order->retry_after) {
-                order->retry_after = when;
-            }
-            ngx_log_error(NGX_LOG_WARN, order->log, 0,
-                          "autocert: rate limited (429) for \"%V\", "
-                          "honouring Retry-After %i s", &order->domain, secs);
-            return;
-        }
+    if (req->nonce_retry_after > 0) {
+        why = "CA sent no nonce";
+        secs = req->nonce_retry_after;
 
-        /* HTTP-date form */
-        when = ngx_parse_http_time(ra->data, ra->len);
-        if (when != NGX_ERROR && when > now) {
-            if (when - now > RETRY_AFTER_MAX) {
-                when = now + RETRY_AFTER_MAX;
-            }
-            if (when > order->retry_after) {
-                order->retry_after = when;
-            }
-            ngx_log_error(NGX_LOG_WARN, order->log, 0,
-                          "autocert: rate limited (429) for \"%V\", "
-                          "honouring Retry-After until %T", &order->domain,
-                          when);
-            return;
-        }
+    } else if (req->status == 429 || req->status == 503) {
+        why = req->status == 429 ? "rate limited (429)"
+                                 : "CA unavailable (503)";
+        ra = ngx_autocert_acme_header(req, "Retry-After");
+        secs = ra != NULL ? ngx_autocert_order_retry_delay(ra, now)
+                          : NGX_ERROR;
+
+    } else {
+        return;
     }
 
-    /* 429 with no usable hint: hold off 60s rather than retrying immediately.
-     */
-    when = ngx_time() + 60;
+    if (secs != NGX_ERROR) {
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: %s for \"%V\", honouring Retry-After %i s",
+                      why, &order->domain, secs);
+
+    } else if (req->status == 429) {
+        secs = 60;
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: %s for \"%V\", no usable Retry-After; "
+                      "holding 60 s", why, &order->domain);
+
+    } else {
+        return;
+    }
+
+    when = now + secs;
     if (when > order->retry_after) {
         order->retry_after = when;
     }
-    ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: 429 with no usable Retry-After for \"%V\"",
-                   &order->domain);
-    ngx_log_error(NGX_LOG_WARN, order->log, 0,
-                  "autocert: rate limited (429) for \"%V\", no usable "
-                  "Retry-After; holding 60 s", &order->domain);
 }
 
 
@@ -400,8 +382,8 @@ ngx_autocert_order_resume_timer(ngx_event_t *ev)
 
 /* Retry-After is an absolute wall-clock deadline. Keep the normal poll
  * cadence when there is no hold, but never access the same ACME resource
- * before a recorded 429 deadline. The parser caps holds at 24 hours, which is
- * safely representable as milliseconds on every nginx target. */
+ * before a recorded 429 or 503 deadline. The parser caps holds at 24 hours,
+ * which is safely representable as milliseconds on every nginx target. */
 static ngx_msec_t
 ngx_autocert_order_poll_delay(ngx_autocert_order_t *order, ngx_msec_t normal)
 {
@@ -1081,7 +1063,7 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 
         if (ok != NGX_OK) {
             u_char     buf[NGX_AUTOCERT_LOG_OFFERED_MAX];
-            ngx_str_t  offered;
+            ngx_str_t  offered, ca;
 
             if (order->http01_fallback != NGX_AUTOCERT_HTTP01_FALLBACK_OFF
                 && !fallback
@@ -1091,9 +1073,10 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             }
 
             offered = ngx_autocert_order_offered(challenges, buf, sizeof(buf));
+            ca = ngx_autocert_acme_log_url(req->pool, &order->directory_url);
             ngx_log_error(NGX_LOG_ERR, order->log, 0,
                           "autocert: CA \"%V\" offers no usable %V challenge "
-                          "for \"%V\"; offered: %V", &order->directory_url,
+                          "for \"%V\"; offered: %V", &ca,
                           &want, &order->domain, &offered);
             ngx_destroy_pool(req->pool);
             ngx_autocert_order_finish(order, NGX_ERROR);
@@ -1101,11 +1084,13 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         }
 
         if (fallback) {
+            ngx_str_t  ca = ngx_autocert_acme_log_url(req->pool,
+                                                      &order->directory_url);
+
             ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                           "autocert: CA \"%V\" offers no tls-alpn-01 for "
                           "\"%V\", using http-01; set \"autocert_challenge\" "
-                          "to choose the challenge", &order->directory_url,
-                          &order->domain);
+                          "to choose the challenge", &ca, &order->domain);
             ngx_autocert_http01_port80_log(order->log, order->http01_fallback);
         }
     }
@@ -2996,7 +2981,8 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
     ngx_autocert_order_t       *order;
     ngx_autocert_json_value_t  *root;
     ngx_str_t                   status, cert_url;
-    ngx_uint_t                  valid, pending, ready, transient, status_code;
+    ngx_uint_t                  valid, pending, ready, transient, held;
+    ngx_uint_t                  status_code;
 
     if (req == NULL) {
         return;
@@ -3009,6 +2995,10 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
     ready = 0;
     status_code = req->status;
     transient = (rc != NGX_OK || req->status != 200);
+    /* This reply's own hold, or that of a newNonce answer: its delay, or a 429
+     * without one. */
+    held = req->status == 429 || req->status == 503
+           || req->nonce_retry_after > 0;
     ngx_str_null(&cert_url);
 
     ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
@@ -3069,9 +3059,7 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
 
     ngx_destroy_pool(req->pool);
 
-    if (status_code == 429
-        && ngx_autocert_order_classic_hold_excessive(order))
-    {
+    if (held && ngx_autocert_order_classic_hold_excessive(order)) {
         ngx_log_error(NGX_LOG_WARN, order->log, 0,
                       "autocert: long order poll hold for \"%V\"; "
                       "deferring classical retry", &order->domain);
@@ -3166,14 +3154,13 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
 static ngx_int_t
 ngx_autocert_order_download(ngx_autocert_order_t *order)
 {
-    ngx_str_t  empty = ngx_null_string;
-
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: downloading certificate from \"%V\"",
                    &order->cert_url);
 
-    return ngx_autocert_account_post(order->account, &order->cert_url, &empty,
-                                     ngx_autocert_order_download_done, order);
+    return ngx_autocert_account_post_chain(order->account, &order->cert_url,
+                                           ngx_autocert_order_download_done,
+                                           order);
 }
 
 
@@ -4492,9 +4479,10 @@ ngx_autocert_order_url_target(ngx_str_t *url)
 
 
 /*
- * Whether an https URL's target is free of fragments and of dot segments
- * ("." or "..", in any escaped spelling), which would make two spellings of
- * one resource compare unequal (RFC 3986 6.2.2.3). The query is not checked.
+ * Whether an https URL's target holds only path and query characters (RFC 3986
+ * 3.3, 3.4), so no fragment, and no dot segment ("." or "..", in any escaped
+ * spelling). Otherwise two spellings of one resource could compare unequal
+ * (6.2.2). Dots in the query are not checked, nor is what follows a '%'.
  */
 static ngx_uint_t
 ngx_autocert_order_alt_url_normal(ngx_str_t *url)
@@ -4504,8 +4492,14 @@ ngx_autocert_order_alt_url_normal(ngx_str_t *url)
 
     last = url->data + url->len;
 
-    if (ngx_strlchr(url->data, last, '#') != NULL) {
-        return 0;
+    for (p = ngx_autocert_order_url_target(url); p < last; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')
+              || (*p >= '0' && *p <= '9')
+              || (*p != '\0' && ngx_strchr("-._~:/?@!$&'()*+,;=%", *p)
+                                 != NULL)))
+        {
+            return 0;
+        }
     }
 
     p = ngx_autocert_order_url_target(url);
@@ -4542,10 +4536,10 @@ ngx_autocert_order_alt_url_normal(ngx_str_t *url)
  * Accept one alternate target if it is usable. An absolute-path reference
  * ("/path") resolves against the certificate URL's origin; every other
  * relative form is refused. The result must be an https URL in the CA
- * directory's origin, without a fragment or dot segment, distinct from the
- * certificate URL and earlier alternates, and within the per-order limit.
- * Returns NGX_ERROR only on allocation failure; a refused target is logged
- * and skipped.
+ * directory's origin, without a fragment, dot segment or non-URI character,
+ * distinct from the certificate URL and earlier alternates, and within the
+ * per-order limit. Returns NGX_ERROR only on allocation failure; a refused
+ * target is logged and skipped.
  */
 static ngx_int_t
 ngx_autocert_order_alt_add(ngx_autocert_order_t *order, u_char *uri,
@@ -4610,7 +4604,8 @@ ngx_autocert_order_alt_add(ngx_autocert_order_t *order, u_char *uri,
     if (!ngx_autocert_order_alt_url_normal(&url)) {
         ngx_log_error(NGX_LOG_WARN, order->log, 0,
                       "autocert: PQ alternate link %ui for \"%V\" has a "
-                      "fragment or dot segment; ignoring it",
+                      "fragment or dot segment or an invalid character; "
+                      "ignoring it",
                       n, &order->domain);
         return NGX_OK;
     }
@@ -4917,6 +4912,47 @@ ngx_autocert_order_http_date(ngx_str_t *value)
 }
 
 
+/*
+ * The delay in seconds a Retry-After value asks for (RFC 9110 10.2.3), or
+ * NGX_ERROR if it is neither delta-seconds nor a future HTTP-date. A day is
+ * the most that is honoured: the value is untrusted, and no legitimate ACME
+ * limit needs longer. A count too large to parse asks for that maximum too.
+ */
+ngx_int_t
+ngx_autocert_order_retry_delay(ngx_str_t *value, time_t now)
+{
+    size_t     n;
+    time_t     when;
+    ngx_int_t  secs;
+
+    enum { RETRY_AFTER_MAX = 24 * 60 * 60 };
+
+    for (n = 0; n < value->len; n++) {
+        if (value->data[n] < '0' || value->data[n] > '9') {
+            break;
+        }
+    }
+
+    if (n != 0 && n == value->len) {
+        secs = ngx_atoi(value->data, value->len);
+        return secs == NGX_ERROR || secs > RETRY_AFTER_MAX ? RETRY_AFTER_MAX
+                                                           : secs;
+    }
+
+    if (!ngx_autocert_order_http_date(value)) {
+        return NGX_ERROR;
+    }
+
+    when = ngx_parse_http_time(value->data, value->len);
+    if (when == NGX_ERROR || when <= now) {
+        return NGX_ERROR;
+    }
+
+    return when - now > RETRY_AFTER_MAX ? RETRY_AFTER_MAX
+                                        : (ngx_int_t) (when - now);
+}
+
+
 /* Spread polls of several alternates and orders: add up to 10% of base. */
 static ngx_msec_t
 ngx_autocert_order_alt_jitter(ngx_msec_t base)
@@ -4953,6 +4989,22 @@ ngx_autocert_order_alt_next(ngx_autocert_order_t *order)
 {
     ngx_msec_int_t  wait, best;
     ngx_uint_t      i, found, valid;
+
+    /* The CA's hold covers every alternate. One longer than an alternate may
+     * ask for itself is not waited out, as they are optional. The hold stays
+     * on the order. */
+    if (order->retry_after - ngx_time() > NGX_AUTOCERT_ALT_WAIT_MAX) {
+        for (i = 0; i < order->alt_n; i++) {
+            if (order->alt[i].state != NGX_AUTOCERT_ALT_PENDING) {
+                continue;
+            }
+            order->alt[i].state = NGX_AUTOCERT_ALT_ABANDONED;
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: PQ alternate %ui for \"%V\" held by the "
+                          "CA longer than %d s; abandoned",
+                          i + 1, &order->domain, NGX_AUTOCERT_ALT_WAIT_MAX);
+        }
+    }
 
     found = 0;
     valid = 0;
@@ -4999,7 +5051,6 @@ ngx_autocert_order_alt_timer(ngx_event_t *ev)
 {
     ngx_autocert_order_t      *order = ev->data;
     ngx_autocert_order_alt_t  *alt;
-    ngx_str_t                  empty = ngx_null_string;
     ngx_msec_int_t             wait, best;
     ngx_uint_t                 i, pick;
 
@@ -5033,8 +5084,8 @@ ngx_autocert_order_alt_timer(ngx_event_t *ev)
                    "autocert: PQ alternate %ui poll %ui for \"%V\"",
                    pick + 1, alt->tries, &order->domain);
 
-    if (ngx_autocert_account_post(order->account, &alt->url, &empty,
-                                  ngx_autocert_order_alt_done, order)
+    if (ngx_autocert_account_post_chain(order->account, &alt->url,
+                                        ngx_autocert_order_alt_done, order)
         != NGX_OK)
     {
         ngx_autocert_order_alt_retry(order, alt, NGX_AUTOCERT_ORDER_FIN_DELAY);

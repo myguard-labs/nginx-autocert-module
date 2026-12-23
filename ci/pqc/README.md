@@ -73,7 +73,8 @@ alternate poll and that `202` polls honour `Retry-After`. Links outside the CA
 origin, other relations, anchored links and a malformed field are never
 fetched, and alternates past the limit of two are ignored. Targets with a
 fragment, a dot segment or an invalid percent escape are refused, and other
-spellings of a URL already seen take no slot. A query-only alternate URL is
+spellings of a URL already seen take no slot. The unit tests cover targets
+with other characters that a URI cannot hold. A query-only alternate URL is
 fetched as `/?query` and signed as the CA wrote it; a `..` in its query is not
 a dot segment, and a certificate URL with a query still resolves `/path` links
 against its origin. A `rel` value with quoted-pair escapes is unescaped before
