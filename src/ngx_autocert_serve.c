@@ -2660,6 +2660,11 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
 
 done:
 
+    /* A rejected pair leaves its reason queued. The certificate callback still
+     * succeeds, and SSL_get_error() would then fail the handshake. No caller
+     * reads the queue. */
+    ERR_clear_error();
+
     if (bio != NULL) {
         BIO_free(bio);
     }

@@ -430,6 +430,7 @@ ngx_http_autocert_key_from_pem(ngx_str_t *pem, EVP_PKEY **out)
     BIO_free(bio);
 
     if (pkey == NULL) {
+        ERR_clear_error();
         return NGX_ERROR;
     }
 
@@ -438,11 +439,13 @@ ngx_http_autocert_key_from_pem(ngx_str_t *pem, EVP_PKEY **out)
 
         if (ngx_http_autocert_mldsa65_pub(pkey, pub) != NGX_OK) {
             EVP_PKEY_free(pkey);
+            ERR_clear_error();
             return NGX_ERROR;
         }
 
     } else if (ngx_http_autocert_curve_of(pkey) == NULL) {
         EVP_PKEY_free(pkey);
+        ERR_clear_error();
         return NGX_ERROR;
     }
 

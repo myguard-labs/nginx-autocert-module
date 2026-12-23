@@ -1,5 +1,11 @@
 Changes unreleased
 
+    *) Bugfix: a stored certificate or key that could not be loaded (for
+       example a mismatched pair or an unparsable fullchain.pem) left an
+       OpenSSL error queued, and the TLS handshake that read it failed, even
+       when a good certificate was cached. The handshake now completes with
+       the cached or bootstrap certificate.
+
     *) Bugfix: connecting to an ACME server whose name resolves to several
        unreachable addresses took one connect timeout (30s) per address, with
        no overall limit. All attempts of a request now share a limit of two

@@ -4100,6 +4100,8 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
     rc = NGX_OK;
 
 done:
+    /* Both callers use only rc; leave no rejection reason queued. */
+    ERR_clear_error();
     if (ctx) {
         X509_STORE_CTX_free(ctx);
     }

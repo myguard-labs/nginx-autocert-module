@@ -30,6 +30,7 @@
 #include <openssl/x509v3.h>
 #include <openssl/rsa.h>
 #include <openssl/bn.h>
+#include <openssl/err.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -727,6 +728,22 @@ test_mldsa65_jws(EVP_PKEY *pkey)
 }
 
 
+/* A rejected key must not leave its parse error for a later SSL call. */
+static void
+test_key_from_pem_error_queue(void)
+{
+    EVP_PKEY   *out = NULL;
+    ngx_str_t   pem;
+
+    pem = S("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n");
+    ERR_clear_error();
+    CHECK(ngx_http_autocert_key_from_pem(&pem, &out) == NGX_ERROR
+          && out == NULL, "key_from_pem rejects an unparsable key");
+    CHECK(ERR_peek_error() == 0,
+          "key_from_pem leaves the OpenSSL error queue empty");
+}
+
+
 /* n2: ML-DSA-44/87 are not admitted anywhere in the JOSE primitives. */
 static void
 test_mldsa_other_sets(const char *pem, const char *name)
@@ -1160,6 +1177,7 @@ main(void)
     test_base64url_alloc_failure();
     test_hmac_sha256();
     test_cleanse();
+    test_key_from_pem_error_queue();
     test_dns01_txt();
     test_jwk_and_thumbprint();
     test_key_curve_name();
