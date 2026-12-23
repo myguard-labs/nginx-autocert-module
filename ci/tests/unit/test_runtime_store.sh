@@ -35,10 +35,12 @@ for fn in keytype_pem_names order_domain_safe order_store order_fsync_dirfd \
 	start=$(slice_find_start "$ORDER" "$name")
 	slice_function "$ORDER" "$start" "$name" >>"$BUILD/runtime_store.inc"
 done
-sed -n '/^#define NGX_AUTOCERT_RUNTIME_POLL[[:space:]]/p' "$DRIVER" >>"$BUILD/runtime_store.inc"
-# The 12h ceiling is a two-line define; the NGX_TEST floor is the second FLOOR.
-sed -n '/^#define NGX_AUTOCERT_SCHED_INTERVAL[[:space:]]/,+1p' "$DRIVER" >>"$BUILD/runtime_store.inc"
-sed -n '/^#define NGX_AUTOCERT_SCHED_FLOOR[[:space:]].*60 \* 1000/p' "$DRIVER" >>"$BUILD/runtime_store.inc"
+{
+	sed -n '/^#define NGX_AUTOCERT_RUNTIME_POLL[[:space:]]/p' "$DRIVER"
+	# The 12h ceiling is a two-line define; the NGX_TEST floor is the second FLOOR.
+	sed -n '/^#define NGX_AUTOCERT_SCHED_INTERVAL[[:space:]]/,+1p' "$DRIVER"
+	sed -n '/^#define NGX_AUTOCERT_SCHED_FLOOR[[:space:]].*60 \* 1000/p' "$DRIVER"
+} >>"$BUILD/runtime_store.inc"
 for fn in sweep_interval sched_tighten sched_order_done runtime_poll runtime_dir runtime_marker_write order_complete; do
 	name="ngx_autocert_$fn"
 	if [[ $fn == order_complete ]]; then
