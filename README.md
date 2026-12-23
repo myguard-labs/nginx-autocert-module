@@ -777,6 +777,14 @@ brief window between the two renames sees a key/cert mismatch, which is
 rejected and retried rather than served; a crash in that window self-heals,
 because a corrupt stored cert is treated as due for reissue.
 
+Other files, subdirectories and symlinks in a `<domain>/` directory survive a
+renewal: right after the swap they are moved from the old directory back into the
+new one. An entry that cannot be moved back, for example a subdirectory owned by
+another user, is never deleted. It stays in a sibling directory `<domain>.~1~`
+(up to `<domain>.~9~`) and the error log names it. Move or remove these
+directories yourself: once all nine exist, the next leftover blocks renewal of
+that certificate and an error is logged at every attempt.
+
 For a wildcard the cache entry, store dir, and the ≤1 stat/sec throttle use
 the same mapped segment — one entry for all subdomains, not per concrete SNI.
 

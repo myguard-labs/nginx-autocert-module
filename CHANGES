@@ -1,5 +1,13 @@
 Changes unreleased
 
+    *) Bugfix: a file the module does not know in a certificate directory,
+       such as a README, blocked the second renewal after it was added and
+       every later one until the certificate expired. Unknown files,
+       subdirectories and symlinks now stay in the certificate directory
+       across renewals. An entry that cannot be moved back is kept in
+       "<domain>.~1~" to "<domain>.~9~" next to it, with a warning. A
+       temporary directory that cannot be removed is now logged.
+
     *) Bugfix: a worker could crash on the first new runtime certificate
        request after a reload that unloaded, or loaded from another path, the
        module that had created the shared "autocert_requests" zone. New names

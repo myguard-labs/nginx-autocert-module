@@ -194,7 +194,8 @@ static ngx_int_t ngx_autocert_order_write_chunks_at(ngx_autocert_order_t *order,
     ngx_uint_t mode, int flags);
 static ngx_int_t ngx_autocert_order_fsync_dirfd(ngx_autocert_order_t *order,
     int fd, const char *label);
-static void ngx_autocert_order_rm_staging_at(int cfd, const char *leaf);
+static void ngx_autocert_order_rm_staging_at(ngx_autocert_order_t *order,
+    int cfd, const char *leaf, const char *dir);
 static ngx_int_t ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order,
     int cfd, const char *dir, int sfd, ngx_uint_t skip_kt);
 static ngx_int_t ngx_autocert_order_swap_dirs_at(ngx_autocert_order_t *order,
@@ -5212,6 +5213,9 @@ static const char *ngx_autocert_store_files[] = {
     NULL
 };
 
+/* Bound on the "<seg>.~N~" dirs kept per certificate; one digit only. */
+#define NGX_AUTOCERT_STORE_ASIDE_MAX  9
+
 #define NGX_AUTOCERT_PQ_DIR         ".pqc"
 #define NGX_AUTOCERT_PQ_STANDALONE  "standalone"
 #define NGX_AUTOCERT_PQ_ALT_PREFIX  "alternate-"
@@ -5917,7 +5921,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
 
     /* Clear any staging dir a previous crash left behind, then create a fresh
      * one we own (0700) relative to the pinned container. */
-    ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+    ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                     (char *) dir);
 
     if (ngx_autocert_mkdirat(cfd, (char *) staging, 0700) == -1) {
         ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
@@ -5934,7 +5939,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
     if (sfd == -1) {
         ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
                       "autocert: open staging \"%s\" failed", staging);
-        ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
         (void) ngx_autocert_close(cfd);
         return NGX_ERROR;
     }
@@ -5942,7 +5948,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
         ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
                       "autocert: staging \"%s\" is not a directory", staging);
         (void) ngx_autocert_close(sfd);
-        ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
         (void) ngx_autocert_close(cfd);
         return NGX_ERROR;
     }
@@ -5950,7 +5957,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
 #define NGX_AUTOCERT_STORE_FAIL()                                              \
     do {                                                                       \
         (void) ngx_autocert_close( sfd );                                      \
-        ngx_autocert_order_rm_staging_at( cfd, (char *) staging );             \
+        ngx_autocert_order_rm_staging_at( order, cfd, (char *) staging,        \
+                                          (char *) dir );                      \
         (void) ngx_autocert_close( cfd );                                      \
         return NGX_ERROR;                                                      \
     } while ( 0 )
@@ -6027,7 +6035,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
         if (ngx_errno != NGX_ENOENT) {
             ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
                           "autocert: lstat(\"%s\") failed", dir);
-            ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+            ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                             (char *) dir);
             (void) ngx_autocert_close(cfd);
             return NGX_ERROR;
         }
@@ -6046,7 +6055,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
                           "autocert: RENAME_NOREPLACE unsupported; cannot "
                           "atomically commit \"%s\" without risking a clobber; "
                           "deferring", dir);
-            ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+            ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                             (char *) dir);
             (void) ngx_autocert_close(cfd);
             return NGX_ERROR;
         }
@@ -6054,7 +6064,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
             ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
                           "autocert: rename(\"%s\" -> \"%s\") failed",
                           staging, dir);
-            ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+            ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                             (char *) dir);
             (void) ngx_autocert_close(cfd);
             return NGX_ERROR;
         }
@@ -6068,7 +6079,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
     if (!S_ISDIR(st.st_mode)) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: store path \"%s\" is not a directory", dir);
-        ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
         (void) ngx_autocert_close(cfd);
         return NGX_ERROR;
     }
@@ -6078,8 +6090,10 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
 
     if (swap == NGX_OK) {
         /* POSIX: staging now holds the OLD pair. win32: the per-file publish
-         * left staging holding spent copies. Either way it is garbage now. */
-        ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+         * left staging holding spent copies. Either way the known files are
+         * garbage now; unknown files go back to the live dir. */
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
         rc = ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir);
         (void) ngx_autocert_close(cfd);
         return rc;
@@ -6091,7 +6105,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
      * retry can finish; every other outcome leaves it disposable.
      */
     if (swap != NGX_ABORT) {
-        ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
     }
     (void) ngx_autocert_close(cfd);
 
@@ -6166,48 +6181,213 @@ ngx_autocert_order_fsync_dirfd(ngx_autocert_order_t *order, int fd,
 }
 
 
+/* A name the store itself writes into a <seg> dir. */
+static ngx_uint_t
+ngx_autocert_order_known_file(const char *name)
+{
+    ngx_uint_t  i;
+
+    for (i = 0; ngx_autocert_store_files[i] != NULL; i++) {
+        if (ngx_strcmp(name, ngx_autocert_store_files[i]) == 0) {
+            return 1;
+        }
+    }
+
+    return ngx_strcmp(name, NGX_AUTOCERT_RUNTIME_MARKER) == 0;
+}
+
+
 /*
- * Best-effort removal of the staging dir <leaf> and its known files, all
- * relative to the pinned container dir fd. The staging dir is opened
- * O_NOFOLLOW via openat so a planted symlink at "<leaf>" is never followed:
- * children are unlinked relative to the verified directory fd, and if the entry
- * is itself a symlink / non-directory it is unlinkat'd as a plain entry so the
- * caller's mkdirat can proceed.
+ * Move entries the store does not know (a README, a subdirectory, a symlink)
+ * from staging <leaf> back into the live <dir>, where they were before the
+ * swap. Each move is one rename that never replaces a live entry and never
+ * follows a symlink. Known names stay behind: moving one could mix key and
+ * chain of two generations in the live dir.
+ *
+ * Returns NGX_OK when every entry was tried (some may still be in staging) and
+ * NGX_ERROR when staging or live could not be read; staging must then stay as
+ * it is, so that the next store can try again.
+ */
+static ngx_int_t
+ngx_autocert_order_restore_unknown_at(ngx_autocert_order_t *order, int cfd,
+    const char *leaf, const char *dir)
+{
+    int                     fd, lfd;
+    ngx_err_t               err;
+    ngx_uint_t              moved;
+    ngx_autocert_dir_t     *dh;
+    ngx_autocert_dirent_t  *de;
+
+    lfd = ngx_autocert_openat(cfd, dir,
+                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (lfd == -1) {
+        if (ngx_errno == NGX_ENOENT || ngx_errno == NGX_ENOTDIR) {
+            return NGX_OK;              /* no live dir to move them to */
+        }
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: open \"%s\" failed", dir);
+        return NGX_ERROR;
+    }
+
+    fd = ngx_autocert_openat(cfd, leaf,
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    dh = (fd == -1) ? NULL : ngx_autocert_fdopendir(fd);
+    if (dh == NULL) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: read staging \"%s\" failed", leaf);
+        if (fd != -1) {
+            (void) ngx_autocert_close(fd);
+        }
+        (void) ngx_autocert_close(lfd);
+        return NGX_ERROR;
+    }
+
+    moved = 0;
+
+    while ((de = ngx_autocert_readdir(dh)) != NULL) {
+        if (ngx_strcmp(de->d_name, ".") == 0
+            || ngx_strcmp(de->d_name, "..") == 0
+            || ngx_autocert_order_known_file(de->d_name))
+        {
+            continue;
+        }
+
+        if (ngx_autocert_renameat2(fd, de->d_name, lfd, de->d_name,
+                                   RENAME_NOREPLACE) == NGX_OK)
+        {
+            moved = 1;
+            continue;
+        }
+
+        ngx_log_error(NGX_LOG_WARN, order->log, ngx_errno,
+                      "autocert: cannot move \"%s\" from \"%s\" back to \"%s\"",
+                      de->d_name, leaf, dir);
+    }
+
+    err = ngx_autocert_readdir_err(dh);
+
+    if (moved) {
+        /* Logs its own failure; the entries are in the live dir either way. */
+        (void) ngx_autocert_order_fsync_dirfd(order, lfd, dir);
+    }
+
+    (void) ngx_autocert_closedir(dh);   /* closes fd */
+    (void) ngx_autocert_close(lfd);
+
+    if (err != 0) {
+        ngx_log_error(NGX_LOG_ERR, order->log, err,
+                      "autocert: read staging \"%s\" failed", leaf);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Rename a staging dir that cannot be emptied to "<seg>.~N~", so it no longer
+ * blocks the mkdirat of the next store. The suffix is as long as ".tmp", so the
+ * name always fits, and '~' cannot occur in a domain. At most
+ * NGX_AUTOCERT_STORE_ASIDE_MAX of these exist per certificate. When all are
+ * taken the staging dir stays, and stores fail until an operator cleans up:
+ * nothing here may delete a file the store did not write.
  */
 static void
-ngx_autocert_order_rm_staging_at(int cfd, const char *leaf)
+ngx_autocert_order_keep_staging_at(ngx_autocert_order_t *order, int cfd,
+    const char *leaf, ngx_err_t err)
 {
-    int  fd;
+    u_char      aside[NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp")];
+    size_t      len;
+    ngx_uint_t  n;
+
+    len = ngx_strlen(leaf) - (sizeof(".tmp") - 1);
+
+    for (n = 1; n <= NGX_AUTOCERT_STORE_ASIDE_MAX; n++) {
+        (void) ngx_snprintf(aside, sizeof(aside), "%*s.~%ui~%Z", len, leaf, n);
+
+        if (ngx_autocert_renameat2(cfd, leaf, cfd, (char *) aside,
+                                   RENAME_NOREPLACE) == NGX_OK)
+        {
+            ngx_log_error(NGX_LOG_WARN, order->log, err,
+                          "autocert: remove staging \"%s\" failed; kept "
+                          "with its remaining files as \"%s\"", leaf, aside);
+            return;
+        }
+
+        if (ngx_errno != NGX_EEXIST) {
+            err = ngx_errno;
+            break;
+        }
+    }
+
+    ngx_log_error(NGX_LOG_ERR, order->log, err,
+                  "autocert: remove staging \"%s\" failed and it cannot be "
+                  "moved aside; certificate updates fail until it and old "
+                  "\"%*s.~N~\" directories are cleaned up", leaf, len, leaf);
+}
+
+
+/*
+ * Removal of the staging dir <leaf> and its known files, all relative to the
+ * pinned container dir fd. The staging dir is opened O_NOFOLLOW via openat so a
+ * planted symlink at "<leaf>" is never followed: children are unlinked relative
+ * to the verified directory fd, and if the entry is itself a symlink /
+ * non-directory it is unlinkat'd as a plain entry so the caller's mkdirat can
+ * proceed.
+ *
+ * Unknown entries are never deleted. The swap carried them here with the old
+ * live dir, so they go back to the live <dir>; what cannot go back is kept
+ * together with the staging dir under another name.
+ */
+static void
+ngx_autocert_order_rm_staging_at(ngx_autocert_order_t *order, int cfd,
+    const char *leaf, const char *dir)
+{
+    int        fd, i;
+    ngx_err_t  err;
 
     fd = ngx_autocert_openat( cfd, leaf,
                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
     if (fd == -1) {
-        if (ngx_errno == NGX_ENOENT) {
+        err = ngx_errno;
+        if (err == NGX_ENOENT) {
             return;                     /* nothing there */
         }
         /* symlink (ELOOP), a file (ENOTDIR), etc. — remove the entry itself,
          * relative to the pinned dir, without following it. */
-        (void) ngx_autocert_unlinkat(cfd, leaf, 0);
+        if (ngx_autocert_unlinkat(cfd, leaf, 0) == -1) {
+            ngx_log_error(NGX_LOG_ERR, order->log, err,
+                          "autocert: remove staging \"%s\" failed", leaf);
+        }
         return;
     }
 
     /* Remove every file either layout / either keytype can leave here: secure
      * has privkey + fullchain; certbot adds cert + chain; RSA adds .rsa.
      * variants of all four. unlinkat on an absent name is a harmless ENOENT, so
-     * always try them all (else a leftover file keeps rmdir failing and blocks
-     * the next renewal's mkdirat). */
-    {
-        int  i;
-        for (i = 0; ngx_autocert_store_files[i] != NULL; i++) {
-            (void) ngx_autocert_unlinkat(fd, ngx_autocert_store_files[i], 0);
-        }
+     * always try them all. */
+    for (i = 0; ngx_autocert_store_files[i] != NULL; i++) {
+        (void) ngx_autocert_unlinkat(fd, ngx_autocert_store_files[i], 0);
     }
     /* After a whole-dir swap, staging also holds the old runtime marker.
      * Remove it here only: seeding it would publish a marker before the
      * success callback and hardlink it to the live marker. */
     (void) ngx_autocert_unlinkat(fd, NGX_AUTOCERT_RUNTIME_MARKER, 0);
     (void) ngx_autocert_close(fd);
-    (void) ngx_autocert_unlinkat(cfd, leaf, AT_REMOVEDIR);
+
+    if (ngx_autocert_unlinkat(cfd, leaf, AT_REMOVEDIR) == 0) {
+        return;
+    }
+
+    if (ngx_autocert_order_restore_unknown_at(order, cfd, leaf, dir)
+        != NGX_OK)
+    {
+        return;
+    }
+
+    if (ngx_autocert_unlinkat(cfd, leaf, AT_REMOVEDIR) == -1) {
+        ngx_autocert_order_keep_staging_at(order, cfd, leaf, ngx_errno);
+    }
 }
 
 /*
