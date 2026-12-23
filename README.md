@@ -970,7 +970,7 @@ This module exposes **no nginx variables**. Apart from the opt-in
 
 `autocert_metrics;` in a `location` serves Prometheus text metrics (format
 0.0.4): certificate expiry and state per name and key type, ML-DSA-65 snapshot
-expiry, and the runtime request registry. It is off unless configured, and the
+expiry, ACME order results, and the runtime request registry. It is off unless configured, and the
 output names every managed host, so keep it on a restricted listener:
 
 ```nginx

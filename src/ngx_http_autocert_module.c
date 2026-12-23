@@ -2633,6 +2633,19 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         amcf->requests_zone->init = ngx_autocert_requests_init_zone;
     }
 
+    /* Order results for autocert_metrics; no zone unless a location uses it. */
+    if (amcf->enabled_servers != 0 && amcf->metrics) {
+        ngx_str_set(&name, NGX_AUTOCERT_METRICS_ZONE);
+
+        amcf->metrics_zone = ngx_shared_memory_add(cf, &name,
+                                 NGX_AUTOCERT_METRICS_ZONE_SIZE,
+                                 &ngx_http_autocert_module);
+        if (amcf->metrics_zone == NULL) {
+            return NGX_ERROR;
+        }
+        amcf->metrics_zone->init = ngx_autocert_metrics_init_zone;
+    }
+
     /*
      * M10b: when tls-alpn-01 is the configured challenge (or a test seed is
      * present), set up the challenge-cert store the helper writes and the

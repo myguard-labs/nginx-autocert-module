@@ -60,6 +60,7 @@
 #include "ngx_autocert_ari.h"     /* PQC-11c: RFC 9773 hint pures */
 #include "ngx_autocert_challenge.h"
 #include "ngx_autocert_driver.h"
+#include "ngx_autocert_metrics.h"  /* order results for autocert_metrics */
 #include "ngx_autocert_order.h"
 #include "ngx_autocert_pqdue.h"    /* PQC-11a: PQ renewal window pures */
 #include "ngx_autocert_ratecap.h"  /* A3.4: rate-cap + wildcard-cover pures */
@@ -1468,6 +1469,7 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                 ngx_uint_t  key_type = kts[k];
                 ngx_uint_t  slot = i * nkt + k;
                 time_t      next_at = NGX_MAX_TIME_T_VALUE;
+                ngx_int_t   rc;
 
                 /* Per-(name,keytype) failure backoff before any disk/clock
                  * check. */
@@ -1507,10 +1509,13 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                 ngx_autocert_sched_classic_note(
                     ngx_time() + NGX_AUTOCERT_PQC_UNKNOWN_RETRY);
 
-                if (ngx_autocert_start_order_for(cycle, &acf, state, name,
-                                                 key_type, 0, 0) == NGX_OK)
-                {
+                rc = ngx_autocert_start_order_for(cycle, &acf, state, name,
+                                                  key_type, 0, 0);
+                if (rc == NGX_OK) {
                     return;             /* order_complete will pump again */
+                }
+                if (rc != NGX_BUSY) {
+                    ngx_autocert_metrics_order_done(cycle, name, key_type, rc);
                 }
                 /* The launch failed or another driver owns the key. Back off
                  * this variant and try the next. */
@@ -2198,6 +2203,8 @@ ngx_autocert_pqc_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                           "autocert: ML-DSA-65 renewal hint for \"%V\" was "
                           "for another certificate; dropped", name);
             attempt->ari_at = 0;
+            /* Same validity, so the scrape cannot tell the leaves apart. */
+            ngx_autocert_metrics_pq_window(cycle, name, 0, 0, 0, 0);
             attempt->ari_next = ngx_min(now + NGX_AUTOCERT_ARI_RETRY_MIN,
                                         next);
         }
@@ -2445,6 +2452,11 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                                          ctx->not_after, &start, &end);
     }
 
+    ngx_autocert_metrics_pq_window(cycle, ctx->name,
+                                   reason == NULL ? start : 0,
+                                   reason == NULL ? end : 0,
+                                   ctx->not_before, ctx->not_after);
+
     if (reason == NULL) {
         /* The hint is for the leaf named in the request, not for whatever
          * shares its validity later: pqc_due checks this CertID before use. */
@@ -2661,6 +2673,7 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
     ngx_autocert_pqc_attempt_t  *attempt;
     ngx_str_t                   *names;
     ngx_uint_t                   i, j, n;
+    ngx_int_t                    rc;
     time_t                       now = ngx_time();
 
     if (ngx_autocert_pqc_paused != NULL) {
@@ -2749,10 +2762,13 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
                 continue;
             }
 
-            if (ngx_autocert_start_order_for(cycle, acf, state, &names[i],
-                                             0, 0, 1) == NGX_OK)
-            {
+            rc = ngx_autocert_start_order_for(cycle, acf, state, &names[i],
+                                              0, 0, 1);
+            if (rc == NGX_OK) {
                 return;
+            }
+            if (rc != NGX_BUSY) {
+                ngx_autocert_metrics_pq_order_done(cycle, &names[i], rc);
             }
             ngx_autocert_backoff_update(&attempt->backoff, i, 0);
         }
@@ -3360,6 +3376,9 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         }
 
     } else {
+        ngx_autocert_metrics_order_done(cycle, &order->domain, order->key_type,
+                                        rc);
+
         /* The in-flight (CA, name) was recorded at launch. Record the outcome
          * into THAT CA's per-name backoff: success clears it, failure grows the
          * per-name retry delay (don't hammer a failing name). */
@@ -3448,6 +3467,8 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
 
     state = &ngx_autocert_ca_states[ngx_autocert_pqc_ca];
     attempt = &state->pqc[i];
+
+    ngx_autocert_metrics_pq_order_done(cycle, &order->domain, rc);
 
     if (order->retry_after > state->pqc_retry_after) {
         state->pqc_retry_after = order->retry_after;
@@ -4539,6 +4560,9 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
 static void
 ngx_autocert_driver_arm(ngx_cycle_t *cycle)
 {
+    /* The singleton is held and cycle is live: no other driver writes. */
+    ngx_autocert_metrics_sync(cycle);
+
     ngx_memzero(&ngx_autocert_kick_timer, sizeof(ngx_event_t));
     ngx_autocert_kick_timer.handler = ngx_autocert_kick_handler;
     ngx_autocert_kick_timer.data = cycle;

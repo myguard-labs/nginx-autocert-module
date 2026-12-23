@@ -20,7 +20,11 @@
 #     metrics` when promtool is on PATH);
 #   - Content-Type is text/plain; version=0.0.4, HEAD has no body, POST is 405;
 #   - a location without the directive serves no metrics (404), and a
-#     metrics location behind `deny all` returns 403 (negative controls).
+#     metrics location behind `deny all` returns 403 (negative controls);
+#   - the order counters are kept in shared memory: a reload that adds a name
+#     that cannot validate takes success from 1 to 2 (not back to 1) and counts
+#     a failure for the new name, a worker other than the ACME driver serves
+#     the same values, and the next reload drops the removed name's series.
 #
 # Inputs (env):
 #   SERVER_BIN    - path to the built nginx/angie binary (required)
@@ -90,7 +94,8 @@ fail() {
 # Strict reader for the 0.0.4 text format, kept independent of the C writer:
 # HELP/TYPE/sample lines only, legal metric and label names, printable ASCII
 # label values with only \\, \" and \n escapes, integer values, one TYPE per
-# family before its samples, contiguous families, final line feed.
+# family before its samples (counter exactly for *_total), contiguous families,
+# final line feed.
 cat > "$PREFIX/check_exposition.py" <<'PY'
 import re
 import sys
@@ -110,7 +115,8 @@ for n, line in enumerate(text.split("\n")[:-1], 1):
     if m:
         kind, fam, rest = m.groups()
         if kind == "TYPE":
-            if rest != "gauge" or fam in typed or fam in seen:
+            ok = rest == ("counter" if fam.endswith("_total") else "gauge")
+            if not ok or fam in typed or fam in seen:
                 sys.exit("line %d: bad TYPE: %r" % (n, line))
             typed.add(fam)
             cur = fam
@@ -124,6 +130,12 @@ if samples == 0:
     sys.exit("no samples")
 print("strict reader: %d samples, %d families" % (samples, len(typed)))
 PY
+
+# Error control: the reader must reject a *_total family typed gauge.
+printf '# TYPE x_total gauge\nx_total 0\n' > "$PREFIX/total_gauge.txt"
+if python3 -I "$PREFIX/check_exposition.py" "$PREFIX/total_gauge.txt" 2>/dev/null; then
+    fail "strict reader accepted a *_total family typed gauge"
+fi
 
 check_body() {
     python3 -I "$PREFIX/check_exposition.py" "$1" || fail "strict reader rejected $1"
@@ -189,11 +201,14 @@ done
 docker cp "$PEBBLE_NAME:/test/certs/pebble.minica.pem" "$PREFIX/ca.pem"
 
 # $1: extra directives for the metrics server block (error controls).
+# EXTRA_NAME: an additional autocert server name (reload checks).
+EXTRA_NAME=
 write_conf() {
     cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 user root;
 error_log $PREFIX/logs/error.log info;
+worker_processes 2;
 events {}
 http {
     autocert on;
@@ -205,16 +220,17 @@ http {
     autocert_challenge http-01;
     server {
         listen ${HTTP_PORT};
-        server_name ${HOST_IP};
+        server_name ${HOST_IP} ${EXTRA_NAME};
         autocert on;
     }
     server {
-        listen 127.0.0.1:${METRICS_PORT};
+        listen 127.0.0.1:${METRICS_PORT} reuseport;
         server_name metrics.invalid;
         autocert off;
         root $PREFIX/html;
         location = /metrics {
             autocert_metrics;
+            add_header X-Worker-Pid \$pid always;
             allow 127.0.0.1;
             deny all;
         }
@@ -312,6 +328,8 @@ grep -q "autocert_certificate_status{name=\"${HOST_IP}\",key_type=\"[a-z0-9]*\",
     "$PREFIX/m1" || { cat "$PREFIX/m1"; fail "name not reported valid after issuance"; }
 grep -Eq "^autocert_certificate_expiry_timestamp_seconds\\{name=\"${HOST_IP}\",key_type=\"[a-z0-9]+\"\\} ${WANT}\$" \
     "$PREFIX/m1" || { cat "$PREFIX/m1"; fail "expiry sample != leaf notAfter (${WANT})"; }
+grep -Eq "^autocert_orders_total\\{name=\"${HOST_IP}\",key_type=\"[a-z0-9]+\",result=\"success\"\\} 1\$" \
+    "$PREFIX/m1" || { cat "$PREFIX/m1"; fail "first issuance not counted as one success"; }
 echo "✓ after issuance: status valid, expiry == leaf notAfter (${WANT})"
 
 LEN=$(wc -c < "$PREFIX/m1")
@@ -377,6 +395,83 @@ if grep -q "autocert_certificate_expiry_timestamp_seconds{name=\"${HOST_IP}\"" "
     fail "expiry sample published for a wrong-family leaf"
 fi
 echo "✓ wrong key family in the slot is reported invalid, no expiry sample"
+
+# Order counters across reloads. The RSA leaf left above is due, so the next
+# driver reissues it: success must go 1 -> 2, which a table reset would show
+# as 1. The added name has no address, so its validation fails.
+BAD_NAME="noaddress.invalid"
+
+# $1: scrape file, $2: name, $3: result. Prints the counter, or nothing.
+order_count() {
+    sed -n "s/^autocert_orders_total{name=\"$2\",key_type=\"${KT}\",result=\"$3\"} \([0-9]*\)\$/\1/p" "$1"
+}
+
+# Reload with the current EXTRA_NAME and wait for the new driver; sets DRIVER.
+reload_driver() {
+    local off i
+    write_conf ""
+    off=$(wc -c < "$PREFIX/logs/error.log")
+    "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s reload
+    DRIVER=
+    for i in $(seq 1 150); do
+        DRIVER=$(tail -c +"$((off + 1))" "$PREFIX/logs/error.log" \
+            | sed -n 's/.*ACME driver armed on worker 0, pid \([0-9]*\).*/\1/p' | tail -n 1)
+        [ -n "$DRIVER" ] && return 0
+        sleep 0.2
+    done
+    fail "no ACME driver armed after reload"
+}
+
+EXTRA_NAME="$BAD_NAME"
+reload_driver
+done_orders=
+for i in $(seq 1 180); do
+    curl --max-time 10 -s -o "$PREFIX/m3" "$BASE/metrics" || true
+    ok=$(order_count "$PREFIX/m3" "$HOST_IP" success)
+    bad=$(order_count "$PREFIX/m3" "$BAD_NAME" failure)
+    if [ "$ok" = 2 ] && [ "${bad:-0}" -ge 1 ]; then
+        done_orders=1; break
+    fi
+    sleep 0.5
+done
+[ -n "$done_orders" ] || { cat "$PREFIX/m3"; fail "after reload: want success=2 for ${HOST_IP} and a failure for ${BAD_NAME}"; }
+check_body "$PREFIX/m3"
+[ "$(order_count "$PREFIX/m3" "$BAD_NAME" success)" = 0 ] \
+    || { cat "$PREFIX/m3"; fail "${BAD_NAME} has no zero success counter"; }
+echo "✓ counters survive a reload (success 1 -> 2), the failed name is counted"
+
+# Only the driver writes the counters; another worker must serve them too.
+other=
+for i in $(seq 1 200); do
+    curl --max-time 10 -s -D "$PREFIX/h4" -o "$PREFIX/m4" "$BASE/metrics"
+    wpid=$(sed -n 's/^X-Worker-Pid: \([0-9]*\).*/\1/p' "$PREFIX/h4")
+    [ -n "$wpid" ] || { cat "$PREFIX/h4"; fail "no X-Worker-Pid header"; }
+    if [ "$wpid" != "$DRIVER" ]; then
+        other=1; break
+    fi
+    sleep 0.05
+done
+[ -n "$other" ] || fail "no scrape reached a worker other than the driver (pid ${DRIVER})"
+[ "$(order_count "$PREFIX/m4" "$HOST_IP" success)" = 2 ] \
+    && [ "$(order_count "$PREFIX/m4" "$BAD_NAME" failure)" -ge 1 ] \
+    || { cat "$PREFIX/m4"; fail "worker ${wpid} does not see the driver's counters"; }
+echo "✓ worker ${wpid} (not driver ${DRIVER}) serves the order counters"
+
+EXTRA_NAME=
+reload_driver
+gone=
+for i in $(seq 1 50); do
+    curl --max-time 10 -s -o "$PREFIX/m5" "$BASE/metrics" || true
+    if [ -s "$PREFIX/m5" ] && ! grep -q "name=\"${BAD_NAME}\"" "$PREFIX/m5"; then
+        gone=1; break
+    fi
+    sleep 0.2
+done
+[ -n "$gone" ] || { cat "$PREFIX/m5"; fail "${BAD_NAME} still exported after it was removed"; }
+check_body "$PREFIX/m5"
+[ "$(order_count "$PREFIX/m5" "$HOST_IP" success)" = 2 ] \
+    || { cat "$PREFIX/m5"; fail "kept name lost its counter on the second reload"; }
+echo "✓ the next reload drops the removed name and keeps the other counter"
 
 if grep -E '\[(alert|crit|emerg)\]' "$PREFIX/logs/error.log"; then
     fail "alert or worse in the error log"

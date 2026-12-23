@@ -310,6 +310,12 @@ typedef struct {
      * ngx_autocert_requests.h. */
     ngx_shm_zone_t  *requests_zone;
 
+    /* Order results and ARI windows for autocert_metrics, written by the
+     * driver. NULL unless autocert is enabled and a location uses the
+     * directive. */
+    ngx_shm_zone_t  *metrics_zone;
+    ngx_uint_t       metrics;       /* a location has autocert_metrics */
+
     /* M10b test-only seed: autocert_test_alpn <domain> <keyauth>; the helper
      * builds the challenge cert at startup and inserts it into alpn_zone so the
      * ALPN serve path can be exercised without a full order flow. domain.len ==

@@ -2,8 +2,9 @@
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * autocert_metrics content handler. Any worker can answer a scrape: every
- * value comes from state that worker can read itself.
+ * autocert_metrics content handler and the order table the ACME driver fills
+ * for it. Any worker can answer a scrape: every value comes from state that
+ * worker can read itself.
  *
  *   - stored certificates: the leaf notAfter of each configured name and key
  *     type (and of each issued runtime name), read from the store with the
@@ -11,9 +12,12 @@
  *   - ML-DSA-65 snapshots: the header validity of each name in a CA group
  *     with autocert_pqc_profile, through serve.c's strict header parser;
  *   - the runtime request registry: copied out of the shared zone under its
- *     slab mutex, which is held only for the copy.
+ *     slab mutex, which is held only for the copy;
+ *   - order results and ARI windows: looked up per configured name in the
+ *     order table (ngx_autocert_metrics_fmt.h), one short lock per lookup.
  *
- * Nothing on the handshake or ACME path changes. A scrape costs one small
+ * Nothing on the handshake path changes; the driver writes one table entry
+ * when an order ends or a renewal window changes. A scrape costs one small
  * file read per name and key type, so the work is capped at
  * NGX_AUTOCERT_METRICS_ENTRIES_MAX entries; entries beyond it are counted in
  * autocert_metrics_names_omitted instead of being emitted. The private keys
@@ -37,12 +41,185 @@
  * scrape performs and, with the name length cap, the response size. */
 #define NGX_AUTOCERT_METRICS_ENTRIES_MAX  2048
 
-/* Longest name emitted. DNS names stop at 253 octets and a wildcard adds
- * nothing past that; anything longer cannot have been issued. */
-#define NGX_AUTOCERT_METRICS_NAME_MAX     255
-
 
 static ngx_int_t ngx_http_autocert_metrics_handler(ngx_http_request_t *r);
+
+
+ngx_int_t
+ngx_autocert_metrics_init_zone(ngx_shm_zone_t *shm_zone, void *data)
+{
+    (void) data;        /* the table is found through shpool->data */
+
+    return ngx_autocert_metrics_table_init(
+               (ngx_slab_pool_t *) shm_zone->shm.addr);
+}
+
+
+/* The order table's pool, or NULL when this configuration has none. */
+static ngx_slab_pool_t *
+ngx_autocert_metrics_pool(ngx_http_autocert_main_conf_t *amcf)
+{
+    ngx_slab_pool_t  *shpool;
+
+    if (amcf == NULL || amcf->metrics_zone == NULL
+        || amcf->metrics_zone->shm.addr == NULL)
+    {
+        return NULL;
+    }
+
+    shpool = (ngx_slab_pool_t *) amcf->metrics_zone->shm.addr;
+
+    return shpool->data != NULL ? shpool : NULL;
+}
+
+
+static ngx_http_autocert_main_conf_t *
+ngx_autocert_metrics_main_conf(ngx_cycle_t *cycle)
+{
+    return ngx_http_cycle_get_module_main_conf(cycle,
+                                               ngx_http_autocert_module);
+}
+
+
+/* Enabled key types: the list, or the single default. */
+static ngx_uint_t *
+ngx_autocert_metrics_key_types(ngx_http_autocert_main_conf_t *amcf,
+    ngx_uint_t *n)
+{
+    if (amcf->key_types != NULL && amcf->key_types->nelts != 0) {
+        *n = amcf->key_types->nelts;
+        return amcf->key_types->elts;
+    }
+
+    *n = 1;
+    return &amcf->key_type;
+}
+
+
+/* One pass over every configured (name, key type) and PQ name. */
+static ngx_int_t
+ngx_autocert_metrics_sync_pass(ngx_http_autocert_main_conf_t *amcf,
+    ngx_slab_pool_t *shpool, ngx_uint_t create)
+{
+    ngx_str_t                *names;
+    ngx_int_t                 rc;
+    ngx_uint_t                i, j, k, nkt, *kts;
+    ngx_autocert_ca_entry_t  *ca;
+
+    /* A full zone does not end the pass: a shorter name may still fit. */
+    rc = NGX_OK;
+
+    kts = ngx_autocert_metrics_key_types(amcf, &nkt);
+
+    if (amcf->names != NULL) {
+        names = amcf->names->elts;
+        for (i = 0; i < amcf->names->nelts; i++) {
+            for (k = 0; k < nkt; k++) {
+                if (ngx_autocert_metrics_sync_name(shpool, &names[i], kts[k],
+                                                   create) != NGX_OK)
+                {
+                    rc = NGX_ERROR;
+                }
+            }
+        }
+    }
+
+    if (amcf->ca_list == NULL) {
+        return rc;
+    }
+
+    ca = amcf->ca_list->elts;
+
+    for (i = 0; i < amcf->ca_list->nelts; i++) {
+        if (ca[i].pqc_profile.len == 0 || ca[i].names == NULL) {
+            continue;
+        }
+
+        names = ca[i].names->elts;
+        for (j = 0; j < ca[i].names->nelts; j++) {
+            if (ngx_autocert_metrics_sync_name(shpool, &names[j],
+                                               NGX_AUTOCERT_METRICS_KEY_PQ,
+                                               create) != NGX_OK)
+            {
+                rc = NGX_ERROR;
+            }
+        }
+    }
+
+    return rc;
+}
+
+
+/*
+ * Run by the driver, not by the zone's init callback: init runs before a
+ * reload is certain to succeed, and dropping entries there would lose the
+ * counters of a configuration that stays live.
+ */
+void
+ngx_autocert_metrics_sync(ngx_cycle_t *cycle)
+{
+    ngx_slab_pool_t                *shpool;
+    ngx_http_autocert_main_conf_t  *amcf;
+
+    amcf = ngx_autocert_metrics_main_conf(cycle);
+    shpool = ngx_autocert_metrics_pool(amcf);
+    if (shpool == NULL) {
+        return;
+    }
+
+    ngx_autocert_metrics_sync_begin(shpool);
+    (void) ngx_autocert_metrics_sync_pass(amcf, shpool, 0);
+    ngx_autocert_metrics_sync_sweep(shpool);
+
+    if (ngx_autocert_metrics_sync_pass(amcf, shpool, 1) != NGX_OK) {
+        ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                      "autocert: metrics zone \"" NGX_AUTOCERT_METRICS_ZONE
+                      "\" is full; some names have no order metrics");
+    }
+}
+
+
+void
+ngx_autocert_metrics_order_done(ngx_cycle_t *cycle, ngx_str_t *name,
+    ngx_uint_t key_type, ngx_int_t rc)
+{
+    ngx_slab_pool_t  *shpool;
+
+    shpool = ngx_autocert_metrics_pool(ngx_autocert_metrics_main_conf(cycle));
+    if (shpool != NULL) {
+        ngx_autocert_metrics_record(shpool, name, key_type,
+                                    rc == NGX_OK ? NGX_OK : NGX_ERROR,
+                                    ngx_time());
+    }
+}
+
+
+void
+ngx_autocert_metrics_pq_order_done(ngx_cycle_t *cycle, ngx_str_t *name,
+    ngx_int_t rc)
+{
+    ngx_slab_pool_t  *shpool;
+
+    shpool = ngx_autocert_metrics_pool(ngx_autocert_metrics_main_conf(cycle));
+    if (shpool != NULL) {
+        ngx_autocert_metrics_record(shpool, name, NGX_AUTOCERT_METRICS_KEY_PQ,
+                                    rc, ngx_time());
+    }
+}
+
+
+void
+ngx_autocert_metrics_pq_window(ngx_cycle_t *cycle, ngx_str_t *name,
+    time_t start, time_t end, time_t not_before, time_t not_after)
+{
+    ngx_slab_pool_t  *shpool;
+
+    shpool = ngx_autocert_metrics_pool(ngx_autocert_metrics_main_conf(cycle));
+    if (shpool != NULL) {
+        ngx_autocert_metrics_window(shpool, name, start, end,
+                                    not_before, not_after);
+    }
+}
 
 
 static ngx_str_t
@@ -198,6 +375,11 @@ ngx_autocert_metrics_add_cert(ngx_http_autocert_main_conf_t *amcf,
     c->key_type = ngx_autocert_metrics_key_type_name(key_type);
     c->runtime = runtime;
 
+    /* Orders for runtime names are in the registry, not in the table. */
+    ngx_autocert_metrics_lookup(runtime ? NULL
+                                        : ngx_autocert_metrics_pool(amcf),
+                                name, key_type, &c->order);
+
     ngx_autocert_metrics_read_cert(amcf, c, key_type, log);
 }
 
@@ -281,12 +463,11 @@ static ngx_int_t
 ngx_autocert_metrics_collect(ngx_http_request_t *r,
     ngx_http_autocert_main_conf_t *amcf, ngx_autocert_metrics_snapshot_t *s)
 {
-    time_t                    not_before;
     ngx_int_t                 rc;
     ngx_log_t                 quiet;
     ngx_str_t                *names, *cnames, seg;
     ngx_uint_t                i, j, k, nkt, cap, covered;
-    ngx_uint_t               *kts, kt_default;
+    ngx_uint_t               *kts;
     ngx_autocert_ca_entry_t  *ca;
     ngx_autocert_metrics_pq_t *pq;
     u_char                    seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
@@ -310,14 +491,7 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    if (amcf->key_types != NULL && amcf->key_types->nelts != 0) {
-        kts = amcf->key_types->elts;
-        nkt = amcf->key_types->nelts;
-    } else {
-        kt_default = amcf->key_type;
-        kts = &kt_default;
-        nkt = 1;
-    }
+    kts = ngx_autocert_metrics_key_types(amcf, &nkt);
 
     cap = NGX_AUTOCERT_METRICS_ENTRIES_MAX;
 
@@ -398,8 +572,12 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
 
             pq = &s->pq[s->npq++];
             pq->name = names[j];
+            pq->not_before = 0;
             pq->not_after = 0;
             pq->status = NGX_AUTOCERT_METRICS_PQ_UNUSABLE;
+            ngx_autocert_metrics_lookup(ngx_autocert_metrics_pool(amcf),
+                                        &names[j], NGX_AUTOCERT_METRICS_KEY_PQ,
+                                        &pq->order);
 
             seg.data = seg_buf;
             seg.len = ngx_autocert_fs_segment(seg_buf, sizeof(seg_buf),
@@ -409,7 +587,7 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
             }
 
             rc = ngx_autocert_pq_snapshot_validity(&amcf->path, &seg,
-                                                   &not_before,
+                                                   &pq->not_before,
                                                    &pq->not_after, &quiet);
             if (rc == NGX_OK) {
                 pq->status = NGX_AUTOCERT_METRICS_PQ_VALID;
@@ -507,7 +685,8 @@ ngx_http_autocert_metrics_handler(ngx_http_request_t *r)
 char *
 ngx_http_autocert_metrics(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    ngx_http_core_loc_conf_t  *clcf;
+    ngx_http_core_loc_conf_t       *clcf;
+    ngx_http_autocert_main_conf_t  *amcf;
 
     (void) cmd;
     (void) conf;
@@ -519,6 +698,9 @@ ngx_http_autocert_metrics(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     clcf->handler = ngx_http_autocert_metrics_handler;
+
+    amcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_autocert_module);
+    amcf->metrics = 1;
 
     return NGX_CONF_OK;
 }
