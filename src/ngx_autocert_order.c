@@ -209,8 +209,8 @@ static ngx_int_t ngx_autocert_order_swap_dirs_at(ngx_autocert_order_t *order,
 static ngx_int_t ngx_autocert_order_set_aside_at(ngx_autocert_order_t *order,
     int cfd, u_char *staging);
 #endif
-static void ngx_autocert_order_keep_left_out_at(ngx_autocert_order_t *order,
-    int cfd, const char *leaf, const char *dir);
+static void ngx_autocert_order_keep_old_at(ngx_autocert_order_t *order,
+    int cfd, const char *leaf, const char *dir, ngx_uint_t flushed);
 #if (NGX_WIN32)
 static ngx_int_t ngx_autocert_order_publish_files_at(
     ngx_autocert_order_t *order, int cfd, const char *staging,
@@ -3925,7 +3925,8 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
         return NGX_ERROR;
     }
 
-    leaf = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
+                             NULL);
     if (leaf == NULL) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: downloaded chain has no leaf certificate");
@@ -3944,7 +3945,10 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
         }
     }
 
-    while ((x = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+    while ((x = PEM_read_bio_X509(bio, NULL,
+                                  ngx_http_autocert_no_passphrase_cb, NULL))
+           != NULL)
+    {
         if (untrusted != NULL) {
             if (sk_X509_push(untrusted, x) == 0) {
                 X509_free(x);
@@ -5998,7 +6002,7 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
     size_t                content_len;
     ngx_autocert_stat_t   st;
     ngx_int_t             rc, swap;
-    ngx_uint_t            certbot, left_out;
+    ngx_uint_t            certbot, left_out, flushed;
     ngx_str_t             seg;
     const char           *priv_name, *chain_name, *leaf_name, *rest_name;
     u_char                seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
@@ -6115,6 +6119,23 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
     }
     ngx_memcpy(dir, seg.data, seg.len);
     dir[seg.len] = '\0';
+
+    /*
+     * A leftover staging dir can hold the old pair of a swap that never reached
+     * the disk, because of a crash or a failed flush. Flush before clearing it,
+     * and leave both dirs alone when that fails.
+     */
+    if ((ngx_autocert_fstatat(cfd, (char *) staging, &st, AT_SYMLINK_NOFOLLOW)
+         == 0 || ngx_errno != NGX_ENOENT)
+        && ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir) != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: cannot flush the last update of \"%s\"; "
+                      "keeping its old files in \"%s\" and deferring renewal",
+                      dir, staging);
+        (void) ngx_autocert_close(cfd);
+        return NGX_ERROR;
+    }
 
     /* Clear any staging dir a previous crash left behind, then create a fresh
      * one we own (0700) relative to the pinned container. */
@@ -6267,9 +6288,17 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
             (void) ngx_autocert_close(cfd);
             return NGX_ERROR;
         }
-        rc = ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir);
+        /* The pair is live from here on, so a failed flush is not a failed
+         * order. */
+        if (ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir)
+            != NGX_OK)
+        {
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: \"%s\" is published but not flushed to "
+                          "disk", dir);
+        }
         (void) ngx_autocert_close(cfd);
-        return rc;
+        return NGX_OK;
     }
 
     /* Live path exists: it must be a real directory, not a file/symlink an
@@ -6303,17 +6332,24 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
         /* POSIX: staging now holds the OLD pair. win32: the per-file publish
          * left staging holding spent copies. Either way the known files are
          * garbage now, except those left out of the new dir; unknown files go
-         * back to the live dir. */
-        if (left_out) {
-            ngx_autocert_order_keep_left_out_at(order, cfd, (char *) staging,
-                                                (char *) dir);
+         * back to the live dir.
+         *
+         * Flush the swap first: a crash could otherwise keep the deletions
+         * but not the swap, and leave the live name on the emptied old dir.
+         * When the flush fails the new pair is live all the same, so the order
+         * succeeds, but the old pair stays until a later store can flush. */
+        flushed = (ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir)
+                   == NGX_OK);
+
+        if (left_out || !flushed) {
+            ngx_autocert_order_keep_old_at(order, cfd, (char *) staging,
+                                           (char *) dir, flushed);
         } else {
             ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
                                              (char *) dir);
         }
-        rc = ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir);
         (void) ngx_autocert_close(cfd);
-        return rc;
+        return NGX_OK;
     }
 
     /*
@@ -6364,11 +6400,9 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
 
 /*
  * fsync an open directory fd so a preceding rename/create in it is durable.
- * Does not close the fd (caller owns it). NOT best-effort: every caller here
- * treats a failure as a hard NGX_ERROR (see NGX_AUTOCERT_STORE_FAIL() and the
- * renewal-commit callers above) because this fsync is what makes the commit
- * rename durable -- reporting success here when the directory entry never
- * hit disk would let a renewal claim durability it does not have.
+ * Does not close the fd (caller owns it). A failure before the commit rename
+ * aborts the store. After it the new pair is already live: the order succeeds,
+ * the log says that it is not flushed, and the old pair is not deleted.
  *
  * EINTR is retried in a bounded loop: a signal interrupting fsync(2) is not
  * a real failure, just an interruption, and POSIX.1-2001 leaves it
@@ -6677,13 +6711,14 @@ ngx_autocert_order_set_aside_at(ngx_autocert_order_t *order, int cfd,
 
 
 /*
- * After the swap: <leaf> is the old live dir under its "<seg>.~N~" name. Remove
- * the pair this order replaced and the marker, move unknown entries back to the
- * live <dir>, and keep the rest.
+ * After the swap: <leaf> is the old live dir, which must stay because it holds
+ * files left out of the new one, because the swap is not <flushed>, or both.
+ * Remove the marker and, once the swap is flushed, the pair this order
+ * replaced. Move unknown entries back to the live <dir> and keep the rest.
  */
 static void
-ngx_autocert_order_keep_left_out_at(ngx_autocert_order_t *order, int cfd,
-    const char *leaf, const char *dir)
+ngx_autocert_order_keep_old_at(ngx_autocert_order_t *order, int cfd,
+    const char *leaf, const char *dir, ngx_uint_t flushed)
 {
     int          fd, i;
     const char  *names[4];
@@ -6693,7 +6728,7 @@ ngx_autocert_order_keep_left_out_at(ngx_autocert_order_t *order, int cfd,
     if (fd != -1) {
         ngx_autocert_keytype_pem_names(order->key_type, &names[0], &names[1],
                                        &names[2], &names[3]);
-        for (i = 0; i < 4; i++) {
+        for (i = 0; flushed && i < 4; i++) {
             (void) ngx_autocert_unlinkat(fd, names[i], 0);
         }
         (void) ngx_autocert_unlinkat(fd, NGX_AUTOCERT_RUNTIME_MARKER, 0);
@@ -6701,6 +6736,13 @@ ngx_autocert_order_keep_left_out_at(ngx_autocert_order_t *order, int cfd,
     }
 
     (void) ngx_autocert_order_restore_unknown_at(order, cfd, leaf, dir);
+
+    if (!flushed) {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: \"%s\" is published but not flushed to disk; "
+                      "its old files are kept in \"%s\"", dir, leaf);
+        return;
+    }
 
     ngx_log_error(NGX_LOG_WARN, order->log, 0,
                   "autocert: the files left out of \"%s\" are kept in \"%s\"",

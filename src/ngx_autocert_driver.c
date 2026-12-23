@@ -2176,8 +2176,9 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
             } else if (rc == NGX_ABORT) {
                 ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
                               "autocert: \"%V\" stored cert does not cover "
-                              "this name, is malformed, or does not match "
-                              "the stored private key; reissuing", name);
+                              "this name, is malformed, does not match the "
+                              "stored private key, or serving refuses its key "
+                              "or chain file; reissuing", name);
             } else {
                 ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
                               "autocert: cannot read stored key/chain \"%s\"",

@@ -47,6 +47,21 @@ static int no_links, fail_link, fail_open, crash_after_swap, real_owner;
 static const char *race_leaf;
 static mode_t race_type;
 
+/* Container flushes that fail (-1: all), and the order of the store's calls. */
+static int flush_errno, flush_faults;
+static unsigned unflushed_logs, refused_logs;
+static char trace[256];
+
+static void
+trace_call(char call)
+{
+    size_t len = strlen(trace);
+    if (len < sizeof(trace) - 1) {
+        trace[len] = call;
+        trace[len + 1] = '\0';
+    }
+}
+
 static void
 test_log(int err, const char *fmt, ...)
 {
@@ -56,6 +71,8 @@ test_log(int err, const char *fmt, ...)
     read_logs += strstr(fmt, "read staging") != NULL;
     left_logs += strstr(fmt, "cannot link or copy") != NULL;
     left_out_kept_logs += strstr(fmt, "files left out of") != NULL;
+    unflushed_logs += strstr(fmt, "published but not flushed") != NULL;
+    refused_logs += strstr(fmt, "cannot flush the last update") != NULL;
     if (strstr(fmt, "could not be renamed to keep") != NULL) {
         aside_err_logs++;
         aside_errno = err;
@@ -111,6 +128,7 @@ test_renameat2(int oldfd, const char *old, int newfd, const char *new,
         return NGX_ERROR;
     }
     ngx_int_t rc = ngx_autocert_renameat2(oldfd, old, newfd, new, flags);
+    trace_call(flags == RENAME_EXCHANGE ? 'x' : 'r');
     if (crash_after_swap && flags == RENAME_EXCHANGE) {
         _exit(rc == NGX_OK ? 0 : 1);
     }
@@ -190,9 +208,29 @@ test_fsync(int fd)
     return fsync(fd);
 }
 
+/* 'c' is a flush of the container, 'd' one of a certificate directory. */
+static int
+test_fsync_dir(int fd)
+{
+    struct stat st;
+
+    if (fstatat(fd, "marker.example", &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        trace_call('d');
+        return fsync(fd);
+    }
+    trace_call('c');
+    if (flush_faults != 0) {
+        flush_faults -= flush_faults > 0;
+        errno = flush_errno;
+        return -1;
+    }
+    return fsync(fd);
+}
+
 static int
 test_unlinkat(int fd, const char *leaf, int flags)
 {
+    trace_call('u');
     if (fail_unlink) {
         errno = fail_unlink;
         return -1;
@@ -228,6 +266,8 @@ test_fdopendir(int fd)
 #define ngx_autocert_fstat test_fstat
 #undef ngx_autocert_fsync
 #define ngx_autocert_fsync test_fsync
+#undef ngx_autocert_fsync_dir
+#define ngx_autocert_fsync_dir test_fsync_dir
 #define ngx_autocert_rt_fail_record(host, now) ((void)(host), (void)(now))
 #define ngx_autocert_backoff_record(state, name, ok) \
     ((void)(state), (void)(name), (void)(ok))
@@ -371,8 +411,8 @@ static ngx_int_t ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *,
     int, const char *, int, ngx_uint_t, ngx_uint_t *);
 static ngx_int_t ngx_autocert_order_set_aside_at(ngx_autocert_order_t *, int,
     u_char *);
-static void ngx_autocert_order_keep_left_out_at(ngx_autocert_order_t *, int,
-    const char *, const char *);
+static void ngx_autocert_order_keep_old_at(ngx_autocert_order_t *, int,
+    const char *, const char *, ngx_uint_t);
 static ngx_int_t ngx_autocert_order_swap_dirs_at(ngx_autocert_order_t *, int,
     const char *, const char *);
 static ngx_int_t ngx_autocert_order_write_tmp_at(ngx_autocert_order_t *, int,
@@ -1451,6 +1491,107 @@ test_other_owner_errors(ngx_autocert_order_t *order, int cfd)
     foreign_count = 0;
 }
 
+/* The generation n pair of one keytype is complete in <dir>. */
+static void
+check_pair(int cfd, const char *dir, int rsa, unsigned n)
+{
+    ngx_autocert_order_t  pair;
+    char                  key[64], chain[256];
+
+    generation(&pair, n, key, chain);
+    check_kept(cfd, in_dir(dir, pair_name[rsa][0]), key);
+    check_kept(cfd, in_dir(dir, pair_name[rsa][1]), chain);
+}
+
+/* The swap is flushed before any old file goes, and a failed flush keeps them. */
+static void
+test_flush(char *path, int certbot, ngx_cycle_t *cycle)
+{
+    ngx_autocert_order_t  order;
+    char                  key[64], chain[256];
+    unsigned              before = failures;
+    int                   cfd = start_store(&order, cycle, path, certbot);
+
+    unflushed_logs = refused_logs = 0;
+    flush_errno = EIO;
+
+    /* First issuance: the pair is live although the flush failed. */
+    flush_faults = -1;
+    trace[0] = '\0';
+    store_pair(&order, cfd, 0, 0);
+    CHECK(strcmp(trace, "drc") == 0, "first issuance: rename, then flush");
+    CHECK(unflushed_logs == 1, "unflushed first issuance is logged");
+    CHECK(!exists(cfd, STAGE), "first issuance leaves no staging dir");
+
+    /* Good renewal; an interrupted flush is repeated, not a failure. */
+    flush_errno = EINTR;
+    for (int intr = 0; intr < 3; intr += 2) {
+        flush_faults = intr;
+        trace[0] = '\0';
+        store_pair(&order, cfd, 0, 1);
+        CHECK(strncmp(trace, intr ? "dxcccu" : "dxcu", intr ? 6 : 4) == 0,
+              "renewal: swap, flush, then delete");
+        CHECK(!exists(cfd, STAGE) && unflushed_logs == 1,
+              "flushed renewal cleans up");
+    }
+    flush_errno = EIO;
+
+    /* Failed flush: both pairs are complete, only the marker goes. */
+    store_pair(&order, cfd, 1, 1);
+    write_text(cfd, LIVE "/README", "keep");
+    write_text(cfd, LIVE "/" NGX_AUTOCERT_RUNTIME_MARKER, LIVE);
+    flush_faults = -1;
+    trace[0] = '\0';
+    store_pair(&order, cfd, 0, 2);
+    CHECK(strcmp(trace, "dxcurd") == 0,
+          "failed flush: marker removed, README moved back, nothing else");
+    CHECK(unflushed_logs == 2, "unflushed renewal is logged");
+    check_pair(cfd, STAGE, 0, 1);
+    check_pair(cfd, STAGE, 1, 1);
+    check_pair(cfd, LIVE, 1, 1);
+    CHECK(!exists(cfd, STAGE "/" NGX_AUTOCERT_RUNTIME_MARKER),
+          "old marker is not kept");
+    check_text(cfd, LIVE "/README", "keep");
+
+    /* Still no flush: the next store must not touch either directory. */
+    trace[0] = '\0';
+    order.key_type = NGX_HTTP_AUTOCERT_KEY_P256;
+    generation(&order, 3, key, chain);
+    ngx_int_t rc = ngx_autocert_order_store(&order);
+    complete(&order, rc);
+    CHECK(rc == NGX_ERROR && refused_logs == 1, "store is refused and logged");
+    CHECK(strcmp(trace, "c") == 0, "refused store changes nothing");
+    check_pair(cfd, LIVE, 0, 2);
+    check_pair(cfd, STAGE, 0, 1);
+
+    /* The flush works again: first flush, then clear the old files. */
+    flush_faults = 0;
+    trace[0] = '\0';
+    store_pair(&order, cfd, 0, 4);
+    CHECK(strncmp(trace, "cu", 2) == 0, "leftover is flushed before deletion");
+    CHECK(!exists(cfd, STAGE) && !exists(cfd, ASIDE), "old files are cleared");
+    check_pair(cfd, LIVE, 1, 1);
+    check_text(cfd, LIVE "/README", "keep");
+
+    /* Files left out of the new dir: the whole old dir stays aside. */
+    make_foreign(cfd, LIVE "/privkey.rsa.pem", 0600);
+    flush_faults = -1;
+    store_pair(&order, cfd, 0, 5);
+    flush_faults = 0;
+    foreign_count = 0;
+    CHECK(unflushed_logs == 3, "unflushed left-out renewal is logged");
+    CHECK(!exists(cfd, STAGE) && !exists(cfd, LIVE "/privkey.rsa.pem"),
+          "foreign pair is left out");
+    check_pair(cfd, ASIDE, 0, 4);
+    check_pair(cfd, ASIDE, 1, 1);
+    store_pair(&order, cfd, 0, 6);
+    check_pair(cfd, ASIDE, 0, 4);
+
+    assert(close(cfd) == 0);
+    printf("TEST flush-order-%s: %s\n", certbot ? "certbot" : "secure",
+           failures == before ? "PASS" : "FAIL");
+}
+
 static void
 test_foreign(char *path, int certbot, ngx_cycle_t *cycle)
 {
@@ -1555,6 +1696,9 @@ main(int argc, char **argv)
         len = snprintf(path, sizeof(path), "%s/foreign-%d", argv[1], certbot);
         assert(len >= 0 && len < (int) sizeof(path));
         test_foreign(path, certbot, &cycle);
+        len = snprintf(path, sizeof(path), "%s/flush-%d", argv[1], certbot);
+        assert(len >= 0 && len < (int) sizeof(path));
+        test_flush(path, certbot, &cycle);
     }
     len = snprintf(path, sizeof(path), "%s/cleanup", argv[1]);
     assert(len >= 0 && len < (int) sizeof(path));

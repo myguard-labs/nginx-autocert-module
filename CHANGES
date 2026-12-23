@@ -1,5 +1,16 @@
 Changes unreleased
 
+    *) Bugfix: a stored or downloaded certificate with a PEM encryption
+       header made OpenSSL prompt for a passphrase on the console; it now
+       fails to load without a prompt.
+
+    *) Bugfix: a renewal deleted the old certificate files before the switch
+       to the new ones was flushed to disk, so on some filesystems a power
+       loss could lose both. A failed flush also reported a certificate that
+       was already in use as a failed order. The switch is now flushed first;
+       if that fails, the order succeeds, the error is logged and the old
+       files are kept until a later renewal can flush.
+
     *) Bugfix: an ACME renewalInfo suggestedWindow time was range checked
        before its UTC offset was applied, and its fraction of a second was
        ignored, so a window inside one second was discarded and one ending
@@ -135,6 +146,12 @@ Changes unreleased
        load the pair. This covers a key the worker cannot read, one that group
        or others can access (such as mode 0644), and one with another owner.
        The next renewal sweep now replaces the key and the certificate.
+
+    *) Bugfix: the renewal sweep now also replaces a stored pair whose key
+       or full chain is over 1 MiB, whose full chain cannot be read, or
+       whose full chain holds a malformed certificate after the first one.
+       Workers could not load such a pair, but it stayed in place until its
+       certificate came up for renewal.
 
     *) Bugfix: with an ECDSA and an RSA certificate for one name, a new
        certificate could not be stored if the files of the other key type

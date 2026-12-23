@@ -2579,7 +2579,8 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         goto done;
     }
 
-    leaf = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
+                             NULL);
     if (leaf == NULL) {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "autocert: no leaf cert in \"%s\"", chain_path);
@@ -3149,7 +3150,8 @@ ngx_autocert_pq_payload(u_char *data, ngx_autocert_pq_header_t *h,
     }
 
     ERR_clear_error();
-    leaf = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
+                             NULL);
     rc = leaf == NULL ? (ngx_http_autocert_openssl_error_transient(0)
                          ? NGX_ERROR : NGX_ABORT)
                       : ngx_http_autocert_read_intermediates(bio, chain);
@@ -4490,7 +4492,8 @@ ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c, SSL *ssl_conn,
         goto done;
     }
 
-    cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    cert = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
+                             NULL);
     if (cert == NULL) {
         ngx_log_error(NGX_LOG_ERR, c->log, 0,
                       "autocert: malformed tls-alpn-01 cert for \"%V\"", host);
