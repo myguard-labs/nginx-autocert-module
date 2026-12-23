@@ -2,9 +2,10 @@
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Execute the shipped sweep handler and pump to see when the next sweep is
- * armed. Certificate reads, orders and runtime work are modelled; a long
- * serial sweep is a clock that moves while the runtime pump runs.
+ * Execute the shipped sweep handler and pump to see in which order the names
+ * are served and when the next sweep is armed. Certificate reads, orders and
+ * runtime work are modelled; the clock moves while an order or the runtime
+ * pump runs.
  */
 #include <ngx_config.h>
 #include <ngx_core.h>
@@ -13,8 +14,16 @@
 #include "ngx_autocert_shared.h"
 #include <stdio.h>
 
+#define SLOTS      4               /* (CA, name, keytype) triples */
+#define MAX_SLOTS  32              /* the same in the long sweep */
+#define LONG_TIME  (90 * 24 * 60 * 60)
+
 static time_t      fake_now = 1700000000;
-static time_t      due_at;         /* 0: the name is due */
+static time_t      due_at[MAX_SLOTS];  /* 0: the slot is due */
+static time_t      window[MAX_SLOTS];  /* an issued certificate is due after this */
+static unsigned    fails[MAX_SLOTS];   /* the next orders of the slot fail */
+static unsigned    runtime_left;   /* runtime orders still queued */
+static char        served[1024];   /* '0' + slot, R: runtime order */
 static time_t      sweep_takes;
 static ngx_int_t   start_result;
 static ngx_msec_t  delay;
@@ -46,6 +55,12 @@ static unsigned    failures;
 #define ngx_exiting 0
 
 typedef struct {
+    ngx_str_t    domain;
+    void        *data;
+    ngx_uint_t   key_type;
+} ngx_autocert_order_t;
+
+typedef struct {
     time_t      next_eligible;
     ngx_uint_t  fails;
 } ngx_autocert_backoff_t;
@@ -68,23 +83,48 @@ typedef struct {
     time_t                       ari_hold;
 } ngx_autocert_ca_state_t;
 
-static ngx_autocert_backoff_t    slot;
-static ngx_autocert_ca_state_t   ca_state;
-static ngx_autocert_ca_state_t  *ngx_autocert_ca_states = &ca_state;
-static ngx_uint_t                ngx_autocert_ca_states_n = 1;
+static ngx_autocert_backoff_t    slots[MAX_SLOTS];
+static ngx_autocert_ca_state_t   ca_state[MAX_SLOTS];
+static ngx_autocert_ca_state_t  *ngx_autocert_ca_states = ca_state;
+static ngx_uint_t                ngx_autocert_ca_states_n;
+static ngx_autocert_order_t      order;
 static ngx_autocert_conf_t       test_conf;
 static void                     *ngx_autocert_order;
 static void                     *ngx_autocert_ari_pool;
 static void                     *ngx_autocert_pqc_paused;
 static ngx_event_t               ngx_autocert_sched_timer;
+volatile ngx_msec_t              ngx_current_msec;
 ngx_uint_t  ngx_autocert_runtime_poll_order, ngx_autocert_sched_ca,
     ngx_autocert_sched_index, ngx_autocert_sched_kt,
     ngx_autocert_sched_cur_ca, ngx_autocert_sched_cur,
-    ngx_autocert_pqc_ca, ngx_autocert_pqc_index, ngx_autocert_pqc_revisit;
+    ngx_autocert_sched_runtime, ngx_autocert_sched_mark_ca,
+    ngx_autocert_sched_mark_index, ngx_autocert_sched_mark_kt,
+    ngx_autocert_sched_replayed, ngx_autocert_pqc_ca, ngx_autocert_pqc_index,
+    ngx_autocert_pqc_revisit;
 time_t  ngx_autocert_sched_classic_at, ngx_autocert_sched_due_at,
     ngx_autocert_sched_window, ngx_autocert_sched_sweep_start;
 
 static void ngx_autocert_sched_pump(ngx_cycle_t *cycle);
+static void ngx_autocert_order_complete(ngx_autocert_order_t *done,
+    ngx_int_t rc);
+
+/* Each name is '0' + its first slot. */
+static ngx_uint_t
+slot_of(ngx_str_t *name, ngx_uint_t key_type)
+{
+    return name->data[0] - '0' + key_type - 1;
+}
+
+static void
+serve(char c)
+{
+    size_t  n = strlen(served);
+
+    if (n < sizeof(served) - 1) {
+        served[n] = c;
+        served[n + 1] = '\0';
+    }
+}
 
 ngx_int_t
 ngx_autocert_get_conf(ngx_cycle_t *cycle, ngx_autocert_conf_t *out)
@@ -110,12 +150,12 @@ ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 {
     (void) cycle;
     (void) acf;
-    (void) name;
-    (void) key_type;
-    if (due_at == 0 || fake_now >= due_at) {
+    if (fake_now >= due_at[slot_of(name, key_type)]) {
         return 1;
     }
-    *next_at = due_at;
+    if (next_at != NULL) {
+        *next_at = due_at[slot_of(name, key_type)];
+    }
     return 0;
 }
 
@@ -135,12 +175,15 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     (void) cycle;
     (void) acf;
     (void) state;
-    (void) name;
-    (void) key_type;
-    (void) runtime;
     (void) pqc;
     if (start_result == NGX_OK) {
-        ngx_autocert_order = &slot;
+        CHECK(ngx_autocert_order == NULL, "one order at a time");
+        order.domain = *name;
+        order.key_type = key_type;
+        order.data = cycle;
+        ngx_autocert_order = &order;
+        ngx_autocert_sched_runtime = runtime;
+        serve(runtime ? 'R' : (char) ('0' + slot_of(name, key_type)));
     }
     return start_result;
 }
@@ -159,18 +202,22 @@ static void
 ngx_autocert_backoff_record(ngx_autocert_ca_state_t *state, ngx_uint_t index,
     ngx_uint_t success)
 {
-    (void) success;
-    state->backoff[index].next_eligible = fake_now + 3600;
+    state->backoff[index].next_eligible = success ? 0 : fake_now + 3600;
 }
 
 static void
 ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_uint_t maintenance)
 {
-    (void) cycle;
-    (void) acf;
+    static ngx_str_t  host = ngx_string("0");
+
     (void) maintenance;
     fake_now += sweep_takes;
+    if (runtime_left != 0) {
+        runtime_left--;
+        (void) ngx_autocert_start_order_for(cycle, acf, &ca_state[0], &host,
+                                            1, 1, 0);
+    }
 }
 
 static void
@@ -199,16 +246,226 @@ ngx_autocert_ari_enabled(ngx_autocert_ca_state_t *state,
 #include "sched_rearm.inc"
 
 static void
-sweep(ngx_cycle_t *cycle, time_t due, time_t takes)
+ngx_autocert_order_complete(ngx_autocert_order_t *done, ngx_int_t rc)
+{
+    if (!ngx_autocert_sched_runtime) {
+        ngx_autocert_backoff_record(
+            &ngx_autocert_ca_states[ngx_autocert_sched_cur_ca],
+            ngx_autocert_sched_cur, rc == NGX_OK);
+    }
+    ngx_autocert_order = NULL;
+    ngx_autocert_sched_pump(done->data);
+}
+
+/* The sweep order in flight ends after `takes` seconds. */
+static void
+finish_order(time_t takes)
+{
+    ngx_uint_t  i = slot_of(&order.domain, order.key_type);
+    ngx_int_t   rc = NGX_OK;
+
+    fake_now += takes;
+    if (!ngx_autocert_sched_runtime) {
+        if (fails[i] != 0) {
+            fails[i]--;
+            rc = NGX_ERROR;
+        } else {
+            due_at[i] = fake_now + window[i];
+        }
+    }
+    ngx_autocert_order_issued(&order, rc);
+}
+
+/* Spread the slots over `cas` CAs with `n` names of `nkt` key types each. */
+static void
+layout(ngx_uint_t cas, ngx_uint_t n, ngx_uint_t nkt)
+{
+    static u_char      digits[MAX_SLOTS];
+    static ngx_uint_t  kts[] = { 1, 2, 3, 4 };
+    static ngx_str_t   name[MAX_SLOTS];
+    static ngx_array_t names[MAX_SLOTS], key_types;
+    static ngx_autocert_ca_entry_t  entry[MAX_SLOTS];
+    ngx_uint_t         c, i;
+
+    ngx_memzero(slots, sizeof(slots));
+    ngx_memzero(ca_state, sizeof(ca_state));
+    ngx_memzero(fails, sizeof(fails));
+    for (i = 0; i < cas * n; i++) {
+        name[i].len = 1;
+        name[i].data = &digits[i * nkt];
+        digits[i * nkt] = '0' + i * nkt;
+    }
+    for (c = 0; c < cas; c++) {
+        names[c].elts = &name[c * n];
+        names[c].nelts = n;
+        entry[c].names = &names[c];
+        ca_state[c].entry = &entry[c];
+        ca_state[c].account = &order;
+        ca_state[c].account_live = 1;
+        ca_state[c].backoff = &slots[c * n * nkt];
+        ca_state[c].backoff_n = n * nkt;
+        ca_state[c].backoff_nkt = nkt;
+    }
+    ngx_autocert_ca_states_n = cas;
+    key_types.elts = kts;
+    key_types.nelts = nkt;
+    test_conf.cert_key_types = &key_types;
+    ngx_autocert_order = NULL;
+    runtime_left = 0;
+}
+
+static void
+start_sweep(ngx_cycle_t *cycle, time_t takes)
 {
     ngx_event_t  ev;
 
     ngx_memzero(&ev, sizeof(ev));
     ev.data = cycle;
-    due_at = due;
     sweep_takes = takes;
     delay = 0;
+    served[0] = '\0';
     ngx_autocert_sched_handler(&ev);
+}
+
+static void
+sweep(ngx_cycle_t *cycle, time_t due, time_t takes)
+{
+    due_at[0] = due;
+    start_sweep(cycle, takes);
+}
+
+/* Sweep to the end, each order taking `takes` seconds, and compare the order
+ * in which the slots were served. */
+static void
+expect(ngx_cycle_t *cycle, time_t takes, const char *want, const char *what)
+{
+    unsigned  n;
+
+    start_sweep(cycle, 0);
+    for (n = 0; ngx_autocert_order != NULL && n < 20; n++) {
+        finish_order(takes);
+    }
+    if (strcmp(served, want) != 0) {
+        printf("FAIL: %s: served %s, want %s\n", what, served, want);
+        failures++;
+    }
+    CHECK(ngx_autocert_order == NULL && delay != 0, "the sweep ends");
+}
+
+static void
+test_order(ngx_cycle_t *cycle, ngx_uint_t cas, ngx_uint_t n, ngx_uint_t nkt)
+{
+    const ngx_msec_t  ceiling = 12 * 60 * 60 * 1000;
+    ngx_uint_t        i;
+
+    printf("layout: %lu CAs, %lu names, %lu key types\n", (unsigned long) cas,
+           (unsigned long) n, (unsigned long) nkt);
+
+    for (i = 0; i < SLOTS; i++) {
+        window[i] = LONG_TIME;
+    }
+
+    /* No deadline passes: plain cursor order, regular interval. */
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    due_at[0] = fake_now + LONG_TIME;
+    expect(cycle, 900, "123", "no deadline in the sweep");
+    CHECK(delay == ceiling, "no deadline keeps the interval");
+
+    /* Slot 0 falls due while the order of slot 1 runs. */
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    due_at[0] = fake_now + 600;
+    expect(cycle, 900, "1023", "a passed deadline goes before the next order");
+    CHECK(delay == ceiling, "a served deadline keeps the interval");
+
+    /* The same at the exact second, and one second before it. */
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    due_at[0] = fake_now + 900;
+    expect(cycle, 900, "1023", "a deadline reached as an order ends");
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    due_at[0] = fake_now + 901;
+    expect(cycle, 900, "1203", "a deadline one second ahead waits");
+
+    /* A failed order keeps its backoff when the scan goes back. */
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    due_at[0] = fake_now + 1500;
+    fails[1] = 1;
+    expect(cycle, 900, "1203", "a failed order is held by its backoff");
+
+    /* Slots 0 and 1 fall due again during each other's order. Every later
+     * slot still gets its turn: two repeated orders, then two new ones. The
+     * rest waits for the 60 s floor. */
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    window[0] = window[1] = 600;
+    expect(cycle, 900, "01012301", "short certificates do not starve others");
+    CHECK(delay == NGX_AUTOCERT_SCHED_FLOOR,
+          "a deadline left at the end rescans at the floor");
+
+    /* That sweep ended right after repeated orders; the next starts clean. */
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    window[0] = window[1] = LONG_TIME;
+    due_at[0] = fake_now + 600;
+    expect(cycle, 900, "1023", "repeated orders do not count in a new sweep");
+
+    /* One short certificate alternates with the other names. */
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    window[0] = 600;
+    expect(cycle, 900, "0102030", "one short certificate takes every turn");
+
+    /* The same while runtime orders follow the last name. */
+    layout(cas, n, nkt);
+    for (i = 0; i < SLOTS; i++) {
+        due_at[i] = fake_now + LONG_TIME;
+    }
+    due_at[0] = fake_now + 600;
+    runtime_left = 3;
+    expect(cycle, 900, "R0R0R0", "a deadline goes before a runtime order");
+
+    /* One runtime order is enough after two repeated orders. */
+    layout(cas, n, nkt);
+    due_at[0] = due_at[1] = fake_now + 600;
+    window[1] = 600;
+    runtime_left = 3;
+    expect(cycle, 900, "R01R01R01", "two deadlines go before a runtime order");
+}
+
+/* Every certificate falls due again during the next order. The orders until
+ * the last slot is served may grow with the slots, not with their square. */
+static void
+test_long_sweep(ngx_cycle_t *cycle, ngx_uint_t cas, ngx_uint_t n,
+    ngx_uint_t nkt)
+{
+    const ngx_uint_t  total = cas * n * nkt;
+    const char        last = (char) ('0' + total - 1);
+    ngx_uint_t        i;
+    size_t            orders;
+
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    for (i = 0; i < total; i++) {
+        window[i] = 600;
+    }
+
+    start_sweep(cycle, 0);
+    while (ngx_autocert_order != NULL && strchr(served, last) == NULL
+           && strlen(served) < sizeof(served) - 1)
+    {
+        finish_order(900);
+    }
+    orders = strlen(served);
+    printf("long sweep: %lu CAs, %lu names, %lu key types: %lu orders\n",
+           (unsigned long) cas, (unsigned long) n, (unsigned long) nkt,
+           (unsigned long) orders);
+    CHECK(strchr(served, last) != NULL, "the last name is served");
+    CHECK(orders <= 3 * total, "orders before the last name stay linear");
+    CHECK(orders > total, "passed deadlines are served during the sweep");
 }
 
 int
@@ -216,29 +473,14 @@ main(void)
 {
     static ngx_log_t        log;
     static ngx_cycle_t      cycle;
-    static ngx_str_t        name = ngx_string("a.example");
-    static ngx_uint_t       key_type = 1;
-    static ngx_array_t      names, key_types;
-    static ngx_autocert_ca_entry_t  entry;
     static int              zone;
     const ngx_msec_t        ceiling = 12 * 60 * 60 * 1000;
 
     cycle.log = &log;
-    names.elts = &name;
-    names.nelts = 1;
-    key_types.elts = &key_type;
-    key_types.nelts = 1;
-    entry.names = &names;
-    ca_state.entry = &entry;
-    ca_state.account = &zone;
-    ca_state.account_live = 1;
-    ca_state.backoff = &slot;
-    ca_state.backoff_n = 1;
-    ca_state.backoff_nkt = 1;
     test_conf.configured = 1;
     test_conf.challenge_zone = (ngx_shm_zone_t *) &zone;
-    test_conf.cert_key_types = &key_types;
     test_conf.renew_before = 30 * 24 * 60 * 60;
+    layout(1, 1, 1);
 
     start_result = NGX_ERROR;
 
@@ -260,16 +502,29 @@ main(void)
     CHECK(delay == 2400 * 1000, "a held name waits for its backoff");
 
     /* An order that runs for a long time and fails. */
-    slot.next_eligible = 0;
+    slots[0].next_eligible = 0;
     start_result = NGX_OK;
     sweep(&cycle, 0, 0);
     CHECK(delay == 0 && ngx_autocert_order != NULL, "an order is in flight");
     fake_now += 600;
     ngx_autocert_order = NULL;
-    ngx_autocert_backoff_record(&ca_state, 0, 0);
+    ngx_autocert_backoff_record(&ca_state[0], 0, 0);
     sweep_takes = 0;
     ngx_autocert_sched_pump(&cycle);
     CHECK(delay == 3600 * 1000, "a long failed order waits for its backoff");
+
+    test_order(&cycle, 1, 4, 1);
+    test_order(&cycle, 1, 1, 4);
+    test_order(&cycle, 4, 1, 1);
+    test_order(&cycle, 1, 2, 2);
+    test_order(&cycle, 2, 2, 1);
+    test_order(&cycle, 2, 1, 2);
+
+    test_long_sweep(&cycle, 1, 8, 1);
+    test_long_sweep(&cycle, 1, 16, 1);
+    test_long_sweep(&cycle, 1, 32, 1);
+    test_long_sweep(&cycle, 32, 1, 1);
+    test_long_sweep(&cycle, 4, 4, 2);
 
     printf("sched-rearm: %u failures\n", failures);
     return failures ? 1 : 0;

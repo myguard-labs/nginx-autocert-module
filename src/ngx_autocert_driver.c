@@ -989,9 +989,20 @@ static ngx_uint_t ngx_autocert_sched_kt;     /* next keytype for that name */
  * value costs one extra rescan, never a missed renewal. */
 static time_t               ngx_autocert_sched_classic_at;
 /* Earliest renewal deadline, or transient-read retry time, of a certificate
- * the current classical scan found not due. One that passes before the scan
- * ends rearms at the floor. */
+ * the current classical scan found not due or renewed. One that passes sends
+ * the cursor back before the next order (ngx_autocert_sched_recheck); one that
+ * is still open when the scan ends rearms at the floor. */
 static time_t               ngx_autocert_sched_due_at;
+/* Where the cursor stood when the last recheck of passed deadlines went back
+ * to the first name. */
+static ngx_uint_t               ngx_autocert_sched_mark_ca;
+static ngx_uint_t               ngx_autocert_sched_mark_index;
+static ngx_uint_t               ngx_autocert_sched_mark_kt;
+/* Orders repeated up to that point and not yet matched by an order beyond it.
+ * The next recheck waits until this is 0 and the cursor is past the mark, or
+ * for a runtime order: certificates that keep falling due at most triple the
+ * orders before the last name. */
+static ngx_uint_t               ngx_autocert_sched_replayed;
 /* Smallest renewal window of any classical certificate read since the sweep
  * started, 0: none. The sweep interval is at most half of it. */
 static time_t               ngx_autocert_sched_window;
@@ -1055,6 +1066,9 @@ static ngx_autocert_rt_fail_t ngx_autocert_rt_fail[NGX_AUTOCERT_RT_FAIL_HOSTS];
 static void ngx_autocert_sched_handler(ngx_event_t *ev);
 static void ngx_autocert_sched_pump(ngx_cycle_t *cycle);
 static void ngx_autocert_sched_classic_note(time_t at);
+static void ngx_autocert_sched_rescan(void);
+static ngx_uint_t ngx_autocert_sched_past_mark(void);
+static void ngx_autocert_sched_recheck(void);
 static ngx_uint_t ngx_autocert_pqc_due(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_str_t *name,
     ngx_autocert_pqc_attempt_t *attempt);
@@ -1175,11 +1189,7 @@ ngx_autocert_sched_handler(ngx_event_t *ev)
 
     ngx_log_debug0(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                    "autocert: scheduler sweep starting");
-    ngx_autocert_sched_ca = 0;
-    ngx_autocert_sched_index = 0;
-    ngx_autocert_sched_kt = 0;
-    ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
-    ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
+    ngx_autocert_sched_rescan();
     ngx_autocert_sched_window = 0;
     if (ngx_autocert_pqc_paused == NULL) {
         ngx_autocert_pqc_ca = 0;
@@ -1346,6 +1356,63 @@ ngx_autocert_sched_classic_note(time_t at)
 }
 
 
+/* Put the classical cursor back at the first name and forget what the previous
+ * scan learned. */
+static void
+ngx_autocert_sched_rescan(void)
+{
+    ngx_autocert_sched_ca = 0;
+    ngx_autocert_sched_index = 0;
+    ngx_autocert_sched_kt = 0;
+    ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
+    ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
+    ngx_autocert_sched_mark_ca = 0;
+    ngx_autocert_sched_mark_index = 0;
+    ngx_autocert_sched_mark_kt = 0;
+    ngx_autocert_sched_replayed = 0;
+}
+
+
+static ngx_uint_t
+ngx_autocert_sched_past_mark(void)
+{
+    if (ngx_autocert_sched_ca != ngx_autocert_sched_mark_ca) {
+        return ngx_autocert_sched_ca > ngx_autocert_sched_mark_ca;
+    }
+    if (ngx_autocert_sched_index != ngx_autocert_sched_mark_index) {
+        return ngx_autocert_sched_index > ngx_autocert_sched_mark_index;
+    }
+    return ngx_autocert_sched_kt > ngx_autocert_sched_mark_kt;
+}
+
+
+/* If a certificate the cursor passed has fallen due since, go back for it
+ * before the next order. The names in between are read again, each is ordered
+ * at most once, and the scan then goes on where it was. */
+static void
+ngx_autocert_sched_recheck(void)
+{
+    ngx_uint_t  ca = ngx_autocert_sched_ca;
+    ngx_uint_t  index = ngx_autocert_sched_index;
+    ngx_uint_t  kt = ngx_autocert_sched_kt;
+
+    if (ngx_autocert_sched_due_at > ngx_time()
+        || ngx_autocert_sched_replayed > 0
+        || !ngx_autocert_sched_past_mark())
+    {
+        return;
+    }
+
+    ngx_log_debug0(NGX_LOG_DEBUG_CORE, ngx_cycle->log, 0,
+                   "autocert: renewal deadline passed during sweep; "
+                   "rechecking");
+    ngx_autocert_sched_rescan();
+    ngx_autocert_sched_mark_ca = ca;
+    ngx_autocert_sched_mark_index = index;
+    ngx_autocert_sched_mark_kt = kt;
+}
+
+
 /* The sweep interval for a renewal window: half of it, at most `ceiling`.
  * The caller applies the floor. */
 static ngx_msec_t
@@ -1406,6 +1473,8 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                       "autocert: no challenge zone; cannot run order");
         goto rearm;
     }
+
+    ngx_autocert_sched_recheck();
 
     /*
      * Cursors: CA engine -> name within that CA -> keytype for that name. Each
@@ -2351,11 +2420,7 @@ ngx_autocert_pqc_pause(ngx_autocert_order_t *order)
     ngx_autocert_order = NULL;
     ngx_autocert_order_pool = NULL;
 
-    ngx_autocert_sched_ca = 0;
-    ngx_autocert_sched_index = 0;
-    ngx_autocert_sched_kt = 0;
-    ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
-    ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
+    ngx_autocert_sched_rescan();
     ngx_autocert_sched_pump(cycle);
 }
 
@@ -2485,11 +2550,7 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
          * runs only once the earliest deadline noted by the last full scan
          * has passed: otherwise a chain of GETs would repeat it unchanged. */
         if (ngx_time() >= ngx_autocert_sched_classic_at) {
-            ngx_autocert_sched_ca = 0;
-            ngx_autocert_sched_index = 0;
-            ngx_autocert_sched_kt = 0;
-            ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
-            ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
+            ngx_autocert_sched_rescan();
         }
         ngx_autocert_sched_pump(cycle);
     }
@@ -3400,17 +3461,37 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
 
 
 /* A classical order ended. The sweep cursor is already past its name, so
- * read a new certificate now: its window bounds the next sweep. */
+ * read a new certificate now: its window bounds the next sweep, and its
+ * deadline may pass before this one ends. */
 static void
 ngx_autocert_order_issued(ngx_autocert_order_t *order, ngx_int_t rc)
 {
     ngx_cycle_t          *cycle = order->data;
     ngx_autocert_conf_t   acf;
+    time_t                next_at = NGX_MAX_TIME_T_VALUE;
 
     if (rc == NGX_OK && ngx_autocert_get_conf(cycle, &acf) == NGX_OK) {
         (void) ngx_autocert_name_due(cycle, &acf, &order->domain,
-                                     order->key_type, NULL);
+                                     order->key_type, &next_at);
+        if (!ngx_autocert_sched_runtime) {
+            ngx_autocert_sched_due_at = ngx_min(ngx_autocert_sched_due_at,
+                                                next_at);
+        }
         ngx_autocert_sched_tighten();
+    }
+
+    if (ngx_autocert_sched_runtime) {
+        /* Runtime work had its turn: allow another recheck. */
+        ngx_autocert_sched_mark_ca = 0;
+        ngx_autocert_sched_mark_index = 0;
+        ngx_autocert_sched_mark_kt = 0;
+        ngx_autocert_sched_replayed = 0;
+
+    } else if (!ngx_autocert_sched_past_mark()) {
+        ngx_autocert_sched_replayed++;
+
+    } else if (ngx_autocert_sched_replayed > 0) {
+        ngx_autocert_sched_replayed--;
     }
 
     ngx_autocert_order_complete(order, rc);
@@ -3534,11 +3615,7 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
 
     /* A certificate may have entered its renewal window while this lab order
      * ran. Classical work gets a fresh scan before the next PQ name. */
-    ngx_autocert_sched_ca = 0;
-    ngx_autocert_sched_index = 0;
-    ngx_autocert_sched_kt = 0;
-    ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
-    ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
+    ngx_autocert_sched_rescan();
     ngx_autocert_sched_pump(cycle);
 }
 

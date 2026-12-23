@@ -16,7 +16,8 @@ DRIVER="$ROOT/src/ngx_autocert_driver.c"
 sed -n '/^#define NGX_AUTOCERT_SCHED_INTERVAL[[:space:]]/,+1p' "$DRIVER" >"$BUILD/sched_rearm.inc"
 sed -n '/^#define NGX_AUTOCERT_SCHED_FLOOR[[:space:]].*60 \* 1000/p;
 	/^#define NGX_AUTOCERT_PQC_UNKNOWN_RETRY[[:space:]]/p' "$DRIVER" >>"$BUILD/sched_rearm.inc"
-for fn in sched_classic_note sweep_interval sched_handler sched_pump; do
+for fn in sched_classic_note sched_rescan sched_past_mark sched_recheck sweep_interval sched_tighten \
+	sched_handler sched_pump order_issued; do
 	name="ngx_autocert_$fn"
 	start=$(slice_find_start "$DRIVER" "$name")
 	slice_function "$DRIVER" "$start" "$name" >>"$BUILD/sched_rearm.inc"
