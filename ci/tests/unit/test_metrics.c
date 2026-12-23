@@ -60,6 +60,7 @@ void *ngx_alloc(size_t size, ngx_log_t *log)
 /* Stand-ins for the slab pool: malloc with a budget, and a lock that only
  * checks every operation pairs it and allocates inside it. */
 static int  locked, lock_errors, slab_left = 100000, slab_live;
+static size_t  slab_max = (size_t) -1;     /* larger requests do not fit */
 
 void ngx_shmtx_lock(ngx_shmtx_t *mtx);
 void ngx_shmtx_lock(ngx_shmtx_t *mtx)
@@ -78,7 +79,7 @@ void *ngx_slab_alloc_locked(ngx_slab_pool_t *pool, size_t size)
     if (locked != 1) {
         lock_errors++;
     }
-    if (slab_left == 0) {
+    if (slab_left == 0 || size > slab_max) {
         return NULL;
     }
     p = malloc(size);
@@ -392,6 +393,7 @@ test_odd_characters(void)
     ngx_str_set(&c[0].key_type, "p384");
     c[0].status = NGX_AUTOCERT_METRICS_CERT_VALID;
     c[0].not_after = 1767225600;
+    c[0].renew_at = 1766620800;
 
     rt[0].name = c[0].name;
     rt[0].state = 3;
@@ -414,6 +416,10 @@ test_odd_characters(void)
           "name=\"a\\\"b\\\\c\\nd?e?f?g?h?i\",key_type=\"p384\"} 1767225600\n")
           != NULL,
           "odd: quote/backslash/LF escaped, CR/TAB/DEL/high bytes -> '?'");
+    CHECK(strstr(b,
+          "autocert_certificate_renewal_timestamp_seconds{"
+          "name=\"a\\\"b\\\\c\\nd?e?f?g?h?i\",key_type=\"p384\"} 1766620800\n")
+          != NULL, "odd: renewal time of a valid leaf");
     CHECK(strstr(b, "autocert_runtime_request_state{name=\"a\\\"b") != NULL,
           "odd: registry name escaped the same way");
 
@@ -518,12 +524,12 @@ test_many(void)
 
     /* 2 fixed + certs + valid + pq(3) + pq valid(1) + 5 counts + 64 state
      * + 64 failures + 32 last_attempt + 22 next_eligible (i % 3 == 0). */
-    CHECK(samples == (int) (2 + MANY + valid + 3 + 1 + 5 + 64 + 64 + 32 + 22),
+    CHECK(samples == (int) (2 + MANY + 2 * valid + 3 + 1 + 5 + 64 + 64 + 32 + 22),
           "many: every expected sample present");
 
-    /* 11 families in use, two header lines each. */
+    /* 12 families in use, two header lines each. */
     lines = count_lines(b);
-    CHECK(lines == (ngx_uint_t) samples + 2 * 11, "many: one TYPE per family");
+    CHECK(lines == (ngx_uint_t) samples + 2 * 12, "many: one TYPE per family");
 
     CHECK(strstr(b, "autocert_metrics_names_omitted 17\n") != NULL,
           "many: omitted count reported");
@@ -585,6 +591,8 @@ test_omitted_families(void)
           "sparse: missing slot reported");
     CHECK(strstr(b, "autocert_certificate_expiry_timestamp_seconds") == NULL,
           "sparse: no expiry family without a valid leaf");
+    CHECK(strstr(b, "autocert_certificate_renewal_timestamp") == NULL,
+          "sparse: no renewal family without a valid leaf");
     CHECK(strstr(b, "autocert_pq_certificate_expiry") == NULL,
           "sparse: no PQ expiry family without a valid snapshot");
     CHECK(strstr(b, "autocert_runtime_requests{state=\"denied\"} 0\n") != NULL,
@@ -829,6 +837,76 @@ test_order_table(void)
 }
 
 
+/* Only the fields the sliced sync pass reads. */
+typedef struct {
+    ngx_array_t  *key_types;
+    ngx_uint_t    key_type;
+    ngx_array_t  *names;
+    ngx_array_t  *ca_list;
+} ngx_http_autocert_main_conf_t;
+
+typedef struct {
+    ngx_str_t     pqc_profile;
+    ngx_array_t  *names;
+} ngx_autocert_ca_entry_t;
+
+#include "generated_metrics_sync.inc"
+
+
+static void
+test_sync_pass_full_zone(void)
+{
+    ngx_str_t                      names[2], pq_name;
+    ngx_array_t                    cfg, pq_names, cas;
+    ngx_slab_pool_t                pool;
+    ngx_autocert_ca_entry_t        ca;
+    ngx_autocert_metrics_order_t   o;
+    ngx_http_autocert_main_conf_t  amcf;
+
+    memset(&pool, 0, sizeof(pool));
+    memset(&amcf, 0, sizeof(amcf));
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&pq_names, 0, sizeof(pq_names));
+    memset(&cas, 0, sizeof(cas));
+    memset(&ca, 0, sizeof(ca));
+
+    CHECK(ngx_autocert_metrics_table_init(&pool) == NGX_OK, "pass: init");
+
+    ngx_str_set(&names[0], "a-much-longer-name-that-does-not-fit.example.test");
+    ngx_str_set(&names[1], "b.test");
+    ngx_str_set(&pq_name, "p.test");
+
+    cfg.elts = names;
+    cfg.nelts = 2;
+    pq_names.elts = &pq_name;
+    pq_names.nelts = 1;
+    ngx_str_set(&ca.pqc_profile, "mldsa");
+    ca.names = &pq_names;
+    cas.elts = &ca;
+    cas.nelts = 1;
+    amcf.names = &cfg;
+    amcf.ca_list = &cas;
+
+    /* Room for the short names only. */
+    slab_max = offsetof(ngx_autocert_metrics_node_t, name) + names[1].len;
+
+    CHECK(ngx_autocert_metrics_sync_pass(&amcf, &pool, 1) == NGX_ERROR,
+          "pass: full zone reported");
+    ngx_autocert_metrics_lookup(&pool, &names[0], 0, &o);
+    CHECK(!o.known, "pass: the name that does not fit has no entry");
+    ngx_autocert_metrics_lookup(&pool, &names[1], 0, &o);
+    CHECK(o.known, "pass: a later shorter name is still added");
+    ngx_autocert_metrics_lookup(&pool, &pq_name, NGX_AUTOCERT_METRICS_KEY_PQ,
+                                &o);
+    CHECK(o.known, "pass: the PQ names are still added");
+
+    slab_max = (size_t) -1;
+    ngx_autocert_metrics_sync_begin(&pool);
+    ngx_autocert_metrics_sync_sweep(&pool);
+    free(pool.data);
+}
+
+
 static void
 test_order_families(void)
 {
@@ -969,6 +1047,7 @@ main(void)
     test_overflow();
     test_boundaries();
     test_order_table();
+    test_sync_pass_full_zone();
     test_order_families();
 
     if (failures) {

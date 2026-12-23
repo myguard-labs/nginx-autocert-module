@@ -31,6 +31,7 @@
 #include "ngx_http_autocert_conf.h"
 #include "ngx_http_autocert_crypto.h"
 #include "ngx_autocert_requests.h"
+#include "ngx_autocert_pqdue.h"
 #include "ngx_autocert_ratecap.h"
 #include "ngx_autocert_serve.h"
 #include "ngx_autocert_metrics.h"
@@ -274,6 +275,7 @@ ngx_autocert_metrics_read_cert(ngx_http_autocert_main_conf_t *amcf,
 
     c->status = NGX_AUTOCERT_METRICS_CERT_INVALID;
     c->not_after = 0;
+    c->renew_at = 0;
 
     if (amcf->path.len == 0) {
         c->status = NGX_AUTOCERT_METRICS_CERT_MISSING;
@@ -342,6 +344,10 @@ ngx_autocert_metrics_read_cert(ngx_http_autocert_main_conf_t *amcf,
             break;
         }
         c->status = NGX_AUTOCERT_METRICS_CERT_VALID;
+        c->renew_at = c->not_after
+                      - ngx_autocert_renew_window(amcf->renew_before,
+                                                  info.not_before,
+                                                  c->not_after);
         break;
     case NGX_DECLINED:
         c->status = NGX_AUTOCERT_METRICS_CERT_MISSING;

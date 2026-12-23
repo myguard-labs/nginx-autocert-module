@@ -1,5 +1,14 @@
 Changes unreleased
 
+    *) Feature: autocert_metrics exports
+       autocert_certificate_renewal_timestamp_seconds, the time from which
+       each stored certificate's renewal is due. The next renewal sweep, up to
+       12 hours later, starts the order. The example overdue alert and the
+       dashboard use it, so they no longer need 90 days of Prometheus history.
+
+    *) Bugfix: a certificate that fell due while a long renewal sweep was
+       running was not rechecked until the next regular sweep.
+
     *) Feature: autocert_metrics now exports order results per configured
        name: autocert_orders_total (success, failure),
        autocert_pq_orders_total (also declined, when the CA does not offer

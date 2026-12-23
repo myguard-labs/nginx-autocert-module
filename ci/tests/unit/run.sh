@@ -275,6 +275,16 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 # autocert_metrics Prometheus text writer and label escaping
 # (ngx_autocert_metrics_fmt.h), checked by a strict 0.0.4 reader in the test.
 # Header-only; links ONLY ngx_string.o, same idiom as test_pqdue.c above.
+# The sync pass is static in ngx_autocert_metrics.c: slice it, do not copy it.
+(
+	# shellcheck source=ci/tests/unit/lib/slice.sh
+	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
+	src="$WORKSPACE/src/ngx_autocert_metrics.c"
+	for fn in ngx_autocert_metrics_key_types ngx_autocert_metrics_sync_pass; do
+		start=$(slice_find_start "$src" "$fn") &&
+			slice_function "$src" "$start" "$fn" || exit 1
+	done
+) >"$WORKSPACE/ci/tests/unit/generated_metrics_sync.inc"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_metrics.c" \
@@ -307,6 +317,10 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 # consecutive secure/certbot renewals and failed-transaction/trust controls.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_runtime_store.sh"
+
+# When the next sweep is armed: passed renewal deadlines and failure backoff.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_sched_rearm.sh"
 
 # Compare the publisher's diagnostic with the add-hook owner without spawning it.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \

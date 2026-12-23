@@ -958,13 +958,11 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
 
         if (ascf->enable != 1) {
             /*
-             * Disabled server. A child `server { autocert off; listen ssl; }`
-             * under an http-level `autocert on;` INHERITS the empty bootstrap
-             * cert arrays we seeded at parse time (merge_ptr copies the parent
-             * pointer), which fools nginx's "has certificates" check but leaves
-             * a ctx with no cert and no cert_cb here. Reject that explicitly
-             * rather than let it serve a certless handshake. A real
-             * ssl_certificate (nelts > 0) on the disabled child is fine.
+             * Disabled server: nothing to install. Seeding never touches the
+             * http{} template, only autocert-enabled servers, so a disabled
+             * one inherits no empty cert arrays and nginx itself rejects a
+             * cert-less `listen ... ssl`. This check is defence in depth: a
+             * ctx with no cert and no cert_cb must never serve a handshake.
              */
             if (sscf->ssl.ctx != NULL
                 && sscf->certificates != NULL

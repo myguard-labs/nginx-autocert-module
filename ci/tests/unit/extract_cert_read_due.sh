@@ -24,21 +24,20 @@ grep -qE "^${FN}\\(" "$OUT" || {
 	exit 1
 }
 
-for fn in ngx_autocert_renew_window ngx_autocert_sweep_interval; do
-	rtype=$(slice_find_start "$SRC" "$fn") || {
-		echo "x could not locate ${fn}() in $SRC" >&2
-		exit 1
-	}
-	body=$(slice_function "$SRC" "$rtype" "$fn") || {
-		echo "x could not extract ${fn}() from $SRC" >&2
-		exit 1
-	}
-	printf '%s\n' "$body" >>"$OUT"
-	grep -qE "^${fn}\\(" "$OUT" || {
-		echo "x ${fn} missing from generated output" >&2
-		exit 1
-	}
-done
+fn=ngx_autocert_sweep_interval
+rtype=$(slice_find_start "$SRC" "$fn") || {
+	echo "x could not locate ${fn}() in $SRC" >&2
+	exit 1
+}
+body=$(slice_function "$SRC" "$rtype" "$fn") || {
+	echo "x could not extract ${fn}() from $SRC" >&2
+	exit 1
+}
+printf '%s\n' "$body" >>"$OUT"
+grep -qE "^${fn}\\(" "$OUT" || {
+	echo "x ${fn} missing from generated output" >&2
+	exit 1
+}
 
 # Windows maps a rejected reparse point to ELOOP too. Keep the persistent
 # symlink verdict platform-neutral instead of compiling it out on NGX_WIN32.

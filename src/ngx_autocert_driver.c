@@ -988,6 +988,10 @@ static ngx_uint_t ngx_autocert_sched_kt;     /* next keytype for that name */
  * nothing constrains it. It only ever falls between full scans, so a stale
  * value costs one extra rescan, never a missed renewal. */
 static time_t               ngx_autocert_sched_classic_at;
+/* Earliest renewal deadline, or transient-read retry time, of a certificate
+ * the current classical scan found not due. One that passes before the scan
+ * ends rearms at the floor. */
+static time_t               ngx_autocert_sched_due_at;
 /* Smallest renewal window of any classical certificate read since the sweep
  * started, 0: none. The sweep interval is at most half of it. */
 static time_t               ngx_autocert_sched_window;
@@ -1175,6 +1179,7 @@ ngx_autocert_sched_handler(ngx_event_t *ev)
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_kt = 0;
     ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
+    ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
     ngx_autocert_sched_window = 0;
     if (ngx_autocert_pqc_paused == NULL) {
         ngx_autocert_pqc_ca = 0;
@@ -1341,31 +1346,6 @@ ngx_autocert_sched_classic_note(time_t at)
 }
 
 
-/*
- * How long before notAfter one certificate is renewed: renew_before, but no
- * more than a third of its own lifetime, so a short-lived certificate is not
- * due from the moment it is issued. Unusable dates keep renew_before.
- */
-static time_t
-ngx_autocert_renew_window(time_t renew_before, time_t not_before,
-    time_t not_after)
-{
-    time_t  third;
-
-    if (not_before <= 0 || not_after <= not_before) {
-        return renew_before;
-    }
-
-    third = (not_after - not_before) / 3;
-
-    if (third == 0 || third > renew_before) {
-        return renew_before;
-    }
-
-    return third;
-}
-
-
 /* The sweep interval for a renewal window: half of it, at most `ceiling`.
  * The caller applies the floor. */
 static ngx_msec_t
@@ -1487,6 +1467,8 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
                                            &next_at))
                 {
                     ngx_autocert_sched_classic_note(next_at);
+                    ngx_autocert_sched_due_at =
+                        ngx_min(ngx_autocert_sched_due_at, next_at);
                     ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                                    "autocert: name \"%V\" not due", name);
                     continue;
@@ -1648,6 +1630,13 @@ rearm:
                     soonest = e;
                 }
             }
+        }
+        /* A name the cursor passed as not due may have fallen due since. A
+         * failed order is not counted here: its backoff decides. */
+        if (ngx_autocert_sched_due_at <= now
+            && (soonest == 0 || ngx_autocert_sched_due_at < soonest))
+        {
+            soonest = ngx_autocert_sched_due_at;
         }
         if (soonest != 0 && soonest <= now) {
             ngx_log_debug0(NGX_LOG_DEBUG_CORE, cycle->log, 0,
@@ -2365,6 +2354,7 @@ ngx_autocert_pqc_pause(ngx_autocert_order_t *order)
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_kt = 0;
     ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
+    ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
     ngx_autocert_sched_pump(cycle);
 }
 
@@ -2498,6 +2488,7 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             ngx_autocert_sched_index = 0;
             ngx_autocert_sched_kt = 0;
             ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
+            ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
         }
         ngx_autocert_sched_pump(cycle);
     }
@@ -3546,6 +3537,7 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_kt = 0;
     ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
+    ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
     ngx_autocert_sched_pump(cycle);
 }
 

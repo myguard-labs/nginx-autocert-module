@@ -256,6 +256,7 @@ typedef struct {
     ngx_uint_t   runtime;      /* learned at runtime, not from server_name */
     ngx_uint_t   status;       /* NGX_AUTOCERT_METRICS_CERT_* */
     time_t       not_after;    /* meaningful only when status is VALID */
+    time_t       renew_at;     /* meaningful only when status is VALID */
     ngx_autocert_metrics_order_t  order;
 } ngx_autocert_metrics_cert_t;
 
@@ -858,6 +859,25 @@ ngx_autocert_metrics_render(ngx_autocert_metrics_out_t *out,
             ngx_autocert_metrics_sample(out,
                 "autocert_certificate_expiry_timestamp_seconds", l, 2,
                 (int64_t) s->certs[i].not_after);
+        }
+
+        ngx_autocert_metrics_family(out,
+            "autocert_certificate_renewal_timestamp_seconds", "gauge",
+            "Unix seconds from which renewal of the stored leaf certificate is "
+            "due. The next renewal sweep, up to 12 hours later, starts the "
+            "order.");
+
+        for (i = 0; i < s->ncerts; i++) {
+            if (s->certs[i].status != NGX_AUTOCERT_METRICS_CERT_VALID) {
+                continue;
+            }
+            l[0].name = "name";
+            l[0].value = s->certs[i].name;
+            l[1].name = "key_type";
+            l[1].value = s->certs[i].key_type;
+            ngx_autocert_metrics_sample(out,
+                "autocert_certificate_renewal_timestamp_seconds", l, 2,
+                (int64_t) s->certs[i].renew_at);
         }
     }
 
