@@ -9,6 +9,7 @@
 #include "ngx_autocert_challenge.h"
 #include "ngx_autocert_json.h"
 #include "ngx_autocert_order.h"
+#include "ngx_autocert_shared.h"
 #include "ngx_http_autocert_crypto.h"
 
 #include <assert.h>
@@ -20,7 +21,8 @@ enum { PUBLISHED_HTTP = 1, PUBLISHED_ALPN = 2, PUBLISHED_DNS = 4,
        RESPONDED = 8, FINALIZED = 16, FAILED = 32 };
 
 static unsigned  actions, visits, rescans, copy_calls, fail_copy;
-static ngx_log_t test_log;
+static ngx_log_t test_log = { .log_level = NGX_LOG_INFO };
+static char      logged[4096];      /* "<level>:<message>\n" per line */
 volatile ngx_cycle_t *ngx_cycle;
 
 
@@ -31,10 +33,22 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
 #endif
     ngx_err_t err, const char *fmt, ...)
 {
+    va_list  args;
+    u_char  *p, *last;
+
 #ifdef ngx_src_file
     (void) filename;
 #endif
-    (void) level; (void) log; (void) err; (void) fmt;
+    (void) log; (void) err;
+
+    p = (u_char *) logged + strlen(logged);
+    last = (u_char *) logged + sizeof(logged) - 2;
+    p = ngx_slprintf(p, last, "%ui:", level);
+    va_start(args, fmt);
+    p = ngx_vslprintf(p, last, fmt, args);
+    va_end(args);
+    *p++ = '\n';
+    *p = '\0';
 }
 
 
@@ -143,6 +157,9 @@ order_alloc(ngx_pool_t *pool, size_t size)
 }
 
 
+/* Included before the probes, so the counts cover the selection loop only. */
+#include "order_offers.inc"
+
 #define ngx_autocert_json_object_str visit
 #define ngx_autocert_json_array_count count_from_head
 #define ngx_autocert_json_array_item item_from_head
@@ -175,6 +192,12 @@ matches(ngx_str_t value, const char *want)
 }
 
 
+/* How the next check() starts and must end; reset by check(). */
+static ngx_uint_t   fallback_in, status_in = 200;
+static ngx_int_t    challenge_out = -1;      /* -1: unchanged */
+static const char  *log_out;                 /* NULL: not compared */
+
+
 static int
 check(const char *name, const char *json, ngx_uint_t kind, unsigned fail_at,
     unsigned want_actions, unsigned want_visits, const char *token)
@@ -189,14 +212,18 @@ check(const char *name, const char *json, ngx_uint_t kind, unsigned fail_at,
     order.account = &account;
     order.pool = ngx_create_pool(4096, &test_log);
     order.challenge = kind;
+    order.http01_fallback = fallback_in;
+    ngx_str_set(&order.directory_url, "https://ca.example/dir");
+    ngx_str_set(&order.domain, "a.example.com");
     req.pool = ngx_create_pool(4096, &test_log);
     assert(order.pool != NULL && req.pool != NULL);
     req.data = &order;
-    req.status = 200;
+    req.status = status_in;
     req.body_out.data = (u_char *) json;
     req.body_out.len = strlen(json);
     actions = visits = rescans = copy_calls = 0;
     fail_copy = fail_at;
+    logged[0] = '\0';
 
     ngx_autocert_order_authz_done(&req, NGX_OK);
 
@@ -207,11 +234,139 @@ check(const char *name, const char *json, ngx_uint_t kind, unsigned fail_at,
         ok &= matches(order.token, token) && matches(order.challenge_url, url)
               && matches(order.keyauth, keyauth);
     }
+    ok &= order.challenge == (challenge_out < 0 ? kind
+                                                : (ngx_uint_t) challenge_out);
+    if (log_out != NULL && strcmp(logged, log_out) != 0) {
+        printf("log:  %swant: %s", logged, log_out);
+        ok = 0;
+    }
+    fallback_in = 0;
+    status_in = 200;
+    challenge_out = -1;
+    log_out = NULL;
     printf("%s %s (contract=%s actions=%u visits=%u rescans=%u)\n",
            ok && rescans == 0 ? "PASS" : "FAIL", name,
            ok ? "PASS" : "FAIL", actions, visits, rescans);
     ngx_destroy_pool(order.pool);
     return !ok || rescans != 0;
+}
+
+
+#define HTTP    CHALLENGE("http-01", "http", PENDING)
+#define ALPN    CHALLENGE("tls-alpn-01", "tls", PENDING)
+#define DNS     CHALLENGE("dns-01", "dns", PENDING)
+#define LIST(items)  "{\"challenges\":[" items "]}"
+#define X32     "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+#define TYPE_X32  "{\"type\":\"" X32 "\"}"
+#define FIVE(s)   s ", " s ", " s ", " s ", " s
+
+#define NOTICE  "6:autocert: CA \"https://ca.example/dir\" offers no "         \
+    "tls-alpn-01 for \"a.example.com\", using http-01; set "                  \
+    "\"autocert_challenge\" to choose the challenge\n"
+#define UNUSABLE(want, offered)                                               \
+    "4:autocert: CA \"https://ca.example/dir\" offers no usable " want        \
+    " challenge for \"a.example.com\"; offered: " offered "\n"
+
+
+/* The choice between the default tls-alpn-01 and http-01. */
+static int
+check_offers(void)
+{
+    int               failed;
+    const ngx_uint_t  alpn = NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01;
+    const ngx_uint_t  http = NGX_AUTOCERT_CHALLENGE_HTTP_01;
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    challenge_out = http;
+    log_out = NOTICE;
+    failed = check("default, CA without tls-alpn-01", LIST(DNS "," HTTP), alpn,
+                   0, PUBLISHED_HTTP | RESPONDED, 2, "http");
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80_OTHER;
+    challenge_out = http;
+    log_out = NOTICE "6:autocert: http-01 is in use but only servers without "
+              "autocert listen on port 80; they must redirect or proxy "
+              "/.well-known/acme-challenge/ to a server with autocert on\n";
+    failed |= check("fallback, port 80 without autocert", LIST(HTTP), alpn,
+                    0, PUBLISHED_HTTP | RESPONDED, 1, "http");
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80_NONE;
+    challenge_out = http;
+    log_out = NOTICE "5:autocert: http-01 is in use but no server listens on "
+              "port 80; validation fails unless port 80 is forwarded to a "
+              "server with autocert on\n";
+    failed |= check("fallback, no port 80", LIST(HTTP), alpn,
+                    0, PUBLISHED_HTTP | RESPONDED, 1, "http");
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80_NONE;
+    log_out = "";
+    failed |= check("default, both offered", LIST(HTTP "," ALPN), alpn,
+                    0, PUBLISHED_ALPN | RESPONDED, 2, "tls");
+
+    log_out = UNUSABLE("tls-alpn-01", "dns-01, http-01");
+    failed |= check("explicit tls-alpn-01 stays", LIST(DNS "," HTTP), alpn,
+                    0, FAILED, 2, NULL);
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    log_out = UNUSABLE("tls-alpn-01 or http-01", "dns-01");
+    failed |= check("default, neither offered", LIST(DNS), alpn,
+                    0, FAILED, 1, NULL);
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    log_out = UNUSABLE("tls-alpn-01 or http-01", "none");
+    failed |= check("default, nothing offered", LIST(""), alpn,
+                    0, FAILED, 0, NULL);
+
+    /* Listed but already failed: a retry with another type is not wanted. */
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    log_out = UNUSABLE("tls-alpn-01", "tls-alpn-01, http-01");
+    failed |= check("default, tls-alpn-01 listed as invalid",
+                    LIST(CHALLENGE("tls-alpn-01", "tls",
+                                   ",\"status\":\"invalid\"") "," HTTP), alpn,
+                    0, FAILED, 2, NULL);
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    challenge_out = http;
+    log_out = UNUSABLE("http-01", "http-01");
+    failed |= check("fallback, http-01 listed as invalid",
+                    LIST(CHALLENGE("http-01", "http",
+                                   ",\"status\":\"invalid\"")), alpn,
+                    0, FAILED, 1, NULL);
+
+    /* The PQ record of a reused authorization names the type too. */
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    challenge_out = http;
+    failed |= check("reused authorization over http-01",
+                    "{\"status\":\"valid\",\"challenges\":[" HTTP "]}", alpn,
+                    0, FINALIZED, 0, NULL);
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    failed |= check("reused authorization over tls-alpn-01",
+                    "{\"status\":\"valid\",\"challenges\":[" ALPN "]}", alpn,
+                    0, FINALIZED, 0, NULL);
+
+    /* CA text: escaped, cut to 32 bytes, a non-string type skipped. */
+    log_out = UNUSABLE("tls-alpn-01", "a\\nb\\u001B, " X32);
+    failed |= check("offered types are escaped and cut",
+                    LIST("{\"type\":\"a\\nb\\u001b\"},{\"type\":7},null,"
+                         "{\"type\":\"" X32 "yy\"}"), alpn,
+                    0, FAILED, 4, NULL);
+
+    /* A long list ends early instead of overrunning the buffer. */
+    log_out = UNUSABLE("tls-alpn-01", FIVE(X32) ", " FIVE(X32));
+    failed |= check("offered list is bounded",
+                    LIST(FIVE(TYPE_X32) "," FIVE(TYPE_X32) "," FIVE(TYPE_X32)),
+                    alpn, 0, FAILED, 15, NULL);
+
+    status_in = 500;
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    log_out = "4:autocert: could not read the authorization for "
+              "\"a.example.com\" (status 500)\n";
+    failed |= check("HTTP error, no fallback", LIST(HTTP), alpn,
+                    0, FAILED, 0, NULL);
+
+    return failed;
 }
 
 
@@ -242,5 +397,5 @@ main(void)
     failed |= check("invalid response", "{", 0, 0, FAILED, 0, NULL);
     failed |= check("valid authorization", "{\"status\":\"valid\",\"challenges\":[]}",
                     0, 0, FINALIZED, 0, NULL);
-    return failed;
+    return failed | check_offers();
 }

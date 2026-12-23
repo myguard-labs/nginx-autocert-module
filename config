@@ -87,6 +87,7 @@ AUTOCERT_DEPS="$ngx_addon_dir/src/ngx_autocert_driver.h \
                $ngx_addon_dir/src/ngx_autocert_pqdue.h \
                $ngx_addon_dir/src/ngx_autocert_ratecap.h \
                $ngx_addon_dir/src/ngx_autocert_timeconv.h \
+               $ngx_addon_dir/src/ngx_autocert_resolvconf.h \
                $ngx_addon_dir/src/ngx_http_autocert_crypto.h \
                $ngx_addon_dir/src/ngx_autocert_tls_caps.h \
                $ngx_addon_dir/src/ngx_autocert_shared.h \

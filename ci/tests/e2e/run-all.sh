@@ -102,6 +102,8 @@ echo "e2e ${FLAVOR}: AC_PORT_OFFSET=${AC_PORT_OFFSET} AC_PORT_14000=${AC_PORT_14
 # that don't need it ignore it.
 SCRIPTS=(
   config-rejects.sh
+  zero-config.sh:sudo
+  challenge-fallback.sh:sudo
   pqc-policy.sh
   coexist-native-acme.sh:sudo     # angie-only; self-detects + skips on nginx; binds :80
   acme-directory.sh

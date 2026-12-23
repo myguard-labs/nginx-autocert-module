@@ -1,5 +1,33 @@
 Changes unreleased
 
+    *) Change: with autocert_challenge unset, the module now uses
+       tls-alpn-01 instead of http-01 when every name of a server with
+       autocert on has a "443 ssl" listener, with or without a port-80
+       listener. If any name has none, it keeps http-01 for the instance
+       and logs a notice that names it; a name that listens only on "443
+       ssl" then needs a port-80 listener or an explicit
+       autocert_challenge. An IP address needs autocert on in the default
+       server that answers it on port 443. The choice is made from the
+       listeners at start and reload; a failed validation does not switch
+       challenge. If the default is tls-alpn-01 and the CA offers http-01 but
+       no tls-alpn-01, the order uses http-01 and logs a notice; an explicit
+       autocert_challenge is never replaced. Setups behind a load balancer,
+       CDN or reverse proxy that terminates TLS, with the directive unset and
+       "443 ssl" on every name, must set "autocert_challenge http-01" (or
+       dns-01) before upgrading, or renewals fail. http-01 without a port-80
+       listener now logs a warning or notice.
+
+    *) Feature: without autocert_resolver and an http-level resolver, the
+       name servers in /etc/resolv.conf are used to reach the CA. The file
+       is read at start and reload only. Angie 1.12 and later reads it
+       itself; "resolver off" is respected with a warning.
+
+    *) Feature: without autocert_store_path, a master running as root creates
+       the default store directory at start or reload, with mode 0700 and
+       owned by the worker user. This needs a parent directory that is owned
+       by root and not writable by group or others. An existing directory
+       and an explicit autocert_store_path are left alone.
+
     *) Feature: autocert_metrics exports
        autocert_certificate_renewal_timestamp_seconds, the time from which
        each stored certificate's renewal is due. The next renewal sweep, up to
@@ -222,18 +250,19 @@ Changes unreleased
        never documented and no directive sized or named it, so no configuration
        needs to change.
 
-    *) Change: the store directory and the stored private key are refused if
-       they carry any group or other permission bits, or are not owned by the
-       worker's effective uid. A store that previously worked while group-
-       readable (0750, e.g. for a backup or monitoring group) will now fail to
-       be adopted, and issuance stops with
-       "autocert: store directory has group/other permissions (refusing to
-       adopt it)" in the error log. Fix the store rather than the module:
-       chown -R <nginx user> <autocert_path> && chmod 0700 <autocert_path>.
-       The reason is that neither path is created by us when it already
-       exists, so a directory or key pre-created or substituted by another
-       local user was previously adopted silently. The public fullchain is
-       deliberately exempt.
+    *) Change: the store directory is refused if group or others can write to
+       it, a stored private key if they have any access to it, and both if
+       the worker's effective uid does not own them. Issuance then stops with
+       "autocert: store directory is writable by group/other (refusing to
+       adopt it)" or a similar line in the error log. Fix the store rather
+       than the module:
+       chown -R <nginx user> <autocert_path> &&
+       chmod u+rwx,go-w <autocert_path>.
+       A directory that group or others can only read (0750 or 0755) is still
+       accepted. The reason is that neither path is created by us when it
+       already exists, so a directory or key pre-created or substituted by
+       another local user was previously adopted silently. The public
+       fullchain is deliberately exempt.
 
     *) Bugfix: a staging certificate file is verified to be a single-linked
        regular file before it is truncated, instead of being truncated by

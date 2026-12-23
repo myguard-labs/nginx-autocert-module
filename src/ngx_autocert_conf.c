@@ -104,6 +104,7 @@ ngx_autocert_get_conf(ngx_cycle_t *cycle, ngx_autocert_conf_t *out)
     out->path = amcf->path;
     out->renew_before = amcf->renew_before;
     out->challenge = amcf->challenge;
+    out->http01_fallback = amcf->http01_fallback;
     out->profile = amcf->profile;
     out->challenge_zone = amcf->challenge_zone;
     out->names = amcf->names;

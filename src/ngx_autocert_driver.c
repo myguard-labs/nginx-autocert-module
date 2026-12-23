@@ -2281,6 +2281,7 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         ( runtime && acf->challenge == NGX_AUTOCERT_CHALLENGE_DNS_01 )
             ? NGX_AUTOCERT_CHALLENGE_HTTP_01
             : acf->challenge;                   /* M10c/M16: http/alpn/dns */
+    order->http01_fallback = acf->http01_fallback;
     order->alpn_zone = acf->alpn_zone;          /* M10b store, used when alpn */
     order->dns_hook_add = acf->dns_hook_add;            /* M16 dns-01 */
     order->dns_hook_remove = acf->dns_hook_remove;

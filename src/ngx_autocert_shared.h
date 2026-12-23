@@ -148,6 +148,36 @@ typedef struct stat  ngx_autocert_stat_t;
 #endif
 
 
+/*
+ * Whether an order may answer http-01 when the CA offers no tls-alpn-01: only
+ * when the default picked tls-alpn-01. A value other than 0 also tells which
+ * servers have a plain listener on port 80.
+ */
+#define NGX_AUTOCERT_HTTP01_FALLBACK_OFF  0
+#define NGX_AUTOCERT_HTTP01_PORT80        1    /* a server with autocert on */
+#define NGX_AUTOCERT_HTTP01_PORT80_OTHER  2    /* only servers without it */
+#define NGX_AUTOCERT_HTTP01_PORT80_NONE   3
+
+
+/* Report http-01 being in use without a port-80 listener that answers it. */
+static ngx_inline void
+ngx_autocert_http01_port80_log(ngx_log_t *log, ngx_uint_t port80)
+{
+    if (port80 == NGX_AUTOCERT_HTTP01_PORT80_OTHER) {
+        ngx_log_error(NGX_LOG_NOTICE, log, 0,
+            "autocert: http-01 is in use but only servers without autocert "
+            "listen on port 80; they must redirect or proxy "
+            "/.well-known/acme-challenge/ to a server with autocert on");
+
+    } else if (port80 == NGX_AUTOCERT_HTTP01_PORT80_NONE) {
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+            "autocert: http-01 is in use but no server listens on port 80; "
+            "validation fails unless port 80 is forwarded to a server with "
+            "autocert on");
+    }
+}
+
+
 typedef struct {
     ngx_uint_t       configured;     /* 0 => autocert not present in http{} */
     ngx_str_t        email;          /* account contact email, "" if none */
@@ -176,6 +206,7 @@ typedef struct {
     ngx_str_t        path;  /* cert store dir (holds the account key) */
     time_t           renew_before;   /* M8: seconds before notAfter to renew */
     ngx_uint_t       challenge;      /* M10c: ngx_http_autocert_challenge_e */
+    ngx_uint_t       http01_fallback; /* NGX_AUTOCERT_HTTP01_* */
     ngx_str_t        profile; /* ACME Profiles: newOrder profile, "" = omit
                                  ("shortlived" for LE IP certs) */
 

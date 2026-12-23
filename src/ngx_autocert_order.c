@@ -99,6 +99,10 @@
 #define NGX_AUTOCERT_CLASSIC_HOLD_MAX   10      /* seconds */
 #define NGX_AUTOCERT_ORDER_PROFILE_MEMBERS  64
 
+/* Challenge types listed in an error: bytes per type, and escaped in total. */
+#define NGX_AUTOCERT_LOG_TYPE_MAX       32
+#define NGX_AUTOCERT_LOG_OFFERED_MAX    512
+
 /* PQC-08b alternate polling. Each alternate has its own budget: a 202 waits
  * for its Retry-After (or the default), plus up to 10% jitter. A single wait
  * beyond ALT_WAIT_MAX abandons that alternate instead of polling it early. */
@@ -869,11 +873,86 @@ ngx_autocert_order_get_authz(ngx_autocert_order_t *order)
 }
 
 
+/* Whether the authorization lists a challenge of this type, usable or not. */
+static ngx_uint_t
+ngx_autocert_order_offers(ngx_autocert_json_value_t *challenges,
+    const char *want)
+{
+    ngx_str_t                     type;
+    ngx_autocert_json_element_t  *element;
+
+    if (challenges == NULL || challenges->type != NGX_AUTOCERT_JSON_ARRAY) {
+        return 0;
+    }
+
+    for (element = challenges->u.elements;
+         element != NULL;
+         element = element->next)
+    {
+        if (element->value != NULL
+            && ngx_autocert_json_object_str(element->value, "type", &type)
+               == NGX_OK
+            && type.len == ngx_strlen(want)
+            && ngx_strncmp(type.data, want, type.len) == 0)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* The offered challenge types for the log. This is text from the CA, so each
+ * type is cut short and escaped. */
+static ngx_str_t
+ngx_autocert_order_offered(ngx_autocert_json_value_t *challenges, u_char *buf,
+    size_t size)
+{
+    u_char                       *p = buf;
+    ngx_str_t                     type, out;
+    ngx_autocert_json_element_t  *element;
+
+    element = (challenges != NULL
+               && challenges->type == NGX_AUTOCERT_JSON_ARRAY)
+              ? challenges->u.elements : NULL;
+
+    for ( /* void */ ; element != NULL; element = element->next) {
+        if (element->value == NULL
+            || ngx_autocert_json_object_str(element->value, "type", &type)
+               != NGX_OK)
+        {
+            continue;
+        }
+
+        type.len = ngx_min(type.len, NGX_AUTOCERT_LOG_TYPE_MAX);
+        if ((size_t) (buf + size - p) < 2 + 6 * type.len) {
+            break;
+        }
+
+        if (p != buf) {
+            p = ngx_cpymem(p, ", ", 2);
+        }
+        p = (u_char *) ngx_escape_json(p, type.data, type.len);
+    }
+
+    if (p == buf) {
+        ngx_str_set(&out, "none");
+        return out;
+    }
+
+    out.data = buf;
+    out.len = p - buf;
+    return out;
+}
+
+
 static void
 ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 {
     ngx_autocert_order_t       *order;
     ngx_autocert_json_value_t  *root, *challenges, *ch;
+    ngx_uint_t                  fallback = 0;
     ngx_str_t                   thumb, token, type, url, keyauth, chstatus;
     u_char                     *p;
     ngx_int_t                   ok = NGX_ERROR;
@@ -893,6 +972,18 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 
         root = ngx_autocert_json_parse(req->pool, req->body_out.data,
                                        req->body_out.len);
+        challenges = (root != NULL)
+                     ? ngx_autocert_json_object_get(root, "challenges") : NULL;
+
+        /* The default tls-alpn-01 is only a guess about the CA: follow what it
+         * offers. Before the reuse check, as the PQ record names the type. */
+        if (order->http01_fallback != NGX_AUTOCERT_HTTP01_FALLBACK_OFF
+            && ngx_autocert_order_offers(challenges, "http-01")
+            && !ngx_autocert_order_offers(challenges, "tls-alpn-01"))
+        {
+            order->challenge = NGX_AUTOCERT_CHALLENGE_HTTP_01;
+            fallback = 1;
+        }
 
         /*
          * If the CA already considers this authorization valid (it caches a
@@ -917,8 +1008,7 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             return;
         }
 
-        /* The challenge type to answer, per the autocert_challenge directive.
-         */
+        /* The challenge type to answer. */
         ngx_str_t  want;
 
         if (order->challenge == NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01) {
@@ -928,9 +1018,6 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         } else {
             ngx_str_set(&want, "http-01");
         }
-
-        challenges = (root != NULL)
-                     ? ngx_autocert_json_object_get(root, "challenges") : NULL;
 
         if (challenges != NULL && challenges->type == NGX_AUTOCERT_JSON_ARRAY)
         {
@@ -984,12 +1071,42 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                  */
             }
         }
+
+        if (ok != NGX_OK) {
+            u_char     buf[NGX_AUTOCERT_LOG_OFFERED_MAX];
+            ngx_str_t  offered;
+
+            if (order->http01_fallback != NGX_AUTOCERT_HTTP01_FALLBACK_OFF
+                && !fallback
+                && !ngx_autocert_order_offers(challenges, "tls-alpn-01"))
+            {
+                ngx_str_set(&want, "tls-alpn-01 or http-01");
+            }
+
+            offered = ngx_autocert_order_offered(challenges, buf, sizeof(buf));
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: CA \"%V\" offers no usable %V challenge "
+                          "for \"%V\"; offered: %V", &order->directory_url,
+                          &want, &order->domain, &offered);
+            ngx_destroy_pool(req->pool);
+            ngx_autocert_order_finish(order, NGX_ERROR);
+            return;
+        }
+
+        if (fallback) {
+            ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                          "autocert: CA \"%V\" offers no tls-alpn-01 for "
+                          "\"%V\", using http-01; set \"autocert_challenge\" "
+                          "to choose the challenge", &order->directory_url,
+                          &order->domain);
+            ngx_autocert_http01_port80_log(order->log, order->http01_fallback);
+        }
     }
 
     if (ok != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: no usable challenge of the configured type in "
-                      "authorization (status %ui)", req->status);
+                      "autocert: could not read the authorization for \"%V\" "
+                      "(status %ui)", &order->domain, req->status);
         ngx_destroy_pool(req->pool);
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;

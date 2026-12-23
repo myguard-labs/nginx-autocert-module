@@ -1,4 +1,4 @@
-# sync-sha: b7fccb5a6130270a00bc13714668377e6795d0e09a9f029319f17c35bd8bcdf2
+# sync-sha: 850e4bfbbef30da48fbeb807e6ada87be861cadb205422e72ffb841d5206403d
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -481,7 +481,7 @@ jobs:
           BIN=objs/nginx
           test -x "$BIN"
           PREFIX=/tmp/guard; mkdir -p "$PREFIX/conf" "$PREFIX/logs"
-          for dir in autocert_test_challenge autocert_test_alpn; do
+          for dir in autocert_test_challenge autocert_test_alpn autocert_test_resolv_conf; do
             cat > "$PREFIX/conf/nginx.conf" <<EOF
           load_module $PWD/objs/ngx_http_autocert_module.so;
           events {}

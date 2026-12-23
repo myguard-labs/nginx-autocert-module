@@ -192,6 +192,13 @@ IPIDENT_OBJS="$NGX/objs/src/core/ngx_string.o $NGX/objs/src/core/ngx_inet.o \
 	$IPIDENT_OBJS -lssl -lcrypto $SANITIZE_LIBS
 ./test_ipident
 
+# resolv.conf parsing for the default resolver (ngx_autocert_resolvconf.h).
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -o test_resolvconf \
+	"$WORKSPACE/ci/tests/unit/test_resolvconf.c" \
+	$IPIDENT_OBJS $SANITIZE_LIBS
+./test_resolvconf
+
 # Self-contained: the parser bodies are sliced from the shipped
 # ngx_autocert_acme.c by extract_http.sh and compiled against the
 # fuzz shim — no nginx objects needed (the rest of that TU is

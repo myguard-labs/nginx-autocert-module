@@ -1,0 +1,749 @@
+#!/usr/bin/env bash
+# Copyright (C) 2026 Thijs Eilander
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Defaults of a config that only says `autocert on`:
+#   - with autocert_challenge unset, the challenge type is tls-alpn-01 when
+#     every enabled name has a 443 ssl listener, else http-01 with a notice; an
+#     IP address counts by the default server that answers it on port 443;
+#   - with tls-alpn-01 set, a name that listens only on port 80 gets its
+#     challenge certificate from the 443 listener of another enabled server;
+#   - the CA is looked up through resolv.conf when no resolver is configured
+#     (Angie 1.12+ does that itself, and "resolver off" is kept).
+#   - a root master creates the default store directory for the worker user, and
+#     only when that is safe.
+#
+# Needs root for ports 80 and 443 and an AUTOCERT_TEST=1 build. No container
+# and no traffic beyond loopback.
+#
+# Inputs (env):
+#   SERVER_BIN    - path to the built nginx/angie binary (required)
+#   NGX_BUILD_DIR - build dir holding objs/*.so (defaults from SERVER_BIN)
+set -euo pipefail
+
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
+SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
+NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
+HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
+[ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
+
+if [ "$(id -u)" -ne 0 ]; then
+	echo "SKIP: needs root for ports 80 and 443"
+	exit 77
+fi
+
+PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/ac-zero.XXXXXX")
+PIDS=()
+cleanup() {
+	[ "${#PIDS[@]}" -eq 0 ] || kill "${PIDS[@]}" 2>/dev/null || true
+	wait || true
+	ac_rm_rf "${PREFIX:?}"
+}
+trap cleanup EXIT
+mkdir -p "$PREFIX/logs" "$PREFIX/store"
+chmod 0700 "$PREFIX/store"
+
+FAILED=0
+fail() {
+	echo "::error::$1"
+	sed 's/^/    /' "$PREFIX/out"
+	FAILED=1
+}
+
+CA=https://127.0.0.1:9/directory
+
+# write_config <http-level lines>
+write_config() {
+	cat >"$PREFIX/nginx.conf" <<CONF
+load_module $HTTP_SO;
+daemon off;
+pid $PREFIX/nginx.pid;
+error_log $PREFIX/logs/error.log notice;
+events {}
+http {
+    access_log off;
+    autocert_store_path $PREFIX/store;
+    autocert_ca $CA;
+$1
+}
+CONF
+}
+
+# Notices go only to the startup error log, so -e pins it and the checks read it.
+config_test() {
+	: >"$PREFIX/out"
+	"$SERVER_BIN" -t -p "$PREFIX" -e "$PREFIX/out" -c "$PREFIX/nginx.conf" \
+		>/dev/null 2>&1
+}
+
+count() { grep -cF -- "$1" "$PREFIX/out" || true; }
+
+FALLBACK_NOTICE='using http-01 because '
+FALLBACK_NONE='using http-01 because no server with autocert on has "listen 443 ssl"; set "autocert_challenge" to choose another challenge'
+ONLY80_NOTICE='http-01 is in use but only servers without autocert listen on port 80'
+NO80_WARNING='http-01 is in use but no server listens on port 80'
+# Only tls-alpn-01 makes the module claim this zone name, so declaring it for
+# another use fails the config exactly when tls-alpn-01 is in effect.
+# shellcheck disable=SC2016 # nginx variable
+ZONE_PROBE='limit_req_zone $binary_remote_addr zone=autocert_tls_alpn:32k rate=1r/s;'
+ZONE_CLASH='"autocert_tls_alpn" is already'
+
+# challenge <label> <http-01|tls-alpn-01> <messages> <http-level lines>
+# messages: none, or fallback, only80 and no80 joined with "+". The fallback
+# notice names no server; fallback=<name> wants it to name that server name, and
+# ip=<address> wants the notice about the default server for that address.
+challenge() {
+	local label="$1" want="$2" message="$3" body="$4" got=http-01
+	local fallback=0 only80=0 no80=0 named='' part
+
+	write_config "$ZONE_PROBE $body"
+	if config_test; then
+		:
+	elif [ "$(count "$ZONE_CLASH")" -ne 0 ]; then
+		got=tls-alpn-01
+	else
+		fail "$label: config rejected"
+		return
+	fi
+	if [ "$got" != "$want" ]; then
+		fail "$label: challenge is $got, want $want"
+		return
+	fi
+
+	write_config "$body"
+	config_test || {
+		fail "$label: config rejected"
+		return
+	}
+	for part in ${message//+/ }; do
+		case $part in
+		fallback) fallback=1 named=$FALLBACK_NONE ;;
+		fallback=*)
+			fallback=1
+			named="using http-01 because server name \"${part#*=}\" has no \"listen 443 ssl\" in a server with autocert on; set \"autocert_challenge\" to choose another challenge (server in "
+			;;
+		ip=*)
+			fallback=1
+			named="using http-01 because the default server on port 443 for IP address \"${part#*=}\" is not known to have \"listen 443 ssl\" and autocert on without \"ssl_reject_handshake on\"; set \"autocert_challenge\" to choose another challenge (server in "
+			;;
+		esac
+	done
+	case "+$message+" in *+only80+*) only80=1 ;; esac
+	case "+$message+" in *+no80+*) no80=1 ;; esac
+	if [ "$(count "$FALLBACK_NOTICE")" -ne "$fallback" ] ||
+		{ [ "$fallback" -eq 1 ] && [ "$(count "$named")" -ne 1 ]; } ||
+		[ "$(count "$ONLY80_NOTICE")" -ne "$only80" ] ||
+		[ "$(count "$NO80_WARNING")" -ne "$no80" ]; then
+		fail "$label: wrong messages, want $message"
+		return
+	fi
+	echo "PASS $label: $want, message: $message"
+}
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+	-days 1 -subj /CN=b.example.com -keyout "$PREFIX/own.key" \
+	-out "$PREFIX/own.pem" 2>/dev/null
+own="ssl_certificate $PREFIX/own.pem; ssl_certificate_key $PREFIX/own.key;"
+on='server_name a.example.com; autocert on;'
+off='server_name b.example.com;'
+echo "== default challenge =="
+redirect="server { listen 80; $off return 301 https://\$host\$request_uri; }"
+on443="server { listen 443 ssl; $on }"
+
+# Unset and every enabled name on 443 ssl: tls-alpn-01, whatever else listens.
+challenge "unset, 443 only" tls-alpn-01 none "$on443"
+challenge "unset, port 80 and 443 on one server" tls-alpn-01 none \
+	"server { listen 80; listen 443 ssl; $on }"
+challenge "unset, one name split over a port 80 and a 443 server" tls-alpn-01 none \
+	"server { listen 80; $on return 301 https://\$host\$request_uri; } $on443"
+challenge "unset, port 80 server listed after the 443 server" tls-alpn-01 none \
+	"$on443 server { listen 80; $on }"
+challenge "unset, split name, autocert on inherited from http" tls-alpn-01 none \
+	"autocert on; server { listen 80; server_name a.example.com; }
+	server { listen 443 ssl; server_name a.example.com; }"
+challenge "unset, catch-all port 80 server" tls-alpn-01 none \
+	"autocert on; server { listen 80 default_server; server_name _; }
+	server { listen 443 ssl; server_name a.example.com; }"
+challenge "unset, regex name split over two servers" tls-alpn-01 none \
+	"autocert on; server { listen 80; server_name ~^r\\d\\.example\$; }
+	server { listen 443 ssl; server_name ~^r\\d\\.example\$ a.example.com; }"
+challenge "unset, port 80 redirect server without autocert" tls-alpn-01 none \
+	"$redirect $on443"
+challenge "unset, plain listener on another port" tls-alpn-01 none \
+	"server { listen 8080; listen 443 ssl; $on }"
+challenge "unset, plain unix listener" tls-alpn-01 none \
+	"server { listen unix:$PREFIX/s.sock; listen 443 ssl; $on }"
+challenge "unset, autocert on inherited from http" tls-alpn-01 none \
+	"autocert on; server { listen 443 ssl; server_name a.example.com; }"
+challenge "unset, two names, both on 443" tls-alpn-01 none \
+	"$on443 server { listen 443 ssl; server_name c.example.com; autocert on; }"
+
+# Unset and some enabled name without 443 ssl: http-01 with a notice naming it,
+# plus the usual message when port 80 cannot answer either.
+c80="server { listen 80; server_name c.example.com; autocert on; }"
+challenge "unset, one name only on port 80" http-01 fallback=c.example.com \
+	"$on443 $c80"
+challenge "unset, one name only on port 80, listed first" http-01 fallback=c.example.com \
+	"$c80 $on443"
+challenge "unset, one name only on another TLS port" http-01 fallback=c.example.com+no80 \
+	"$on443 server { listen 8443 ssl; server_name c.example.com; autocert on; }"
+challenge "unset, a second name of a split server lacks 443" http-01 fallback=c.example.com \
+	"server { listen 80; server_name a.example.com c.example.com; autocert on; } $on443"
+challenge "unset, name's 443 server has autocert off" http-01 fallback=a.example.com \
+	"server { listen 80; $on } server { listen 443 ssl; server_name a.example.com; ssl_reject_handshake on; }
+	server { listen 443 ssl; server_name c.example.com; autocert on; }"
+challenge "unset, port 80 only" http-01 fallback=a.example.com \
+	"server { listen 80; $on }"
+challenge "unset, only a catch-all server on port 80" http-01 fallback \
+	"autocert on; server { listen 80; server_name _; }"
+challenge "unset, port 80 and TLS on another port" http-01 fallback=a.example.com \
+	"server { listen 80; listen 8443 ssl; $on }"
+challenge "unset, port 80, 443 ssl belongs to a server without autocert" http-01 fallback=a.example.com \
+	"server { listen 443 ssl; $off ssl_reject_handshake on; } server { listen 80; $on }"
+challenge "unset, TLS on another port only" http-01 fallback=a.example.com+no80 \
+	"server { listen 8443 ssl; $on }"
+challenge "unset, 443 without ssl" http-01 fallback=a.example.com+no80 \
+	"server { listen 443; $on }"
+challenge "unset, TLS on another port, port 80 redirect server" http-01 fallback=a.example.com+only80 \
+	"$redirect server { listen 8443 ssl; $on }"
+if [[ $("$SERVER_BIN" -V 2>&1) == *--with-http_v3_module* ]]; then
+	challenge "unset, 443 quic only" http-01 fallback=a.example.com+no80 \
+		"server { listen 443 quic; $on }"
+	challenge "unset, port 80 and 443 quic" http-01 fallback=a.example.com \
+		"server { listen 80; listen 443 quic; $on }"
+	challenge "unset, 443 quic and 443 ssl" tls-alpn-01 none \
+		"server { listen 443 quic; listen 443 ssl; $on }"
+else
+	echo "SKIP 443 quic: built without --with-http_v3_module"
+fi
+
+# The CA sends the reverse name of an IP address as SNI, so the default server
+# that answers on port 443 decides, not the server that has the address as name.
+# Addresses that this host lacks are only used beside a wildcard listener of the
+# same family: nginx then binds the wildcard alone.
+v4=192.0.2.10
+v6=2001:db8::10
+p80='server { listen 80; server_name c.example.com; }'
+# ipsrv <on|off> <server_name> <listen>...
+ipsrv() {
+	local autocert="$1" name="$2" l
+	shift 2
+	printf 'server { server_name %s; %s ' "$name" "$own"
+	for l in "$@"; do printf 'listen %s; ' "$l"; done
+	printf 'autocert %s; }\n' "$autocert"
+}
+other=b.example.com
+owner=$(ipsrv on $v4 "8443 ssl default_server" "443 ssl")
+challenge "unset, IP owner default on 8443 only, 443 default off" http-01 ip=$v4+only80 \
+	"$p80 $owner $(ipsrv off $other "443 ssl default_server")"
+challenge "unset, IP owner default on 8443 only, 443 default on" tls-alpn-01 none \
+	"$owner $(ipsrv on $other "443 ssl default_server")"
+challenge "unset, IP owner only on 8443, 443 default on" tls-alpn-01 none \
+	"$(ipsrv on $v4 "8443 ssl") $(ipsrv on $other "443 ssl")"
+challenge "unset, IP owner is the 443 default" tls-alpn-01 none \
+	"$(ipsrv on $v4 "443 ssl") $(ipsrv off $other "443 ssl")"
+challenge "unset, 443 default for the IP rejects handshakes" http-01 ip=$v4+no80 \
+	"$owner server { listen 443 ssl default_server; server_name $other; autocert on; ssl_reject_handshake on; }"
+challenge "unset, IP and no 443 listener" http-01 ip=$v4+no80 \
+	"$(ipsrv on $v4 "8443 ssl")"
+challenge "unset, exact address on, wildcard off" tls-alpn-01 none \
+	"$(ipsrv off $other "443 ssl") $(ipsrv on $v4 "$v4:443 ssl")"
+challenge "unset, exact address off, wildcard on" http-01 ip=$v4+no80 \
+	"$(ipsrv on $v4 "443 ssl") $(ipsrv off $other "$v4:443 ssl")"
+challenge "unset, exact address without ssl, wildcard on" http-01 ip=$v4+no80 \
+	"$(ipsrv on $v4 "443 ssl") $(ipsrv on $other "$v4:443")"
+challenge "unset, another exact address off, wildcard on" tls-alpn-01 none \
+	"$(ipsrv off $other "192.0.2.11:443 ssl") $(ipsrv on $v4 "443 ssl")"
+challenge "unset, IP on no listener, every 443 default on" tls-alpn-01 none \
+	"$(ipsrv on $v4 "127.0.0.1:443 ssl") $(ipsrv on $other "127.0.0.2:443 ssl")"
+challenge "unset, IP on no listener, one 443 default off" http-01 ip=$v4+no80 \
+	"$(ipsrv on $v4 "127.0.0.1:443 ssl") $(ipsrv off $other "127.0.0.2:443 ssl")"
+challenge "unset, DNS name, 443 default off" tls-alpn-01 none \
+	"$(ipsrv on a.example.com "8443 ssl default_server" "443 ssl") $(ipsrv off $other "443 ssl default_server")"
+challenge "explicit tls-alpn-01, IP, 443 default off" tls-alpn-01 none \
+	"autocert_challenge tls-alpn-01; $owner $(ipsrv off $other "443 ssl default_server")"
+if [ -e /proc/net/if_inet6 ]; then
+	challenge "unset, IPv6 address, [::] default on, IPv4 default off" tls-alpn-01 none \
+		"$(ipsrv off $other "443 ssl") $(ipsrv on $v6 "[::]:443 ssl")"
+	challenge "unset, IPv6 address, [::] default off, IPv4 default on" http-01 ip=$v6+no80 \
+		"$(ipsrv on $v6 "443 ssl") $(ipsrv off $other "[::]:443 ssl")"
+	challenge "unset, exact IPv6 address on, [::] off" tls-alpn-01 none \
+		"$(ipsrv off $other "[::]:443 ssl") $(ipsrv on $v6 "[$v6]:443 ssl")"
+	challenge "unset, exact IPv6 address off, [::] on" http-01 ip=$v6+no80 \
+		"$(ipsrv on $v6 "[::]:443 ssl") $(ipsrv off $other "[$v6]:443 ssl")"
+	# The other IPv6 server is off, so only a dual-stack [::] can answer IPv4.
+	six=$(ipsrv off $other "[2001:db8::11]:443 ssl")
+	challenge "unset, IPv4 address on a dual-stack [::]" tls-alpn-01 none \
+		"$(ipsrv on $v4 "[::]:443 ssl ipv6only=off") $six"
+	challenge "unset, IPv4 address, [::] is IPv6 only" http-01 ip=$v4+no80 \
+		"$(ipsrv on $v4 "[::]:443 ssl") $six"
+else
+	echo "SKIP IPv6 listeners: no IPv6 on this host"
+fi
+
+# Explicit values win and never get the fallback notice.
+challenge "explicit http-01 with port 80" http-01 none \
+	"autocert_challenge http-01; server { listen 80; listen 443 ssl; $on }"
+challenge "explicit http-01, port 80 only" http-01 none \
+	"autocert_challenge http-01; server { listen 80; $on }"
+challenge "explicit http-01 with port 80 redirect server" http-01 only80 \
+	"autocert_challenge http-01; $redirect $on443"
+challenge "explicit http-01 without port 80" http-01 no80 \
+	"autocert_challenge http-01; $on443"
+challenge "explicit http-01, TLS on port 80" http-01 no80 \
+	"autocert_challenge http-01; server { listen 80 ssl; $on }"
+challenge "explicit tls-alpn-01" tls-alpn-01 none \
+	"autocert_challenge tls-alpn-01; $on443"
+challenge "explicit tls-alpn-01 without 443" tls-alpn-01 none \
+	"autocert_challenge tls-alpn-01; server { listen 8443 ssl; $on }"
+
+challenge "unset, autocert not enabled" http-01 none \
+	"server { listen 8443 ssl; $off ssl_reject_handshake on; }"
+
+# A wildcard needs dns-01; an unset challenge must keep saying only that.
+for port in 443 8443; do
+	write_config "server { listen $port ssl; $on autocert_wildcard *.example.com; }"
+	if config_test ||
+		[ "$(count 'autocert_wildcard requires "autocert_challenge dns-01"')" -ne 1 ] ||
+		[ "$(count 'http-01')" -ne 0 ]; then
+		fail "wildcard with an unset challenge, port $port"
+	else
+		echo "PASS wildcard with an unset challenge is still rejected, port $port"
+	fi
+done
+
+echo "== name on port 80 only, validated on another server's 443 listener =="
+# autocert_test_alpn puts the challenge of a pending order in place. The CA opens
+# a TLS connection to port 443 with that name and ALPN acme-tls/1.
+PLAIN=plain.example.com
+KEYAUTH=test-token.0123456789abcdef0123456789abcdef0123456789ab
+DIGEST=$(printf '%s' "$KEYAUTH" | openssl dgst -sha256 -r | cut -d' ' -f1)
+SEEDED="seeded test tls-alpn-01 cert for \"$PLAIN\""
+
+# plain_name <label> <http-level lines>: start and check TLS 1.2 and 1.3.
+plain_name() {
+	local label="$1" version reply leaf pid ok=1
+
+	# The missing CA file stops the ACME client before it connects.
+	write_config "autocert_ca_trusted_certificate $PREFIX/absent.pem;
+	autocert_challenge tls-alpn-01;
+	autocert_test_alpn $PLAIN $KEYAUTH; $2"
+	# The default worker user cannot read the root-owned prefix.
+	sed -i '1i user root;' "$PREFIX/nginx.conf"
+	: >"$PREFIX/logs/error.log"
+	"$SERVER_BIN" -p "$PREFIX" -e "$PREFIX/out" -c "$PREFIX/nginx.conf" \
+		>/dev/null 2>&1 &
+	pid=$!
+	PIDS+=("$pid")
+	for _ in $(seq 1 100); do
+		grep -qF "$SEEDED" "$PREFIX/logs/error.log" && break
+		sleep 0.1
+	done
+	for version in 1_2 1_3; do
+		reply=$(timeout 10 openssl s_client -connect 127.0.0.1:443 \
+			-servername "$PLAIN" "-tls$version" -alpn acme-tls/1 \
+			</dev/null 2>&1) || true
+		leaf=$(openssl x509 <<<"$reply" 2>/dev/null) || leaf=
+		if ! grep -qx 'ALPN protocol: acme-tls/1' <<<"$reply" ||
+			! openssl x509 -noout -ext subjectAltName <<<"$leaf" 2>/dev/null |
+				grep -qx " *DNS:$PLAIN" ||
+			! openssl asn1parse <<<"$leaf" 2>/dev/null |
+				grep -qi "HEX DUMP\]:0420$DIGEST\$"; then
+			cp "$PREFIX/logs/error.log" "$PREFIX/out"
+			fail "$label: no challenge certificate for $PLAIN over TLS $version"
+			ok=0
+		fi
+	done
+	kill "$pid"
+	wait "$pid" || true
+	PIDS=()
+	[ "$ok" -eq 0 ] || echo "PASS $label: challenge certificate served"
+}
+
+plain="server { listen 80; server_name $PLAIN; autocert on; }"
+plain_name "enabled server alone on 443" "$on443 $plain"
+plain_name "443 also has a server without autocert, not the default" \
+	"$on443 server { listen 443 ssl; $off $own } $plain"
+
+echo "== default store directory =="
+WORKER=nobody
+WORKER_UID=$(id -u "$WORKER")
+WORKER_GID=$(id -g "$WORKER")
+CREATED='autocert: created store directory '
+NOT_CREATED='autocert: cannot create store directory '
+NOT_GIVEN='to the worker user, removing it'
+NO_STORE='autocert: cannot open/create store dir '
+REFUSED='(refusing to adopt it)'
+RUN=()
+
+# The worker and the non-root master need to reach these files.
+chmod 0755 "$PREFIX"
+mkdir "$PREFIX/bin"
+cp "$SERVER_BIN" "$PREFIX/bin/server"
+cp "$HTTP_SO" "$PREFIX/bin/"
+chmod -R a+rX "$PREFIX/bin"
+
+# store_config <main lines> <http lines> [on|off]
+store_config() {
+	cat >"$D/nginx.conf" <<CONF
+load_module $PREFIX/bin/ngx_http_autocert_module.so;
+daemon off;
+user $WORKER $(id -gn "$WORKER");
+pid $D/logs/nginx.pid;
+error_log $D/logs/error.log notice;
+$1
+events {}
+http {
+    access_log off;
+    autocert_ca $CA;
+    client_body_temp_path $D/logs/t1;
+    proxy_temp_path $D/logs/t2;
+    fastcgi_temp_path $D/logs/t3;
+    uwsgi_temp_path $D/logs/t4;
+    scgi_temp_path $D/logs/t5;
+    $2
+    server { listen 127.0.0.1:8443 ssl; server_name a.example.com;
+        autocert ${3:-on}; $([ "${3:-on}" = on ] || echo "ssl_reject_handshake on;") }
+}
+CONF
+}
+
+# store_dir <name>: a fresh config directory in D, root-owned, mode 0755
+store_dir() {
+	D="$PREFIX/$1"
+	mkdir -m 0755 "$D" "$D/logs"
+	: >"$D/logs/error.log"
+}
+
+# wait_log <count> <message>
+wait_log() {
+	for _ in $(seq 100); do
+		[ "$(grep -cF -- "$2" "$D/logs/error.log")" -lt "$1" ] || return 0
+		sleep 0.05
+	done
+	return 1
+}
+
+wait_lock() {
+	for _ in $(seq 100); do
+		[ ! -e "$D/autocert/.driver.lock" ] || return 0
+		sleep 0.05
+	done
+	return 1
+}
+
+store_start() {
+	"${RUN[@]}" "$PREFIX/bin/server" -p "$D" -e "$D/logs/error.log" \
+		-c "$D/nginx.conf" >"$D/logs/start.out" 2>&1 &
+	PIDS+=("$!")
+}
+
+store_stop() {
+	kill "${PIDS[-1]}" 2>/dev/null || true
+	wait "${PIDS[-1]}" || true
+	unset 'PIDS[-1]'
+}
+
+# "<type> <mode> <uid>" of the entry itself, or "absent"
+entry() {
+	stat -c '%F %a %u' "$1" 2>/dev/null || echo absent
+}
+
+# store_check <label> <entry> <created notices> [creation warnings]
+store_check() {
+	local got created warned
+	got=$(entry "$D/autocert")
+	created=$(grep -cF -- "$CREATED" "$D/logs/error.log" || true)
+	warned=$(grep -cF -e "$NOT_CREATED" -e "$NOT_GIVEN" "$D/logs/error.log" || true)
+	if [ "$got" != "$2" ] || [ "$created" -ne "$3" ] ||
+		[ "$warned" -ne "${4:-0}" ]; then
+		cat "$D/logs/start.out" "$D/logs/error.log" >"$PREFIX/out" 2>/dev/null || true
+		fail "$1: store is \"$got\", $created created, $warned warned; want \"$2\", $3, ${4:-0}"
+		return
+	fi
+	echo "PASS $1: $got"
+}
+
+# store_run <label> <wait command> <entry> <created notices> [creation warnings]
+store_run() {
+	local label="$1" ready="$2"
+	shift 2
+	store_start
+	$ready || {
+		cp "$D/logs/error.log" "$PREFIX/out"
+		fail "$label: no result from the worker"
+	}
+	store_check "$label" "$@"
+	store_stop
+}
+
+# shellcheck disable=SC2317,SC2329 # called through $ready
+no_store() { wait_log 1 "$NO_STORE"; }
+# shellcheck disable=SC2317,SC2329 # called through $ready
+refused() { wait_log 1 "$REFUSED"; }
+OWNED="directory 700 $WORKER_UID"
+
+store_dir store-new
+store_config "" ""
+"$PREFIX/bin/server" -t -p "$D" -e "$D/logs/error.log" -c "$D/nginx.conf" \
+	>"$D/logs/start.out" 2>&1 || {
+	cp "$D/logs/start.out" "$PREFIX/out"
+	fail "nginx -t rejected the default store config"
+}
+store_check "nginx -t creates nothing" absent 0
+store_start
+wait_lock || fail "the worker did not adopt the default store"
+store_check "created for the worker user" "$OWNED" 1
+inode=$(stat -c %i "$D/autocert")
+kill -HUP "${PIDS[-1]}"
+wait_log 2 'start worker process ' || fail "no reload"
+store_check "kept on reload" "$OWNED" 1
+[ "$(stat -c %i "$D/autocert")" = "$inode" ] || fail "reload replaced the store"
+store_stop
+
+store_dir store-reload
+store_config "" "" off
+store_start
+wait_log 1 'start worker process ' || fail "no start"
+store_check "autocert not enabled" absent 0
+store_config "" ""
+kill -HUP "${PIDS[-1]}"
+wait_lock || fail "the worker did not adopt the store created on reload"
+store_check "created on reload" "$OWNED" 1
+store_stop
+
+store_dir store-foreign
+store_config "" ""
+mkdir -m 0755 "$D/autocert"
+chown 12345 "$D/autocert"
+store_run "directory of another user is untouched" refused \
+	"directory 755 12345" 0
+
+store_dir store-symlink
+store_config "" ""
+mkdir -m 0755 "$D/target"
+ln -s target "$D/autocert"
+store_run "symlink is untouched" no_store "$(entry "$D/autocert")" 0
+[ "$(entry "$D/target")" = "directory 755 0" ] ||
+	fail "symlink target changed to $(entry "$D/target")"
+
+store_dir store-dangling
+store_config "" ""
+ln -s target "$D/autocert"
+store_run "dangling symlink is untouched" no_store "$(entry "$D/autocert")" 0
+[ "$(entry "$D/target")" = absent ] || fail "symlink target was created"
+
+store_dir store-explicit
+store_config "" "autocert_store_path $D/autocert;"
+store_run "explicit path is left to the worker" no_store absent 0
+
+store_dir store-explicit-relative
+store_config "" "autocert_store_path autocert;"
+store_run "explicit relative path is left to the worker" no_store absent 0
+
+store_dir store-single
+store_config "master_process off;" ""
+store_run "master_process off keeps a root-owned store" wait_lock \
+	"directory 700 0" 0
+
+store_dir store-nonroot
+store_config "" ""
+chown -R "$WORKER_UID" "$D/logs"
+RUN=(setpriv "--reuid=$WORKER_UID" "--regid=$WORKER_GID" --clear-groups)
+store_run "master without root" no_store absent 0
+RUN=()
+
+store_dir store-group-writable
+store_config "" ""
+chmod 0775 "$D"
+store_run "group-writable parent is left to the worker" no_store absent 0
+
+store_dir store-world-writable
+store_config "" ""
+chmod 0777 "$D"
+store_run "world-writable parent is left to the worker" wait_lock "$OWNED" 0
+
+store_dir store-foreign-parent
+store_config "" ""
+chown 12345 "$D"
+store_run "parent of another user is left to the worker" no_store absent 0
+
+# The chown fails: the server still starts and no root-owned store stays behind.
+store_dir store-no-chown
+store_config "" ""
+mkdir -m 0700 "$D"/logs/t{1..5} # or nginx itself fails to chown them
+chown -R "$WORKER_UID" "$D/logs"
+RUN=(setpriv --bounding-set=-chown)
+store_run "failed chown is undone" no_store absent 0 1
+RUN=()
+
+echo "== default resolver =="
+RESOLV="$PREFIX/resolv.conf"
+USING='autocert: no resolver is configured, using '
+SKIPPING='autocert: skipping unusable nameserver '
+NO_OPEN='cannot be opened; set "autocert_resolver"'
+NO_SERVER='has no usable nameserver; set "autocert_resolver"'
+NO_RESOLVER='autocert: no resolver is configured; set "autocert_resolver"'
+
+# Angie 1.12+ defaults http{} to "resolver conf": the module never reads the
+# file there.
+core_resolv=0
+version=$("$SERVER_BIN" -v 2>&1)
+if [[ $version =~ Angie/([0-9]+)\.([0-9]+) ]] &&
+	((BASH_REMATCH[1] > 1 || BASH_REMATCH[2] >= 12)); then
+	core_resolv=1
+fi
+server="server { listen 8443 ssl; $on }"
+
+# resolver <label> <servers used> <skipped> <warnings> <http-level lines>
+# The config must load whatever resolv.conf holds.
+resolver() {
+	local label="$1" used="$2" skipped="$3" warnings="$4" lines=0
+	write_config "autocert_test_resolv_conf $RESOLV; $5"
+	config_test || {
+		fail "$label: config rejected"
+		return
+	}
+	[ "$used" -eq 0 ] || lines=1
+	if [ "$(count "$USING")" -ne "$lines" ] ||
+		[ "$(count "$USING$used nameserver(s) from \"$RESOLV\"")" -ne "$lines" ] ||
+		[ "$(count "$SKIPPING")" -ne "$skipped" ] ||
+		[ "$(($(count "$NO_OPEN") + $(count "$NO_SERVER") +
+			$(count "$NO_RESOLVER")))" -ne "$warnings" ]; then
+		fail "$label: want $used used, $skipped skipped, $warnings warning(s)"
+		return
+	fi
+	echo "PASS $label: $used used, $skipped skipped, $warnings warning(s)"
+}
+
+CA=https://ca.autocert.test:9/directory
+if [ "$core_resolv" -eq 1 ]; then
+	# a usable file: reading it would log the "using" notice
+	printf 'nameserver 192.0.2.1\n' >"$RESOLV"
+	resolver "no directive: the core resolver is used" 0 0 0 "$server"
+	resolver "resolver off is kept" 0 0 1 "resolver off; $server"
+	resolver "resolver off with autocert_resolver" 0 0 0 \
+		"resolver off; autocert_resolver 127.0.0.1; $server"
+	resolver "http-level resolver set" 0 0 0 "resolver 127.0.0.1; $server"
+	resolver "autocert not enabled" 0 0 0 \
+		"resolver off; server { listen 8080; $off }"
+	CA=https://127.0.0.1:9/directory
+	resolver "IPv4 CA" 0 0 0 "resolver off; $server"
+	CA='https://[::1]:9/directory'
+	resolver "IPv6 CA" 0 0 0 "resolver off; $server"
+	resolver "one CA of two by name" 0 0 1 "resolver off; $server server { listen 8443 ssl;
+		server_name d.example.com; autocert on; autocert_ca https://ca.autocert.test/dir; }"
+else
+	printf 'nameserver 127.0.0.1\nnameserver ::1\n' >"$RESOLV"
+	resolver "IPv4 and IPv6 servers" 2 0 0 "$server"
+	printf 'nameserver 192.0.2.%s\n' 1 2 3 4 >"$RESOLV"
+	resolver "at most three servers" 3 0 0 "$server"
+	printf 'nameserver %s\n' fe80::1%eth0 fe80::1 bogus 192.0.2.1 >"$RESOLV"
+	resolver "unusable servers are skipped" 1 3 0 "$server"
+	printf 'nameserver fe80::1%%eth0\n' >"$RESOLV"
+	resolver "only unusable servers" 0 1 1 "$server"
+	printf 'search example.com\n' >"$RESOLV"
+	resolver "no nameserver line" 0 0 1 "$server"
+	: >"$RESOLV"
+	resolver "empty file" 0 0 1 "$server"
+	# 64 KB is read; the address cut off at that point must not be used.
+	{
+	printf 'nameserver 192.0.2.1\n'
+	head -c $((65536 - 21 - 22)) /dev/zero | tr '\0' '#'
+	printf '\nnameserver 192.0.2.123\n'
+	} >"$RESOLV"
+	resolver "line cut off at the read limit" 1 0 0 "$server"
+	rm "$RESOLV"
+	mkdir "$RESOLV"
+	resolver "directory" 0 0 1 "$server"
+	rmdir "$RESOLV"
+	mkfifo "$RESOLV"
+	resolver "FIFO does not block" 0 0 1 "$server"
+	rm "$RESOLV"
+	resolver "missing file" 0 0 1 "$server"
+	# With the file missing, any attempt to use it would warn.
+	resolver "autocert_resolver set" 0 0 0 "autocert_resolver 127.0.0.1; $server"
+	resolver "http-level resolver set" 0 0 0 "resolver 127.0.0.1; $server"
+	resolver "resolver only in the server" 0 0 1 \
+	"server { listen 8443 ssl; $on resolver 127.0.0.1; }"
+	resolver "autocert not enabled" 0 0 0 "server { listen 8080; $off }"
+	CA=https://127.0.0.1:9/directory
+	resolver "IPv4 CA" 0 0 0 "$server"
+	CA='https://[::1]:9/directory'
+	resolver "IPv6 CA" 0 0 0 "$server"
+	resolver "one CA of two by name" 0 0 1 "$server server { listen 8443 ssl;
+	server_name d.example.com; autocert on; autocert_ca https://ca.autocert.test/dir; }"
+fi
+
+# The server named in resolv.conf must really receive the query, and the CA
+# connection must go to the address it returns. 127.0.0.77 avoids a local stub.
+cat >"$PREFIX/dns.py" <<'PY'
+import socket
+import sys
+
+dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+dns.bind(("127.0.0.77", 53))
+ca = socket.create_server(("127.0.0.78", 0))
+print("ready", ca.getsockname()[1], flush=True)
+dns.settimeout(30)
+ca.settimeout(30)
+connected = False
+while not connected:
+    query, peer = dns.recvfrom(512)
+    end = query.index(b"\0", 12) + 1
+    qtype = query[end : end + 2]
+    name = query[13 : end - 1].replace(b"\x08", b".").replace(b"\x04", b".")
+    print("query", name.decode("latin-1"), flush=True)
+    answer = b""
+    if qtype == b"\0\x01":
+        answer = b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\x7f\0\0\x4e"
+    count = bytes((0, 1 if answer else 0))
+    dns.sendto(
+        query[:2] + b"\x81\x80\0\x01" + count + b"\0\0\0\0"
+        + query[12 : end + 4] + answer,
+        peer,
+    )
+    ca.settimeout(2)
+    try:
+        ca.accept()[0].close()
+        connected = True
+    except TimeoutError:
+        pass
+print("connected", flush=True)
+sys.exit(0)
+PY
+python3 "$PREFIX/dns.py" >"$PREFIX/dns.out" 2>&1 &
+PIDS+=("$!")
+for _ in $(seq 100); do
+	! grep -q '^ready' "$PREFIX/dns.out" || break
+	sleep 0.05
+done
+port=$(awk '/^ready/ { print $2 }' "$PREFIX/dns.out")
+CA="https://ca.autocert.test:${port:-9}/directory"
+printf 'nameserver 127.0.0.77\n' >"$RESOLV"
+if [ "$core_resolv" -eq 1 ]; then
+	write_config "resolver conf=$RESOLV; $server"
+else
+	write_config "autocert_test_resolv_conf $RESOLV; $server"
+fi
+# The default worker user cannot read the root-owned prefix.
+sed -i '1i user root;' "$PREFIX/nginx.conf"
+"$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/nginx.conf" >"$PREFIX/start.out" 2>&1 &
+PIDS+=("$!")
+for _ in $(seq 300); do
+	! grep -q '^connected' "$PREFIX/dns.out" || break
+	sleep 0.1
+done
+if grep -qx 'query ca.autocert.test' "$PREFIX/dns.out" &&
+	grep -qx connected "$PREFIX/dns.out"; then
+	echo "PASS the CA is resolved through resolv.conf and connected to"
+else
+	cat "$PREFIX/dns.out" "$PREFIX/start.out" "$PREFIX/logs/error.log" \
+		>"$PREFIX/out" 2>/dev/null || true
+	fail "the CA was not reached through resolv.conf"
+fi
+
+[ "$FAILED" -eq 0 ] || exit 1
+echo "PASS zero-config"
