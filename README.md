@@ -160,7 +160,7 @@ http {
         listen 80;
         listen 443 ssl;
         server_name www.example.com example.com;
-        autocert on;                              # http,server | default: off  (server-level `autocert on` is what seeds the empty cert arrays)
+        autocert on;                              # http,server | default: off
         # no ssl_certificate / ssl_certificate_key — autocert supplies them
     }
 
@@ -235,7 +235,7 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 
 | Directive | Context | Default | Description |
 |---|---|---|---|
-| `autocert on\|off` | http, server | `off` | Master switch. A `server{}`-level `autocert on` is what seeds the empty cert arrays so a cert-less vhost still builds an SSL_CTX. |
+| `autocert on\|off` | http, server | `off` | Master switch. Set in `http{}` or `server{}`, it lets a `listen ... ssl` vhost without `ssl_certificate` load. |
 | `autocert_contact <email>` | http, server | (none) | ACME account contact email — a **bare** address, no `mailto:` prefix (the module adds one). One `@`, non-empty both sides. Picked per CA group — the first non-empty contact from a vhost in that group. (Was the optional 2nd arg of `autocert on`.) |
 | `autocert_wildcard *.rest [*.rest …]` | http, server | (none) | Declare wildcard SAN(s) for this scope **without** putting `*.` in `server_name` (which would also make the vhost a subdomain catch-all). In `http{}` it applies to every enabled vhost; a `server{}` occurrence adds to that vhost. **dns-01 only.** A concrete `server_name` the wildcard covers (one leading label, e.g. `a.example.com` under `*.example.com`) is served from the wildcard cert, not issued separately. Repeatable; sole-leading-label form only. |
 | `autocert_ca <url>` | http, server | LE production `https://acme-v02.api.letsencrypt.org/directory` | ACME directory URL to issue against. Distinct effective URLs become distinct CA groups. An explicit URL keeps the single-origin pin. Mutually exclusive with selecting a staging CA. |
