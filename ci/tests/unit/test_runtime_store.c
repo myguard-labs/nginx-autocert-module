@@ -262,6 +262,16 @@ volatile ngx_msec_t ngx_current_msec = 1000;
 
 static void ngx_autocert_sched_order_done(ngx_cycle_t *cycle);
 
+
+/* The end of an order on a lost account is in test_bootstrap_delay.c. */
+static void
+ngx_autocert_account_settle(ngx_autocert_account_t *acct, ngx_int_t rc)
+{
+    (void) acct;
+    (void) rc;
+}
+
+
 static void
 test_add_timer(ngx_event_t *ev, ngx_msec_t delay)
 {

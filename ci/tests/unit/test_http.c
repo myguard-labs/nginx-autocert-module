@@ -129,7 +129,7 @@ test_parse_url(void)
     url_ok("https://[2001:db8::1]?v", "2001:db8::1", 443, "/?v", 1);
     url_ok("https://h?a/b", "h", 443, "/?a/b", 0);
     url_bad("https://?v=2");                    /* empty host */
-    url_bad("https://h:?v=2");                  /* empty port */
+    url_ok("https://h:?v=2", "h", 443, "/?v=2", 0);    /* empty port */
     url_bad("https://h:44a?v=2");               /* non-numeric port */
     url_bad("https://[2001:db8::1]x?v");        /* junk after the literal */
     {
@@ -149,7 +149,9 @@ test_parse_url(void)
     url_bad("https:///path");                  /* empty host */
 
     /* port edge cases */
-    url_bad("https://h:/x");                    /* empty port */
+    url_ok("https://h:/x", "h", 443, "/x", 0);  /* empty port: default */
+    url_ok("https://h:", "h", 443, "/", 0);
+    url_ok("https://[2001:db8::1]:/x", "2001:db8::1", 443, "/x", 1);
     url_bad("https://h:0/x");                   /* port 0 out of range */
     url_bad("https://h:65536/x");               /* port overflow */
     url_bad("https://h:99999999999/x");         /* huge port */
@@ -157,6 +159,21 @@ test_parse_url(void)
 
     /* IPv6 without closing bracket */
     url_bad("https://[2001:db8::1/x");
+
+    /* read_url also refuses bracket text that is not an address */
+    {
+        ngx_autocert_acme_request_t  r;
+
+        req_init(&r);
+        ngx_str_set(&r.url, "https://[2001:db8::1]/x");
+        CHECK(ngx_autocert_acme_read_url(&r) == NGX_OK,
+              "read_url accepts an IPv6 literal");
+        req_init(&r);
+        ngx_str_set(&r.url, "https://[ca.example]/x");
+        CHECK(ngx_autocert_acme_read_url(&r) == NGX_ERROR,
+              "read_url refuses a name in brackets");
+        ngx_http_fuzz_pool_reset(&pool);
+    }
 
     /* relative / junk between host and uri */
     url_bad("https://h x/y");                   /* space (control) in host */
@@ -255,6 +272,188 @@ test_status_line(void)
 }
 
 
+/* Count the headers the parser kept. */
+static ngx_uint_t
+header_count(ngx_autocert_acme_request_t *r)
+{
+    return r->headers ? r->headers->nelts : 0;
+}
+
+
+/* Interim (1xx) replies are skipped, with a limit, before the final reply. */
+#define INTERIM_MAX  (16 * 1024)
+
+static void
+test_interim_replies(void)
+{
+    ngx_autocert_acme_request_t  r;
+    ngx_int_t                    rc;
+    size_t                       i, n, unit;
+    char                        *buf;
+
+    static const char  final[] =
+        "HTTP/1.1 201 Created\r\nReplay-Nonce: good\r\n"
+        "Content-Length: 5\r\n\r\nhello";
+    static const char  cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+
+    /* control: the same final reply on its own */
+    rc = parse_resp(RESP(final), &r);
+    CHECK(rc == NGX_DONE && r.status == 201 && header_count(&r) == 2,
+          "interim: plain final reply (control)");
+    ngx_http_fuzz_pool_reset(&pool);
+
+    /* nothing of the 103 may reach the caller, framing headers included */
+    rc = parse_resp(RESP("HTTP/1.1 103 Early Hints\r\n"
+                         "Replay-Nonce: early\r\nLocation: https://early/\r\n"
+                         "Content-Length: 99\r\n"
+                         "Transfer-Encoding: chunked\r\n\r\n"
+                         "HTTP/1.1 201 Created\r\nReplay-Nonce: good\r\n"
+                         "Content-Length: 5\r\n\r\nhello"), &r);
+    {
+        ngx_str_t  *nonce = ngx_autocert_acme_header(&r, "Replay-Nonce");
+
+        CHECK(rc == NGX_DONE && r.status == 201 && r.body_out.len == 5
+              && memcmp(r.body_out.data, "hello", 5) == 0,
+              "interim: 103 skipped, final status and body used");
+        CHECK(nonce != NULL && streq(nonce, "good") && header_count(&r) == 2
+              && ngx_autocert_acme_header(&r, "Location") == NULL,
+              "interim: headers of the 103 discarded");
+    }
+    ngx_http_fuzz_pool_reset(&pool);
+
+    /* different interim codes in a row, with and without headers */
+    rc = parse_resp(RESP("HTTP/1.1 100 Continue\r\n\r\n"
+                         "HTTP/1.1 102 Processing\r\nX: 1\r\n\r\n"
+                         "HTTP/1.1 199 Other\r\n\r\n"
+                         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), &r);
+    CHECK(rc == NGX_DONE && r.status == 200, "interim: 100, 102, 199 skipped");
+    ngx_http_fuzz_pool_reset(&pool);
+
+    rc = parse_resp(RESP("HTTP/1.1 100 Continue\r\n\r\n"
+                         "HTTP/1.1 103 Early Hints\r\nLink: <x>\r\n\r\n"
+                         "HTTP/1.1 200 OK\r\n"
+                         "Transfer-Encoding: chunked\r\n\r\n"
+                         "5\r\nhello\r\n0\r\n\r\n"), &r);
+    CHECK(rc == NGX_DONE && r.status == 200 && r.body_out.len == 5
+          && memcmp(r.body_out.data, "hello", 5) == 0,
+          "interim: chunked final reply after 100 and 103");
+    ngx_http_fuzz_pool_reset(&pool);
+
+    rc = parse_resp(RESP("HTTP/1.1 100 Continue\r\n\r\n"
+                         "\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), &r);
+    CHECK(rc == NGX_ERROR, "interim: empty line after a 100 rejected");
+    ngx_http_fuzz_pool_reset(&pool);
+
+    /* only an interim reply so far: no status, headers not done */
+    rc = parse_resp(RESP(cont), &r);
+    CHECK(rc == NGX_AGAIN && r.status == 0 && !r.headers_done,
+          "interim: 100 alone waits for the final reply");
+    ngx_http_fuzz_pool_reset(&pool);
+
+    rc = parse_resp(RESP("HTTP/1.1 101 Switching Protocols\r\n\r\n"
+                         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), &r);
+    CHECK(rc == NGX_ERROR, "interim: 101 rejected");
+    ngx_http_fuzz_pool_reset(&pool);
+
+    rc = parse_resp(RESP("HTTP/1.1 100 Continue\r\n\r\n"
+                         "XTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), &r);
+    CHECK(rc == NGX_ERROR, "interim: bad status line after a 100 rejected");
+    ngx_http_fuzz_pool_reset(&pool);
+
+    /* limit: exactly INTERIM_MAX skipped bytes pass, one more does not */
+    unit = INTERIM_MAX + 1 + sizeof(final);
+    buf = malloc(unit);
+    if (buf == NULL) {
+        fprintf(stderr, "FATAL: interim buffer allocation failed\n");
+        abort();
+    }
+    for (i = 0; i < 2; i++) {
+        n = INTERIM_MAX + i;
+        memset(buf, 'a', n);
+        memcpy(buf, "HTTP/1.1 103 E\r\nX: ", 19);
+        memcpy(buf + n - 4, "\r\n\r\n", 4);
+        memcpy(buf + n, final, sizeof(final) - 1);
+        rc = parse_resp(buf, n + sizeof(final) - 1, &r);
+        if (i == 0) {
+            CHECK(rc == NGX_DONE && r.status == 201 && r.body_out.len == 5,
+                  "interim: skipped bytes at the limit accepted");
+        } else {
+            CHECK(rc == NGX_ERROR, "interim: one byte over the limit rejected");
+        }
+        ngx_http_fuzz_pool_reset(&pool);
+    }
+    free(buf);
+
+    /* an endless run of small ones is cut, and at the limit */
+    unit = sizeof(cont) - 1;
+    n = INTERIM_MAX / unit + 1;
+    buf = malloc(n * unit);
+    if (buf == NULL) {
+        fprintf(stderr, "FATAL: interim buffer allocation failed\n");
+        abort();
+    }
+    for (i = 0; i < n; i++) {
+        memcpy(buf + i * unit, cont, unit);
+    }
+    rc = parse_resp(buf, (n - 1) * unit, &r);
+    CHECK(rc == NGX_AGAIN, "interim: repeated 100s below the limit wait");
+    ngx_http_fuzz_pool_reset(&pool);
+    rc = parse_resp(buf, n * unit, &r);
+    CHECK(rc == NGX_ERROR, "interim: endless 100s rejected");
+    ngx_http_fuzz_pool_reset(&pool);
+    free(buf);
+}
+
+
+/* Blanks after a framing header value are not part of it (RFC 9112 s5). */
+static void
+test_framing_trailing_blanks(void)
+{
+    ngx_autocert_acme_request_t  r;
+    ngx_int_t                    rc;
+    ngx_uint_t                   i;
+
+    static const struct {
+        const char  *headers;
+        ngx_int_t    rc;
+    } cases[] = {
+        { "Content-Length: 5 ",                             NGX_DONE  },
+        { "Content-Length: 5\t",                            NGX_DONE  },
+        { "Content-Length:5 \t ",                           NGX_DONE  },
+        { "Content-Length: 5 \r\nContent-Length: 5",        NGX_DONE  },
+        { "Content-Length: 5 x",                            NGX_ERROR },
+        { "Content-Length: 5 5",                            NGX_ERROR },
+        { "Content-Length: \t ",                            NGX_ERROR },
+        { "Content-Length: 5 \r\nContent-Length: 6 ",       NGX_ERROR },
+        { "Transfer-Encoding: chunked ",                    NGX_DONE  },
+        { "Transfer-Encoding: chunked\t",                   NGX_DONE  },
+        { "Transfer-Encoding: chunked x",                   NGX_ERROR },
+        { "Transfer-Encoding: chunked, gzip ",              NGX_ERROR },
+        { "Transfer-Encoding:  ",                           NGX_ERROR },
+        { "Transfer-Encoding: chunked \r\nContent-Length: 5 ", NGX_ERROR },
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char         resp[256], label[128];
+        const char  *body;
+
+        body = cases[i].headers[0] == 'T' ? "5\r\nhello\r\n0\r\n\r\n" : "hello";
+        snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\n%s\r\n\r\n%s",
+                 cases[i].headers, body);
+        rc = parse_resp(resp, strlen(resp), &r);
+        snprintf(label, sizeof(label), "trailing blanks: case %u %s",
+                 (unsigned) i, cases[i].rc == NGX_DONE ? "accepted"
+                                                       : "rejected");
+        CHECK(rc == cases[i].rc
+              && (rc != NGX_DONE
+                  || (r.body_out.len == 5
+                      && memcmp(r.body_out.data, "hello", 5) == 0)),
+              label);
+        ngx_http_fuzz_pool_reset(&pool);
+    }
+}
+
+
 static void
 test_body_framing(void)
 {
@@ -303,6 +502,18 @@ test_body_framing(void)
               && streq(loc, "https://acct/1"),
               "header: Location captured + case-insensitive lookup");
     }
+    ngx_http_fuzz_pool_reset(&pool);
+
+    /* a 204 without a length is complete after its headers; other replies
+     * without one wait for the close */
+    rc = parse_resp(RESP("HTTP/1.1 204 No Content\r\nReplay-Nonce: n\r\n\r\n"),
+                    &r);
+    CHECK(rc == NGX_DONE && r.status == 204 && r.body_out.len == 0
+          && ngx_autocert_acme_header(&r, "Replay-Nonce") != NULL,
+          "body: 204 without a length complete after its headers");
+    ngx_http_fuzz_pool_reset(&pool);
+    rc = parse_resp(RESP("HTTP/1.1 200 OK\r\nReplay-Nonce: n\r\n\r\n"), &r);
+    CHECK(rc == NGX_AGAIN, "body: 200 without a length waits for the close");
     ngx_http_fuzz_pool_reset(&pool);
 
     /* incomplete headers (no CRLFCRLF) -> AGAIN, no over-read */
@@ -1076,6 +1287,22 @@ test_hdr_split_parity(void)
     parity_case("Content-Length short body stays AGAIN",
                 "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello");
 
+    /* interim replies, split anywhere, also inside a skipped block */
+    parity_case("103 then 200",
+                "HTTP/1.1 103 Early Hints\r\nReplay-Nonce: early\r\n"
+                "Content-Length: 9\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    parity_case("100, 103, then chunked",
+                "HTTP/1.1 100 Continue\r\n\r\n"
+                "HTTP/1.1 103 Early Hints\r\nLink: <x>\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "5\r\nhello\r\n0\r\n\r\n");
+    parity_case("empty line after a 100 rejected",
+                "HTTP/1.1 100 Continue\r\n\r\n"
+                "\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    parity_case("101 rejected",
+                "HTTP/1.1 101 Switching Protocols\r\n\r\n");
+
     CHECK(parity_failures == 0,
           "hdr_split_parity: no split/grow delivery diverged from any "
           "whole-parse reference");
@@ -1091,6 +1318,8 @@ main(void)
 
     test_parse_url();
     test_status_line();
+    test_interim_replies();
+    test_framing_trailing_blanks();
     test_body_framing();
     test_hdr_scan_cursor();
     test_chunked_trailer_cursor();

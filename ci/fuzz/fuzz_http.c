@@ -1,6 +1,7 @@
 /*
  * libFuzzer harness for the autocert ACME HTTP-response parser
- * (ngx_autocert_acme_parse_response + ngx_autocert_acme_dechunk).
+ * (ngx_autocert_acme_parse_response + ngx_autocert_acme_dechunk) and the
+ * IPv6 literal check on URL hosts (ngx_autocert_acme_ipv6_addr, read_url).
  *
  * Why this target: these functions read ACME server response BYTES — delivered
  * over verified TLS, but still attacker-influenceable (compromised CA, hostile
@@ -35,6 +36,104 @@
 
 #include "ngx_http_shim.h"
 #include "generated_http.inc"
+
+
+/* The only valid literals nginx's parser refuses, so the module does too:
+ * seven groups followed by "::", and a 255.255.255.255 tail. */
+static int
+unsupported_form(const char *h)
+{
+    static const char  tail[] = ":255.255.255.255";
+    size_t             i, len, colons;
+
+    len = strlen(h);
+    if (len >= sizeof(tail) - 1
+        && strcmp(h + len - (sizeof(tail) - 1), tail) == 0)
+    {
+        return 1;
+    }
+
+    for (colons = 0, i = 0; i < len; i++) {
+        colons += (h[i] == ':');
+    }
+
+    return colons == 8 && h[0] != ':' && strcmp(h + len - 2, "::") == 0;
+}
+
+
+/* The input as a bracket literal: never accept what inet_pton() refuses or
+ * read it as another address, and refuse no valid one but the two forms. */
+static void
+check_ipv6_literal(u_char *buf, size_t size)
+{
+    char       text[64];
+    u_char     addr[16], want[16];
+    int        valid, accepted;
+    ngx_str_t  host;
+
+    host.data = buf;
+    host.len = size;
+    accepted = ngx_autocert_acme_ipv6_addr(&host, addr) == NGX_OK;
+
+    /* inet_pton() needs a C string; no literal is this long or holds NUL. */
+    if (size >= sizeof(text) || memchr(buf, '\0', size) != NULL) {
+        if (accepted) {
+            abort();
+        }
+        return;
+    }
+
+    memcpy(text, buf, size);
+    text[size] = '\0';
+    valid = inet_pton(AF_INET6, text, want) == 1;
+
+    if (accepted
+        ? (!valid || memcmp(addr, want, 16) != 0)
+        : (valid && !unsupported_form(text)))
+    {
+        fprintf(stderr, "ngx_http_fuzz: IPv6 literal check %s \"%s\"\n",
+                accepted ? "wrongly accepted" : "refused valid", text);
+        abort();
+    }
+}
+
+
+/* The input as a URL, and as the host between brackets of one. */
+static void
+check_url(u_char *buf, size_t size, ngx_log_t *log)
+{
+    ngx_pool_t                   pool;
+    ngx_autocert_acme_request_t  r;
+    u_char                       url[sizeof("https://[]/") + 64], host[64];
+    u_char                       addr[16];
+
+    ngx_http_fuzz_pool_init(&pool, log, NGX_HTTP_FUZZ_NO_BUDGET);
+
+    memset(&r, 0, sizeof(r));
+    r.pool = &pool;
+    r.log = log;
+    r.url.data = buf;
+    r.url.len = size;
+    (void) ngx_autocert_acme_read_url(&r);
+
+    if (size < sizeof(host)) {
+        memcpy(url, "https://[", 9);
+        memcpy(url + 9, buf, size);
+        memcpy(url + 9 + size, "]/", 2);
+        r.url.data = url;
+        r.url.len = size + 11;
+
+        if (ngx_autocert_acme_read_url(&r) == NGX_OK && r.host_is_ipv6) {
+            memcpy(host, r.host.data, r.host.len);
+            host[r.host.len] = '\0';
+            if (inet_pton(AF_INET6, (char *) host, addr) != 1) {
+                abort();
+            }
+        }
+    }
+
+    ngx_http_fuzz_pool_reset(&pool);
+}
 
 
 int
@@ -94,6 +193,10 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
 
     ngx_http_fuzz_pool_reset(&pool);
+
+    check_ipv6_literal(buf, size);
+    check_url(buf, size, &log);
+
     free(buf);
     return 0;
 }

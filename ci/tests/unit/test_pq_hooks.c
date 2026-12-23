@@ -216,6 +216,14 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
     (void) cycle;
 }
 
+/* The account bookkeeping is not a metric hook. */
+static void
+ngx_autocert_account_settle(ngx_autocert_account_t *acct, ngx_int_t rc)
+{
+    (void) acct;
+    (void) rc;
+}
+
 #include "pq_hooks.inc"
 
 

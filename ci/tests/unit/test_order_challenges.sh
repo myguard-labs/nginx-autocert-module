@@ -19,12 +19,39 @@ src="$root/src/ngx_autocert_order.c"
 		start=$(slice_find_start "$src" "$name")
 		slice_function "$src" "$start" "$name"
 	done
+	# The authz callback logs the CA URL through the ACME client's helper.
+	acme="$root/src/ngx_autocert_acme.c"
+	grep -E '^#define NGX_AUTOCERT_LOG_MAX ' "$acme"
+	for fn in log_safe log_url; do
+		name="ngx_autocert_acme_$fn"
+		start=$(slice_find_start "$acme" "$name")
+		slice_function "$acme" "$start" "$name"
+	done
 } >"$build/order_offers.inc"
 for fn in dup token_safe authz_done; do
 	name="ngx_autocert_order_$fn"
 	start=$(slice_find_start "$src" "$name")
 	slice_function "$src" "$start" "$name"
 done >"$build/order_challenges.inc"
+{
+	grep -E '^#define NGX_AUTOCERT_(ORDER_FIN_(POLL_MAX|DELAY)|CLASSIC_HOLD_MAX) ' "$src"
+	for fn in date_shape http_date retry_delay note_retry_after poll_delay \
+		classic_hold_excessive poll_order_done; do
+		name="ngx_autocert_order_$fn"
+		start=$(slice_find_start "$src" "$name")
+		slice_function "$src" "$start" "$name"
+	done
+} >"$build/order_poll.inc"
+{
+	grep -E '^#define NGX_AUTOCERT_ALT_WAIT_MAX ' "$src"
+	# download_done holds one on its stack.
+	sed -n '/^struct ngx_autocert_pqc_validation_s {/,/^};/p' "$src"
+	for fn in alt_next download_done; do
+		name="ngx_autocert_order_$fn"
+		start=$(slice_find_start "$src" "$name")
+		slice_function "$src" "$start" "$name"
+	done
+} >"$build/order_lost.inc"
 
 san_flags=()
 if [[ -n ${SANITIZE:-} ]]; then
@@ -37,5 +64,6 @@ fi
 	-I"$ngx/src/event/modules" -I"$ngx/src/os/unix" -I"$ngx/objs" \
 	"$dir/test_order_challenges.c" "$root/src/ngx_autocert_json.c" \
 	"$ngx/objs/src/core/ngx_palloc.o" "$ngx/objs/src/core/ngx_string.o" \
+	"$ngx/objs/src/core/ngx_parse_time.o" \
 	"$ngx/objs/src/os/unix/ngx_alloc.o" -o "$build/test_order_challenges"
 "$build/test_order_challenges"

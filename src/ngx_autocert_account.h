@@ -75,6 +75,12 @@ struct ngx_autocert_account_s {
     EVP_PKEY                        *key;            /* account key (owned) */
     ngx_str_t                        kid;            /* account URL (pool) */
     ngx_uint_t                       rollover_attempted;
+    ngx_int_t                        retry_after;    /* seconds the CA asked to
+                                                      * wait on a failure, 0 */
+    ngx_uint_t                       answered;       /* the last request got an
+                                                      * HTTP response */
+    ngx_uint_t                       lost;           /* the CA does not know
+                                                      * the account any more */
 
     /* internals */
     ngx_pool_t                      *pool;           /* whole-bootstrap pool */
@@ -94,6 +100,7 @@ struct ngx_autocert_account_s {
     ngx_pool_t                      *post_pool;      /* per-POST pool */
     ngx_str_t                        post_url;       /* target (in post_pool) */
     ngx_str_t                        post_payload; /* raw body (in post_pool) */
+    ngx_str_t                        post_accept;    /* static, "": JSON */
     ngx_autocert_acme_handler_pt     post_handler;   /* caller completion */
     void                            *post_data;      /* caller context */
     ngx_uint_t                       post_retried;   /* badNonce retry guard */
@@ -141,8 +148,9 @@ void ngx_autocert_account_free(ngx_autocert_account_t *acct);
  * (NGX_OK if a response was received — inspect status — or NGX_ERROR on a
  * transport failure or if the retry was also exhausted). The request pool is
  * the caller's to destroy from inside the handler, as with the raw client; on
- * NGX_ERROR a reserved synthetic req is supplied with status 0 when no HTTP
- * response survived.
+ * NGX_ERROR a reserved synthetic req is supplied when no HTTP response
+ * survived: with status 0, or 429 when newNonce was answered so without a
+ * usable Retry-After.
  *
  * acct must be a registered account (acct->kid set). Returns NGX_OK once the
  * request is started (handler fires later) or NGX_ERROR if it could not start
@@ -151,6 +159,14 @@ void ngx_autocert_account_free(ngx_autocert_account_t *acct);
 ngx_int_t ngx_autocert_account_post(ngx_autocert_account_t *acct,
     ngx_str_t *url, ngx_str_t *payload, ngx_autocert_acme_handler_pt handler,
     void *data);
+
+
+/*
+ * The same for the POST-as-GET of a certificate chain, which asks for
+ * application/pem-certificate-chain (RFC 8555 s7.4.2) instead of JSON.
+ */
+ngx_int_t ngx_autocert_account_post_chain(ngx_autocert_account_t *acct,
+    ngx_str_t *url, ngx_autocert_acme_handler_pt handler, void *data);
 
 
 /*

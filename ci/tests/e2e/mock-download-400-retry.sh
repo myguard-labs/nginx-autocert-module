@@ -20,13 +20,17 @@
 #            -> finalize        => valid + certificate URL
 #            -> download cert    => 400  (the recoverable case, first hit)
 #            -> poll order       => valid + certificate URL
-#            -> download cert    => 200  (canned PEM chain, second hit)
+#            -> download cert    => 400  (badNonce, second hit)
+#            -> same POST again  => 200  (canned PEM chain, third hit)
 #
 # Assertions:
 #   1) the helper logs the WARN "certificate download got status 400 ...
 #      re-polling",
 #   2) the order still reaches "certificate issued and stored", proving the 400
-#      did NOT abort the order (no "certificate download failed").
+#      did NOT abort the order (no "certificate download failed"),
+#   3) every download, the badNonce retry included, sent "Accept:
+#      application/pem-certificate-chain" and every other POST
+#      "Accept: application/json".
 #
 # Inputs (env):
 #   SERVER_BIN   - path to the built nginx/angie binary (required)
@@ -100,6 +104,7 @@ CA_KEY = serialization.load_pem_private_key(
 CA_CERT = x509.load_pem_x509_certificate(open("${PREFIX}/ca.pem", "rb").read())
 NAME = "${NAME}"
 nonces = ("nonce-%d" % i for i in itertools.count())
+accepts = open("${PREFIX}/accepts", "a", buffering=1)  # "<path> <Accept>"
 
 def b64url_dec(s):
     s += "=" * (-len(s) % 4)
@@ -119,7 +124,8 @@ def make_leaf(csr_der):
             .sign(CA_KEY, hashes.SHA256()))
     return leaf.public_bytes(serialization.Encoding.PEM)
 
-# challenge respond succeeds; the deterministic 400 is on the FIRST /cert GET.
+# challenge respond succeeds; the deterministic 400s are on the first two /cert
+# POSTs.
 state = {"chal_seen": False, "leaf": None, "cert_hits": 0}
 
 class H(BaseHTTPRequestHandler):
@@ -153,6 +159,7 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(n) if n else b""
+        accepts.write("%s %s\n" % (self.path, self.headers.get("Accept")))
 
         if self.path == "/nonce":
             self._send(204)
@@ -214,11 +221,15 @@ class H(BaseHTTPRequestHandler):
             }).encode())
 
         elif self.path == "/cert":
-            # First download attempt: the recoverable 400. Second: the chain.
+            # First download attempt: the recoverable 400. Second: a badNonce,
+            # which the account layer retries by itself. Third: the chain.
             state["cert_hits"] += 1
             if state["cert_hits"] == 1:
                 self._send(400, b'{"type":"urn:ietf:params:acme:error:malformed",'
                                 b'"detail":"order is not ready for download"}',
+                           ctype="application/problem+json")
+            elif state["cert_hits"] == 2:
+                self._send(400, b'{"type":"urn:ietf:params:acme:error:badNonce"}',
                            ctype="application/problem+json")
             else:
                 self._send(200, state["leaf"],
@@ -299,5 +310,17 @@ echo "✓ certificate issued and stored despite the download 400 (re-poll -> ret
 [ -f "$PREFIX/store/${NAME}/fullchain.pem" ] \
     || { echo "::error::fullchain.pem not stored"; exit 1; }
 echo "✓ fullchain.pem persisted"
+
+# 3) Accept of each POST: the PEM chain type for the three downloads only.
+want="/acct application/json
+/authz application/json
+/cert application/pem-certificate-chain
+/chal application/json
+/finalize application/json
+/order application/json
+/order/1 application/json"
+[ "$(LC_ALL=C sort -u "$PREFIX/accepts")" = "$want" ] && [ "$(grep -c '^/cert ' "$PREFIX/accepts")" = 3 ] \
+    || { echo "::error::wrong Accept header or number of downloads:"; cat "$PREFIX/accepts"; exit 1; }
+echo "✓ Accept asks for the PEM chain on every download and for JSON elsewhere"
 
 echo "✓✓ 400-on-download -> re-poll -> retry verified deterministically"

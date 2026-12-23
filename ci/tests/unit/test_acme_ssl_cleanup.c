@@ -10,6 +10,10 @@
  * address parsing. The resolved-address fallback (connect_next and
  * connect_failed) is sliced too, and runs over a test-owned address array.
  *
+ * The request start and the resolve handler are sliced too: the resolver is a
+ * stub that fails to start or calls back inline, while URL reading and the
+ * origin check are accepted unconditionally.
+ *
  * The reload cancel is sliced as well and runs with several requests in flight.
  * Those requests are heap blocks that their modeled pool frees, so a sanitizer
  * build reports any use after the cancel.
@@ -50,6 +54,7 @@ typedef union {
 #define NGX_SSL_BUFFER 1
 #define NGX_SSL_CLIENT 2
 #define NGX_SOCKADDR_STRLEN 64
+#define NGX_AUTOCERT_REQUEST_TOTAL 150000
 #define NGX_ENOTCONN ENOTCONN
 
 typedef struct {
@@ -60,6 +65,7 @@ typedef struct {
 static ngx_msec_t ngx_current_msec;
 /* What the address walk logged, by format string. */
 static int time_limit_logs;
+static int total_logs;
 static int all_failed_logs;
 static int next_address_logs;
 
@@ -74,6 +80,7 @@ static void test_log_error(ngx_uint_t level, void *log, ngx_err_t err,
     (void) log;
     (void) err;
     time_limit_logs += strstr(fmt, "time limit reached") != NULL;
+    total_logs += strstr(fmt, "exceeded its total time limit") != NULL;
     all_failed_logs += strstr(fmt, "failed on all") != NULL;
     /* The per-address messages end in "%s", the fallback suffix. */
     if (strstr(fmt, "address %V") != NULL) {
@@ -91,6 +98,8 @@ static void test_log_error(ngx_uint_t level, void *log, ngx_err_t err,
 #define ngx_log_error(level, log, err, ...) \
     test_log_error((level), (log), (err), __VA_ARGS__)
 #define ngx_log_debug1(...) ((void) 0)
+#define ngx_log_debug2(...) ((void) 0)
+#define ngx_log_debug3(...) ((void) 0)
 
 typedef struct ngx_queue_s ngx_queue_t;
 
@@ -123,6 +132,7 @@ struct ngx_event_s {
     void *log;
     unsigned timedout : 1;
     unsigned timer_set : 1;
+    unsigned cancelable : 1;
     void (*handler)(ngx_event_t *ev);
 };
 
@@ -159,9 +169,29 @@ typedef struct {
 } ngx_peer_connection_t;
 
 typedef struct {
+    struct sockaddr *sockaddr;
+    socklen_t socklen;
+} ngx_addr_t;
+
+typedef struct ngx_resolver_ctx_s ngx_resolver_ctx_t;
+typedef struct { int unused; } ngx_resolver_t;
+
+struct ngx_resolver_ctx_s {
+    ngx_str_t name;
+    void (*handler)(ngx_resolver_ctx_t *ctx);
+    void *data;
+    ngx_msec_t timeout;
+    ngx_int_t state;
+    size_t naddrs; /* pointer-sized, as ngx_uint_t is */
+    ngx_addr_t *addrs;
+};
+
+typedef struct {
     ngx_ssl_t ssl;
     ngx_msec_t connect_timeout;
     ngx_msec_t timeout;
+    ngx_resolver_t *resolver;
+    ngx_msec_t resolver_timeout;
 } ngx_autocert_acme_client_t;
 
 /* Same tag and layout as the address type in ngx_autocert_acme.c. */
@@ -182,9 +212,16 @@ struct ngx_autocert_acme_request_s {
     ngx_uint_t addr_start;
     ngx_uint_t addr_tried;
     ngx_msec_t connect_deadline;
-    void *resolve;
+    ngx_resolver_ctx_t *resolve;
+    ngx_str_t method;
+    ngx_str_t url;
+    ngx_str_t uri;
+    ngx_uint_t port;
+    long content_length;
     ngx_uint_t done;
     ngx_queue_t inflight;
+    ngx_event_t total;
+    unsigned close_notify : 1;
     void (*handler)(ngx_autocert_acme_request_t *r, ngx_int_t rc);
 };
 
@@ -213,6 +250,9 @@ static int invalid_completion_state;
 static int timer_arms;
 static int timer_deletes;
 static ngx_msec_t last_timer;
+/* The timer of the whole request, counted apart from the phase timers. */
+static int total_arms;
+static int total_deletes;
 /* The next N peer connects fail synchronously. */
 static int sync_failures;
 /* SO_ERROR and getpeername() errno the next connect-handler run observes. */
@@ -269,9 +309,17 @@ static int is_tracked(const ngx_autocert_acme_request_t *r)
     return 0;
 }
 
+static void ngx_autocert_acme_total_handler(ngx_event_t *ev);
+
+static int total_armed(const ngx_autocert_acme_request_t *r)
+{
+    return r->total.timer_set && r->total.data == r
+           && r->total.handler == ngx_autocert_acme_total_handler;
+}
+
 static int only_tracked(const ngx_autocert_acme_request_t *r)
 {
-    return tracked_requests() == 1 && is_tracked(r);
+    return tracked_requests() == 1 && is_tracked(r) && total_armed(r);
 }
 
 static void *tracked_crypto_malloc(size_t bytes, const char *file, int line)
@@ -344,6 +392,8 @@ static ngx_int_t ngx_autocert_acme_ssl_init(ngx_autocert_acme_request_t *r);
 static void ngx_autocert_acme_finalize(ngx_autocert_acme_request_t *r,
                                        ngx_int_t rc);
 static void ngx_autocert_acme_connect_handler(ngx_event_t *ev);
+static void ngx_autocert_acme_connect_next(ngx_autocert_acme_request_t *r);
+static void ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx);
 
 static ngx_int_t ngx_event_get_peer(void *pc, void *data)
 {
@@ -371,6 +421,10 @@ static ngx_int_t ngx_event_connect_peer(ngx_peer_connection_t *peer)
 static void ngx_add_timer(ngx_event_t *event, ngx_msec_t timeout)
 {
     event->timer_set = 1;
+    if (event->cancelable) {
+        total_arms += timeout == NGX_AUTOCERT_REQUEST_TOTAL;
+        return;
+    }
     timer_arms++;
     last_timer = timeout;
 }
@@ -431,6 +485,10 @@ static ngx_int_t ngx_handle_write_event(ngx_event_t *event, unsigned flags)
 static void ngx_del_timer(ngx_event_t *event)
 {
     event->timer_set = 0;
+    if (event->cancelable) {
+        total_deletes++;
+        return;
+    }
     timer_deletes++;
 }
 
@@ -522,7 +580,7 @@ static void ngx_close_connection(ngx_connection_t *c)
     }
 }
 
-static void ngx_resolve_name_done(void *resolve)
+static void ngx_resolve_name_done(ngx_resolver_ctx_t *resolve)
 {
     (void) resolve;
     resolve_done_calls++;
@@ -531,9 +589,93 @@ static void ngx_resolve_name_done(void *resolve)
 /* The pool of an overlap case is the request block itself. */
 static void ngx_destroy_pool(void *pool)
 {
+    ngx_autocert_acme_request_t *r = pool;
+
     pool_destroys++;
-    invalid_pool_destroys += is_tracked(pool);
+    invalid_pool_destroys += is_tracked(r) || r->total.timer_set;
     free(pool);
+}
+
+#define ngx_str_set(str, text) \
+    ((str)->len = sizeof(text) - 1, (str)->data = (u_char *) (text))
+#define NGX_NO_RESOLVER ((ngx_resolver_ctx_t *) -1)
+#define NGX_MAX_SIZE_T_VALUE SIZE_MAX
+#define ngx_memcpy memcpy
+#define ngx_random() 0
+#define ngx_inet_set_port(sa, port) ((void) (sa), (void) (port))
+#define ngx_resolver_strerror(state) ((void) (state), "error")
+
+enum resolve_mode {
+    RESOLVE_START_FAIL,
+    RESOLVE_INLINE_OK,
+    RESOLVE_INLINE_ERROR,
+};
+
+static enum resolve_mode resolve_mode;
+static ngx_resolver_ctx_t resolve_ctx;
+/* The request was on the cancel list when the resolver was entered. */
+static int tracked_at_resolve;
+
+static ngx_int_t ngx_autocert_acme_read_url(ngx_autocert_acme_request_t *r)
+{
+    (void) r;
+    return NGX_OK;
+}
+
+static ngx_int_t ngx_autocert_acme_check_origin(ngx_autocert_acme_request_t *r)
+{
+    (void) r;
+    return NGX_OK;
+}
+
+static ngx_str_t ngx_autocert_acme_log_url(void *pool, ngx_str_t *src)
+{
+    (void) pool;
+    return *src;
+}
+
+static ngx_int_t ngx_parse_addr(void *pool, ngx_addr_t *addr, u_char *text,
+                                size_t len)
+{
+    (void) pool;
+    (void) addr;
+    (void) text;
+    (void) len;
+    return NGX_DECLINED;
+}
+
+static void *ngx_palloc(void *pool, size_t size)
+{
+    static ngx_autocert_acme_addr_t block[1];
+
+    (void) pool;
+    return size <= sizeof(block) ? block : NULL;
+}
+
+static ngx_resolver_ctx_t *ngx_resolve_start(ngx_resolver_t *resolver,
+                                             ngx_resolver_ctx_t *temp)
+{
+    (void) resolver;
+    (void) temp;
+    memset(&resolve_ctx, 0, sizeof(resolve_ctx));
+    return &resolve_ctx;
+}
+
+/* As nginx may: fail, or run the handler before returning. */
+static ngx_int_t ngx_resolve_name(ngx_resolver_ctx_t *ctx)
+{
+    static struct sockaddr sa;
+    static ngx_addr_t addr = { &sa, sizeof(sa) };
+
+    tracked_at_resolve = is_tracked(ctx->data);
+    if (resolve_mode == RESOLVE_START_FAIL) {
+        return NGX_ERROR;
+    }
+    ctx->state = resolve_mode == RESOLVE_INLINE_ERROR;
+    ctx->addrs = &addr;
+    ctx->naddrs = 1;
+    ctx->handler(ctx);
+    return NGX_OK;
 }
 
 #include "extracted_functions.inc"
@@ -541,6 +683,7 @@ static void ngx_destroy_pool(void *pool)
 static void completion_handler(ngx_autocert_acme_request_t *r, ngx_int_t rc)
 {
     if (!r->done || r->peer.connection != NULL || is_tracked(r) ||
+        r->total.timer_set ||
         close_calls != completion_closes)
     {
         invalid_completion_state++;
@@ -583,6 +726,9 @@ static void reset_case(ngx_autocert_acme_request_t *request,
     invalid_completion_state = 0;
     timer_arms = 0;
     timer_deletes = 0;
+    total_arms = 0;
+    total_deletes = 0;
+    total_logs = 0;
     last_timer = 0;
     sync_failures = 0;
     time_limit_logs = 0;
@@ -629,7 +775,9 @@ static int inspect_end(const struct expected_case *expected,
                    && read_event.handler == NULL
                    && write_event.handler == NULL
                    && !read_event.timer_set
-                   && !write_event.timer_set;
+                   && !write_event.timer_set
+                   && !request->total.timer_set
+                   && total_arms == total_deletes + total_logs;
     int invalid = invalid_free_notifications + invalid_shutdown_state
                   + invalid_close_state + invalid_completion_state
                   + inflight_lost_on_fallback_close;
@@ -1222,10 +1370,10 @@ static int run_overlaps(ngx_autocert_acme_client_t *client)
     reset_case(&unused, client, "ca.example");
     memset(flights, 0, sizeof(flights));
     first = new_flight(0);
-    first->resolve = &allocation_marker;
+    first->resolve = &resolve_ctx;
     ngx_autocert_acme_track(first);
     ngx_autocert_acme_track(first);
-    second = arm_flight(1, NGX_OK);
+    (void) arm_flight(1, NGX_OK);
     prior = tracked_requests() == 2;
     ngx_autocert_acme_cancel_inflight();
     failures += inspect_overlap(&(struct overlap_case) {
@@ -1234,8 +1382,8 @@ static int run_overlaps(ngx_autocert_acme_client_t *client)
     /* Closing the first request starts a third, which is cancelled too. */
     reset_case(&unused, client, "ca.example");
     memset(flights, 0, sizeof(flights));
-    first = arm_flight(0, NGX_OK);
-    second = arm_flight(1, NGX_OK);
+    (void) arm_flight(0, NGX_OK);
+    (void) arm_flight(1, NGX_OK);
     prior = tracked_requests() == 2;
     close_hook = hook_arm_third;
     ngx_autocert_acme_cancel_inflight();
@@ -1245,8 +1393,8 @@ static int run_overlaps(ngx_autocert_acme_client_t *client)
     /* Closing the first request finishes the second, whose handler frees it. */
     reset_case(&unused, client, "ca.example");
     memset(flights, 0, sizeof(flights));
-    first = arm_flight(0, NGX_OK);
-    second = arm_flight(1, NGX_OK);
+    (void) arm_flight(0, NGX_OK);
+    (void) arm_flight(1, NGX_OK);
     prior = tracked_requests() == 2;
     close_hook = hook_finish_second;
     ngx_autocert_acme_cancel_inflight();
@@ -1254,6 +1402,150 @@ static int run_overlaps(ngx_autocert_acme_client_t *client)
         "cancel_finishes_another", prior, 2, 0, 2, 1 });
 
     printf("SUMMARY overlaps failures=%d\n", failures);
+    return failures != 0;
+}
+
+/* The limit of the whole request ends it in any phase, once. */
+static int run_total_limit(ngx_autocert_acme_client_t *client)
+{
+    static const char *const phases[] = { "dns", "connect", "tls" };
+    ngx_autocert_acme_request_t unused, *r, *other;
+    int i, prior, pass, failures = 0;
+
+    flight_client = client;
+    current_scenario = SCENARIO_SUCCESS;
+
+    for (i = 0; i < 3; i++) {
+        reset_case(&unused, client, "ca.example");
+        memset(flights, 0, sizeof(flights));
+        if (i == 0) {
+            r = new_flight(0);
+            r->resolve = &resolve_ctx;
+            ngx_autocert_acme_track(r);
+        } else {
+            r = arm_flight(0, i == 1 ? NGX_AGAIN : NGX_OK);
+        }
+        ngx_autocert_acme_track(r);         /* repeated: must not re-arm */
+        prior = only_tracked(r) && total_arms == 1 && r->total.cancelable;
+        other = arm_flight(1, NGX_AGAIN);
+
+        r->total.timer_set = 0;             /* as the event loop does */
+        r->total.timedout = 1;
+        r->total.handler(&r->total);
+
+        pass = prior && only_tracked(other) && total_arms == 2
+               && total_deletes == 0 && total_logs == 1
+               && completion_calls == 1 && completion_rc == NGX_ERROR
+               && pool_destroys == 1 && invalid_pool_destroys == 0
+               && resolve_done_calls == (i == 0)
+               && close_calls == (i != 0) && invalid_close_state == 0
+               && flights[0].read.handler == NULL
+               && !flights[0].read.timer_set && !flights[0].write.timer_set;
+        ngx_autocert_acme_cancel_inflight();
+        pass = pass && total_deletes == 1 && pool_destroys == 2
+               && invalid_pool_destroys == 0 && live_ssl_objects == 0;
+        printf("TOTAL %s verdict=%s\n", phases[i], pass ? "PASS" : "FAIL");
+        failures += !pass;
+    }
+
+    printf("SUMMARY total failures=%d\n", failures);
+    return failures != 0;
+}
+
+/* Only a received close_notify alert counts as a proper close. */
+static int run_close_notify(void)
+{
+    static const struct {
+        const char *name;
+        int write_p;
+        int type;
+        size_t len;
+        unsigned char data[2];
+        unsigned expected;
+    } cases[] = {
+        { "received", 0, SSL3_RT_ALERT, 2, { 1, SSL_AD_CLOSE_NOTIFY }, 1 },
+        { "sent", 1, SSL3_RT_ALERT, 2, { 1, SSL_AD_CLOSE_NOTIFY }, 0 },
+        { "other_alert", 0, SSL3_RT_ALERT, 2,
+          { 2, SSL_AD_INTERNAL_ERROR }, 0 },
+        { "not_an_alert", 0, SSL3_RT_HANDSHAKE, 2, { 0, 0 }, 0 },
+        { "short", 0, SSL3_RT_ALERT, 1, { 1, 0 }, 0 },
+    };
+    ngx_autocert_acme_request_t r;
+    size_t i;
+    int pass, failures = 0;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        memset(&r, 0, sizeof(r));
+        ngx_autocert_acme_ssl_msg(cases[i].write_p, TLS1_3_VERSION,
+                                  cases[i].type, cases[i].data, cases[i].len,
+                                  NULL, &r);
+        pass = r.close_notify == cases[i].expected;
+        printf("CLOSE_NOTIFY %s verdict=%s\n", cases[i].name,
+               pass ? "PASS" : "FAIL");
+        failures += !pass;
+    }
+    return failures != 0;
+}
+
+/* A second request whose name resolution fails to start, or completes inline,
+ * beside one already in flight. */
+static int run_resolves(ngx_autocert_acme_client_t *client)
+{
+    static ngx_resolver_t resolver;
+    ngx_autocert_acme_request_t unused, *first, *second;
+    int rc, prior, failures = 0;
+
+    client->resolver = &resolver;
+    flight_client = client;
+    current_scenario = SCENARIO_SUCCESS;
+
+    /* The failed request leaves the list, so its owner may free the pool. */
+    reset_case(&unused, client, "ca.example");
+    memset(flights, 0, sizeof(flights));
+    first = arm_flight(0, NGX_OK);
+    second = new_flight(1);
+    resolve_mode = RESOLVE_START_FAIL;
+    rc = ngx_autocert_acme_request(second);
+    prior = rc == NGX_ERROR && tracked_at_resolve && only_tracked(first)
+            && second->resolve == NULL && completion_calls == 0;
+    if (!is_tracked(second)) {
+        ngx_destroy_pool(second->pool);
+    }
+    ngx_autocert_acme_cancel_inflight();
+    failures += inspect_overlap(&(struct overlap_case) {
+        "resolve_start_fails", prior, 1, 0, 2, 0 });
+
+    /* The handler connects before ngx_resolve_name() returns. */
+    reset_case(&unused, client, "ca.example");
+    memset(flights, 0, sizeof(flights));
+    first = arm_flight(0, NGX_OK);
+    second = new_flight(1);
+    next_connection = &flights[1].c;
+    connect_result = NGX_OK;
+    resolve_mode = RESOLVE_INLINE_OK;
+    rc = ngx_autocert_acme_request(second);
+    prior = rc == NGX_OK && tracked_at_resolve && tracked_requests() == 2
+            && is_tracked(first) && is_tracked(second)
+            && second->resolve == NULL && flights[1].c.ssl != NULL
+            && completion_calls == 0;
+    ngx_autocert_acme_cancel_inflight();
+    failures += inspect_overlap(&(struct overlap_case) {
+        "resolve_inline_connects", prior, 2, 1, 2, 0 });
+
+    /* The handler fails the request and frees its pool before the return. */
+    reset_case(&unused, client, "ca.example");
+    memset(flights, 0, sizeof(flights));
+    first = arm_flight(0, NGX_OK);
+    second = new_flight(1);
+    resolve_mode = RESOLVE_INLINE_ERROR;
+    rc = ngx_autocert_acme_request(second);
+    prior = rc == NGX_OK && tracked_at_resolve && only_tracked(first)
+            && completion_calls == 1 && completion_rc == NGX_ERROR;
+    ngx_autocert_acme_cancel_inflight();
+    failures += inspect_overlap(&(struct overlap_case) {
+        "resolve_inline_fails", prior, 1, 1, 2, 1 });
+
+    printf("SUMMARY resolves failures=%d\n", failures);
     return failures != 0;
 }
 
@@ -1281,6 +1573,9 @@ int main(void)
     rc = run_all(&client);
     rc |= run_walks(&client);
     rc |= run_overlaps(&client);
+    rc |= run_total_limit(&client);
+    rc |= run_close_notify();
+    rc |= run_resolves(&client);
     SSL_CTX_free(client.ssl.ctx);
     return rc;
 }

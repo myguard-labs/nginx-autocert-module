@@ -36,6 +36,7 @@
 #include "ngx_autocert_order.h" /* ngx_autocert_order_mtc_ca_check */
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_account.h" /* ngx_autocert_account_json_safe */
+#include "ngx_autocert_acme.h"    /* ngx_autocert_acme_log_url */
 #include "ngx_autocert_tls_caps.h"
 #include "ngx_autocert_timeconv.h" /* NGX_AUTOCERT_TIMECONV_CAP_SEC */
 #include "ngx_autocert_metrics.h"
@@ -1387,10 +1388,13 @@ ngx_http_autocert_check_split(ngx_conf_t *cf, ngx_autocert_ca_conf_t *conf,
         && (alone->len != merged->len
             || ngx_strncmp(alone->data, merged->data, alone->len) != 0))
     {
+        ngx_str_t  a = ngx_autocert_acme_log_url(cf->pool, alone);
+        ngx_str_t  m = ngx_autocert_acme_log_url(cf->pool, merged);
+
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
             "ambiguous CA: this server block alone selects \"%V\", with the "
             "http settings it selects \"%V\"; set both \"autocert_ca\" "
-            "and \"autocert_staging\" in the server block", alone, merged);
+            "and \"autocert_staging\" in the server block", &a, &m);
         return NGX_ERROR;
     }
 
@@ -1417,10 +1421,12 @@ ngx_http_autocert_select_ca(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac,
 
         if (preset == NULL) {
             if (ngx_strnstr(cac->ca.data, "://", cac->ca.len) == NULL) {
+                ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
                 ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                     "unknown CA \"%V\" in \"autocert_ca\": use a directory "
                     "URL, \"letsencrypt\", \"google\" or \"magnolia\"",
-                    &cac->ca);
+                    &url);
                 return NGX_ERROR;
             }
 
@@ -2030,12 +2036,14 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
                                cac->eab_hmac_key.data,
                                cac->eab_hmac_key.len) != 0))
         {
+            ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                 "autocert: CA \"%V\" is configured with conflicting "
                 "\"autocert_ca_trusted_certificate\" / "
                 "\"autocert_ca_issuance_certificate\" / \"autocert_eab_*\" "
                 "across servers; one CA group must use one trust bundle, one "
-                "issuance anchor and one EAB credential", &cac->ca);
+                "issuance anchor and one EAB credential", &url);
             return NULL;
         }
 
@@ -2056,9 +2064,11 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
     /* Prefix only the new preset's account directory so explicit URLs keep
      * their existing paths and never share rollover state with the preset. */
     if (SHA256(cac->ca.data, cac->ca.len, md) == NULL) {
+        ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "autocert: SHA256() failed hashing CA URL \"%V\"",
-                           &cac->ca);
+                           &url);
         return NULL;
     }
     dir = e->account_dir;
@@ -2125,10 +2135,12 @@ ngx_http_autocert_bind_ca_email(ngx_conf_t *cf, ngx_autocert_ca_entry_t *ce,
     if (ce->email.len != email->len
         || ngx_strncmp(ce->email.data, email->data, email->len) != 0)
     {
+        ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &ce->ca_conf.ca);
+
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
             "autocert: CA \"%V\" is configured with conflicting account "
             "contacts across servers (\"%V\" vs \"%V\"); one CA uses one "
-            "account and one contact", &ce->ca_conf.ca, &ce->email, email);
+            "account and one contact", &url, &ce->email, email);
         return NGX_ERROR;
     }
 
@@ -2336,6 +2348,7 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
          */
         ngx_autocert_ca_entry_t  *owner = NULL;
         ngx_uint_t                k, m;
+        ngx_str_t                 a, b;
 
         ce = amcf->ca_list->elts;
         for (k = 0; k < amcf->ca_list->nelts && owner == NULL; k++) {
@@ -2357,18 +2370,23 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
                 && ngx_strncmp(owner->ca_conf.ca.data, cac->ca.data,
                                cac->ca.len) == 0)
             {
+                a = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
                 ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                     "autocert: server name \"%V\" is claimed by two vhosts "
                     "with different origin policies for CA \"%V\"",
-                    &name, &cac->ca);
+                    &name, &a);
                 return NGX_ERROR;
             }
+
+            a = ngx_autocert_acme_log_url(cf->pool, &owner->ca_conf.ca);
+            b = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
 
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                 "autocert: server name \"%V\" is claimed by two vhosts "
                 "with different CAs (\"%V\" vs \"%V\"); one name issues "
                 "one certificate from one CA — pin it to a single CA",
-                &name, &owner->ca_conf.ca, &cac->ca);
+                &name, &a, &b);
             return NGX_ERROR;
         }
 
@@ -3451,6 +3469,8 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
      * account to exist.
      */
     if (amcf->names->nelts == 0 && amcf->enabled_servers != 0) {
+        ngx_str_t  url;
+
         for (s = 0; s < cmcf->servers.nelts; s++) {
             cscf = cscfp[s];
             ascf = cscf->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
@@ -3465,9 +3485,11 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
                 return NGX_ERROR;
             }
 
+            url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                           "autocert: no config names; provisioning CA \"%V\" "
-                          "for runtime-only issuance", &cac->ca);
+                          "for runtime-only issuance", &url);
             break;
         }
     }

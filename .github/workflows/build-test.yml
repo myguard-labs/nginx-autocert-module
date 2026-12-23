@@ -1,4 +1,4 @@
-# sync-sha: 19713b02b671fbfc58351e6637ba552c18bf4c11b65a8e0c3997891917dc3049
+# sync-sha: 9cfb739f0fed43e1b7dc80fffdff4ef8943fb5c209e8562daca0aadaaa82aece
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -512,9 +512,10 @@ jobs:
             cd "$dir"
             # -DNGX_AUTOCERT_READ_TOTAL=2000 shrinks the 60s budget to 2s so the
             # slow-drip abort is observable in a few seconds, not a minute.
+            # REQUEST_TOTAL=4000 does the same for the whole-request limit.
             AUTOCERT_TEST=1 ./configure --with-compat --with-http_ssl_module \
               --with-cc="ccache cc" \
-              --with-cc-opt="-Wall -Wextra -Werror -DNGX_AUTOCERT_READ_TOTAL=2000" \
+              --with-cc-opt="-Wall -Wextra -Werror -DNGX_AUTOCERT_READ_TOTAL=2000 -DNGX_AUTOCERT_REQUEST_TOTAL=4000" \
               --add-dynamic-module="$GITHUB_WORKSPACE" > "/tmp/conf-${flavor}.log" 2>&1 \
               || { tail -40 "/tmp/conf-${flavor}.log"; exit 1; }
             make > "/tmp/make-${flavor}.log" 2>&1 || { tail -40 "/tmp/make-${flavor}.log"; exit 1; }
@@ -523,6 +524,8 @@ jobs:
             test -x "$BIN"
             SERVER_BIN="$PWD/$BIN" NGX_BUILD_DIR="$PWD" \
               bash "$GITHUB_WORKSPACE/ci/tests/e2e/slowloris-read.sh"
+            SERVER_BIN="$PWD/$BIN" NGX_BUILD_DIR="$PWD" \
+              python3 "$GITHUB_WORKSPACE/ci/tests/e2e/acme-request-limits.py"
             cd "$GITHUB_WORKSPACE"
             echo "✓ slowloris budget guard passed for ${flavor} ${version}"
           }

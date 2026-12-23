@@ -115,6 +115,7 @@ main(void)
     CHECK(parse_bad("2026-01-01T00:60:00Z"), "parse: minute 60 rejected");
     CHECK(parse_bad("2026-01-01T00:00:60Z"), "parse: second 60 rejected");
     CHECK(parse_bad("1969-12-31T23:59:59Z"), "parse: year < 1970 rejected");
+    CHECK(parse_bad("1969-01-01T00:00:00Z"), "parse: 1969-01-01 rejected");
 
     /* --- window sizes --- */
     na = NB + 90 * DAY;

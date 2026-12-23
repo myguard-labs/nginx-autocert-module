@@ -43,20 +43,19 @@
 
 
 /*
- * The header's "YYYY-MM-DDTHH:MM:SSZ" (UTC, exactly 20 bytes, as written by
- * ngx_autocert_order_pq_header()). Calendar fields are range checked, the
- * day against its month; NGX_ERROR for anything else or a time that does not
- * fit time_t.
+ * "YYYY-MM-DDTHH:MM:SSZ" (exactly 20 bytes) as seconds since 1970, negative
+ * for 1969. Calendar fields are range checked, the day against its month.
+ * No time_t range check: the caller may still apply a UTC offset.
  */
 static ngx_inline ngx_int_t
-ngx_autocert_pq_time_parse(const u_char *p, size_t len, time_t *out)
+ngx_autocert_pq_civil_parse(const u_char *p, size_t len, int64_t *out)
 {
     static const u_char  shape[] = "dddd-dd-ddTdd:dd:ddZ";
     static const int     mdays[] = { 31, 28, 31, 30, 31, 30,
                                      31, 31, 30, 31, 30, 31 };
     size_t     i;
     int        year, mon, day, hour, min, sec, leap;
-    int64_t    y, era, yoe, doy, doe, days, t;
+    int64_t    y, era, yoe, doy, doe, days;
 
     if (len != sizeof(shape) - 1) {
         return NGX_ERROR;
@@ -77,7 +76,7 @@ ngx_autocert_pq_time_parse(const u_char *p, size_t len, time_t *out)
     sec = ngx_autocert_pq_d2(17);
 #undef ngx_autocert_pq_d2
 
-    if (year < 1970 || mon < 1 || mon > 12 || hour > 23 || min > 59
+    if (year < 1969 || mon < 1 || mon > 12 || hour > 23 || min > 59
         || sec > 59)
     {
         return NGX_ERROR;
@@ -96,8 +95,24 @@ ngx_autocert_pq_time_parse(const u_char *p, size_t len, time_t *out)
     doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     days = era * 146097 + doe - 719468;
 
-    t = days * 86400 + hour * 3600 + min * 60 + sec;
-    if (t > (int64_t) NGX_MAX_TIME_T_VALUE) {
+    *out = days * 86400 + hour * 3600 + min * 60 + sec;
+    return NGX_OK;
+}
+
+
+/*
+ * The header's "YYYY-MM-DDTHH:MM:SSZ" (UTC, as written by
+ * ngx_autocert_order_pq_header()). NGX_ERROR for anything else, a time
+ * before 1970 or one that does not fit time_t.
+ */
+static ngx_inline ngx_int_t
+ngx_autocert_pq_time_parse(const u_char *p, size_t len, time_t *out)
+{
+    int64_t  t;
+
+    if (ngx_autocert_pq_civil_parse(p, len, &t) != NGX_OK
+        || t < 0 || t > (int64_t) NGX_MAX_TIME_T_VALUE)
+    {
         return NGX_ERROR;
     }
 

@@ -66,17 +66,15 @@ NAME="dnsfakepeer.example.com"
 # still keeping the dropped-reply stage 1 (which times out on purpose) fast.
 RESOLVER_TIMEOUT=8
 
-# Bootstrap-retry cadence: the driver's own account-bootstrap re-kick timer
-# (NGX_AUTOCERT_KICK_RETRY in src/ngx_autocert_driver.c) is a fixed 30s and is
-# NOT shortened by NGX_AUTOCERT_TEST -- it only gates the post-account sweep
-# floor. Every stage that needs a *fresh* resolve attempt while the account is
+# Bootstrap-retry cadence: the driver retries a failed account bootstrap after
+# NGX_AUTOCERT_KICK_RETRY (30s, src/ngx_autocert_driver.c), then every 60s
+# while the CA sends no HTTP answer at all. NGX_AUTOCERT_TEST does not shorten
+# either. Every stage that needs a *fresh* resolve attempt while the account is
 # still failing to bootstrap (stages 2-5 below all run before the account ever
-# comes up) therefore pays up to ~30s of kick-timer wait plus one full
-# RESOLVER_TIMEOUT before the next resolve outcome lands. A 40s poll window
-# (80 * 0.5s) leaves ~2s of slack over that ~38s worst case, which is not a
-# reliable margin under any host/scheduler jitter -- this is what made stage 5
-# flake red. WAIT_TRIES sizes every such poll loop to a bit over 2x that
-# worst-case single cycle, so one full extra retry fits inside the budget.
+# comes up) therefore pays up to ~60s of kick-timer wait plus one full
+# RESOLVER_TIMEOUT before the next resolve outcome lands. WAIT_TRIES sizes
+# every such poll loop (0.5s ticks) to twice 30s plus the resolver timeout,
+# which leaves ~8s of slack over that ~68s worst case.
 BOOTSTRAP_KICK_RETRY_S=30
 WAIT_TRIES=$(((BOOTSTRAP_KICK_RETRY_S + RESOLVER_TIMEOUT) * 2 * 2))
 

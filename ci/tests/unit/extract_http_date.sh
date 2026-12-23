@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 #
 # Slice the Retry-After HTTP-date shape check (ngx_autocert_order_date_shape
-# and ngx_autocert_order_http_date) out of the shipped
+# and ngx_autocert_order_http_date) and the delay taken from such a value
+# (ngx_autocert_order_retry_delay) out of the shipped
 # ../../../src/ngx_autocert_order.c into generated_http_date.inc, compiled by
 # tests/unit/test_http_date.c against <ngx_core.h>.
 #
 # Why slice: ngx_autocert_order.c is the whole ACME order state machine and
-# pulls in the account, ACME client, store and driver. The two functions are
-# pure byte checks, so we lift them and stay locked to production code. Each
+# pulls in the account, ACME client, store and driver. The three functions
+# only read their arguments, so we lift them and stay locked to production code. Each
 # body runs from its signature line through the line where brace depth
 # returns to zero -- see lib/slice.sh for the rule and its limitation.
 
@@ -25,7 +26,8 @@ if [ ! -f "$SRC" ]; then
 fi
 
 bodies=""
-for fn in ngx_autocert_order_date_shape ngx_autocert_order_http_date; do
+for fn in ngx_autocert_order_date_shape ngx_autocert_order_http_date \
+	ngx_autocert_order_retry_delay; do
 	if ! start=$(slice_find_start "$SRC" "$fn"); then
 		echo "✗ could not locate ${fn}() in $SRC" >&2
 		exit 1

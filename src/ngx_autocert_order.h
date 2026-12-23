@@ -221,6 +221,10 @@ ngx_int_t ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
 
 ngx_uint_t ngx_autocert_order_leaf_is_mtc(X509 *leaf);
 
+/* Seconds a CA's Retry-After value asks to wait, at most a day, or NGX_ERROR
+ * if the value is not usable. */
+ngx_int_t ngx_autocert_order_retry_delay(ngx_str_t *value, time_t now);
+
 /*
  * Config-time check of MTC anchors and optional landmark trust files.
  * The paths are NUL-terminated. Logs any configuration or load error.
