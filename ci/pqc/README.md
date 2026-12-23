@@ -18,6 +18,15 @@ the pinned archives, set `PQC_SOURCE_DIR` to a directory containing
 `openssl.tar.gz`, `ietf.tar.gz`, and `nginx.tar.gz`; all three are reverified
 before use and a missing or incorrect archive fails without a network fallback.
 
+CI splits the run into parallel shards: `PQC_SHARD=K/N` runs part K of N of the
+module-order scenarios, and part 1 also runs every other fixture and build.
+Without it `run.sh` runs everything. `DEFAULT_SCENARIOS` in
+`test-module-order.py` is the only scenario list; the parts are computed from it,
+balanced by `SCENARIO_WEIGHTS`, and `test-shards.py` checks that they cover it.
+The `TIME` lines in a CI log give the figures for rebalancing. To change the
+shard count, edit the workflow matrix and the job names in
+`ci/tools/dependabot_automerge.py`.
+
 The OpenSSL feature branch's own MTC fixtures use `plants-06` with experimental
 OIDs. The pinned IETF demo configuration specifies `plants-07`; this lane
 checks those identities, but does not verify their interoperability. The

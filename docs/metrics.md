@@ -137,6 +137,10 @@ groups:
           summary: "{{ $labels.name }} ({{ $labels.key_type }}) is {{ $labels.status }}"
       - alert: AutocertRenewalOverdue
         # Half the renewal window has passed without a new certificate.
+        # `for` must be well below half that window. The window is a third of
+        # the certificate lifetime, or autocert_renew_before if that is less,
+        # so 1h is too long for a window under about 2 hours: certificates
+        # that live under about 6 hours, or a short autocert_renew_before.
         expr: >
           (autocert_certificate_expiry_timestamp_seconds - time())
             < (autocert_certificate_expiry_timestamp_seconds

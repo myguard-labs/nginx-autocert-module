@@ -35,7 +35,7 @@
 #   B    bugbear           SIM flake8-simplify
 #   I    import sorting    UP  pyupgrade
 #
-# Two passes, both gating:
+# Three passes, all gating:
 #   ruff check     -- the rule set above. This tree passes it clean today, so a
 #                     finding here is a real regression rather than a backlog
 #                     of pre-existing noise to triage.
@@ -43,6 +43,8 @@
 #                     rather than silently applied. A checker must never
 #                     rewrite the tree it is inspecting; that is the fixer
 #                     hooks' job in .pre-commit-config.yaml, not this one's.
+#   dup_module_names  -- a module-level name assigned twice; ruff F811 does not
+#                        see plain reassignment.
 #
 # Usage: ci/linter/lint-python.sh [files...]   Env: LINT_MODE=staged|all
 # Extend: add rule families to the --select below. A [tool.ruff] table in a
@@ -67,5 +69,9 @@ ruff check --no-cache --select E,W,F,B,SIM,I,UP "${FILES[@]}" || rc=1
 
 say "ruff format (--check)"
 ruff format --no-cache --check --diff "${FILES[@]}" || rc=1
+
+need python3 "apt-get install python3"
+say "duplicate module-level assignments"
+python3 "$(dirname "${BASH_SOURCE[0]}")/dup_module_names.py" "${FILES[@]}" || rc=1
 
 exit "$rc"
