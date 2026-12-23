@@ -4,7 +4,8 @@
 #
 # Defaults of a config that only says `autocert on`:
 #   - with autocert_challenge unset, the challenge type is tls-alpn-01 when
-#     every enabled name has a 443 ssl listener, else http-01 with a notice;
+#     every enabled name has a 443 ssl listener, else http-01 with a notice; an
+#     IP address counts by the default server that answers it on port 443;
 #   - with tls-alpn-01 set, a name that listens only on port 80 gets its
 #     challenge certificate from the 443 listener of another enabled server;
 #   - the CA is looked up through resolv.conf when no resolver is configured
@@ -91,7 +92,8 @@ ZONE_CLASH='"autocert_tls_alpn" is already'
 
 # challenge <label> <http-01|tls-alpn-01> <messages> <http-level lines>
 # messages: none, or fallback, only80 and no80 joined with "+". The fallback
-# notice names no server; fallback=<name> wants it to name that server name.
+# notice names no server; fallback=<name> wants it to name that server name, and
+# ip=<address> wants the notice about the default server for that address.
 challenge() {
 	local label="$1" want="$2" message="$3" body="$4" got=http-01
 	local fallback=0 only80=0 no80=0 named='' part
@@ -122,6 +124,10 @@ challenge() {
 			fallback=1
 			named="using http-01 because server name \"${part#*=}\" has no \"listen 443 ssl\" in a server with autocert on; set \"autocert_challenge\" to choose another challenge (server in "
 			;;
+		ip=*)
+			fallback=1
+			named="using http-01 because the default server on port 443 for IP address \"${part#*=}\" is not known to have \"listen 443 ssl\" and autocert on without \"ssl_reject_handshake on\"; set \"autocert_challenge\" to choose another challenge (server in "
+			;;
 		esac
 	done
 	case "+$message+" in *+only80+*) only80=1 ;; esac
@@ -136,6 +142,10 @@ challenge() {
 	echo "PASS $label: $want, message: $message"
 }
 
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+	-days 1 -subj /CN=b.example.com -keyout "$PREFIX/own.key" \
+	-out "$PREFIX/own.pem" 2>/dev/null
+own="ssl_certificate $PREFIX/own.pem; ssl_certificate_key $PREFIX/own.key;"
 on='server_name a.example.com; autocert on;'
 off='server_name b.example.com;'
 echo "== default challenge =="
@@ -209,6 +219,70 @@ else
 	echo "SKIP 443 quic: built without --with-http_v3_module"
 fi
 
+# The CA sends the reverse name of an IP address as SNI, so the default server
+# that answers on port 443 decides, not the server that has the address as name.
+# Addresses that this host lacks are only used beside a wildcard listener of the
+# same family: nginx then binds the wildcard alone.
+v4=192.0.2.10
+v6=2001:db8::10
+p80='server { listen 80; server_name c.example.com; }'
+# ipsrv <on|off> <server_name> <listen>...
+ipsrv() {
+	local autocert="$1" name="$2" l
+	shift 2
+	printf 'server { server_name %s; %s ' "$name" "$own"
+	for l in "$@"; do printf 'listen %s; ' "$l"; done
+	printf 'autocert %s; }\n' "$autocert"
+}
+other=b.example.com
+owner=$(ipsrv on $v4 "8443 ssl default_server" "443 ssl")
+challenge "unset, IP owner default on 8443 only, 443 default off" http-01 ip=$v4+only80 \
+	"$p80 $owner $(ipsrv off $other "443 ssl default_server")"
+challenge "unset, IP owner default on 8443 only, 443 default on" tls-alpn-01 none \
+	"$owner $(ipsrv on $other "443 ssl default_server")"
+challenge "unset, IP owner only on 8443, 443 default on" tls-alpn-01 none \
+	"$(ipsrv on $v4 "8443 ssl") $(ipsrv on $other "443 ssl")"
+challenge "unset, IP owner is the 443 default" tls-alpn-01 none \
+	"$(ipsrv on $v4 "443 ssl") $(ipsrv off $other "443 ssl")"
+challenge "unset, 443 default for the IP rejects handshakes" http-01 ip=$v4+no80 \
+	"$owner server { listen 443 ssl default_server; server_name $other; autocert on; ssl_reject_handshake on; }"
+challenge "unset, IP and no 443 listener" http-01 ip=$v4+no80 \
+	"$(ipsrv on $v4 "8443 ssl")"
+challenge "unset, exact address on, wildcard off" tls-alpn-01 none \
+	"$(ipsrv off $other "443 ssl") $(ipsrv on $v4 "$v4:443 ssl")"
+challenge "unset, exact address off, wildcard on" http-01 ip=$v4+no80 \
+	"$(ipsrv on $v4 "443 ssl") $(ipsrv off $other "$v4:443 ssl")"
+challenge "unset, exact address without ssl, wildcard on" http-01 ip=$v4+no80 \
+	"$(ipsrv on $v4 "443 ssl") $(ipsrv on $other "$v4:443")"
+challenge "unset, another exact address off, wildcard on" tls-alpn-01 none \
+	"$(ipsrv off $other "192.0.2.11:443 ssl") $(ipsrv on $v4 "443 ssl")"
+challenge "unset, IP on no listener, every 443 default on" tls-alpn-01 none \
+	"$(ipsrv on $v4 "127.0.0.1:443 ssl") $(ipsrv on $other "127.0.0.2:443 ssl")"
+challenge "unset, IP on no listener, one 443 default off" http-01 ip=$v4+no80 \
+	"$(ipsrv on $v4 "127.0.0.1:443 ssl") $(ipsrv off $other "127.0.0.2:443 ssl")"
+challenge "unset, DNS name, 443 default off" tls-alpn-01 none \
+	"$(ipsrv on a.example.com "8443 ssl default_server" "443 ssl") $(ipsrv off $other "443 ssl default_server")"
+challenge "explicit tls-alpn-01, IP, 443 default off" tls-alpn-01 none \
+	"autocert_challenge tls-alpn-01; $owner $(ipsrv off $other "443 ssl default_server")"
+if [ -e /proc/net/if_inet6 ]; then
+	challenge "unset, IPv6 address, [::] default on, IPv4 default off" tls-alpn-01 none \
+		"$(ipsrv off $other "443 ssl") $(ipsrv on $v6 "[::]:443 ssl")"
+	challenge "unset, IPv6 address, [::] default off, IPv4 default on" http-01 ip=$v6+no80 \
+		"$(ipsrv on $v6 "443 ssl") $(ipsrv off $other "[::]:443 ssl")"
+	challenge "unset, exact IPv6 address on, [::] off" tls-alpn-01 none \
+		"$(ipsrv off $other "[::]:443 ssl") $(ipsrv on $v6 "[$v6]:443 ssl")"
+	challenge "unset, exact IPv6 address off, [::] on" http-01 ip=$v6+no80 \
+		"$(ipsrv on $v6 "[::]:443 ssl") $(ipsrv off $other "[$v6]:443 ssl")"
+	# The other IPv6 server is off, so only a dual-stack [::] can answer IPv4.
+	six=$(ipsrv off $other "[2001:db8::11]:443 ssl")
+	challenge "unset, IPv4 address on a dual-stack [::]" tls-alpn-01 none \
+		"$(ipsrv on $v4 "[::]:443 ssl ipv6only=off") $six"
+	challenge "unset, IPv4 address, [::] is IPv6 only" http-01 ip=$v4+no80 \
+		"$(ipsrv on $v4 "[::]:443 ssl") $six"
+else
+	echo "SKIP IPv6 listeners: no IPv6 on this host"
+fi
+
 # Explicit values win and never get the fallback notice.
 challenge "explicit http-01 with port 80" http-01 none \
 	"autocert_challenge http-01; server { listen 80; listen 443 ssl; $on }"
@@ -247,9 +321,6 @@ PLAIN=plain.example.com
 KEYAUTH=test-token.0123456789abcdef0123456789abcdef0123456789ab
 DIGEST=$(printf '%s' "$KEYAUTH" | openssl dgst -sha256 -r | cut -d' ' -f1)
 SEEDED="seeded test tls-alpn-01 cert for \"$PLAIN\""
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-	-days 1 -subj /CN=b.example.com -keyout "$PREFIX/own.key" \
-	-out "$PREFIX/own.pem" 2>/dev/null
 
 # plain_name <label> <http-level lines>: start and check TLS 1.2 and 1.3.
 plain_name() {
@@ -292,7 +363,6 @@ plain_name() {
 }
 
 plain="server { listen 80; server_name $PLAIN; autocert on; }"
-own="ssl_certificate $PREFIX/own.pem; ssl_certificate_key $PREFIX/own.key;"
 plain_name "enabled server alone on 443" "$on443 $plain"
 plain_name "443 also has a server without autocert, not the default" \
 	"$on443 server { listen 443 ssl; $off $own } $plain"

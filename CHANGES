@@ -6,16 +6,16 @@ Changes unreleased
        listener. If any name has none, it keeps http-01 for the instance
        and logs a notice that names it; a name that listens only on "443
        ssl" then needs a port-80 listener or an explicit
-       autocert_challenge. The choice is made from the listeners at start
-       and reload; a failed validation does not switch challenge. If the
-       default is tls-alpn-01 and the CA offers http-01 but no tls-alpn-01,
-       the order uses http-01 and logs a notice; an explicit
-       autocert_challenge is never replaced. Setups
-       behind a load balancer, CDN or reverse proxy that terminates TLS,
-       with the directive unset and "443 ssl" on every name, must set
-       "autocert_challenge http-01" (or dns-01) before upgrading, or
-       renewals fail. http-01 without a port-80 listener now logs a warning
-       or notice.
+       autocert_challenge. An IP address needs autocert on in the default
+       server that answers it on port 443. The choice is made from the
+       listeners at start and reload; a failed validation does not switch
+       challenge. If the default is tls-alpn-01 and the CA offers http-01 but
+       no tls-alpn-01, the order uses http-01 and logs a notice; an explicit
+       autocert_challenge is never replaced. Setups behind a load balancer,
+       CDN or reverse proxy that terminates TLS, with the directive unset and
+       "443 ssl" on every name, must set "autocert_challenge http-01" (or
+       dns-01) before upgrading, or renewals fail. http-01 without a port-80
+       listener now logs a warning or notice.
 
     *) Feature: without autocert_resolver and an http-level resolver, the
        name servers in /etc/resolv.conf are used to reach the CA. The file
@@ -256,7 +256,8 @@ Changes unreleased
        "autocert: store directory is writable by group/other (refusing to
        adopt it)" or a similar line in the error log. Fix the store rather
        than the module:
-       chown -R <nginx user> <autocert_path> && chmod go-w <autocert_path>.
+       chown -R <nginx user> <autocert_path> &&
+       chmod u+rwx,go-w <autocert_path>.
        A directory that group or others can only read (0750 or 0755) is still
        accepted. The reason is that neither path is created by us when it
        already exists, so a directory or key pre-created or substituted by

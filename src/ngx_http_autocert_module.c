@@ -2672,16 +2672,107 @@ ngx_http_autocert_sn_cmp(const void *one, const void *two)
 
 
 /*
- * Find the first name of an enabled server that no enabled server with a
- * "443 ssl" listener (the names in tls) also has. A name may be split over
- * several server blocks, so this is decided per name. The catch-all "_" and ""
- * get no certificate and are ignored.
+ * Can the server that gets the tls-alpn-01 handshake for this IP address answer
+ * it? The CA sends the reverse name as SNI, so that is the default server of
+ * the listener: the one on the exact address, else the wildcard of its family,
+ * else a dual-stack [::] for IPv4. With no such listener (NAT) the address is
+ * unknown, and every "443 ssl" default server must be able to answer.
+ */
+static ngx_uint_t
+ngx_http_autocert_ip_tls443(ngx_http_core_main_conf_t *cmcf, ngx_str_t *name,
+    int family, struct in6_addr *v6)
+{
+    ngx_uint_t                      p, a, ok, rank, best, answer, all, any;
+    struct sockaddr                *sa;
+    ngx_http_conf_port_t           *port;
+    ngx_http_conf_addr_t           *addr;
+    ngx_http_ssl_srv_conf_t        *sscf;
+    ngx_http_autocert_srv_conf_t   *ascf;
+
+    best = 0;
+    answer = 0;
+    all = 1;
+    any = 0;
+
+    port = (cmcf->ports != NULL) ? cmcf->ports->elts : NULL;
+    for (p = 0; port != NULL && p < cmcf->ports->nelts; p++) {
+        if (port[p].port != 443) {
+            continue;
+        }
+
+        addr = port[p].addrs.elts;
+        for (a = 0; a < port[p].addrs.nelts; a++) {
+            if (addr[a].opt.quic) {
+                continue;
+            }
+
+            ascf = addr[a].default_server->ctx->srv_conf[
+                                           ngx_http_autocert_module.ctx_index];
+            sscf = addr[a].default_server->ctx->srv_conf[
+                                                ngx_http_ssl_module.ctx_index];
+            ok = addr[a].opt.ssl && ascf->enable == 1
+                 && !sscf->reject_handshake;
+
+            if (addr[a].opt.ssl) {
+                any = 1;
+                all &= ok;
+            }
+
+            rank = 0;
+            sa = addr[a].opt.sockaddr;
+
+            if (sa->sa_family == family) {
+                if (addr[a].opt.wildcard) {
+                    rank = 2;
+
+                } else if (family == AF_INET) {
+                    if (((struct sockaddr_in *) sa)->sin_addr.s_addr
+                        == ngx_inet_addr(name->data, name->len))
+                    {
+                        rank = 3;
+                    }
+
+#if (NGX_HAVE_INET6)
+                } else if (ngx_memcmp(&((struct sockaddr_in6 *) sa)->sin6_addr,
+                                      v6, sizeof(struct in6_addr))
+                           == 0)
+                {
+                    rank = 3;
+#endif
+                }
+
+#if (NGX_HAVE_INET6)
+            } else if (family == AF_INET && sa->sa_family == AF_INET6
+                       && addr[a].opt.wildcard && !addr[a].opt.ipv6only)
+            {
+                rank = 1;
+#endif
+            }
+
+            if (rank > best) {
+                best = rank;
+                answer = ok;
+            }
+        }
+    }
+
+    return best ? answer : (any && all);
+}
+
+
+/*
+ * Find the first name of an enabled server that tls-alpn-01 cannot validate. A
+ * DNS name needs an enabled server with a "443 ssl" listener that also has it
+ * (the names in tls). A name may be split over several server blocks, so this
+ * is decided per name. An IP address (*ip is set) depends on the default server
+ * instead. The catch-all "_" and "" get no certificate and are ignored.
  */
 static ngx_http_server_name_t *
 ngx_http_autocert_name_without_tls443(ngx_http_core_main_conf_t *cmcf,
-    ngx_array_t *tls, ngx_http_core_srv_conf_t **server)
+    ngx_array_t *tls, ngx_http_core_srv_conf_t **server, int *ip)
 {
-    ngx_uint_t                      n, s;
+    ngx_uint_t                      n, s, covered;
+    struct in6_addr                 v6;
     ngx_http_server_name_t         *sn;
     ngx_http_autocert_sn_t          key;
     ngx_http_core_srv_conf_t      **cscfp;
@@ -2704,11 +2795,19 @@ ngx_http_autocert_name_without_tls443(ngx_http_core_main_conf_t *cmcf,
                 continue;
             }
 
-            if (tls->nelts == 0
-                || bsearch(&key, tls->elts, tls->nelts, tls->size,
-                           ngx_http_autocert_sn_cmp)
-                   == NULL)
-            {
+            *ip = key.regex ? 0 : ngx_autocert_str_is_ip(&key.name, &v6);
+
+            if (*ip) {
+                covered = ngx_http_autocert_ip_tls443(cmcf, &key.name, *ip,
+                                                      &v6);
+            } else {
+                covered = tls->nelts != 0
+                          && bsearch(&key, tls->elts, tls->nelts, tls->size,
+                                     ngx_http_autocert_sn_cmp)
+                             != NULL;
+            }
+
+            if (!covered) {
                 *server = cscfp[s];
                 return &sn[n];
             }
@@ -2721,12 +2820,13 @@ ngx_http_autocert_name_without_tls443(ngx_http_core_main_conf_t *cmcf,
 
 /*
  * When autocert_challenge is not set, use tls-alpn-01 if every name of an
- * enabled server has a TLS listener on port 443 in an enabled server, else
- * http-01 for the instance with a notice. That tls-alpn-01 is not final: an
- * order answers http-01 if its CA offers no tls-alpn-01. Report http-01 when
- * no enabled server has a plain listener on port 80. An explicit tls-alpn-01 is
- * not reported: port 443 may be forwarded to another port. autocert_wildcard
- * needs dns-01 either way and keeps its existing error.
+ * enabled server has a TLS listener on port 443 in an enabled server (for an IP
+ * address: as its default server), else http-01 for the instance with a notice.
+ * That tls-alpn-01 is not final: an order answers http-01 if its CA offers no
+ * tls-alpn-01. Report http-01 when no enabled server has a plain listener on
+ * port 80. An explicit tls-alpn-01 is not reported: port 443 may be forwarded
+ * to another port. autocert_wildcard needs dns-01 either way and keeps its
+ * existing error.
  */
 static ngx_int_t
 ngx_http_autocert_default_challenge(ngx_conf_t *cf,
@@ -2737,6 +2837,7 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
     ngx_http_conf_port_t           *port;
     ngx_http_conf_addr_t           *addr;
     ngx_uint_t                      n;
+    int                             ip;
     ngx_array_t                    *tls;
     ngx_http_server_name_t         *sn, *lacking;
     ngx_http_autocert_sn_t         *key;
@@ -2753,6 +2854,7 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
     port80 = 0;
     enabled80 = 0;
     tls443 = 0;
+    ip = 0;
 
     cscfp = cmcf->servers.elts;
     for (s = 0; s < cmcf->servers.nelts; s++) {
@@ -2814,7 +2916,8 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
              : NGX_AUTOCERT_HTTP01_PORT80_NONE;
 
     if (amcf->challenge == NGX_CONF_UNSET_UINT) {
-        lacking = ngx_http_autocert_name_without_tls443(cmcf, tls, &server);
+        lacking = ngx_http_autocert_name_without_tls443(cmcf, tls, &server,
+                                                        &ip);
 
         if (tls443 && lacking == NULL) {
             amcf->challenge = NGX_HTTP_AUTOCERT_CHALLENGE_TLS_ALPN_01;
@@ -2825,7 +2928,19 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
         amcf->challenge = NGX_HTTP_AUTOCERT_CHALLENGE_HTTP_01;
 
         if (enabled && !wildcard) {
-            if (lacking != NULL) {
+            if (lacking != NULL && ip) {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                    "autocert: using http-01 because the default server on "
+                    "port 443 for IP address \"%V\" is not known to have "
+                    "\"listen 443 ssl\" and autocert on without "
+                    "\"ssl_reject_handshake on\"; set \"autocert_challenge\" "
+                    "to choose another challenge (server in %s:%ui)",
+                    &lacking->name,
+                    server->file_name ? server->file_name
+                                      : (u_char *) "(unknown)",
+                    server->line);
+
+            } else if (lacking != NULL) {
                 ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                     "autocert: using http-01 because server name \"%V\" has no "
                     "\"listen 443 ssl\" in a server with autocert on; set "

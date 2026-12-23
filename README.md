@@ -74,11 +74,16 @@ With `autocert_challenge` unset, the module looks at the listeners:
   two server blocks, such as a port-80 redirect and a `443 ssl` block: that
   counts. A port-80 listener does not change the choice, `443 quic` alone does
   not count, and a server with autocert off does not count.
-- If any name has none, it uses `http-01` for the whole instance and logs a
+- An IP address counts only if the default server that answers it on port 443
+  has `443 ssl`, autocert on and no `ssl_reject_handshake on`: the CA sends the
+  reverse name as SNI, which matches no `server_name`. If no listener matches
+  the address (NAT), every `443 ssl` default server must qualify; set
+  `autocert_challenge` explicitly if that does not fit your setup.
+- If any name does not count, it uses `http-01` for the whole instance and logs a
   notice that names it. If nothing listens on port 80 either, nginx also logs a
   warning.
 
-In that second case a name that listens only on `443 ssl` is validated over
+In that last case a name that listens only on `443 ssl` is validated over
 port 80 too. Give it a port-80 listener, or set `autocert_challenge`.
 
 The choice is made at start and reload. One thing can still change it for a
