@@ -10,10 +10,41 @@ Changes unreleased
     *) Change: an autocert_ca value that is neither a URL nor a CA name now
        fails the configuration test.
 
+    *) Bugfix: a stored certificate rewritten within one second, with the
+       same size and inode, could be missed and the old one served until the
+       next change.
+
+    *) Bugfix: a stored certificate whose public key failed to decode was
+       logged as a key/cert mismatch.
+
+    *) Bugfix: a failed allocation while the certificate callback checked a
+       certificate could leave an OpenSSL error queued and fail the
+       handshake.
+
+    *) Bugfix: a name denied by autocert_handshake_load_limit could use the
+       share reserved for retries within the same second, so names in a flood
+       could take it from names deferred earlier. It can now do so only from
+       the next second on.
+
     *) Bugfix: a FIFO in place of a stored fullchain.pem blocked a worker in
        the TLS handshake, and one in place of the key blocked the renewal
        sweep. The certificate and key must now be regular files; anything
        else is refused at once and replaced by the next renewal sweep.
+
+    *) Bugfix: a certificate for one host, such as x.example.com, was accepted
+       for the wildcard name *.example.com. The wildcard name itself must now
+       be in the certificate's subjectAltName. The next renewal sweep
+       replaces a stored certificate that lacks it.
+
+    *) Bugfix: the first request for a subdomain with an underscore could keep
+       a valid wildcard certificate from all other subdomains for up to a
+       second.
+
+    *) Change: a certificate name with a partial wildcard label, such as
+       w*.example.com, no longer covers any host.
+
+    *) Bugfix: a memory allocation failure while the name in a stored
+       certificate was checked could start a needless renewal.
 
     *) Bugfix: a stored private key that serving refuses was left in place
        until its certificate came up for renewal, while workers could not

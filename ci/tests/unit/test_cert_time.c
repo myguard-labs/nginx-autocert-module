@@ -1245,6 +1245,101 @@ check_not_regular(const char *cert_path, const char *key_path)
 }
 
 
+/* Rewrite `cert_path` with a copy of `base` naming only `san`, then return the
+ * freshness verdict for `name`. */
+static ngx_int_t
+san_verdict(const char *cert_path, X509 *base, EVP_PKEY *key,
+    const char *san, const char *name)
+{
+    X509            *leaf = X509_dup(base);
+    X509_EXTENSION  *ext;
+    ngx_str_t        verify;
+    ngx_int_t        rc = NGX_DONE;     /* the fixture could not be built */
+    time_t           out = 0;
+
+    ext = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name, san);
+    if (leaf != NULL && ext != NULL
+        && X509_add_ext(leaf, ext, -1) == 1
+        && X509_sign(leaf, key, EVP_sha256()) > 0
+        && write_reuse_leaf(cert_path, leaf, "stored the leaf naming one SAN"))
+    {
+        verify.data = (u_char *) name;
+        verify.len = strlen(name);
+        rc = ngx_http_autocert_cert_not_after(cert_path, &out, NULL, &verify,
+                                              NULL, &test_log);
+    }
+    X509_EXTENSION_free(ext);
+    X509_free(leaf);
+    return rc;
+}
+
+
+/* Freshness follows the publisher's name rule: a stored wildcard certificate
+ * needs the wildcard SAN, so an imported one for a single host is due. */
+static void
+test_cert_san_identity(const char *cert_path, X509 *leaf, EVP_PKEY *key)
+{
+    CHECK(san_verdict(cert_path, leaf, key, "DNS:*.example.com",
+                      "*.example.com") == NGX_OK,
+          "wildcard SAN is fresh for the wildcard name");
+    CHECK(san_verdict(cert_path, leaf, key, "DNS:x.example.com",
+                      "*.example.com") == NGX_ABORT,
+          "x.example.com SAN is due for the wildcard name");
+    CHECK(san_verdict(cert_path, leaf, key, "DNS:*.other.com",
+                      "*.example.com") == NGX_ABORT,
+          "unrelated wildcard SAN is due for the wildcard name");
+    CHECK(san_verdict(cert_path, leaf, key, "DNS:x.example.com",
+                      "x.example.com") == NGX_OK,
+          "exact SAN is fresh for its concrete name");
+    CHECK(san_verdict(cert_path, leaf, key, "DNS:*.example.com",
+                      "www.example.com") == NGX_OK,
+          "wildcard SAN is fresh for a concrete name under it");
+    CHECK(san_verdict(cert_path, leaf, key, "DNS:w*.example.com",
+                      "www.example.com") == NGX_ABORT,
+          "partial-label wildcard SAN is due for a name it resembles");
+    CHECK(san_verdict(cert_path, leaf, key, "IP:192.0.2.7",
+                      "192.0.2.7") == NGX_OK,
+          "iPAddress SAN is fresh for its IP name");
+    CHECK(san_verdict(cert_path, leaf, key, "DNS:192.0.2.7",
+                      "192.0.2.7") == NGX_ABORT,
+          "dNSName SAN is due for an IP name");
+}
+
+
+/* Fail each OpenSSL allocation of one read in turn. The stored leaf covers
+ * `name`, so no failure may report it as wrong: that would order a new
+ * certificate instead of reading the file again. */
+static void
+check_name_alloc_failure(const char *cert_path, const char *name)
+{
+    ngx_str_t  verify = { strlen(name), (u_char *) name };
+    ngx_int_t  rc;
+    time_t     out;
+    int        n, retried = 0, wrong = 0;
+
+    for (n = 1; n < 100000; n++) {
+        test_cert_alloc_fail_calls = 0;
+        test_cert_alloc_fail_armed = n;
+        rc = ngx_http_autocert_cert_not_after(cert_path, &out, NULL, &verify,
+                                              NULL, &test_log);
+        test_cert_alloc_fail_armed = 0;
+        if (test_cert_alloc_fail_calls == 0) {
+            break;                      /* the read makes fewer than n */
+        }
+        retried += (rc == NGX_ERROR);
+        wrong += (rc == NGX_ABORT);
+    }
+    test_cert_alloc_fail_calls = 0;
+    ERR_clear_error();
+
+    fprintf(stderr, "%s: %d allocations, %d retried, %d called wrong\n", name,
+            n - 1, retried, wrong);
+    CHECK(rc == NGX_OK && retried > 0,
+          "allocation failures in a stored leaf read are retried");
+    CHECK(wrong == 0, "no allocation failure makes a stored leaf look wrong");
+}
+
+
 static void
 test_cert_pair_check(void)
 {
@@ -1400,6 +1495,17 @@ test_cert_pair_check(void)
         test_cert_reuse(cert_p, key_p, leaf, key);
     } else {
         CHECK(0, "could not restore the matching plain key for reuse checks");
+    }
+
+    test_cert_san_identity(cert_p, leaf, key);
+    if (san_verdict(cert_p, leaf, key,
+                    "DNS:*.example.com,IP:192.0.2.7", "192.0.2.7") == NGX_OK)
+    {
+        check_name_alloc_failure(cert_p, "*.example.com");
+        check_name_alloc_failure(cert_p, "www.example.com");
+        check_name_alloc_failure(cert_p, "192.0.2.7");
+    } else {
+        CHECK(0, "could not store the leaf for the allocation failures");
     }
 
 cleanup:

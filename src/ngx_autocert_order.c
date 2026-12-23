@@ -4037,12 +4037,12 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
      * sign the CSR key into another DNS name, or return an unusable validity
      * window. Reject it before it can replace the last known-good certificate.
      *
-     * The PQ snapshot is stored under the requested identifier, so require
-     * its wildcard SAN exactly. A concrete probe also matches an ordinary
-     * x.rest SAN and could publish that certificate as *.rest. A concrete
-     * PQ identifier needs its SAN: the worker never accepts a CN in its
-     * place, so a CN-only leaf must not replace the live snapshot. Retain
-     * the existing checks for classical storage. */
+     * A wildcard needs its wildcard SAN exactly: a concrete probe also
+     * matches an ordinary x.rest SAN and could publish that certificate as
+     * *.rest. The PQ snapshot is stored under the requested identifier, so
+     * a concrete PQ identifier needs its SAN: the worker never accepts a CN
+     * in its place, so a CN-only leaf must not replace the live snapshot.
+     * Classical storage keeps the CN fallback for a concrete name. */
     if (!ngx_autocert_publish_covers(leaf, &order->domain, order->pqc)) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: downloaded leaf does not cover \"%V\"",

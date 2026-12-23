@@ -152,7 +152,8 @@ ngx_autocert_loadcap_reserve(ngx_uint_t limit)
  * a request may draw on the retry reserve when the general pool is exhausted;
  * a first attempt (`retry` 0) may not. See the FAIRNESS note at the top of this
  * file for why that bounds the wait of a deferred name under a sustained flood.
- * The caller owns the per-name "was deferred" bit — the cap is stateless per
+ * The caller owns the per-name "was deferred" bit and the second it was set in,
+ * and passes `retry` only once that second is over — the cap is stateless per
  * name by design (one struct per worker, not per entry).
  *
  * WEDGE CASE: a request that cannot fit in the pool it is allowed to draw from

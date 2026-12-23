@@ -331,10 +331,12 @@ main(void)
 
     /* The publisher's name check: a concrete PQ identifier needs its SAN,
      * as the worker reads the snapshot back without the CN fallback; the
-     * classical check keeps accepting a CN-only leaf. */
+     * classical check keeps accepting a CN-only leaf. A wildcard needs its
+     * wildcard SAN on both paths. */
     {
         ngx_str_t  name = STR("order.example.test");
         ngx_str_t  wildcard = STR("*.example.com");
+        ngx_str_t  concrete = STR("x.example.com");
         ngx_str_t  ip = STR("192.0.2.1");
         X509      *leaf;
 
@@ -372,8 +374,10 @@ main(void)
         if (leaf != NULL) {
             CHECK(!ngx_autocert_publish_covers(leaf, &wildcard, 1),
                   "publish: PQ wildcard still needs the wildcard SAN");
-            CHECK(ngx_autocert_publish_covers(leaf, &wildcard, 0),
-                  "publish: classical wildcard keeps the x.rest probe");
+            CHECK(!ngx_autocert_publish_covers(leaf, &wildcard, 0),
+                  "publish: classical wildcard needs the wildcard SAN too");
+            CHECK(ngx_autocert_publish_covers(leaf, &concrete, 0),
+                  "publish: the same leaf passes for its own name");
             X509_free(leaf);
         }
 
@@ -383,6 +387,48 @@ main(void)
             CHECK(ngx_autocert_publish_covers(leaf, &wildcard, 1)
                   && ngx_autocert_publish_covers(leaf, &wildcard, 0),
                   "publish: wildcard SAN passes PQ and classical checks");
+            CHECK(ngx_autocert_publish_covers(leaf, &concrete, 0),
+                  "publish: wildcard SAN covers a concrete name");
+            X509_free(leaf);
+        }
+
+        leaf = leaf_with_dns_san("*.other.com");
+        CHECK(leaf != NULL, "publish: other wildcard SAN fixture parses");
+        if (leaf != NULL) {
+            CHECK(!ngx_autocert_publish_covers(leaf, &wildcard, 0),
+                  "publish: classical wildcard refuses an unrelated SAN");
+            X509_free(leaf);
+        }
+
+        leaf = leaf_with_cn("*.example.com", 0);
+        CHECK(leaf != NULL, "publish: wildcard CN-only fixture builds");
+        if (leaf != NULL) {
+            CHECK(!ngx_autocert_publish_covers(leaf, &wildcard, 0),
+                  "publish: a wildcard CN does not stand in for the SAN");
+            X509_free(leaf);
+        }
+
+        /* A wildcard SAN covers a host as a full label only. */
+        leaf = leaf_with_dns_san("x*.example.com");
+        CHECK(leaf != NULL, "publish: partial wildcard SAN fixture parses");
+        if (leaf != NULL) {
+            ngx_str_t  longer = STR("xyz.example.com");
+
+            CHECK(!ngx_autocert_publish_covers(leaf, &longer, 0)
+                  && !ngx_autocert_publish_covers(leaf, &longer, 1),
+                  "publish: a partial wildcard SAN covers no host");
+            CHECK(!ngx_autocert_publish_covers(leaf, &wildcard, 0),
+                  "publish: a partial wildcard SAN is not the wildcard");
+            X509_free(leaf);
+        }
+
+        leaf = leaf_with_cn("x*.example.com", 0);
+        CHECK(leaf != NULL, "publish: partial wildcard CN fixture builds");
+        if (leaf != NULL) {
+            ngx_str_t  longer = STR("xyz.example.com");
+
+            CHECK(!ngx_autocert_publish_covers(leaf, &longer, 0),
+                  "publish: a partial wildcard CN covers no host");
             X509_free(leaf);
         }
 

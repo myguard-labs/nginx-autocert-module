@@ -70,8 +70,9 @@
  * One cached certificate, keyed by SNI host. Configured names live for the
  * worker's life; runtime names have a bounded LRU. Refcounted OpenSSL objects
  * are handed to each connection's SSL via SSL_use_*. mtime/size/uniq are the
- * fullchain.pem mtime, size and inode/file-id observed at load; a renewal
- * rewrites the files (M6b stores atomically), so a change in ANY of the three
+ * fullchain.pem mtime, size and inode/file-id observed at load, plus the
+ * sub-second mtime and change time where stat reports them; a renewal
+ * rewrites the files (M6b stores atomically), so a change in ANY of these
  * triggers a reload on the next handshake -- mtime alone is whole-second
  * resolution and blind to an atomic rename landing a same-second,
  * same-mtime file.
@@ -106,6 +107,10 @@ typedef struct {
                                 * nudged mtime. size+uniq widen the key so
                                 * either change alone forces a reload; all
                                 * three must match for "unchanged". */
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+    long mtime_ns;                 /* its sub-second mtime and change time: */
+    struct timespec ctim;          /* two writes within one second */
+#endif
 } ngx_autocert_slot_t;
 
 /*
@@ -155,6 +160,7 @@ typedef struct {
     ngx_autocert_slot_t slots[NGX_AUTOCERT_NSLOTS];   /* EC, RSA */
     ngx_autocert_pq_variant_t  pq[NGX_AUTOCERT_PQ_NVARIANTS];  /* PQC-10c */
     time_t              checked; /* last time we stat()'d, coarse (all slots) */
+    time_t              denied;  /* the second that set `deferred` */
     unsigned            runtime:1;
     unsigned            pq_checked:1; /* an admitted refresh under a PQ policy
                                        * paid the cold load; later refreshes
@@ -171,13 +177,13 @@ typedef struct {
                                     * so the next one is classical
                                     * (ngx_autocert_cache_admit) */
     unsigned            deferred:1; /* the handshake load budget denied this
-                                     * name in an earlier window and it has not
-                                     * refreshed since. Set on denial, cleared
-                                     * on a refresh; while set the name draws on
-                                     * the loadcap's retry reserve, which a
-                                     * flood of first-attempt names cannot
-                                     * touch. See ngx_autocert_loadcap.h
-                                     * (FAIRNESS). */
+                                     * name and it has not refreshed since. Set
+                                     * on denial, cleared on a refresh; while
+                                     * set, and from the second after `denied`
+                                     * on, the name draws on the loadcap's
+                                     * retry reserve, which a flood of
+                                     * first-attempt names cannot touch. See
+                                     * ngx_autocert_loadcap.h (FAIRNESS). */
 } ngx_autocert_cert_t;
 
 
@@ -322,6 +328,8 @@ static ngx_cycle_t         *ngx_autocert_cert_cb_pending_cycle;
 
 static int ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg);
 static ngx_int_t ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now);
+static const char *ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key,
+    ngx_uint_t *final);
 /*
  * PQC-13a: the TLS 1.3 SignatureScheme of ML-DSA-65 (draft-ietf-tls-mldsa),
  * as SSL_get_shared_sigalgs() reports it in rhash << 8 | rsig. OpenSSL keeps
@@ -1524,7 +1532,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     ngx_autocert_serve_ctx_t   *sctx = vhost->serve;
     ngx_connection_t          *c;
     ngx_autocert_cert_t       *cert;
-    ngx_str_t                  host, store;
+    ngx_str_t                  host, store, identity;
     u_char                     host_buf[256];
     u_char                     wc_buf[256];
     u_char                     key_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
@@ -1726,6 +1734,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      */
     store = host;
     store_hash = hash;
+    identity = host;            /* the name the stored leaf must cover */
 
     /*
      * By default the store key is the name verbatim — an identity map for a dns
@@ -1777,6 +1786,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                     if (store.len != 0) {
                         store.data = key_buf;
                         store_hash = ngx_crc32_short(store.data, store.len);
+                        identity = wc;
                         matched = 1;
                     }
                 }
@@ -1817,9 +1827,10 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      * malformed) leaves the previously cached cert intact — we keep serving the
      * last-good cert rather than dropping to the bootstrap one, so a renewal
      * race or a momentary read error doesn't break live TLS. The store key is
-     * the wildcard segment for a wildcard match, so it reads the shared dir;
-     * the identity check uses the concrete SNI (host) so a wildcard leaf is
-     * matched against the actual requested name.
+     * the wildcard segment for a wildcard match, so it reads the shared dir.
+     * The identity check then uses the wildcard name, not the SNI: the entry
+     * is shared, so the verdict must not depend on which subdomain asked
+     * first.
      */
     {
         ngx_uint_t  s, pq = 0, usable = 0, installed = 0, pq_failed = 0;
@@ -1855,7 +1866,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
          * another name's certificate or fail the handshake.
          *
          * A deferral also sets cert->deferred, which is passed back to the cap
-         * on the next attempt. A denied name then draws on the cap's retry
+         * from the next second on. A denied name then draws on the cap's retry
          * reserve — a slice of each window that only previously-denied names
          * may spend. In the window a flood starts, its names have never been
          * denied, so they are all first attempts and cannot touch the reserve
@@ -1908,8 +1919,9 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                     sl->uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
                     continue;
                 }
-                (void) ngx_http_autocert_cache_reload(cert, s, &store, &host,
-                                                      sctx, c->log);
+                (void) ngx_http_autocert_cache_reload(cert, s, &store,
+                                                      &identity, sctx,
+                                                      c->log);
             }
 
             /* The private PQ variants: the admission paid for a cold load
@@ -1932,8 +1944,12 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 
         } else if (now != cert->checked) {
             /* Denied. Remember it, so this name presents as a retry in a later
-             * window and may draw on the reserve the flood cannot reach. */
-            cert->deferred = 1;
+             * window and may draw on the reserve the flood cannot reach. The
+             * first denial counts: a denied retry keeps its standing. */
+            if (!cert->deferred) {
+                cert->deferred = 1;
+                cert->denied = now;
+            }
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
                            "autocert: handshake load budget exhausted, "
                            "serving cached cert for \"%V\"", &host);
@@ -2012,11 +2028,14 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         /* Reload failures retain the last-good slot, but time still advances.
          * Select currently valid slots before clearing the inherited bootstrap,
          * using the same time for selection and binding on this handshake. */
+        /* A validity compare that fails to allocate queues an error. */
+        ERR_set_mark();
         for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
             if (ngx_autocert_slot_usable(&cert->slots[s], now)) {
                 usable |= ((ngx_uint_t) 1U << s);
             }
         }
+        ERR_pop_to_mark();
         if (usable == 0) {
             if (pq_failed) {
                 /* The failed PQ install already dropped the inherited
@@ -2149,6 +2168,7 @@ static ngx_uint_t
 ngx_autocert_pq_client_trusts(SSL *ssl_conn, ngx_autocert_slot_t *sl)
 {
     int                         i, j, n, ncas;
+    ngx_uint_t                  trusted;
     X509                       *x;
     const X509_NAME            *issuer;
     const STACK_OF(X509_NAME)  *cas;
@@ -2160,8 +2180,13 @@ ngx_autocert_pq_client_trusts(SSL *ssl_conn, ngx_autocert_slot_t *sl)
     }
 
     n = (sl->chain != NULL) ? sk_X509_num(sl->chain) : 0;
+    trusted = 0;
 
-    for (j = -1; j < n; j++) {
+    /* X509_NAME_cmp() returns -2 and queues an error when it cannot encode
+     * a name; that is no match. */
+    ERR_set_mark();
+
+    for (j = -1; j < n && !trusted; j++) {
         x = (j < 0) ? sl->cert : sk_X509_value(sl->chain, j);
         issuer = X509_get_issuer_name(x);
 
@@ -2169,14 +2194,14 @@ ngx_autocert_pq_client_trusts(SSL *ssl_conn, ngx_autocert_slot_t *sl)
             continue;
         }
 
-        for (i = 0; i < ncas; i++) {
-            if (X509_NAME_cmp(sk_X509_NAME_value(cas, i), issuer) == 0) {
-                return 1;
-            }
+        for (i = 0; i < ncas && !trusted; i++) {
+            trusted = X509_NAME_cmp(sk_X509_NAME_value(cas, i), issuer) == 0;
         }
     }
 
-    return 0;
+    ERR_pop_to_mark();
+
+    return trusted;
 }
 
 
@@ -2373,12 +2398,14 @@ ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
  * "unchanged" -- mtime alone is whole-second resolution and blind to an
  * atomic rename that lands a different file with a coincidentally equal
  * mtime (or two renewals inside the same second), which previously left a
- * STALE cert served until some later, unrelated write nudged mtime.
+ * STALE cert served until some later, unrelated write nudged mtime. Where
+ * stat reports them, the sub-second mtime and the change time must match too:
+ * a rewrite within one second can keep the other three.
  * NGX_AUTOCERT_UNIQ_NEVER_LOADED can never equal a real fstat'd st_ino
  * (unsigned wraparound of -1 is the all-ones value, never a legal
  * inode/file-id), so the paired sl->mtime == -1 "never loaded" sentinel set
  * at cache-entry creation still forces the first load through this same
- * three-way test rather than needing a separate check.
+ * comparison rather than needing a separate check.
  *
  * Split out of ngx_http_autocert_cache_reload so it is independently
  * unit-testable (ci/tests/unit/test_slot_fresh.c slices it out exactly like
@@ -2390,7 +2417,13 @@ ngx_autocert_slot_fresh(ngx_autocert_slot_t *sl, ngx_autocert_stat_t *st)
 {
     return sl->mtime == st->st_mtime
            && sl->size == st->st_size
-           && sl->uniq == st->st_ino;
+           && sl->uniq == st->st_ino
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+           && sl->mtime_ns == st->st_mtim.tv_nsec
+           && sl->ctim.tv_sec == st->st_ctim.tv_sec
+           && sl->ctim.tv_nsec == st->st_ctim.tv_nsec
+#endif
+           ;
 }
 
 
@@ -2582,6 +2615,20 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         goto done;
     }
 
+    /* A public key OpenSSL did not decode may be an allocation failure, not
+     * a mismatch: judge it by its stored bytes, as the PQ loader does. */
+    if (X509_get0_pubkey(leaf) == NULL) {
+        ngx_uint_t   final = 1;
+        const char  *reason;
+
+        reason = ngx_autocert_pq_keyless_leaf(leaf, key, &final);
+        if (!final) {
+            ngx_log_error(NGX_LOG_ERR, log, 0, "autocert: %s for \"%V\"",
+                          reason, host);
+            goto done;
+        }
+    }
+
     if (X509_check_private_key(leaf, key) != 1) {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "autocert: key/cert mismatch for \"%V\"", host);
@@ -2611,13 +2658,12 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         }
     }
 
-    /* Verify against the REQUESTED SNI (verify), not the store key (host): for
-     * a wildcard match host is the shared "_wildcard_.<rest>" fs-segment, which
-     * is not a DNS name the leaf's "*.rest" SAN covers. X509_check_host matches
-     * the cert's wildcard SAN against the concrete SNI correctly. An IP
-     * identifier is carried in an iPAddress SAN, which X509_check_host never
-     * matches, so ngx_autocert_cert_covers dispatches to X509_check_ip_asc for
-     * an IP. */
+    /* Verify against the identifier (verify), not the store key (host), which
+     * can be an fs segment. For a wildcard match that is "*.<rest>": OpenSSL
+     * refuses to match some SNIs (a_b.<rest>) to a wildcard SAN, and a leaf
+     * for one subdomain must not be served to all. An IP identifier is
+     * carried in an iPAddress SAN; ngx_autocert_cert_covers dispatches by
+     * identifier type. */
     if (!ngx_autocert_cert_covers(leaf, verify)) {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "autocert: certificate identity mismatch for \"%V\" "
@@ -2656,6 +2702,10 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     sl->mtime = st.st_mtime;
     sl->size = st.st_size;
     sl->uniq = st.st_ino;
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+    sl->mtime_ns = st.st_mtim.tv_nsec;
+    sl->ctim = st.st_ctim;
+#endif
 
     leaf = NULL;                          /* ownership transferred */
     chain = NULL;
@@ -3037,7 +3087,7 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
     wildcard = identifier->len > 2 && identifier->data[0] == '*';
 
     ERR_clear_error();
-    cmp = wildcard ? ngx_autocert_pq_wildcard_check(leaf, identifier)
+    cmp = wildcard ? ngx_autocert_wildcard_check(leaf, identifier)
                    : ngx_autocert_pq_name_check(leaf, identifier);
     if (cmp != 1 || ERR_peek_error() != 0) {
         reason = wildcard ? "leaf does not carry the wildcard identifier"
@@ -4083,17 +4133,18 @@ static ngx_uint_t
 ngx_autocert_cache_serving(ngx_autocert_cert_t *c,
     ngx_autocert_serve_ctx_t *sctx, time_t now)
 {
-    ngx_uint_t  s;
+    ngx_uint_t  s, serving;
 
-    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
-        if ((sctx->slot_mask & ((ngx_uint_t) 1 << s))
-            && ngx_autocert_slot_usable(&c->slots[s], now))
-        {
-            return 1;
-        }
+    serving = 0;
+
+    ERR_set_mark();
+    for (s = 0; s < NGX_AUTOCERT_NSLOTS && !serving; s++) {
+        serving = (sctx->slot_mask & ((ngx_uint_t) 1 << s))
+                  && ngx_autocert_slot_usable(&c->slots[s], now);
     }
+    ERR_pop_to_mark();
 
-    return 0;
+    return serving;
 }
 
 
@@ -4168,7 +4219,8 @@ ngx_autocert_cache_admit(ngx_autocert_cert_t *c,
     }
 
     return ngx_autocert_loadcap_admit_retry_n(&ngx_autocert_cache_loadcap,
-               now, sctx->load_limit, sctx->slot_count, c->deferred);
+               now, sctx->load_limit, sctx->slot_count,
+               c->deferred && c->denied != now);
 }
 
 
