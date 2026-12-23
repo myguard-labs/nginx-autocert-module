@@ -1850,10 +1850,8 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t   seg;
     ngx_str_t   chain;
     ngx_str_t   priv;
-    ngx_str_t   verify, *verifyp;
     ngx_http_autocert_leaf_info_t  info;
     u_char      seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
-    u_char      verify_buf[256];
 
     if (read_result != NULL) {
         *read_result = NGX_OK;
@@ -1966,28 +1964,10 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     *p = '\0';
 
     /*
-     * Identity probe for the freshness SAN check (M2). serve.c rejects a stored
-     * leaf that does not cover the requested name; the scheduler must use the
-     * same criterion or a wrong-domain (but right-family, unexpired) cert reads
-     * as fresh and the vhost wedges. For a wildcard "*.rest" we cannot ask
-     * X509_check_host about the wildcard literal, so probe with a concrete
-     * sub-label "x.rest" — default wildcard matching then answers whether the
-     * leaf's "*.rest" SAN covers it. Oversized names skip the check (verifyp
-     * NULL): they are already rejected as unsafe segments above.
+     * The stored leaf must cover the name by serving's rule, or a wrong-domain
+     * (but right-family, unexpired) cert reads as fresh and the vhost wedges.
+     * A wildcard needs its wildcard SAN.
      */
-    verifyp = NULL;
-    if (name->len < sizeof(verify_buf)) {
-        if (name->len > 2 && name->data[0] == '*' && name->data[1] == '.') {
-            verify.data = verify_buf;
-            verify_buf[0] = 'x';
-            ngx_memcpy(verify_buf + 1, name->data + 1, name->len - 1);
-            verify.len = name->len;     /* '*' -> 'x', same length */
-        } else {
-            verify = *name;
-        }
-        verifyp = &verify;
-    }
-
     {
         int  want_id = (key_type == NGX_HTTP_AUTOCERT_KEY_RSA2048
                         || key_type == NGX_HTTP_AUTOCERT_KEY_RSA3072
@@ -1996,11 +1976,11 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
         if (reuse_pool != NULL) {
             rc = ngx_http_autocert_reuse_cert_not_after(reuse_pool,
-                     (char *) path, &not_after, &info, verifyp,
+                     (char *) path, &not_after, &info, name,
                      (char *) key_path, issuance_anchor, cycle->log);
         } else {
             rc = ngx_http_autocert_cert_not_after((char *) path, &not_after,
-                     &info, verifyp, (char *) key_path, cycle->log);
+                     &info, name, (char *) key_path, cycle->log);
         }
 
         if (rc != NGX_OK) {

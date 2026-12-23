@@ -253,7 +253,7 @@ ngx_autocert_metrics_key_type_name(ngx_uint_t key_type)
 
 
 /*
- * Read one stored leaf. The path and the covering-name probe match
+ * Read one stored leaf. The path and the name check match
  * ngx_autocert_name_check() in the driver, so "valid" here means the leaf
  * the scheduler would see: present, parseable, covering the name and of the
  * slot's key family (a legacy RSA leaf in the EC slot is due for the driver).
@@ -267,10 +267,9 @@ ngx_autocert_metrics_read_cert(ngx_http_autocert_main_conf_t *amcf,
     int                             want_id;
     size_t                          need;
     ngx_int_t                       rc;
-    ngx_str_t                       seg, chain, verify;
+    ngx_str_t                       seg, chain;
     ngx_http_autocert_leaf_info_t   info;
     u_char       seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
-    u_char       verify_buf[NGX_AUTOCERT_METRICS_NAME_MAX + 1];
     u_char       path[NGX_MAX_PATH];
 
     c->status = NGX_AUTOCERT_METRICS_CERT_INVALID;
@@ -323,18 +322,10 @@ ngx_autocert_metrics_read_cert(ngx_http_autocert_main_conf_t *amcf,
     p = ngx_cpymem(p, chain.data, chain.len);
     *p = '\0';
 
-    /* A wildcard is probed with a concrete label, as the scheduler does. */
-    verify.data = verify_buf;
-    verify.len = c->name.len;
-    ngx_memcpy(verify_buf, c->name.data, c->name.len);
-    if (c->name.len > 2 && c->name.data[0] == '*' && c->name.data[1] == '.') {
-        verify_buf[0] = 'x';
-    }
-
     info.key_id = EVP_PKEY_NONE;
     info.started = 0;
     rc = ngx_http_autocert_cert_not_after((const char *) path, &c->not_after,
-                                          &info, &verify, NULL, log);
+                                          &info, &c->name, NULL, log);
 
     switch (rc) {
     case NGX_OK:

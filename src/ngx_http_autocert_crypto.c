@@ -1942,17 +1942,25 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, const char *path, time_t *out,
      * rejects it — wedging the vhost with no working cert until expiry. When
      * the caller passes a verify_name, require the stored leaf to actually
      * cover it; a mismatch is reported as NGX_ABORT so the caller reissues
-     * (distinct from "no cert" so it can be logged accurately). For a wildcard
-     * name the caller passes a concrete probe label under the wildcard, so
-     * default X509_check_host wildcard matching answers "does this leaf cover
-     * the wildcard". An IP verify_name is checked against the leaf's iPAddress
-     * SAN via ngx_autocert_cert_covers.
+     * (distinct from "no cert" so it can be logged accurately). A wildcard
+     * verify_name needs the wildcard SAN itself, as at publication: a concrete
+     * probe label would also accept a leaf for that one host. An IP
+     * verify_name is checked against the leaf's iPAddress SAN. All three go
+     * through ngx_autocert_cert_check. An allocation failure in there is no
+     * verdict on the leaf: NGX_ERROR, so the caller retries the read instead
+     * of ordering a replacement.
      */
-    if (verify_name != NULL && verify_name->len != 0
-        && !ngx_autocert_cert_covers(leaf, verify_name))
-    {
-        X509_free(leaf);
-        return NGX_ABORT;
+    if (verify_name != NULL && verify_name->len != 0) {
+        int        cmp;
+        ngx_int_t  transient;
+
+        ERR_clear_error();
+        cmp = ngx_autocert_cert_check(leaf, verify_name);
+        transient = ngx_http_autocert_openssl_error_transient(0);
+        if (transient || cmp != 1) {
+            X509_free(leaf);
+            return transient ? NGX_ERROR : NGX_ABORT;
+        }
     }
 
     /*

@@ -264,8 +264,8 @@ typedef struct {
  *
  * verify_name (nullable): when non-NULL and non-empty, the stored leaf must
  * cover this host (X509_check_host) or the call returns NGX_ABORT — used by the
- * scheduler to treat a wrong-domain stored cert as due (M2). Pass a concrete
- * sub-label for a wildcard name so default wildcard matching applies.
+ * scheduler to treat a wrong-domain stored cert as due (M2). Pass a wildcard
+ * name as "*.rest": the leaf must then carry that wildcard SAN.
  *
  * key_path (nullable): when non-NULL, the private key stored at this path must
  * pair with the leaf (X509_check_private_key) or the call returns NGX_ABORT.

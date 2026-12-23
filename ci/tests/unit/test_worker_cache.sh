@@ -5,11 +5,23 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 NGX="${NGX_BUILD_DIR:?set NGX_BUILD_DIR}"
 OUT="${CACHE_TEST_BUILD_DIR:-$ROOT/.build/worker-cache}"
 mkdir -p "$OUT"
+# shellcheck source=ci/tests/unit/lib/slice.sh
+source "$ROOT/ci/tests/unit/lib/slice.sh"
+# The scheduler and metrics readers of a stored leaf are static in their
+# files: slice them, do not copy them.
+grep -E '^#define NGX_AUTOCERT_PQC_UNKNOWN_RETRY[[:space:]]' \
+	"$ROOT/src/ngx_autocert_driver.c" >"$OUT/stored_leaf.inc"
+for spec in driver:cert_read_due driver:name_check metrics:metrics_read_cert; do
+	src="$ROOT/src/ngx_autocert_${spec%%:*}.c"
+	fn="ngx_autocert_${spec#*:}"
+	start=$(slice_find_start "$src" "$fn")
+	slice_function "$src" "$start" "$fn" >>"$OUT/stored_leaf.inc"
+done
 INC=()
 for path in core event event/modules event/quic os/unix http http/modules http/v2; do
 	INC+=("-I$NGX/src/$path")
 done
-INC+=("-I$NGX/objs")
+INC+=("-I$NGX/objs" "-I$OUT")
 OBJS=()
 for path in core/ngx_palloc core/ngx_string os/unix/ngx_time core/ngx_times \
 	os/unix/ngx_alloc core/ngx_slab core/ngx_rbtree core/ngx_crc32 \

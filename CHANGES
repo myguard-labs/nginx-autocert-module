@@ -15,6 +15,21 @@ Changes unreleased
        sweep. The certificate and key must now be regular files; anything
        else is refused at once and replaced by the next renewal sweep.
 
+    *) Bugfix: a certificate for one host, such as x.example.com, was accepted
+       for the wildcard name *.example.com. The wildcard name itself must now
+       be in the certificate's subjectAltName. The next renewal sweep
+       replaces a stored certificate that lacks it.
+
+    *) Bugfix: the first request for a subdomain with an underscore could keep
+       a valid wildcard certificate from all other subdomains for up to a
+       second.
+
+    *) Change: a certificate name with a partial wildcard label, such as
+       w*.example.com, no longer covers any host.
+
+    *) Bugfix: a memory allocation failure while the name in a stored
+       certificate was checked could start a needless renewal.
+
     *) Bugfix: a stored private key that serving refuses was left in place
        until its certificate came up for renewal, while workers could not
        load the pair. This covers a key the worker cannot read, one that group

@@ -584,7 +584,7 @@ pad_chain(FILE *file)
 }
 
 static void
-write_leaf(const char *host)
+write_leaf_cert(const char *host, X509 *cert)
 {
     char path[512];
     FILE *file;
@@ -592,7 +592,7 @@ write_leaf(const char *host)
     CHECK(mkdir(path, 0700) == 0);
     snprintf(path, sizeof(path), "%s/%s/fullchain.pem", root, host);
     file = fopen(path, "w");
-    CHECK(file != NULL && PEM_write_X509(file, leaf) == 1);
+    CHECK(file != NULL && PEM_write_X509(file, cert) == 1);
     pad_chain(file);
     CHECK(fclose(file) == 0);
     snprintf(path, sizeof(path), "%s/%s/privkey.pem", root, host);
@@ -601,6 +601,31 @@ write_leaf(const char *host)
     CHECK(PEM_write_PrivateKey(file, leaf_key, NULL, NULL, 0, NULL, NULL) == 1);
     CHECK(fchmod(fileno(file), 0600) == 0);
     CHECK(fclose(file) == 0);
+}
+
+static void
+write_leaf(const char *host)
+{
+    write_leaf_cert(host, leaf);
+}
+
+/* `leaf` with `san` as its only SAN. */
+static X509 *
+leaf_with_san(const char *san)
+{
+    X509 *cert = X509_dup(leaf);
+    X509_EXTENSION *ext;
+    int i;
+
+    ext = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name, san);
+    CHECK(cert != NULL && ext != NULL);
+    i = X509_get_ext_by_NID(cert, NID_subject_alt_name, -1);
+    CHECK(i >= 0);
+    X509_EXTENSION_free(X509_delete_ext(cert, i));
+    CHECK(X509_add_ext(cert, ext, -1) == 1);
+    X509_EXTENSION_free(ext);
+    CHECK(X509_sign(cert, leaf_key, EVP_sha256()) > 0);
+    return cert;
 }
 
 /* When set, serve() builds its SSL from this context instead of ssl_ctx. */
@@ -3605,6 +3630,93 @@ check_pq_select(void)
          "policy off or without a standalone; held after cache free");
 }
 
+#include "../../../src/ngx_autocert_metrics_fmt.h"
+static time_t ngx_autocert_sched_window;
+#include "stored_leaf.inc"
+
+/* A handshake for `sni` gets the certificate stored for the configured `name`
+ * when `usable`, and the metrics give that same verdict on it. The scheduler
+ * agrees: a certificate serving refuses is due, a served one is not. */
+static void
+check_stored(const char *name, const char *sni, int usable, const char *step)
+{
+    ngx_http_autocert_main_conf_t amcf;
+    ngx_autocert_metrics_cert_t entry;
+    ngx_autocert_conf_t acf;
+    ngx_str_t configured = str(name);
+
+    check_step = step;
+    SSL_free(serve(sni, usable));
+
+    ngx_memzero(&acf, sizeof(acf));
+    acf.path = ctx.path;
+    acf.renew_before = 3600;
+    CHECK(ngx_autocert_name_check(&cycle, &acf, &configured,
+                                  NGX_HTTP_AUTOCERT_KEY_P256, NULL, NULL, NULL,
+                                  NULL, NULL) == !usable);
+
+    ngx_memzero(&amcf, sizeof(amcf));
+    ngx_memzero(&entry, sizeof(entry));
+    amcf.path = ctx.path;
+    entry.name = configured;
+    ngx_autocert_metrics_read_cert(&amcf, &entry, NGX_HTTP_AUTOCERT_KEY_P256,
+                                   &connection_log);
+    CHECK(entry.status == (usable ? NGX_AUTOCERT_METRICS_CERT_VALID
+                                  : NGX_AUTOCERT_METRICS_CERT_INVALID));
+    check_step = NULL;
+}
+
+/*
+ * A cold wildcard entry is checked against its identifier, not the SNI that
+ * asks first. OpenSSL matches no wildcard to a_b.*, and that verdict used to
+ * keep the certificate from every other subdomain for the rest of the second.
+ * A leaf for one subdomain only is refused, whoever asks. A wildcard SAN
+ * serves a configured host as a full label only, never as c*.example.com.
+ */
+static void
+check_wildcard_identity(void)
+{
+    static const char seg[] = "_wildcard_.wild.example.com";
+    static const char wild[] = "*.wild.example.com";
+    static const char conf[] = "config.example.com";
+    ngx_autocert_cert_t *cert;
+    X509 *one = leaf_with_san("DNS:x.wild.example.com");
+    X509 *partial = leaf_with_san("DNS:c*.example.com");
+    time_t now = ngx_time();
+
+    write_leaf(seg);
+    ngx_autocert_serve_reload();
+    check_stored(wild, "a_b.wild.example.com", 1,
+                 "wildcard: underscore SNI first");
+    check_stored(wild, "sub.wild.example.com", 1,
+                 "wildcard: valid SNI in the same second");
+    CHECK(ngx_time() == now);
+    remove_leaf(seg);
+
+    write_leaf_cert(seg, one);
+    ngx_autocert_serve_reload();
+    check_stored(wild, "x.wild.example.com", 0,
+                 "wildcard: one-host leaf refused for its own host");
+    check_stored(wild, "sub.wild.example.com", 0,
+                 "wildcard: one-host leaf refused for a sibling");
+    cert = lookup(seg);
+    CHECK(cert != NULL && cert->slots[0].cert == NULL);
+    remove_leaf(seg);
+
+    write_leaf_cert(conf, partial);
+    check_stored(conf, conf, 0, "partial-label wildcard SAN refused");
+    remove_leaf(conf);
+    write_leaf(conf);
+    ngx_autocert_serve_reload();
+    check_stored(conf, conf, 1, "full-label wildcard SAN served");
+    remove_leaf(conf);
+
+    X509_free(partial);
+    X509_free(one);
+    ngx_autocert_serve_reload();
+    puts("PASS wildcard entry checked against its identifier, not the first SNI");
+}
+
 int main(void)
 {
     ngx_shm_zone_t zone;
@@ -3676,6 +3788,7 @@ int main(void)
     CHECK(ssl_ctx != NULL);
     ngx_ssl_connection_index = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
     CHECK(ngx_ssl_connection_index >= 0);
+    check_wildcard_identity();
     write_leaf("config.example.com");
     write_leaf("_wildcard_.wild.example.com");
     fail_pool = 1;

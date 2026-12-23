@@ -1524,7 +1524,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     ngx_autocert_serve_ctx_t   *sctx = vhost->serve;
     ngx_connection_t          *c;
     ngx_autocert_cert_t       *cert;
-    ngx_str_t                  host, store;
+    ngx_str_t                  host, store, identity;
     u_char                     host_buf[256];
     u_char                     wc_buf[256];
     u_char                     key_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
@@ -1726,6 +1726,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      */
     store = host;
     store_hash = hash;
+    identity = host;            /* the name the stored leaf must cover */
 
     /*
      * By default the store key is the name verbatim — an identity map for a dns
@@ -1777,6 +1778,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                     if (store.len != 0) {
                         store.data = key_buf;
                         store_hash = ngx_crc32_short(store.data, store.len);
+                        identity = wc;
                         matched = 1;
                     }
                 }
@@ -1817,9 +1819,10 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      * malformed) leaves the previously cached cert intact — we keep serving the
      * last-good cert rather than dropping to the bootstrap one, so a renewal
      * race or a momentary read error doesn't break live TLS. The store key is
-     * the wildcard segment for a wildcard match, so it reads the shared dir;
-     * the identity check uses the concrete SNI (host) so a wildcard leaf is
-     * matched against the actual requested name.
+     * the wildcard segment for a wildcard match, so it reads the shared dir.
+     * The identity check then uses the wildcard name, not the SNI: the entry
+     * is shared, so the verdict must not depend on which subdomain asked
+     * first.
      */
     {
         ngx_uint_t  s, pq = 0, usable = 0, installed = 0, pq_failed = 0;
@@ -1908,8 +1911,9 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                     sl->uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
                     continue;
                 }
-                (void) ngx_http_autocert_cache_reload(cert, s, &store, &host,
-                                                      sctx, c->log);
+                (void) ngx_http_autocert_cache_reload(cert, s, &store,
+                                                      &identity, sctx,
+                                                      c->log);
             }
 
             /* The private PQ variants: the admission paid for a cold load
@@ -2611,13 +2615,12 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         }
     }
 
-    /* Verify against the REQUESTED SNI (verify), not the store key (host): for
-     * a wildcard match host is the shared "_wildcard_.<rest>" fs-segment, which
-     * is not a DNS name the leaf's "*.rest" SAN covers. X509_check_host matches
-     * the cert's wildcard SAN against the concrete SNI correctly. An IP
-     * identifier is carried in an iPAddress SAN, which X509_check_host never
-     * matches, so ngx_autocert_cert_covers dispatches to X509_check_ip_asc for
-     * an IP. */
+    /* Verify against the identifier (verify), not the store key (host), which
+     * can be an fs segment. For a wildcard match that is "*.<rest>": OpenSSL
+     * refuses to match some SNIs (a_b.<rest>) to a wildcard SAN, and a leaf
+     * for one subdomain must not be served to all. An IP identifier is
+     * carried in an iPAddress SAN; ngx_autocert_cert_covers dispatches by
+     * identifier type. */
     if (!ngx_autocert_cert_covers(leaf, verify)) {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "autocert: certificate identity mismatch for \"%V\" "
@@ -3037,7 +3040,7 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
     wildcard = identifier->len > 2 && identifier->data[0] == '*';
 
     ERR_clear_error();
-    cmp = wildcard ? ngx_autocert_pq_wildcard_check(leaf, identifier)
+    cmp = wildcard ? ngx_autocert_wildcard_check(leaf, identifier)
                    : ngx_autocert_pq_name_check(leaf, identifier);
     if (cmp != 1 || ERR_peek_error() != 0) {
         reason = wildcard ? "leaf does not carry the wildcard identifier"

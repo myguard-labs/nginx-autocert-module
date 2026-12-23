@@ -210,9 +210,13 @@ main(void)
                    pqc ? "PQ order: leaf for another name refused"
                        : "classical order: leaf for another name refused");
         check_case(key, &key_pem, pqc, "*.example.com",
-                   "x.example.com", pqc ? NGX_ERROR : NGX_OK,
+                   "x.example.com", NGX_ERROR,
                    pqc ? "PQ wildcard order: x.example.com SAN refused"
-                       : "classical wildcard order: x probe accepted");
+                       : "classical wildcard order: x.example.com SAN refused");
+        check_case(key, &key_pem, pqc, "*.example.com",
+                   "*.example.com", NGX_OK,
+                   pqc ? "PQ wildcard order: wildcard SAN accepted"
+                       : "classical wildcard order: wildcard SAN accepted");
     }
 
     BIO_free(bio);
