@@ -74,6 +74,8 @@ chmod +x "$discoveryroot/bin/git" "$discoveryroot/bin/shellcheck"
 discovery_case() {
     local want="$1" desc="$2" mode="$3" fail="$4"; shift 4
     rm -f "$discoveryroot/args"
+    # SC2016: the bash -c script stays single-quoted so $1 and $@ expand in the child shell.
+    # shellcheck disable=SC2016
     case_ "$want" "$desc" env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR PATH="$discoveryroot/bin:$PATH" REAL_GIT="$realgit" \
         DISCOVERY_ARGS="$discoveryroot/args" DISCOVERY_FAIL="$fail" LINT_MODE="$mode" \
         bash -c 'cd "$1" && shift && bash "$@"' _ "$discoveryroot/repo" "$ROOT/ci/linter/lint-sh.sh" "$@"
@@ -91,6 +93,23 @@ discovery_case 0 'discovery staged' staged ''
 discovery_case 0 'discovery explicit' all '' 'space name.sh'
 discovery_case 0 'discovery empty' all '' absent.txt
 rm -rf "$discoveryroot"
+
+# lint-sh.sh has no severity floor: a style-only finding (SC2006, backticks) must fail it,
+# and a clean file must pass it.
+shroot="$(mktemp -d)" || exit 2
+mkdir -p "$shroot/ci/linter"
+cp ci/linter/lib.sh "$shroot/ci/linter/lib.sh"
+env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$shroot" init -q
+# shellcheck disable=SC2016  # single quotes keep $1, $2 and the backticks literal
+printf '#!/bin/sh\nx=`date`\necho "$x"\n' > "$shroot/style.sh"
+printf '#!/bin/sh\n{ echo a; echo b; } >> out\n' > "$shroot/clean.sh"
+# shellcheck disable=SC2016  # single quotes keep $1, $2 and the backticks literal
+case_ 1 'lint-sh: style-only SC2006 fails (no severity floor)' \
+    bash -c 'cd "$1" && bash "$2" style.sh' _ "$shroot" "$ROOT/ci/linter/lint-sh.sh"
+# shellcheck disable=SC2016  # single quotes keep $1, $2 and the backticks literal
+case_ 0 'lint-sh: clean file passes' \
+    bash -c 'cd "$1" && bash "$2" clean.sh' _ "$shroot" "$ROOT/ci/linter/lint-sh.sh"
+rm -rf "$shroot"
 
 case_ 0 "tracked hook and CI use the same selector" \
     bash ci/linter/test-hook-parity.sh
@@ -710,6 +729,10 @@ calog_case 1 "lint-ca-log-safety: legitimate trailing comment after ; still term
 
 case_ 0 "lint-ca-log-safety: C lexical and complete-field controls" \
 	python3 ci/tests/unit/test_ca_log_safety.py
+
+# Needs ruff: one control runs lint-python.sh itself.
+case_ 0 "lint-python: duplicate module-level assignment controls" \
+	python3 ci/linter/test_dup_module_names.py
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="

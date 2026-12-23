@@ -27,6 +27,11 @@ NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
+# A root master drops its workers to nobody, which cannot read the 0700 store.
+[ "$(id -u)" -ne 0 ] || {
+    echo "::error::dual-cert-serve.sh must not run as root; rerun it as an unprivileged user" >&2
+    exit 1
+}
 
 PREFIX="${PREFIX:-/tmp/ac-dual-serve}"
 ac_prefix_require "$PREFIX"

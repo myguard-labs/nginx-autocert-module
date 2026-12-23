@@ -1,4 +1,4 @@
-# sync-sha: 850e4bfbbef30da48fbeb807e6ada87be861cadb205422e72ffb841d5206403d
+# sync-sha: 19713b02b671fbfc58351e6637ba552c18bf4c11b65a8e0c3997891917dc3049
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -104,8 +104,8 @@ jobs:
           # -x so shellcheck follows `# shellcheck source=` directives into
           # sourced libraries (ci/tests/unit/lib/slice.sh). Without it every
           # `source "$VAR"` is an SC1091, which is INFO -- and this invocation
-          # has no -S floor, so INFO is fatal here. ci/linter/lint-sh.sh already
-          # runs `shellcheck -S warning -x`; this keeps the two gates agreeing.
+          # has no -S floor, so INFO is fatal here. ci/linter/lint-sh.sh runs
+          # the same `shellcheck -x` with no -S floor; this keeps the two gates agreeing.
           shellcheck -x ci/tests/e2e/*.sh ci/fuzz/*.sh ci/tests/unit/*.sh \
             ci/tools/sync-stamp.sh
           # Each stamped .github/ file carries a `# sync-sha:` of its own

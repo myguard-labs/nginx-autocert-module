@@ -10,7 +10,7 @@ check on its own. The `.githooks/pre-commit` hook calls
 |---|---|---|
 | `lint-c.sh` | `src/*.[ch]` | flawfinder ≥4, cppcheck (warning/performance/portability), semgrep ≥WARNING (`p/c`, `p/security-audit`) |
 | `lint-nginx.sh` | `src/*.[ch]` | nginx conventions: libc alloc/str/num/io instead of `ngx_*`, hard tabs, >80 columns, trailing whitespace, `ngx_config.h` include order |
-| `lint-sh.sh` | `*.sh`, `*.bash`, `.githooks/*` | shellcheck `-S warning` |
+| `lint-sh.sh` | `*.sh`, `*.bash`, `.githooks/*` | shellcheck `-x`, no severity floor (info and style fail too) |
 | `lint-yaml.sh` | `*.yml`, `*.yaml` | yamllint (errors block, warnings visible), actionlint + zizmor (`--persona=pedantic`) on `.github/workflows/` |
 | `lint-ci-runners.sh` | `.github/workflows/` | fork PRs never select the self-hosted pool; `pull_request_target` forbidden; every `runs-on` names labels that exist, including on workflows no pull request can reach |
 | `lint-ci-ports.sh` | `.github/workflows/`, `.github/actions/` | every port-binding job or composite action declares a distinct `TEST_BASE_PORT` band (or inline `AC_TEST_PORT*`), binds it, and verifies it above the FIRST binding step |
@@ -18,7 +18,7 @@ check on its own. The `.githooks/pre-commit` hook calls
 | `lint-ci-secrets.sh` | `.github/workflows/` | a `workflow_call` member declares the secrets it needs with `required: true`; callers wire them by name and never use `secrets: inherit` |
 | `lint-sync-stamp.sh` | `.github/workflows/`, `.github/scripts/`, `.github/actions/` | every skeleton-shared file carries a current `# sync-sha:` stamp, so an adopter can diff two repos' `--list` output and see exactly what drifted |
 | `lint-docs-drift.sh` | `.github/workflows/`, `README.md` | every workflow documented, every documented workflow exists |
-| `lint-python.sh` | `*.py` | ruff `check --select E,W,F,B,SIM,I,UP` plus `format --check`; rules are selected EXPLICITLY because ruff's default set omits F401/E402 |
+| `lint-python.sh` | `*.py` | ruff `check --select E,W,F,B,SIM,I,UP` plus `format --check`; rules are selected EXPLICITLY because ruff's default set omits F401/E402. `dup_module_names.py` also rejects a module-level name assigned twice by direct statements with no mention in between |
 | `lint-spelling.sh` | all tracked files | codespell over prose, comments and log strings; vendored trees excluded via `lib.sh` |
 | `run-all.sh` | all of the above | runs every check, reports once |
 | `install-linters.sh` | — | apt-get → pipx → cpan → upstream binary |
@@ -336,8 +336,9 @@ git commit -m probe        # -> blocked
 git reset -q HEAD _bad.sh && rm _bad.sh
 ```
 
-Note SC2086 is INFO and correctly does **not** trip `lint-sh.sh`; probe with a
-warning-severity finding or you will misread the gate.
+Note SC2086 is INFO and **does** trip `lint-sh.sh`, as it does in CI; the gate
+has no severity floor. A probe for a dirty file can use any finding, but a
+style-only file (SC2006 backticks) is the case to check for a floor regression.
 
 ### Workflow security (zizmor)
 

@@ -25,7 +25,8 @@ before you merge.
 | `fuzzing.yml` | `Fuzzing / Fuzz regression (30s/target)` | 30s/target libFuzzer run of the JSON/HTTP/base64url ACME parsers |
 | `lint.yml` | `Lint / Linters` | ci/linter/ shell, nginx-convention and workflow-syntax checks (excludes the C lens; that's `security-scanners.yml`'s job) |
 | `codeql.yml` | `CodeQL / Analyze C` | CodeQL security-extended C/C++ queries, SARIF uploaded to code scanning |
-| `ci.yml` | `Experimental PQC fixture` | isolated pinned OpenSSL and nginx build with a local test CA; no MTC interoperability claim |
+| `ci.yml` | `Experimental PQC shard (1)`, `(2)`, `(3)` | isolated pinned OpenSSL and nginx build with a local test CA, one third of the module-order scenarios each (shard 1 also the other fixtures); no MTC interoperability claim |
+| `ci.yml` | `Experimental PQC fixture` | red unless every PQC shard succeeded |
 | `ci.yml` | `Experimental PQC package fixture` | pinned shared package backend, nginx and local interoperability controls |
 
 † These two job names contain the resolved nginx or Angie version, so the

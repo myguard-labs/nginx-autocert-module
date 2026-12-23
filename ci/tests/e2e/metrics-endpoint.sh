@@ -323,7 +323,14 @@ CHAIN="$PREFIX/store/${HOST_IP}/fullchain.pem"
 [ -f "$CHAIN" ] || fail "missing $CHAIN"
 WANT=$(date -u -d "$(openssl x509 -in "$CHAIN" -noout -enddate | cut -d= -f2)" +%s)
 
-curl --max-time 10 -s -D "$PREFIX/h1" -o "$PREFIX/m1" "$BASE/metrics"
+# The provisioning log line can precede the counter update: poll, bounded, until
+# the first success is visible, as the reload poll below does for 2.
+for i in $(seq 1 180); do
+    curl --max-time 10 -s -D "$PREFIX/h1" -o "$PREFIX/m1" "$BASE/metrics" || true
+    grep -Eq "^autocert_orders_total\\{name=\"${HOST_IP}\",key_type=\"[a-z0-9]+\",result=\"success\"\\} 1\$" \
+        "$PREFIX/m1" && break
+    sleep 0.5
+done
 grep -q "^HTTP/1.1 200" "$PREFIX/h1" || fail "metrics did not return 200 after issuance"
 check_body "$PREFIX/m1"
 grep -q "autocert_certificate_status{name=\"${HOST_IP}\",key_type=\"[a-z0-9]*\",source=\"config\",status=\"valid\"} 1" \

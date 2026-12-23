@@ -1,4 +1,4 @@
-# sync-sha: 4d7579313625e10d4d4654844a74ae3556611803df892cb8c8a4a0cb247e3cb7
+# sync-sha: a98464f9a8a0c2b7100dbde3663d2eec15d22a3f7e1e4d02ea761fc062c1cb60
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
@@ -40,8 +40,9 @@ name: CI
 #   gh run view 31325771926 -R myguard-labs/nginx-autocert-module --json jobs \
 #     -q '.jobs[] | [.name, .conclusion, (((.completedAt|fromdate)-(.startedAt|fromdate))|tostring)+"s", .startedAt, .completedAt] | @tsv'
 #
-# The experimental fixture adds a separate hosted job without changing the
-# dependencies or runner allocation of those members.
+# The experimental fixture adds separate hosted jobs (matrix shards and one job
+# that gates on them) without changing the dependencies or runner allocation of
+# those members.
 #
 # ci.yml itself takes no `push:` trigger: the merge commit is identical to the
 # tested PR head, so a second run would prove nothing.
@@ -96,10 +97,14 @@ jobs:
       actions: read  # the CodeQL action reads run metadata to attribute results
     uses: ./.github/workflows/codeql.yml  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
 
-  pqc-fixture:
-    name: Experimental PQC fixture
+  pqc-shard:
+    name: Experimental PQC shard
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -110,9 +115,25 @@ jobs:
         with:
           packages: build-essential libpcre2-dev zlib1g-dev perl python3 curl ripgrep
       - name: Test pin and input controls
+        if: ${{ matrix.shard == 1 }}
         run: bash ci/pqc/test-controls.sh
       - name: Build and verify local fixture
+        env:
+          PQC_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: bash ci/pqc/run.sh
+
+  # Keeps the check name stable: red unless every shard succeeded.
+  pqc-fixture:
+    name: Experimental PQC fixture
+    needs: pqc-shard
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every shard
+        env:
+          SHARDS: ${{ needs.pqc-shard.result }}
+        run: test "$SHARDS" = success
 
   pqc-package:
     name: Experimental PQC package fixture
