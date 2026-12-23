@@ -285,6 +285,8 @@ ngx_autocert_requests_init_body(ngx_shm_zone_t *shm_zone, ngx_uint_t owner)
                             : NGX_AUTOCERT_API_INACTIVE_VERSION;
     sh->count = 0;
 
+    /* The stored insert pointer is kept only for modules built with an older
+     * copy of this file; ensure() does not use it. */
     ngx_rbtree_init(&sh->rbtree, &sh->sentinel,
                     ngx_autocert_requests_insert_value);
 
@@ -364,6 +366,7 @@ ngx_autocert_requests_ensure(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
     u_char                       buf[NGX_AUTOCERT_REQUEST_NAME_MAX];
     uint32_t                     hash;
     ngx_int_t                    state;
+    ngx_rbtree_t                 tree;
 
     if (shm_zone == NULL || shm_zone->shm.addr == NULL) {
         return NGX_AUTOCERT_REQ_UNKNOWN;
@@ -429,7 +432,13 @@ ngx_autocert_requests_ensure(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
     rn->host_len = (u_short) norm.len;
     ngx_memcpy(rn->host, norm.data, norm.len);
 
-    ngx_rbtree_insert(&sh->rbtree, &rn->node);
+    /* sh->rbtree.insert is an address in whichever module created the zone.
+     * That module may be unloaded by now, so never call it: insert through a
+     * local copy of the tree with our own function. */
+    tree = sh->rbtree;
+    tree.insert = ngx_autocert_requests_insert_value;
+    ngx_rbtree_insert(&tree, &rn->node);
+    sh->rbtree.root = tree.root;
     sh->count++;
 
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,

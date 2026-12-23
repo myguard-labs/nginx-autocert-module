@@ -1,5 +1,12 @@
 Changes unreleased
 
+    *) Bugfix: a worker could crash on the first new runtime certificate
+       request after a reload that unloaded, or loaded from another path, the
+       module that had created the shared "autocert_requests" zone. New names
+       were added through a function address stored in that zone. Modules that
+       request certificates through the zone carry their own copy of
+       ngx_autocert_requests.c and need this update too.
+
     *) Bugfix: one error while taking the driver lock at worker start, such as
        "Too many open files", stopped all issuance and renewal until the next
        reload or restart. The worker now tries again every 30 seconds; a
