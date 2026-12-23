@@ -118,11 +118,23 @@ groups:
         annotations:
           summary: "{{ $labels.name }} ({{ $labels.key_type }}) is {{ $labels.status }}"
       - alert: AutocertRenewalOverdue
-        # Half the renewal window has passed without a new certificate.
+        # Half the renewal window has passed without a new certificate. The
+        # window is min(renew_before, lifetime / 3). The lifetime is taken as
+        # the most time ever left in the last 90 days, so Prometheus must have
+        # seen the certificate early in its life (or keep enough history). After
+        # a slot moves to a much shorter lifetime, this can fire early until the
+        # old certificate's samples leave the 90 days.
         expr: >
-          (autocert_certificate_expiry_timestamp_seconds - time())
-            < on(instance, job) group_left
-          autocert_renew_before_seconds / 2
+          (
+            (autocert_certificate_expiry_timestamp_seconds - time())
+              < on(instance, job) group_left
+            autocert_renew_before_seconds / 2
+          )
+          and
+          (
+            (autocert_certificate_expiry_timestamp_seconds - time())
+              < max_over_time((autocert_certificate_expiry_timestamp_seconds - time())[90d:1h]) / 6
+          )
         for: 1h
         annotations:
           summary: "{{ $labels.name }} expires in {{ $value | humanizeDuration }} and has not renewed"

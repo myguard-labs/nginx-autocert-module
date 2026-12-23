@@ -243,6 +243,7 @@ X509 *ngx_http_autocert_acme_tls_cert(EVP_PKEY *pkey, ngx_str_t *domain,
 typedef struct {
     int         key_id;
     ngx_uint_t  started;
+    time_t      not_before;   /* 0: unreadable */
 } ngx_http_autocert_leaf_info_t;
 
 
