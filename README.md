@@ -82,9 +82,11 @@ With `autocert_challenge` unset, the module looks at the listeners:
 - If any name does not count, it uses `http-01` for the whole instance and logs a
   notice that names it. If nothing listens on port 80 either, nginx also logs a
   warning.
+- If any server with autocert on uses the [`magnolia` preset](#magnolia-test-ca),
+  it uses `http-01` for the whole instance and logs a notice.
 
-In that last case a name that listens only on `443 ssl` is validated over
-port 80 too. Give it a port-80 listener, or set `autocert_challenge`.
+With that `http-01` default, a name that listens only on `443 ssl` is validated
+over port 80 too. Give it a port-80 listener, or set `autocert_challenge`.
 
 The choice is made at start and reload. One thing can still change it for a
 single order: if the default is `tls-alpn-01` and the CA offers `http-01` but no
@@ -120,7 +122,8 @@ Check these points before you pick a challenge.
   [Google Trust Services](https://docs.cloud.google.com/certificate-manager/docs/public-ca)
   offer `http-01`, `dns-01` and `tls-alpn-01`, and neither issues a wildcard
   without DNS validation. `tls-alpn-01` is optional in ACME, so check any other
-  CA. An order fails if the CA omits the configured challenge.
+  CA. The Magnolia test CA offers only `http-01` and `dns-01`. An order fails if
+  the CA omits the configured challenge.
 - For `tls-alpn-01`, the CA connects to port 443 and asks for ALPN `acme-tls/1`.
   That handshake has to reach this nginx. A load balancer, CDN or reverse proxy
   that ends TLS in front of nginx answers it first, so set `http-01` or
@@ -192,12 +195,12 @@ http {
                                                  #   "mailto:mailto:..." -> the CA rejects the account
                                                  #   with a 400 invalidContact.
     autocert_ca         https://acme-v02.api.letsencrypt.org/directory;
-                                                 # http,server | default: LE production (mutually exclusive with autocert_staging)
-    autocert_staging    off;                     # http,server | default: off (on or letsencrypt = LE staging, magnolia = Magnolia test CA)
+                                                 # http,server | default: LE production (a URL, or letsencrypt, google, magnolia)
+    autocert_staging    off;                     # http,server | default: off (on = staging of the CA named above, else LE; or letsencrypt, google, magnolia)
     autocert_store_path       /var/lib/autocert;       # http only   | default: autocert     (relative → resolved against the directory of nginx.conf)
     autocert_store_layout      default;                 # http only   | default: default       (default | certbot)
     autocert_key_type   p384;                     # http only   | default: p384          (p384 | p256 | rsa2048 | rsa3072(=rsa) | rsa4096; list up to one EC + one RSA for a dual cert)
-    autocert_challenge  tls-alpn-01;              # http only   | default: tls-alpn-01, or http-01 if a name has no 443 ssl  (tls-alpn-01 | http-01 | dns-01)
+    autocert_challenge  tls-alpn-01;              # http only   | default: tls-alpn-01, or http-01 if a name has no 443 ssl or on magnolia  (tls-alpn-01 | http-01 | dns-01)
     autocert_renew_before 7d;                     # http only   | default: 7d           (renew this long before notAfter)
 
     # ---- resolver used to REACH the CA (not for dns-01 validation) ----
@@ -291,8 +294,8 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert on\|off` | http, server | `off` | Master switch. Set in `http{}` or `server{}`, it lets a `listen ... ssl` vhost without `ssl_certificate` load. |
 | `autocert_contact <email>` | http, server | (none) | ACME account contact email — a **bare** address, no `mailto:` prefix (the module adds one). One `@`, non-empty both sides. Picked per CA group — the first non-empty contact from a vhost in that group. (Was the optional 2nd arg of `autocert on`.) |
 | `autocert_wildcard *.rest [*.rest …]` | http, server | (none) | Declare wildcard SAN(s) for this scope **without** putting `*.` in `server_name` (which would also make the vhost a subdomain catch-all). In `http{}` it applies to every enabled vhost; a `server{}` occurrence adds to that vhost. **dns-01 only.** A concrete `server_name` the wildcard covers (one leading label, e.g. `a.example.com` under `*.example.com`) is served from the wildcard cert, not issued separately. Repeatable; sole-leading-label form only. |
-| `autocert_ca <url>` | http, server | LE production `https://acme-v02.api.letsencrypt.org/directory` | ACME directory URL to issue against. Distinct effective URLs become distinct CA groups. An explicit URL keeps the single-origin pin. Mutually exclusive with selecting a staging CA. |
-| `autocert_staging off\|on\|letsencrypt\|magnolia` | http, server | `off` | Shorthand for a test CA directory. `on` and `letsencrypt` select LE staging (`https://acme-staging-v02.api.letsencrypt.org/directory`). `magnolia` selects the [Magnolia Insecure test CA](#magnolia-test-ca). |
+| `autocert_ca <url\|name>` | http, server | `letsencrypt` | ACME directory URL, or one of the [CA names](#ca-names) `letsencrypt`, `google`, `magnolia`. Each distinct directory is its own CA group. A URL keeps the single-origin pin and cannot be combined with `autocert_staging` other than `off`. |
+| `autocert_staging off\|on\|letsencrypt\|google\|magnolia` | http, server | `off` | Use a test directory. `on` means the CA named in `autocert_ca`, or Let's Encrypt without one. A name selects that CA's staging directory and must match a name in `autocert_ca`. |
 | `autocert_ca_trusted_certificate <file>` | http, server | (none) | PEM trust bundle verifying a private CA's TLS endpoint. CA-bound: a server that overrides the CA does **not** inherit it. Made absolute against the nginx prefix. |
 | `autocert_ca_issuance_certificate <file>` | http, server | (none) | PEM trust anchor the **issued certificate chain** must verify against, checked before a new cert can replace the live one. Defence in depth against a buggy or compromised CA. Unset = no chain verification (the default; the check is opt-in). **Not** the same as `autocert_ca_trusted_certificate` — that anchors the CA's TLS *endpoint*, and a CA may serve its API under one root while signing certificates under another, in which case pointing this at the transport bundle rejects every issuance. Point it at the CA's issuing certificate or its root; an intermediate is accepted as the terminating anchor. CA-bound; made absolute against the nginx prefix. |
 | `autocert_eab_kid <key-id>` | http, server | (none) | EAB key identifier ([RFC 8555 §7.3.4](https://datatracker.ietf.org/doc/html/rfc8555#section-7.3.4)) for CAs requiring External Account Binding. Both-or-neither with `autocert_eab_hmac_key`. CA-bound. |
@@ -300,7 +303,7 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert_store_path <path>` | http | `autocert` (→ `autocert` beside `nginx.conf`) | Root of the cert / account-key store. Relative paths resolve against the directory of `nginx.conf`, not the CWD. The default directory is [created at start](#default-store-directory). |
 | `autocert_store_layout default\|certbot` | http | `default` | On-disk layout: the module's own hardened layout, or a certbot-compatible `live/` layout. (`secure` accepted as an alias for `default`.) |
 | `autocert_key_type <type> [type …]` | http | `p384` | Key type(s) for issued leaf certs. Accepts `p384`, `p256`, `rsa2048`, `rsa3072` (alias `rsa`), `rsa4096` — case-insensitive, with the OpenSSL/long aliases (`secp384r1`, `prime256v1`/`secp256r1`, `ecdsa-p384`/`ecdsa-p256`, `rsa-2048`, …) also accepted. List up to **one EC + one RSA** type (max 2 effective; ≥3 args or two of the same family is rejected) to issue and serve a **dual** EC+RSA pair per vhost — OpenSSL then picks the cert each client's handshake supports. The ACME account key stays ECDSA P-384 regardless. **RSA keygen runs on nginx's shared `default` thread pool** so the multi-hundred-millisecond prime search does not stall the worker's event loop; configuring an RSA type provisions that pool at nginx's built-in 32 threads / 65536-entry queue **in every worker**. Declare it explicitly to size it down (`thread_pool default threads=2 max_queue=64;`) — but note the pool is shared with `aio threads` and the file cache, so shrinking it reduces their capacity too. Without threads, without that pool, or if the pool refuses the task, the key is generated inline exactly as before: one stall, never a failed renewal. EC types provision no threads at all. |
-| `autocert_challenge http-01\|tls-alpn-01\|dns-01` | http | `tls-alpn-01`, or `http-01` when a name has no `443 ssl` listener (see [TLS-ALPN-01 by default](#challenge-tls-alpn-01-by-default)) | ACME challenge type. `dns-01` is required for wildcards and requires both DNS hooks. |
+| `autocert_challenge http-01\|tls-alpn-01\|dns-01` | http | `tls-alpn-01`, or `http-01` when a name has no `443 ssl` listener or a server uses `magnolia` (see [TLS-ALPN-01 by default](#challenge-tls-alpn-01-by-default)) | ACME challenge type. `dns-01` is required for wildcards and requires both DNS hooks. |
 | `autocert_renew_before <time>` | http | `7d` | Renew this long before a cert's `notAfter`, or one third of the certificate's own lifetime before it if that is less. Must be `> 0` and `≤ 89d`, or config load fails: public certificates live at most about 90 days, so a larger value is a mistake. |
 | `autocert_runtime_ttl <time>` | http | `7d` | Idle TTL for **runtime-requested** names (the bounded shared registry a consumer module fills — see [Runtime cert requests](#runtime-cert-api-for-other-modules)). A node idle longer than this is evicted, freeing its cap slot and closing its SNI serve gate; its on-disk cert is kept (a re-learned host reuses it). "Idle" means no consumer `ensure()` and no driver activity (issuance outcome / renewal) — a live host is refreshed by both, so only de-labelled hosts age out. `0` disables eviction (learned hosts persist until restart; the 64-name cap can then wedge). Config names are never swept. |
 | `autocert_handshake_load_limit <n>` | http | `64` | Per-worker **budget of synchronous certificate loads on the TLS handshake path per second**, across all names; a budget, not a hard cap (see below). Serving a cached certificate costs nothing and is not charged; only a name whose cache entry has not been refreshed this second is, and such a refresh is charged **one unit per config-enabled key type** — a dual-key (EC + RSA) deployment therefore spends 2 units per name, so `64` admits at most 32 name refreshes a second, not 64: 24 in a second of first attempts, which cannot use the 16-unit reserve, and up to 32 in a second of retries (see below). Beyond the budget the load is **deferred**: the handshake installs the certificate already cached for that exact name (or, if it has none, lets nginx serve the server's configured/bootstrap certificate, as it does before issuance) and retries on the next handshake in the next second. Another name's certificate is never served and the handshake is never failed. This exists because the per-name once-per-second reload throttle cannot bound a flood of **distinct** SNIs — each is a fresh cache entry and so a fresh open + read + PEM parse on the event loop, with the client choosing how many. Each worker enforces its own independent budget. It is not a hard cap: a refresh batch that does not fit the general share is still admitted once a second, using that whole second's budget (the below-threshold rule under **Fairness**), even when the batch is larger than the limit. On a PQ-enabled server that batch can include one owed PQ snapshot read, so at limit 1 with one key type a classical load and a PQ read run in the same second; the limit does not bound that extra read. A worker therefore performs at most the larger of the limit and the enabled key types + 1 loads a second (the larger of the limit and the enabled key types when no PQ read is owed), and the instance-wide estimate is `worker_processes` × that. `0` disables the cap (unbounded, pre-1.x behaviour). A worker with more configured names than the budget allows serves the bootstrap certificate for not-yet-warmed names after start or reload, until each name's first load is admitted. Under sustained traffic above the budget, with every name handshaking each second in the same order, the names warmed first spend the general share again every second, so a name that arrives late can stay deferred, serving the bootstrap certificate, for as long as that traffic lasts. This is a real behavior change from the old unbounded default; size the limit by the rule under **Fairness** to stay out of that regime. For a classical-only deployment (`autocert_pqc off`) a refresh batch is indivisible and a first attempt cannot use the reserve, so `floor((limit - reserve) / enabled key types)` is the first-attempt throughput: how many not-yet-deferred names one second can warm. It is not a bound on the whole warm-up time. From the next second the names it deferred are retries, which take the general share first and then the reserve, one whole batch at a time, so a second of retries can warm up to `floor((limit - reserve) / enabled key types) + floor(reserve / enabled key types)` names. Limit 8 with 2 key types (general share 6, reserve 2) warms seven names in 2 seconds when the 3 names warmed first do not handshake again in the second: 3 in the first, then 3 deferred names in the general share and a fourth in the reserve. If those 3 handshake every second, they spend the general share each time, and the deferred names share the single reserve batch. Limit 3 with 2 key types (general share 2, reserve 1, which fits no batch) warms one name a second, so 3 names take 3 seconds when the names warmed first do not handshake again in the next seconds. If a warmed name handshakes first every second, it spends the general share each time and the deferred names stay deferred for as long as that traffic lasts. When the general share fits no whole batch (limit 2 with 2 key types, or any limit below the enabled key-type count) the first-attempt throughput is zero, yet nothing stalls: one name is still admitted each second, using that whole second's budget (the below-threshold rule under **Fairness**). On a PQ-enabled server these figures are only upper bounds: concurrent PQ snapshot reads and PQ-only seconds (below) take units from the same budget, and the unit paid for a refresh is not refunded when no read follows. **Fairness:** a quarter of each second's budget (at least one unit, whenever the limit is 2 or more) is reserved for names a previous second's budget already deferred. In the second a flood starts, its names have never been loaded and so are all first attempts: they can only spend the other three quarters and cannot touch the reserve at all. From the next second onward the flood's own names have themselves been deferred and do compete for the reserve — but only a name this server is configured to serve (directly, by wildcard, or already issued at runtime) ever gets a cache entry, so the set of deferred names is bounded by **your** configured name set and cannot be inflated by however many distinct SNIs a client invents. A deferred name is therefore retried within a small number of seconds, rather than being pushed back for as long as the flood lasts at any size. The guarantee weakens once the deferred set exceeds what one second's budget can refresh: past that point a name that consistently arrives last in each second can still be pushed back, so, on a classical-only deployment, **size the limit above your configured name count times the number of enabled key types** if you want the strong property. On a PQ-enabled server that rule is not enough: PQ snapshot reads and the non-refundable unit paid for PQ work draw on the same general share, so leave headroom for them. At limit 8 with three dual-key names (6 units), one name's refresh plus three new PQ snapshot reads takes 5 of the 6 general units; the other two names then fit neither the unit left nor, both at once, the 2-unit reserve, so at least one of them is deferred. A deferred name that draws on the reserve is not charged twice, and the units charged per second never exceed the configured limit. On a worker that is not at its budget the reserve is never reached, so the split has no effect. This retry-only split itself only holds when the limit can fit one whole batch beside the reserve — `limit >= (enabled key types) + reserve`, i.e. `limit >= 3` for a dual EC+RSA deployment (2 key types + 1-unit reserve). Below that threshold a single name's refresh batch does not fit in the general share alone, so it is admitted once per second charged against **both** pools regardless of retry status, and there is no fairness split at that limit. **PQ snapshots:** on a server whose `autocert_pqc` policy is not `off`, the worker loads a name's PQ standalone snapshot and up to two alternates (`alternate-1`, `alternate-2`). Every actual read of a new or changed snapshot costs one more unit, taken only from the non-reserved share, never from the reserve: the unit paid for the refresh covers the first read, each further read in that second costs one more unit, and a read the budget denies waits for a later second, whose paid unit goes first to the snapshot the last scan denied first, then on in scan order; a denied snapshot waits for at most two reads of that name's other snapshots, so a snapshot that keeps changing cannot hold back the others. An unchanged or absent snapshot adds no unit of its own. The unit paid for the refresh is charged when that refresh is admitted, whenever the name's snapshots have not been checked yet or an earlier read was denied, and is not refunded when no read follows (every snapshot absent, unchanged, backing off or refused by the byte cap below), so count it when sizing a small limit. At limit = enabled key types + reserve (`2` with one key type, `3` with two) one name's classical refresh fills that share by itself, so once that name serves a usable certificate such a PQ read takes its own second; PQ-only and classical seconds for that name then strictly alternate, so a PQ-only second is always followed by a classical refresh of that name. When the limit cannot fit a batch beside a reserve (`1`, or `2` with two key types), the read rides that name's next once-per-second refresh. Each worker holds at most 32 MiB of PQ snapshots, enough for a full set of any one name; a snapshot that would exceed it is refused with a "PQ cache byte budget full" warning, adds no unit of its own, keeps that variant's last good generation and is retried with backoff (1, 2, 4 ... 64 s). Other names' snapshots are never evicted to make room. |
@@ -320,7 +323,11 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 
 **Config-time rejections to know about:**
 
-- `autocert_ca` + `autocert_staging` on the same CA → emerg (mutually exclusive).
+- A URL in `autocert_ca` with `autocert_staging` other than `off` → emerg (mutually exclusive).
+- Different CA names in `autocert_ca` and `autocert_staging` → emerg.
+- A word in `autocert_ca` that is neither a URL nor a CA name → emerg.
+- `google` without both EAB directives → emerg.
+- With a CA name or `google` staging involved, a `server` block with only one of `autocert_ca` / `autocert_staging`, where inheriting the other one from `http` would select a different CA directory → emerg. Set both in the `server` block.
 - `dns-01` selected but a hook missing → emerg (`requires both …`).
 - `autocert_eab_kid` / `autocert_eab_hmac_key` — one set without the other → emerg.
 - `autocert_wildcard` with a non `*.`-form argument → emerg (sole-leading-label only).
@@ -588,7 +595,8 @@ vhosts on the listener keep their configured session and early-data settings.
 
 Pick one with `autocert_challenge` (it is `http{}`-global, one type per instance).
 Unset, it is `tls-alpn-01` when every name of a server with autocert on has a
-`443 ssl` listener, else `http-01`. A load balancer, CDN or reverse proxy that ends TLS
+`443 ssl` listener and no such server uses the `magnolia` preset, else
+`http-01`. A load balancer, CDN or reverse proxy that ends TLS
 in front of nginx breaks `tls-alpn-01`: set `autocert_challenge http-01` or
 `dns-01` there. TCP passthrough is fine. The module answers only the
 configured type and fails the order if the CA does not offer it. With the
@@ -782,13 +790,51 @@ certificate while a matching managed certificate is unavailable.
 
 ---
 
+## CA names
+
+| Name | Production directory | Staging directory | EAB |
+|---|---|---|---|
+| `letsencrypt` | `https://acme-v02.api.letsencrypt.org/directory` | `https://acme-staging-v02.api.letsencrypt.org/directory` | no |
+| `google` | `https://dv.acme-v02.api.pki.goog/directory` | `https://dv.acme-v02.test-api.pki.goog/directory` | required |
+| `magnolia` | none | `https://acme.insecure.exp.magnolia-ca.dev/directory` | no |
+
+```nginx
+autocert_ca           google;
+autocert_eab_kid      <keyId>;
+autocert_eab_hmac_key <b64MacKey>;
+```
+
+A server's `autocert_ca` or `autocert_staging` replaces both settings from
+`http`. If a CA name or `google` staging is involved and keeping the other
+`http` setting would select a different directory, the configuration is
+rejected: set both in the `server` block. A server that replaces them also
+needs its own EAB lines. A name and its URL share
+one CA group and account, except `magnolia` (see [below](#magnolia-test-ca)).
+
+Google Trust Services needs an External Account Binding key. Enable the Public
+CA API in your Google Cloud project, get the role
+`roles/publicca.externalAccountKeyCreator`, and run
+`gcloud publicca external-account-keys create`. It prints `keyId` and
+`b64MacKey` once. Staging needs its own key from the Public CA preprod endpoint.
+
+---
+
 ## Magnolia test CA
 
-`autocert_staging magnolia;` selects the Insecure service of the Magnolia
+`autocert_ca magnolia;` or `autocert_staging magnolia;` selects the Insecure service of the Magnolia
 experimental Merkle Tree Certificate (MTC) CA run by Geomys
 (`https://acme.insecure.exp.magnolia-ca.dev/directory`). Use this service
 only for tests. The service skips domain validation, so the test name needs
 no public address or DNS records.
+
+The service offers `http-01` and `dns-01`, not `tls-alpn-01`. With
+`autocert_challenge` unset, a server with autocert on that uses this preset
+makes `http-01` the default for the whole instance, including servers on other
+CAs. nginx logs a notice, and a warning if nothing listens on port 80. An
+explicit `autocert_challenge` is kept: with `tls-alpn-01`, orders on this CA
+fail. An explicit `autocert_ca` URL does not change the default. With
+`autocert_challenge` unset, orders there use `http-01` because the CA offers no
+`tls-alpn-01`.
 
 ```nginx
 autocert_staging      magnolia;

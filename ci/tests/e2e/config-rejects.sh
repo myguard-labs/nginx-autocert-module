@@ -573,4 +573,166 @@ expect_match_count "mixed Magnolia: shared name conflict" 1 \
     "different origin policies for CA"
 echo "✓ Magnolia preset and explicit directory cannot claim the same name"
 
+# autocert_ca names: letsencrypt | google | magnolia.
+LE_URL="https://acme-v02.api.letsencrypt.org/directory"
+GTS_URL="https://dv.acme-v02.api.pki.goog/directory"
+GTS_STAGING_URL="https://dv.acme-v02.test-api.pki.goog/directory"
+EAB="autocert_eab_kid k; autocert_eab_hmac_key aG1hYw;"
+
+# $1 label, $2 http{} lines, $3 server lines, $4 lines of a second vhost with
+# the same server_name. It is accepted only if both land in the same CA group.
+write_ca_pair() {
+    write_catchall "autocert on; $2" \
+"    server { listen $PORT; server_name n.example.com; $3 }
+    server { listen $PORT; server_name n.example.com; $4 }"
+}
+expect_ca() {
+    write_ca_pair "$1" "$2" "$3" "$4"
+    expect_accept "$1"
+}
+expect_ca_reject() {
+    local label="$1" want="$4"
+    write_catchall "autocert on; $2" \
+"    server { listen $PORT; server_name n.example.com; $3 }"
+    run_catchall
+    [ "$CATCHALL_RC" -ne 0 ] || catchall_fail "$label: accepted"
+    grep -qF -- "$want" <<<"$CATCHALL_LOG" \
+        || catchall_fail "$label: not rejected for: $want"
+    echo "✓ $label rejected at config time"
+}
+
+# The probe tells different directories apart.
+write_ca_pair probe "" "autocert_ca letsencrypt;" "autocert_ca $LE_STAGING_URL;"
+run_catchall
+[ "$CATCHALL_RC" -ne 0 ] || catchall_fail "CA probe: two CAs share a name"
+
+# A name and its URL, in both contexts.
+for spec in "letsencrypt|$LE_URL|" "google|$GTS_URL|$EAB"; do
+    IFS='|' read -r name url eab <<<"$spec"
+    expect_ca "http autocert_ca $name" "autocert_ca $name; $eab" "" \
+        "autocert_ca $url; $eab"
+    expect_ca "server autocert_ca $name" "" "autocert_ca $name; $eab" \
+        "autocert_ca $url; $eab"
+done
+expect_ca "http autocert_ca magnolia" "autocert_ca magnolia;" "" \
+    "autocert_staging magnolia;"
+expect_ca "server autocert_ca magnolia" "" "autocert_ca magnolia;" \
+    "autocert_staging magnolia;"
+write_ca_pair magnolia "" "autocert_ca magnolia;" "autocert_ca $MAGNOLIA_URL;"
+run_catchall
+[ "$CATCHALL_RC" -ne 0 ] || catchall_fail "autocert_ca magnolia == URL"
+expect_match_count "autocert_ca magnolia vs its URL" 1 \
+    "different origin policies for CA"
+echo "✓ autocert_ca magnolia keeps the preset's separate group"
+
+# Server over http.
+expect_ca "server letsencrypt over http google" "autocert_ca google; $EAB" \
+    "autocert_ca letsencrypt;" "autocert_ca $LE_URL;"
+expect_ca "server google over http letsencrypt" "autocert_ca letsencrypt;" \
+    "autocert_ca google; $EAB" "autocert_ca $GTS_URL; $EAB"
+expect_ca "server URL over http name" "autocert_ca magnolia;" \
+    "autocert_ca $LE_URL;" "autocert_ca letsencrypt;"
+expect_ca "server staging google over http name" "autocert_ca letsencrypt;" \
+    "autocert_staging google; $EAB" "autocert_ca $GTS_STAGING_URL; $EAB"
+expect_ca "server staging letsencrypt over http google" \
+    "autocert_ca google; $EAB" "autocert_staging letsencrypt;" \
+    "autocert_ca $LE_STAGING_URL;"
+
+# Staging with each name, same and different levels.
+for spec in "letsencrypt|$LE_STAGING_URL|" "google|$GTS_STAGING_URL|$EAB"; do
+    IFS='|' read -r name url eab <<<"$spec"
+    for st in on "$name"; do
+        expect_ca "server autocert_ca $name + staging $st" "" \
+            "autocert_ca $name; autocert_staging $st; $eab" \
+            "autocert_ca $url; $eab"
+        expect_ca "http autocert_ca $name + staging $st" \
+            "autocert_ca $name; autocert_staging $st; $eab" "" \
+            "autocert_ca $url; $eab"
+    done
+    expect_ca "autocert_staging $name alone" "" "autocert_staging $name; $eab" \
+        "autocert_ca $url; $eab"
+done
+for st in on magnolia; do
+    expect_ca "autocert_ca magnolia + staging $st" "" \
+        "autocert_ca magnolia; autocert_staging $st;" \
+        "autocert_staging magnolia;"
+done
+
+# Conflicts.
+for pair in "letsencrypt google" "google letsencrypt" "letsencrypt magnolia" \
+    "google magnolia" "magnolia letsencrypt" "magnolia google"; do
+    read -r name st <<<"$pair"
+    expect_ca_reject "autocert_ca $name + staging $st" "" \
+        "autocert_ca $name; autocert_staging $st; $EAB" \
+        "\"autocert_ca $name\" and \"autocert_staging $st\" name different CAs"
+done
+expect_ca_reject "http autocert_ca google + staging letsencrypt" \
+    "autocert_ca google; autocert_staging letsencrypt; $EAB" "" \
+    "name different CAs"
+expect_ca_reject "autocert_ca URL + staging google" "" \
+    "autocert_ca $GTS_URL; autocert_staging google; $EAB" "mutually exclusive"
+
+# A server with one of the two lines must not depend on how it merges with http.
+split="ambiguous CA: this server block alone selects"
+# $1 http{} lines, $2 server line
+reject_split() {
+    expect_ca_reject "http '$1', server '$2'" "$1" "$2 $EAB" "$split"
+}
+for st in off on; do
+    reject_split "autocert_ca google; $EAB" "autocert_staging $st;"
+    reject_split "autocert_ca magnolia;" "autocert_staging $st;"
+    reject_split "autocert_staging google; $EAB" "autocert_staging $st;"
+done
+for st in google letsencrypt on; do
+    for name in google letsencrypt; do
+        [ "$st" = on ] || [ "$st" = "$name" ] || continue
+        reject_split "autocert_staging $st; $EAB" "autocert_ca $name;"
+    done
+done
+expect_ca "http letsencrypt, server staging on" "autocert_ca letsencrypt;" \
+    "autocert_staging on;" "autocert_ca $LE_STAGING_URL;"
+expect_ca "http letsencrypt, server staging off" "autocert_ca letsencrypt;" \
+    "autocert_staging off;" "autocert_ca $LE_URL;"
+expect_ca "http staging on, server magnolia" "autocert_staging on;" \
+    "autocert_ca magnolia;" "autocert_staging magnolia;"
+expect_ca "http staging on, server URL" "autocert_staging on;" \
+    "autocert_ca $LE_URL;" "autocert_ca letsencrypt; autocert_staging off;"
+expect_ca "http staging letsencrypt, server google" \
+    "autocert_staging letsencrypt;" "autocert_ca google; $EAB" \
+    "autocert_ca $GTS_URL; $EAB"
+expect_ca "http google, server staging magnolia" "autocert_ca google; $EAB" \
+    "autocert_staging magnolia;" "autocert_ca magnolia;"
+expect_ca "http staging google, server staging google" \
+    "autocert_staging google; $EAB" "autocert_staging google; $EAB" \
+    "autocert_ca $GTS_STAGING_URL; $EAB"
+expect_ca "http URL, server staging off" "autocert_ca $GTS_URL;" \
+    "autocert_staging off;" "autocert_ca $LE_URL;"
+write_catchall "autocert on; autocert_ca google; $EAB" \
+"    server { listen $PORT; server_name n.example.com; }
+    server { listen $PORT; server_name off.example.com; autocert off; autocert_staging off; }"
+expect_accept "disabled server is not checked"
+
+# google needs EAB.
+need="CA \"google\" requires External Account Binding"
+expect_ca_reject "http google without EAB" "autocert_ca google;" "" "$need"
+expect_ca_reject "server google without EAB" "" "autocert_ca google;" "$need"
+expect_ca_reject "staging google without EAB" "" "autocert_staging google;" \
+    "$need"
+expect_ca_reject "google staging on without EAB" "" \
+    "autocert_ca google; autocert_staging on;" "$need"
+expect_ca_reject "google with kid only" "" \
+    "autocert_ca google; autocert_eab_kid k;" "$need"
+expect_ca_reject "server google does not inherit http EAB" "$EAB" \
+    "autocert_ca google;" "$need"
+expect_ca "server EAB with http google" "autocert_ca google;" "$EAB" \
+    "autocert_ca $GTS_URL; $EAB"
+
+# Unknown words.
+unknown="unknown CA \"zerossl\" in \"autocert_ca\": use a directory URL,"
+unknown="$unknown \"letsencrypt\", \"google\" or \"magnolia\""
+expect_ca_reject "http autocert_ca unknown word" "autocert_ca zerossl;" "" \
+    "$unknown"
+expect_ca_reject "server autocert_ca unknown word" "" "autocert_ca zerossl;" \
+    "$unknown"
+
 echo "✓✓ config-time rejection checks verified"

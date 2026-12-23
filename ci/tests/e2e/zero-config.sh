@@ -5,7 +5,8 @@
 # Defaults of a config that only says `autocert on`:
 #   - with autocert_challenge unset, the challenge type is tls-alpn-01 when
 #     every enabled name has a 443 ssl listener, else http-01 with a notice; an
-#     IP address counts by the default server that answers it on port 443;
+#     IP address counts by the default server that answers it on port 443; an
+#     enabled server on the magnolia CA preset selects http-01;
 #   - with tls-alpn-01 set, a name that listens only on port 80 gets its
 #     challenge certificate from the 443 listener of another enabled server;
 #   - the CA is looked up through resolv.conf when no resolver is configured
@@ -54,7 +55,7 @@ fail() {
 
 CA=https://127.0.0.1:9/directory
 
-# write_config <http-level lines>
+# write_config <http-level lines>; NO_CA=1 when these lines name the CA.
 write_config() {
 	cat >"$PREFIX/nginx.conf" <<CONF
 load_module $HTTP_SO;
@@ -69,6 +70,7 @@ http {
 $1
 }
 CONF
+	[ -z "${NO_CA-}" ] || sed -i "\|^    autocert_ca $CA;\$|d" "$PREFIX/nginx.conf"
 }
 
 # Notices go only to the startup error log, so -e pins it and the checks read it.
@@ -82,6 +84,7 @@ count() { grep -cF -- "$1" "$PREFIX/out" || true; }
 
 FALLBACK_NOTICE='using http-01 because '
 FALLBACK_NONE='using http-01 because no server with autocert on has "listen 443 ssl"; set "autocert_challenge" to choose another challenge'
+FALLBACK_MAGNOLIA='using http-01 because CA "magnolia" offers no tls-alpn-01; set "autocert_challenge" to choose another challenge (server in '
 ONLY80_NOTICE='http-01 is in use but only servers without autocert listen on port 80'
 NO80_WARNING='http-01 is in use but no server listens on port 80'
 # Only tls-alpn-01 makes the module claim this zone name, so declaring it for
@@ -91,9 +94,10 @@ ZONE_PROBE='limit_req_zone $binary_remote_addr zone=autocert_tls_alpn:32k rate=1
 ZONE_CLASH='"autocert_tls_alpn" is already'
 
 # challenge <label> <http-01|tls-alpn-01> <messages> <http-level lines>
-# messages: none, or fallback, only80 and no80 joined with "+". The fallback
-# notice names no server; fallback=<name> wants it to name that server name, and
-# ip=<address> wants the notice about the default server for that address.
+# messages: none, or fallback, magnolia, only80 and no80 joined with "+". The
+# fallback notice names no server; fallback=<name> wants it to name that server
+# name, and ip=<address> wants the notice about the default server for that
+# address.
 challenge() {
 	local label="$1" want="$2" message="$3" body="$4" got=http-01
 	local fallback=0 only80=0 no80=0 named='' part
@@ -120,6 +124,7 @@ challenge() {
 	for part in ${message//+/ }; do
 		case $part in
 		fallback) fallback=1 named=$FALLBACK_NONE ;;
+		magnolia) fallback=1 named=$FALLBACK_MAGNOLIA ;;
 		fallback=*)
 			fallback=1
 			named="using http-01 because server name \"${part#*=}\" has no \"listen 443 ssl\" in a server with autocert on; set \"autocert_challenge\" to choose another challenge (server in "
@@ -302,7 +307,42 @@ challenge "explicit tls-alpn-01 without 443" tls-alpn-01 none \
 challenge "unset, autocert not enabled" http-01 none \
 	"server { listen 8443 ssl; $off ssl_reject_handshake on; }"
 
+# The magnolia preset offers no tls-alpn-01. The CA line is the final value of
+# each server, set at http or server level. Config tests only, no CA traffic.
+mag="server { listen 443 ssl; $on autocert_ca magnolia; }"
+mags="server { listen 443 ssl; $on autocert_staging magnolia; }"
+le="server { listen 443 ssl; $on autocert_ca letsencrypt; }"
+NO_CA=1 challenge "magnolia at http, 443 only" http-01 magnolia+no80 \
+	"autocert_ca magnolia; $on443"
+NO_CA=1 challenge "staging magnolia at http, 443 only" http-01 magnolia+no80 \
+	"autocert_staging magnolia; $on443"
+challenge "magnolia at server, 443 only" http-01 magnolia+no80 "$mag"
+challenge "staging magnolia at server, 443 only" http-01 magnolia+no80 "$mags"
+challenge "one server of two on magnolia" http-01 magnolia+no80 \
+	"$mag server { listen 443 ssl; server_name c.example.com; autocert on; }"
+challenge "magnolia, port 80 and 443" http-01 magnolia \
+	"server { listen 80; listen 443 ssl; $on autocert_ca magnolia; }"
+challenge "magnolia with explicit tls-alpn-01" tls-alpn-01 none \
+	"autocert_challenge tls-alpn-01; $mag"
+challenge "magnolia on a server with autocert off" tls-alpn-01 none \
+	"$on443 server { listen 443 ssl; $off autocert_ca magnolia; ssl_reject_handshake on; }"
+NO_CA=1 challenge "server letsencrypt over http magnolia" tls-alpn-01 none \
+	"autocert_ca magnolia; $le"
+NO_CA=1 challenge "letsencrypt, 443 only" tls-alpn-01 none \
+	"autocert_ca letsencrypt; $on443"
+NO_CA=1 challenge "magnolia, IP with a qualifying 443 default" http-01 magnolia+no80 \
+	"autocert_ca magnolia; $owner $(ipsrv on $other "443 ssl default_server")"
+
 # A wildcard needs dns-01; an unset challenge must keep saying only that.
+NO_CA=1 write_config "autocert_ca magnolia;
+server { listen 443 ssl; $on autocert_wildcard *.example.com; }"
+if config_test ||
+	[ "$(count 'autocert_wildcard requires "autocert_challenge dns-01"')" -ne 1 ] ||
+	[ "$(count 'http-01')" -ne 0 ]; then
+	fail "magnolia wildcard with an unset challenge"
+else
+	echo "PASS magnolia wildcard with an unset challenge is still rejected"
+fi
 for port in 443 8443; do
 	write_config "server { listen $port ssl; $on autocert_wildcard *.example.com; }"
 	if config_test ||
