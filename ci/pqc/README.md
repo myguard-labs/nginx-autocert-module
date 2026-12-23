@@ -362,6 +362,10 @@ trust signals, and EC fallback for unmatched or absent TAI and classical-only
 signature offers. It also checks a neighboring name on the same SSL context,
 a connection without SNI, policy off, a proof that fails verification against
 the client's local landmark, and an alternate that expires after being served.
+Every `pq-select` run also covers the legacy selection path: a chain whose
+intermediate is signed with `rsa_pkcs1_sha512` is served to a client that
+offers that scheme and names the root, and rejected for EC/RSA when the offer
+lacks it.
 For a client without `signature_algorithms_cert`, it verifies that an
 X.509 leaf's issuer signature must be in `signature_algorithms` even when
 the client can verify the leaf's ML-DSA-65 CertificateVerify.

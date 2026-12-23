@@ -105,6 +105,7 @@ SCRIPTS=(
   config-rejects.sh
   zero-config.sh:sudo
   challenge-fallback.sh:sudo
+  quic-seed.sh                    # http_v3 builds only; else skips
   pqc-policy.sh
   coexist-native-acme.sh:sudo     # angie-only; self-detects + skips on nginx; binds :80
   acme-directory.sh
