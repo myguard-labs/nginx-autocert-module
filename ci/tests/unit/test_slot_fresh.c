@@ -111,6 +111,20 @@ stat_file(const char *path, ngx_autocert_stat_t *st)
 }
 
 
+/* The sub-second half of the freshness key, where stat reports one. */
+static void
+set_fine(ngx_autocert_slot_t *sl, ngx_autocert_stat_t *st)
+{
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+    sl->mtime_ns = st->st_mtim.tv_nsec;
+    sl->ctim = st->st_ctim;
+#else
+    (void) sl;
+    (void) st;
+#endif
+}
+
+
 static void
 test_slot_validity(void)
 {
@@ -200,9 +214,24 @@ main(void)
     sl.mtime = sta.st_mtime;
     sl.size = sta.st_size;
     sl.uniq = sta.st_ino;
+    set_fine(&sl, &sta);
 
     CHECK(ngx_autocert_slot_fresh(&sl, &sta) == 1,
           "slot fresh against the SAME file it was loaded from");
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+    sl.mtime_ns ^= 1;
+    CHECK(ngx_autocert_slot_fresh(&sl, &sta) == 0,
+          "slot STALE when only the sub-second mtime differs");
+    set_fine(&sl, &sta);
+    sl.ctim.tv_nsec ^= 1;
+    CHECK(ngx_autocert_slot_fresh(&sl, &sta) == 0,
+          "slot STALE when only the change time differs (nanoseconds)");
+    set_fine(&sl, &sta);
+    sl.ctim.tv_sec ^= 1;
+    CHECK(ngx_autocert_slot_fresh(&sl, &sta) == 0,
+          "slot STALE when only the change time differs (seconds)");
+    set_fine(&sl, &sta);
+#endif
     CHECK(ngx_autocert_slot_fresh(&sl, &stb) == 0,
           "slot STALE against a different file with equal mtime+size "
           "(inode differs) -- this is the bug the fix closes");
@@ -234,6 +263,7 @@ main(void)
         sl.mtime = st_short.st_mtime;
         sl.size = st_short.st_size;
         sl.uniq = st_short.st_ino;
+        set_fine(&sl, &st_short);
 
         CHECK(ngx_autocert_slot_fresh(&sl, &st_long) == 0,
               "slot STALE when only size changed at an equal mtime");
@@ -257,6 +287,7 @@ main(void)
         sl.mtime = sta.st_mtime;
         sl.size = sta.st_size;
         sl.uniq = sta.st_ino;
+        set_fine(&sl, &sta);
 
         CHECK(st_new.st_mtime != sta.st_mtime,
               "mtime fixture: rewrite advanced mtime");

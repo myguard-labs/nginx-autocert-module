@@ -234,11 +234,23 @@ ngx_connection_local_sockaddr(ngx_connection_t *c, ngx_str_t *s, ngx_uint_t port
 }
 
 void ngx_debug_point(void) { abort(); }
+/* The last message of a log whose log_level lets it through. */
+static char last_error[512];
+
 void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...)
 {
-    (void) level; (void) err; (void) fmt;
+    va_list  args;
+    u_char  *p;
+
+    (void) level; (void) err;
     CHECK(log != NULL);
+    va_start(args, fmt);
+    p = ngx_vslprintf((u_char *) last_error,
+                      (u_char *) last_error + sizeof(last_error) - 1, fmt,
+                      args);
+    va_end(args);
+    *p = '\0';
 }
 
 /* As nginx: log with the OpenSSL error text and drain the error queue. */
@@ -431,6 +443,21 @@ cache_x509_cmp_time(const ASN1_TIME *ctm, time_t *cmp_time)
     return 0;
 }
 
+/* fail_name_cmp fails the next name comparison as X509_NAME_cmp() does when
+ * it cannot encode a name: -2, with an error queued. */
+static int fail_name_cmp;
+
+static int
+cache_x509_name_cmp(const X509_NAME *a, const X509_NAME *b)
+{
+    if (!fail_name_cmp) {
+        return X509_NAME_cmp(a, b);
+    }
+    fail_name_cmp = 0;
+    ERR_raise(ERR_LIB_CRYPTO, ERR_R_MALLOC_FAILURE);
+    return -2;
+}
+
 /*
  * PQC-13a: the ClientHello inputs a bare SSL_new() object cannot carry. Every
  * call is counted. The defaults (not TLS 1.3, nothing shared, no CA list)
@@ -529,6 +556,7 @@ cache_peer_ca_list(const SSL *ssl)
 #define X509_check_host cache_x509_check_host
 #define X509_check_ip_asc cache_x509_check_ip_asc
 #define X509_cmp_time cache_x509_cmp_time
+#define X509_NAME_cmp cache_x509_name_cmp
 #define ngx_autocert_open_file_path cache_open_file_path
 #define ngx_autocert_fstat cache_fstat
 #undef ngx_autocert_read
@@ -557,6 +585,7 @@ cache_peer_ca_list(const SSL *ssl)
 #undef i2d_PUBKEY
 #undef X509_check_host
 #undef X509_check_ip_asc
+#undef X509_NAME_cmp
 
 static EVP_PKEY *leaf_key;
 static X509 *leaf;
@@ -741,8 +770,124 @@ check_chain_replacement(ngx_autocert_cert_t *cert)
     CHECK(slot->uniq == new_st.st_ino && slot->size == new_st.st_size
           && slot->mtime == new_st.st_mtime);
     check_chain_reload(cert, NGX_OK, 0);
+
+    /* Rewritten in place within one second: same inode, size and mtime
+     * second. Only the finer times tell the two writes apart. */
+    CHECK(stat(path, &old_st) == 0);
+    times[0] = old_st.st_atim;
+    times[1] = old_st.st_mtim;
+    times[1].tv_nsec = (times[1].tv_nsec + 1) % 1000000000;
+    usleep(20000);                  /* past a coarse change-time tick */
+    file = fopen(path, "r+");
+    CHECK(file != NULL && PEM_write_X509(file, leaf) == 1);
+    CHECK(fclose(file) == 0);
+    CHECK(utimensat(AT_FDCWD, path, times, 0) == 0);
+    CHECK(stat(path, &new_st) == 0);
+    CHECK(new_st.st_ino == old_st.st_ino && new_st.st_size == old_st.st_size
+          && new_st.st_mtime == old_st.st_mtime);
+    check_chain_reload(cert, NGX_OK, 1);
+    CHECK(X509_cmp(slot->cert, leaf) == 0);
+    check_chain_reload(cert, NGX_OK, 0);
     X509_free(renewed);
     puts("PASS fullchain replacement, stat/pool/short-read/EIO, close and cache retention");
+}
+
+/* A leaf whose public key did not decode is reported as that, or as out of
+ * memory; only a key that differs is a mismatch. The cached pair stays. */
+static void
+check_keyless_leaf(ngx_autocert_cert_t *cert)
+{
+    static const struct {
+        const char  *want;
+        unsigned     keyless;
+        unsigned     encode;       /* fail_encode_at */
+        int          other_key;
+    } cases[] = {
+        { "leaf public key could not be decoded for", 1, 0, 0 },
+        { "out of memory for", 1, 1, 0 },
+        { "key/cert mismatch for", 1, 0, 1 },
+        { "key/cert mismatch for", 0, 0, 1 },
+    };
+    char path[512], saved[512];
+    struct stat st;
+    struct timespec times[2];
+    EVP_PKEY *other = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    FILE *file;
+    unsigned i;
+
+    snprintf(path, sizeof(path), "%s/config.example.com/privkey.pem", root);
+    snprintf(saved, sizeof(saved), "%s/config.example.com/saved", root);
+    CHECK(other != NULL && rename(path, saved) == 0);
+    connection_log.log_level = NGX_LOG_ERR;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        file = fopen(path, "w");
+        CHECK(file != NULL && fchmod(fileno(file), 0600) == 0);
+        CHECK(PEM_write_PrivateKey(file,
+                                   cases[i].other_key ? other : leaf_key,
+                                   NULL, NULL, 0, NULL, NULL) == 1);
+        CHECK(fclose(file) == 0);
+
+        /* the chain must look changed to be read again */
+        snprintf(saved, sizeof(saved), "%s/config.example.com/fullchain.pem",
+                 root);
+        CHECK(stat(saved, &st) == 0);
+        times[0] = st.st_atim;
+        times[1] = st.st_mtim;
+        times[1].tv_sec++;
+        CHECK(utimensat(AT_FDCWD, saved, times, 0) == 0);
+
+        fail_pubkey_at = cases[i].keyless;
+        fail_encode_at = cases[i].encode;
+        last_error[0] = '\0';
+        check_chain_reload(cert, NGX_ERROR, 1);
+        CHECK(fail_pubkey_at == 0 && fail_encode_at == 0);
+        CHECK(ERR_peek_error() == 0);
+        if (strstr(last_error, cases[i].want) == NULL) {
+            fprintf(stderr, "keyless case %u logged: %s\n", i, last_error);
+        }
+        CHECK(strstr(last_error, cases[i].want) != NULL);
+    }
+
+    connection_log.log_level = 0;
+    snprintf(saved, sizeof(saved), "%s/config.example.com/saved", root);
+    CHECK(rename(saved, path) == 0);
+    check_chain_reload(cert, NGX_OK, 1);
+    EVP_PKEY_free(other);
+    puts("PASS keyless leaf: decode failure and out of memory are not a "
+         "mismatch");
+}
+
+/* A validity compare that fails to allocate leaves the slot unused and no
+ * error queued, in the handshake's slot selection and in the admission's. */
+static void
+check_usable_errqueue(ngx_autocert_cert_t *cert)
+{
+    ngx_uint_t pq_load = vhost.pq_load;
+    time_t bound = ngx_time() + 3 * 86400 + 17;
+
+    /* A notAfter no other cached certificate carries, set on the cached copy:
+     * only this leaf's compare fails. */
+    CHECK(ASN1_TIME_set(X509_getm_notAfter(cert->slots[0].cert), bound)
+          != NULL);
+    ERR_clear_error();
+
+    /* No PQ admission here: the slot selection meets the failure first. */
+    vhost.pq_load = 0;
+    pq_faults = 0;
+    fail_cmp_time = bound;
+    SSL_free(serve("config.example.com", 0));
+    CHECK(pq_faults == 1 && ERR_peek_error() == 0);
+    vhost.pq_load = pq_load;
+
+    fail_cmp_time = bound;
+    CHECK(ngx_autocert_cache_serving(cert, &ctx, ngx_time()) == 0);
+    CHECK(pq_faults == 2 && ERR_peek_error() == 0);
+    CHECK(ngx_autocert_cache_serving(cert, &ctx, ngx_time()) == 1);
+
+    SSL_free(serve("config.example.com", 1));
+    pq_faults = 0;
+    puts("PASS slot validity compare out of memory: unused, no error queued");
 }
 
 /* A FIFO or directory in place of the chain or key is refused at once and the
@@ -1370,6 +1515,107 @@ static void
 gc(void)
 {
     gc_n(1);
+}
+
+/* One handshake for `host` in the current second: refreshed or denied by the
+ * load budget, and the general and reserve units spent so far this second. */
+static void
+cap_serve(const char *step, const char *host, int refreshed, int installed,
+    ngx_uint_t spent, ngx_uint_t spent_res)
+{
+    ngx_autocert_cert_t *c;
+    unsigned chains = chain_opens;
+
+    check_step = step;
+    SSL_free(serve(host, installed));
+    c = lookup(host);
+    CHECK(c != NULL && (c->checked == ngx_time()) == refreshed);
+    CHECK(c->deferred == !refreshed);
+    CHECK(chain_opens - chains == (unsigned) refreshed);
+    CHECK(ngx_autocert_cache_loadcap.spent == spent);
+    CHECK(ngx_autocert_cache_loadcap.spent_res == spent_res);
+    check_step = NULL;
+}
+
+/* A new second (`step` away) with `n` general units already spent. */
+static void
+cap_window(int step, ngx_uint_t n)
+{
+    ngx_cached_time->sec += step;
+    CHECK(ngx_autocert_loadcap_admit_n(&ngx_autocert_cache_loadcap,
+                                       ngx_time(), ctx.load_limit, n));
+}
+
+/*
+ * A name the load budget denied draws on the retry reserve from the next
+ * second on, never in the second that denied it, however often it comes back.
+ * It keeps that standing until it is refreshed, also when a later second
+ * denies it again or the clock steps back.
+ */
+static void
+check_deferred_second(void)
+{
+    static const char *const host[] = {
+        "cap0.example.com", "cap1.example.com", "cap2.example.com",
+        "cap3.example.com", "cap4.example.com", "cap5.example.com"
+    };
+    unsigned i, pass;
+
+    for (i = 0; i < 6; i++) {
+        issue(host[i]);
+        write_leaf(host[i]);
+    }
+    vhost.pq_load = 0;
+    track_chain = 1;
+    ctx.load_limit = 4;                 /* one slot: reserve 1, general 3 */
+
+    cap_window(1, 3);
+    cap_serve("deferred: denied", host[0], 0, 0, 3, 0);
+    cap_serve("deferred: same second", host[0], 0, 0, 3, 0);
+    cap_window(1, 3);
+    cap_serve("deferred: next second", host[0], 1, 1, 3, 1);
+
+    /* Denied again as a retry, the reserve being spent: still a retry. */
+    cap_window(1, 3);
+    cap_serve("deferred: two names denied", host[0], 0, 1, 3, 0);
+    cap_serve("deferred: two names denied", host[1], 0, 0, 3, 0);
+    cap_window(1, 3);
+    cap_serve("deferred: reserve taken", host[1], 1, 1, 3, 1);
+    cap_serve("deferred: retry denied", host[0], 0, 1, 3, 1);
+    cap_window(1, 3);
+    cap_serve("deferred: retry after a denied retry", host[0], 1, 1, 3, 1);
+
+    cap_window(1, 3);
+    cap_serve("deferred: denied before the clock steps", host[0], 0, 1, 3, 0);
+    cap_window(-20, 3);
+    cap_serve("deferred: clock stepped back", host[0], 1, 1, 3, 1);
+    ngx_cached_time->sec += 20;
+
+    /* Cold flood: every name comes twice in its first second and none takes
+     * the reserve from the name denied the second before. */
+    cap_window(1, 3);
+    cap_serve("cold flood: victim denied", host[0], 0, 1, 3, 0);
+    cap_window(1, 1);
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 2; i < 6; i++) {
+            if (i < 4 && pass == 1) {
+                SSL_free(serve(host[i], 1));    /* refreshed this second */
+                continue;
+            }
+            cap_serve("cold flood", host[i], i < 4, i < 4,
+                      i == 2 ? 2 : 3, 0);
+        }
+    }
+    cap_serve("cold flood: victim served", host[0], 1, 1, 3, 1);
+
+    ctx.load_limit = 0;
+    track_chain = 0;
+    for (i = 0; i < 6; i++) {
+        remove_leaf(host[i]);
+    }
+    gc_n(6);
+    puts("PASS load budget: a denied name uses the retry reserve from the next "
+         "second on, not in the second that denied it");
 }
 
 #define PQCAP "pqcap.example.com"
@@ -3247,6 +3493,18 @@ check_pq_trusts(void)
     CHECK(fake_ca_calls == 1);
     pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas("Unrelated CA"));
     CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 0);
+    /* A failed name compare is no match and queues nothing, whether the
+     * verdict then rejects or a later name accepts. */
+    ERR_clear_error();
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    fail_name_cmp = 1;
+    CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 0);
+    CHECK(fail_name_cmp == 0 && ERR_peek_error() == 0);
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2,
+               pqs_cas_add(pqs_cas(PQS_CA), PQS_ROOT));
+    fail_name_cmp = 1;
+    CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 1);
+    CHECK(fail_name_cmp == 0 && ERR_peek_error() == 0);
     pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, NULL);
     CHECK(ngx_autocert_pq_client_trusts(ssl, &sl) == 0);
     pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, sk_X509_NAME_new_null());
@@ -3803,12 +4061,15 @@ int main(void)
     check_pq_snapshot_validity();
     check_pq_warm();
     check_pq_loadcap();
+    check_deferred_second();
     SSL_free(serve("unissued.example.com", 0));
     CHECK(lookup("unissued.example.com") == NULL);
     saved = lookup("config.example.com");
     CHECK(saved != NULL);
     check_chain_replacement(saved);
     check_not_regular(saved);
+    check_keyless_leaf(saved);
+    check_usable_errqueue(saved);
     held = NULL;
     for (i = 0; i < total_hosts; i++) {
         snprintf(host, sizeof(host), "runtime%u.example.com", i);

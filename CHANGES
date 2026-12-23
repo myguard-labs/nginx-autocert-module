@@ -10,6 +10,22 @@ Changes unreleased
     *) Change: an autocert_ca value that is neither a URL nor a CA name now
        fails the configuration test.
 
+    *) Bugfix: a stored certificate rewritten within one second, with the
+       same size and inode, could be missed and the old one served until the
+       next change.
+
+    *) Bugfix: a stored certificate whose public key failed to decode was
+       logged as a key/cert mismatch.
+
+    *) Bugfix: a failed allocation while the certificate callback checked a
+       certificate could leave an OpenSSL error queued and fail the
+       handshake.
+
+    *) Bugfix: a name denied by autocert_handshake_load_limit could use the
+       share reserved for retries within the same second, so names in a flood
+       could take it from names deferred earlier. It can now do so only from
+       the next second on.
+
     *) Bugfix: a FIFO in place of a stored fullchain.pem blocked a worker in
        the TLS handshake, and one in place of the key blocked the renewal
        sweep. The certificate and key must now be regular files; anything
