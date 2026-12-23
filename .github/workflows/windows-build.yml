@@ -1,4 +1,4 @@
-# sync-sha: a3a8611e52794bc4606a2f1894b5702f2827faed2fe1f94a3d03416e69cfc6fe
+# sync-sha: b1d959770b43d995e0f7d91224ccf5c10ade77ebbc82b9fc2cd2d05899f52505
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -1452,10 +1452,11 @@ jobs:
       #
       # Method (mirrors ci/tests/e2e/renewal.sh):
       #   - Pebble issues SHORT-lived certs (profiles.default.validityPeriod 3600 =
-      #     1h) and autocert_renew_before is 2h. 2h > 1h means a freshly issued
-      #     cert is ALWAYS already inside its renew window, so the next scan
-      #     reissues it. No clock skew, no waiting.
-      #   - Issue once, record the serial, restart, and require a DIFFERENT
+      #     1h) and autocert_renew_before is 2h. The renewal window is at most a
+      #     third of the lifetime (20m), so a fresh cert is not due.
+      #   - Issue once, stop nginx, replace each stored leaf with one over the
+      #     same key that has 10 minutes left of 1h (due, and it stays due, so
+      #     no waiting), record its serial, restart, and require a DIFFERENT
       #     serial in the same store path.
       #
       # The serial is the oracle: it is chosen by the CA and differs on every
@@ -1497,8 +1498,7 @@ jobs:
           $pebbleCert = Get-Item "$root/pebble-cert.pem"
           $pebbleKey  = Get-Item "$root/pebble-key.pem"
 
-          # The profile validityPeriod is what makes renew_before 2h bite: a 1h
-          # cert is inside a 2h renew window the moment it is issued.
+          # 1h certs, so the renewal window is a third of that: 20 minutes.
           $pebbleConfig = @{
             pebble = @{
               listenAddress               = "0.0.0.0:$pebblePort"
@@ -1516,7 +1516,7 @@ jobs:
               # ci/tests/e2e/renewal.sh.
               profiles                    = @{
                 default = @{
-                  description    = 'short-lived certs so renew_before forces a renewal'
+                  description    = 'short-lived 1h certs for the renewal window'
                   validityPeriod = 3600
                 }
               }
@@ -1643,7 +1643,7 @@ jobs:
               "    autocert_ca_trusted_certificate $ca;",
               "    autocert_store_path $store;",
               '    autocert_challenge http-01;',
-              # 2h > the 1h Pebble lifetime => always inside the renew window.
+              # Above the 20m cap, so the window is a third of the lifetime.
               '    autocert_renew_before 2h;',
               # One EC + one RSA => the dual-cert store path, which is what
               # exercises the hardlink-seeded other-keytype interaction.
@@ -1733,10 +1733,37 @@ jobs:
               }
             }
 
-            # Re-read both serials AFTER nginx is stopped and confirmed exited.
+            # Age both slots AFTER nginx is stopped and confirmed exited.
             # Every nginx process observed to exit, else the step above throws.
             # The store is immutable so no renewal can drift the baseline while
-            # pass 2 waits for a different serial.
+            # pass 2 waits for a different serial. Each leaf is self-signed
+            # over the stored key, so only its age can make it due.
+            function Set-AgedLeaf([string]$certPath, [string]$keyPath) {
+              $pem = Get-Content -Raw $keyPath
+              $sha = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+              $san = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+              $san.AddIpAddress([System.Net.IPAddress]::Parse($hostIp))
+              if ($keyPath -like '*.rsa.pem') {
+                $k = [System.Security.Cryptography.RSA]::Create()
+                $k.ImportFromPem($pem)
+                $req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                  "CN=$hostIp", $k, $sha,
+                  [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+              } else {
+                $k = [System.Security.Cryptography.ECDsa]::Create()
+                $k.ImportFromPem($pem)
+                $req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                  "CN=$hostIp", $k, $sha)
+              }
+              $req.CertificateExtensions.Add($san.Build())
+              $now = [System.DateTimeOffset]::UtcNow
+              $leaf = $req.CreateSelfSigned($now.AddMinutes(-50), $now.AddMinutes(10))
+              [System.IO.File]::WriteAllText((Resolve-Path $certPath).Path,
+                                             $leaf.ExportCertificatePem() + "`n")
+            }
+            Set-AgedLeaf $chain $key
+            Set-AgedLeaf $chainRsa $keyRsa
+
             $serial1Ec = Get-Serial $chain
             if (-not $serial1Ec) {
               throw "pass 1: EC certificate missing or unreadable after nginx stop"
@@ -1748,7 +1775,7 @@ jobs:
             Write-Host "OK pass 1 baselines re-read after stop: EC: $serial1Ec RSA: $serial1Rsa"
 
             # ---------- pass 2: renewal over the EXISTING live dir ----------
-            # A fresh nginx rescans the store, finds the 1h cert inside the 2h
+            # A fresh nginx rescans the store, finds the aged leaf inside the 20m
             # renew window, and reissues. THIS is the commit path that was
             # broken on win32: the live <seg> dir now exists, so the store
             # takes the replace-an-existing-generation branch.
@@ -1791,6 +1818,15 @@ jobs:
                        "replaced the live generation")
               }
               Write-Host "OK pass 2 renewed EC: $serial1Ec -> $serial2Ec RSA: $serial1Rsa -> $serial2Rsa"
+
+              # A key or SAN mismatch would also reissue; require the age
+              # reason once per slot (the notice does not name the key type).
+              $passLog = Get-Content "$root/logs/error.log" -Raw
+              $aged = [regex]::Matches($passLog,
+                [regex]::Escape("`"$hostIp`" within renew window")).Count
+              if ($aged -lt 2) {
+                throw "pass 2: only $aged of 2 certificates were renewed for their age"
+              }
 
               # The renewed EC pair must be internally consistent: a torn commit
               # that published a new chain beside the old key would show up

@@ -159,7 +159,14 @@ def run():
         root = Path(directory)
         (root / "logs").mkdir()
         (root / "store").mkdir(mode=0o700)
-        wanted = certificate(root, HOST)
+        # 12d lifetime with 2d left: not due under renew_before 60s, due under
+        # 3d (the window is at most a third of the lifetime, here 4d).
+        wanted = certificate(
+            root,
+            HOST,
+            starts_at=datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(days=10),
+        )
         certificate(root, "expired.example.com", expired=True)
         certificate(root, "wrong.example.com", identity="other.example.com")
         certificate(root, "never.example.com", marker=False)

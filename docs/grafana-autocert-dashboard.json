@@ -73,13 +73,13 @@
       "id": 2,
       "type": "stat",
       "title": "Past the renewal point",
-      "description": "Valid certificates whose notAfter is closer than autocert_renew_before. Renewal should already have replaced these.",
+      "description": "Valid certificates inside the renewal window: less time left than both autocert_renew_before and a third of the lifetime (the most time left seen in 90 days). Renewal should already have replaced these. After a slot moves to a much shorter lifetime, it can be counted early until the old samples leave the 90 days.",
       "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
         {
           "refId": "A",
-          "expr": "count((autocert_certificate_expiry_timestamp_seconds{instance=~\"$instance\"} - time()) < on(instance, job) group_left autocert_renew_before_seconds) or (0 * count(autocert_renew_before_seconds{instance=~\"$instance\"}))",
+          "expr": "count(((autocert_certificate_expiry_timestamp_seconds{instance=~\"$instance\"} - time()) < on(instance, job) group_left autocert_renew_before_seconds) and ((autocert_certificate_expiry_timestamp_seconds{instance=~\"$instance\"} - time()) < max_over_time((autocert_certificate_expiry_timestamp_seconds{instance=~\"$instance\"} - time())[90d:1h]) / 3)) or (0 * count(autocert_renew_before_seconds{instance=~\"$instance\"}))",
           "instant": true
         }
       ],

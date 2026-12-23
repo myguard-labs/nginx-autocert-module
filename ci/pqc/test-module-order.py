@@ -798,7 +798,16 @@ class CA(HTTPServer):
             # (see check_ari_classical) only THIRD ever falls due. A THIRD
             # reissue gets a long lifetime so it is fresh again.
             reissued = sum(1 for ordered, _ in self.classic_orders if ordered == name)
-            validity = ["-days", 5 if reissued > 1 else 3 if name == OTHER else 2]
+            days = 5 if reissued > 1 else 3 if name == OTHER else 2
+            # Backdated: the renewal window is at most a third of the lifetime,
+            # which must not cut the renew_before this scenario sets.
+            now = int(time.time())
+            validity = [
+                "-not_before",
+                pq_hot_stamp(now - 10 * 86400),
+                "-not_after",
+                pq_hot_stamp(now + days * 86400),
+            ]
         extensions = ["-copy_extensions", "copy"]
         if scenario in ARI_CASES:
             # RFC 9773 CertID needs the AKI keyIdentifier: request it, or

@@ -148,14 +148,22 @@ static ngx_uint_t ngx_autocert_runtime_poll_order;
 static ngx_autocert_order_t poll_order;
 static unsigned poll_launches, poll_rearms, sweep_pumps, sweep_starts;
 static unsigned poll_mode;
+static time_t ngx_autocert_sched_window, poll_window;
+static unsigned sweep_rearms;
+static ngx_msec_t sweep_delay;
+volatile ngx_msec_t ngx_current_msec = 1000;
 
 static void ngx_autocert_sched_order_done(ngx_cycle_t *cycle);
 
 static void
 test_add_timer(ngx_event_t *ev, ngx_msec_t delay)
 {
-    (void) ev;
-    (void) delay;
+    if (ev == &ngx_autocert_sched_timer) {
+        sweep_rearms++;
+        sweep_delay = delay;
+        ev->timer.key = ngx_current_msec + delay;
+        return;
+    }
     poll_rearms++;
 }
 
@@ -180,6 +188,10 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     (void) acf;
     CHECK(maintenance == 0, "poll launches runtime work without maintenance");
     poll_launches++;
+    if (poll_window != 0) {
+        /* A certificate read, as runtime reuse does. */
+        ngx_autocert_sched_window = poll_window;
+    }
     if (poll_mode != 0) {
         ngx_autocert_order = &poll_order;
     }
@@ -272,6 +284,51 @@ test_poll_completion(ngx_cycle_t *cycle)
     CHECK(sweep_pumps == 1 && sweep_starts == 1,
           "ordinary completion still resumes the regular pump");
     printf("TEST runtime-poll-completion: %s\n", failures == before ? "PASS" : "FAIL");
+}
+
+static void
+test_poll_tighten(ngx_cycle_t *cycle)
+{
+    ngx_event_t event = {0};
+    unsigned before = failures;
+    ngx_msec_t ceiling = 12 * 60 * 60 * 1000;
+
+    event.data = cycle;
+    ngx_autocert_sched_timer.timer_set = 1;
+    ngx_autocert_sched_timer.timer.key = ngx_current_msec + ceiling;
+    ngx_autocert_order = NULL;
+    ngx_autocert_runtime_poll_order = 0;
+
+    poll_mode = 0;
+    poll_window = 0;
+    ngx_autocert_runtime_poll(&event);
+    CHECK(sweep_rearms == 0, "poll without a certificate read keeps the sweep");
+
+    poll_window = 7 * 24 * 60 * 60;
+    ngx_autocert_runtime_poll(&event);
+    CHECK(sweep_rearms == 0, "a long window keeps the sweep");
+
+    poll_window = 60 * 60;
+    ngx_autocert_runtime_poll(&event);
+    CHECK(sweep_rearms == 1 && sweep_delay == 30 * 60 * 1000,
+          "reuse without an order brings the sweep to half the window");
+    ngx_autocert_runtime_poll(&event);
+    CHECK(sweep_rearms == 1, "a later poll does not postpone the sweep");
+
+    poll_mode = 2;
+    poll_window = 10;
+    ngx_autocert_runtime_poll(&event);
+    CHECK(sweep_rearms == 2 && sweep_delay == NGX_AUTOCERT_SCHED_FLOOR,
+          "reuse before an async order tightens, down to the floor");
+
+    ngx_autocert_order = NULL;
+    ngx_autocert_runtime_poll_order = 0;
+    ngx_autocert_sched_timer.timer_set = 0;
+    ngx_autocert_sched_window = 0;
+    poll_mode = 0;
+    poll_window = 0;
+    printf("TEST runtime-poll-tighten: %s\n",
+           failures == before ? "PASS" : "FAIL");
 }
 
 static int
@@ -883,6 +940,7 @@ main(int argc, char **argv)
     ngx_cycle_t cycle = {0};
     cycle.log = &log;
     test_poll_completion(&cycle);
+    test_poll_tighten(&cycle);
     test_retry_after_holds(&cycle);
     char path[1024];
     int len;
@@ -918,6 +976,6 @@ main(int argc, char **argv)
     len = snprintf(path, sizeof(path), "%s/cleanup", argv[1]);
     assert(len >= 0 && len < (int) sizeof(path));
     test_cleanup(path, &cycle);
-    printf("runtime-store: 41 cases, %u failures\n", failures);
+    printf("runtime-store: 42 cases, %u failures\n", failures);
     return failures ? 1 : 0;
 }

@@ -357,8 +357,8 @@ ngx_autocert_metrics_render(ngx_autocert_metrics_out_t *out,
                                 NULL, 0, (int64_t) s->omitted);
 
     ngx_autocert_metrics_family(out, "autocert_renew_before_seconds", "gauge",
-        "Configured autocert_renew_before: renewal starts this long before "
-        "notAfter.");
+        "Configured autocert_renew_before: renewal starts at most this long "
+        "before notAfter, or a third of the certificate lifetime if less.");
     ngx_autocert_metrics_sample(out, "autocert_renew_before_seconds",
                                 NULL, 0, (int64_t) s->renew_before);
 

@@ -145,10 +145,9 @@ expect_reject "autocert_key_type over cap" \
     "    autocert_key_type p256 p384 rsa2048 rsa3072 rsa4096;" \
     "at most 4 key types"
 
-# renew_before is subtracted from a cert's notAfter to pick the renew instant; a
-# value at/above the cert lifetime makes "now >= notAfter - renew_before" always
-# true, so every sweep reissues -> CA hammering / ACME rate-limit self-DoS. Clamp
-# to <= 89d at config time (LE certs live 90d) rather than fail mysteriously.
+# The renewal window is min(renew_before, lifetime / 3), so a large value cannot
+# make every sweep reissue. The <= 89d config limit (LE certs live 90d) still
+# rejects nonsense values up front.
 expect_reject "autocert_renew_before over 89d" \
     "    autocert_renew_before 90d;" \
     "autocert_renew_before must be > 0 and <= 89d"

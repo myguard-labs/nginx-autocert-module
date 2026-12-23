@@ -197,6 +197,8 @@ static void ngx_autocert_account_done(ngx_autocert_account_t *acct,
     ngx_int_t rc);
 static void ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx);
 static void ngx_autocert_start_order(ngx_cycle_t *cycle);
+static void ngx_autocert_order_issued(ngx_autocert_order_t *order,
+    ngx_int_t rc);
 static void ngx_autocert_order_complete(ngx_autocert_order_t *order,
     ngx_int_t rc);
 static void ngx_autocert_runtime_marker_remove(ngx_cycle_t *cycle,
@@ -917,7 +919,7 @@ ngx_autocert_account_done(ngx_autocert_account_t *acct, ngx_int_t rc)
  * Instead of ordering a single name once, the driver runs a periodic timer
  * (ngx_autocert_sched_timer). On each tick it walks the collected name set in
  * order; for each name it decides whether the stored certificate needs work
- * (no cert on disk yet, or inside its renew_before window) and, if so, launches
+ * (no cert on disk yet, or inside its renewal window) and, if so, launches
  * exactly one ACME order. Orders are serialised through the single global
  * ngx_autocert_order: the order's terminal callback
  * (ngx_autocert_order_complete) pumps the scan forward to the next due name.
@@ -985,6 +987,9 @@ static ngx_uint_t ngx_autocert_sched_kt;     /* next keytype for that name */
  * nothing constrains it. It only ever falls between full scans, so a stale
  * value costs one extra rescan, never a missed renewal. */
 static time_t               ngx_autocert_sched_classic_at;
+/* Smallest renewal window of any classical certificate read since the sweep
+ * started, 0: none. The sweep interval is at most half of it. */
+static time_t               ngx_autocert_sched_window;
 static ngx_uint_t ngx_autocert_sched_cur_ca; /* CA index in flight */
 static ngx_uint_t ngx_autocert_sched_cur;    /* backoff slot in flight */
 /*
@@ -1048,6 +1053,9 @@ static void ngx_autocert_sched_classic_note(time_t at);
 static ngx_uint_t ngx_autocert_pqc_due(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_str_t *name,
     ngx_autocert_pqc_attempt_t *attempt);
+static ngx_msec_t ngx_autocert_sweep_interval(ngx_msec_t ceiling,
+    time_t window);
+static void ngx_autocert_sched_tighten(void);
 static ngx_int_t ngx_autocert_name_due(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_str_t *name, ngx_uint_t key_type,
     time_t *next_at);
@@ -1166,6 +1174,7 @@ ngx_autocert_sched_handler(ngx_event_t *ev)
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_kt = 0;
     ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
+    ngx_autocert_sched_window = 0;
     if (ngx_autocert_pqc_paused == NULL) {
         ngx_autocert_pqc_ca = 0;
         ngx_autocert_pqc_index = 0;
@@ -1199,9 +1208,35 @@ ngx_autocert_runtime_poll(ngx_event_t *ev)
         if (ngx_autocert_order == NULL) {
             ngx_autocert_runtime_poll_order = 0;
         }
+        /* A reused certificate needs no order but may have a short window. */
+        ngx_autocert_sched_tighten();
     }
 
     ngx_add_timer(ev, NGX_AUTOCERT_RUNTIME_POLL);
+}
+
+
+/* Runtime polls and their orders leave the pending sweep timer in place: bring
+ * it forward if a certificate read since the sweep needs it sooner. */
+static void
+ngx_autocert_sched_tighten(void)
+{
+    ngx_msec_t  interval;
+
+    if (!ngx_autocert_sched_timer.timer_set) {
+        return;
+    }
+
+    interval = ngx_autocert_sweep_interval(NGX_AUTOCERT_SCHED_INTERVAL,
+                                           ngx_autocert_sched_window);
+    interval = ngx_max(interval, NGX_AUTOCERT_SCHED_FLOOR);
+
+    if ((ngx_msec_int_t) (ngx_autocert_sched_timer.timer.key
+                          - ngx_current_msec)
+        > (ngx_msec_int_t) interval)
+    {
+        ngx_add_timer(&ngx_autocert_sched_timer, interval);
+    }
 }
 
 
@@ -1302,6 +1337,50 @@ ngx_autocert_sched_classic_note(time_t at)
     if (at < ngx_autocert_sched_classic_at) {
         ngx_autocert_sched_classic_at = at;
     }
+}
+
+
+/*
+ * How long before notAfter one certificate is renewed: renew_before, but no
+ * more than a third of its own lifetime, so a short-lived certificate is not
+ * due from the moment it is issued. Unusable dates keep renew_before.
+ */
+static time_t
+ngx_autocert_renew_window(time_t renew_before, time_t not_before,
+    time_t not_after)
+{
+    time_t  third;
+
+    if (not_before <= 0 || not_after <= not_before) {
+        return renew_before;
+    }
+
+    third = (not_after - not_before) / 3;
+
+    if (third == 0 || third > renew_before) {
+        return renew_before;
+    }
+
+    return third;
+}
+
+
+/* The sweep interval for a renewal window: half of it, at most `ceiling`.
+ * The caller applies the floor. */
+static ngx_msec_t
+ngx_autocert_sweep_interval(ngx_msec_t ceiling, time_t window)
+{
+    uint64_t  half;
+
+    if (window <= 0) {
+        return ceiling;
+    }
+
+    /* Compute in 64-bit and compare before narrowing: a large window would
+     * overflow a 32-bit ngx_msec_t. */
+    half = (uint64_t) window * 1000 / 2;
+
+    return half < (uint64_t) ceiling ? (ngx_msec_t) half : ceiling;
 }
 
 
@@ -1469,10 +1548,10 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
 rearm:
 
     /*
-     * Sweep again no later than half the renew_before window, capped at the
-     * 12h ceiling and floored so a tiny window can't busy-loop. A fixed 12h
-     * would miss renew_before values shorter than 12h and let a cert expire
-     * between sweeps.
+     * Sweep again no later than half the smallest renewal window, capped at
+     * the 12h ceiling and floored so a tiny window can't busy-loop. A fixed
+     * 12h would miss windows shorter than 12h and let a cert expire between
+     * sweeps.
      */
     {
         ngx_msec_t  interval = NGX_AUTOCERT_SCHED_INTERVAL;
@@ -1481,14 +1560,14 @@ rearm:
         ngx_uint_t  c, i;
 
         if (acf.configured && acf.renew_before > 0) {
-            /* Compute in 64-bit: renew_before is time_t seconds; a large
-             * operator value would overflow a 32-bit ngx_msec_t if narrowed
-             * before the *1000, yielding a bogusly small (too-frequent)
-             * interval. Clamp to the ceiling before narrowing. */
-            uint64_t  half = (uint64_t) acf.renew_before * 1000 / 2;
-            if (half < (uint64_t) interval) {
-                interval = (ngx_msec_t) half;
+            time_t  window = acf.renew_before;
+
+            if (ngx_autocert_sched_window > 0
+                && ngx_autocert_sched_window < window)
+            {
+                window = ngx_autocert_sched_window;
             }
+            interval = ngx_autocert_sweep_interval(interval, window);
         }
 
         /* Idle-TTL GC runs on this tick too: bound the interval to the TTL so
@@ -1683,7 +1762,7 @@ ngx_autocert_cert_read_due(ngx_int_t rc)
 
 /*
  * Decide whether `name` needs an order now: true if no fullchain.pem is stored
- * yet, if it is invalid, or if it is inside the renew_before window. Transient
+ * yet, if it is invalid, or if it is inside its renewal window. Transient
  * read failures back off until a later sweep instead of launching a CA order.
  * If requested, availability is reported separately after pair/name/family
  * validation: a valid leaf remains available even when renewal is due.
@@ -1702,7 +1781,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     u_char      key_path[NGX_MAX_PATH];
     u_char     *p;
     size_t      base, key_base;
-    time_t      not_after, now;
+    time_t      not_after, now, window;
     ngx_int_t   rc;
     ngx_uint_t  certbot;
     ngx_str_t   seg;
@@ -1911,7 +1990,12 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     if (available != NULL && info.started && now < not_after) {
         *available = 1;
     }
-    if (now >= not_after - acf->renew_before) {
+    window = ngx_autocert_renew_window(acf->renew_before, info.not_before,
+                                       not_after);
+    if (ngx_autocert_sched_window == 0 || window < ngx_autocert_sched_window) {
+        ngx_autocert_sched_window = window;
+    }
+    if (now >= not_after - window) {
         ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
                       "autocert: \"%V\" within renew window (notAfter=%T)",
                       name, not_after);
@@ -1922,7 +2006,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                    "autocert: cert for \"%V\" fresh until %T",
                    name, not_after);
     if (next_at != NULL) {
-        *next_at = not_after - acf->renew_before;
+        *next_at = not_after - window;
     }
     return 0;                           /* still fresh */
 }
@@ -2221,7 +2305,7 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         ngx_str_null(&order->pqc_mtc_subtrees);
     }
     order->handler = pqc ? ngx_autocert_pqc_complete
-                         : ngx_autocert_order_complete;
+                         : ngx_autocert_order_issued;
     order->data = cycle;
     /* A3.4: only runtime orders count against the global new-order cap; the
      * hook fires once, when the real newOrder POST is accepted (not here at
@@ -3123,7 +3207,7 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
      * A3.5 renewal scan: a runtime cert already ISSUED must be re-ordered
      * before it expires. The drain loop above only ever sees REQUESTED nodes,
      * so an ISSUED node would sit forever. Walk the ISSUED nodes (read-only),
-     * and for any whose on-disk cert is inside its renew_before window, flip it
+     * and for any whose on-disk cert is inside its renewal window, flip it
      * back to REQUESTED so the NEXT pump's drain re-orders it — through the
      * same A3.4 global rate cap and per-name backoff as a fresh request. We do
      * not launch the order here: routing renewals back through REQUESTED keeps
@@ -3301,6 +3385,24 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
     }
 
     ngx_autocert_sched_order_done(cycle);
+}
+
+
+/* A classical order ended. The sweep cursor is already past its name, so
+ * read a new certificate now: its window bounds the next sweep. */
+static void
+ngx_autocert_order_issued(ngx_autocert_order_t *order, ngx_int_t rc)
+{
+    ngx_cycle_t          *cycle = order->data;
+    ngx_autocert_conf_t   acf;
+
+    if (rc == NGX_OK && ngx_autocert_get_conf(cycle, &acf) == NGX_OK) {
+        (void) ngx_autocert_name_due(cycle, &acf, &order->domain,
+                                     order->key_type, NULL);
+        ngx_autocert_sched_tighten();
+    }
+
+    ngx_autocert_order_complete(order, rc);
 }
 
 
@@ -4844,6 +4946,7 @@ ngx_autocert_driver_reload(ngx_cycle_t *cycle)
     ngx_autocert_sched_ca = 0;
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_classic_at = 0;
+    ngx_autocert_sched_window = 0;
     ngx_autocert_sched_cur_ca = 0;
     ngx_autocert_sched_cur = 0;
     ngx_autocert_runtime_poll_order = 0;

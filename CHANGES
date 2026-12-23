@@ -1,5 +1,12 @@
 Changes unreleased
 
+    *) Bugfix: a certificate whose lifetime was at or below
+       autocert_renew_before (for example a 6-day certificate with the
+       default 7d) was renewed again as soon as it was issued. The renewal
+       window is now at most one third of the certificate's own lifetime.
+       The renewal sweep runs often enough to meet it, but never more often
+       than every 60s, so lifetimes under about 6 minutes are not covered.
+
     *) Bugfix: a file the module does not know in a certificate directory,
        such as a README, blocked the second renewal after it was added and
        every later one until the certificate expired. Unknown files,
@@ -40,8 +47,9 @@ Changes unreleased
        "listen ... ssl" server without ssl_certificate: "nginx -t" failed
        with 'no "ssl_certificate" is defined', or, behind a default server
        with a certificate, the server never got its own. Such a server now
-       works as with a server-level "autocert on". "autocert off" and
-       configured certificates still take precedence.
+       works as with a server-level "autocert on". "autocert off" still
+       takes precedence, and a configured certificate is still used until
+       a managed one is available.
 
     *) Change: the catch-all server names "_" and "" no longer stop an
        http-level "autocert on". Such a server, which previously failed

@@ -1954,6 +1954,15 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, const char *path, time_t *out,
                     (pk != NULL) ? EVP_PKEY_base_id(pk) : EVP_PKEY_NONE;
                 info->started =
                     X509_cmp_current_time(X509_get0_notBefore(leaf)) < 0;
+
+                info->not_before = 0;
+                ngx_memzero(&tm, sizeof(struct tm));
+                if (ASN1_TIME_to_tm(X509_get0_notBefore(leaf), &tm) == 1) {
+                    t = ngx_autocert_timegm(&tm);
+                    if (t != (time_t) -1) {
+                        info->not_before = t;
+                    }
+                }
             }
         }
     }

@@ -570,6 +570,8 @@ test_cert_not_after(void)
     CHECK(info.key_id == EVP_PKEY_EC,
           "cert_not_after reports the leaf key family (EC)");
     CHECK(info.started, "cert_not_after reports that the fixture is past notBefore");
+    CHECK(info.not_before == (time_t) 1704067200,
+          "cert_not_after reports the leaf notBefore");
 
     /* Leaf info is optional: a NULL pointer must be accepted. */
     out = 0;
