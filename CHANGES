@@ -35,7 +35,9 @@ Changes unreleased
        dashboard use it, so they no longer need 90 days of Prometheus history.
 
     *) Bugfix: a certificate that fell due while a long renewal sweep was
-       running was not rechecked until the next regular sweep.
+       running was not rechecked until the next regular sweep. It is now
+       normally renewed before the sweep starts its next order; certificates
+       that keep falling due take turns with the other names.
 
     *) Feature: autocert_metrics now exports order results per configured
        name: autocert_orders_total (success, failure),
