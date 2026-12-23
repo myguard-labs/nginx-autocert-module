@@ -16,6 +16,20 @@ Changes unreleased
        ignored, so a window inside one second was discarded and one ending
        a fraction after the certificate expires was accepted.
 
+    *) Bugfix: a failed order counted as activity for autocert_runtime_ttl,
+       so a runtime name that no module asked for any more and that kept
+       failing was never removed and held one of the 64 places. Only a
+       request for the name or a certificate in place counts now.
+
+    *) Bugfix: a reload that added or removed autocert and then failed
+       switched runtime names on or off in the workers that kept running.
+       A module that uses runtime names must be rebuilt with the new
+       ngx_autocert_requests.c and .h for the full fix.
+
+    *) Bugfix: a runtime request for a configured name was reported as
+       issued when its stored certificate could not be read, and as not
+       issued while a valid certificate was due for renewal.
+
     *) Feature: autocert_ca accepts the names letsencrypt, google and
        magnolia besides a URL. autocert_staging accepts google, and
        "autocert_staging on" selects the staging directory of the named CA.

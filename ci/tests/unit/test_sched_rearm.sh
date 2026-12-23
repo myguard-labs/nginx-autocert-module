@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build and run the production sweep handler and rearm logic in isolation.
+# Build and run the production sweep handler, rearm logic and runtime pump in
+# isolation.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,12 +17,17 @@ DRIVER="$ROOT/src/ngx_autocert_driver.c"
 sed -n '/^#define NGX_AUTOCERT_SCHED_INTERVAL[[:space:]]/,+1p' "$DRIVER" >"$BUILD/sched_rearm.inc"
 sed -n '/^#define NGX_AUTOCERT_SCHED_FLOOR[[:space:]].*60 \* 1000/p;
 	/^#define NGX_AUTOCERT_PQC_UNKNOWN_RETRY[[:space:]]/p' "$DRIVER" >>"$BUILD/sched_rearm.inc"
+sed -n 's/^\(#define NGX_AUTOCERT_KICK_RETRY[A-Z_]*[[:space:]]*[0-9(][0-9 *)]*\).*/\1/p' \
+	"$DRIVER" >>"$BUILD/sched_rearm.inc"
 for fn in sched_classic_note sched_rescan sched_past_mark sched_recheck sweep_interval sched_tighten \
-	sched_handler sched_pump order_issued; do
+	sched_ca_live sched_handler sched_pump order_issued bootstrap_delay account_done; do
 	name="ngx_autocert_$fn"
 	start=$(slice_find_start "$DRIVER" "$name")
 	slice_function "$DRIVER" "$start" "$name" >>"$BUILD/sched_rearm.inc"
 done
+name=ngx_autocert_sched_pump_runtime
+start=$(slice_find_start "$DRIVER" "$name")
+slice_function "$DRIVER" "$start" "$name" >"$BUILD/runtime_pump.inc"
 
 INC=(-I"$ROOT/src" -I"$BUILD")
 for path in src/core src/event src/event/modules src/os/unix src/http \
@@ -32,7 +38,9 @@ SAN_FLAGS=()
 if [[ -n ${SANITIZE:-} ]]; then
 	SAN_FLAGS=("-fsanitize=address,undefined" -fno-sanitize-recover=all)
 fi
-# shellcheck disable=SC2086
-"${CC:-gcc}" -O2 ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -Wall -Wextra -Werror \
-	"${INC[@]}" "$DIR/test_sched_rearm.c" -o "$BUILD/test_sched_rearm"
-"$BUILD/test_sched_rearm"
+for t in sched_rearm runtime_pump; do
+	# shellcheck disable=SC2086
+	"${CC:-gcc}" -O2 ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -Wall -Wextra -Werror \
+		"${INC[@]}" "$DIR/test_$t.c" -lcrypto -o "$BUILD/test_$t"
+	"$BUILD/test_$t"
+done

@@ -196,19 +196,24 @@ ngx_autocert_requests_insert_value(ngx_rbtree_node_t *temp,
 }
 
 /*
- * Shared init body. The OWNER uses the exact current version; a consumer-only
- * cycle uses the inactive-current stamp. That preserves layout identity while
- * making every helper inert when no autocert driver exists. Owner/consumer is
- * decided by WHICH init callback runs (the two thin wrappers below), never by
- * the `data` argument.
+ * Shared init body. Owner/consumer is decided by WHICH init callback runs (the
+ * two thin wrappers below), never by the `data` argument.
+ *
+ * ACTIVITY IS PER CYCLE. This runs before later steps of the same reload that
+ * can still fail, and the old workers keep using the arena either way, so
+ * nothing here may switch them on or off. Each cycle has its own
+ * ngx_shm_zone_t, shared by all modules of the cycle and inherited by its
+ * workers: a consumer-only cycle points shm_zone->data at the zone itself,
+ * which makes every helper inert for that cycle alone. The stamp in the arena
+ * may only be raised to active; a consumer never lowers it.
  *
  * RELOAD HANDOFF. nginx's zone-reuse path (ngx_cycle.c) copies the old
  * mapping's shm.addr onto the new zone and calls init(new_zone, old_zone->data)
  * WITHOUT setting shm.exists — that flag only covers the platform/named-shm
  * case. So `shpool->data` is the reliable reuse signal, and shm.exists alone is
  * not: relying on it re-allocated a fresh header on every reload and orphaned
- * the whole request tree. Adopt that header, but change only the activity bit
- * of a layout proven to be current. Never relabel an unknown layout: retiring
+ * the whole request tree. Adopt that header, but raise only the stamp of a
+ * layout proven to be current. Never relabel an unknown layout: retiring
  * workers can still access the same mapping during a graceful reload, so
  * in-place migration or reset is unsafe.
  */
@@ -220,6 +225,10 @@ ngx_autocert_requests_init_body(ngx_shm_zone_t *shm_zone, ngx_uint_t owner)
     ngx_uint_t api_version, inherited, legacy_empty, log_level;
 
     shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
+
+    if (!owner) {
+        shm_zone->data = shm_zone;
+    }
 
     /* Reuse across reload: adopt the existing header, never re-allocate. The
      * header lives at shpool->data, i.e. INSIDE the arena that the reuse path
@@ -246,7 +255,12 @@ ngx_autocert_requests_init_body(ngx_shm_zone_t *shm_zone, ngx_uint_t owner)
             || inherited == NGX_AUTOCERT_API_INACTIVE_VERSION
             || legacy_empty)
         {
-            sh->api_version = api_version;
+            if (owner || legacy_empty) {
+                sh->api_version = api_version;
+            }
+            if (owner) {
+                shm_zone->data = sh;
+            }
 
             ngx_log_debug2(NGX_LOG_DEBUG_CORE, shm_zone->shm.log, 0,
                            "autocert: requests zone inherited "
@@ -267,10 +281,10 @@ ngx_autocert_requests_init_body(ngx_shm_zone_t *shm_zone, ngx_uint_t owner)
                       : "runtime certificate requests remain disabled" );
         }
 
-        /* A consumer remains safely inert because its helpers require the exact
-         * current active stamp. An owner must abort this reload: stamping
-         * current here would make it parse foreign nodes while old workers
-         * share them. */
+        /* A consumer remains safely inert: its zone is marked above and its
+         * helpers require the exact current stamp. An owner must abort this
+         * reload: stamping current here would make it parse foreign nodes
+         * while old workers share them. */
         return owner ? NGX_ERROR : NGX_OK;
     }
 
@@ -280,6 +294,9 @@ ngx_autocert_requests_init_body(ngx_shm_zone_t *shm_zone, ngx_uint_t owner)
     }
 
     shpool->data = sh;
+    if (owner) {
+        shm_zone->data = sh;
+    }
 
     sh->api_version = owner ? NGX_AUTOCERT_API_VERSION
                             : NGX_AUTOCERT_API_INACTIVE_VERSION;
@@ -314,6 +331,25 @@ ngx_autocert_requests_init_zone_consumer(ngx_shm_zone_t *shm_zone, void *data)
 {
     (void) data;
     return ngx_autocert_requests_init_body(shm_zone, 0);
+}
+
+
+ngx_uint_t
+ngx_autocert_requests_active(ngx_shm_zone_t *shm_zone)
+{
+    ngx_autocert_requests_sh_t  *sh;
+
+    if (shm_zone == NULL || shm_zone->shm.addr == NULL) {
+        return 0;
+    }
+
+    sh = ((ngx_slab_pool_t *) shm_zone->shm.addr)->data;
+
+    /* A NULL zone->data comes from an autocert built with an older copy of
+     * this file: only the stamp counts then. */
+    return sh != NULL
+           && sh->api_version == NGX_AUTOCERT_API_VERSION
+           && shm_zone->data != shm_zone;
 }
 
 
@@ -382,9 +418,10 @@ ngx_autocert_requests_ensure(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
     sh = shpool->data;
 
     /* Fail safe: never mutate a zone whose header is absent (init not yet run)
-     * or a foreign/older layout. A mismatched api_version means the on-shm
-     * struct is not the one we compile against, so we must not parse it. */
-    if (sh == NULL || sh->api_version != NGX_AUTOCERT_API_VERSION) {
+     * or a foreign/older layout, nor one without a driver in this cycle. A
+     * mismatched api_version means the on-shm struct is not the one we compile
+     * against, so we must not parse it. */
+    if (!ngx_autocert_requests_active(shm_zone)) {
         return NGX_AUTOCERT_REQ_UNKNOWN;
     }
 
@@ -473,7 +510,7 @@ ngx_autocert_requests_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
     shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
     sh = shpool->data;
 
-    if (sh == NULL || sh->api_version != NGX_AUTOCERT_API_VERSION) {
+    if (!ngx_autocert_requests_active(shm_zone)) {
         return NGX_AUTOCERT_REQ_UNKNOWN;
     }
 
@@ -512,7 +549,7 @@ ngx_autocert_requests_available(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
     shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
     sh = shpool->data;
 
-    if (sh == NULL || sh->api_version != NGX_AUTOCERT_API_VERSION) {
+    if (!ngx_autocert_requests_active(shm_zone)) {
         return 0;
     }
 
@@ -585,7 +622,7 @@ ngx_autocert_requests_drain_claims(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
     shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
     sh = shpool->data;
 
-    if (sh == NULL || sh->api_version != NGX_AUTOCERT_API_VERSION) {
+    if (!ngx_autocert_requests_active(shm_zone)) {
         return -1;
     }
 
@@ -710,7 +747,7 @@ ngx_autocert_requests_list_issued(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
     shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
     sh = shpool->data;
 
-    if (sh == NULL || sh->api_version != NGX_AUTOCERT_API_VERSION) {
+    if (!ngx_autocert_requests_active(shm_zone)) {
         return -1;
     }
 
@@ -796,7 +833,7 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *shm_zone, time_t ttl,
     shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
     sh = shpool->data;
 
-    if (sh == NULL || sh->api_version != NGX_AUTOCERT_API_VERSION) {
+    if (!ngx_autocert_requests_active(shm_zone)) {
         return -1;
     }
 
@@ -826,18 +863,17 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *shm_zone, time_t ttl,
     {
         rn = (ngx_autocert_request_t *) node;
 
-        /* PENDING = an order is in flight; its completion set_state() will
-         * re-stamp last_seen, so evicting a live one would orphan that
-         * completion. Protect it for the TTL, not forever: a completion can be
-         * lost for good, and then nothing ever clears the node.
+        /* PENDING = an order was claimed. The driver collects only with an
+         * empty order slot and before it claims, so its own live order is not
+         * seen here. Another owner's claim is protected for the TTL, not
+         * forever: a completion can be lost for good, and then nothing ever
+         * clears the node.
          *
-         * The way that happens in practice is a graceful disable. set_state()
-         * rejects every write while the zone carries the INACTIVE stamp, so an
-         * order that fails during a consumer-only cycle cannot record FAILED or
-         * REQUESTED. Re-enabling autocert leaves the node PENDING with no disk
-         * marker for startup seeding to repair, and an unconditional skip here
-         * meant that hostname could never be requested again short of a full
-         * restart (a reload reuses the zone).
+         * The way that happens in practice is a worker that exits during its
+         * order: it records neither FAILED nor REQUESTED. The node stays
+         * PENDING with no disk marker for startup seeding to repair, and an
+         * unconditional skip here meant that hostname could never be requested
+         * again short of a full restart (a reload reuses the zone).
          *
          * A real order is minutes; a node PENDING for a whole idle TTL has lost
          * its completion, so age it out like any other. The cost of being wrong
@@ -920,8 +956,7 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *shm_zone, time_t ttl,
 
 static ngx_int_t
 ngx_autocert_requests_transition(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
-    ngx_uint_t state, time_t next_eligible, ngx_uint_t reset_backoff,
-    ngx_uint_t refresh_seen)
+    ngx_uint_t state, time_t next_eligible, ngx_uint_t reset_backoff)
 {
     ngx_slab_pool_t             *shpool;
     ngx_autocert_requests_sh_t  *sh;
@@ -950,7 +985,7 @@ ngx_autocert_requests_transition(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
     sh = shpool->data;
 
-    if (sh == NULL || sh->api_version != NGX_AUTOCERT_API_VERSION) {
+    if (!ngx_autocert_requests_active(shm_zone)) {
         return NGX_ERROR;
     }
 
@@ -965,20 +1000,19 @@ ngx_autocert_requests_transition(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     }
 
     rn->state = state;
+    rn->last_attempt = ngx_time();
+
+    /* Only a certificate in place counts as activity. A failed, held or
+     * re-queued attempt does not show that a consumer still wants the host,
+     * so leave its idle age untouched. */
     if (state == NGX_AUTOCERT_REQ_ISSUED) {
+        rn->last_seen = rn->last_attempt;
         rn->available = 1;
         if (reset_backoff) {
             rn->fail_count = 0;
         }
     } else if (state == NGX_AUTOCERT_REQ_DENIED) {
         rn->available = 0;
-    }
-    rn->last_attempt = ngx_time();
-
-    /* A failed store reuse only schedules a retry. It does not show that a
-     * consumer still wants the host, so leave its idle age untouched. */
-    if (refresh_seen) {
-        rn->last_seen = rn->last_attempt;
     }
 
     if (state == NGX_AUTOCERT_REQ_FAILED) {
@@ -1014,7 +1048,7 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     ngx_uint_t state, time_t next_eligible)
 {
     return ngx_autocert_requests_transition(shm_zone, host, state,
-                                             next_eligible, 0, 1);
+                                             next_eligible, 0);
 }
 
 
@@ -1023,7 +1057,7 @@ ngx_autocert_requests_defer_reuse(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     time_t next_eligible)
 {
     return ngx_autocert_requests_transition(shm_zone, host,
-                NGX_AUTOCERT_REQ_REQUESTED, next_eligible, 0, 0);
+                NGX_AUTOCERT_REQ_REQUESTED, next_eligible, 0);
 }
 
 
@@ -1032,5 +1066,5 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *shm_zone,
     ngx_str_t *host, time_t next_eligible)
 {
     return ngx_autocert_requests_transition(shm_zone, host,
-                NGX_AUTOCERT_REQ_ISSUED, next_eligible, 1, 1);
+                NGX_AUTOCERT_REQ_ISSUED, next_eligible, 1);
 }
