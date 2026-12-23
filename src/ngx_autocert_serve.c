@@ -445,6 +445,7 @@ ngx_autocert_pq_cert_sigalgs(const u_char *p, size_t len)
 static int
 ngx_http_autocert_record_client_hello(SSL *ssl_conn, int *ad, void *arg)
 {
+    static u_char         acme_tls_offered; /* its address is the set flag */
     const unsigned char  *p;
     size_t                len, i, n;
     void                 *flag = NULL;
@@ -491,7 +492,7 @@ ngx_http_autocert_record_client_hello(SSL *ssl_conn, int *ad, void *arg)
             if (n == NGX_AUTOCERT_ACME_TLS_ALPN_LEN
                 && ngx_memcmp(&p[i + 1], NGX_AUTOCERT_ACME_TLS_ALPN, n) == 0)
             {
-                flag = (void *) 1;
+                flag = &acme_tls_offered;
             }
         }
     }
@@ -2658,6 +2659,11 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
                   "autocert: loaded certificate for \"%V\"", host);
 
 done:
+
+    /* A rejected pair leaves its reason queued. The certificate callback still
+     * succeeds, and SSL_get_error() would then fail the handshake. No caller
+     * reads the queue. */
+    ERR_clear_error();
 
     if (bio != NULL) {
         BIO_free(bio);

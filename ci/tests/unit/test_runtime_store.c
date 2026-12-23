@@ -29,12 +29,17 @@ static ngx_uint_t last_state;
 static const char *fail_leaf;
 static unsigned write_faults, swap_faults;
 static int decline_swap;
+static int fail_move, fail_readdir;
+static unsigned kept_logs, stuck_logs, read_logs;
+static int fail_unlink, last_log_err;
 
 static void
 test_log(int err, const char *fmt, ...)
 {
-    (void) err;
-    (void) fmt;
+    last_log_err = err;
+    kept_logs += strstr(fmt, "kept with its remaining files") != NULL;
+    stuck_logs += strstr(fmt, "cannot be moved aside") != NULL;
+    read_logs += strstr(fmt, "read staging") != NULL;
 }
 
 #define CHECK(cond, message) do {                                           \
@@ -75,7 +80,32 @@ test_renameat2(int oldfd, const char *old, int newfd, const char *new,
         swap_faults++;
         return NGX_DECLINED;
     }
+    /* What rename(2) reports for a subdirectory owned by another user. */
+    if (fail_move && oldfd != newfd) {
+        errno = EACCES;
+        return NGX_ERROR;
+    }
     return ngx_autocert_renameat2(oldfd, old, newfd, new, flags);
+}
+
+static int
+test_unlinkat(int fd, const char *leaf, int flags)
+{
+    if (fail_unlink) {
+        errno = fail_unlink;
+        return -1;
+    }
+    return ngx_autocert_unlinkat(fd, leaf, flags);
+}
+
+static ngx_autocert_dir_t *
+test_fdopendir(int fd)
+{
+    if (fail_readdir) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return ngx_autocert_fdopendir(fd);
 }
 
 #undef ngx_pnalloc
@@ -89,6 +119,8 @@ test_renameat2(int oldfd, const char *old, int newfd, const char *new,
 #define ngx_time() ((time_t)0)
 #define ngx_autocert_openat_mode test_openat_mode
 #define ngx_autocert_renameat2 test_renameat2
+#define ngx_autocert_fdopendir test_fdopendir
+#define ngx_autocert_unlinkat test_unlinkat
 #define ngx_autocert_rt_fail_record(host, now) ((void)(host), (void)(now))
 #define ngx_autocert_backoff_record(state, name, ok) \
     ((void)(state), (void)(name), (void)(ok))
@@ -191,7 +223,8 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *zone, ngx_str_t *host,
 
 static ngx_int_t ngx_autocert_order_fsync_dirfd(ngx_autocert_order_t *, int,
     const char *);
-static void ngx_autocert_order_rm_staging_at(int, const char *);
+static void ngx_autocert_order_rm_staging_at(ngx_autocert_order_t *, int,
+    const char *, const char *);
 static ngx_int_t ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *,
     int, const char *, int, ngx_uint_t);
 static ngx_int_t ngx_autocert_order_swap_dirs_at(ngx_autocert_order_t *, int,
@@ -485,30 +518,32 @@ test_errors(char *path, int certbot, ngx_cycle_t *cycle)
 }
 
 static void
-test_cleanup(char *path)
+test_cleanup(char *path, ngx_cycle_t *cycle)
 {
+    ngx_autocert_order_t order;
     unsigned before = failures;
     assert(mkdir(path, 0700) == 0);
     int fd = ngx_autocert_open_dir_path(path, 0, 0);
     assert(fd >= 0);
+    init_order(&order, cycle, path, 0, 0);
     write_text(fd, "sentinel", "keep");
-    ngx_autocert_order_rm_staging_at(fd, "absent");
+    ngx_autocert_order_rm_staging_at(&order, fd, "absent", "live");
     assert(mkdirat(fd, "stage", 0700) == 0);
     int sfd = openat(fd, "stage", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(sfd >= 0);
 
     /* Crash residue: only the marker remains. Repeated cleanup is harmless. */
     write_text(sfd, NGX_AUTOCERT_RUNTIME_MARKER, "marker.example");
-    ngx_autocert_order_rm_staging_at(fd, "stage");
+    ngx_autocert_order_rm_staging_at(&order, fd, "stage", "live");
     CHECK(!exists(fd, "stage"), "marker-only crash residue is removed");
     assert(close(sfd) == 0);
-    ngx_autocert_order_rm_staging_at(fd, "stage");
+    ngx_autocert_order_rm_staging_at(&order, fd, "stage", "live");
 
     assert(mkdirat(fd, "links", 0700) == 0);
     sfd = openat(fd, "links", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(sfd >= 0);
     assert(symlinkat("../sentinel", sfd, NGX_AUTOCERT_RUNTIME_MARKER) == 0);
-    ngx_autocert_order_rm_staging_at(fd, "links");
+    ngx_autocert_order_rm_staging_at(&order, fd, "links", "live");
     CHECK(!exists(fd, "links"), "symlink marker is unlinked");
     check_text(fd, "sentinel", "keep");
     assert(close(sfd) == 0);
@@ -517,7 +552,7 @@ test_cleanup(char *path)
     sfd = openat(fd, "hardlink", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(sfd >= 0);
     assert(linkat(fd, "sentinel", sfd, NGX_AUTOCERT_RUNTIME_MARKER, 0) == 0);
-    ngx_autocert_order_rm_staging_at(fd, "hardlink");
+    ngx_autocert_order_rm_staging_at(&order, fd, "hardlink", "live");
     CHECK(!exists(fd, "hardlink"), "hardlink marker entry is unlinked");
     struct stat st;
     assert(fstatat(fd, "sentinel", &st, 0) == 0);
@@ -530,26 +565,312 @@ test_cleanup(char *path)
     assert(sfd >= 0);
     write_text(sfd, NGX_AUTOCERT_RUNTIME_MARKER, "keep");
     assert(symlinkat("outside", fd, "redirect") == 0);
-    ngx_autocert_order_rm_staging_at(fd, "redirect");
+    fail_unlink = EACCES;
+    ngx_autocert_order_rm_staging_at(&order, fd, "redirect", "live");
+    CHECK(last_log_err == EACCES, "failed unlink logs its own error");
+    fail_unlink = EISDIR;
+    ngx_autocert_order_rm_staging_at(&order, fd, "redirect", "live");
+    CHECK(last_log_err == ELOOP || last_log_err == ENOTDIR,
+          "unopened directory logs the open error");
+    fail_unlink = 0;
+    ngx_autocert_order_rm_staging_at(&order, fd, "redirect", "live");
     CHECK(!exists(fd, "redirect"), "staging symlink removed without following");
     check_text(sfd, NGX_AUTOCERT_RUNTIME_MARKER, "keep");
     assert(close(sfd) == 0);
 
-    assert(mkdirat(fd, "unknown", 0700) == 0);
-    sfd = openat(fd, "unknown", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    assert(mkdirat(fd, "unknown.tmp", 0700) == 0);
+    sfd = openat(fd, "unknown.tmp", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(sfd >= 0);
     write_text(sfd, "foreign", "keep");
     write_text(sfd, NGX_AUTOCERT_RUNTIME_MARKER, "marker.example");
-    ngx_autocert_order_rm_staging_at(fd, "unknown");
-    CHECK(exists(fd, "unknown"), "unknown entries are not recursively removed");
+    ngx_autocert_order_rm_staging_at(&order, fd, "unknown.tmp", "live");
+    CHECK(!exists(fd, "unknown.tmp"), "unknown entries do not block staging");
     CHECK(!exists(sfd, NGX_AUTOCERT_RUNTIME_MARKER), "known marker removed");
-    check_text(sfd, "foreign", "keep");
-    assert(unlinkat(sfd, "foreign", 0) == 0);
+    check_text(fd, "unknown.~1~/foreign", "keep");
     assert(close(sfd) == 0);
-    ngx_autocert_order_rm_staging_at(fd, "unknown");
-    CHECK(!exists(fd, "unknown"), "marker-removal control permits rmdir");
+
+    /* A live symlink is not a live dir: nothing may be moved through it. */
+    assert(mkdirat(fd, "target", 0700) == 0);
+    assert(symlinkat("target", fd, "live") == 0);
+    assert(mkdirat(fd, "planted.tmp", 0700) == 0);
+    write_text(fd, "planted.tmp/foreign", "keep");
+    ngx_autocert_order_rm_staging_at(&order, fd, "planted.tmp", "live");
+    CHECK(!exists(fd, "target/foreign"), "live symlink is not followed");
+    check_text(fd, "planted.~1~/foreign", "keep");
     assert(close(fd) == 0);
     printf("TEST staging-cleanup-trust-controls: %s\n",
+           failures == before ? "PASS" : "FAIL");
+}
+
+#define LIVE   "marker.example"
+#define STAGE  LIVE ".tmp"
+#define ASIDE  LIVE ".~1~"
+
+/* Store one generation for an EC (0) or RSA (1) key and check the live pair. */
+static void
+store_pair(ngx_autocert_order_t *order, int cfd, int rsa, unsigned n)
+{
+    char         key[64], chain[256];
+    const char  *files[2] = {
+        rsa ? LIVE "/privkey.rsa.pem" : LIVE "/privkey.pem",
+        rsa ? LIVE "/fullchain.rsa.pem" : LIVE "/fullchain.pem"
+    };
+    struct stat  st;
+
+    order->key_type = rsa ? NGX_HTTP_AUTOCERT_KEY_RSA2048
+                          : NGX_HTTP_AUTOCERT_KEY_P256;
+    generation(order, n, key, chain);
+    errno = 0;
+    ngx_int_t rc = ngx_autocert_order_store(order);
+    int err = errno;
+    complete(order, rc);
+    CHECK(rc == NGX_OK, "store succeeds");
+    if (rc != NGX_OK) {
+        fprintf(stderr, "  %s store generation %u: errno %d (%s)\n",
+                rsa ? "RSA" : "EC", n, err, strerror(err));
+        return;
+    }
+    check_text(cfd, files[0], key);
+    check_text(cfd, files[1], chain);
+    assert(fstatat(cfd, files[0], &st, AT_SYMLINK_NOFOLLOW) == 0);
+    CHECK((st.st_mode & 07777) == 0600, "private key mode");
+    assert(fstatat(cfd, files[1], &st, AT_SYMLINK_NOFOLLOW) == 0);
+    CHECK((st.st_mode & 07777) == 0644, "chain mode");
+    assert(fstatat(cfd, LIVE, &st, AT_SYMLINK_NOFOLLOW) == 0);
+    CHECK(S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 0700, "live dir mode");
+}
+
+static int
+start_store(ngx_autocert_order_t *order, ngx_cycle_t *cycle, char *path,
+    int certbot)
+{
+    assert(mkdir(path, 0700) == 0);
+    if (certbot) {
+        char live[1024];
+        int len = snprintf(live, sizeof(live), "%s/live", path);
+        assert(len >= 0 && len < (int) sizeof(live));
+        assert(mkdir(live, 0755) == 0);
+    }
+    init_order(order, cycle, path, certbot, 0);
+    kept_logs = stuck_logs = read_logs = 0;
+    return container_fd(path, certbot);
+}
+
+/* Files, a subdirectory and symlinks that an operator put in the live dir. */
+static void
+test_unknown_entries(char *path, int certbot, unsigned keys, int extra,
+    ngx_cycle_t *cycle)
+{
+    ngx_autocert_order_t  order;
+    char                  target[64];
+    struct stat           before_st, st;
+    unsigned              before = failures;
+    int                   cfd = start_store(&order, cycle, path, certbot);
+
+    for (int rsa = 0; rsa < 2; rsa++) {
+        if (keys & (1u << rsa)) {
+            store_pair(&order, cfd, rsa, 0);
+        }
+    }
+    if (extra) {
+        write_text(cfd, LIVE "/README", "keep");
+        assert(mkdirat(cfd, LIVE "/notes", 0750) == 0);
+        write_text(cfd, LIVE "/notes/inner", "inner");
+        write_text(cfd, "outside", "outside");
+        assert(symlinkat("../outside", cfd, LIVE "/link") == 0);
+        assert(symlinkat("nowhere", cfd, LIVE "/dangling") == 0);
+        assert(fstatat(cfd, LIVE "/README", &before_st, 0) == 0);
+    }
+
+    for (unsigned n = 1; n < 4; n++) {
+        for (int rsa = 0; rsa < 2; rsa++) {
+            if (!(keys & (1u << rsa))) {
+                continue;
+            }
+            store_pair(&order, cfd, rsa, n);
+            CHECK(!exists(cfd, STAGE), "store leaves no staging dir");
+            CHECK(!exists(cfd, ASIDE), "store moves nothing aside");
+            CHECK(exists(cfd, LIVE "/README") == extra, "README in live dir");
+            if (!extra || !exists(cfd, LIVE "/README")) {
+                continue;
+            }
+            check_text(cfd, LIVE "/README", "keep");
+            assert(fstatat(cfd, LIVE "/README", &st, 0) == 0);
+            CHECK(st.st_ino == before_st.st_ino && st.st_nlink == 1
+                  && st.st_mode == before_st.st_mode, "README is the same file");
+            check_text(cfd, LIVE "/notes/inner", "inner");
+            ssize_t len = readlinkat(cfd, LIVE "/link", target, sizeof(target));
+            CHECK(len == 10 && memcmp(target, "../outside", 10) == 0,
+                  "symlink moved, not followed");
+            CHECK(exists(cfd, LIVE "/dangling"), "dangling symlink kept");
+            check_text(cfd, "outside", "outside");
+        }
+    }
+
+    /* A store that fails before the swap leaves the live dir alone. */
+    if (extra && failures == before && (keys & 1)) {
+        char key[64], chain[256];
+        order.key_type = NGX_HTTP_AUTOCERT_KEY_P256;
+        generation(&order, 9, key, chain);
+        fail_leaf = "fullchain.pem";
+        ngx_int_t rc = ngx_autocert_order_store(&order);
+        fail_leaf = NULL;
+        write_faults = 0;
+        complete(&order, rc);
+        CHECK(rc == NGX_ERROR, "failed write aborts the store");
+        check_text(cfd, LIVE "/privkey.pem", "fixture-key-generation-3");
+        check_text(cfd, LIVE "/README", "keep");
+        CHECK(!exists(cfd, STAGE), "failed store leaves no staging dir");
+    }
+    CHECK(kept_logs == 0 && stuck_logs == 0, "nothing to report");
+    assert(close(cfd) == 0);
+    printf("TEST unknown-entries-%s-keys-%u-extra-%d: %s\n",
+           certbot ? "certbot" : "secure", keys, extra,
+           failures == before ? "PASS" : "FAIL");
+}
+
+/* Staging dirs left by a crash: before the swap (partial) or after (full). */
+static void
+test_crash_leftovers(char *path, int certbot, int full, int extra, int live,
+    ngx_cycle_t *cycle)
+{
+    ngx_autocert_order_t  order;
+    unsigned              before = failures;
+    int                   cfd = start_store(&order, cycle, path, certbot);
+
+    if (live) {
+        store_pair(&order, cfd, 0, 0);
+        store_pair(&order, cfd, 1, 0);
+    }
+    assert(mkdirat(cfd, STAGE, 0700) == 0);
+    int sfd = openat(cfd, STAGE, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    assert(sfd >= 0);
+    write_text(sfd, "privkey.pem", "stale");
+    if (full) {
+        for (int i = 0; ngx_autocert_store_files[i] != NULL; i++) {
+            if (!exists(sfd, ngx_autocert_store_files[i])) {
+                write_text(sfd, ngx_autocert_store_files[i], "stale");
+            }
+        }
+        write_text(sfd, NGX_AUTOCERT_RUNTIME_MARKER, "marker.example");
+    }
+    if (extra) {
+        write_text(sfd, "README", "keep");
+    }
+    assert(close(sfd) == 0);
+
+    for (unsigned n = 1; n < 3; n++) {
+        store_pair(&order, cfd, 0, n);
+        CHECK(!exists(cfd, STAGE), "crash leftover is cleared");
+        CHECK(!exists(cfd, LIVE "/.autocert-runtime"),
+              "stale marker does not reach the live dir");
+        if (live) {
+            check_text(cfd, LIVE "/privkey.rsa.pem", "fixture-key-generation-0");
+        } else {
+            CHECK(!exists(cfd, LIVE "/privkey.rsa.pem"),
+                  "stale key does not reach the live dir");
+        }
+        CHECK(exists(cfd, LIVE "/README") == (extra && live)
+              && exists(cfd, ASIDE) == (extra && !live),
+              "unknown file goes to the live dir, or aside without one");
+        if (extra && failures == before) {
+            check_text(cfd, live ? LIVE "/README" : ASIDE "/README", "keep");
+        }
+    }
+    CHECK(!exists(cfd, ASIDE "/privkey.pem"), "no stale key is kept");
+    CHECK(kept_logs == (unsigned) (extra && !live), "kept leftover is logged");
+    assert(close(cfd) == 0);
+    printf("TEST crash-leftover-%s-full-%d-extra-%d-live-%d: %s\n",
+           certbot ? "certbot" : "secure", full, extra, live,
+           failures == before ? "PASS" : "FAIL");
+}
+
+/* Entries that cannot go back: kept aside, logged, bounded, never deleted. */
+static void
+test_kept_aside(char *path, int certbot, ngx_cycle_t *cycle)
+{
+    ngx_autocert_order_t  order;
+    char                  name[64], key[64], chain[256];
+    unsigned              before = failures;
+    int                   cfd = start_store(&order, cycle, path, certbot);
+
+    store_pair(&order, cfd, 0, 0);
+
+    /* A failed read keeps staging, and the next store puts the file back. */
+    write_text(cfd, LIVE "/README", "keep");
+    fail_readdir = 1;
+    store_pair(&order, cfd, 0, 1);
+    fail_readdir = 0;
+    CHECK(read_logs == 1, "failed read is logged");
+    check_text(cfd, STAGE "/README", "keep");
+    store_pair(&order, cfd, 0, 2);
+    CHECK(!exists(cfd, STAGE) && !exists(cfd, ASIDE), "nothing left over");
+    check_text(cfd, LIVE "/README", "keep");
+    assert(unlinkat(cfd, LIVE "/README", 0) == 0);
+
+    /* A leftover under a certificate file name must not enter the live dir. */
+    assert(mkdirat(cfd, STAGE, 0700) == 0);
+    assert(mkdirat(cfd, STAGE "/privkey.rsa.pem", 0700) == 0);
+    write_text(cfd, STAGE "/privkey.rsa.pem/inner", "inner");
+    store_pair(&order, cfd, 0, 3);
+    CHECK(!exists(cfd, LIVE "/privkey.rsa.pem"), "known name stays out of live");
+    check_text(cfd, ASIDE "/privkey.rsa.pem/inner", "inner");
+    assert(unlinkat(cfd, ASIDE "/privkey.rsa.pem/inner", 0) == 0);
+    assert(unlinkat(cfd, ASIDE "/privkey.rsa.pem", AT_REMOVEDIR) == 0);
+    assert(unlinkat(cfd, ASIDE, AT_REMOVEDIR) == 0);
+    kept_logs = 0;
+
+    /* The file cannot be moved back: one numbered directory per store. */
+    for (unsigned n = 1; n <= NGX_AUTOCERT_STORE_ASIDE_MAX; n++) {
+        write_text(cfd, LIVE "/README", "keep");
+        fail_move = 1;
+        store_pair(&order, cfd, 0, n);
+        fail_move = 0;
+        CHECK(!exists(cfd, STAGE), "staging name is free again");
+        CHECK(kept_logs == n && stuck_logs == 0, "kept directory is logged");
+        snprintf(name, sizeof(name), LIVE ".~%u~/README", n);
+        check_text(cfd, name, "keep");
+    }
+
+    /* All names taken: the swap still commits, then stores fail loudly. */
+    write_text(cfd, LIVE "/README", "last");
+    fail_move = 1;
+    store_pair(&order, cfd, 0, 20);
+    CHECK(stuck_logs == 1, "failed removal is logged");
+    check_text(cfd, STAGE "/README", "last");
+    order.key_type = NGX_HTTP_AUTOCERT_KEY_P256;
+    generation(&order, 21, key, chain);
+    ngx_int_t rc = ngx_autocert_order_store(&order);
+    complete(&order, rc);
+    CHECK(rc == NGX_ERROR && stuck_logs == 2, "full bound fails the store");
+    check_text(cfd, LIVE "/privkey.pem", "fixture-key-generation-20");
+    check_text(cfd, STAGE "/README", "last");
+    for (unsigned n = 1; n <= NGX_AUTOCERT_STORE_ASIDE_MAX; n++) {
+        snprintf(name, sizeof(name), LIVE ".~%u~/README", n);
+        check_text(cfd, name, "keep");
+    }
+
+    /* Freeing one name is enough to recover. */
+    assert(unlinkat(cfd, LIVE ".~5~/README", 0) == 0);
+    assert(unlinkat(cfd, LIVE ".~5~", AT_REMOVEDIR) == 0);
+    store_pair(&order, cfd, 0, 22);
+    fail_move = 0;
+    check_text(cfd, LIVE ".~5~/README", "last");
+
+    /* A live file with the same name wins; the older one is kept aside. */
+    assert(unlinkat(cfd, ASIDE "/README", 0) == 0);
+    assert(unlinkat(cfd, ASIDE, AT_REMOVEDIR) == 0);
+    write_text(cfd, LIVE "/README", "new");
+    assert(mkdirat(cfd, STAGE, 0700) == 0);
+    write_text(cfd, STAGE "/README", "old");
+    write_text(cfd, STAGE "/other", "other");
+    store_pair(&order, cfd, 0, 23);
+    check_text(cfd, LIVE "/README", "new");
+    check_text(cfd, LIVE "/other", "other");
+    check_text(cfd, ASIDE "/README", "old");
+    CHECK(!exists(cfd, ASIDE "/other"), "only the clash is kept aside");
+    assert(close(cfd) == 0);
+    printf("TEST kept-aside-%s: %s\n", certbot ? "certbot" : "secure",
            failures == before ? "PASS" : "FAIL");
 }
 
@@ -575,10 +896,28 @@ main(int argc, char **argv)
         len = snprintf(path, sizeof(path), "%s/errors-%d", argv[1], certbot);
         assert(len >= 0 && len < (int) sizeof(path));
         test_errors(path, certbot, &cycle);
+        for (unsigned keys = 1; keys < 4; keys++) {
+            for (int extra = 0; extra < 2; extra++) {
+                len = snprintf(path, sizeof(path), "%s/unknown-%d-%u-%d",
+                               argv[1], certbot, keys, extra);
+                assert(len >= 0 && len < (int) sizeof(path));
+                test_unknown_entries(path, certbot, keys, extra, &cycle);
+            }
+        }
+        for (int bits = 0; bits < 8; bits++) {
+            len = snprintf(path, sizeof(path), "%s/crash-%d-%d", argv[1],
+                           certbot, bits);
+            assert(len >= 0 && len < (int) sizeof(path));
+            test_crash_leftovers(path, certbot, bits & 1, (bits >> 1) & 1,
+                                 (bits >> 2) & 1, &cycle);
+        }
+        len = snprintf(path, sizeof(path), "%s/aside-%d", argv[1], certbot);
+        assert(len >= 0 && len < (int) sizeof(path));
+        test_kept_aside(path, certbot, &cycle);
     }
     len = snprintf(path, sizeof(path), "%s/cleanup", argv[1]);
     assert(len >= 0 && len < (int) sizeof(path));
-    test_cleanup(path);
-    printf("runtime-store: 11 cases, %u failures\n", failures);
+    test_cleanup(path, &cycle);
+    printf("runtime-store: 41 cases, %u failures\n", failures);
     return failures ? 1 : 0;
 }

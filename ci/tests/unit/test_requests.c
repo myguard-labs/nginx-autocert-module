@@ -215,6 +215,81 @@ test_reload_preserves_tree(void)
 }
 
 
+static ngx_uint_t  foreign_insert_calls;
+
+
+/* Stands in for the insert function of a module that is no longer loaded. */
+static void
+foreign_insert(ngx_rbtree_node_t *temp, ngx_rbtree_node_t *node,
+    ngx_rbtree_node_t *sentinel)
+{
+    foreign_insert_calls++;
+    ngx_rbtree_insert_value(temp, node, sentinel);
+}
+
+
+/*
+ * The zone outlives the module that created it, so the insert address stored
+ * there can be unmapped. ensure() must insert with its own function, keep every
+ * name reachable while the root moves, and leave the stored address alone: an
+ * old worker may still depend on it.
+ */
+static void
+test_insert_ignores_stored_pointer(void)
+{
+    u_char                       name[32];
+    ngx_shm_zone_t              *old, *new_zone;
+    ngx_autocert_requests_sh_t  *sh;
+    ngx_rbtree_node_t           *first_root;
+    ngx_str_t                    h;
+    ngx_uint_t                   i, inserted, found;
+
+    old = ngx_autocert_test_zone_create();
+    CHECK(old != NULL, "stored insert: zone create");
+    if (old == NULL) {
+        return;
+    }
+    CHECK(ngx_autocert_requests_init_zone(old, NULL) == NGX_OK,
+          "stored insert: owner init");
+
+    sh = ((ngx_slab_pool_t *) old->shm.addr)->data;
+    sh->rbtree.insert = foreign_insert;
+    foreign_insert_calls = 0;
+    first_root = NULL;
+    inserted = 0;
+    new_zone = old;
+
+    for (i = 0; i < 16; i++) {
+        h = SL(name, ngx_sprintf(name, "n%ui.example.com", i) - name);
+        inserted += (ngx_autocert_requests_ensure(new_zone, &h)
+                     == NGX_AUTOCERT_REQ_REQUESTED);
+        if (i == 0) {
+            first_root = sh->rbtree.root;
+            new_zone = ngx_autocert_test_zone_reload(old);
+            CHECK(ngx_autocert_requests_init_zone(new_zone, NULL) == NGX_OK,
+                  "stored insert: reload with one name in the zone");
+        }
+    }
+
+    for (found = 0, i = 0; i < 16; i++) {
+        h = SL(name, ngx_sprintf(name, "n%ui.example.com", i) - name);
+        found += (ngx_autocert_requests_state(new_zone, &h)
+                  == NGX_AUTOCERT_REQ_REQUESTED);
+    }
+
+    CHECK(foreign_insert_calls == 0,
+          "stored insert: the address in shared memory is never called");
+    CHECK(sh->rbtree.insert == foreign_insert,
+          "stored insert: the address in shared memory is left alone");
+    CHECK(sh->rbtree.root != first_root,
+          "stored insert: rebalancing moved the root");
+    CHECK(inserted == 16 && found == 16 && sh->count == 16,
+          "stored insert: every name is stored and found");
+
+    ngx_autocert_test_zone_destroy();
+}
+
+
 /*
  * Stamp transitions across the owner/consumer boundary.
  */
@@ -1737,6 +1812,7 @@ main(void)
     test_issued_backoff(0);
     test_issued_backoff(1);
     test_cap();
+    test_insert_ignores_stored_pointer();
     test_collision();
     test_version_mismatch_failsafe();
     test_drain();
