@@ -6356,6 +6356,10 @@ ngx_autocert_order_rm_staging_at(ngx_autocert_order_t *order, int cfd,
         /* symlink (ELOOP), a file (ENOTDIR), etc. — remove the entry itself,
          * relative to the pinned dir, without following it. */
         if (ngx_autocert_unlinkat(cfd, leaf, 0) == -1) {
+            /* A directory that did not open: the open error is the cause. */
+            if (ngx_errno != NGX_EISDIR) {
+                err = ngx_errno;
+            }
             ngx_log_error(NGX_LOG_ERR, order->log, err,
                           "autocert: remove staging \"%s\" failed", leaf);
         }

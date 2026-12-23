@@ -31,11 +31,12 @@ static unsigned write_faults, swap_faults;
 static int decline_swap;
 static int fail_move, fail_readdir;
 static unsigned kept_logs, stuck_logs, read_logs;
+static int fail_unlink, last_log_err;
 
 static void
 test_log(int err, const char *fmt, ...)
 {
-    (void) err;
+    last_log_err = err;
     kept_logs += strstr(fmt, "kept with its remaining files") != NULL;
     stuck_logs += strstr(fmt, "cannot be moved aside") != NULL;
     read_logs += strstr(fmt, "read staging") != NULL;
@@ -87,6 +88,16 @@ test_renameat2(int oldfd, const char *old, int newfd, const char *new,
     return ngx_autocert_renameat2(oldfd, old, newfd, new, flags);
 }
 
+static int
+test_unlinkat(int fd, const char *leaf, int flags)
+{
+    if (fail_unlink) {
+        errno = fail_unlink;
+        return -1;
+    }
+    return ngx_autocert_unlinkat(fd, leaf, flags);
+}
+
 static ngx_autocert_dir_t *
 test_fdopendir(int fd)
 {
@@ -109,6 +120,7 @@ test_fdopendir(int fd)
 #define ngx_autocert_openat_mode test_openat_mode
 #define ngx_autocert_renameat2 test_renameat2
 #define ngx_autocert_fdopendir test_fdopendir
+#define ngx_autocert_unlinkat test_unlinkat
 #define ngx_autocert_rt_fail_record(host, now) ((void)(host), (void)(now))
 #define ngx_autocert_backoff_record(state, name, ok) \
     ((void)(state), (void)(name), (void)(ok))
@@ -553,6 +565,14 @@ test_cleanup(char *path, ngx_cycle_t *cycle)
     assert(sfd >= 0);
     write_text(sfd, NGX_AUTOCERT_RUNTIME_MARKER, "keep");
     assert(symlinkat("outside", fd, "redirect") == 0);
+    fail_unlink = EACCES;
+    ngx_autocert_order_rm_staging_at(&order, fd, "redirect", "live");
+    CHECK(last_log_err == EACCES, "failed unlink logs its own error");
+    fail_unlink = EISDIR;
+    ngx_autocert_order_rm_staging_at(&order, fd, "redirect", "live");
+    CHECK(last_log_err == ELOOP || last_log_err == ENOTDIR,
+          "unopened directory logs the open error");
+    fail_unlink = 0;
     ngx_autocert_order_rm_staging_at(&order, fd, "redirect", "live");
     CHECK(!exists(fd, "redirect"), "staging symlink removed without following");
     check_text(sfd, NGX_AUTOCERT_RUNTIME_MARKER, "keep");
