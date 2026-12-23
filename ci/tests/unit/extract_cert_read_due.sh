@@ -46,9 +46,9 @@ cert_rtype=$(slice_find_start "$CRYPTO_SRC" \
 cert_body=$(slice_function "$CRYPTO_SRC" "$cert_rtype" \
 	"ngx_http_autocert_cert_check") || exit 1
 key_rtype=$(slice_find_start "$CRYPTO_SRC" \
-	"ngx_http_autocert_key_pairs_with") || exit 1
+	"ngx_http_autocert_open_key") || exit 1
 key_body=$(slice_function "$CRYPTO_SRC" "$key_rtype" \
-	"ngx_http_autocert_key_pairs_with") || exit 1
+	"ngx_http_autocert_open_key") || exit 1
 
 # Let the C preprocessor resolve complete conditional groups. This naturally
 # covers nested groups, continued directives, #else, and mutually-exclusive
@@ -61,9 +61,9 @@ eloop_preprocess_status() {
 	nonwindows_body=$(printf '%s\n' "$function_body" \
 		| "$CC" -E -P -x c -UNGX_WIN32 -) || return 3
 
-	grep -qE 'errno[[:space:]]*==[[:space:]]*ELOOP' \
+	grep -qE 'err(no)?[[:space:]]*==[[:space:]]*ELOOP' \
 		<<<"$windows_body" || return 1
-	grep -qE 'errno[[:space:]]*==[[:space:]]*ELOOP' \
+	grep -qE 'err(no)?[[:space:]]*==[[:space:]]*ELOOP' \
 		<<<"$nonwindows_body" || return 2
 }
 

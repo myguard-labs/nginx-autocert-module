@@ -2482,8 +2482,10 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     ngx_memcpy(p, key_leaf, key_leaf_len + 1);       /* incl NUL */
 
     /* Pin the store path once so freshness and PEM bytes describe the same
-     * file even when a renewal replaces the directory entry. */
-    fd = ngx_autocert_open_file_path((const char *) chain_path, O_RDONLY);
+     * file even when a renewal replaces the directory entry. O_NONBLOCK keeps
+     * a planted FIFO from stalling the worker. */
+    fd = ngx_autocert_open_file_path((const char *) chain_path,
+                                     O_RDONLY | O_NONBLOCK);
     if (fd == -1) {
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, ngx_errno,
                        "autocert: no stored fullchain for \"%V\" (slot %ui)",
@@ -2492,6 +2494,13 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     }
     if (ngx_autocert_fstat(fd, &st) == -1) {
         ngx_autocert_close(fd);
+        return NGX_ERROR;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        ngx_autocert_close(fd);
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: stored fullchain \"%s\" is not a regular file",
+                      chain_path);
         return NGX_ERROR;
     }
     /*
@@ -3645,11 +3654,11 @@ ngx_autocert_cache_pq_open(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
  * same open, file policy, strict header parser and identifier check, never
  * the key or chain. NGX_OK fills *not_before and *not_after; NGX_DECLINED
  * means there is no usable snapshot (absent, refused by policy including a
- * leaf symlink or EACCES/EPERM open, malformed), so an order is due, bounded
- * by the order backoff; NGX_AGAIN is a transient failure (other open errors,
- * stat, short read) the scheduler retries on a later sweep without ordering;
- * NGX_ABORT means the store key cannot name a snapshot path (unsafe key, path
- * too long), which no retry fixes.
+ * leaf symlink, a socket or EACCES/EPERM open, malformed), so an order is
+ * due, bounded by the order backoff; NGX_AGAIN is a transient failure (other
+ * open errors, stat, short read) the scheduler retries on a later sweep
+ * without ordering; NGX_ABORT means the store key cannot name a snapshot path
+ * (unsafe key, path too long), which no retry fixes.
  */
 ngx_int_t
 ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
@@ -3677,11 +3686,13 @@ ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
         if (err == ENOENT || err == ENOTDIR) {
             return NGX_DECLINED;
         }
-        if (err == ELOOP || err == EACCES || err == EPERM) {
-            /* Persistent store-policy refusal (leaf symlink, unreadable):
-             * retrying cannot fix it, so the name is ordered and the order
-             * backoff bounds the retries. */
-            reason = err == ELOOP ? "symlink refused" : "permission denied";
+        if (err == ELOOP || err == ENXIO || err == EACCES || err == EPERM) {
+            /* Persistent store-policy refusal (leaf symlink, UNIX socket,
+             * unreadable): retrying cannot fix it, so the name is ordered and
+             * the order backoff bounds the retries. */
+            reason = err == ELOOP ? "symlink refused"
+                     : err == ENXIO ? "not a single-link regular file"
+                     : "permission denied";
             goto invalid;
         }
         ngx_log_error(NGX_LOG_WARN, log, ngx_errno,

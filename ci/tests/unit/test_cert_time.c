@@ -21,11 +21,15 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
+
+static int  test_err_logs;
 
 /* Log + cycle stubs the crypto TU references; define BEFORE including it. */
 volatile ngx_cycle_t  *ngx_cycle;
@@ -34,7 +38,10 @@ void
 ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...)
 {
-    (void) level; (void) log; (void) err; (void) fmt;
+    (void) log; (void) err; (void) fmt;
+    if (level == NGX_LOG_ERR) {
+        test_err_logs++;
+    }
 }
 
 enum {
@@ -286,12 +293,51 @@ test_x509_check_purpose(X509 *cert, int id, int ca)
     return -1;
 }
 
+/* Key-open faults: fail the open of one path with a chosen errno, fail the
+ * Nth fstat, or move our euid away from the owner of the fixture files. */
+#include "../../../src/ngx_autocert_shared.h"
+
+static const char  *test_open_fail_path;
+static int          test_open_fail_errno;
+static int          test_open_fail_calls;
+static int          test_fstat_fail_errno;
+static int          test_fstat_fail_after;
+static uid_t        test_euid_shift;
+
+static int
+test_open_file_path(const char *path, int flags)
+{
+    if (test_open_fail_path != NULL && strcmp(path, test_open_fail_path) == 0) {
+        test_open_fail_calls++;
+        errno = test_open_fail_errno;
+        return -1;
+    }
+    return ngx_autocert_open_file_path(path, flags);
+}
+
+static int
+test_fstat(int fd, ngx_autocert_stat_t *st)
+{
+    if (test_fstat_fail_errno != 0 && --test_fstat_fail_after == 0) {
+        errno = test_fstat_fail_errno;
+        return -1;
+    }
+    return ngx_autocert_fstat(fd, st);
+}
+
+#undef ngx_autocert_geteuid
+#define ngx_autocert_geteuid()      (geteuid() + test_euid_shift)
+#define ngx_autocert_open_file_path test_open_file_path
+#define ngx_autocert_fstat          test_fstat
+
 /* Include-shim: pulls in the static ngx_autocert_timegm + the public
  * ngx_http_autocert_cert_not_after, compiled exactly as shipped. */
 #define BIO_new_fd         test_bio_new_fd
 #define PEM_read_bio_X509  test_pem_read_bio_x509
 #define X509_check_purpose test_x509_check_purpose
 #include "../../../src/ngx_http_autocert_crypto.c"
+#undef ngx_autocert_fstat
+#undef ngx_autocert_open_file_path
 #undef X509_check_purpose
 #undef PEM_read_bio_X509
 #undef BIO_new_fd
@@ -834,6 +880,27 @@ write_reuse_leaf(const char *cert_path, X509 *leaf, const char *message)
 }
 
 
+/* Leave a UNIX socket file at `path`. */
+static int
+make_socket(const char *path)
+{
+    int                 s, rc;
+    struct sockaddr_un  addr;
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+
+    s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s == -1) {
+        return -1;
+    }
+    rc = bind(s, (struct sockaddr *) &addr, sizeof(addr));
+    close(s);
+    return rc;
+}
+
+
 static void
 test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
     EVP_PKEY *key)
@@ -953,8 +1020,8 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
               == NGX_ABORT,
           "reuse classifies a permissive matching key as persistently invalid");
     CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
-                                           key_path, &test_log) == NGX_OK,
-          "ordinary renewal does not apply the reuse key-mode check");
+                                           key_path, &test_log) == NGX_ABORT,
+          "ordinary renewal replaces a permissive matching key too");
     CHECK(chmod(key_path, 0600) == 0, "restored the restrictive key mode");
 
     fifo_fd = mkstemp(fifo_path);
@@ -987,6 +1054,17 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
             }
         }
     }
+
+    /* The FIFO path is free again: the same two places, with a socket. */
+    CHECK(make_socket(fifo_path) == 0,
+          "created a socket in place of the retained key");
+    CHECK(ngx_http_autocert_read_key(pool, fifo_path, &fifo_key, &test_log)
+              == NGX_ABORT,
+          "reuse replaces a key that is a socket");
+    CHECK(ngx_http_autocert_reuse_cert_not_after(pool, fifo_path, &out, NULL,
+                                NULL, key_path, NULL, &test_log) == NGX_ABORT,
+          "reuse replaces a chain that is a socket");
+    CHECK(unlink(fifo_path) == 0, "removed the socket");
 
     fd = open(key_path, O_WRONLY);
     CHECK(fd != -1, "opened the matching key for the size boundary");
@@ -1040,6 +1118,130 @@ cleanup:
     X509_free(client);
     X509_free(bad_extension_leaf);
     ngx_destroy_pool(pool);
+}
+
+
+/* A key serving refuses must read as invalid (due); an open or fstat failure a
+ * retry may cure must stay NGX_ERROR, so no order is spent on it. */
+static void
+check_key_policy(const char *cert_path, const char *key_path)
+{
+    static const struct {
+        int          err;
+        ngx_int_t    want;
+        const char  *what;
+    } opens[] = {
+        { EACCES, NGX_ABORT, "EACCES on the key open is a refusal" },
+        { EPERM,  NGX_ABORT, "EPERM on the key open is a refusal" },
+        { EMFILE, NGX_ERROR, "EMFILE on the key open stays transient" },
+        { ENFILE, NGX_ERROR, "ENFILE on the key open stays transient" },
+        { EIO,    NGX_ERROR, "EIO on the key open stays transient" },
+        { EAGAIN, NGX_ERROR, "EAGAIN on the key open stays transient" },
+    };
+    static const struct {
+        mode_t       mode;
+        ngx_int_t    want;
+        const char  *what;
+    } modes[] = {
+        { 0600, NGX_OK,    "a 0600 key is accepted" },
+        { 0400, NGX_OK,    "a 0400 key is accepted" },
+        { 0644, NGX_ABORT, "a 0644 key is refused" },
+        { 0640, NGX_ABORT, "a group-readable key is refused" },
+        { 0602, NGX_ABORT, "a world-writable key is refused" },
+        { 0000, NGX_ABORT, "an unreadable (0000) key is refused" },
+        { 0600, NGX_OK,    "the key is accepted again at 0600" },
+    };
+    size_t  i;
+    time_t  out;
+
+#define KEY_CHECK()                                                           \
+    ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL, key_path,   \
+                                     &test_log)
+
+    for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        if (modes[i].mode == 0 && geteuid() == 0) {
+            fprintf(stderr, "skip: root opens a mode 0000 key\n");
+            continue;
+        }
+        CHECK(chmod(key_path, modes[i].mode) == 0, "set the key mode");
+        test_err_logs = 0;
+        CHECK(KEY_CHECK() == modes[i].want, modes[i].what);
+        CHECK(test_err_logs == (modes[i].want == NGX_ABORT),
+              "only a refused key is logged");
+    }
+
+    test_euid_shift = 1;
+    CHECK(KEY_CHECK() == NGX_ABORT, "a key owned by another uid is refused");
+    test_euid_shift = 0;
+
+    test_open_fail_path = key_path;
+    for (i = 0; i < sizeof(opens) / sizeof(opens[0]); i++) {
+        test_open_fail_calls = 0;
+        test_open_fail_errno = opens[i].err;
+        CHECK(KEY_CHECK() == opens[i].want && test_open_fail_calls == 1,
+              opens[i].what);
+    }
+    test_open_fail_path = NULL;
+
+    test_fstat_fail_errno = EIO;
+    test_fstat_fail_after = 1;
+    CHECK(KEY_CHECK() == NGX_ERROR, "a failed chain fstat stays transient");
+    test_fstat_fail_after = 2;
+    CHECK(KEY_CHECK() == NGX_ERROR && test_fstat_fail_after == 0,
+          "a failed key fstat stays transient");
+    test_fstat_fail_errno = 0;
+
+    CHECK(KEY_CHECK() == NGX_OK, "the healthy key is accepted after the faults");
+#undef KEY_CHECK
+}
+
+
+/* Renewal must neither wait on a chain or key that is not a regular file nor
+ * retry it as a transient failure. A writer holding the FIFO open turns the
+ * read from EOF into EAGAIN. alarm() ends a blocked open. */
+static void
+check_not_regular(const char *cert_path, const char *key_path)
+{
+    char    dir[] = "/tmp/autocert_pair_dir_XXXXXX";
+    char    fifo[sizeof(dir) + sizeof("/fifo")];
+    int     fd;
+    time_t  out;
+
+    if (mkdtemp(dir) == NULL) {
+        CHECK(0, "created the non-regular fixture directory");
+        return;
+    }
+    snprintf(fifo, sizeof(fifo), "%s/fifo", dir);
+    CHECK(mkfifo(fifo, 0600) == 0, "created the FIFO fixture");
+
+    alarm(20);
+    CHECK(ngx_http_autocert_cert_not_after(fifo, &out, NULL, NULL, key_path,
+                                           &test_log) == NGX_ABORT,
+          "renewal refuses a FIFO chain without blocking");
+    CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL, fifo,
+                                           &test_log) == NGX_ABORT,
+          "renewal refuses a FIFO key without blocking");
+    fd = open(fifo, O_RDWR | O_NONBLOCK);
+    CHECK(fd != -1, "held a writer on the FIFO");
+    CHECK(ngx_http_autocert_cert_not_after(fifo, &out, NULL, NULL, key_path,
+                                           &test_log) == NGX_ABORT,
+          "renewal refuses a FIFO chain with a writer");
+    CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL, fifo,
+                                           &test_log) == NGX_ABORT,
+          "renewal refuses a FIFO key with a writer");
+    alarm(0);
+    if (fd != -1) {
+        close(fd);
+    }
+
+    CHECK(ngx_http_autocert_cert_not_after(dir, &out, NULL, NULL, key_path,
+                                           &test_log) == NGX_ABORT,
+          "renewal refuses a directory as chain");
+    CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
+                                           key_path, &test_log) == NGX_OK,
+          "renewal accepts the regular files");
+    unlink(fifo);
+    rmdir(dir);
 }
 
 
@@ -1166,40 +1368,8 @@ test_cert_pair_check(void)
               == NGX_OK,
           "cert_not_after skips the pair check when key_path is NULL");
 
-    /* A key_path that fails to open with a NON-ENOENT errno (here: EACCES
-     * from a mode-0000 file) must NOT be treated as a torn pair. Before the
-     * fix this collapsed every open() errno to NGX_ABORT, which on win32 is
-     * reachable from the publish path itself (a sharing violation while a
-     * rename is in flight) and would trigger a spurious real ACME reissue.
-     * The correct outcome is NGX_ERROR, which makes the driver back off
-     * without ordering. Skips
-     * gracefully when running as root, where chmod 0000 does not deny
-     * self-open. */
-    if (geteuid() == 0) {
-        fprintf(stderr,
-                "skip: running as root, chmod 0000 would not deny open() -- "
-                "non-ENOENT key_path errno test needs a non-root user\n");
-    } else {
-        char  noperm_p[] = "/tmp/autocert_pair_noperm_XXXXXX";
-        int   fd_n = mkstemp(noperm_p);
-
-        CHECK(fd_n != -1, "no-permission key fixture created");
-        if (fd_n != -1) {
-            close(fd_n);
-            CHECK(chmod(noperm_p, 0000) == 0,
-                  "no-permission key fixture mode set to 0000");
-
-            out = 0;
-            CHECK(ngx_http_autocert_cert_not_after(cert_p, &out, NULL, NULL,
-                                                   noperm_p, &test_log)
-                      == NGX_ERROR,
-                  "cert_not_after reports a non-ENOENT (EACCES) key open "
-                  "failure as transient, not as a torn pair");
-
-            chmod(noperm_p, 0600);
-            unlink(noperm_p);
-        }
-    }
+    check_key_policy(cert_p, key_p);
+    check_not_regular(cert_p, key_p);
 
     /* O_NOFOLLOW rejects a symlinked key with ELOOP. Like a symlinked chain,
      * this is a persistent-invalid store entry that must trigger reissue. */
