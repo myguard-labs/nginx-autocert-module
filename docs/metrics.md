@@ -55,8 +55,8 @@ metrics handler, so a refused client gets `403` and no metrics text.
 
 `autocert_metrics` takes no arguments, is valid only in `location`, and may
 appear once per location. Any worker can answer a scrape: every value comes
-from the certificate store on disk and from the shared runtime request
-registry, never from a single worker's memory.
+from the certificate store on disk, the shared runtime request registry or the
+shared order table the ACME driver fills, never from a single worker's memory.
 
 ## Prometheus scrape config
 
@@ -79,7 +79,7 @@ and `for:` timers on the alerts below restart.
 
 ## Metrics
 
-All series are gauges. Timestamps are Unix seconds. `name` is the certificate
+The `*_total` series are counters; all others are gauges. Timestamps are Unix seconds. `name` is the certificate
 name as configured (`server_name`, `autocert_wildcard`) or as requested at
 runtime; `key_type` is one of `p256`, `p384`, `rsa2048`, `rsa3072`, `rsa4096`.
 
@@ -91,6 +91,12 @@ runtime; `key_type` is one of `p256`, `p384`, `rsa2048`, `rsa3072`, `rsa4096`.
 | `autocert_certificate_expiry_timestamp_seconds` | `name`, `key_type` | `notAfter` of the stored leaf. Only for `status="valid"`. |
 | `autocert_pq_certificate_status` | `name`, `status` | ML-DSA-65 standalone snapshot slot for names in a CA group with `autocert_pqc_profile`. `status` is `valid`, `unusable` (absent or rejected) or `error` (transient read failure). |
 | `autocert_pq_certificate_expiry_timestamp_seconds` | `name` | `notAfter` of the stored ML-DSA-65 snapshot. Only for `status="valid"`. |
+| `autocert_orders_total` | `name`, `key_type`, `result` | Finished ACME orders per configured name, first issuance and renewals alike. `result` is `success` or `failure`; both start at 0. |
+| `autocert_last_order_timestamp_seconds` | `name`, `key_type` | When the last order finished, whatever its result. Absent before the first one. |
+| `autocert_pq_orders_total` | `name`, `result` | Finished ML-DSA-65 orders for names in a CA group with `autocert_pqc_profile`. `result` is `success`, `failure` or `declined`: the CA does not offer the profile, which is neither a success nor a failure. |
+| `autocert_pq_last_order_timestamp_seconds` | `name` | When the last ML-DSA-65 order finished, whatever its result. Absent before the first one. |
+| `autocert_pq_renewal_window_start_timestamp_seconds` | `name` | Start of the renewal window the CA suggests for the stored ML-DSA-65 certificate (ACME Renewal Information, RFC 9773). Absent when the CA gave no usable window, and when the stored snapshot is unusable, unreadable or does not have the validity period of the certificate the window was given for. |
+| `autocert_pq_renewal_window_end_timestamp_seconds` | `name` | End of that window. |
 | `autocert_runtime_requests` | `state` | Runtime registry size by state: `requested`, `pending`, `issued`, `failed`, `denied`. Present while the registry is active. |
 | `autocert_runtime_request_state` | `name`, `state` | One series per runtime name, value `1`. |
 | `autocert_runtime_request_failures` | `name` | Consecutive failed orders since the name's last issuance. |
@@ -101,6 +107,17 @@ A runtime name that a configured wildcard covers is served from the wildcard's
 certificate, so it gets no `autocert_certificate_*` series of its own; its
 registry series still appear. Runtime names are ordered with the first
 `autocert_key_type` only.
+
+The order series cover configured names only; for runtime names use the
+registry series. An order that could not be started counts as a failure, but
+one postponed because the name still has a live tls-alpn-01 challenge does
+not. An order cut off by a reload or shutdown is not counted. The counters
+survive a reload. They start again at 0 when the server restarts (a binary
+upgrade included), when a name or key type is removed and added back, and when
+a reload takes away the last `autocert_metrics` location. `increase()` and
+`rate()` handle such resets. The module reads renewal windows for ML-DSA-65
+certificates only; after a reload the window is absent until the driver has
+asked the CA again.
 
 Label values are escaped as the exposition format requires (`\\`, `\"`, `\n`);
 any other control byte or non-ASCII byte is replaced with `?`, so the response
@@ -163,8 +180,14 @@ A scrape reads, per configured name and key type, the stored leaf certificate
 private key is never read, a leaf whose key file no longer pairs with it still
 reads `valid` here; the scheduler detects that pair mismatch and reissues. The runtime
 registry is copied out under its shared-memory mutex, which is held only for
-the copy of at most 64 entries. Nothing on the TLS handshake or ACME path
-changes.
+the copy of at most 64 entries. Nothing on the TLS handshake path changes.
+
+Order results live in a 512 KB shared memory zone, `autocert_metrics`, which
+exists only while autocert is enabled and a location uses the directive. The
+ACME driver writes one entry when an order finishes or a renewal window
+changes; a scrape looks up one entry per name and key type. The zone holds a
+few thousand entries. If it fills up, the names left over have no order series
+and the driver logs one warning each time it starts.
 
 One response covers at most 2048 certificate and PQ entries. Names longer than
 255 bytes are skipped (no valid DNS name is that long). Skipped entries are
@@ -174,12 +197,3 @@ buffer sized exactly to the output.
 Damaged store entries are reported as a status, not logged: a scrape logs only
 at `error` level and above, so frequent scrapes do not repeat the renewal
 scheduler's notices.
-
-## Not exported yet
-
-Renewal success and failure counters, the time of the last order, and the ARI
-suggested renewal window are kept in the ACME driver's process-private state on
-worker 0. Exporting them correctly across workers needs a small shared counter
-zone that the driver updates; it is not part of this endpoint yet. The
-runtime registry's `failures`, `last_attempt` and `next_eligible` series cover
-runtime names in the meantime.

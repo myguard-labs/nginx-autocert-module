@@ -24,6 +24,11 @@
  *     nothing torn is written
  *   - an out-of-range registry state is reported as "unknown"
  *   - boundary values: notAfter 0, negative, INT64 max
+ *   - order table: entries come only from sync, start at zero, count per
+ *     name and key type, and hold last order and ARI window; a second init
+ *     (reload) keeps them; sync drops removed names, keeps the others and
+ *     adds new ones; a full zone, a 255-byte and a 256-byte name
+ *   - order families: absent without entries, counters typed "counter"
  *
  * Exit 0 = all pass; non-zero on first failure.
  */
@@ -50,6 +55,52 @@ void *ngx_pnalloc(ngx_pool_t *pool, size_t size)
 void *ngx_alloc(size_t size, ngx_log_t *log);
 void *ngx_alloc(size_t size, ngx_log_t *log)
 { (void) size; (void) log; return NULL; }
+
+
+/* Stand-ins for the slab pool: malloc with a budget, and a lock that only
+ * checks every operation pairs it and allocates inside it. */
+static int  locked, lock_errors, slab_left = 100000, slab_live;
+
+void ngx_shmtx_lock(ngx_shmtx_t *mtx);
+void ngx_shmtx_lock(ngx_shmtx_t *mtx)
+{ (void) mtx; if (locked++) { lock_errors++; } }
+
+void ngx_shmtx_unlock(ngx_shmtx_t *mtx);
+void ngx_shmtx_unlock(ngx_shmtx_t *mtx)
+{ (void) mtx; if (--locked) { lock_errors++; } }
+
+void *ngx_slab_alloc_locked(ngx_slab_pool_t *pool, size_t size);
+void *ngx_slab_alloc_locked(ngx_slab_pool_t *pool, size_t size)
+{
+    void  *p;
+
+    (void) pool;
+    if (locked != 1) {
+        lock_errors++;
+    }
+    if (slab_left == 0) {
+        return NULL;
+    }
+    p = malloc(size);
+    if (p != NULL) {
+        memset(p, 0xa5, size);              /* the slab does not zero */
+        slab_left--;
+        slab_live++;
+    }
+    return p;
+}
+
+void ngx_slab_free_locked(ngx_slab_pool_t *pool, void *p);
+void ngx_slab_free_locked(ngx_slab_pool_t *pool, void *p)
+{
+    (void) pool;
+    if (locked != 1) {
+        lock_errors++;
+    }
+    free(p);
+    slab_left++;
+    slab_live--;
+}
 
 
 static int  failures;
@@ -164,7 +215,16 @@ check_exposition(const char *b, size_t len)
             }
 
             if (p[2] == 'T') {
-                if (eol - (q + 1) != 5 || strncmp(q + 1, "gauge", 5) != 0) {
+                /* A counter is named *_total, and nothing else is. */
+                if (n > 6 && strcmp(family + n - 6, "_total") == 0) {
+                    if (eol - (q + 1) != 7
+                        || strncmp(q + 1, "counter", 7) != 0)
+                    {
+                        return -1;
+                    }
+                } else if (eol - (q + 1) != 5
+                           || strncmp(q + 1, "gauge", 5) != 0)
+                {
                     return -1;
                 }
                 for (k = 0; k < ntyped; k++) {
@@ -640,6 +700,265 @@ test_boundaries(void)
 }
 
 
+static void
+sync_names(ngx_slab_pool_t *pool, ngx_str_t *names, ngx_uint_t n)
+{
+    ngx_uint_t  i;
+
+    ngx_autocert_metrics_sync_begin(pool);
+    for (i = 0; i < n; i++) {
+        (void) ngx_autocert_metrics_sync_name(pool, &names[i], 0, 0);
+    }
+    ngx_autocert_metrics_sync_sweep(pool);
+    for (i = 0; i < n; i++) {
+        (void) ngx_autocert_metrics_sync_name(pool, &names[i], 0, 1);
+    }
+}
+
+
+static void
+test_order_table(void)
+{
+    u_char                         raw[256];
+    ngx_str_t                      a = ngx_string("a.example.test");
+    ngx_str_t                      two[2] = { ngx_string("a.example.test"),
+                                              ngx_string("b.example.test") };
+    ngx_str_t                      swap[2] = { ngx_string("a.example.test"),
+                                               ngx_string("c.example.test") };
+    ngx_str_t                      max, over;
+    ngx_slab_pool_t                pool;
+    ngx_autocert_metrics_order_t   o;
+
+    memset(&pool, 0, sizeof(pool));
+    memset(raw, 'x', sizeof(raw));
+    max.data = raw;
+    max.len = 255;
+    over.data = raw;
+    over.len = 256;
+
+    ngx_autocert_metrics_lookup(NULL, &a, 0, &o);
+    CHECK(!o.known, "table: no zone, no entry");
+
+    CHECK(ngx_autocert_metrics_table_init(&pool) == NGX_OK
+          && pool.data != NULL, "table: init");
+
+    ngx_autocert_metrics_record(&pool, &a, 0, NGX_OK, 100);
+    ngx_autocert_metrics_lookup(&pool, &a, 0, &o);
+    CHECK(!o.known, "table: record never creates an entry");
+
+    sync_names(&pool, two, 2);
+    ngx_autocert_metrics_lookup(&pool, &a, 0, &o);
+    CHECK(o.known && o.success == 0 && o.failure == 0 && o.declined == 0
+          && o.last_order == 0 && o.ari_end == 0, "table: starts at zero");
+
+    ngx_autocert_metrics_record(&pool, &a, 0, NGX_OK, 100);
+    ngx_autocert_metrics_record(&pool, &a, 0, NGX_ERROR, 200);
+    ngx_autocert_metrics_record(&pool, &a, 0, NGX_ERROR, 300);
+    ngx_autocert_metrics_record(&pool, &two[1], 0, NGX_ERROR, 400);
+    ngx_autocert_metrics_lookup(&pool, &a, 0, &o);
+    CHECK(o.success == 1 && o.failure == 2 && o.last_order == 300,
+          "table: success, failure and last order");
+
+    /* Same name in the PQ slot is a separate entry. */
+    ngx_autocert_metrics_lookup(&pool, &a, NGX_AUTOCERT_METRICS_KEY_PQ, &o);
+    CHECK(!o.known, "table: key types are separate");
+    (void) ngx_autocert_metrics_sync_name(&pool, &a,
+                                          NGX_AUTOCERT_METRICS_KEY_PQ, 1);
+    ngx_autocert_metrics_record(&pool, &a, NGX_AUTOCERT_METRICS_KEY_PQ,
+                                NGX_DECLINED, 500);
+    ngx_autocert_metrics_window(&pool, &a, 1000, 2000, 100, 900);
+    ngx_autocert_metrics_lookup(&pool, &a, NGX_AUTOCERT_METRICS_KEY_PQ, &o);
+    CHECK(o.declined == 1 && o.success == 0 && o.failure == 0
+          && o.last_order == 500, "table: declined counts on its own");
+    CHECK(o.ari_start == 1000 && o.ari_end == 2000 && o.ari_nb == 100
+          && o.ari_na == 900, "table: ARI window and its leaf validity set");
+    /* A new driver has not asked the CA yet. */
+    (void) ngx_autocert_metrics_sync_name(&pool, &a,
+                                          NGX_AUTOCERT_METRICS_KEY_PQ, 1);
+    ngx_autocert_metrics_lookup(&pool, &a, NGX_AUTOCERT_METRICS_KEY_PQ, &o);
+    CHECK(o.ari_start == 0 && o.ari_end == 0 && o.declined == 1,
+          "table: sync clears the ARI window, keeps the counters");
+    ngx_autocert_metrics_window(&pool, &a, 1000, 2000, 100, 900);
+    ngx_autocert_metrics_window(&pool, &a, 0, 0, 0, 0);
+    ngx_autocert_metrics_lookup(&pool, &a, NGX_AUTOCERT_METRICS_KEY_PQ, &o);
+    CHECK(o.known && o.ari_start == 0 && o.ari_end == 0 && o.declined == 1,
+          "table: ARI window cleared, counters kept");
+    ngx_autocert_metrics_lookup(&pool, &a, 0, &o);
+    CHECK(o.success == 1 && o.failure == 2, "table: classical slot untouched");
+
+    /* Reload: init again on the inherited zone, then sync the new names. */
+    CHECK(ngx_autocert_metrics_table_init(&pool) == NGX_OK,
+          "table: init on an inherited zone");
+    sync_names(&pool, swap, 2);
+    ngx_autocert_metrics_lookup(&pool, &a, 0, &o);
+    CHECK(o.known && o.success == 1 && o.failure == 2 && o.last_order == 300,
+          "table: reload keeps the counters of a kept name");
+    ngx_autocert_metrics_lookup(&pool, &two[1], 0, &o);
+    CHECK(!o.known, "table: reload drops a removed name");
+    ngx_autocert_metrics_lookup(&pool, &swap[1], 0, &o);
+    CHECK(o.known && o.failure == 0, "table: reload adds a new name at zero");
+    ngx_autocert_metrics_record(&pool, &two[1], 0, NGX_OK, 600);
+    ngx_autocert_metrics_lookup(&pool, &two[1], 0, &o);
+    CHECK(!o.known, "table: late result for a removed name is ignored");
+    sync_names(&pool, two, 2);
+    ngx_autocert_metrics_lookup(&pool, &two[1], 0, &o);
+    CHECK(o.known && o.failure == 0, "table: a name added back starts at zero");
+
+    CHECK(ngx_autocert_metrics_sync_name(&pool, &max, 0, 1) == NGX_OK,
+          "table: 255-byte name accepted");
+    ngx_autocert_metrics_lookup(&pool, &max, 0, &o);
+    CHECK(o.known, "table: 255-byte name stored");
+    CHECK(ngx_autocert_metrics_sync_name(&pool, &over, 0, 1) == NGX_OK,
+          "table: 256-byte name is not an error");
+    ngx_autocert_metrics_lookup(&pool, &over, 0, &o);
+    CHECK(!o.known, "table: 256-byte name not stored");
+
+    slab_left = 0;
+    CHECK(ngx_autocert_metrics_sync_name(&pool, &swap[1], 0, 1) == NGX_ERROR,
+          "table: full zone reported");
+    CHECK(ngx_autocert_metrics_sync_name(&pool, &a, 0, 1) == NGX_OK,
+          "table: full zone keeps existing entries");
+    ngx_autocert_metrics_lookup(&pool, &a, 0, &o);
+    CHECK(o.success == 1, "table: full zone keeps their counters");
+
+    sync_names(&pool, NULL, 0);
+    CHECK(slab_live == 1, "table: empty sync frees every entry");
+    CHECK(locked == 0 && lock_errors == 0, "table: lock is paired");
+
+    free(pool.data);
+}
+
+
+static void
+test_order_families(void)
+{
+    char                             *b;
+    size_t                            len;
+    ngx_autocert_metrics_pq_t         pq[2];
+    ngx_autocert_metrics_cert_t       c[2];
+    ngx_autocert_metrics_snapshot_t   s;
+
+    memset(&s, 0, sizeof(s));
+    memset(c, 0, sizeof(c));
+    memset(pq, 0, sizeof(pq));
+
+    ngx_str_set(&c[0].name, "a.example.test");
+    ngx_str_set(&c[0].key_type, "p384");
+    ngx_str_set(&c[1].name, "rt.example.test");
+    ngx_str_set(&c[1].key_type, "p384");
+    ngx_str_set(&pq[0].name, "a.example.test");
+    ngx_str_set(&pq[1].name, "b.example.test");
+    s.certs = c;
+    s.ncerts = 2;
+    s.pq = pq;
+    s.npq = 2;
+
+    b = render(&s, &len);
+    CHECK(b != NULL && check_exposition(b, len) > 0
+          && strstr(b, "orders_total") == NULL
+          && strstr(b, "last_order") == NULL
+          && strstr(b, "renewal_window") == NULL,
+          "orders: no entry, no family");
+    free(b);
+
+    c[0].order.known = 1;
+    pq[0].order.known = 1;
+
+    b = render(&s, &len);
+    CHECK(b != NULL && check_exposition(b, len) > 0,
+          "orders: strict reader accepts zero counters");
+    if (b == NULL) {
+        return;
+    }
+    CHECK(strstr(b, "# TYPE autocert_orders_total counter\n") != NULL
+          && strstr(b, "autocert_orders_total{name=\"a.example.test\","
+                       "key_type=\"p384\",result=\"success\"} 0\n") != NULL
+          && strstr(b, "autocert_orders_total{name=\"a.example.test\","
+                       "key_type=\"p384\",result=\"failure\"} 0\n") != NULL,
+          "orders: known name starts at 0");
+    CHECK(strstr(b, "orders_total{name=\"rt.example.test\"") == NULL
+          && strstr(b, "orders_total{name=\"b.example.test\"") == NULL,
+          "orders: unknown entries left out");
+    CHECK(strstr(b, "last_order") == NULL
+          && strstr(b, "renewal_window") == NULL,
+          "orders: no timestamp before the first order");
+    free(b);
+
+    c[0].order.success = 3;
+    c[0].order.failure = 4;
+    c[0].order.last_order = 1700000000;
+    pq[0].order.declined = 5;
+    pq[0].order.last_order = 1700000001;
+    pq[0].order.ari_start = 1700000002;
+    pq[0].order.ari_end = 1700000003;
+    pq[0].order.ari_nb = 1690000000;
+    pq[0].order.ari_na = 1710000000;
+    pq[0].status = NGX_AUTOCERT_METRICS_PQ_VALID;
+    pq[0].not_before = 1690000000;
+    pq[0].not_after = 1710000000;
+
+    b = render(&s, &len);
+    CHECK(b != NULL && check_exposition(b, len) > 0,
+          "orders: strict reader accepts all families");
+    if (b == NULL) {
+        return;
+    }
+    CHECK(strstr(b, "result=\"success\"} 3\n") != NULL
+          && strstr(b, "result=\"failure\"} 4\n") != NULL
+          && strstr(b, "autocert_last_order_timestamp_seconds{name=\"a.example."
+                       "test\",key_type=\"p384\"} 1700000000\n") != NULL,
+          "orders: classical values");
+    CHECK(strstr(b, "autocert_pq_orders_total{name=\"a.example.test\","
+                    "result=\"declined\"} 5\n") != NULL
+          && strstr(b, "autocert_pq_last_order_timestamp_seconds{name=\"a."
+                       "example.test\"} 1700000001\n") != NULL
+          && strstr(b, "autocert_pq_renewal_window_start_timestamp_seconds{"
+                       "name=\"a.example.test\"} 1700000002\n") != NULL
+          && strstr(b, "autocert_pq_renewal_window_end_timestamp_seconds{"
+                       "name=\"a.example.test\"} 1700000003\n") != NULL,
+          "orders: PQ values");
+    free(b);
+
+    /* The window is for one leaf; any other snapshot hides it. */
+    pq[0].not_after++;
+    b = render(&s, &len);
+    CHECK(b != NULL && check_exposition(b, len) > 0
+          && strstr(b, "renewal_window") == NULL,
+          "window: another notAfter gives no sample");
+    free(b);
+    pq[0].not_after--;
+
+    pq[0].not_before++;
+    b = render(&s, &len);
+    CHECK(b != NULL && strstr(b, "renewal_window") == NULL,
+          "window: another notBefore gives no sample");
+    free(b);
+    pq[0].not_before--;
+
+    pq[0].status = NGX_AUTOCERT_METRICS_PQ_UNUSABLE;
+    b = render(&s, &len);
+    CHECK(b != NULL && strstr(b, "renewal_window") == NULL,
+          "window: unusable snapshot gives no sample");
+    free(b);
+
+    pq[0].status = NGX_AUTOCERT_METRICS_PQ_ERROR;
+    b = render(&s, &len);
+    CHECK(b != NULL && strstr(b, "renewal_window") == NULL,
+          "window: unreadable snapshot gives no sample");
+    free(b);
+
+    pq[0].status = NGX_AUTOCERT_METRICS_PQ_VALID;
+    b = render(&s, &len);
+    CHECK(b != NULL
+          && strstr(b, "autocert_pq_renewal_window_start_timestamp_seconds{")
+             != NULL
+          && strstr(b, "autocert_pq_renewal_window_end_timestamp_seconds{")
+             != NULL,
+          "window: the same validity gives both samples");
+    free(b);
+}
+
+
 int
 main(void)
 {
@@ -649,6 +968,8 @@ main(void)
     test_omitted_families();
     test_overflow();
     test_boundaries();
+    test_order_table();
+    test_order_families();
 
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);

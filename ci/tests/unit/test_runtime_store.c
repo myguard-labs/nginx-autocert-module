@@ -14,6 +14,7 @@
 #include "ngx_http_autocert_conf.h"
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_requests.h"
+#include "ngx_autocert_metrics.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -233,6 +234,19 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *zone, ngx_str_t *host,
     return NGX_OK;
 }
 
+static unsigned metrics_calls;
+
+void
+ngx_autocert_metrics_order_done(ngx_cycle_t *cycle, ngx_str_t *name,
+    ngx_uint_t key_type, ngx_int_t rc)
+{
+    (void) cycle;
+    (void) name;
+    (void) key_type;
+    (void) rc;
+    metrics_calls++;
+}
+
 static ngx_int_t ngx_autocert_order_fsync_dirfd(ngx_autocert_order_t *, int,
     const char *);
 static void ngx_autocert_order_rm_staging_at(ngx_autocert_order_t *, int,
@@ -364,7 +378,7 @@ static void
 complete(ngx_autocert_order_t *order, ngx_int_t rc)
 {
     unsigned before = marker_calls, states = state_calls;
-    unsigned issuances = issuance_calls;
+    unsigned issuances = issuance_calls, metrics = metrics_calls;
     time_t hold = ca_state.pqc_retry_after;
     time_t expected = order->retry_after > hold ? order->retry_after : hold;
     ngx_autocert_order_complete(order, rc);
@@ -376,6 +390,8 @@ complete(ngx_autocert_order_t *order, ngx_int_t rc)
     CHECK(issuance_calls - issuances
           == (unsigned) (ngx_autocert_sched_runtime && rc == NGX_OK),
           "only successful runtime callback records issuance");
+    CHECK(metrics_calls - metrics == (unsigned) !ngx_autocert_sched_runtime,
+          "only a configured name's order is counted in the metrics");
     CHECK(state_calls - states
           == (unsigned) (ngx_autocert_sched_runtime && rc != NGX_OK),
           "only failed runtime callback records a generic transition");

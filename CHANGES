@@ -1,5 +1,13 @@
 Changes unreleased
 
+    *) Feature: autocert_metrics now exports order results per configured
+       name: autocert_orders_total (success, failure),
+       autocert_pq_orders_total (also declined, when the CA does not offer
+       the ML-DSA-65 profile), the time of the last order of each kind, and
+       the renewal window the CA suggests for an ML-DSA-65 certificate. The
+       counters survive a reload. They use a 512 KB shared memory zone that
+       exists only when a location uses autocert_metrics.
+
     *) Bugfix: a certificate whose lifetime was at or below
        autocert_renew_before (for example a 6-day certificate with the
        default 7d) was renewed again as soon as it was issued. The renewal
