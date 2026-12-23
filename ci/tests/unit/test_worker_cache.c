@@ -465,6 +465,19 @@ cache_check_chain(SSL *ssl, X509 *x, EVP_PKEY *pk, STACK_OF(X509) *chain)
     return fake_chain_rv;
 }
 
+/* One-shot failure of the next chain install, as an allocation failure. */
+static int fail_set1_chain;
+
+static long
+cache_set1_chain(SSL *ssl, STACK_OF(X509) *chain)
+{
+    if (fail_set1_chain) {
+        fail_set1_chain = 0;
+        return 0;
+    }
+    return SSL_ctrl(ssl, SSL_CTRL_CHAIN, 1, chain);
+}
+
 static int
 cache_ssl_version(const SSL *ssl)
 {
@@ -501,6 +514,8 @@ cache_peer_ca_list(const SSL *ssl)
 #define SSL_get_shared_sigalgs cache_shared_sigalgs
 #define SSL_get0_peer_CA_list cache_peer_ca_list
 #define SSL_check_chain cache_check_chain
+#undef SSL_set1_chain                   /* itself a macro over SSL_ctrl() */
+#define SSL_set1_chain cache_set1_chain
 #define ngx_calloc cache_calloc
 #define ngx_create_pool cache_pool
 #define ngx_pnalloc cache_pnalloc
@@ -2981,6 +2996,8 @@ pqs_certs(SSL *ssl)
  * inherits that pair before cert_cb runs (the shared ssl_ctx has none). A PQ
  * install that adds next to it instead of replacing it shows as two certs. */
 static SSL_CTX *pqs_seed_ctx;
+/* Set to serve in the second of the previous handshake. */
+static int pqs_same_second;
 
 static SSL_CTX *
 pqs_seeded_ctx(void)
@@ -3022,7 +3039,7 @@ pqs_serve(const char *step, const char *host, int pq)
     SSL *ssl;
 
     check_step = step;
-    ngx_cached_time->sec += 1;
+    ngx_cached_time->sec += !pqs_same_second;
     if (pq) {
         serve_ctx = pqs_seeded_ctx();
     }
@@ -3357,6 +3374,32 @@ check_pq_select(void)
     CHECK(fake_chain_calls == 1 && fake_chain_x == c->pq[0].slot.cert
           && fake_chain_pk == c->pq[0].slot.key
           && fake_chain_sk == c->pq[0].slot.chain);
+    /* A second handshake in the same cache second selects the held
+     * generation without opening the snapshot again. */
+    {
+        unsigned  opens = pq_opens;
+
+        pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+        pqs_same_second = 1;
+        SSL_free(pqs_serve("select: same cache second", PQS, 1));
+        pqs_same_second = 0;
+        CHECK(pq_opens == opens);
+    }
+    /* An accepting probe that queued an error leaves the queue empty. */
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    fake_chain_err = 1;
+    ERR_clear_error();
+    SSL_free(pqs_serve("select: check_chain accepts, error queued", PQS, 1));
+    CHECK(fake_chain_calls == 1);
+    CHECK(ERR_peek_error() == 0);
+    /* The chain install fails after the matching key was accepted: the
+     * half-set PQ pair is dropped and EC alone is presented. */
+    pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+    fail_set1_chain = 1;
+    SSL_free(pqs_serve("select: PQ chain install fails, falls to EC", PQS, 0));
+    CHECK(fail_set1_chain == 0 && fake_chain_calls == 1);
+    ERR_clear_error();
+    check_step = NULL;
 #if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
     check_pq_strict_callback(&c->pq[0].slot);
 #endif

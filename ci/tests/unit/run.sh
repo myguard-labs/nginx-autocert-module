@@ -192,6 +192,16 @@ IPIDENT_OBJS="$NGX/objs/src/core/ngx_string.o $NGX/objs/src/core/ngx_inet.o \
 	$IPIDENT_OBJS -lssl -lcrypto $SANITIZE_LIBS
 ./test_ipident
 
+# The same name check where the order calls it: ngx_autocert_order_validate_cert()
+# is sliced from the shipped order source, so dropping the call fails here.
+bash "$WORKSPACE/ci/tests/unit/extract_validate_cert.sh"
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $HTTP_INC \
+	-I"$WORKSPACE/ci/tests/unit" -o test_validate_cert \
+	"$WORKSPACE/ci/tests/unit/test_validate_cert.c" \
+	$IPIDENT_OBJS -lssl -lcrypto $SANITIZE_LIBS
+./test_validate_cert
+
 # resolv.conf parsing for the default resolver (ngx_autocert_resolvconf.h).
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -o test_resolvconf \
@@ -328,6 +338,10 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 # When the next sweep is armed: passed renewal deadlines and failure backoff.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_sched_rearm.sh"
+
+# The ML-DSA-65 metric hooks, driven by the driver code that calls them.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_pq_hooks.sh"
 
 # Compare the publisher's diagnostic with the add-hook owner without spawning it.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \

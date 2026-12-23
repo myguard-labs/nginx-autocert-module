@@ -61,8 +61,13 @@ CI_FIXED = frozenset(
         "Build&Test / e2e suite (Pebble) [nginx]",
         "CodeQL / Analyze C",
         "Experimental PQC fixture",
+        "Experimental PQC package fixture",
+        "Experimental PQC shard (1)",
+        "Experimental PQC shard (2)",
+        "Experimental PQC shard (3)",
         "Fuzzing / Fuzz regression (30s/target)",
         "Lint / Linters",
+        "PQC distro OpenSSL policy",
         "Security scanners / Security scanners",
         "Security scanners / gitleaks (full history)",
     )

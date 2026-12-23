@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # ci/linter/lint-sh.sh -- shellcheck over every *.sh / *.bash in the tree.
 #
-# -S warning, not info: the info tier (SC2015, SC2086 in safe positions) fires
-# on existing build scripts and would land this gate red on arrival, which only
-# teaches everyone to --no-verify. Same floor as the shellcheck the actionlint
-# hook runs inside `run:` blocks (SHELLCHECK_OPTS=-Swarning), so an SC2164 is
-# not ignored in a .sh file while blocking in a workflow.
+# No -S floor, same as the Validation job's `shellcheck -x` in build-test.yml:
+# info and style findings fail here too, so a gate that is green locally is
+# green in CI. Sources are followed with -x. The actionlint hook's shellcheck
+# runs inside `run:` blocks at -Swarning, a narrower check than this one.
 #
 # Usage: ci/linter/lint-sh.sh [files...]   Env: LINT_MODE=staged|all
-# Extend: raise to -S info only together with a pass that fixes the backlog.
 
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
@@ -20,5 +18,5 @@ lint_collect '\.(sh|bash)$|^\.githooks/' "$@" || exit 2
 
 echo "lint-sh: ${#FILES[@]} file(s)"
 need shellcheck "apt-get install shellcheck"
-shellcheck -S warning -x "${FILES[@]}"
+shellcheck -x "${FILES[@]}"
 say "clean"

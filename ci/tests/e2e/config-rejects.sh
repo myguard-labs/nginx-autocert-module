@@ -463,6 +463,10 @@ write_catchall "" \
 "    server { listen $V4A; server_name _ a.example.com; autocert on; }"
 run_catchall
 expect_catchall_ok "catch-all (d) local + real name" 1 1
+write_catchall "" \
+"    server { listen $V4A; server_name _ 192.0.2.1; autocert on; }"
+run_catchall
+expect_catchall_ok "catch-all (d) local + _ IP literal" 1 1
 write_catchall "autocert_challenge dns-01; autocert_dns_hook_add /bin/true;
     autocert_dns_hook_remove /bin/true;" \
 "    server { listen $V4A; server_name _; autocert on;
