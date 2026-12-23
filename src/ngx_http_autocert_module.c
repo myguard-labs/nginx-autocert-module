@@ -54,6 +54,13 @@
 #define NGX_HTTP_AUTOCERT_STAGING_MAGNOLIA_CA \
     "https://acme.insecure.exp.magnolia-ca.dev/directory"
 
+/* Google Trust Services. Both directories require EAB. */
+#define NGX_HTTP_AUTOCERT_GOOGLE_CA \
+    "https://dv.acme-v02.api.pki.goog/directory"
+
+#define NGX_HTTP_AUTOCERT_STAGING_GOOGLE_CA \
+    "https://dv.acme-v02.test-api.pki.goog/directory"
+
 #define NGX_HTTP_AUTOCERT_WK_PREFIX  "/.well-known/acme-challenge/"
 
 /* Store directory beside nginx.conf when autocert_store_path is not set. */
@@ -158,11 +165,37 @@ static ngx_conf_enum_t ngx_http_autocert_pqc_modes[] = {
 
 static ngx_conf_enum_t ngx_http_autocert_staging_presets[] = {
     { ngx_string("off"), NGX_AUTOCERT_STAGING_OFF },
-    { ngx_string("on"), NGX_AUTOCERT_STAGING_LETSENCRYPT },
+    { ngx_string("on"), NGX_AUTOCERT_STAGING_ON },
     { ngx_string("letsencrypt"), NGX_AUTOCERT_STAGING_LETSENCRYPT },
+    { ngx_string("google"), NGX_AUTOCERT_STAGING_GOOGLE },
     { ngx_string("magnolia"), NGX_AUTOCERT_STAGING_MAGNOLIA },
     { ngx_null_string, 0 }
 };
+
+/* CA names accepted by autocert_ca. Magnolia has only a test service. */
+typedef struct {
+    ngx_str_t   name;
+    ngx_str_t   production;
+    ngx_str_t   staging;
+    ngx_uint_t  id;                  /* NGX_AUTOCERT_STAGING_* */
+} ngx_http_autocert_ca_preset_t;
+
+static ngx_http_autocert_ca_preset_t ngx_http_autocert_ca_presets[] = {
+    { ngx_string("letsencrypt"), ngx_string(NGX_HTTP_AUTOCERT_DEFAULT_CA),
+      ngx_string(NGX_HTTP_AUTOCERT_STAGING_CA),
+      NGX_AUTOCERT_STAGING_LETSENCRYPT },
+    { ngx_string("google"), ngx_string(NGX_HTTP_AUTOCERT_GOOGLE_CA),
+      ngx_string(NGX_HTTP_AUTOCERT_STAGING_GOOGLE_CA),
+      NGX_AUTOCERT_STAGING_GOOGLE },
+    { ngx_string("magnolia"),
+      ngx_string(NGX_HTTP_AUTOCERT_STAGING_MAGNOLIA_CA),
+      ngx_string(NGX_HTTP_AUTOCERT_STAGING_MAGNOLIA_CA),
+      NGX_AUTOCERT_STAGING_MAGNOLIA },
+    { ngx_null_string, ngx_null_string, ngx_null_string, 0 }
+};
+
+static ngx_int_t ngx_http_autocert_check_split(ngx_conf_t *cf,
+    ngx_autocert_ca_conf_t *conf, ngx_autocert_ca_conf_t *prev);
 
 static ngx_command_t ngx_http_autocert_commands[] = {
 
@@ -210,9 +243,10 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       ngx_conf_set_str_slot, NGX_HTTP_SRV_CONF_OFFSET,
       offsetof( ngx_http_autocert_srv_conf_t, ca_conf.ca ), NULL },
 
-    /* Shorthand for a test CA directory URL; mutually exclusive with
-     * autocert_ca. Use in CI/CD to exercise the full issuance flow without
-     * consuming production rate limits. */
+    /* Selects a test CA directory: that of the CA named in autocert_ca, or of
+     * the CA named here. Not allowed with an autocert_ca URL. Use in CI/CD to
+     * exercise the full issuance flow without consuming production rate
+     * limits. */
     { ngx_string( "autocert_staging" ),
       NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
       ngx_conf_set_enum_slot, NGX_HTTP_SRV_CONF_OFFSET,
@@ -1197,6 +1231,13 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
         inherit_selector = (conf->ca_conf.ca.data == NULL
                             && conf->ca_conf.staging == NGX_CONF_UNSET_UINT);
 
+        if (!inherit_selector && conf->enable == 1
+            && ngx_http_autocert_check_split(cf, &conf->ca_conf,
+                                             &prev->ca_conf) != NGX_OK)
+        {
+            return NGX_CONF_ERROR;
+        }
+
         if (inherit_selector) {
             conf->ca_conf.ca = prev->ca_conf.ca;
             conf->ca_conf.staging = prev->ca_conf.staging;
@@ -1249,34 +1290,206 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
 }
 
 
+static ngx_http_autocert_ca_preset_t *
+ngx_http_autocert_find_ca(ngx_str_t *name)
+{
+    ngx_http_autocert_ca_preset_t  *p;
+
+    for (p = ngx_http_autocert_ca_presets; p->name.len != 0; p++) {
+        if (name->len == p->name.len
+            && ngx_strncmp(name->data, p->name.data, name->len) == 0)
+        {
+            return p;
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * The directory that autocert_ca plus autocert_staging select, or NULL if the
+ * pair is not valid.
+ */
+static ngx_str_t *
+ngx_http_autocert_directory(ngx_str_t *ca, ngx_uint_t staging)
+{
+    ngx_uint_t                      id;
+    ngx_http_autocert_ca_preset_t  *preset, *p;
+
+    preset = NULL;
+
+    if (ca->data != NULL) {
+        preset = ngx_http_autocert_find_ca(ca);
+
+        if (preset == NULL) {
+            return staging == NGX_AUTOCERT_STAGING_OFF
+                   && ngx_strnstr(ca->data, "://", ca->len) != NULL
+                   ? ca : NULL;
+        }
+    }
+
+    id = staging;
+    if (id == NGX_AUTOCERT_STAGING_OFF || id == NGX_AUTOCERT_STAGING_ON) {
+        id = preset != NULL ? preset->id : NGX_AUTOCERT_STAGING_LETSENCRYPT;
+    }
+
+    if (preset != NULL && preset->id != id) {
+        return NULL;
+    }
+
+    for (p = ngx_http_autocert_ca_presets; p->id != id; p++) {
+        /* void */
+    }
+
+    return staging != NGX_AUTOCERT_STAGING_OFF ? &p->staging : &p->production;
+}
+
+
+/*
+ * A server that sets one of autocert_ca / autocert_staging replaces both. When
+ * a CA name is involved, inheriting the other directive could be meant instead.
+ * Reject if both readings are valid and select different directories.
+ */
+static ngx_int_t
+ngx_http_autocert_check_split(ngx_conf_t *cf, ngx_autocert_ca_conf_t *conf,
+    ngx_autocert_ca_conf_t *prev)
+{
+    ngx_str_t    ca, *alone, *merged;
+    ngx_uint_t   staging;
+
+    if (ngx_http_autocert_find_ca(&prev->ca) == NULL
+        && ngx_http_autocert_find_ca(&conf->ca) == NULL
+        && prev->staging != NGX_AUTOCERT_STAGING_GOOGLE
+        && conf->staging != NGX_AUTOCERT_STAGING_GOOGLE)
+    {
+        return NGX_OK;
+    }
+
+    staging = conf->staging;
+    ngx_conf_init_uint_value(staging, NGX_AUTOCERT_STAGING_OFF);
+    alone = ngx_http_autocert_directory(&conf->ca, staging);
+
+    ca = conf->ca.data != NULL ? conf->ca : prev->ca;
+    if (conf->staging == NGX_CONF_UNSET_UINT) {
+        staging = prev->staging;
+        ngx_conf_init_uint_value(staging, NGX_AUTOCERT_STAGING_OFF);
+
+    } else if (ca.data == NULL
+               && prev->staging == NGX_AUTOCERT_STAGING_GOOGLE)
+    {
+        /* "autocert_staging google" also names the CA. */
+        ngx_str_set(&ca, "google");
+    }
+    merged = ngx_http_autocert_directory(&ca, staging);
+
+    if (alone != NULL && merged != NULL
+        && (alone->len != merged->len
+            || ngx_strncmp(alone->data, merged->data, alone->len) != 0))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "ambiguous CA: this server block alone selects \"%V\", with the "
+            "http settings it selects \"%V\"; set both \"autocert_ca\" "
+            "and \"autocert_staging\" in the server block", alone, merged);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Turn autocert_ca (URL, CA name or unset) and autocert_staging into the
+ * directory URL. require_eab is off for the http{} default, because a server
+ * may add the EAB credentials there.
+ */
+static ngx_int_t
+ngx_http_autocert_select_ca(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac,
+    ngx_uint_t require_eab)
+{
+    ngx_uint_t                      id;
+    ngx_http_autocert_ca_preset_t  *preset, *p;
+
+    preset = NULL;
+
+    if (cac->ca.data != NULL) {
+        preset = ngx_http_autocert_find_ca(&cac->ca);
+
+        if (preset == NULL) {
+            if (ngx_strnstr(cac->ca.data, "://", cac->ca.len) == NULL) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                    "unknown CA \"%V\" in \"autocert_ca\": use a directory "
+                    "URL, \"letsencrypt\", \"google\" or \"magnolia\"",
+                    &cac->ca);
+                return NGX_ERROR;
+            }
+
+            if (cac->staging != NGX_AUTOCERT_STAGING_OFF) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                    "\"autocert_staging\" and \"autocert_ca\" are mutually "
+                    "exclusive with a CA URL");
+                return NGX_ERROR;
+            }
+
+            return NGX_OK;
+        }
+    }
+
+    id = cac->staging;
+    if (id == NGX_AUTOCERT_STAGING_OFF || id == NGX_AUTOCERT_STAGING_ON) {
+        id = preset != NULL ? preset->id : NGX_AUTOCERT_STAGING_LETSENCRYPT;
+    }
+
+    if (preset != NULL && preset->id != id) {
+        for (p = ngx_http_autocert_ca_presets; p->id != id; p++) {
+            /* void */
+        }
+
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "\"autocert_ca %V\" and \"autocert_staging %V\" name different "
+            "CAs", &preset->name, &p->name);
+        return NGX_ERROR;
+    }
+
+    for (preset = ngx_http_autocert_ca_presets; preset->id != id; preset++) {
+        /* void */
+    }
+
+    if (require_eab && id == NGX_AUTOCERT_STAGING_GOOGLE
+        && (cac->eab_kid.data == NULL || cac->eab_hmac_key.data == NULL))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "CA \"google\" requires External Account Binding: set "
+            "\"autocert_eab_kid\" and \"autocert_eab_hmac_key\"");
+        return NGX_ERROR;
+    }
+
+    cac->ca = cac->staging != NGX_AUTOCERT_STAGING_OFF
+              ? preset->staging : preset->production;
+
+    /* A Magnolia name selects the preset's origin policy and account. */
+    if (id == NGX_AUTOCERT_STAGING_MAGNOLIA) {
+        cac->staging = NGX_AUTOCERT_STAGING_MAGNOLIA;
+    }
+
+    return NGX_OK;
+}
+
+
 /*
  * M4: default + validate one server's effective CA config, in place. Mirrors
  * the logic that lived in init_main_conf when the CA knobs were http{}-global:
- * staging<->ca mutual exclusion, default/staging CA URL, ca_certificate made
- * absolute (the worker-0 driver loads it with a plain OpenSSL call from an
- * undefined CWD), and EAB key-id<->HMAC both-or-neither. Run per distinct
- * effective server ca_conf in postconfig, before grouping names.
+ * CA selection (see above), ca_certificate made absolute (the worker-0 driver
+ * loads it with a plain OpenSSL call from an undefined CWD), and EAB
+ * key-id<->HMAC both-or-neither. Run per distinct effective server ca_conf in
+ * postconfig, before grouping names.
  */
 static ngx_int_t
-ngx_http_autocert_resolve_ca_conf(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac)
+ngx_http_autocert_resolve_ca_conf(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac,
+    ngx_uint_t require_eab)
 {
-    if (cac->staging != NGX_AUTOCERT_STAGING_OFF) {
-        if (cac->ca.data != NULL) {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                "\"autocert_staging\" and \"autocert_ca\" are mutually "
-                "exclusive");
-            return NGX_ERROR;
-        }
-
-        if (cac->staging == NGX_AUTOCERT_STAGING_MAGNOLIA) {
-            ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_STAGING_MAGNOLIA_CA);
-
-        } else {
-            ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_STAGING_CA);
-        }
-
-    } else if (cac->ca.data == NULL) {
-        ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_DEFAULT_CA);
+    if (ngx_http_autocert_select_ca(cf, cac, require_eab) != NGX_OK) {
+        return NGX_ERROR;
     }
 
     if (cac->ca_certificate.len != 0
@@ -2821,12 +3034,13 @@ ngx_http_autocert_name_without_tls443(ngx_http_core_main_conf_t *cmcf,
 /*
  * When autocert_challenge is not set, use tls-alpn-01 if every name of an
  * enabled server has a TLS listener on port 443 in an enabled server (for an IP
- * address: as its default server), else http-01 for the instance with a notice.
- * That tls-alpn-01 is not final: an order answers http-01 if its CA offers no
- * tls-alpn-01. Report http-01 when no enabled server has a plain listener on
- * port 80. An explicit tls-alpn-01 is not reported: port 443 may be forwarded
- * to another port. autocert_wildcard needs dns-01 either way and keeps its
- * existing error.
+ * address: as its default server) and no enabled server is on the Magnolia CA,
+ * which offers no tls-alpn-01; else http-01 for the instance with a notice. A
+ * default of tls-alpn-01 is not final: an order answers http-01 if its CA
+ * offers no tls-alpn-01. Report http-01 when no enabled server has a plain
+ * listener on port 80. An explicit tls-alpn-01 is not reported: port 443 may be
+ * forwarded to another port. autocert_wildcard needs dns-01 either way and
+ * keeps its existing error.
  */
 static ngx_int_t
 ngx_http_autocert_default_challenge(ngx_conf_t *cf,
@@ -2841,8 +3055,9 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
     ngx_array_t                    *tls;
     ngx_http_server_name_t         *sn, *lacking;
     ngx_http_autocert_sn_t         *key;
-    ngx_http_core_srv_conf_t      **cscfp, *server;
+    ngx_http_core_srv_conf_t      **cscfp, *server, *magnolia;
     ngx_http_autocert_srv_conf_t   *ascf;
+    ngx_http_autocert_ca_preset_t  *preset;
 
     tls = ngx_array_create(cf->temp_pool, 8, sizeof(ngx_http_autocert_sn_t));
     if (tls == NULL) {
@@ -2855,6 +3070,7 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
     enabled80 = 0;
     tls443 = 0;
     ip = 0;
+    magnolia = NULL;
 
     cscfp = cmcf->servers.elts;
     for (s = 0; s < cmcf->servers.nelts; s++) {
@@ -2867,6 +3083,16 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
                 && ascf->wildcards != NULL && ascf->wildcards->nelts != 0)
             {
                 wildcard = 1;
+            }
+
+            /* Merged, not yet resolved: a CA name or a staging selector. */
+            preset = ngx_http_autocert_find_ca(&ascf->ca_conf.ca);
+
+            if (ascf->ca_conf.staging == NGX_AUTOCERT_STAGING_MAGNOLIA
+                || (preset != NULL
+                    && preset->id == NGX_AUTOCERT_STAGING_MAGNOLIA))
+            {
+                magnolia = cscfp[s];
             }
         }
     }
@@ -2919,7 +3145,7 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
         lacking = ngx_http_autocert_name_without_tls443(cmcf, tls, &server,
                                                         &ip);
 
-        if (tls443 && lacking == NULL) {
+        if (tls443 && lacking == NULL && magnolia == NULL) {
             amcf->challenge = NGX_HTTP_AUTOCERT_CHALLENGE_TLS_ALPN_01;
             amcf->http01_fallback = http01;
             return NGX_OK;
@@ -2928,7 +3154,16 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
         amcf->challenge = NGX_HTTP_AUTOCERT_CHALLENGE_HTTP_01;
 
         if (enabled && !wildcard) {
-            if (lacking != NULL && ip) {
+            if (magnolia != NULL) {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                    "autocert: using http-01 because CA \"magnolia\" offers no "
+                    "tls-alpn-01; set \"autocert_challenge\" to choose another "
+                    "challenge (server in %s:%ui)",
+                    magnolia->file_name ? magnolia->file_name
+                                        : (u_char *) "(unknown)",
+                    magnolia->line);
+
+            } else if (lacking != NULL && ip) {
                 ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                     "autocert: using http-01 because the default server on "
                     "port 443 for IP address \"%V\" is not known to have "
@@ -3030,7 +3265,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         /* The main-level srv_conf never goes through the child merge.
          * Apply the same default here before resolving its CA. */
         ngx_conf_init_uint_value(dflt.staging, NGX_AUTOCERT_STAGING_OFF);
-        if (ngx_http_autocert_resolve_ca_conf(cf, &dflt) != NGX_OK) {
+        if (ngx_http_autocert_resolve_ca_conf(cf, &dflt, 0) != NGX_OK) {
             return NGX_ERROR;
         }
     }
@@ -3063,7 +3298,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         }
 
         /* M4: this server's effective (merged) CA config, resolved + validated
-         * in place — defaults the CA URL, applies staging<->ca exclusion, makes
+         * in place — defaults the CA URL, applies the CA selection rules, makes
          * ca_certificate absolute, enforces EAB both-or-neither. Must run
          * before looking up the CA group.
          * The ca_list entry itself is created LAZILY below, only when a
@@ -3071,7 +3306,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
          * server never makes an empty CA group (the invariant M5 relies on). */
         cac = ngx_http_autocert_effective_ca(amcf, ascf);
 
-        if (ngx_http_autocert_resolve_ca_conf(cf, cac) != NGX_OK) {
+        if (ngx_http_autocert_resolve_ca_conf(cf, cac, 1) != NGX_OK) {
             return NGX_ERROR;
         }
 

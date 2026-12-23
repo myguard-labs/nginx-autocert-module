@@ -133,10 +133,13 @@ typedef enum {
     NGX_AUTOCERT_PQC_REQUIRE_GROUPS
 } ngx_autocert_pqc_status_e;
 
-/* autocert_staging presets. "on" is an alias for LETSENCRYPT. */
+/* autocert_staging values. ON means the CA named in autocert_ca, else
+ * LETSENCRYPT. The names also identify the autocert_ca presets. */
 #define NGX_AUTOCERT_STAGING_OFF          0
 #define NGX_AUTOCERT_STAGING_LETSENCRYPT  1
 #define NGX_AUTOCERT_STAGING_MAGNOLIA     2
+#define NGX_AUTOCERT_STAGING_GOOGLE       3
+#define NGX_AUTOCERT_STAGING_ON           4
 
 /*
  * multi-CA M1 (#15 residual): the CA-identifying knobs grouped into one struct

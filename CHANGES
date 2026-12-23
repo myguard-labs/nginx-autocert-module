@@ -1,5 +1,15 @@
 Changes unreleased
 
+    *) Feature: autocert_ca accepts the names letsencrypt, google and
+       magnolia besides a URL. autocert_staging accepts google, and
+       "autocert_staging on" selects the staging directory of the named CA.
+       google requires autocert_eab_kid and autocert_eab_hmac_key. With
+       autocert_challenge unset, a server using magnolia selects http-01, as
+       that CA offers no tls-alpn-01.
+
+    *) Change: an autocert_ca value that is neither a URL nor a CA name now
+       fails the configuration test.
+
     *) Change: with autocert_challenge unset, the module now uses
        tls-alpn-01 instead of http-01 when every name of a server with
        autocert on has a "443 ssl" listener, with or without a port-80
