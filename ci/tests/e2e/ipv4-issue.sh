@@ -203,7 +203,8 @@ echo "✓ certificate provisioned (finalize -> poll -> download -> store)"
 # Pebble echoes the identifier back on the order. Seeing type "ip" in its log
 # proves the module sent {"type":"ip"}, not {"type":"dns"} — a "dns" identifier
 # holding a dotted quad would be a silent spec violation that still issues.
-if docker logs "$PEBBLE_NAME" 2>&1 | grep -q '"type":"dns","value":"'"${HOST_IP}"'"'; then
+pebble_log=$(docker logs "$PEBBLE_NAME" 2>&1)
+if grep -q '"type":"dns","value":"'"${HOST_IP}"'"' <<< "$pebble_log"; then
     echo "::error::module ordered the IP as a dns identifier (RFC 8738 violation)"
     exit 1
 fi
@@ -222,7 +223,7 @@ echo "✓ store segment is the verbatim IPv4 literal (${HOST_IP})"
 SAN=$(openssl x509 -in "$CHAIN" -noout -ext subjectAltName 2>/dev/null)
 echo "$SAN" | grep -q "IP Address:${HOST_IP}" \
     || { echo "::error::leaf SAN has no iPAddress:${HOST_IP} (got: $SAN)"; exit 1; }
-echo "$SAN" | grep -q "DNS:" \
+grep -q "DNS:" <<< "$SAN" \
     && { echo "::error::leaf SAN carries a DNS name for an IP identifier (got: $SAN)"; exit 1; }
 echo "✓ leaf SAN is an iPAddress (RFC 8738), with no DNS SAN"
 

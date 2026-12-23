@@ -96,7 +96,7 @@ run_case() {
                 printf '%s\n' "$out" | sed 's/^/    /'; fails=$((fails+1))
             else echo "✓ [$label] matched -t OK"; fi ;;
         guard)
-            if printf '%s' "$out" | grep -q 'autocert: ngx_http_ssl_srv_conf_t ABI mismatch'; then
+            if grep -q 'autocert: ngx_http_ssl_srv_conf_t ABI mismatch' <<< "$out"; then
                 echo "✓ [$label] mismatch refused by ABI guard (exit $rc, no crash)"
             else
                 echo "::error::[$label] mismatch NOT caught by guard (exit $rc)"

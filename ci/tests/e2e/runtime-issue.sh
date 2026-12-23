@@ -255,7 +255,7 @@ echo "$san" | grep -qF "DNS:${RUNTIME_HOST}" \
 cn=$(echo | openssl s_client -connect "127.0.0.1:${TLS_PORT}" \
         -servername "$RUNTIME_HOST" 2>/dev/null \
         | openssl x509 -noout -subject 2>/dev/null || true)
-echo "$cn" | grep -q "M7 dummy" && { echo "::error::runtime SNI served the M7 dummy cert, not the issued one"; exit 1; }
+grep -q "M7 dummy" <<< "$cn" && { echo "::error::runtime SNI served the M7 dummy cert, not the issued one"; exit 1; }
 echo "✓ ${RUNTIME_HOST} served the ACME-issued cert via cert_cb SNI fallback (A4)"
 
 #
@@ -285,10 +285,12 @@ pid_gone "$MASTER" || { echo "::error::master $MASTER did not exit on -s stop"; 
 # Nothing may still hold the shm/ports: any surviving process would keep the
 # old mapping alive and invalidate the whole point of this restart.
 for _ in $(seq 1 50); do
-    ss -ltn 2>/dev/null | grep -q ":$TLS_PORT " || break
+    listeners=$(ss -ltn 2>/dev/null)
+    grep -q ":$TLS_PORT " <<< "$listeners" || break
     sleep 0.2
 done
-ss -ltn 2>/dev/null | grep -q ":$TLS_PORT " \
+listeners=$(ss -ltn 2>/dev/null)
+grep -q ":$TLS_PORT " <<< "$listeners" \
     && { echo "::error::something still listens on :$TLS_PORT after stop"; ss -ltnp; exit 1; }
 echo "✓ master gone, no listener left: shm segment destroyed"
 
@@ -334,7 +336,7 @@ done
 cn=$(echo | openssl s_client -connect "127.0.0.1:${TLS_PORT}" \
         -servername "$RUNTIME_HOST" 2>/dev/null \
         | openssl x509 -noout -subject 2>/dev/null || true)
-echo "$cn" | grep -q "M7 dummy" \
+grep -q "M7 dummy" <<< "$cn" \
     && { echo "::error::post-restart SNI served the M7 dummy cert, not the restored one"; exit 1; }
 echo "✓ ${RUNTIME_HOST} re-served from the restored state"
 

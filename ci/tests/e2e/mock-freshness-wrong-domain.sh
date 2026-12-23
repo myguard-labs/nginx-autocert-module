@@ -266,7 +266,7 @@ SAN="$(openssl x509 -in "$PREFIX/store/$NAME/fullchain.pem" -noout -ext subjectA
 echo "stored SAN now: $SAN"
 printf '%s\n' "$SAN" | grep -q "DNS:$NAME" \
     || { echo "::error::replacement leaf does not cover $NAME"; exit 1; }
-if printf '%s\n' "$SAN" | grep -q "DNS:$WRONG"; then
+if grep -q "DNS:$WRONG" <<< "$SAN"; then
     echo "::error::wrong-domain leaf still present"; exit 1
 fi
 echo "✓ replacement leaf covers $NAME (wrong-domain leaf gone)"

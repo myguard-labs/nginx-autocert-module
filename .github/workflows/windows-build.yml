@@ -1,4 +1,4 @@
-# sync-sha: b1d959770b43d995e0f7d91224ccf5c10ade77ebbc82b9fc2cd2d05899f52505
+# sync-sha: 78797c3af6d18ec481bbfd26775734d77e0242ea058432241ddd118fac1d0cfe
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -1593,6 +1593,10 @@ jobs:
           # 'Continue' for the rest of the step instead of restoring 'Stop'.
           $prev = $ErrorActionPreference
 
+          # Readers held across the renewal; closed in the outer finally.
+          $heldEc  = $null
+          $heldRsa = $null
+
           function Get-Serial([string]$path) {
             if (-not (Test-Path $path)) { return $null }
             try {
@@ -1787,6 +1791,16 @@ jobs:
             Move-Item "$root/logs/error.log" "$root/logs/error.pass1.log" -Force `
               -ErrorAction SilentlyContinue
 
+            # Hold both live chains open while the renewal replaces them. The
+            # share mode admits every access the module asks for (the hardlink
+            # seeding opens the other keytype's chain with DELETE) and the
+            # openssl reads below, so only the replacement itself is on test.
+            # Absolute paths: .NET does not follow the PowerShell location.
+            $heldEc  = [IO.File]::Open((Resolve-Path $chain).Path, 'Open', 'Read',
+                                       'ReadWrite, Delete')
+            $heldRsa = [IO.File]::Open((Resolve-Path $chainRsa).Path, 'Open', 'Read',
+                                       'ReadWrite, Delete')
+
             $proc2 = Start-Process -FilePath (Resolve-Path .\objs\nginx.exe) `
                        -ArgumentList '-p', $root, '-c', 'conf/nginx.conf' `
                        -PassThru -NoNewWindow
@@ -1827,6 +1841,31 @@ jobs:
               if ($aged -lt 2) {
                 throw "pass 2: only $aged of 2 certificates were renewed for their age"
               }
+
+              # The held handles must still read the replaced certificate and
+              # the live path the new one. Another renewal may have landed
+              # since, so the live serial is only required to differ.
+              foreach ($r in @(
+                  @{ Name = 'EC';  Held = $heldEc;  Live = $chain;    Old = $serial1Ec },
+                  @{ Name = 'RSA'; Held = $heldRsa; Live = $chainRsa; Old = $serial1Rsa })) {
+                $copy = Join-Path (Resolve-Path $root).Path "held.$($r.Name).pem"
+                $out = [IO.File]::Create($copy)
+                try {
+                  $r.Held.Position = 0
+                  $r.Held.CopyTo($out)
+                } finally {
+                  $out.Dispose()
+                }
+                $heldSerial = Get-Serial $copy
+                if ($heldSerial -ne $r.Old) {
+                  throw "held $($r.Name) reader: got '$heldSerial', want the old certificate $($r.Old)"
+                }
+                $liveSerial = Get-Serial $r.Live
+                if (-not $liveSerial -or $liveSerial -eq $r.Old) {
+                  throw "live $($r.Name) path: got '$liveSerial', want a certificate newer than $($r.Old)"
+                }
+              }
+              Write-Host "OK replaced both live chains under open readers (old content held, new content live)"
 
               # The renewed EC pair must be internally consistent: a torn commit
               # that published a new chain beside the old key would show up
@@ -1902,6 +1941,8 @@ jobs:
             }
           }
           finally {
+            if ($heldEc) { $heldEc.Dispose() }
+            if ($heldRsa) { $heldRsa.Dispose() }
             if ($pebbleProc -and -not $pebbleProc.HasExited) {
               Stop-Process -Id $pebbleProc.Id -Force -ErrorAction SilentlyContinue
               $pebbleProc.WaitForExit(10000) | Out-Null

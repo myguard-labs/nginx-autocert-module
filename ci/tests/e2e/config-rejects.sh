@@ -61,7 +61,7 @@ EOF
         printf '%s\n' "$out" | sed 's/^/    /'
         return 1
     fi
-    if ! printf '%s' "$out" | grep -q "$want"; then
+    if ! grep -q "$want" <<< "$out"; then
         echo "::error::$label: rejected, but not for the expected reason ($want)"
         printf '%s\n' "$out" | sed 's/^/    /'
         return 1
@@ -252,7 +252,7 @@ EOF
         echo "::error::$label: config ACCEPTED but should be rejected"
         printf '%s\n' "$out" | sed 's/^/    /'; return 1
     fi
-    printf '%s' "$out" | grep -q "$want" || {
+    grep -q "$want" <<< "$out" || {
         echo "::error::$label: rejected, but not for expected reason ($want)"
         printf '%s\n' "$out" | sed 's/^/    /'; return 1; }
     echo "✓ $label rejected at config time"

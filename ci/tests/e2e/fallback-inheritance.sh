@@ -140,6 +140,37 @@ serve_store() {
 	stop_server
 	echo "PASS $label"
 }
+# The handshake must end in the alert ssl_reject_handshake sends, with no
+# certificate, both with and without SNI.
+serve_reject() {
+	local label="$1" out="" i host
+	local -a sni
+	accept
+	"$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/nginx.conf" \
+		>"$PREFIX/start.out" 2>&1 &
+	pid=$!
+	for host in '' served.example.com; do
+		sni=(-noservername)
+		[ -z "$host" ] || sni=(-servername "$host")
+		for ((i = 0; i < 100; i++)); do
+			out=$(timeout 3 openssl s_client -connect "127.0.0.1:$PORT" \
+				"${sni[@]}" </dev/null 2>&1 || true)
+			# Retry only while the listener is not up yet.
+			grep -q 'Connection refused' <<<"$out" || break
+			kill -0 "$pid" 2>/dev/null || break
+			sleep 0.05
+		done
+		if ! grep -q 'unrecognized name' <<<"$out" ||
+			grep -q 'BEGIN CERTIFICATE' <<<"$out"; then
+			cat "$PREFIX/start.out" "$PREFIX/logs/error.log"
+			printf '%s\n' "$out"
+			echo "FAIL $label: handshake for SNI '${host:-none}' was not rejected"
+			return 1
+		fi
+	done
+	stop_server
+	echo "PASS $label"
+}
 server="listen $PORT ssl; server_name served.example.com;"
 write_config "$inherited server { $server autocert on; }"
 serve http-before inherited
@@ -178,9 +209,14 @@ write_config "autocert on;
 server { listen $PORT ssl default_server; server_name other.example.com; $explicit }
 server { $server }"
 serve_store global-non-default
+# Catch-all names get no certificate, but an inherited enable still has to
+# leave their TLS listener loadable and serving the bootstrap leaf.
+write_config "autocert on; server { listen $PORT ssl; server_name _; }"
+serve global-catchall-underscore bootstrap
+write_config "autocert on; server { listen $PORT ssl; server_name \"\"; }"
+serve global-catchall-empty bootstrap
 write_config "autocert on; server { listen $PORT ssl; ssl_reject_handshake on; }"
-accept
-echo 'PASS global-enable reject-handshake server'
+serve_reject global-reject-handshake
 # It must not seed the shared template or a plain server: a seeded one would
 # build an SSL_CTX and trip over this http-level client verification.
 write_config "autocert on; ssl_verify_client on;
@@ -203,4 +239,4 @@ write_config 'map $ssl_server_name $cert_path { default /missing.pem; }
 ssl_certificate $cert_path; ssl_certificate_key $cert_path;
 server { '"$server"' autocert on; }'
 reject inherited-variable-certificate 'variable "ssl_certificate"'
-echo 'PASS fallback inheritance: 20 cases'
+echo 'PASS fallback inheritance: 22 cases'

@@ -252,7 +252,7 @@ echo "$san" | grep -qF "DNS:${RUNTIME_HOST}" \
 cn=$(echo | openssl s_client -connect "127.0.0.1:${TLS_PORT}" \
         -servername "$RUNTIME_HOST" 2>/dev/null \
         | openssl x509 -noout -subject 2>/dev/null || true)
-echo "$cn" | grep -q "M7 dummy" \
+grep -q "M7 dummy" <<< "$cn" \
     && { echo "::error::served the M7 dummy cert, not the issued one"; exit 1; }
 echo "✓ ${RUNTIME_HOST} served the ACME-issued cert (A4 cert_cb, from requests_zone)"
 

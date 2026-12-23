@@ -71,7 +71,8 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 HAS_HTTP2=0
-"$SERVER_BIN" -V 2>&1 | grep -q -- '--with-http_v2_module' && HAS_HTTP2=1
+build_info=$("$SERVER_BIN" -V 2>&1)
+grep -q -- '--with-http_v2_module' <<< "$build_info" && HAS_HTTP2=1
 
 # The nginx and angie jobs share one self-hosted runner pool with no
 # concurrency group, and this script starts by rm -rf'ing its prefix -- so two

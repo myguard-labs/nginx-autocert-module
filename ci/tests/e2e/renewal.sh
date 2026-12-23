@@ -246,7 +246,10 @@ echo "✓ both domains provisioned (multi-name): A=$SERIAL_A1 B=$SERIAL_B1"
 age_cert() {
     python3 - "$PREFIX/store/$1" "$1" <<'PY'
 import datetime
+import os
+import stat
 import sys
+import tempfile
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -268,8 +271,15 @@ leaf = (
     .add_extension(x509.SubjectAlternativeName([x509.DNSName(domain)]), False)
     .sign(key, hashes.SHA256())
 )
-with open(directory + "/fullchain.pem", "wb") as handle:
+# The server is running: never let it see a half-written chain.
+chain = os.path.realpath(directory + "/fullchain.pem")
+old = os.stat(chain)
+fd, temp = tempfile.mkstemp(dir=os.path.dirname(chain))
+with os.fdopen(fd, "wb") as handle:
     handle.write(leaf.public_bytes(serialization.Encoding.PEM))
+    os.fchown(handle.fileno(), old.st_uid, old.st_gid)
+    os.fchmod(handle.fileno(), stat.S_IMODE(old.st_mode))
+os.replace(temp, chain)
 PY
 }
 
