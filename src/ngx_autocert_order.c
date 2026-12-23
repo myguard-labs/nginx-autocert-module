@@ -201,9 +201,16 @@ static ngx_int_t ngx_autocert_order_fsync_dirfd(ngx_autocert_order_t *order,
 static void ngx_autocert_order_rm_staging_at(ngx_autocert_order_t *order,
     int cfd, const char *leaf, const char *dir);
 static ngx_int_t ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order,
-    int cfd, const char *dir, int sfd, ngx_uint_t skip_kt);
+    int cfd, const char *dir, int sfd, ngx_uint_t skip_kt,
+    ngx_uint_t *left_out);
 static ngx_int_t ngx_autocert_order_swap_dirs_at(ngx_autocert_order_t *order,
     int cfd, const char *staging, const char *dir);
+#if !(NGX_WIN32)
+static ngx_int_t ngx_autocert_order_set_aside_at(ngx_autocert_order_t *order,
+    int cfd, u_char *staging);
+#endif
+static void ngx_autocert_order_keep_left_out_at(ngx_autocert_order_t *order,
+    int cfd, const char *leaf, const char *dir);
 #if (NGX_WIN32)
 static ngx_int_t ngx_autocert_order_publish_files_at(
     ngx_autocert_order_t *order, int cfd, const char *staging,
@@ -5321,8 +5328,8 @@ static ngx_int_t ngx_autocert_order_split_chain( ngx_str_t *full,
 
 /*
  * PEM files either layout can leave in a <seg> dir, across BOTH keytypes.
- * Used to (a) seed staging from live so the OTHER keytype's files survive the
- * whole-dir swap, and (b) sweep a staging dir clean. Order is irrelevant.
+ * Used to tell our own files from others and to sweep a staging dir clean.
+ * Order is irrelevant.
  */
 static const char *ngx_autocert_store_files[] = {
     "privkey.pem",      "fullchain.pem",      "cert.pem",      "chain.pem",
@@ -5918,7 +5925,7 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
     size_t                content_len;
     ngx_autocert_stat_t   st;
     ngx_int_t             rc, swap;
-    ngx_uint_t            certbot;
+    ngx_uint_t            certbot, left_out;
     ngx_str_t             seg;
     const char           *priv_name, *chain_name, *leaf_name, *rest_name;
     u_char                seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
@@ -6087,7 +6094,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
      * (stale) copy of our own files; the other keytype's files pass through.
      */
     if (ngx_autocert_order_seed_staging_at(order, cfd, (char *) dir, sfd,
-                                           order->key_type) != NGX_OK)
+                                           order->key_type, &left_out)
+        != NGX_OK)
     {
         NGX_AUTOCERT_STORE_FAIL();
     }
@@ -6202,15 +6210,34 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
         return NGX_ERROR;
     }
 
+#if (NGX_WIN32)
+    left_out = 0;   /* no whole-dir swap: the live files stay in place */
+#else
+    if (left_out
+        && ngx_autocert_order_set_aside_at(order, cfd, staging) != NGX_OK)
+    {
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
+        (void) ngx_autocert_close(cfd);
+        return NGX_ERROR;
+    }
+#endif
+
     swap = ngx_autocert_order_swap_dirs_at(order, cfd, (char *) staging,
                                            (char *) dir);
 
     if (swap == NGX_OK) {
         /* POSIX: staging now holds the OLD pair. win32: the per-file publish
          * left staging holding spent copies. Either way the known files are
-         * garbage now; unknown files go back to the live dir. */
-        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
-                                         (char *) dir);
+         * garbage now, except those left out of the new dir; unknown files go
+         * back to the live dir. */
+        if (left_out) {
+            ngx_autocert_order_keep_left_out_at(order, cfd, (char *) staging,
+                                                (char *) dir);
+        } else {
+            ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                             (char *) dir);
+        }
         rc = ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir);
         (void) ngx_autocert_close(cfd);
         return rc;
@@ -6402,6 +6429,38 @@ ngx_autocert_order_restore_unknown_at(ngx_autocert_order_t *order, int cfd,
 
 
 /*
+ * Rename staging <leaf> to the first free "<seg>.~N~" and return that name in
+ * <aside>, which has room for the longest staging name. On NGX_ERROR ngx_errno
+ * is NGX_EEXIST when all names are taken.
+ */
+static ngx_int_t
+ngx_autocert_order_rename_aside_at(int cfd, const char *leaf, u_char *aside)
+{
+    size_t      len;
+    ngx_uint_t  n;
+
+    len = ngx_strlen(leaf) - (sizeof(".tmp") - 1);
+
+    for (n = 1; n <= NGX_AUTOCERT_STORE_ASIDE_MAX; n++) {
+        (void) ngx_snprintf(aside, NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp"),
+                            "%*s.~%ui~%Z", len, leaf, n);
+
+        if (ngx_autocert_renameat2(cfd, leaf, cfd, (char *) aside,
+                                   RENAME_NOREPLACE) == NGX_OK)
+        {
+            return NGX_OK;
+        }
+
+        if (ngx_errno != NGX_EEXIST) {
+            break;
+        }
+    }
+
+    return NGX_ERROR;
+}
+
+
+/*
  * Rename a staging dir that cannot be emptied to "<seg>.~N~", so it no longer
  * blocks the mkdirat of the next store. The suffix is as long as ".tmp", so the
  * name always fits, and '~' cannot occur in a domain. At most
@@ -6413,29 +6472,24 @@ static void
 ngx_autocert_order_keep_staging_at(ngx_autocert_order_t *order, int cfd,
     const char *leaf, ngx_err_t err)
 {
-    u_char      aside[NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp")];
-    size_t      len;
-    ngx_uint_t  n;
+    u_char  aside[NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp")];
+    size_t  len;
+
+    if (ngx_autocert_order_rename_aside_at(cfd, leaf, aside) == NGX_OK) {
+        ngx_log_error(NGX_LOG_WARN, order->log, err,
+                      "autocert: remove staging \"%s\" failed; kept "
+                      "with its remaining files as \"%s\"", leaf, aside);
+        return;
+    }
+
+    if (ngx_errno != NGX_EEXIST) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: remove staging \"%s\" failed and it could "
+                      "not be renamed to keep its files", leaf);
+        return;
+    }
 
     len = ngx_strlen(leaf) - (sizeof(".tmp") - 1);
-
-    for (n = 1; n <= NGX_AUTOCERT_STORE_ASIDE_MAX; n++) {
-        (void) ngx_snprintf(aside, sizeof(aside), "%*s.~%ui~%Z", len, leaf, n);
-
-        if (ngx_autocert_renameat2(cfd, leaf, cfd, (char *) aside,
-                                   RENAME_NOREPLACE) == NGX_OK)
-        {
-            ngx_log_error(NGX_LOG_WARN, order->log, err,
-                          "autocert: remove staging \"%s\" failed; kept "
-                          "with its remaining files as \"%s\"", leaf, aside);
-            return;
-        }
-
-        if (ngx_errno != NGX_EEXIST) {
-            err = ngx_errno;
-            break;
-        }
-    }
 
     ngx_log_error(NGX_LOG_ERR, order->log, err,
                   "autocert: remove staging \"%s\" failed and it cannot be "
@@ -6511,6 +6565,162 @@ ngx_autocert_order_rm_staging_at(ngx_autocert_order_t *order, int cfd,
     }
 }
 
+
+#if !(NGX_WIN32)
+/*
+ * Give the complete staging dir its "<seg>.~N~" name before the swap, for a
+ * store that leaves files of the other keytype out. The swap then puts the old
+ * live dir under that name in the same atomic step, so at no moment does a
+ * crash leave the only copy of those files under the staging name, which the
+ * next store empties. <staging> is updated to the new name.
+ */
+static ngx_int_t
+ngx_autocert_order_set_aside_at(ngx_autocert_order_t *order, int cfd,
+    u_char *staging)
+{
+    u_char  aside[NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp")];
+
+    if (ngx_autocert_order_rename_aside_at(cfd, (char *) staging, aside)
+        != NGX_OK)
+    {
+        if (ngx_errno != NGX_EEXIST) {
+            ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                          "autocert: staging dir could not be renamed to "
+                          "keep the old files of \"%V\"", &order->domain);
+            return NGX_ERROR;
+        }
+
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: no name to keep the old files of \"%V\" "
+                      "under; certificate updates fail until its old "
+                      "\".~N~\" directories are cleaned up", &order->domain);
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(staging, aside, ngx_strlen(aside) + 1);
+    return NGX_OK;
+}
+#endif
+
+
+/*
+ * After the swap: <leaf> is the old live dir under its "<seg>.~N~" name. Remove
+ * the pair this order replaced and the marker, move unknown entries back to the
+ * live <dir>, and keep the rest.
+ */
+static void
+ngx_autocert_order_keep_left_out_at(ngx_autocert_order_t *order, int cfd,
+    const char *leaf, const char *dir)
+{
+    int          fd, i;
+    const char  *names[4];
+
+    fd = ngx_autocert_openat(cfd, leaf,
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd != -1) {
+        ngx_autocert_keytype_pem_names(order->key_type, &names[0], &names[1],
+                                       &names[2], &names[3]);
+        for (i = 0; i < 4; i++) {
+            (void) ngx_autocert_unlinkat(fd, names[i], 0);
+        }
+        (void) ngx_autocert_unlinkat(fd, NGX_AUTOCERT_RUNTIME_MARKER, 0);
+        (void) ngx_autocert_close(fd);
+    }
+
+    (void) ngx_autocert_order_restore_unknown_at(order, cfd, leaf, dir);
+
+    ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                  "autocert: the files left out of \"%s\" are kept in \"%s\"",
+                  dir, leaf);
+}
+
+
+/*
+ * Copy <name> from the live dir into staging, for a file that linkat() refuses
+ * with EPERM: fs.protected_hardlinks does so for a file of another user, and
+ * some filesystems have no hardlinks. A key is copied only when serving would
+ * accept it. A copy gets our owner and mode 0600, which would put a refused key
+ * back in service instead of having it renewed.
+ *
+ * NGX_DECLINED: this file must be left out, <why> says for what reason and
+ * <err> holds the errno, if any. NGX_ERROR: a failure that a retry may cure;
+ * it is logged.
+ */
+static ngx_int_t
+ngx_autocert_order_copy_live_at(ngx_autocert_order_t *order, int lfd, int sfd,
+    const char *name, ngx_uint_t is_key, const char **why, ngx_err_t *err)
+{
+    int                  fd;
+    ngx_int_t            rc;
+    ngx_str_t            data;
+    ngx_autocert_stat_t  st;
+
+    *err = 0;
+
+    /* O_NONBLOCK: a FIFO that raced in must not stall the worker. */
+    fd = ngx_autocert_openat(lfd, name,
+                             O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd == -1) {
+        if (ngx_errno == NGX_EACCES || ngx_errno == NGX_EPERM) {
+            *err = ngx_errno;
+            *why = "not readable";
+            return NGX_DECLINED;
+        }
+        goto failed;
+    }
+
+    if (ngx_autocert_fstat(fd, &st) == -1) {
+        goto failed;
+    }
+
+    if (!S_ISREG(st.st_mode)) {
+        *why = "not a regular file";
+        rc = NGX_DECLINED;
+
+    } else if (is_key && (st.st_uid != ngx_autocert_geteuid()
+                          || (st.st_mode & (S_IRWXG | S_IRWXO))))
+    {
+        *why = "key has another owner or group/other access";
+        rc = NGX_DECLINED;
+
+    } else if (st.st_size == 0) {
+        ngx_str_null(&data);            /* chain.pem without intermediates */
+        rc = NGX_OK;
+
+    } else {
+        rc = ngx_http_autocert_read_pem(order->pool, fd, st.st_size, &data);
+        if (rc == NGX_ERROR) {
+            goto failed;
+        }
+        if (rc == NGX_ABORT) {
+            *why = "too large";
+            rc = NGX_DECLINED;
+        }
+    }
+
+    (void) ngx_autocert_close(fd);
+
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    rc = ngx_autocert_order_write_tmp_at(order, sfd, name, &data,
+                                         is_key ? 0600 : 0644);
+    OPENSSL_cleanse(data.data, data.len);
+    return rc;
+
+failed:
+
+    ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                  "autocert: seed staging copy of \"%s\" failed; "
+                  "aborting store to preserve the live cert", name);
+    if (fd != -1) {
+        (void) ngx_autocert_close(fd);
+    }
+    return NGX_ERROR;
+}
+
+
 /*
  * Dual-cert seed-from-live: hardlink every existing file in the live <dir> into
  * the fresh staging dir BEFORE this order overwrites its own keytype's pair.
@@ -6538,25 +6748,41 @@ ngx_autocert_order_rm_staging_at(ngx_autocert_order_t *order, int cfd,
  * or non-regular live file is skipped (we only carry forward real cert files).
  *
  * NOT best-effort on a PRESENT file. If an existing regular other-keytype file
- * cannot be linked into staging (cross-device, ENOSPC, permission, …), seeding
- * MUST fail: the subsequent whole-<seg> RENAME_EXCHANGE would otherwise publish
- * a live dir missing that file and the cleanup of the old dir would then
- * destroy the only copy — i.e. the other keytype's live cert is lost. So this
- * is a commit precondition; the caller aborts the store on NGX_ERROR (the
- * existing live dir is left untouched). Returns NGX_OK when staging holds a
- * faithful copy of every present other-keytype file.
+ * cannot be linked into staging (cross-device, ENOSPC, …), seeding MUST fail:
+ * the subsequent whole-<seg> RENAME_EXCHANGE would otherwise publish a live dir
+ * missing that file and the cleanup of the old dir would then destroy the only
+ * copy — i.e. the other keytype's live cert is lost. So this is a commit
+ * precondition; the caller aborts the store on NGX_ERROR (the existing live dir
+ * is left untouched).
+ *
+ * EPERM is the exception. It does not go away by itself, so failing here would
+ * throw away every certificate the CA issues. The file is copied instead, and
+ * what cannot be copied is left out with *left_out set: the caller then keeps
+ * the old live dir. A key or chain takes its whole keytype with it, never half
+ * a pair, so that the keytype becomes due; cert.pem and chain.pem only take
+ * each other.
+ *
+ * Returns NGX_OK when staging holds every present other-keytype file, except
+ * for those *left_out stands for.
  */
 static ngx_int_t
 ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order, int cfd,
-    const char *dir, int sfd, ngx_uint_t skip_kt)
+    const char *dir, int sfd, ngx_uint_t skip_kt, ngx_uint_t *left_out)
 {
     int                   lfd, i;
+    ngx_err_t             err;
+    ngx_int_t             rc;
     ngx_autocert_stat_t   st;
-    const char           *name;
-    const char           *sp, *sc, *sl, *sr;
+    const char           *name, *why = "";
+    const char           *names[4];     /* key, fullchain, cert, chain */
 
-    /* This keytype's own names — excluded from seeding (see CRITICAL above). */
-    ngx_autocert_keytype_pem_names(skip_kt, &sp, &sc, &sl, &sr);
+    *left_out = 0;
+
+    /* Only the OTHER keytype's names; never our own (see CRITICAL above). */
+    ngx_autocert_keytype_pem_names(ngx_autocert_keytype_is_rsa(skip_kt)
+                                   ? NGX_HTTP_AUTOCERT_KEY_P256
+                                   : NGX_HTTP_AUTOCERT_KEY_RSA2048,
+                                   &names[0], &names[1], &names[2], &names[3]);
 
     lfd = ngx_autocert_openat(
         cfd, dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
@@ -6577,13 +6803,8 @@ ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order, int cfd,
         return NGX_ERROR;
     }
 
-    for (i = 0; (name = ngx_autocert_store_files[i]) != NULL; i++) {
-
-        if (ngx_strcmp(name, sp) == 0 || ngx_strcmp(name, sc) == 0
-            || ngx_strcmp(name, sl) == 0 || ngx_strcmp(name, sr) == 0)
-        {
-            continue; /* this keytype overwrites it; never seed */
-        }
+    for (i = 0; i < 4; i++) {
+        name = names[i];
 
         /* Only hardlink real, regular files; skip symlinks/dirs/specials so a
          * planted non-regular entry can't be carried into staging. A missing
@@ -6604,9 +6825,13 @@ ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order, int cfd,
             continue;
         }
 
-        if (ngx_autocert_linkat(lfd, name, sfd, name, 0) == -1
-            && ngx_errno != NGX_EEXIST)
+        if (ngx_autocert_linkat(lfd, name, sfd, name, 0) == 0
+            || ngx_errno == NGX_EEXIST)
         {
+            continue;
+        }
+
+        if (ngx_errno != NGX_EPERM) {
             /* A PRESENT regular file we could not carry forward. Failing the
              * seed here keeps the live dir intact (caller aborts before any
              * swap) rather than publishing a dir that drops this file. */
@@ -6615,6 +6840,28 @@ ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order, int cfd,
                           "aborting store to preserve the live cert", name);
             (void) ngx_autocert_close(lfd);
             return NGX_ERROR;
+        }
+
+        rc = ngx_autocert_order_copy_live_at(order, lfd, sfd, name, i == 0,
+                                             &why, &err);
+        if (rc == NGX_ERROR) {
+            (void) ngx_autocert_close(lfd);
+            return NGX_ERROR;
+        }
+
+        if (rc == NGX_DECLINED) {
+            ngx_log_error(NGX_LOG_WARN, order->log, err,
+                          "autocert: cannot link or copy \"%s\" of \"%s\" "
+                          "(%s); storing the new certificate without %s",
+                          name, dir, why,
+                          i < 2 ? "the pair of that key type, which has to be "
+                                  "issued again"
+                                : "that file and its companion");
+
+            for (i = (i < 2) ? 0 : 2; i < 4; i++) {
+                (void) ngx_autocert_unlinkat(sfd, names[i], 0);
+            }
+            *left_out = 1;
         }
     }
 

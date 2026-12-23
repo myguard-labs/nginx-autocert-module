@@ -9,6 +9,8 @@
 #include <openssl/pem.h>
 #include <openssl/provider.h>
 #include <openssl/x509v3.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include "../../../src/ngx_autocert_shared.h"
 /* The nsec identity cases need the build tree configured with this module,
  * whose config probes struct stat for st_mtim/st_ctim. */
@@ -703,6 +705,43 @@ check_chain_replacement(ngx_autocert_cert_t *cert)
     puts("PASS fullchain replacement, stat/pool/short-read/EIO, close and cache retention");
 }
 
+/* A FIFO or directory in place of the chain or key is refused at once and the
+ * cached pair stays; alarm() ends a blocked open. The mtime step makes the
+ * regular chain look changed, so that the key is opened too. */
+static void
+check_not_regular(ngx_autocert_cert_t *cert)
+{
+    char chain[512], key[512], saved[512];
+    struct stat st;
+    struct timespec times[2];
+
+    snprintf(chain, sizeof(chain), "%s/config.example.com/fullchain.pem", root);
+    snprintf(key, sizeof(key), "%s/config.example.com/privkey.pem", root);
+    snprintf(saved, sizeof(saved), "%s/config.example.com/saved", root);
+
+    CHECK(rename(chain, saved) == 0 && mkfifo(chain, 0600) == 0);
+    alarm(20);
+    check_chain_reload(cert, NGX_ERROR, 0);
+    alarm(0);
+    CHECK(unlink(chain) == 0 && mkdir(chain, 0700) == 0);
+    check_chain_reload(cert, NGX_ERROR, 0);
+    CHECK(rmdir(chain) == 0 && rename(saved, chain) == 0);
+
+    CHECK(stat(chain, &st) == 0);
+    times[0] = st.st_atim;
+    times[1] = st.st_mtim;
+    times[1].tv_sec++;
+    CHECK(utimensat(AT_FDCWD, chain, times, 0) == 0);
+    CHECK(rename(key, saved) == 0 && mkfifo(key, 0600) == 0);
+    alarm(20);
+    check_chain_reload(cert, NGX_ERROR, 1);
+    alarm(0);
+    CHECK(unlink(key) == 0 && rename(saved, key) == 0);
+
+    check_chain_reload(cert, NGX_OK, 1);
+    puts("PASS fullchain and key: FIFO and directory refused without blocking");
+}
+
 /*
  * A version 1 PQ snapshot file .pqc/<segment>/<file> whose header names
  * `variant` and whose self-signed ML-DSA-65 leaf carries `san` (a SAN list
@@ -1014,6 +1053,27 @@ check_pq_snapshot_validity(void)
     CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
           == NGX_OK);
 
+    /* A UNIX socket fails to open (ENXIO): persistent, like a FIFO. */
+    {
+        int                 s;
+        char                saved[512];
+        struct sockaddr_un  addr = { .sun_family = AF_UNIX };
+
+        snprintf(addr.sun_path, sizeof(addr.sun_path),
+                 "%s/.pqc/validity.example.com/standalone", root);
+        snprintf(saved, sizeof(saved), "%s/.pqc/validity.example.com/real",
+                 root);
+        CHECK(rename(addr.sun_path, saved) == 0);
+        s = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(s != -1);
+        CHECK(bind(s, (struct sockaddr *) &addr, sizeof(addr)) == 0);
+        CHECK(close(s) == 0);
+        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na,
+                                                cycle.log) == NGX_DECLINED);
+        CHECK(unlink(addr.sun_path) == 0);
+        CHECK(rename(saved, addr.sun_path) == 0);
+    }
+
     /* An unreadable snapshot (EACCES) is persistent too; root bypasses it. */
     if (geteuid() == 0) {
         puts("SKIP PQ snapshot validity: mode 000 (running as root)");
@@ -1042,7 +1102,7 @@ check_pq_snapshot_validity(void)
     CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
           == NGX_ABORT);
 
-    puts("PASS PQ snapshot validity: absent, valid, bad mode, malformed time, other identifier, symlink, mode 000, unstorable key");
+    puts("PASS PQ snapshot validity: absent, valid, bad mode, malformed time, other identifier, symlink, socket, mode 000, unstorable key");
 }
 
 /*
@@ -3592,6 +3652,7 @@ int main(void)
     saved = lookup("config.example.com");
     CHECK(saved != NULL);
     check_chain_replacement(saved);
+    check_not_regular(saved);
     held = NULL;
     for (i = 0; i < total_hosts; i++) {
         snprintf(host, sizeof(host), "runtime%u.example.com", i);

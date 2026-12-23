@@ -253,9 +253,10 @@ typedef struct {
  * leaf is the FIRST certificate in the file (per the store layout). Returns
  * NGX_OK on success; NGX_DECLINED if the file is absent (ENOENT/ENOTDIR);
  * NGX_ABORT if the stored chain is persistently invalid (including malformed
- * PEM, malformed notAfter, or a symlinked chain entry); NGX_ERROR on a
- * transient open, BIO/system read, or allocation failure. Used by the renewal
- * scheduler (M8) to decide whether a stored cert is inside its renew window.
+ * PEM, malformed notAfter, or an entry that is a symlink or not a regular
+ * file); NGX_ERROR on a transient open, BIO/system read, or allocation
+ * failure. Used by the renewal scheduler (M8) to decide whether a stored cert
+ * is inside its renew window.
  * No nginx pool dependency.
  *
  * info (nullable): on success, returns the leaf public key's EVP_PKEY family
@@ -272,9 +273,9 @@ typedef struct {
  * mid-commit or a partially restored backup can leave a new key beside an old
  * but otherwise perfectly valid chain; without this the chain reads as fresh
  * forever while the serve path refuses the mismatched pair on every handshake.
- * A missing, unparsable or mismatched key all report NGX_ABORT (=> reissue).
- * A persistent permission error while opening key_path reports NGX_ABORT so
- * the scheduler can replace the unusable pair. Other transient open,
+ * A missing, unparsable or mismatched key all report NGX_ABORT (=> reissue),
+ * and so does a key serving refuses: not readable (EACCES/EPERM), not a regular
+ * file, accessible by group/other, or not owned by our euid. Transient open,
  * BIO/system read, or allocation errors report NGX_ERROR, like an unreadable
  * chain. The scheduler backs off rather than letting the chain's age force an
  * ACME reissue. `log` is used to report that
@@ -284,7 +285,7 @@ ngx_int_t ngx_http_autocert_cert_not_after(const char *path, time_t *out,
     ngx_http_autocert_leaf_info_t *info, const ngx_str_t *verify_name,
     const char *key_path, ngx_log_t *log);
 
-/* As above, but also check the full PEM chain, serving key policy, and the
+/* As above, but also check the full PEM chain, the PEM size limits, and the
  * optional issuance anchor used when this CA originally accepted the order.
  * The caller owns the scratch pool. Only for releasing retained certs. */
 ngx_int_t ngx_http_autocert_reuse_cert_not_after(ngx_pool_t *pool,

@@ -12,6 +12,7 @@ mkdir -p "$BUILD"
 BUILD="$(cd "$BUILD" && pwd)"
 ORDER="$ROOT/src/ngx_autocert_order.c"
 DRIVER="$ROOT/src/ngx_autocert_driver.c"
+CRYPTO="$ROOT/src/ngx_http_autocert_crypto.c"
 
 # Keep the production PEM list and keytype predicate together; the marker is
 # intentionally cleanup-only, never a member of the seed-from-live list.
@@ -27,9 +28,13 @@ sed -n "${start},$((end - 1))p" "$ORDER" >"$BUILD/runtime_store.inc"
 start=$(awk '/^static ngx_int_t ngx_autocert_order_split_chain\(/ { print NR }' "$ORDER")
 [[ $start =~ ^[0-9]+$ ]]
 slice_function "$ORDER" "$start" 'static ngx_int_t ngx_autocert_order_split_chain' >>"$BUILD/runtime_store.inc"
+start=$(slice_find_start "$CRYPTO" ngx_http_autocert_read_pem)
+slice_function "$CRYPTO" "$start" ngx_http_autocert_read_pem >>"$BUILD/runtime_store.inc"
 for fn in keytype_pem_names order_domain_safe order_store order_fsync_dirfd \
-	order_known_file order_restore_unknown_at order_keep_staging_at \
-	order_rm_staging_at order_seed_staging_at order_swap_dirs_at \
+	order_known_file order_restore_unknown_at order_rename_aside_at \
+	order_keep_staging_at order_rm_staging_at order_set_aside_at \
+	order_keep_left_out_at order_copy_live_at order_seed_staging_at \
+	order_swap_dirs_at \
 	order_write_chunks_at order_write_tmp_at; do
 	name="ngx_autocert_$fn"
 	start=$(slice_find_start "$ORDER" "$name")

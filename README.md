@@ -1031,8 +1031,10 @@ autocert: store directory is not owned by the worker euid (refusing to adopt it)
 
 Group read access (`0750`, say for a backup or monitoring group) is allowed on the
 directory. A stored private key is refused if group or others have any access to
-it. The public `fullchain.pem` is exempt; it is meant to be servable and holds no
-secret.
+it, if it is not owned by the worker's effective uid, or if the worker cannot read
+it. The next renewal sweep then orders a new certificate and key; to keep the
+current pair, correct the owner and mode before that. The public `fullchain.pem`
+is exempt; it is meant to be servable and holds no secret.
 
 If a previous run created the store as root, fix it once with
 `chown -R <worker-user> <autocert_store_path>`. Worker 0 also holds a singleton lock at
@@ -1059,11 +1061,13 @@ If a previous run created the store as root, fix it once with
    unavailable.
 3. **Renew each leaf.** Worker 0 checks `fullchain.pem` and
    `fullchain.rsa.pem` independently. It orders a replacement if the
-   file is absent, unreadable or within `autocert_renew_before` of
-   expiry. The default window is `7d`. The timer schedules sweeps
-   between 60 seconds and 12 hours apart. On failure it backs off
-   exponentially from 60 seconds up to one hour and honours a CA's
-   `429 Retry-After`.
+   file is absent, malformed or within `autocert_renew_before` of
+   expiry, or if the stored private key is missing, does not match or
+   is refused (see [Store permissions](#store-permissions)). The
+   default window is `7d`, or one third of the certificate's own lifetime
+   when that is less. The timer schedules sweeps between 60
+   seconds and 12 hours apart. On failure it backs off exponentially
+   from 60 seconds up to one hour and honours a CA's `429 Retry-After`.
 4. **Test against staging.** Let's Encrypt production is the default.
    Use `autocert_staging on;` to exercise issuance against staging.
    This uses a separate ACME account and keeps test orders outside

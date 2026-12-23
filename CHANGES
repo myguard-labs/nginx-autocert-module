@@ -10,6 +10,26 @@ Changes unreleased
     *) Change: an autocert_ca value that is neither a URL nor a CA name now
        fails the configuration test.
 
+    *) Bugfix: a FIFO in place of a stored fullchain.pem blocked a worker in
+       the TLS handshake, and one in place of the key blocked the renewal
+       sweep. The certificate and key must now be regular files; anything
+       else is refused at once and replaced by the next renewal sweep.
+
+    *) Bugfix: a stored private key that serving refuses was left in place
+       until its certificate came up for renewal, while workers could not
+       load the pair. This covers a key the worker cannot read, one that group
+       or others can access (such as mode 0644), and one with another owner.
+       The next renewal sweep now replaces the key and the certificate.
+
+    *) Bugfix: with an ECDSA and an RSA certificate for one name, a new
+       certificate could not be stored if the files of the other key type
+       belonged to another user, so every attempt threw away an issued
+       certificate. Those files are now copied. If a key or full chain
+       cannot be copied, or if serving would refuse the key, the other key
+       type is issued again. Files left out are kept in "<domain>.~N~"
+       beside the certificate directory; the error log gives the reason and
+       the directory.
+
     *) Change: with autocert_challenge unset, the module now uses
        tls-alpn-01 instead of http-01 when every name of a server with
        autocert on has a "443 ssl" listener, with or without a port-80

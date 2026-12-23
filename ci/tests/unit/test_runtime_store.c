@@ -15,9 +15,12 @@
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_requests.h"
 #include "ngx_autocert_metrics.h"
+#include <openssl/crypto.h>
 #include <assert.h>
+#include <grp.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/wait.h>
 
 #ifdef NDEBUG
 #error "runtime store tests require assertions"
@@ -32,7 +35,17 @@ static unsigned write_faults, swap_faults;
 static int decline_swap;
 static int fail_move, fail_readdir;
 static unsigned kept_logs, stuck_logs, read_logs;
-static int fail_unlink, last_log_err;
+static int fail_unlink, last_log_err, fail_aside;
+static unsigned aside_err_logs;
+static int aside_errno;
+static unsigned left_logs, left_out_kept_logs, file_syncs;
+
+/* Files that stand for another user's. As root the test uses real ones. */
+static struct stat foreign[8];
+static unsigned foreign_count;
+static int no_links, fail_link, fail_open, crash_after_swap, real_owner;
+static const char *race_leaf;
+static mode_t race_type;
 
 static void
 test_log(int err, const char *fmt, ...)
@@ -41,6 +54,12 @@ test_log(int err, const char *fmt, ...)
     kept_logs += strstr(fmt, "kept with its remaining files") != NULL;
     stuck_logs += strstr(fmt, "cannot be moved aside") != NULL;
     read_logs += strstr(fmt, "read staging") != NULL;
+    left_logs += strstr(fmt, "cannot link or copy") != NULL;
+    left_out_kept_logs += strstr(fmt, "files left out of") != NULL;
+    if (strstr(fmt, "could not be renamed to keep") != NULL) {
+        aside_err_logs++;
+        aside_errno = err;
+    }
 }
 
 #define CHECK(cond, message) do {                                           \
@@ -82,11 +101,93 @@ test_renameat2(int oldfd, const char *old, int newfd, const char *new,
         return NGX_DECLINED;
     }
     /* What rename(2) reports for a subdirectory owned by another user. */
+    /* A rename that fails for another reason than a taken name. */
+    if (fail_aside && flags == RENAME_NOREPLACE) {
+        errno = fail_aside;
+        return NGX_ERROR;
+    }
     if (fail_move && oldfd != newfd) {
         errno = EACCES;
         return NGX_ERROR;
     }
-    return ngx_autocert_renameat2(oldfd, old, newfd, new, flags);
+    ngx_int_t rc = ngx_autocert_renameat2(oldfd, old, newfd, new, flags);
+    if (crash_after_swap && flags == RENAME_EXCHANGE) {
+        _exit(rc == NGX_OK ? 0 : 1);
+    }
+    return rc;
+}
+
+static int
+is_foreign(const struct stat *st)
+{
+    for (unsigned i = 0; i < foreign_count; i++) {
+        if (foreign[i].st_ino == st->st_ino && foreign[i].st_dev == st->st_dev) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* linkat(2) with fs.protected_hardlinks=1: not without read/write access. */
+static int
+test_linkat(int oldfd, const char *old, int newfd, const char *new, int flags)
+{
+    struct stat st;
+
+    if (fail_link || no_links) {
+        errno = no_links ? EPERM : fail_link;
+        return -1;
+    }
+    if (fstatat(oldfd, old, &st, AT_SYMLINK_NOFOLLOW) == 0 && is_foreign(&st)
+        && (st.st_mode & 06) != 06)
+    {
+        errno = EPERM;
+        return -1;
+    }
+    return ngx_autocert_linkat(oldfd, old, newfd, new, flags);
+}
+
+static int
+test_openat(int fd, const char *leaf, int flags)
+{
+    struct stat st;
+
+    if (strstr(leaf, ".pem") != NULL) {
+        if (fail_open) {
+            errno = fail_open;
+            return -1;
+        }
+        if (race_leaf != NULL && strcmp(leaf, race_leaf) == 0) {
+            race_leaf = NULL;
+            assert(unlinkat(fd, leaf, 0) == 0);
+            assert((race_type == S_IFLNK ? symlinkat("../outside", fd, leaf)
+                                         : mkfifoat(fd, leaf, 0600)) == 0);
+        }
+    }
+    if (fstatat(fd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 && is_foreign(&st)
+        && !(st.st_mode & 04))
+    {
+        errno = EACCES;
+        return -1;
+    }
+    return ngx_autocert_openat(fd, leaf, flags);
+}
+
+static int
+test_fstat(int fd, ngx_autocert_stat_t *st)
+{
+    int rc = ngx_autocert_fstat(fd, st);
+    if (rc == 0 && is_foreign(st)) {
+        st->st_uid = geteuid() + 1;
+    }
+    return rc;
+}
+
+static int
+test_fsync(int fd)
+{
+    file_syncs++;
+    return fsync(fd);
 }
 
 static int
@@ -122,6 +223,11 @@ test_fdopendir(int fd)
 #define ngx_autocert_renameat2 test_renameat2
 #define ngx_autocert_fdopendir test_fdopendir
 #define ngx_autocert_unlinkat test_unlinkat
+#define ngx_autocert_linkat test_linkat
+#define ngx_autocert_openat test_openat
+#define ngx_autocert_fstat test_fstat
+#undef ngx_autocert_fsync
+#define ngx_autocert_fsync test_fsync
 #define ngx_autocert_rt_fail_record(host, now) ((void)(host), (void)(now))
 #define ngx_autocert_backoff_record(state, name, ok) \
     ((void)(state), (void)(name), (void)(ok))
@@ -252,7 +358,11 @@ static ngx_int_t ngx_autocert_order_fsync_dirfd(ngx_autocert_order_t *, int,
 static void ngx_autocert_order_rm_staging_at(ngx_autocert_order_t *, int,
     const char *, const char *);
 static ngx_int_t ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *,
-    int, const char *, int, ngx_uint_t);
+    int, const char *, int, ngx_uint_t, ngx_uint_t *);
+static ngx_int_t ngx_autocert_order_set_aside_at(ngx_autocert_order_t *, int,
+    u_char *);
+static void ngx_autocert_order_keep_left_out_at(ngx_autocert_order_t *, int,
+    const char *, const char *);
 static ngx_int_t ngx_autocert_order_swap_dirs_at(ngx_autocert_order_t *, int,
     const char *, const char *);
 static ngx_int_t ngx_autocert_order_write_tmp_at(ngx_autocert_order_t *, int,
@@ -726,6 +836,7 @@ start_store(ngx_autocert_order_t *order, ngx_cycle_t *cycle, char *path,
     }
     init_order(order, cycle, path, certbot, 0);
     kept_logs = stuck_logs = read_logs = 0;
+    left_logs = left_out_kept_logs = foreign_count = 0;
     return container_fd(path, certbot);
 }
 
@@ -947,6 +1058,445 @@ test_kept_aside(char *path, int certbot, ngx_cycle_t *cycle)
            failures == before ? "PASS" : "FAIL");
 }
 
+/* A rename error other than a taken name is logged with its own errno. */
+static void
+test_aside_errors(char *path, int certbot, ngx_cycle_t *cycle)
+{
+    ngx_autocert_order_t  order;
+    char                  key[64], chain[256];
+    unsigned              before = failures;
+    int                   cfd = start_store(&order, cycle, path, certbot);
+
+    store_pair(&order, cfd, 0, 31);
+    aside_err_logs = 0;
+    write_text(cfd, LIVE "/README", "keep");
+    fail_move = 1;
+    fail_aside = EACCES;
+    generation(&order, 30, key, chain);
+    {
+        ngx_int_t rc = ngx_autocert_order_store(&order);
+
+        complete(&order, rc);
+        CHECK(rc == NGX_OK && aside_err_logs == 1 && aside_errno == EACCES,
+              "other rename error is logged with its errno");
+    }
+    fail_move = 0;
+    fail_aside = 0;
+    if (exists(cfd, STAGE "/README")) {
+        assert(unlinkat(cfd, STAGE "/README", 0) == 0);
+    }
+    if (exists(cfd, STAGE)) {
+        assert(unlinkat(cfd, STAGE, AT_REMOVEDIR) == 0);
+    }
+    assert(close(cfd) == 0);
+    printf("TEST aside-errors-%s: %s\n", certbot ? "certbot" : "secure",
+           failures == before ? "PASS" : "FAIL");
+}
+
+#define TEST_UID  33
+
+/* Give a stored file to another user; mode as that user left it. */
+static void
+make_foreign(int cfd, const char *name, mode_t mode)
+{
+    if (real_owner) {
+        assert(seteuid(0) == 0);
+        assert(fchownat(cfd, name, 0, 0, AT_SYMLINK_NOFOLLOW) == 0);
+        assert(fchmodat(cfd, name, mode, 0) == 0);
+        assert(seteuid(TEST_UID) == 0);
+        return;
+    }
+    assert(fchmodat(cfd, name, mode, 0) == 0);
+    assert(foreign_count < 8);
+    assert(fstatat(cfd, name, &foreign[foreign_count++], 0) == 0);
+}
+
+/* A file set aside may still be unreadable for the test user. */
+static void
+check_kept(int cfd, const char *name, const char *text)
+{
+    if (real_owner) {
+        assert(seteuid(0) == 0);
+    }
+    CHECK(exists(cfd, name), name);
+    if (exists(cfd, name)) {
+        check_text(cfd, name, text);
+    }
+    if (real_owner) {
+        assert(seteuid(TEST_UID) == 0);
+    }
+}
+
+static const char *const pair_name[2][4] = {
+    { "privkey.pem", "fullchain.pem", "cert.pem", "chain.pem" },
+    { "privkey.rsa.pem", "fullchain.rsa.pem", "cert.rsa.pem", "chain.rsa.pem" }
+};
+
+static const char *
+in_dir(const char *dir, const char *name)
+{
+    static char  buf[4][96];
+    static int   n;
+
+    n = (n + 1) % 4;
+    assert(snprintf(buf[n], sizeof(buf[n]), "%s/%s", dir, name)
+           < (int) sizeof(buf[n]));
+    return buf[n];
+}
+
+static void
+seed_both(ngx_autocert_order_t *order, int cfd)
+{
+    store_pair(order, cfd, 0, 0);
+    store_pair(order, cfd, 1, 0);
+    write_text(cfd, LIVE "/README", "keep");
+    write_text(cfd, LIVE "/.autocert-runtime", LIVE);
+}
+
+static void
+drop_dir(int cfd, const char *dir)
+{
+    static const char *const other[] = { "README", ".autocert-runtime" };
+
+    if (!exists(cfd, dir)) {
+        return;
+    }
+    if (real_owner) {
+        assert(seteuid(0) == 0);
+    }
+    for (int i = 0; i < 8; i++) {
+        (void) unlinkat(cfd, in_dir(dir, pair_name[i / 4][i % 4]), 0);
+    }
+    (void) unlinkat(cfd, in_dir(dir, other[0]), 0);
+    (void) unlinkat(cfd, in_dir(dir, other[1]), 0);
+    assert(unlinkat(cfd, dir, AT_REMOVEDIR) == 0);
+    if (real_owner) {
+        assert(seteuid(TEST_UID) == 0);
+    }
+}
+
+enum { LINKED, COPIED, LEFT_OUT };
+
+/*
+ * Renew one keytype while files of the other one have another owner, or while
+ * the filesystem has no hardlinks. mode[] is per key, fullchain, cert, chain:
+ * 0 leaves the file ours. expect[] is for the key, the fullchain and the
+ * certbot files.
+ */
+static void
+test_other_owner(ngx_autocert_order_t *order, int cfd, int certbot)
+{
+    static const struct {
+        const char  *name;
+        int          own;           /* change our own file, no hardlinks */
+        mode_t       mode[4];
+        int          expect[3];
+        int          both;          /* the renewed keytype is foreign too */
+    } t[] = {
+        { "own files", 0, {0, 0, 0, 0}, {LINKED, LINKED, LINKED}, 0 },
+        { "all foreign", 0, {0600, 0644, 0644, 0644},
+          {LEFT_OUT, LEFT_OUT, LEFT_OUT}, 0 },
+        { "both keytypes foreign", 0, {0600, 0644, 0644, 0644},
+          {LEFT_OUT, LEFT_OUT, LEFT_OUT}, 1 },
+        { "foreign key", 0, {0600, 0, 0, 0},
+          {LEFT_OUT, LEFT_OUT, LEFT_OUT}, 0 },
+        { "foreign readable key", 0, {0644, 0, 0, 0},
+          {LEFT_OUT, LEFT_OUT, LEFT_OUT}, 0 },
+        { "foreign chains", 0, {0, 0644, 0644, 0644},
+          {LINKED, COPIED, COPIED}, 0 },
+        { "foreign unreadable chain", 0, {0, 0600, 0, 0},
+          {LEFT_OUT, LEFT_OUT, LEFT_OUT}, 0 },
+        { "foreign unreadable cert.pem", 0, {0, 0, 0600, 0},
+          {LINKED, LINKED, LEFT_OUT}, 0 },
+        { "no hardlinks", 1, {0, 0, 0, 0}, {COPIED, COPIED, COPIED}, 0 },
+        { "no hardlinks, open key", 1, {0644, 0, 0, 0},
+          {LEFT_OUT, LEFT_OUT, LEFT_OUT}, 0 },
+    };
+
+    for (unsigned n = 0; n < sizeof(t) / sizeof(t[0]) * 2; n++) {
+        unsigned     c = n / 2, before = failures, left = 0, copied = 0;
+        int          rsa = n % 2, other = !rsa, files = certbot ? 4 : 2;
+        char         key[64], chain[256];
+        const char  *text[4] = { key, chain, chain, "" };
+        struct stat  old[4], st;
+
+        if ((!certbot && strstr(t[c].name, "cert.pem") != NULL)
+            || (real_owner && t[c].own))
+        {
+            continue;
+        }
+
+        foreign_count = 0;
+        seed_both(order, cfd);
+        generation(order, 0, key, chain);
+        for (int i = 0; i < files; i++) {
+            const char *name = in_dir(LIVE, pair_name[other][i]);
+            if (t[c].mode[i] != 0 && t[c].own) {
+                assert(fchmodat(cfd, name, t[c].mode[i], 0) == 0);
+            } else if (t[c].mode[i] != 0) {
+                make_foreign(cfd, name, t[c].mode[i]);
+                if (t[c].both) {
+                    make_foreign(cfd, in_dir(LIVE, pair_name[rsa][i]),
+                                 t[c].mode[i]);
+                }
+            }
+            assert(fstatat(cfd, name, &old[i], AT_SYMLINK_NOFOLLOW) == 0);
+            left += t[c].expect[i < 2 ? i : 2] == LEFT_OUT;
+            copied += t[c].expect[i < 2 ? i : 2] == COPIED;
+        }
+
+        left_logs = left_out_kept_logs = file_syncs = 0;
+        no_links = t[c].own;
+        store_pair(order, cfd, rsa, 1);
+        no_links = 0;
+
+        for (int i = 0; i < files; i++) {
+            const char *live = in_dir(LIVE, pair_name[other][i]);
+            int want = t[c].expect[i < 2 ? i : 2];
+
+            if (want == LEFT_OUT) {
+                CHECK(!exists(cfd, live), "file is left out");
+                check_kept(cfd, in_dir(ASIDE, pair_name[other][i]), text[i]);
+                continue;
+            }
+            CHECK(exists(cfd, live), "file is carried over");
+            if (!exists(cfd, live)) {
+                continue;
+            }
+            check_text(cfd, live, text[i]);
+            assert(fstatat(cfd, live, &st, AT_SYMLINK_NOFOLLOW) == 0);
+            CHECK((st.st_ino == old[i].st_ino) == (want == LINKED),
+                  "linked or copied as expected");
+            CHECK(st.st_uid == geteuid()
+                  && (st.st_mode & 07777) == (i == 0 ? 0600 : 0644),
+                  "owner and mode of the carried file");
+        }
+        CHECK(file_syncs == (unsigned) files + copied, "every copy is flushed");
+        CHECK(left_logs == (left != 0) && left_out_kept_logs == (left != 0),
+              "one reason and one place are logged");
+        CHECK(exists(cfd, ASIDE) == (left != 0), "old dir kept only if needed");
+        CHECK(!exists(cfd, in_dir(ASIDE, pair_name[rsa][0]))
+              && !exists(cfd, in_dir(ASIDE, pair_name[rsa][1]))
+              && !exists(cfd, ASIDE "/.autocert-runtime"),
+              "the replaced pair and marker are not kept");
+        CHECK(!exists(cfd, STAGE) && !exists(cfd, LIVE ".~2~"),
+              "nothing else is left over");
+        check_text(cfd, LIVE "/README", "keep");
+
+        /*
+         * The other keytype is issued next; both pairs are then ours. Forget
+         * the stand-ins: ext4 gives a removed file's inode to a new one.
+         */
+        foreign_count = 0;
+        if (failures == before) {
+            store_pair(order, cfd, other, 2);
+            generation(order, 1, key, chain);
+            check_text(cfd, in_dir(LIVE, pair_name[rsa][0]), key);
+            check_text(cfd, in_dir(LIVE, pair_name[rsa][1]), chain);
+            CHECK(!exists(cfd, LIVE ".~2~"), "second store keeps nothing");
+        }
+        if (failures != before) {
+            fprintf(stderr, "  in case \"%s\", %s renewed, certbot %d, %s\n",
+                    t[c].name, rsa ? "RSA" : "EC", certbot,
+                    real_owner ? "real owner" : "simulated owner");
+        }
+        drop_dir(cfd, ASIDE);
+        drop_dir(cfd, STAGE);
+        drop_dir(cfd, LIVE ".~2~");
+        drop_dir(cfd, LIVE);
+    }
+    foreign_count = 0;
+}
+
+/* The new EC pair is refused; both live pairs stay as they were. */
+static void
+check_refused(ngx_autocert_order_t *order, int cfd, const char *what)
+{
+    char      key[64], chain[256];
+    unsigned  before = failures;
+
+    order->key_type = NGX_HTTP_AUTOCERT_KEY_P256;
+    generation(order, 1, key, chain);
+    ngx_int_t rc = ngx_autocert_order_store(order);
+    complete(order, rc);
+    CHECK(rc == NGX_ERROR, "store is refused");
+    generation(order, 0, key, chain);
+    check_kept(cfd, LIVE "/privkey.pem", key);
+    check_kept(cfd, LIVE "/fullchain.pem", chain);
+    check_kept(cfd, LIVE "/privkey.rsa.pem", key);
+    CHECK(!exists(cfd, STAGE), "no staging dir is left");
+    if (failures != before) {
+        fprintf(stderr, "  in \"%s\"\n", what);
+    }
+}
+
+static void
+test_other_owner_errors(ngx_autocert_order_t *order, int cfd)
+{
+    char  name[64], key[64], chain[256];
+    int   status;
+
+    left_logs = 0;
+
+    /* Failures that may pass by themselves cost one store, not a pair. */
+    seed_both(order, cfd);
+    generation(order, 0, key, chain);
+    fail_link = ENOSPC;
+    check_refused(order, cfd, "no space for a link");
+    fail_link = 0;
+    no_links = 1;
+    fail_open = EMFILE;
+    check_refused(order, cfd, "no descriptor for the copy");
+    fail_open = 0;
+    fail_leaf = "fullchain.rsa.pem";
+    check_refused(order, cfd, "failed write of the copy");
+    fail_leaf = NULL;
+    write_faults = 0;
+    check_text(cfd, LIVE "/fullchain.rsa.pem", chain);
+    CHECK(!exists(cfd, ASIDE) && left_logs == 0, "nothing was left out");
+
+    /* No name for the old files, for another reason than taken names. */
+    make_foreign(cfd, in_dir(LIVE, pair_name[1][0]), 0600);
+    aside_err_logs = 0;
+    fail_aside = EACCES;
+    check_refused(order, cfd, "rename for the old files fails");
+    fail_aside = 0;
+    CHECK(aside_err_logs == 1 && aside_errno == EACCES,
+          "set-aside error is logged with its errno");
+    CHECK(!exists(cfd, ASIDE), "failed rename keeps nothing aside");
+    foreign_count = 0;
+    generation(order, 0, key, chain);
+
+    /* A symlink that races in is not followed. */
+    write_text(cfd, "outside", "outside");
+    race_leaf = "fullchain.rsa.pem";
+    race_type = S_IFLNK;
+    check_refused(order, cfd, "symlink race");
+    CHECK(race_leaf == NULL, "symlink race ran");
+    assert(unlinkat(cfd, LIVE "/fullchain.rsa.pem", 0) == 0);
+    write_text(cfd, LIVE "/fullchain.rsa.pem", chain);
+
+    /* Nor does a FIFO stall the store. */
+    race_leaf = "fullchain.rsa.pem";
+    race_type = S_IFIFO;
+    alarm(20);
+    store_pair(order, cfd, 0, 1);
+    alarm(0);
+    CHECK(!exists(cfd, LIVE "/privkey.rsa.pem"), "FIFO takes its pair along");
+    check_kept(cfd, ASIDE "/privkey.rsa.pem", "fixture-key-generation-0");
+    drop_dir(cfd, ASIDE);
+    drop_dir(cfd, LIVE);
+
+    /* Serving refuses a larger file. */
+    seed_both(order, cfd);
+    int fd = openat(cfd, LIVE "/fullchain.rsa.pem", O_WRONLY);
+    assert(fd >= 0 && ftruncate(fd, 1024 * 1024 + 1) == 0);
+    assert(close(fd) == 0);
+    store_pair(order, cfd, 0, 1);
+    CHECK(!exists(cfd, LIVE "/privkey.rsa.pem"), "large file is left out");
+    check_kept(cfd, ASIDE "/privkey.rsa.pem", "fixture-key-generation-0");
+    drop_dir(cfd, ASIDE);
+    drop_dir(cfd, LIVE);
+    no_links = 0;
+
+    /* No swap: the new dir gives its name back. */
+    seed_both(order, cfd);
+    make_foreign(cfd, LIVE "/privkey.rsa.pem", 0600);
+    decline_swap = 1;
+    check_refused(order, cfd, "swap not supported");
+    decline_swap = 0;
+    swap_faults = 0;
+    CHECK(!exists(cfd, ASIDE), "failed swap keeps nothing aside");
+
+    /* No name to keep the pair under: refuse rather than delete it. */
+    for (unsigned n = 1; n <= NGX_AUTOCERT_STORE_ASIDE_MAX; n++) {
+        snprintf(name, sizeof(name), LIVE ".~%u~", n);
+        assert(mkdirat(cfd, name, 0700) == 0);
+    }
+    check_refused(order, cfd, "all names taken");
+    for (unsigned n = 1; n <= NGX_AUTOCERT_STORE_ASIDE_MAX; n++) {
+        snprintf(name, sizeof(name), LIVE ".~%u~", n);
+        assert(unlinkat(cfd, name, AT_REMOVEDIR) == 0);
+    }
+
+    /* A crash right after the swap: the next store must not delete the pair. */
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        crash_after_swap = 1;
+        order->key_type = NGX_HTTP_AUTOCERT_KEY_P256;
+        generation(order, 1, key, chain);
+        (void) ngx_autocert_order_store(order);
+        _exit(2);
+    }
+    assert(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "crashed in the swap");
+    check_text(cfd, LIVE "/privkey.pem", "fixture-key-generation-1");
+    store_pair(order, cfd, 0, 2);
+    store_pair(order, cfd, 1, 2);
+    check_kept(cfd, ASIDE "/privkey.rsa.pem", "fixture-key-generation-0");
+    check_kept(cfd, ASIDE "/fullchain.rsa.pem",
+               "-----BEGIN CERTIFICATE-----\nfixture-generation-0\n"
+               "-----END CERTIFICATE-----\n");
+    foreign_count = 0;
+}
+
+static void
+test_foreign(char *path, int certbot, ngx_cycle_t *cycle)
+{
+    ngx_autocert_order_t  order;
+    unsigned              before = failures;
+    int                   cfd = start_store(&order, cycle, path, certbot);
+
+    test_other_owner(&order, cfd, certbot);
+    if (!real_owner) {
+        test_other_owner_errors(&order, cfd);
+    }
+    assert(close(cfd) == 0);
+    printf("TEST other-owner-%s-%s: %s\n", certbot ? "certbot" : "secure",
+           real_owner ? "real" : "simulated",
+           failures == before ? "PASS" : "FAIL");
+}
+
+/* As root: the same with files of root, as another uid and without seams. */
+static void
+test_foreign_real(const char *base, ngx_cycle_t *cycle)
+{
+    char   path[1024], dir[1024], flag = '0';
+    int    fd = open("/proc/sys/fs/protected_hardlinks", O_RDONLY);
+    gid_t  gid = getegid();
+
+    if (fd != -1) {
+        assert(read(fd, &flag, 1) == 1);
+        assert(close(fd) == 0);
+    }
+    if (geteuid() != 0 || flag != '1') {
+        printf("TEST other-owner-real: SKIP (needs root and "
+               "fs.protected_hardlinks=1)\n");
+        return;
+    }
+
+    assert(snprintf(dir, sizeof(dir), "%s/real", base) < (int) sizeof(dir));
+    assert(mkdir(dir, 0700) == 0 && chown(dir, TEST_UID, TEST_UID) == 0);
+    assert(chmod(base, 0755) == 0);
+    assert(setgroups(0, NULL) == 0 && setegid(TEST_UID) == 0);
+    assert(seteuid(TEST_UID) == 0);
+    if ((fd = ngx_autocert_open_dir_path(dir, 0, 0)) == -1) {
+        printf("TEST other-owner-real: SKIP (uid %d cannot reach %s)\n",
+               TEST_UID, dir);
+    } else {
+        assert(close(fd) == 0);
+        real_owner = 1;
+        for (int certbot = 0; certbot < 2; certbot++) {
+            assert(snprintf(path, sizeof(path), "%s/%d", dir, certbot)
+                   < (int) sizeof(path));
+            test_foreign(path, certbot, cycle);
+        }
+        real_owner = 0;
+    }
+    assert(seteuid(0) == 0 && setegid(gid) == 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -988,10 +1538,18 @@ main(int argc, char **argv)
         len = snprintf(path, sizeof(path), "%s/aside-%d", argv[1], certbot);
         assert(len >= 0 && len < (int) sizeof(path));
         test_kept_aside(path, certbot, &cycle);
+        len = snprintf(path, sizeof(path), "%s/aside-err-%d", argv[1],
+                       certbot);
+        assert(len >= 0 && len < (int) sizeof(path));
+        test_aside_errors(path, certbot, &cycle);
+        len = snprintf(path, sizeof(path), "%s/foreign-%d", argv[1], certbot);
+        assert(len >= 0 && len < (int) sizeof(path));
+        test_foreign(path, certbot, &cycle);
     }
     len = snprintf(path, sizeof(path), "%s/cleanup", argv[1]);
     assert(len >= 0 && len < (int) sizeof(path));
     test_cleanup(path, &cycle);
-    printf("runtime-store: 42 cases, %u failures\n", failures);
+    test_foreign_real(argv[1], &cycle);
+    printf("runtime-store: %u failures\n", failures);
     return failures ? 1 : 0;
 }
