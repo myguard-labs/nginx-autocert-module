@@ -109,9 +109,13 @@ expect_reject "autocert_wildcard trailing dot" \
 
 # D5: a wildcard cert is unissuable over http-01 / tls-alpn-01, so an
 # autocert_wildcard with a non-dns-01 challenge is rejected at postconfig. The
-# template's default challenge is http-01, so just declaring one trips the gate.
-expect_reject "autocert_wildcard under http-01" \
+# default is never dns-01, so leaving autocert_challenge unset is rejected too.
+expect_reject "autocert_wildcard with autocert_challenge unset" \
     "    autocert_wildcard *.example.com;" \
+    "autocert_wildcard requires \"autocert_challenge dns-01\""
+expect_reject "autocert_wildcard under http-01" \
+    "    autocert_challenge http-01;
+    autocert_wildcard *.example.com;" \
     "autocert_wildcard requires \"autocert_challenge dns-01\""
 
 # Sanity: a positive timeout is accepted (config syntax ok).
@@ -487,7 +491,7 @@ echo "✓ catch-all (d): server-level enable with a name to issue accepted"
 # the closing brace (line 9). Angie's deferred postconfiguration restores the
 # location of the opening brace (line 4).
 http_context_line=9
-if [[ $("$SERVER_BIN" -v 2>&1) == "Angie version: "* ]]; then
+if [[ $("$SERVER_BIN" -v 2>&1) == *"Angie version: "* ]]; then
     http_context_line=4
 fi
 for bad in exa..mple.com -- _foo __; do

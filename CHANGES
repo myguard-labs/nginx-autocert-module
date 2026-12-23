@@ -1,5 +1,33 @@
 Changes unreleased
 
+    *) Change: with autocert_challenge unset, the module now uses
+       tls-alpn-01 instead of http-01 when every name of a server with
+       autocert on has a "443 ssl" listener, with or without a port-80
+       listener. If any name has none, it keeps http-01 for the instance
+       and logs a notice that names it; a name that listens only on "443
+       ssl" then needs a port-80 listener or an explicit
+       autocert_challenge. The choice is made from the listeners at start
+       and reload; a failed validation does not switch challenge. If the
+       default is tls-alpn-01 and the CA offers http-01 but no tls-alpn-01,
+       the order uses http-01 and logs a notice; an explicit
+       autocert_challenge is never replaced. Setups
+       behind a load balancer, CDN or reverse proxy that terminates TLS,
+       with the directive unset and "443 ssl" on every name, must set
+       "autocert_challenge http-01" (or dns-01) before upgrading, or
+       renewals fail. http-01 without a port-80 listener now logs a warning
+       or notice.
+
+    *) Feature: without autocert_resolver and an http-level resolver, the
+       name servers in /etc/resolv.conf are used to reach the CA. The file
+       is read at start and reload only. Angie 1.12 and later reads it
+       itself; "resolver off" is respected with a warning.
+
+    *) Feature: without autocert_store_path, a master running as root creates
+       the default store directory at start or reload, with mode 0700 and
+       owned by the worker user. This needs a parent directory that is owned
+       by root and not writable by group or others. An existing directory
+       and an explicit autocert_store_path are left alone.
+
     *) Feature: autocert_metrics exports
        autocert_certificate_renewal_timestamp_seconds, the time from which
        each stored certificate's renewal is due. The next renewal sweep, up to

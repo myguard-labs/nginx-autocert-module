@@ -238,7 +238,9 @@ typedef struct {
                                        not-yet-array-aware consumers. */
     ngx_uint_t   store;             /* ngx_http_autocert_store_e */
     ngx_str_t    path;              /* cert store directory */
+    ngx_uint_t   path_default;      /* autocert_store_path is not set */
     ngx_uint_t   challenge;         /* ngx_http_autocert_challenge_e */
+    ngx_uint_t   http01_fallback;   /* NGX_AUTOCERT_HTTP01_* */
 
     /* ACME Profiles (draft-aaron-acme-profiles): the CA-defined issuance
      * profile requested in newOrder. Let's Encrypt requires the "shortlived"
@@ -255,7 +257,8 @@ typedef struct {
     ngx_str_t    pqc_mtc_subtrees;
 
     /* M4b outbound-client knobs, read by the worker-0 ACME driver. */
-    ngx_resolver_t  *resolver;      /* built at config time, NULL if unset */
+    ngx_resolver_t  *resolver;      /* autocert_resolver, else resolv.conf when
+                                       http{} has none either; may be NULL */
     time_t       resolver_timeout;  /* seconds */
 
     /* M16: dns-01 challenge. The driver publishes a TXT record by exec'ing an
@@ -329,6 +332,10 @@ typedef struct {
      * (A3 drain/order -> A4 serve -> A6 persist) without a real consumer
      * module. host.len == 0 when unset. */
     ngx_str_t        test_runtime_host;
+
+    /* test-only: autocert_test_resolv_conf <path>, read instead of
+     * /etc/resolv.conf. len == 0 when unset. */
+    ngx_str_t        test_resolv_conf;
 
     /* autolabel GC: idle TTL for runtime registry nodes. The registry is a
      * bounded table (NGX_AUTOCERT_REQUESTS_MAX); without eviction a gateway

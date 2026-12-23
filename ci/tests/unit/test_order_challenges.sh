@@ -12,6 +12,14 @@ trap 'rm -rf -- "$build"' EXIT
 source "$dir/lib/slice.sh"
 
 src="$root/src/ngx_autocert_order.c"
+{
+	grep -E '^#define NGX_AUTOCERT_LOG_(TYPE|OFFERED)_MAX ' "$src"
+	for fn in offers offered; do
+		name="ngx_autocert_order_$fn"
+		start=$(slice_find_start "$src" "$name")
+		slice_function "$src" "$start" "$name"
+	done
+} >"$build/order_offers.inc"
 for fn in dup token_safe authz_done; do
 	name="ngx_autocert_order_$fn"
 	start=$(slice_find_start "$src" "$name")

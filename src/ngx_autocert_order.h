@@ -100,10 +100,13 @@ struct ngx_autocert_order_s {
     ngx_uint_t                       authz_reused;   /* CA already said valid */
     ngx_uint_t                       authz_uncertain; /* recovery poll valid */
 
-    /* M10c challenge selection: NGX_AUTOCERT_CHALLENGE_* (0 = http-01 default).
+    /* M10c challenge selection: NGX_AUTOCERT_CHALLENGE_* (0 = http-01).
      * tls-alpn-01 publishes a challenge cert into alpn_zone instead of a token
      * into challenge_zone. */
     ngx_uint_t                       challenge;
+    /* NGX_AUTOCERT_HTTP01_*: if set and the CA offers http-01 but no
+     * tls-alpn-01, the authorization callback changes challenge to http-01. */
+    ngx_uint_t                       http01_fallback;
     ngx_shm_zone_t                  *alpn_zone; /* M10b tls-alpn cert store */
 
     /* M16 dns-01: publish a TXT via the exec hooks, wait, then validate. */
