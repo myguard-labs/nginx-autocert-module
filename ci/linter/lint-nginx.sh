@@ -16,6 +16,7 @@
 #   width        line >80 columns                -> nginx style limit
 #   trailing     trailing whitespace
 #   include      .c must include ngx_config.h before ngx_core.h
+#   pem-cb       NULL passphrase callback in a PEM read (pem_callback.py)
 #
 # Suppress a single justified line with a trailing  /* NOLINT-nginx */ .
 # Suppressing a whole rule is not supported on purpose: the exception belongs
@@ -36,9 +37,9 @@ rc=0
 # rule <name> <ere> <message> -- report every matching line not marked NOLINT.
 rule() {
     local name="$1" re="$2" msg="$3" hits
-    hits=$(grep -nE "$re" "${FILES[@]}" 2>/dev/null | grep -v 'NOLINT-nginx' || true)
+    hits=$(grep -HnE "$re" "${FILES[@]}" 2>/dev/null | grep -v 'NOLINT-nginx' || true)
     [ -n "$hits" ] || return 0
-    printf '%s\n' "$hits" | sed "s/^/  /; s/$/    [$name: $msg]/"
+    printf '%s\n' "$hits" | sed "s/^/  /; s|\$|    [$name: $msg]|"
     rc=1
 }
 
@@ -53,6 +54,13 @@ rule libc-io    '(^|[^_[:alnum:]])(printf|fprintf|perror)[[:space:]]*\(' \
 rule tabs       $'\t' 'nginx style is 4 spaces, no hard tabs'
 rule trailing   '[[:space:]]+$' 'trailing whitespace'
 rule width      '^.{81,}$' 'nginx style limit is 80 columns'
+
+# Calls span lines, so this one is token based, not a grep rule.
+need python3 "apt-get install python3"
+st=0
+python3 "$(dirname "${BASH_SOURCE[0]}")/pem_callback.py" "${FILES[@]}" || st=$?
+[ "$st" -le 1 ] || exit 2
+[ "$st" -eq 0 ] || rc=1
 
 for f in "${FILES[@]}"; do
     case "$f" in

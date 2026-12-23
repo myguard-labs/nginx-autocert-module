@@ -730,6 +730,51 @@ calog_case 1 "lint-ca-log-safety: legitimate trailing comment after ; still term
 case_ 0 "lint-ca-log-safety: C lexical and complete-field controls" \
 	python3 ci/tests/unit/test_ca_log_safety.py
 
+# lint-nginx pem-cb: same scratch-repo arrangement as the guard above.
+pemcb_case() {
+    # pemcb_case <expected-exit> <description> <statement-body>
+    local expect="$1" desc="$2" body="$3"
+    cat > "$calogroot/src/fixture.c" <<EOF
+void f(BIO *bio) {
+    $body
+}
+EOF
+    case_ "$expect" "$desc" \
+        bash -c "cd '$calogroot' && bash '$ROOT/ci/linter/lint-nginx.sh' src/fixture.c"
+}
+
+pemcb_case 1 "lint-nginx pem-cb: NULL certificate callback is caught" \
+    'x = PEM_read_bio_X509(bio, NULL, NULL, NULL);'
+pemcb_case 1 "lint-nginx pem-cb: call split over lines is caught" \
+    'x = PEM_read_bio_X509(bio, NULL,
+                          0, NULL);'
+pemcb_case 1 "lint-nginx pem-cb: cast NULL key callback is caught" \
+    'k = PEM_read_bio_PrivateKey(bio, NULL, (pem_password_cb *) NULL, NULL);'
+pemcb_case 0 "lint-nginx pem-cb: refusing callback passes" \
+    'x = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb, NULL);'
+pemcb_case 1 "lint-nginx pem-cb: NULL in parentheses is caught" \
+    'x = PEM_read_bio_X509(bio, NULL, ((pem_password_cb *) (0)), NULL);'
+pemcb_case 1 "lint-nginx pem-cb: NULL behind a function pointer cast is caught" \
+    'k = PEM_read_bio_PrivateKey(bio, NULL,
+        (int (*)(char *, int, int, void *)) 0, NULL);'
+pemcb_case 0 "lint-nginx pem-cb: callback chosen by a call passes" \
+    'x = PEM_read_bio_X509(bio, NULL, select_callback(0), NULL);'
+pemcb_case 0 "lint-nginx pem-cb: NOLINT-nginx suppresses a call" \
+    'x = PEM_read_bio_X509(bio, NULL, NULL, NULL); /* NOLINT-nginx */'
+pemcb_case 0 "lint-nginx pem-cb: raw block read takes no callback" \
+    'n = PEM_read_bio(bio, &name, &header, &der, &len);'
+pemcb_case 0 "lint-nginx pem-cb: parameter read takes no callback" \
+    'p = PEM_read_bio_Parameters_ex(bio, NULL, NULL, NULL);'
+pemcb_case 0 "lint-nginx pem-cb: comment and string are not calls" \
+    '/* PEM_read_bio_X509(bio, NULL, NULL, NULL) */
+    s = "PEM_read_bio_X509(bio, NULL, NULL, NULL)";'
+
+# A message with a slash in it once broke the report.
+printf 'void f(void) {\n    p = malloc(1);\n}\n' > "$calogroot/src/fixture.c"
+case_ 0 "lint-nginx: a finding names its file and line" \
+    bash -c "cd '$calogroot' && bash '$ROOT/ci/linter/lint-nginx.sh' src/fixture.c \
+        | grep -q '^  src/fixture.c:2:.*libc-alloc'"
+
 # Needs ruff: one control runs lint-python.sh itself.
 case_ 0 "lint-python: duplicate module-level assignment controls" \
 	python3 ci/linter/test_dup_module_names.py

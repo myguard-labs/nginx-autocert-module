@@ -28,6 +28,7 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/ui.h>
 
 static int  test_err_logs;
 
@@ -198,26 +199,26 @@ test_fail_bio_ctrl(BIO *bio, int cmd, long num, void *ptr)
     return BIO_ctrl(BIO_get_data(bio), cmd, num, ptr);
 }
 
+/* Hand `inner` out as it is, or wrapped so that reading from it fails. */
 static BIO *
-test_bio_new_fd(int fd, int close_flag)
+test_bio_wrap(BIO *inner)
 {
     static BIO_METHOD  *method;
-    BIO                *bio, *inner;
+    BIO                *bio;
 
-    if (test_cert_bio_fail_mode == TEST_BIO_FAIL_NONE) {
-        return BIO_new_fd(fd, close_flag);
+    if (inner == NULL || test_cert_bio_fail_mode == TEST_BIO_FAIL_NONE) {
+        return inner;
     }
     if (test_cert_bio_fail_after > 0) {
         test_cert_bio_fail_after--;
-        return BIO_new_fd(fd, close_flag);
+        return inner;
     }
 
     if (test_cert_bio_fail_mode == TEST_BIO_FAIL_MALLOC) {
-        bio = BIO_new_fd(fd, close_flag);
-        if (bio != NULL && test_cert_alloc_fail_calls == 0) {
+        if (test_cert_alloc_fail_calls == 0) {
             test_cert_alloc_fail_armed = 20;
         }
-        return bio;
+        return inner;
     }
 
     if (method == NULL) {
@@ -231,14 +232,11 @@ test_bio_new_fd(int fd, int close_flag)
         {
             BIO_meth_free(method);
             method = NULL;
+            BIO_free(inner);
             return NULL;
         }
     }
 
-    inner = BIO_new_fd(fd, close_flag);
-    if (inner == NULL) {
-        return NULL;
-    }
     bio = BIO_new(method);
     if (bio == NULL) {
         BIO_free(inner);
@@ -247,6 +245,18 @@ test_bio_new_fd(int fd, int close_flag)
     BIO_set_data(bio, inner);
     BIO_set_shutdown(bio, 1);
     return bio;
+}
+
+static BIO *
+test_bio_new_fd(int fd, int close_flag)
+{
+    return test_bio_wrap(BIO_new_fd(fd, close_flag));
+}
+
+static BIO *
+test_bio_new_mem_buf(const void *buf, int len)
+{
+    return test_bio_wrap(BIO_new_mem_buf(buf, len));
 }
 
 static ngx_uint_t  test_x509_read_fail_after;
@@ -293,7 +303,7 @@ test_x509_check_purpose(X509 *cert, int id, int ca)
     return -1;
 }
 
-/* Key-open faults: fail the open of one path with a chosen errno, fail the
+/* Open faults: fail the open of one path with a chosen errno, fail the
  * Nth fstat, or move our euid away from the owner of the fixture files. */
 #include "../../../src/ngx_autocert_shared.h"
 
@@ -333,6 +343,7 @@ test_fstat(int fd, ngx_autocert_stat_t *st)
 /* Include-shim: pulls in the static ngx_autocert_timegm + the public
  * ngx_http_autocert_cert_not_after, compiled exactly as shipped. */
 #define BIO_new_fd         test_bio_new_fd
+#define BIO_new_mem_buf    test_bio_new_mem_buf
 #define PEM_read_bio_X509  test_pem_read_bio_x509
 #define X509_check_purpose test_x509_check_purpose
 #include "../../../src/ngx_http_autocert_crypto.c"
@@ -340,6 +351,7 @@ test_fstat(int fd, ngx_autocert_stat_t *st)
 #undef ngx_autocert_open_file_path
 #undef X509_check_purpose
 #undef PEM_read_bio_X509
+#undef BIO_new_mem_buf
 #undef BIO_new_fd
 
 #include <stdio.h>
@@ -1012,6 +1024,11 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
                                                 NULL, key_path, NULL, &test_log)
               == NGX_ERROR && test_x509_read_fail_after == 0,
           "reuse classifies intermediate resource failure as transient");
+    test_x509_read_fail_after = 2;
+    CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
+                                           key_path, &test_log) == NGX_ERROR
+              && test_x509_read_fail_after == 0,
+          "renewal retries after an intermediate resource failure");
     test_x509_read_fail_after = 0;
 
     CHECK(chmod(key_path, 0644) == 0, "made the matching key permissive");
@@ -1078,12 +1095,19 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
                                                 NULL, NULL, key_path,
                                                 NULL, &test_log) == NGX_OK,
                   "reuse allows a matching key at the serving size cap");
+            CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
+                                                key_path, &test_log) == NGX_OK,
+                  "renewal allows a matching key at the serving size cap");
             CHECK(ftruncate(fd, 1024 * 1024 + 1) == 0,
                   "padded the key beyond the cap");
             CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out,
                                                 NULL, NULL, key_path,
                                                 NULL, &test_log) == NGX_ABORT,
                   "reuse rejects a key exceeding the serving size cap");
+            CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
+                                                key_path, &test_log)
+                      == NGX_ABORT,
+                  "renewal replaces a key exceeding the serving size cap");
             CHECK(ftruncate(fd, size) == 0, "restored the matching key size");
         }
         close(fd);
@@ -1098,6 +1122,9 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
                                                 NULL, NULL, key_path,
                                                 NULL, &test_log) == NGX_OK,
               "reuse accepts a parseable chain with more than one cert");
+        CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
+                                               key_path, &test_log) == NGX_OK,
+              "renewal accepts a parseable chain with more than one cert");
     }
 
     f = fopen(cert_path, "ab");
@@ -1110,8 +1137,12 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
                   == NGX_ABORT,
               "reuse rejects a malformed trailing intermediate");
         CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
-                                               key_path, &test_log) == NGX_OK,
-              "ordinary renewal continues to read only the leaf");
+                                               key_path, &test_log)
+                  == NGX_ABORT,
+              "renewal replaces a chain with a malformed intermediate");
+        CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
+                                               NULL, &test_log) == NGX_OK,
+              "a read without a key path looks at the leaf only");
     }
 cleanup:
     X509_EXTENSION_free(eku);
@@ -1196,6 +1227,116 @@ check_key_policy(const char *cert_path, const char *key_path)
 }
 
 
+/* A chain serving cannot use must read as invalid (due), but only when a new
+ * one could be stored in its place. */
+static void
+check_chain_policy(const char *cert_path, const char *key_path)
+{
+    static const struct {
+        int          err;
+        ngx_int_t    want;
+        const char  *what;
+    } opens[] = {
+        { EACCES, NGX_ABORT, "EACCES on the chain open is a refusal" },
+        { EPERM,  NGX_ABORT, "EPERM on the chain open is a refusal" },
+        { EMFILE, NGX_ERROR, "EMFILE on the chain open stays transient" },
+        { ENFILE, NGX_ERROR, "ENFILE on the chain open stays transient" },
+        { EIO,    NGX_ERROR, "EIO on the chain open stays transient" },
+        { EAGAIN, NGX_ERROR, "EAGAIN on the chain open stays transient" },
+    };
+    int          fd;
+    char         dir[] = "/tmp/autocert_chain_dir_XXXXXX";
+    char         chain[sizeof(dir) + sizeof("/chain")];
+    off_t        size;
+    size_t       i;
+    time_t       out;
+    ngx_pool_t  *pool;
+
+#define CHAIN_CHECK(chain, key)                                               \
+    ngx_http_autocert_cert_not_after(chain, &out, NULL, NULL, key, &test_log)
+
+    test_open_fail_path = cert_path;
+    for (i = 0; i < sizeof(opens) / sizeof(opens[0]); i++) {
+        test_err_logs = 0;
+        test_open_fail_calls = 0;
+        test_open_fail_errno = opens[i].err;
+        CHECK(CHAIN_CHECK(cert_path, key_path) == opens[i].want
+                  && test_open_fail_calls == 1,
+              opens[i].what);
+        CHECK(test_err_logs == (opens[i].want == NGX_ABORT),
+              "only a refused chain is logged");
+    }
+
+    test_open_fail_errno = EACCES;
+    pool = ngx_create_pool(4096, &test_log);
+    CHECK(pool != NULL, "created the pool for the refused chain");
+    if (pool != NULL) {
+        CHECK(ngx_http_autocert_reuse_cert_not_after(pool, cert_path, &out,
+                                NULL, NULL, key_path, NULL, &test_log)
+                  == NGX_ERROR,
+              "reuse defers a chain it may not open");
+        ngx_destroy_pool(pool);
+    }
+
+    if (mkdtemp(dir) == NULL) {
+        CHECK(0, "created the chain fixture directory");
+        test_open_fail_path = NULL;
+        return;
+    }
+    snprintf(chain, sizeof(chain), "%s/chain", dir);
+
+    /* EACCES came from the way to the file, not from the file. */
+    test_open_fail_path = chain;
+    CHECK(CHAIN_CHECK(chain, key_path) == NGX_ERROR,
+          "EACCES without a chain file stays transient");
+    CHECK(rmdir(dir) == 0, "removed the chain fixture directory");
+    CHECK(CHAIN_CHECK(chain, key_path) == NGX_ERROR,
+          "EACCES without an openable directory stays transient");
+    test_open_fail_path = NULL;
+
+    CHECK(mkdir(dir, 0700) == 0, "created the chain fixture directory again");
+    fd = open(chain, O_WRONLY | O_CREAT | O_EXCL, 0000);
+    CHECK(fd != -1, "created an unreadable chain");
+    if (fd != -1) {
+        close(fd);
+    }
+    if (geteuid() == 0) {
+        fprintf(stderr, "skip: root opens a mode 0000 chain\n");
+    } else {
+        CHECK(CHAIN_CHECK(chain, key_path) == NGX_ABORT,
+              "an unreadable (0000) chain is replaced");
+        CHECK(chmod(dir, 0300) == 0, "made the directory unreadable");
+        CHECK(CHAIN_CHECK(chain, key_path) == NGX_ERROR,
+              "an unreadable chain in an unreadable directory costs no order");
+        CHECK(chmod(dir, 0700) == 0, "made the directory readable again");
+    }
+    unlink(chain);
+    rmdir(dir);
+
+    fd = open(cert_path, O_WRONLY);
+    CHECK(fd != -1, "opened the chain for the size boundary");
+    if (fd != -1) {
+        size = lseek(fd, 0, SEEK_END);
+        CHECK(size > 0 && ftruncate(fd, 1024 * 1024) == 0,
+              "padded the chain to the cap");
+        CHECK(CHAIN_CHECK(cert_path, key_path) == NGX_OK,
+              "renewal allows a chain at the serving size cap");
+        CHECK(ftruncate(fd, 1024 * 1024 + 1) == 0,
+              "padded the chain beyond the cap");
+        CHECK(CHAIN_CHECK(cert_path, key_path) == NGX_ABORT,
+              "renewal replaces a chain exceeding the serving size cap");
+        CHECK(CHAIN_CHECK(cert_path, NULL) == NGX_OK,
+              "a read without a key path has no size cap");
+        CHECK(ftruncate(fd, size) == 0, "restored the chain size");
+        close(fd);
+    }
+
+    CHECK(CHAIN_CHECK(cert_path, key_path) == NGX_OK,
+          "the healthy chain is accepted after the faults");
+#undef CHAIN_CHECK
+}
+
+
 /* Renewal must neither wait on a chain or key that is not a regular file nor
  * retry it as a transient failure. A writer holding the FIFO open turns the
  * read from EOF into EAGAIN. alarm() ends a blocked open. */
@@ -1242,6 +1383,81 @@ check_not_regular(const char *cert_path, const char *key_path)
           "renewal accepts the regular files");
     unlink(fifo);
     rmdir(dir);
+}
+
+
+static int  test_prompts;
+
+static int
+test_ui_open(UI *ui)
+{
+    (void) ui;
+    test_prompts++;
+    return 0;
+}
+
+
+/* A CERTIFICATE block with an encryption header must not reach OpenSSL's
+ * default passphrase prompt, with or without a terminal. The default UI
+ * method is replaced, so a prompt is counted instead of waiting. */
+static void
+check_encrypted_cert(const char *key_path, X509 *leaf)
+{
+    char              cert_path[] = "/tmp/autocert_enc_cert_XXXXXX";
+    static const char  block[] =
+        "-----BEGIN CERTIFICATE-----\n"
+        "Proc-Type: 4,ENCRYPTED\n"
+        "DEK-Info: AES-256-CBC,000102030405060708090A0B0C0D0E0F\n"
+        "\n"
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        "-----END CERTIFICATE-----\n";
+    const UI_METHOD  *old;
+    UI_METHOD        *ui;
+    FILE             *fp;
+    time_t            out;
+    int               fd, with_leaf, ok;
+
+    fd = mkstemp(cert_path);
+    if (fd == -1) {
+        CHECK(0, "reserved the encrypted certificate path");
+        return;
+    }
+    close(fd);
+
+    ui = UI_create_method("count prompts");
+    if (ui == NULL || UI_method_set_opener(ui, test_ui_open) != 0) {
+        CHECK(0, "created the prompt counter");
+        UI_destroy_method(ui);
+        unlink(cert_path);
+        return;
+    }
+    old = UI_get_default_method();
+    UI_set_default_method(ui);
+
+    for (with_leaf = 0; with_leaf <= 1; with_leaf++) {
+        fp = fopen(cert_path, "w");
+        ok = fp != NULL
+             && (!with_leaf || PEM_write_X509(fp, leaf) == 1)
+             && fputs(block, fp) >= 0;
+        if (fp != NULL && fclose(fp) != 0) {
+            ok = 0;
+        }
+        CHECK(ok, "wrote the encrypted certificate block");
+
+        test_prompts = 0;
+        CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
+                                               key_path, &test_log)
+              == NGX_ABORT,
+              with_leaf ? "renewal refuses an encrypted trailing certificate"
+                        : "renewal refuses an encrypted leaf certificate");
+        CHECK(test_prompts == 0,
+              with_leaf ? "no prompt for an encrypted trailing certificate"
+                        : "no prompt for an encrypted leaf certificate");
+    }
+
+    UI_set_default_method(old);
+    UI_destroy_method(ui);
+    unlink(cert_path);
 }
 
 
@@ -1464,7 +1680,9 @@ test_cert_pair_check(void)
           "cert_not_after skips the pair check when key_path is NULL");
 
     check_key_policy(cert_p, key_p);
+    check_chain_policy(cert_p, key_p);
     check_not_regular(cert_p, key_p);
+    check_encrypted_cert(key_p, leaf);
 
     /* O_NOFOLLOW rejects a symlinked key with ELOOP. Like a symlinked chain,
      * this is a persistent-invalid store entry that must trigger reissue. */

@@ -872,6 +872,14 @@ filesystem lacking `RENAME_EXCHANGE` / `RENAME_NOREPLACE` the commit is
 deferred (the existing cert is kept and renewal retries) rather than risking a
 mismatched pair.
 
+The old files are deleted only after the swap is flushed to disk. If that flush
+fails, the new certificate is in use and the order counts as a success, but the
+error log says that it is published and not flushed, and the old files stay in
+the sibling directory `<domain>.tmp`. The next renewal flushes again and then
+removes them; while the flush keeps failing it is deferred. If files of the
+other key type were left out as well, the old files stay in `<domain>.~1~` (up
+to `.~9~`) until you remove them.
+
 On Windows there is no `RENAME_EXCHANGE`, and NTFS cannot rename over an
 existing directory at all, so the directory swap is impossible and deferring
 would break renewal permanently. There the staging pair is written and
@@ -1071,17 +1079,15 @@ If a previous run created the store as root, fix it once with
    unavailable.
 3. **Renew each leaf.** Worker 0 checks `fullchain.pem` and
    `fullchain.rsa.pem` independently. It orders a replacement if the
-   file is absent, if its first certificate is malformed or within
-   `autocert_renew_before` of expiry, or if the stored private key is
-   missing, does not match or is refused (see
-   [Store permissions](#store-permissions)). A damaged intermediate
-   further down the file is not noticed until the first certificate is
-   due. The default window is `7d`, or one third of the certificate's
-   own lifetime when that is less. The timer schedules sweeps between 60
-   seconds and 12 hours apart. On failure it backs off exponentially
-   from 60 seconds up to one hour. It honours a CA's `Retry-After` on
-   `429` and `503`, up to 24 hours; a `429` without a usable one holds
-   the name for 60 seconds.
+   file is absent, not readable or over 1 MiB, if any certificate in it
+   is malformed, if the first one is within `autocert_renew_before` of
+   expiry, or if the stored private key is missing, does not match or is
+   refused (see [Store permissions](#store-permissions)). The default
+   window is `7d`, or one third of the certificate's own lifetime when
+   that is less. The timer schedules sweeps between 60 seconds and 12
+   hours apart. On failure it backs off exponentially from 60 seconds up
+   to one hour. It honours a CA's `Retry-After` on `429` and `503`, up to
+   24 hours; a `429` without a usable one holds the name for 60 seconds.
 
    A failed account registration is retried per CA after 30 seconds,
    then twice as long each time, up to one hour. A `Retry-After` in the
