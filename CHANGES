@@ -250,18 +250,18 @@ Changes unreleased
        never documented and no directive sized or named it, so no configuration
        needs to change.
 
-    *) Change: the store directory and the stored private key are refused if
-       they carry any group or other permission bits, or are not owned by the
-       worker's effective uid. A store that previously worked while group-
-       readable (0750, e.g. for a backup or monitoring group) will now fail to
-       be adopted, and issuance stops with
-       "autocert: store directory has group/other permissions (refusing to
-       adopt it)" in the error log. Fix the store rather than the module:
-       chown -R <nginx user> <autocert_path> && chmod 0700 <autocert_path>.
-       The reason is that neither path is created by us when it already
-       exists, so a directory or key pre-created or substituted by another
-       local user was previously adopted silently. The public fullchain is
-       deliberately exempt.
+    *) Change: the store directory is refused if group or others can write to
+       it, a stored private key if they have any access to it, and both if
+       the worker's effective uid does not own them. Issuance then stops with
+       "autocert: store directory is writable by group/other (refusing to
+       adopt it)" or a similar line in the error log. Fix the store rather
+       than the module:
+       chown -R <nginx user> <autocert_path> && chmod go-w <autocert_path>.
+       A directory that group or others can only read (0750 or 0755) is still
+       accepted. The reason is that neither path is created by us when it
+       already exists, so a directory or key pre-created or substituted by
+       another local user was previously adopted silently. The public
+       fullchain is deliberately exempt.
 
     *) Bugfix: a staging certificate file is verified to be a single-linked
        regular file before it is truncated, instead of being truncated by
