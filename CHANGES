@@ -1,5 +1,11 @@
 Changes unreleased
 
+    *) Bugfix: one error while taking the driver lock at worker start, such as
+       "Too many open files", stopped all issuance and renewal until the next
+       reload or restart. The worker now tries again every 30 seconds; a
+       lasting error, including a refused store directory, is logged once an
+       hour.
+
     *) Bugfix: a stored certificate or key that could not be loaded (for
        example a mismatched pair or an unparsable fullchain.pem) left an
        OpenSSL error queued, and the TLS handshake that read it failed, even

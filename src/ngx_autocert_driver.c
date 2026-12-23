@@ -75,6 +75,16 @@
     5000 /* ms; retry the singleton lock so the                                \
           * surviving worker 0 takes over after a                              \
           * reload/USR2 retires the prior holder */
+/* Slower retry after an error taking the lock (EMFILE, EIO, ENOLCK), and how
+ * often a lasting error is logged again. Shorter under NGX_AUTOCERT_TEST so
+ * driver-idle-lock.py can observe both. */
+#if (NGX_AUTOCERT_TEST)
+#define NGX_AUTOCERT_RELOCK_ERROR 4000             /* 4s, ms (test) */
+#define NGX_AUTOCERT_RELOCK_LOG   (10 * 1000)      /* 10s, ms (test) */
+#else
+#define NGX_AUTOCERT_RELOCK_ERROR 30000            /* 30s, ms */
+#define NGX_AUTOCERT_RELOCK_LOG   (60 * 60 * 1000) /* 1h, ms */
+#endif
 #define NGX_AUTOCERT_KICK_RETRY   30000   /* ms; re-kick after a transient
                                            * bootstrap failure (client build /
                                            * OOM / register start) so the driver
@@ -180,7 +190,8 @@ typedef struct {
 
 
 static void ngx_autocert_kick_handler(ngx_event_t *ev);
-static ngx_int_t ngx_autocert_driver_trylock(ngx_cycle_t *cycle);
+static ngx_int_t ngx_autocert_driver_trylock(ngx_cycle_t *cycle,
+    ngx_log_t *log);
 static void ngx_autocert_relock_handler(ngx_event_t *ev);
 static void ngx_autocert_account_done(ngx_autocert_account_t *acct,
     ngx_int_t rc);
@@ -248,6 +259,8 @@ static ngx_event_t                  ngx_autocert_kick_timer;
  */
 static int                          ngx_autocert_lock_fd = -1;
 static ngx_event_t                  ngx_autocert_relock_timer;
+static ngx_uint_t                   ngx_autocert_lock_error_logged;
+static ngx_msec_t                   ngx_autocert_lock_error_at;
 
 #if (NGX_WIN32)
 /*
@@ -4286,8 +4299,9 @@ ngx_autocert_win32_driver_unlock(ngx_log_t *log)
  * Try to acquire the interprocess singleton lock: open (creating) the lock file
  * in the store dir and take a non-blocking exclusive flock. Returns NGX_OK if
  * this process now holds it, NGX_AGAIN if another process holds it (retry
- * later), NGX_ERROR on a hard failure (no config / can't build path / open
- * failed for a reason other than contention).
+ * later), NGX_DECLINED if nothing is configured, NGX_ERROR on any other failure
+ * (can't build path / open failed for a reason other than contention; retry
+ * later, more slowly). Failures go to `log`, which the caller may mute.
  *
  * The fd is kept open for the driver's lifetime (the lock lives as long as an
  * open fd holding it); exit_process / a crash closes it and the kernel
@@ -4296,7 +4310,7 @@ ngx_autocert_win32_driver_unlock(ngx_log_t *log)
  * flock-based serializer — see its comment.
  */
 static ngx_int_t
-ngx_autocert_driver_trylock(ngx_cycle_t *cycle)
+ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
 {
     ngx_autocert_conf_t  acf;
     u_char               path[NGX_MAX_PATH];
@@ -4307,11 +4321,11 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle)
     }
 
     if (ngx_autocert_get_conf(cycle, &acf) != NGX_OK || !acf.configured) {
-        return NGX_ERROR; /* nothing configured; nothing to do */
+        return NGX_DECLINED; /* nothing configured; nothing to do */
     }
 
     if (acf.path.len >= NGX_MAX_PATH) {
-        ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+        ngx_log_error(NGX_LOG_ERR, log, 0,
                       "autocert: store path too long");
         return NGX_ERROR;
     }
@@ -4325,7 +4339,7 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle)
 
     bfd = ngx_autocert_open_dir_path((char *) path, 1, 0700);
     if (bfd == -1) {
-        ngx_log_error(NGX_LOG_ERR, cycle->log, ngx_errno,
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
                       "autocert: cannot open/create store dir \"%s\"", path);
         return NGX_ERROR;
     }
@@ -4337,7 +4351,7 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle)
      * would otherwise be adopted silently, letting that user plant or swap
      * certificate material underneath us. Refuse before taking the lock.
      */
-    if (ngx_autocert_check_owner_mode(bfd, cycle->log, "store directory", 0)
+    if (ngx_autocert_check_owner_mode(bfd, log, "store directory", 0)
         != NGX_OK)
     {
         (void) ngx_autocert_close(bfd);
@@ -4352,7 +4366,7 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle)
      * reaches this function). Canonicalize via the already-open store dir
      * handle, not the configured string (case/trailing-slash/8.3 form would
      * otherwise let two spellings of the same store both arm). */
-    switch (ngx_autocert_win32_driver_trylock(bfd, cycle->log)) {
+    switch (ngx_autocert_win32_driver_trylock(bfd, log)) {
 
     case NGX_OK:
         break;                               /* fall through to flock below */
@@ -4372,16 +4386,16 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle)
                                   0600);
     (void) ngx_autocert_close(bfd);
     if (ngx_autocert_lock_fd == -1) {
-        ngx_log_error(NGX_LOG_ERR, cycle->log, ngx_errno,
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
                       "autocert: open lock file in store \"%s\" failed", path);
 #if (NGX_WIN32)
         /* The mutex gate above already succeeded (NGX_OK fell through to
-         * here); a terminal NGX_ERROR return must give it back, or this
-         * process holds the Global\ singleton for its whole lifetime while
-         * never arming — locking out every OTHER worker/instance on this
-         * store forever. Deliberately NOT done on the NGX_AGAIN path above:
-         * the relock timer retries and reuses the already-owned handle. */
-        ngx_autocert_win32_driver_unlock(cycle->log);
+         * here); an NGX_ERROR return must give it back, or this process
+         * holds the Global\ singleton while not arming — locking out every
+         * OTHER worker/instance on this store until a retry succeeds.
+         * Deliberately NOT done on the NGX_AGAIN path above: the relock timer
+         * retries and reuses the already-owned handle. */
+        ngx_autocert_win32_driver_unlock(log);
 #endif
         return NGX_ERROR;
     }
@@ -4399,15 +4413,15 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle)
             ngx_autocert_lock_fd = -1;
             return NGX_AGAIN;
         }
-        ngx_log_error(NGX_LOG_ERR, cycle->log, ngx_errno,
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
                       "autocert: flock() lock file \"%s\" failed", path);
         (void) ngx_autocert_close(ngx_autocert_lock_fd);
         ngx_autocert_lock_fd = -1;
 #if (NGX_WIN32)
         /* Same reasoning as the open-lock-file failure above: give back the
-         * already-acquired mutex on this terminal-NGX_ERROR path so a later
-         * attempt (this process or another) can still acquire it. */
-        ngx_autocert_win32_driver_unlock(cycle->log);
+         * already-acquired mutex on this NGX_ERROR path so a later attempt
+         * (this process or another) can still acquire it. */
+        ngx_autocert_win32_driver_unlock(log);
 #endif
         return NGX_ERROR;
     }
@@ -4437,9 +4451,74 @@ ngx_autocert_driver_arm(ngx_cycle_t *cycle)
 
 
 /*
- * Relock retry. The previous holder (a retiring worker 0) has not released yet;
- * keep retrying on a slow timer so this survivor takes over the moment the lock
- * frees, with no driver gap.
+ * Take the singleton lock and arm the driver, or schedule the next try. A
+ * lasting error is logged once per NGX_AUTOCERT_RELOCK_LOG, not on every try.
+ */
+static ngx_int_t
+ngx_autocert_driver_start(ngx_cycle_t *cycle)
+{
+    ngx_int_t   rc;
+    ngx_log_t   muted, *log;
+    ngx_uint_t  mute;
+
+    mute = ngx_autocert_lock_error_logged
+           && ngx_current_msec - ngx_autocert_lock_error_at
+              < NGX_AUTOCERT_RELOCK_LOG;
+
+    log = cycle->log;
+
+    if (mute) {
+        muted = *log;
+        muted.log_level = NGX_LOG_STDERR;
+        log = &muted;
+    }
+
+    rc = ngx_autocert_driver_trylock(cycle, log);
+
+    switch (rc) {
+
+    case NGX_OK:
+        /* A6: rebuild requests-zone ISSUED nodes from on-disk markers before
+         * arming: this worker's shm view may still miss markers a prior
+         * generation never got to (or a fresh restart never had). Idempotent
+         * (ensure()+set_state() only fill/confirm gaps), so running it on true
+         * boot, on every reload and after a relock is safe and cheap (skipped
+         * by ngx_autocert_name_is_config/name_due for anything already
+         * settled).
+         */
+        ngx_autocert_runtime_seed(cycle);
+        /* ARM ORDERING POLICY — see ngx_autocert_runtime_seed() docblock. */
+        ngx_autocert_driver_arm(cycle);
+        break;
+
+    case NGX_AGAIN:
+        ngx_add_timer(&ngx_autocert_relock_timer, NGX_AUTOCERT_RELOCK);
+        break;
+
+    case NGX_ERROR:
+        if (!mute) {
+            ngx_autocert_lock_error_logged = 1;
+            ngx_autocert_lock_error_at = ngx_current_msec;
+            ngx_log_error(NGX_LOG_ERR, log, 0,
+                          "autocert: ACME driver not started, retrying every "
+                          "%M ms", (ngx_msec_t) NGX_AUTOCERT_RELOCK_ERROR);
+        }
+
+        ngx_add_timer(&ngx_autocert_relock_timer, NGX_AUTOCERT_RELOCK_ERROR);
+        break;
+
+    default:
+        break;                              /* nothing configured; idle */
+    }
+
+    return rc;
+}
+
+
+/*
+ * Relock retry. The previous holder (a retiring worker 0) has not released yet,
+ * or taking the lock failed; keep retrying on a slow timer so this survivor
+ * takes over once the lock is available.
  */
 static void
 ngx_autocert_relock_handler(ngx_event_t *ev)
@@ -4450,40 +4529,24 @@ ngx_autocert_relock_handler(ngx_event_t *ev)
         return;
     }
 
-    switch (ngx_autocert_driver_trylock(cycle)) {
-
-    case NGX_OK:
-        /* A6: same seed-before-arm as the immediate-acquisition path in
-         * ngx_autocert_driver_init_process — the singleton was only just
-         * taken here, so this worker's shm view may still be missing markers
-         * a prior generation never got to (or a fresh restart never had). */
-        ngx_autocert_runtime_seed(cycle);
-        /* ARM ORDERING POLICY — see ngx_autocert_runtime_seed() docblock. */
-        ngx_autocert_driver_arm(cycle);
-        return;                             /* acquired; stop retrying */
-
-    case NGX_AGAIN:
+    if (ngx_autocert_driver_start(cycle) == NGX_AGAIN) {
 #if (NGX_AUTOCERT_TEST)
         ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
                       "autocert: ACME driver relock still held");
 #endif
-        ngx_add_timer(&ngx_autocert_relock_timer, NGX_AUTOCERT_RELOCK);
-        return;
-
-    default:
-        return;                             /* hard error; logged in trylock */
     }
 }
 
 /*
  * Worker-0 entry point. Called from the http module's init_process, already
- * gated to worker 0 (or single-process mode), inside the worker's running event
- * loop. If there is driver work, take the interprocess singleton lock; if held
- * by a retiring prior-generation worker, retry on a timer. Once held, arm the
- * kick timer; client build, account bootstrap and renewal scheduling chain
- * from there. The worker already installed signal handlers, set up the event
- * engine, and kept its listening sockets (it serves the :80 / tls-alpn
- * challenge), so no helper-style process init is needed here.
+ * gated to worker 0 (or single-process mode), inside the worker's running
+ * event loop. If there is driver work, take the interprocess singleton lock;
+ * if held by a retiring prior-generation worker, or on an error, retry on a
+ * timer. Once held, arm the kick timer; client build, account bootstrap and
+ * renewal scheduling chain from there. The worker already installed signal
+ * handlers, set up the event engine, and kept its listening sockets (it serves
+ * the :80 / tls-alpn challenge), so no helper-style process init is needed
+ * here.
  */
 void
 ngx_autocert_driver_init_process(ngx_cycle_t *cycle)
@@ -4510,35 +4573,19 @@ ngx_autocert_driver_init_process(ngx_cycle_t *cycle)
         return;
     }
 
-    switch (ngx_autocert_driver_trylock(cycle)) {
+    ngx_memzero(&ngx_autocert_relock_timer, sizeof(ngx_event_t));
+    ngx_autocert_relock_timer.handler = ngx_autocert_relock_handler;
+    ngx_autocert_relock_timer.data = cycle;
+    ngx_autocert_relock_timer.log = cycle->log;
+    ngx_autocert_relock_timer.cancelable =
+        1; /* don't pin a shutting-down worker */
 
-    case NGX_OK:
-        /* A6: rebuild requests-zone ISSUED nodes from on-disk markers before
-         * arming. Idempotent (ensure()+set_state() only fill/confirm gaps), so
-         * running it on every init_process — true boot AND a master+workers
-         * reload that spawned this worker — is safe and cheap (skipped by
-         * ngx_autocert_name_is_config/name_due for anything already settled).
-         */
-        ngx_autocert_runtime_seed(cycle);
-        /* ARM ORDERING POLICY — see ngx_autocert_runtime_seed() docblock. */
-        ngx_autocert_driver_arm(cycle);
-        break;
+    ngx_autocert_lock_error_logged = 0;
 
-    case NGX_AGAIN:
+    if (ngx_autocert_driver_start(cycle) == NGX_AGAIN) {
         ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
                       "autocert: ACME driver lock held by prior generation; "
                       "worker 0 (pid %P) waiting to take over", ngx_pid);
-        ngx_memzero(&ngx_autocert_relock_timer, sizeof(ngx_event_t));
-        ngx_autocert_relock_timer.handler = ngx_autocert_relock_handler;
-        ngx_autocert_relock_timer.data = cycle;
-        ngx_autocert_relock_timer.log = cycle->log;
-        ngx_autocert_relock_timer.cancelable =
-            1; /* don't pin a shutting-down worker */
-        ngx_add_timer(&ngx_autocert_relock_timer, NGX_AUTOCERT_RELOCK);
-        break;
-
-    default:
-        break;                              /* not configured / error; idle */
     }
 }
 
