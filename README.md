@@ -1061,11 +1061,13 @@ If a previous run created the store as root, fix it once with
    unavailable.
 3. **Renew each leaf.** Worker 0 checks `fullchain.pem` and
    `fullchain.rsa.pem` independently. It orders a replacement if the
-   file is absent, malformed or within `autocert_renew_before` of
-   expiry, or if the stored private key is missing, does not match or
-   is refused (see [Store permissions](#store-permissions)). The
-   default window is `7d`, or one third of the certificate's own lifetime
-   when that is less. The timer schedules sweeps between 60
+   file is absent, if its first certificate is malformed or within
+   `autocert_renew_before` of expiry, or if the stored private key is
+   missing, does not match or is refused (see
+   [Store permissions](#store-permissions)). A damaged intermediate
+   further down the file is not noticed until the first certificate is
+   due. The default window is `7d`, or one third of the certificate's
+   own lifetime when that is less. The timer schedules sweeps between 60
    seconds and 12 hours apart. On failure it backs off exponentially
    from 60 seconds up to one hour and honours a CA's `429 Retry-After`.
 4. **Test against staging.** Let's Encrypt production is the default.
