@@ -116,6 +116,22 @@ Changes unreleased
        certificate could leave an OpenSSL error queued and fail the
        handshake.
 
+    *) Bugfix: a PQ certificate chain with a damaged BEGIN line was stored
+       and served without that certificate. Such a chain is now refused, and
+       the previous PQ certificate stays in use.
+
+    *) Bugfix: a failed allocation while a new PQ certificate was matched with
+       its key counted as a mismatch, so the file was not read again until it
+       changed. It is now retried.
+
+    *) Bugfix: expired PQ certificates of names without traffic kept their
+       share of the 32 MB each worker may hold, so a new PQ certificate could
+       be refused. A worker now releases them while it serves other names.
+
+    *) Bugfix: when autocert_handshake_load_limit held back several PQ
+       certificates of one name, one held back later could be read first.
+       The one that has waited longest is now read first.
+
     *) Bugfix: a name denied by autocert_handshake_load_limit could use the
        share reserved for retries within the same second, so names in a flood
        could take it from names deferred earlier. It can now do so only from

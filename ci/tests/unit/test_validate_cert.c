@@ -5,7 +5,7 @@
  * ngx_autocert_order_validate_cert(), sliced from the shipped order source:
  * a downloaded leaf that does not cover the ordered identifier must be
  * refused before it can replace the live certificate, for classical and PQ
- * orders alike.
+ * orders alike. A PQ chain with a damaged BEGIN line is refused too.
  */
 
 #include <ngx_config.h>
@@ -178,6 +178,51 @@ check_case(EVP_PKEY *key, ngx_str_t *key_pem, ngx_uint_t pqc,
               || strstr(last_log, "does not cover") != NULL), msg);
 }
 
+/* A covering leaf, then `mid` and `tail` around a second certificate whose
+ * first byte is replaced by `first`. */
+static void
+check_chain(EVP_PKEY *key, ngx_str_t *key_pem, ngx_uint_t pqc,
+    const char *mid, char first, const char *tail, ngx_int_t want,
+    const char *msg)
+{
+    ngx_autocert_order_t  order;
+    ngx_log_t             log;
+    ngx_str_t             chain, url;
+    char                  leaf[4096], inter[4096], pem[8300];
+    ngx_int_t             rc;
+
+    ngx_memzero(&order, sizeof(order));
+    ngx_memzero(&log, sizeof(log));
+    log.log_level = NGX_LOG_DEBUG;
+    order.log = &log;
+    ngx_str_set(&order.domain, "host.example.com");
+    order.pqc = pqc;
+    if (pqc) {
+        order.cert_key = key;
+    } else {
+        order.cert_key_pem = *key_pem;
+    }
+
+    if (!make_leaf(key, "host.example.com", leaf, sizeof(leaf))
+        || !make_leaf(key, "ca.example.com", inter, sizeof(inter)))
+    {
+        CHECK(0, msg);
+        return;
+    }
+    inter[0] = first;
+    chain.data = (u_char *) pem;
+    chain.len = (size_t) snprintf(pem, sizeof(pem), "%s%s%s%s", leaf, mid,
+                                  inter, tail);
+    ngx_str_set(&url, "https://ca.test/cert/1");
+    last_log[0] = '\0';
+
+    rc = ngx_autocert_order_validate_cert(&order, &chain, &url, NULL);
+
+    CHECK(chain.len < sizeof(pem) && rc == want
+          && (want == NGX_OK
+              || strstr(last_log, "malformed certificate") != NULL), msg);
+}
+
 int
 main(void)
 {
@@ -218,6 +263,21 @@ main(void)
                    pqc ? "PQ wildcard order: wildcard SAN accepted"
                        : "classical wildcard order: wildcard SAN accepted");
     }
+
+    check_chain(key, &key_pem, 1, "", '-', "", NGX_OK,
+                "PQ order: two certificates accepted");
+    check_chain(key, &key_pem, 1, "\r\n", '-', "\n \t\r\n\n", NGX_OK,
+                "PQ order: blank lines accepted");
+    check_chain(key, &key_pem, 1,
+                "-----BEGIN CERTIFICATE PROPERTIES-----\nAAAA\n"
+                "-----END CERTIFICATE PROPERTIES-----\n", '-', "", NGX_OK,
+                "PQ order: a properties block accepted");
+    check_chain(key, &key_pem, 1, "", 'X', "", NGX_ERROR,
+                "PQ order: damaged BEGIN line refused");
+    check_chain(key, &key_pem, 1, "", '-', "x", NGX_ERROR,
+                "PQ order: text after the last certificate refused");
+    check_chain(key, &key_pem, 0, "", 'X', "", NGX_OK,
+                "classical order: text between certificates still skipped");
 
     BIO_free(bio);
     EVP_PKEY_free(key);

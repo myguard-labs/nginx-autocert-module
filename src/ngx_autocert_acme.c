@@ -2049,14 +2049,7 @@ ngx_autocert_memmem(u_char *hay, size_t n, const char *needle, size_t m)
 
 
 /*
- * Incremental response parse. Returns NGX_DONE when a complete response is
- * available (Content-Length satisfied), NGX_AGAIN to read more, or NGX_ERROR on
- * a malformed response (the caller finalizes; this never finalizes itself, so
- * the read loop never touches freed memory after an error). Minimal: status
- * line (HTTP/1.0|1.1 + 3-digit code), headers (Content-Length interpreted,
- * Transfer-Encoding: chunked decoded), then body by length or de-chunked.
- * Bodies with neither are framed by Connection: close and end at EOF (handled
- * in the read handler). Interim (1xx) replies before the final one are skipped.
+ * Return the first value of a response header; see ngx_autocert_acme.h.
  */
 ngx_str_t *
 ngx_autocert_acme_header(ngx_autocert_acme_request_t *r, const char *name)
@@ -2084,6 +2077,16 @@ ngx_autocert_acme_header(ngx_autocert_acme_request_t *r, const char *name)
 }
 
 
+/*
+ * Incremental response parse. Returns NGX_DONE when a complete response is
+ * available (Content-Length satisfied), NGX_AGAIN to read more, or NGX_ERROR on
+ * a malformed response (the caller finalizes; this never finalizes itself, so
+ * the read loop never touches freed memory after an error). Minimal: status
+ * line (HTTP/1.0|1.1 + 3-digit code), headers (Content-Length interpreted,
+ * Transfer-Encoding: chunked decoded), then body by length or de-chunked.
+ * Bodies with neither are framed by Connection: close and end at EOF (handled
+ * in the read handler). Interim (1xx) replies before the final one are skipped.
+ */
 static ngx_int_t
 ngx_autocert_acme_parse_response(ngx_autocert_acme_request_t *r)
 {

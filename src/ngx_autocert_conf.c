@@ -1,15 +1,13 @@
 /*
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
- * ngx_autocert_conf — accessor that lets the CORE helper module read the HTTP
- * autocert module's main configuration. Compiled INTO the CORE process module
- * (not the HTTP module), because the two ship as separate dlopen()ed .so files
- * with no cross-module symbol resolution (see ngx_http_autocert_conf.h).
+ * ngx_autocert_conf — accessor that lets the ACME driver read the HTTP autocert
+ * module's main configuration. The driver is built into the same HTTP module
+ * .so, so the accessor locates that module by NAME in cycle->modules[] to get
+ * its ctx_index (see ngx_http_autocert_conf.h).
  *
- * It cannot reference ngx_http_autocert_module directly (that symbol lives in
- * the other .so), so it locates the HTTP module by NAME in cycle->modules[] to
- * get its ctx_index. ngx_http_module is a builtin exported by the server
- * binary, so it resolves fine from either .so.
+ * ngx_http_module is a builtin exported by the server binary, so it resolves
+ * from the module's .so.
  */
 
 #include <ngx_config.h>

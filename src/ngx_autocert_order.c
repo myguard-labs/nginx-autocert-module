@@ -3913,6 +3913,11 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
     ngx_int_t         rc = NGX_ERROR;
     ngx_uint_t        mtc, mtc_verify;
     unsigned          mtc_policy;
+    u_char           *p, *last, *eol, *end;
+    size_t            n;
+    ngx_uint_t        inside;
+    static const char cert[] = "-----BEGIN CERTIFICATE-----";
+    static const char prop[] = "-----BEGIN CERTIFICATE PROPERTIES-----";
 
     leaf = NULL;
     key = NULL;
@@ -3972,6 +3977,48 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
         }
     }
     ERR_clear_error();
+
+    /* OpenSSL skips every line outside a PEM block, so it drops a certificate
+     * whose BEGIN line is damaged. The PQ serve path refuses such a chain
+     * (ngx_autocert_pq_chain_text in serve.c): apply the same rule here, so
+     * it never replaces a good one. */
+    p = chain->data;
+    last = p + chain->len;
+
+    for (inside = 0; order->pqc && p < last; p = eol + 1) {
+        eol = ngx_strlchr(p, last, '\n');
+        if (eol == NULL) {
+            eol = last;
+        }
+
+        if (inside) {
+            inside = eol - p < 9 || ngx_memcmp(p, "-----END ", 9) != 0;
+            continue;
+        }
+
+        end = eol;
+        while (end > p
+               && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
+        {
+            end--;
+        }
+
+        n = end - p;
+        if (n == 0) {
+            continue;
+        }
+
+        if ((n != sizeof(cert) - 1 || ngx_memcmp(p, cert, n) != 0)
+            && (n != sizeof(prop) - 1 || ngx_memcmp(p, prop, n) != 0))
+        {
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: downloaded chain has a malformed "
+                          "certificate");
+            goto done;
+        }
+
+        inside = 1;
+    }
 
     /*
      * Operator policy for a PQ Merkle Tree Certificate: a TLS library that can
