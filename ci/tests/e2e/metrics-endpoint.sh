@@ -15,7 +15,8 @@
 #   - before issuance the endpoint serves valid 0.0.4 text that reports the
 #     name as missing and has no expiry sample;
 #   - after issuance it reports the name as valid with an expiry sample equal
-#     to the stored leaf's notAfter;
+#     to the stored leaf's notAfter, and a renewal time one renewal window
+#     before it;
 #   - every body passes a strict exposition reader (and `promtool check
 #     metrics` when promtool is on PATH);
 #   - Content-Type is text/plain; version=0.0.4, HEAD has no body, POST is 405;
@@ -24,7 +25,8 @@
 #   - the order counters are kept in shared memory: a reload that adds a name
 #     that cannot validate takes success from 1 to 2 (not back to 1) and counts
 #     a failure for the new name, a worker other than the ACME driver serves
-#     the same values, and the next reload drops the removed name's series.
+#     the same values, and the next reload drops the removed name's series;
+#     a further reload that adds the name again starts its counter at 0.
 #
 # Inputs (env):
 #   SERVER_BIN    - path to the built nginx/angie binary (required)
@@ -332,6 +334,14 @@ grep -Eq "^autocert_orders_total\\{name=\"${HOST_IP}\",key_type=\"[a-z0-9]+\",re
     "$PREFIX/m1" || { cat "$PREFIX/m1"; fail "first issuance not counted as one success"; }
 echo "✓ after issuance: status valid, expiry == leaf notAfter (${WANT})"
 
+NB=$(date -u -d "$(openssl x509 -in "$CHAIN" -noout -startdate | cut -d= -f2)" +%s)
+WINDOW=$(sed -n 's/^autocert_renew_before_seconds \([0-9]*\)$/\1/p' "$PREFIX/m1")
+[ -n "$WINDOW" ] || { cat "$PREFIX/m1"; fail "no autocert_renew_before_seconds sample"; }
+[ "$(((WANT - NB) / 3))" -ge "$WINDOW" ] || WINDOW=$(((WANT - NB) / 3))
+grep -Eq "^autocert_certificate_renewal_timestamp_seconds\\{name=\"${HOST_IP}\",key_type=\"[a-z0-9]+\"\\} $((WANT - WINDOW))\$" \
+    "$PREFIX/m1" || { cat "$PREFIX/m1"; fail "renewal sample != notAfter - window ($((WANT - WINDOW)))"; }
+echo "✓ renewal time is one window (${WINDOW}s) before notAfter"
+
 LEN=$(wc -c < "$PREFIX/m1")
 grep -qi "^Content-Length: ${LEN}" "$PREFIX/h1" \
     || { cat "$PREFIX/h1"; fail "Content-Length does not match the body"; }
@@ -393,6 +403,9 @@ grep -q "autocert_certificate_status{name=\"${HOST_IP}\",key_type=\"${KT}\",sour
     "$PREFIX/m2" || { cat "$PREFIX/m2"; fail "RSA leaf in the EC slot not reported invalid"; }
 if grep -q "autocert_certificate_expiry_timestamp_seconds{name=\"${HOST_IP}\"" "$PREFIX/m2"; then
     fail "expiry sample published for a wrong-family leaf"
+fi
+if grep -q "autocert_certificate_renewal_timestamp_seconds{name=\"${HOST_IP}\"" "$PREFIX/m2"; then
+    fail "renewal sample published for a wrong-family leaf"
 fi
 echo "✓ wrong key family in the slot is reported invalid, no expiry sample"
 
@@ -472,6 +485,24 @@ check_body "$PREFIX/m5"
 [ "$(order_count "$PREFIX/m5" "$HOST_IP" success)" = 2 ] \
     || { cat "$PREFIX/m5"; fail "kept name lost its counter on the second reload"; }
 echo "✓ the next reload drops the removed name and keeps the other counter"
+
+# Adding the name again must start from 0, not from the dropped entry. With the
+# CA name unpublished no order can run and raise the count meanwhile.
+curl --max-time 10 -sf -X POST "http://127.0.0.1:${MGMT_PORT}/clear-a" \
+    -d '{"host":"pebble."}' >/dev/null || fail "could not clear the pebble. A record"
+EXTRA_NAME="$BAD_NAME"
+reload_driver
+fresh=
+for i in $(seq 1 50); do
+    curl --max-time 10 -s -o "$PREFIX/m6" "$BASE/metrics" || true
+    if [ "$(order_count "$PREFIX/m6" "$BAD_NAME" failure)" = 0 ]; then
+        fresh=1; break
+    fi
+    sleep 0.2
+done
+[ -n "$fresh" ] || { cat "$PREFIX/m6"; fail "${BAD_NAME} did not restart at 0 failures after re-adding it"; }
+check_body "$PREFIX/m6"
+echo "✓ a removed name that is added again starts its counter at 0"
 
 if grep -E '\[(alert|crit|emerg)\]' "$PREFIX/logs/error.log"; then
     fail "alert or worse in the error log"

@@ -226,4 +226,30 @@ ngx_autocert_pq_due(time_t now, time_t not_before, time_t not_after,
 }
 
 
+/*
+ * How long before notAfter one certificate is renewed: renew_before, but no
+ * more than a third of its own lifetime, so a short-lived certificate is not
+ * due from the moment it is issued. Unusable dates keep renew_before.
+ * Classical certificates only; the scheduler and autocert_metrics share it.
+ */
+static ngx_inline time_t
+ngx_autocert_renew_window(time_t renew_before, time_t not_before,
+    time_t not_after)
+{
+    time_t  third;
+
+    if (not_before <= 0 || not_after <= not_before) {
+        return renew_before;
+    }
+
+    third = (not_after - not_before) / 3;
+
+    if (third == 0 || third > renew_before) {
+        return renew_before;
+    }
+
+    return third;
+}
+
+
 #endif /* NGX_AUTOCERT_PQDUE_H_INCLUDED */

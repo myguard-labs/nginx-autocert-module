@@ -226,7 +226,7 @@ echo "== serve: SNI must NOT present the runtime cert AFTER eviction =="
 san=$(echo | openssl s_client -connect "127.0.0.1:${TLS_PORT}" \
         -servername "$RUNTIME_HOST" 2>/dev/null \
         | openssl x509 -noout -ext subjectAltName 2>/dev/null || true)
-if echo "$san" | grep -qF "DNS:${RUNTIME_HOST}"; then
+if grep -qF "DNS:${RUNTIME_HOST}" <<< "$san"; then
     echo "::error::evicted ${RUNTIME_HOST} still served its cert (A4 gate should be closed; SAN: $san)"
     exit 1
 fi

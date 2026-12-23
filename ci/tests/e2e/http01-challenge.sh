@@ -170,7 +170,7 @@ PY
 n200=$(printf '%s' "$resp" | grep -o 'HTTP/1.1 200' | wc -l | tr -d ' ')
 nkey=$(printf '%s' "$resp" | grep -o -F "$KEYAUTH" | wc -l | tr -d ' ')
 if [ "$n200" -ne 2 ] || [ "$nkey" -ne 2 ] \
-   || printf '%s' "$resp" | grep -q 'HTTP/1.1 400'; then
+   || grep -q 'HTTP/1.1 400' <<< "$resp"; then
     echo "::error::keepalive desync after GET-with-body (200s=$n200 keyauth=$nkey):"
     printf '%s' "$resp" | grep -o 'HTTP/1.1 [0-9]*' | sed 's/^/    /'
     exit 1

@@ -89,6 +89,7 @@ runtime; `key_type` is one of `p256`, `p384`, `rsa2048`, `rsa3072`, `rsa4096`.
 | `autocert_renew_before_seconds` | | Configured `autocert_renew_before`. Always present. |
 | `autocert_certificate_status` | `name`, `key_type`, `source`, `status` | One series per stored certificate slot, value `1`. `source` is `config` or `runtime`. `status` is `valid` (present, parseable, covers the name, key family matches the slot), `missing` (no certificate stored yet), `invalid` (stored but unusable: wrong name, wrong key family, unparsable, refused as a symlink) or `error` (could not be read this time). |
 | `autocert_certificate_expiry_timestamp_seconds` | `name`, `key_type` | `notAfter` of the stored leaf. Only for `status="valid"`. |
+| `autocert_certificate_renewal_timestamp_seconds` | `name`, `key_type` | The time from which renewal of the stored leaf is due: `notAfter` minus the smaller of `autocert_renew_before` and a third of the lifetime. The module starts the order at the next renewal sweep, up to 12 hours later. Only for `status="valid"`. |
 | `autocert_pq_certificate_status` | `name`, `status` | ML-DSA-65 standalone snapshot slot for names in a CA group with `autocert_pqc_profile`. `status` is `valid`, `unusable` (absent or rejected) or `error` (transient read failure). |
 | `autocert_pq_certificate_expiry_timestamp_seconds` | `name` | `notAfter` of the stored ML-DSA-65 snapshot. Only for `status="valid"`. |
 | `autocert_orders_total` | `name`, `key_type`, `result` | Finished ACME orders per configured name, first issuance and renewals alike. `result` is `success` or `failure`; both start at 0. |
@@ -135,23 +136,11 @@ groups:
         annotations:
           summary: "{{ $labels.name }} ({{ $labels.key_type }}) is {{ $labels.status }}"
       - alert: AutocertRenewalOverdue
-        # Half the renewal window has passed without a new certificate. The
-        # window is min(renew_before, lifetime / 3). The lifetime is taken as
-        # the most time ever left in the last 90 days, so Prometheus must have
-        # seen the certificate early in its life (or keep enough history). After
-        # a slot moves to a much shorter lifetime, this can fire early until the
-        # old certificate's samples leave the 90 days.
+        # Half the renewal window has passed without a new certificate.
         expr: >
-          (
-            (autocert_certificate_expiry_timestamp_seconds - time())
-              < on(instance, job) group_left
-            autocert_renew_before_seconds / 2
-          )
-          and
-          (
-            (autocert_certificate_expiry_timestamp_seconds - time())
-              < max_over_time((autocert_certificate_expiry_timestamp_seconds - time())[90d:1h]) / 6
-          )
+          (autocert_certificate_expiry_timestamp_seconds - time())
+            < (autocert_certificate_expiry_timestamp_seconds
+               - autocert_certificate_renewal_timestamp_seconds) / 2
         for: 1h
         annotations:
           summary: "{{ $labels.name }} expires in {{ $value | humanizeDuration }} and has not renewed"
