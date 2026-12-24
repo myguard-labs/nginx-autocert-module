@@ -375,6 +375,11 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_order_challenges.sh"
 
+# A CA that refuses the CSR: one P-256 step for the default key, at most three
+# finalize requests, and every key freed and wiped.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_key_fallback.sh"
+
 # Store cert retrieval: ngx_autocert_open_file_path (ngx_autocert_shared.h)
 # is the fd-pinned open the serve path uses to read a leaf out of the
 # store at handshake. Plants real symlinks / traversal in a temp store

@@ -202,6 +202,7 @@ typedef struct {
                                at most one EC and at most one RSA (the parser
                                rejects a duplicate family). The ACME
                                account/challenge keys stay EC regardless. */
+    ngx_uint_t       key_type_default; /* autocert_key_type is not set */
     ngx_uint_t       store; /* ngx_http_autocert_store_e (disk layout) */
     ngx_str_t        path;  /* cert store dir (holds the account key) */
     time_t           renew_before;   /* M8: seconds before notAfter to renew */
