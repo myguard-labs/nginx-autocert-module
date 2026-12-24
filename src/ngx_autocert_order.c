@@ -3914,7 +3914,7 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
     ngx_uint_t        mtc, mtc_verify;
     unsigned          mtc_policy;
     u_char           *p, *last, *eol, *end;
-    size_t            n;
+    size_t            len;
     ngx_uint_t        inside;
     static const char cert[] = "-----BEGIN CERTIFICATE-----";
     static const char prop[] = "-----BEGIN CERTIFICATE PROPERTIES-----";
@@ -4003,13 +4003,13 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
             end--;
         }
 
-        n = end - p;
-        if (n == 0) {
+        len = end - p;
+        if (len == 0) {
             continue;
         }
 
-        if ((n != sizeof(cert) - 1 || ngx_memcmp(p, cert, n) != 0)
-            && (n != sizeof(prop) - 1 || ngx_memcmp(p, prop, n) != 0))
+        if ((len != sizeof(cert) - 1 || ngx_memcmp(p, cert, len) != 0)
+            && (len != sizeof(prop) - 1 || ngx_memcmp(p, prop, len) != 0))
         {
             ngx_log_error(NGX_LOG_ERR, order->log, 0,
                           "autocert: downloaded chain has a malformed "

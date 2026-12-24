@@ -2577,6 +2577,11 @@ def check_pq_cache(path, ca, nginx_args, proc):
             pq_snapshot_rebuild(
                 valid, chain_bytes=len(leaf_pem) + 5, key_bytes=len(key_pem) - 5
             ),
+            "malformed certificate chain",
+        ),
+        (
+            "key-pem",
+            valid.replace(b"BEGIN PRIVATE", b"BEGIN PRIVATX"),
             "malformed private key",
         ),
         (
