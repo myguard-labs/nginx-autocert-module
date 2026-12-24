@@ -739,4 +739,75 @@ expect_ca_reject "http autocert_ca unknown word" "autocert_ca zerossl;" "" \
 expect_ca_reject "server autocert_ca unknown word" "" "autocert_ca zerossl;" \
     "$unknown"
 
+# A CA URL must be https, at http{} and at server{} level.
+for url in "http://127.0.0.1:1/directory" "ftp://127.0.0.1/directory" \
+    "https://" "://127.0.0.1/directory"; do
+    want="\"autocert_ca\" requires an https:// URL, not \"$url\""
+    expect_ca_reject "http autocert_ca $url" "autocert_ca $url;" "" "$want"
+    expect_ca_reject "server autocert_ca $url" "" "autocert_ca $url;" "$want"
+done
+expect_ca_reject "autocert_ca without a scheme" "" \
+    "autocert_ca 127.0.0.1/directory;" \
+    "unknown CA \"127.0.0.1/directory\" in \"autocert_ca\""
+expect_ca_reject "http:// CA URL with a query" "" \
+    "autocert_ca http://127.0.0.1:1/d?token=c2VjcmV0;" \
+    "requires an https:// URL, not \"http://127.0.0.1:1/d\""
+expect_match_count "CA URL query in the log" 0 'c2VjcmV0'
+write_catchall "autocert on; autocert_ca http://127.0.0.1:1/directory;" ""
+expect_accept "CA URL that no server uses is not checked"
+write_catchall "autocert on; autocert_ca HTTPS://127.0.0.1:1/directory;" \
+"    server { listen $PORT; server_name n.example.com; }"
+expect_accept "autocert_ca with an upper case scheme"
+write_catchall "autocert on; autocert_ca http://127.0.0.1:1/directory;" \
+"    server { listen $PORT; server_name n.example.com; autocert_ca letsencrypt; }"
+expect_accept "http{} CA URL that every server overrides is not checked"
+write_catchall "autocert on;" \
+"    server { listen $PORT; server_name ~^r; autocert_ca http://127.0.0.1:1/d; }"
+run_catchall
+[ "$CATCHALL_RC" -ne 0 ] || catchall_fail "http:// CA without static names"
+expect_match_count "http:// CA without static names" 1 \
+    '^\[emerg\] "autocert_ca" requires an https:// URL'
+echo "✓ http:// CA for runtime names only rejected at config time"
+
+# The EAB key must be unpadded base64url. It must never reach the log. The
+# last value has a length that no encoder produces.
+for key in "c2VjcmV0MQ==" "c2Vj+mV0" "c2Vj/mV0" "c2VjcmV0M"; do
+    want="\"autocert_eab_hmac_key\" is not valid base64url without padding"
+    for ca in "" "autocert_ca google;"; do
+        lines="$ca autocert_eab_kid k; autocert_eab_hmac_key $key;"
+        expect_ca_reject "http EAB key $key, ${ca:-default CA}" "$lines" "" \
+            "$want"
+        expect_match_count "EAB key in the log" 0 'c2Vj'
+        expect_ca_reject "server EAB key $key, ${ca:-default CA}" "" "$lines" \
+            "$want"
+        expect_match_count "EAB key in the log" 0 'c2Vj'
+    done
+done
+write_catchall "autocert on; autocert_eab_kid k; autocert_eab_hmac_key c2V-_mV0MQ;" \
+"    server { listen $PORT; server_name n.example.com; }"
+expect_accept "unpadded base64url EAB key"
+
+# A trust file must load. A relative path is taken from the nginx prefix.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -days 1 -subj "/CN=trust" -keyout "$PREFIX/trust.key" \
+    -out "$PREFIX/conf/trust.pem" 2>/dev/null
+: > "$PREFIX/empty.pem"
+echo "not a certificate" > "$PREFIX/text.pem"
+for dir in autocert_ca_trusted_certificate autocert_ca_issuance_certificate; do
+    for file in absent.pem empty.pem text.pem store; do
+        want="cannot load \"$PREFIX/$file\" from \"$dir\""
+        expect_ca_reject "http $dir $file" "$dir $PREFIX/$file;" "" "$want"
+        expect_ca_reject "server $dir $file" "" "$dir $PREFIX/$file;" "$want"
+    done
+    for file in trust.pem "$PREFIX/conf/trust.pem"; do
+        write_catchall "autocert on; $dir $file;" \
+"    server { listen $PORT; server_name n.example.com; }"
+        expect_accept "$dir $file"
+    done
+    write_catchall "autocert on;" \
+"    server { listen $PORT; server_name n.example.com; }
+    server { listen $PORT; server_name \"\"; $dir $PREFIX/absent.pem; }"
+    expect_accept "$dir of a server that issues nothing is not checked"
+done
+
 echo "✓✓ config-time rejection checks verified"

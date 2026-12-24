@@ -30,6 +30,8 @@ static time_t      sweep_takes;
 static ngx_int_t   start_result;
 static ngx_msec_t  delay;
 static unsigned    failures;
+static ngx_uint_t  has_pqc;        /* the CA has ML-DSA-65 names */
+static ngx_uint_t  ari_on;         /* its attempts want renewalInfo */
 
 #define CHECK(cond, message)                                                \
     do {                                                                    \
@@ -75,6 +77,7 @@ typedef struct {
     ngx_autocert_backoff_t  backoff;
     time_t                  next_due;
     time_t                  ari_next;
+    time_t                  ari_at;
 } ngx_autocert_pqc_attempt_t;
 
 typedef struct {
@@ -124,7 +127,8 @@ ngx_uint_t  ngx_autocert_runtime_poll_order, ngx_autocert_sched_ca,
     ngx_autocert_sched_replayed, ngx_autocert_pqc_ca, ngx_autocert_pqc_index,
     ngx_autocert_pqc_revisit;
 time_t  ngx_autocert_sched_classic_at, ngx_autocert_sched_due_at,
-    ngx_autocert_sched_window, ngx_autocert_sched_sweep_start;
+    ngx_autocert_sched_window, ngx_autocert_sched_sweep_start,
+    ngx_autocert_sched_hint;
 
 static void ngx_autocert_sched_pump(ngx_cycle_t *cycle);
 static void ngx_autocert_order_complete(ngx_autocert_order_t *done,
@@ -253,7 +257,7 @@ static ngx_uint_t
 ngx_autocert_pqc_has_names(ngx_autocert_ca_state_t *state)
 {
     (void) state;
-    return 0;
+    return has_pqc;
 }
 
 static ngx_uint_t
@@ -262,7 +266,7 @@ ngx_autocert_ari_enabled(ngx_autocert_ca_state_t *state,
 {
     (void) state;
     (void) attempt;
-    return 0;
+    return ari_on;
 }
 
 static void
@@ -600,6 +604,101 @@ test_late_ca(ngx_cycle_t *cycle, ngx_uint_t rollover)
     ngx_autocert_sched_timer.handler = NULL;
 }
 
+/* One sweep over a name the PQ cursor already passed (its pump does nothing
+ * here): when is the next one armed for its renewalInfo fetch? */
+static ngx_msec_t
+ari_wake(ngx_cycle_t *cycle, time_t ari_next, time_t ari_hold,
+    time_t retry_after, ngx_uint_t enabled)
+{
+    static ngx_autocert_pqc_attempt_t  attempt;
+
+    layout(1, 1, 1);
+    due_at[0] = fake_now + LONG_TIME;
+    ngx_memzero(&attempt, sizeof(attempt));
+    attempt.ari_next = ari_next;
+    ca_state[0].pqc = &attempt;
+    ca_state[0].ari_hold = ari_hold;
+    ca_state[0].pqc_retry_after = retry_after;
+    has_pqc = 1;
+    ari_on = enabled;
+    start_sweep(cycle, 0);
+    has_pqc = 0;
+    ari_on = 0;
+    return delay;
+}
+
+/* A first issuance leaves ari_next 0 and no restart follows: the fetch still
+ * has to wake the worker, after the holds. */
+static void
+test_ari_first_fetch(ngx_cycle_t *cycle)
+{
+    const ngx_msec_t  ceiling = 12 * 60 * 60 * 1000;
+
+    CHECK(ari_wake(cycle, 0, 0, 0, 1) == NGX_AUTOCERT_SCHED_FLOOR,
+          "a never fetched renewalInfo wakes at the floor");
+    CHECK(ari_wake(cycle, 0, fake_now + 3600, 0, 1) == 3600 * 1000,
+          "it waits for the CA renewalInfo hold");
+    CHECK(ari_wake(cycle, 0, 0, fake_now + 1800, 1) == 1800 * 1000,
+          "it waits for the CA-wide Retry-After");
+    CHECK(ari_wake(cycle, 0, 0, 0, 0) == ceiling,
+          "no renewalInfo, no early wake");
+    CHECK(ari_wake(cycle, fake_now + 7200, 0, 0, 1) == 7200 * 1000,
+          "a scheduled fetch keeps its time");
+    CHECK(ari_wake(cycle, fake_now - 100, 0, 0, 1) == ceiling,
+          "an elapsed fetch time does not loop");
+}
+
+/* One sweep over a name with an accepted renewal hint: the armed delay. */
+static ngx_msec_t
+hint_wake(ngx_cycle_t *cycle, time_t ari_at, time_t next_due, time_t held)
+{
+    static ngx_autocert_pqc_attempt_t  attempt;
+
+    layout(1, 1, 1);
+    due_at[0] = fake_now + LONG_TIME;
+    ngx_memzero(&attempt, sizeof(attempt));
+    attempt.ari_at = ari_at;
+    attempt.next_due = next_due;
+    attempt.backoff.next_eligible = held;
+    ca_state[0].pqc = &attempt;
+    has_pqc = 1;
+    start_sweep(cycle, 0);
+    has_pqc = 0;
+    return delay;
+}
+
+/* A hint inside the floor is acted on in time, once per floor. */
+static void
+test_hint_wake(ngx_cycle_t *cycle)
+{
+    const ngx_msec_t  floor_ms = NGX_AUTOCERT_SCHED_FLOOR;
+    time_t            t;
+
+    ngx_autocert_sched_hint = 0;
+    fake_now += 1000;
+    t = fake_now + 10;
+    CHECK(hint_wake(cycle, t, t, 0) == 10 * 1000,
+          "a hint inside the floor wakes below it");
+    CHECK(hint_wake(cycle, t, t, 0) == 10 * 1000,
+          "a rearm keeps the pending hint wake");
+    CHECK(hint_wake(cycle, t + 5, t + 5, 0) == floor_ms,
+          "a second hint within the floor gets no extra wake");
+    CHECK(hint_wake(cycle, t - 4, t - 4, 0) == 6 * 1000,
+          "an earlier hint replaces the pending wake");
+    fake_now += 70;
+    t = fake_now + 5;
+    CHECK(hint_wake(cycle, t, t, 0) == 5 * 1000,
+          "a hint a floor later wakes again");
+
+    ngx_autocert_sched_hint = 0;
+    CHECK(hint_wake(cycle, t, t + 100, 0) == 105 * 1000,
+          "a hint that is not the due time is left alone");
+    CHECK(hint_wake(cycle, t, t, fake_now + 30) == floor_ms,
+          "a held name gets no hint wake");
+    CHECK(hint_wake(cycle, 0, t, 0) == floor_ms,
+          "a local renewal time keeps the floor");
+}
+
 int
 main(void)
 {
@@ -654,6 +753,9 @@ main(void)
 
     test_late_ca(&cycle, 0);
     test_late_ca(&cycle, 1);
+
+    test_ari_first_fetch(&cycle);
+    test_hint_wake(&cycle);
 
     test_long_sweep(&cycle, 1, 8, 1);
     test_long_sweep(&cycle, 1, 16, 1);

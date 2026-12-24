@@ -366,8 +366,8 @@ SEEDED="seeded test tls-alpn-01 cert for \"$PLAIN\""
 plain_name() {
 	local label="$1" version reply leaf pid ok=1
 
-	# The missing CA file stops the ACME client before it connects.
-	write_config "autocert_ca_trusted_certificate $PREFIX/absent.pem;
+	# The CA is a closed loopback port; the trust file is unrelated to any CA.
+	write_config "autocert_ca_trusted_certificate $PREFIX/own.pem;
 	autocert_challenge tls-alpn-01;
 	autocert_test_alpn $PLAIN $KEYAUTH; $2"
 	# The default worker user cannot read the root-owned prefix.

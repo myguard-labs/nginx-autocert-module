@@ -45,10 +45,11 @@ void ngx_autocert_metrics_order_done(ngx_cycle_t *cycle, ngx_str_t *name,
 void ngx_autocert_metrics_pq_order_done(ngx_cycle_t *cycle, ngx_str_t *name,
     ngx_int_t rc);
 
-/* The accepted RFC 9773 window and the validity of the snapshot it is for;
- * zeros: none. A scrape shows it only for a snapshot of that validity. */
+/* The accepted RFC 9773 window, and the validity and CertID of the leaf it is
+ * for; zeros and NULL: none. A scrape shows it only for that leaf. */
 void ngx_autocert_metrics_pq_window(ngx_cycle_t *cycle, ngx_str_t *name,
-    time_t start, time_t end, time_t not_before, time_t not_after);
+    time_t start, time_t end, time_t not_before, time_t not_after,
+    const ngx_str_t *certid);
 
 
 #endif /* _NGX_AUTOCERT_METRICS_H_INCLUDED_ */

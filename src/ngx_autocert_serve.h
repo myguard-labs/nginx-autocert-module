@@ -56,12 +56,17 @@ void ngx_autocert_serve_reload(void);
 /*
  * PQC-11a: validity of the stored standalone ML-DSA-65 snapshot for store
  * segment `store` under store root `root`, read through the cache's strict
- * header parser (header only). NGX_OK fills both times; NGX_DECLINED: no
- * usable snapshot; NGX_AGAIN: transient failure, retry later; NGX_ABORT: the
- * store key cannot name a snapshot path (unsafe key, path too long).
+ * header parser. Worker 0 also checks once per file that the chain and key
+ * load, unless the dates already make the name due. NGX_OK fills both times;
+ * NGX_DECLINED: no usable snapshot; NGX_AGAIN: transient failure, retry later;
+ * NGX_ABORT: the store key cannot name a snapshot path (unsafe key, path too
+ * long).
  */
 ngx_int_t ngx_autocert_pq_snapshot_validity(ngx_str_t *root,
     ngx_str_t *store, time_t *not_before, time_t *not_after, ngx_log_t *log);
+
+/* In both functions *not_after is the earliest expiry of the leaf and the
+ * stored intermediates; a version 1 snapshot records only the leaf's. */
 
 /*
  * PQC-11c: RFC 9773 CertID of the same snapshot's leaf (pool-allocated) and
@@ -114,7 +119,9 @@ ngx_autocert_cert_cb_cycle_publish(ngx_cycle_t *cycle);
  * THE CONTRACT. autocert OWNS the OpenSSL slot: it is the only module that may
  * call SSL_CTX_set_cert_cb() on an autocert-enabled server. A consumer does NOT
  * install a cert_cb — it REGISTERS here, and autocert's cert_cb calls it FIRST,
- * falling back to the store lookup when the consumer declines.
+ * falling back to the store lookup when the consumer declines. The one
+ * exception is an ACME validation handshake (acme-tls/1): autocert answers it
+ * with the challenge certificate, and the consumer is not called.
  *
  * Consumer-first is deliberate: a consumer's cert is an explicit per-container
  * operator statement (`nda.tls.cert` / `nda.tls.key` — a filesystem path the

@@ -5,8 +5,10 @@
  * PQC-11a: pure renewal-window arithmetic for a stored ML-DSA-65 snapshot.
  * The driver reads not_before/not_after from the snapshot header (through
  * the cache's strict header parser) and asks these helpers whether the
- * credential is due. Header-only static-inline so the math is unit-tested
- * without the driver's event-loop TU (ci/tests/unit/test_pqdue.c).
+ * credential is due; not_after is there the earliest expiry of the leaf and
+ * the stored intermediates (version 2 headers). Header-only static-inline so
+ * the math is unit-tested without the driver's event-loop TU
+ * (ci/tests/unit/test_pqdue.c).
  *
  * Window on the real lifetime L = not_after - not_before:
  *   W        = clamp(L / 3, WINDOW_MIN, WINDOW_MAX)

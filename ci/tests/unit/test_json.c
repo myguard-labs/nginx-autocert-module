@@ -572,6 +572,55 @@ test_depth_limit(void)
 }
 
 
+static void
+test_parse_status(void)
+{
+    static const struct {
+        const char  *what;
+        const char  *doc;
+    } bad[] = {
+        { "empty", "" },
+        { "syntax", "{" },
+        { "trailing data", "{} {}" },
+        { "syntax after allocations", "{\"a\":[1,\"b\"],\"c\":}" }
+    };
+    u_char                      deep[67];
+    ngx_autocert_json_value_t  *v, stale;
+    ngx_uint_t                  i;
+    ngx_int_t                   rc;
+    char                        msg[64];
+
+    v = NULL;
+    rc = ngx_autocert_json_parse_status(pool, (u_char *) "{\"a\":1}", 7, &v);
+    CHECK(rc == NGX_OK && v != NULL && v->type == NGX_AUTOCERT_JSON_OBJECT,
+          "parse_status of a valid document: OK");
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        v = &stale;
+        rc = ngx_autocert_json_parse_status(pool, (u_char *) bad[i].doc,
+                                            strlen(bad[i].doc), &v);
+        snprintf(msg, sizeof(msg), "parse_status %s: DECLINED, no root",
+                 bad[i].what);
+        CHECK(rc == NGX_DECLINED && v == NULL, msg);
+    }
+
+    v = &stale;
+    rc = ngx_autocert_json_parse_status(pool, NULL, 0, &v);
+    CHECK(rc == NGX_DECLINED && v == NULL, "parse_status NULL: DECLINED");
+
+    /* 33 arrays, one past the limit */
+    for (i = 0; i < 33; i++) {
+        deep[i] = '[';
+        deep[34 + i] = ']';
+    }
+    deep[33] = '1';
+    v = &stale;
+    rc = ngx_autocert_json_parse_status(pool, deep, sizeof(deep), &v);
+    CHECK(rc == NGX_DECLINED && v == NULL,
+          "parse_status depth 33: DECLINED, no root");
+}
+
+
 int
 main(void)
 {
@@ -596,6 +645,7 @@ main(void)
     test_unicode_edge_bounded();
     test_string_span_prescan();
     test_depth_limit();
+    test_parse_status();
 
     ngx_destroy_pool(p);
 

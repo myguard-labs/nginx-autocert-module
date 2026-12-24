@@ -253,6 +253,10 @@ static ngx_pool_t                  *ngx_autocert_pqc_account_pool;
  */
 static ngx_pool_t                  *ngx_autocert_ari_pool;
 static ngx_uint_t                   ngx_autocert_ari_starting;
+/* A renewalInfo GET ended: names the PQ cursor passed may have fallen due. */
+static ngx_uint_t                   ngx_autocert_pqc_recheck;
+/* The last wake armed below the floor for a renewal hint. */
+static time_t                       ngx_autocert_sched_hint;
 static ngx_uint_t                   ngx_autocert_test_seeded;
 static ngx_uint_t                   ngx_autocert_test_alpn_seeded;
 static ngx_uint_t                   ngx_autocert_test_runtime_seeded;
@@ -1792,6 +1796,7 @@ rearm:
         ngx_msec_t  interval = NGX_AUTOCERT_SCHED_INTERVAL;
         time_t      now = ngx_time();
         time_t      soonest = 0;
+        time_t      hint = 0;
         ngx_uint_t  c, i;
 
         if (acf.configured && acf.renew_before > 0) {
@@ -1859,14 +1864,27 @@ rearm:
                         time_t  f = ngx_max(s->pqc_retry_after,
                                             s->pqc[i].backoff.next_eligible);
 
+                        /* Never fetched (a first issuance behind the
+                         * cursor): due as soon as the holds allow. */
                         f = ngx_max(f, ngx_max(s->pqc[i].ari_next,
                                                s->ari_hold));
-                        if ((f > now || f > ngx_autocert_sched_sweep_start)
+                        if (s->pqc[i].ari_next == 0) {
+                            f = ngx_max(f, now);
+                        }
+                        if ((s->pqc[i].ari_next == 0 || f > now
+                             || f > ngx_autocert_sched_sweep_start)
                             && (soonest == 0 || f < soonest))
                         {
                             soonest = f;
                         }
                     }
+                }
+
+                /* A renewal hint that no hold delays. */
+                if (s->pqc != NULL && e > now && s->pqc[i].ari_at == e
+                    && s->pqc[i].next_due == e && (hint == 0 || e < hint))
+                {
+                    hint = e;
                 }
 
                 /* The serial slot may have been occupied as a hold expired.
@@ -1905,6 +1923,21 @@ rearm:
 
         if (interval < NGX_AUTOCERT_SCHED_FLOOR) {
             interval = NGX_AUTOCERT_SCHED_FLOOR;
+        }
+
+        /* A hint inside the floor gets one wake of its own, its window may
+         * close first. At most one such wake per floor: a later hint needs
+         * that distance, an earlier one replaces the pending wake. */
+        if (hint != 0
+            && (hint == ngx_autocert_sched_hint
+                || hint >= ngx_autocert_sched_hint
+                           + NGX_AUTOCERT_SCHED_FLOOR / 1000
+                || (hint < ngx_autocert_sched_hint
+                    && ngx_autocert_sched_hint > now))
+            && (uint64_t) (hint - now) * 1000 < (uint64_t) interval)
+        {
+            interval = (ngx_msec_t) (hint - now) * 1000;
+            ngx_autocert_sched_hint = hint;
         }
         ngx_add_timer(&ngx_autocert_sched_timer, interval);
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
@@ -2263,7 +2296,7 @@ ngx_autocert_pqc_unstorable(ngx_cycle_t *cycle, ngx_str_t *name,
 /*
  * PQC-11c: is the stored snapshot still the leaf the cached hint was fetched
  * for? A successor can share its predecessor's validity. NGX_OK: same leaf;
- * NGX_DECLINED: another leaf or no CertID; NGX_ERROR: transient.
+ * NGX_DECLINED: another leaf; NGX_ABORT: no CertID; NGX_ERROR: transient.
  */
 static ngx_int_t
 ngx_autocert_ari_same_cert(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
@@ -2281,7 +2314,25 @@ ngx_autocert_ari_same_cert(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
     rc = ngx_autocert_pq_snapshot_certid(&acf->path, seg, pool, &certid,
                                          &nb, &na, cycle->log);
-    if (rc == NGX_OK
+
+#if (NGX_AUTOCERT_TEST)
+    /* Fail this recheck once, as a transient read failure would. */
+    {
+        static ngx_uint_t  failed;
+
+        if (!failed && getenv("AUTOCERT_TEST_ARI_RECHECK_FAIL") != NULL) {
+            failed = 1;
+            rc = NGX_ERROR;
+            ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                          "autocert: test renewalInfo recheck failed");
+        }
+    }
+#endif
+
+    if (rc == NGX_DECLINED) {
+        rc = NGX_ABORT;
+
+    } else if (rc == NGX_OK
         && (nb != attempt->ari_nb || na != attempt->ari_na
             || !ngx_autocert_ari_same_certid(attempt->ari_id,
                                              attempt->ari_id_len,
@@ -2418,11 +2469,15 @@ ngx_autocert_pqc_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
             /* Another leaf with the same validity: drop the hint and fetch
              * for this leaf as for a renewed snapshot. */
             ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
-                          "autocert: ML-DSA-65 renewal hint for \"%V\" was "
-                          "for another certificate; dropped", name);
+                          "autocert: ML-DSA-65 renewal hint for \"%V\" %s; "
+                          "dropped", name,
+                          rc == NGX_ABORT
+                          ? "cannot be matched, the stored certificate has no "
+                            "RFC 9773 CertID"
+                          : "was for another certificate");
             attempt->ari_at = 0;
-            /* Same validity, so the scrape cannot tell the leaves apart. */
-            ngx_autocert_metrics_pq_window(cycle, name, 0, 0, 0, 0);
+            /* The window was for the other leaf. */
+            ngx_autocert_metrics_pq_window(cycle, name, 0, 0, 0, 0, NULL);
             attempt->ari_next = ngx_min(now + NGX_AUTOCERT_ARI_RETRY_MIN,
                                         next);
         }
@@ -2654,10 +2709,6 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                                                               "Retry-After")
                                    : NULL, now);
 
-    /* Any outcome but an accepted window falls back to the local window. */
-    attempt->ari_at = 0;
-    attempt->ari_next = ngx_autocert_ari_next_at(attempt, now + retry);
-
     if (rc != NGX_OK) {
         reason = "transport error";
     } else if (status != 200) {
@@ -2668,10 +2719,21 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                                          ctx->not_after, &start, &end);
     }
 
+    /* RFC 9773 4.3.3: apart from 429 and 5xx, an unusable answer is a
+     * long-term error, whatever its Retry-After says. */
+    if (reason != NULL && status != 429 && status < 500) {
+        retry = NGX_AUTOCERT_ARI_RETRY_DEFAULT;
+    }
+
+    /* Any outcome but an accepted window falls back to the local window. */
+    attempt->ari_at = 0;
+    attempt->ari_next = ngx_autocert_ari_next_at(attempt, now + retry);
+
     ngx_autocert_metrics_pq_window(cycle, ctx->name,
                                    reason == NULL ? start : 0,
                                    reason == NULL ? end : 0,
-                                   ctx->not_before, ctx->not_after);
+                                   ctx->not_before, ctx->not_after,
+                                   &ctx->certid);
 
     if (reason == NULL) {
         /* The hint is for the leaf named in the request, not for whatever
@@ -2701,6 +2763,7 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 
     ngx_autocert_ari_pool = NULL;
     ngx_destroy_pool(req->pool);
+    ngx_autocert_pqc_recheck = 1;
 
     if (!ngx_autocert_ari_starting) {
         /* No order could start during the GET, and the classical cursor sat
@@ -2774,9 +2837,15 @@ ngx_autocert_ari_fetch(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     rc = ngx_autocert_pq_snapshot_certid(&acf->path, &seg, pool, &certid,
                                          &nb, &na, cycle->log);
     if (rc != NGX_OK || nb != attempt->ari_nb || na != attempt->ari_na) {
-        if (rc == NGX_DECLINED) {
-            /* No AKI keyIdentifier: this snapshot keeps the local window. */
-            attempt->ari_next = attempt->ari_local;
+        if (rc == NGX_ERROR) {
+            /* Transient: try again soon. */
+            attempt->ari_next = ngx_autocert_ari_next_at(attempt,
+                                           now + NGX_AUTOCERT_ARI_RETRY_MIN);
+
+        } else if (rc == NGX_DECLINED) {
+            /* No CertID: the local window applies. Look again after the
+             * default interval, since another leaf with the same validity
+             * can take this snapshot's place. */
             ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
                           "autocert: ML-DSA-65 snapshot for \"%V\" has no "
                           "RFC 9773 CertID; local renewal window", name);
@@ -2877,13 +2946,15 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
     ngx_autocert_ca_state_t     *state;
     ngx_autocert_pqc_attempt_t  *attempt;
     ngx_str_t                   *names;
-    ngx_uint_t                   i, j, n;
+    ngx_uint_t                   i, j, n, verdict;
     ngx_int_t                    rc;
     time_t                       now = ngx_time();
 
     if (ngx_autocert_pqc_paused != NULL) {
         return;
     }
+
+again:
 
     for ( ; ngx_autocert_pqc_ca < ngx_autocert_ca_states_n;
          ngx_autocert_pqc_ca++, ngx_autocert_pqc_index = 0,
@@ -2926,9 +2997,16 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
                                attempt->backoff.next_eligible);
                 continue;
             }
-            if (ngx_autocert_pqc_due(cycle, acf, &names[i], attempt)
-                != NGX_AUTOCERT_PQC_DUE)
-            {
+            verdict = ngx_autocert_pqc_due(cycle, acf, &names[i], attempt);
+            if (verdict != NGX_AUTOCERT_PQC_DUE) {
+                /* A fresh snapshot ends the failure run: the next renewal
+                 * starts at the first backoff step. UNKNOWN proves nothing. */
+                if (verdict == NGX_AUTOCERT_PQC_NOT_DUE
+                    && attempt->backoff.fails != 0)
+                {
+                    ngx_autocert_backoff_update(&attempt->backoff, i, 1);
+                }
+
                 /* PQC-11c: ask the CA for a renewal hint, one GET at a
                  * time, outside any CA hold; re-check the name after it. */
                 if (ngx_autocert_ari_enabled(state, attempt)
@@ -2977,6 +3055,29 @@ ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
             }
             ngx_autocert_backoff_update(&attempt->backoff, i, 0);
         }
+    }
+
+    /* A name passed before the last GET ended may be due by now. Each hit is
+     * ordered, held by its backoff or found not due, so this ends. */
+    if (ngx_autocert_pqc_recheck) {
+        for (i = 0; i < ngx_autocert_ca_states_n; i++) {
+            state = &ngx_autocert_ca_states[i];
+            if (!ngx_autocert_pqc_has_names(state) || state->pqc == NULL
+                || state->pqc_retry_after > now)
+            {
+                continue;
+            }
+
+            n = state->entry->names->nelts;
+            j = ngx_autocert_pqc_first_due(cycle, acf, state, n, now);
+            if (j < n) {
+                ngx_autocert_pqc_ca = i;
+                ngx_autocert_pqc_index = j;
+                ngx_autocert_pqc_revisit = 0;
+                goto again;
+            }
+        }
+        ngx_autocert_pqc_recheck = 0;
     }
 }
 

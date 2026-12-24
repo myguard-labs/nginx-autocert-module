@@ -67,6 +67,7 @@ ARI_SHORT = {
     "ari-serial-order",
     "ari-chain-due-first",
     "ari-fresh-ahead-due",
+    "ari-tail-due",
 }
 # Bad-window cases also use a SHORT leaf: after the hint is discarded the
 # local renewal ARI_LEAD seconds away must still happen.
@@ -76,6 +77,8 @@ ARI_BAD_WINDOW = {
     "ari-bad-window-garbage": "malformed window timestamp",
     "ari-oversize-local": "oversized body",
 }
+# NGX_AUTOCERT_PQC_UNKNOWN_RETRY in the driver; test builds keep it.
+PQC_UNKNOWN_RETRY = 60
 ARI_NO_GET = {"ari-absent-no-get", "ari-no-aki-no-get"}
 # ari-retry-min: a second name whose PQ orders always fail keeps the sweep
 # running after the first name's hinted renewal, on its doubling backoff.
@@ -90,6 +93,7 @@ ARI_CASES = (
         "ari-quit-inflight",
         "ari-bootstrap-overlap",
         "ari-same-validity",
+        "ari-recheck-error",
         "ari-classical-due",
     }
 )
@@ -267,6 +271,8 @@ MTC_LANDMARK = {
     # The landmark has expired by download time; the leaf has not. The loader
     # drops the window, so its subtree hash no longer fits and nothing is kept.
     "pq-mtc-landmark-expired": 'invalid MTC subtree file "',
+    # It expires after publication: the stored certificate stays.
+    "pq-mtc-landmark-expiring": None,
 }
 # Real MTC orders: None = accepted by a verifying backend, else its rejection.
 MTC_EXPECT = {
@@ -652,6 +658,7 @@ class CA(HTTPServer):
         self.pq_posts = []
         self.pq_names = []
         self.pq_retries = []
+        self.pq_damaged = 0
         self.hold_started = None
         self.pq_started = None
         self.classic_attempts = 0
@@ -791,12 +798,23 @@ class CA(HTTPServer):
                         "pq-mtc-landmark-good",
                         "pq-mtc-landmark-other-subtree",
                         "pq-mtc-landmark-expired",
+                        "pq-mtc-landmark-expiring",
                     }
                     else None
                 ),
             )
-            if scenario in {"pq-mtc-landmark-good", "pq-mtc-landmark-expired"}:
+            if scenario in {
+                "pq-mtc-landmark-good",
+                "pq-mtc-landmark-expired",
+                "pq-mtc-landmark-expiring",
+            }:
                 self.mtc.add_subtree(0, 2, root)
+            if scenario == "pq-mtc-landmark-expiring":
+                # Live for this download only.
+                self.landmark_expiry = int(time.time()) + 5
+                self.mtc.path.joinpath("mtc-landmarks.txt").write_text(
+                    f"1\n3 {self.landmark_expiry}\n0 0\n", encoding="ascii"
+                )
             if scenario == "pq-mtc-landmark-expired":
                 # nginx started with a live landmark; it lapses before the
                 # download is verified. The leaf stays valid for two days.
@@ -829,6 +847,8 @@ class CA(HTTPServer):
             # ari-fresh-ahead-due: NAME is the last name, so only its leaf
             # is short and nothing but its own order is issued after it.
             and (scenario != "ari-fresh-ahead-due" or name == NAME)
+            # ari-tail-due: only NAME, the first name, is short.
+            and (scenario != "ari-tail-due" or name == NAME)
         ):
             # PQC-11a: a 600s lifetime. Its renewal time is the 300s margin
             # before notAfter: 15s from now (pq-renew), ARI_LEAD for PQC-11c.
@@ -1039,6 +1059,7 @@ class Handler(BaseHTTPRequestHandler):
         headers=(),
         nonce_header=True,
         nonce_value=None,
+        error_media="application/problem+json",
     ):
         ca = self.server
         ca.clock += 1
@@ -1055,7 +1076,7 @@ class Handler(BaseHTTPRequestHandler):
         if retry_after is not None:
             self.send_header("Retry-After", str(retry_after))
         if status >= 400:
-            self.send_header("Content-Type", "application/problem+json")
+            self.send_header("Content-Type", error_media)
         elif not isinstance(value, bytes):
             self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -1203,6 +1224,15 @@ class Handler(BaseHTTPRequestHandler):
                 while time.time() < ca.renew_not_after - 300 + 3:
                     time.sleep(0.1)
                 ca.ari_hold_end = time.time()
+        if mode == "ari-tail-due" and self.path == (
+            "/renewal-info/" + ari_cert_id(ca.pq_leaves[1])
+        ):
+            # The last GET of the sweep is held past NAME's local renewal
+            # time, after the scan has passed NAME.
+            while time.time() < ca.renew_not_after - 300 + 3:
+                time.sleep(0.1)
+            ca.ari_hold_end = time.time()
+            ca.ari_hold_t = time.monotonic()
         if mode == "ari-classical-due" and self.path == (
             "/renewal-info/" + ari_cert_id(ca.pq_leaves[0])
         ):
@@ -1216,7 +1246,12 @@ class Handler(BaseHTTPRequestHandler):
             # transport timeout.
             self.hold_open(ca.ari_step[request - 1], 28, request)
         window = (now + 2, now + 4)
-        if mode in {"ari-valid-renews-early", "ari-retry-min", "ari-same-validity"}:
+        if mode in {
+            "ari-valid-renews-early",
+            "ari-retry-min",
+            "ari-same-validity",
+            "ari-recheck-error",
+        }:
             # Far enough past the 5s sweep floor that a renewal which does
             # not wait for the window start arrives visibly early.
             window = (now + 12, now + 14)
@@ -1257,6 +1292,7 @@ class Handler(BaseHTTPRequestHandler):
             "ari-404-local",
             "ari-chain-due-first",
             "ari-fresh-ahead-due",
+            "ari-tail-due",
             "ari-classical-due",
             "ari-bootstrap-overlap",
         }:
@@ -1310,6 +1346,7 @@ class Handler(BaseHTTPRequestHandler):
                     *STORE_CASES,
                     "pq-renew",
                     "pq-renew-multiworker",
+                    "pq-store-damaged",
                     *ARI_CASES,
                 }, "one account per directory"
                 assert ca.pub.read_bytes() == pub, "restart changed account key"
@@ -1375,6 +1412,15 @@ class Handler(BaseHTTPRequestHandler):
                     ca.pq_retries.append(arrived)
                     self.reply(500, {})
                     return
+                if ca.scenario == "pq-store-damaged" and name in ca.pq_names:
+                    # The damaged file's order, refused twice. All but the
+                    # first one follow a failure.
+                    ca.pq_damaged += 1
+                    if ca.pq_damaged > 1:
+                        ca.pq_retries.append(arrived)
+                    if ca.pq_damaged <= 2:
+                        self.reply(500, {})
+                        return
                 ca.pq_posts.append((payload, nonce))
                 ca.pq_names.append(name)
                 ca.pq_times.append(arrived_mono)
@@ -2117,6 +2163,19 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def pq_chain_expiry(chain):
+    """The earliest notAfter of the stored certificates, in header form."""
+    found = []
+    for pem in re.findall(
+        rb"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----\n?", chain, re.S
+    ):
+        dates, _ = openssl(
+            "x509", "-noout", "-enddate", "-dateopt", "iso_8601", data=pem
+        )
+        found.append(dates.decode().strip().split("=", 1)[1].replace(" ", "T"))
+    return min(found)
+
+
 def check_pq_snapshot(
     ca, path, index, trust, anchor, proof="absent", *, alternate=None
 ):
@@ -2126,7 +2185,7 @@ def check_pq_snapshot(
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     data = path.read_bytes()
     header, marker, payload = data.partition(b"\n\n")
-    assert marker and header.startswith(b"autocert-pq 1\n")
+    assert marker and re.match(rb"autocert-pq 2\ngeneration=[0-9a-f]{32}\n", header)
     fields = dict(
         line.split("=", 1) for line in header.decode("ascii").splitlines()[1:]
     )
@@ -2148,6 +2207,7 @@ def check_pq_snapshot(
         line.split("=", 1)[1].replace(" ", "T") for line in dates.decode().splitlines()
     ]
     assert [fields["not_before"], fields["not_after"]] == validity
+    assert fields["chain_not_after"] == pq_chain_expiry(chain)
     assert fields["identifier"] == NAME and fields["algorithm"] == "ML-DSA-65"
     expected_variant = (
         "standalone"
@@ -2222,6 +2282,7 @@ def pq_store_due(snapshot):
         snapshot.read_bytes(),
         not_before=pq_renew_stamp(now - 2 * PQ_RENEW_DAY),
         not_after=pq_renew_stamp(now + 3600),
+        chain_not_after=pq_renew_stamp(now + 3600),
     )
     snapshot.write_bytes(aged)
     return sha256(aged)
@@ -2494,19 +2555,26 @@ def check_pq_store(path, ca, nginx_args, proc, cleanup):
         )
 
 
-PQ_CACHE_MAX = 1152 + 256 * 1024 + 16 * 1024
+PQ_CACHE_MAX = 1280 + 256 * 1024 + 16 * 1024
 
 
 def pq_snapshot_rebuild(data, first=None, chain=None, key=None, **fields):
-    """Rebuild a standalone snapshot, recounting replaced payloads."""
+    """Rebuild a standalone snapshot, recounting replaced payloads.
+
+    A replaced chain also gets its expiry, as the publisher writes it: never
+    later than the header's leaf date.
+    """
     header, _, payload = data.partition(b"\n\n")
     lines = header.decode("ascii").split("\n")
     values = dict(line.split("=", 1) for line in lines[1:])
     old_chain = int(values["chain_bytes"])
+    replaced = chain is not None
     chain = payload[:old_chain] if chain is None else chain
     key = payload[old_chain:] if key is None else key
     values |= {"chain_bytes": str(len(chain)), "key_bytes": str(len(key))}
     values |= {name: str(value) for name, value in fields.items()}
+    if replaced and "chain_not_after" in values and "chain_not_after" not in fields:
+        values["chain_not_after"] = min(pq_chain_expiry(chain), values["not_after"])
     text = "\n".join(
         [first or lines[0], *(f"{name}={value}" for name, value in values.items())]
     )
@@ -2564,9 +2632,15 @@ def check_pq_cache(path, ca, nginx_args, proc):
     loaded = f'loaded PQ standalone snapshot for "{NAME}" ({len(valid)} bytes)'
     reading = f'reading PQ standalone snapshot for "{NAME}"'
     ignored = f'ignoring PQ standalone snapshot for "{NAME}": '
-    version2 = pq_snapshot_rebuild(valid, first="autocert-pq 2")
+    version3 = pq_snapshot_rebuild(valid, first="autocert-pq 3")
+    # The format before the generation id and the chain's expiry.
+    version1 = re.sub(
+        rb"(?m)^(generation|chain_not_after)=.*\n", b"", valid, count=2
+    ).replace(b"autocert-pq 2\n", b"autocert-pq 1\n", 1)
+    assert version1.startswith(b"autocert-pq 1\nvariant=")
     cases = (
         ("valid", valid, None),
+        ("version1", version1, None),
         ("absent", None, None),
         # Appended runs before truncated: without the size equality a short
         # file would slice its key past the read buffer.
@@ -2589,7 +2663,7 @@ def check_pq_cache(path, ca, nginx_args, proc):
             valid + b"#" * (PQ_CACHE_MAX + 1 - len(valid)),
             "file size out of range",
         ),
-        ("version", version2, "unsupported header version"),
+        ("version", version3, "unsupported header version"),
         (
             "empty",
             pq_snapshot_rebuild(valid, directory_sha256=""),
@@ -2617,7 +2691,7 @@ def check_pq_cache(path, ca, nginx_args, proc):
             ),
             "leaf is not currently valid",
         ),
-        ("off", version2, None),
+        ("off", version3, None),
         # One listener, opposite policies: the SNI-selected server decides,
         # not the listener's default server.
         ("shared-off", valid, None),
@@ -2686,8 +2760,9 @@ def check_pq_cache(path, ca, nginx_args, proc):
             assert ignored not in text and "PQ standalone snapshot" not in text
         else:
             assert text.count(reading) == 1, f"{label}: PQ snapshot read count"
-        if label in ("valid", "shared-auto"):
-            assert loaded in text, f"{label}: PQ snapshot not loaded"
+        if label in ("valid", "version1", "shared-auto"):
+            expected = loaded.replace(f"({len(valid)} ", f"({len(data)} ")
+            assert expected in text, f"{label}: PQ snapshot not loaded"
         else:
             assert "loaded PQ standalone snapshot" not in text, f"{label}: adopted"
         if label == "absent":
@@ -2712,7 +2787,7 @@ PQ_SELECT_SIGALGS = "ECDSA+SHA256:ECDSA+SHA384:rsa_pss_rsae_sha256"
 
 def pq_select_chain(
     path, subject, label, *, san=f"DNS:{NAME}", issuer_key=("ML-DSA-65",), signopts=(),
-    via=None, via_signopts=(),
+    via=None, via_signopts=(), key_usage=None,
 ):  # fmt: skip
     """A self-signed CA and an ML-DSA-65 leaf issued by it, or by an
     intermediate named `via` (written to <label>-int.pem) below that CA."""
@@ -2747,7 +2822,8 @@ def pq_select_chain(
         "req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-keyout", leaf_key,
         "-out", leaf_csr, "-subj", f"/CN={NAME}",
     )  # fmt: skip
-    ext.write_text(f"subjectAltName={san}\n", encoding="ascii")
+    usage = f"keyUsage={key_usage}\n" if key_usage else ""
+    ext.write_text(f"subjectAltName={san}\n{usage}", encoding="ascii")
     openssl(
         "x509", "-req", "-in", leaf_csr, "-CA", issuer_pem, "-CAkey", issuer_priv,
         "-out", leaf_pem, "-days", 1, "-extfile", ext, "-set_serial", 7, *signopts,
@@ -3391,6 +3467,37 @@ def check_pq_select(path, ca, nginx_args, proc):
         assert der == classic, "unoffered chain signature got the PQ leaf"
         assert log.read_text().count(rejected) == before + 1, "chain check not reached"
         print("PASS pq-select chain-sigalg unoffered: chain rejected, EC/RSA")
+
+        # A leaf-only snapshot signed by an Ed25519 root. Only the leaf's own
+        # signature needs ed25519, which SSL_check_chain() does not judge.
+        root, ed_leaf, ed_key = pq_select_chain(
+            path, "PQS Ed25519 Root", "edroot", issuer_key=("ED25519",)
+        )
+        pq_tai_publish(valid, snapshot, ed_leaf.read_bytes(), ed_key.read_bytes())
+        time.sleep(1.1)
+        der, text = pq_select_client(
+            sock, NAME, f"{pq_sigalgs}:ed25519", ca_file=root, anchor=root
+        )
+        assert der == pem_der(ed_leaf.read_bytes()), "offered leaf signature refused"
+        assert re.search(r"Peer signature type: mldsa65", text), text[-1500:]
+        print("PASS pq-select leaf-sigalg offered: PQ leaf, verified to root")
+        der, _ = pq_select_client(sock, NAME, pq_sigalgs, ca_file=root)
+        assert der == classic, "unoffered leaf signature got the PQ leaf"
+        print("PASS pq-select leaf-sigalg unoffered: EC/RSA")
+
+        for label, usage in (
+            ("signing", "critical,digitalSignature"),
+            ("no-signing", "critical,keyAgreement"),
+        ):
+            root, ku_leaf, ku_key = pq_select_chain(
+                path, f"PQS Usage {label}", f"ku-{label}", key_usage=usage
+            )
+            pq_tai_publish(valid, snapshot, ku_leaf.read_bytes(), ku_key.read_bytes())
+            time.sleep(1.1)
+            der, _ = pq_select_client(sock, NAME, pq_sigalgs, ca_file=root)
+            want = pem_der(ku_leaf.read_bytes()) if label == "signing" else classic
+            assert der == want, f"Key Usage {usage}: wrong certificate"
+            print(f"PASS pq-select key-usage {label}")
         staged = snapshot.with_name("fixture.tmp")
         staged.write_bytes(snapshot_data)
         staged.chmod(0o600)
@@ -3409,6 +3516,20 @@ def check_pq_select(path, ca, nginx_args, proc):
     assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ]
     assert not ca.failures, ca.failures
     print("PASS pq-select: standalone leaf only for ML-DSA-65 + issuer match")
+
+
+ACME_REFUSED = "ACME account registration failed for https://127.0.0.1:9/directory"
+
+
+def unrelated_trust(path):
+    """A trust file that loads and signs no CA: ACME never gets a connection."""
+    cert = path / "unrelated-acme-trust.pem"
+    openssl(
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-nodes", "-keyout", path / "unrelated-acme-trust.key", "-out", cert,
+        "-days", 2, "-subj", "/CN=Unrelated ACME CA",
+    )  # fmt: skip
+    return cert
 
 
 def pq_strict_client(
@@ -3566,7 +3687,7 @@ http {{
     ssl_session_tickets off;
     autocert_store_path {path}/store;
     autocert_ca {ca.base}/directory;
-    autocert_ca_trusted_certificate {path}/missing-acme-trust.pem;
+    autocert_ca_trusted_certificate {unrelated_trust(path)};
     server {{ listen 127.0.0.1:{port} ssl default_server;
         server_name {THIRD};
         autocert on;
@@ -3714,7 +3835,7 @@ http {{
     ssl_session_tickets off;
     autocert_store_path {path}/store;
     autocert_ca https://127.0.0.1:1/directory;
-    autocert_ca_trusted_certificate {path}/missing-acme-trust.pem;
+    autocert_ca_trusted_certificate {unrelated_trust(path)};
     server {{ listen 127.0.0.1:{port} ssl default_server;
         server_name {OTHER};
         autocert on;
@@ -3838,7 +3959,7 @@ def check_pq_strict_separate_listeners(nginx, path):
         ssl_certificate_key {ordinary_key};
         autocert_store_path {path}/store;
         autocert_ca https://127.0.0.1:9/directory;
-        autocert_ca_trusted_certificate {path}/absent-acme-trust.pem;
+        autocert_ca_trusted_certificate {unrelated_trust(path)};
         server {{
             listen {loopback}:{strict_port} ssl default_server;
             server_name {strict_name};
@@ -4014,7 +4135,7 @@ http {{
     ssl_certificate_key {ordinary_key};
     autocert_store_path {path}/store;
     autocert_ca https://127.0.0.1:9/directory;
-    autocert_ca_trusted_certificate {path}/missing-acme-trust.pem;
+    autocert_ca_trusted_certificate {unrelated_trust(path)};
     server {{
         listen {ip}:{strict_port} ssl default_server;
         listen {wrong_ip}:{strict_port} ssl default_server;
@@ -4258,7 +4379,7 @@ http {{
     ssl_certificate_key {ordinary_key};
     autocert_store_path {path}/store;
     autocert_ca https://127.0.0.1:9/directory;
-    autocert_ca_trusted_certificate {path}/missing-acme-trust.pem;
+    autocert_ca_trusted_certificate {unrelated_trust(path)};
     server {{
         listen 127.0.0.1:{port} ssl default_server;
         server_name {NAME} {OTHER};
@@ -4290,9 +4411,7 @@ http {{
     def ready(child, previous, log_start):
         wait_for(lambda: worker_count() > previous, child, None, log, "new worker")
         wait_for(
-            lambda: (
-                "autocert: failed to build ACME client" in log.read_text()[log_start:]
-            ),
+            lambda: ACME_REFUSED in log.read_text()[log_start:],
             child,
             None,
             log,
@@ -4448,7 +4567,7 @@ http {{
     {inherited_cert}
     autocert_store_path {path}/store;
     autocert_ca https://127.0.0.1:9/directory;
-    autocert_ca_trusted_certificate {path}/missing-acme-trust.pem;
+    autocert_ca_trusted_certificate {unrelated_trust(path)};
     {alpn_config}
     server {{
         listen 127.0.0.1:{strict_port} ssl default_server;
@@ -4482,10 +4601,9 @@ http {{
     )
     try:
         wait_for(
-            lambda: "autocert: failed to build ACME client" in log.read_text(),
+            lambda: ACME_REFUSED in log.read_text(),
             child, None, log, "ACME isolation check did not become ready",
         )  # fmt: skip
-        assert str(path / "missing-acme-trust.pem") in log.read_text()
 
         result = pq_strict_client(
             strict_port, NAME, pq_root, groups=hybrid, advertise=pq_root, client=client
@@ -4886,6 +5004,8 @@ def check_pq_renew(path, ca, nginx_args, proc, cleanup):
     renewed_after = pq_renew_epoch(fields["not_after"])
     lifetime = renewed_after - pq_renew_epoch(fields["not_before"])
     assert lifetime == 2 * PQ_RENEW_DAY, fields
+    renewed_after = pq_renew_epoch(fields["chain_not_after"])
+    lifetime = renewed_after - pq_renew_epoch(fields["not_before"])
     wait_for(
         lambda: (
             "scheduler sweep completed" in log.read_text().rpartition(PQ_VALIDATED)[2]
@@ -4906,11 +5026,21 @@ def check_pq_renew(path, ca, nginx_args, proc, cleanup):
     stop_nginx_checked(proc, ca)
     now = int(time.time())
     fresh_after = now + 90 * PQ_RENEW_DAY
+    # A real leaf with those dates: worker 0 checks the content too.
+    key, leaf = path / "fresh.key", path / "fresh.pem"
+    key.write_bytes(pq_snapshot_payload(renewed)[1])
+    openssl(
+        "req", "-x509", "-key", key, "-out", leaf, "-subj", f"/CN={NAME}",
+        "-addext", f"subjectAltName=DNS:{NAME}",
+        "-not_before", pq_hot_stamp(now), "-not_after", pq_hot_stamp(fresh_after),
+    )  # fmt: skip
     snapshot.write_bytes(
         pq_snapshot_rebuild(
             renewed,
+            chain=leaf.read_bytes(),
             not_before=pq_renew_stamp(now),
             not_after=pq_renew_stamp(fresh_after),
+            chain_not_after=pq_renew_stamp(fresh_after),
         )
     )
     start = len(log.read_text())
@@ -4933,6 +5063,71 @@ def check_pq_renew(path, ca, nginx_args, proc, cleanup):
     print(
         "PASS pq-renew restart: a fresh stored snapshot is not re-ordered", flush=True
     )
+
+
+def pq_snapshot_payload(data):
+    """The stored (chain, key) bytes."""
+    header, _, payload = data.partition(b"\n\n")
+    lines = header.decode("ascii").split("\n")[1:]
+    split = int(dict(line.split("=", 1) for line in lines)["chain_bytes"])
+    return payload[:split], payload[split:]
+
+
+def check_pq_store_damaged(path, ca, nginx_args, proc, cleanup):
+    """A damaged key under a valid header is ordered again, with backoff."""
+    log = path / "error.log"
+    snapshot = pq_snapshot(path)
+    wait_for(
+        lambda: PQ_VALIDATED in log.read_text(),
+        proc,
+        ca,
+        log,
+        "first PQ order not validated",
+    )
+    stop_nginx_checked(proc, ca)
+    valid = snapshot.read_bytes()
+    key = pq_snapshot_payload(valid)[1]
+    begin = len(valid) - len(key) + key.index(b"\n") + 1
+    damaged = valid[:begin] + b"#" * 32 + valid[begin + 32 :]
+    assert len(damaged) == len(valid) and damaged != valid
+    snapshot.write_bytes(damaged)
+    assert ca.created == [CLASSIC, PQ], ca.created
+
+    start = len(log.read_text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    wait_for(
+        lambda: PQ_VALIDATED in log.read_text()[start:],
+        proc,
+        ca,
+        log,
+        "the damaged PQ snapshot was not replaced",
+        timeout=60,
+    )
+    notes = log.read_text()[start:]
+    assert "is not usable for renewal (malformed private key)" in notes, notes
+    assert notes.count("ML-DSA-65 order failed") == 2, notes
+    check_pq_backoff(ca, log)
+    stored = snapshot.read_bytes()
+    assert stored not in (valid, damaged), "the damaged snapshot is still stored"
+    chain, key = pq_snapshot_payload(stored)
+    assert spki_sha256(cert_pem=chain) == spki_sha256(key_pem=key)
+
+    # Later sweeps accept the new file.
+    done = log.read_text().rindex(PQ_VALIDATED)
+    wait_for(
+        lambda: PQ_NOT_DUE.search(log.read_text()[done:]),
+        proc,
+        ca,
+        log,
+        "no sweep judged the new PQ snapshot",
+    )
+    time.sleep(6)
+    assert "is not usable for renewal" not in log.read_text()[done:]
+    assert ca.pq_damaged == 3 and len(ca.pq_retries) == 2, ca.pq_retries
+    assert ca.created == ca.finalized == ca.downloads == [CLASSIC, PQ, PQ], ca.created
+    assert not ca.failures, ca.failures
+    print("PASS pq-store-damaged: ordered again through two failures", flush=True)
 
 
 PQ_SWEEP_DONE = "autocert: scheduler sweep completed"
@@ -5029,6 +5224,8 @@ def check_pq_renew_multiworker(path, ca, nginx_args, proc, cleanup):
     renewed_after = pq_renew_epoch(fields["not_after"])
     lifetime = renewed_after - pq_renew_epoch(fields["not_before"])
     assert lifetime == 2 * PQ_RENEW_DAY, fields
+    renewed_after = pq_renew_epoch(fields["chain_not_after"])
+    lifetime = renewed_after - pq_renew_epoch(fields["not_before"])
     pq_renew_next(text, renewed_after, lifetime)
     stop_nginx_checked(master, ca)
     assert ca.pq_names == [NAME, NAME], ca.pq_names
@@ -5505,6 +5702,62 @@ def check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup):
     )
 
 
+def check_ari_tail(path, ca, nginx_args, proc, cleanup):
+    """PQC-11c: a name that falls due while the last renewalInfo GET is open
+    is ordered when that GET ends, not at the next floor wake."""
+    log = path / "error.log"
+
+    def text():
+        return log.read_text()
+
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 2,
+        proc,
+        ca,
+        log,
+        "first PQ orders not validated",
+        timeout=60,
+    )
+    assert ca.pq_names == [NAME, OTHER], ca.pq_names
+    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
+    assert len(ids) == 2 and len(set(ids)) == 2, ids
+    stop_nginx_checked(proc, ca)
+    ca.ari_open = True
+    start = len(text())
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    ari_restart_in_time(ca, proc, log, start)
+    local_due = ca.renew_not_after - 300
+
+    wait_for(
+        lambda: len(ca.pq_times) >= 3,
+        proc,
+        ca,
+        log,
+        "due name was not renewed",
+        timeout=max(local_due - int(time.time()), 0) + 40,
+    )
+    assert [get for get, _ in ca.ari_gets] == ids, (ca.ari_gets, ids)
+    assert ca.ari_hold_end is not None and ca.ari_hold_end >= local_due, (
+        ca.ari_hold_end,
+        local_due,
+    )
+    assert ca.pq_names[2] == NAME, ca.pq_names
+    # The test build's sweep floor is 5s: a wake that waits for it cannot
+    # order sooner than that after the GET.
+    late = ca.pq_times[2] - ca.ari_hold_t
+    assert late < 4, f"due name ordered {late:.1f}s after the last GET ended"
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 3,
+        proc,
+        ca,
+        log,
+        "due renewal not validated",
+    )
+    assert not ca.failures, ca.failures
+    print(f"PASS ari-tail-due: ordered {late:.2f}s after the last GET", flush=True)
+
+
 def check_ari_classical(path, ca, nginx_args, proc, cleanup):
     """PQC-11c: a classical certificate that falls due while a renewalInfo
     GET is open is ordered as soon as the GET ends, before the scan starts
@@ -5788,6 +6041,43 @@ def check_ari_successor(path, ca, proc, log):
     print("PASS ari-same-validity: hint for the replaced leaf dropped", flush=True)
 
 
+def check_ari_recheck_error(path, ca, proc, log):
+    """PQC-11c: a transient failure of the CertID recheck is unknown: no order,
+    the hint is kept, and the retry after the unknown interval renews on it."""
+    wait_for(lambda: ARI_ACCEPTED in log.read_text(), proc, ca, log, "no hint")
+    opens, closes = ca.ari_window
+    failed = "test renewalInfo recheck failed"
+    wait_for(
+        lambda: failed in log.read_text(),
+        proc,
+        ca,
+        log,
+        "the recheck was not reached",
+        timeout=max(closes - int(time.time()), 0) + 15,
+    )
+    wait_for(
+        lambda: log.read_text().count(PQ_VALIDATED) == 2,
+        proc,
+        ca,
+        log,
+        "no hinted renewal after the failed recheck",
+        timeout=PQC_UNKNOWN_RETRY + 30,
+    )
+    second = ca.renew_arrivals[1][0]
+    # The failed recheck ran inside the window; the order waits out the retry
+    # (1s for nginx's cached clock) and no longer.
+    earliest = opens + PQC_UNKNOWN_RETRY - 1
+    latest = closes + PQC_UNKNOWN_RETRY + 10
+    assert earliest <= second <= latest, (opens, second, closes)
+    text = log.read_text()
+    assert text.count(failed) == 1, text.count(failed)
+    assert "within the CA renewal window" in text, text[-1500:]
+    assert "; dropped" not in text, "the hint was dropped"
+    assert len(ca.pq_names) == 2 and len(ca.ari_gets) == 1, (ca.pq_names, ca.ari_gets)
+    assert not ca.failures, ca.failures
+    print("PASS ari-recheck-error: retried, then renewed on the hint", flush=True)
+
+
 def check_ari(path, ca, nginx_args, proc, cleanup):
     """PQC-11c: the RFC 9773 renewal hint moves PQ renewal earlier, never later."""
     if ca.scenario == "ari-teardown-inflight":
@@ -5801,6 +6091,9 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
         return
     if ca.scenario == "ari-fresh-ahead-due":
         check_ari_fresh_ahead(path, ca, nginx_args, proc, cleanup)
+        return
+    if ca.scenario == "ari-tail-due":
+        check_ari_tail(path, ca, nginx_args, proc, cleanup)
         return
     if ca.scenario == "ari-classical-due":
         check_ari_classical(path, ca, nginx_args, proc, cleanup)
@@ -5831,6 +6124,13 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
     stop_nginx_checked(proc, ca)
     ca.ari_open = True
     start = len(text())
+    if scenario == "ari-recheck-error":
+        # nginx drops the inherited environment; only `env` survives.
+        conf = path / "nginx.conf"
+        config = conf.read_text()
+        conf.write_text(
+            "env AUTOCERT_TEST_ARI_RECHECK_FAIL=1;\n" + config, encoding="ascii"
+        )
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
     ari_restart_in_time(ca, proc, log, start)
@@ -5873,6 +6173,10 @@ def check_ari(path, ca, nginx_args, proc, cleanup):
 
     if scenario == "ari-same-validity":
         check_ari_successor(path, ca, proc, log)
+        return
+
+    if scenario == "ari-recheck-error":
+        check_ari_recheck_error(path, ca, proc, log)
         return
 
     if scenario in ARI_BAD_WINDOW:
@@ -6456,6 +6760,29 @@ def check_pq_download(scenario, log, proc, ca, hashes):
     print(f"PASS {scenario}: {verdict}")
 
 
+def check_mtc_landmark_lapse(log, proc, ca):
+    """A landmark that expires after publication withdraws nothing."""
+    snapshot = pq_snapshot(ca.path)
+    stored = sha256(snapshot.read_bytes())
+    time.sleep(max(0, ca.landmark_expiry + 1 - time.time()))
+    start = len(log.read_text())
+    wait_for(
+        lambda: (
+            "scheduler sweep completed" in log.read_text()[start:]
+            and PQ_NOT_DUE.search(log.read_text()[start:])
+        ),
+        proc,
+        ca,
+        log,
+        "no sweep judged the stored PQ snapshot after the landmark expired",
+        timeout=20,
+    )
+    assert ca.created == ca.finalized == [CLASSIC, PQ], (ca.created, ca.finalized)
+    assert sha256(snapshot.read_bytes()) == stored, "stored certificate changed"
+    assert not ca.failures, ca.failures
+    print("PASS pq-mtc-landmark-expiring: the stored certificate stays")
+
+
 def check_pq_alternates(scenario, log, proc, ca, hashes):
     """The standalone candidate stands; each alternate is bounded and isolated."""
     expect = ALT_EXPECT[scenario]
@@ -6745,6 +7072,8 @@ KEY_CHANGE_UNCERTAIN_PROBLEMS = {
     ),
     "roll-problem-type-number": (400, {"type": 1}),
     "roll-problem-empty-type": (400, {"type": ""}),
+    # A rejection in all but its media type, application/json.
+    "roll-problem-json-media-type": (403, KEY_CHANGE_MALFORMED),
 }
 # Applied keyChanges answered with a badNonce problem the POST layer must
 # not retry: a status other than 400 (RFC 8555 s6.5), or a 400 whose
@@ -9032,6 +9361,7 @@ ROLLOVER = sorted(
         "roll-rebind-unapplied",
         "roll-pending-other",
         "roll-pending-kid-dot-segment",
+        "roll-replay-conflict",
         "roll-publish-collision",
         "roll-next-stat-error",
         "roll-replay-sync-error",
@@ -9112,6 +9442,14 @@ class RolloverHandler(MldsaHandler):
             self.reply(400, {**BAD_ALG, "algorithms": ["RS256"]})
             return
         if only_existing and ca.rebound and self.account_key[2] == ca.original_spki:
+            self.reply(200, {"status": "valid"}, location="/another-account")
+            return
+        if (
+            ca.scenario == "roll-replay-conflict"
+            and only_existing
+            and self.account_key[2] != ca.original_spki
+        ):
+            # The pending key names another account.
             self.reply(200, {"status": "valid"}, location="/another-account")
             return
         if only_existing:
@@ -9235,7 +9573,13 @@ class RolloverHandler(MldsaHandler):
         if len(ca.changes) == 2:
             rejection = KEY_CHANGE_REPLAY_REJECTIONS.get(ca.scenario, rejection)
         if rejection is not None:
-            self.reply(*rejection)
+            if ca.scenario == "roll-problem-json-media-type":
+                self.reply(*rejection, error_media="application/json")
+            else:
+                self.reply(*rejection)
+            return
+        if ca.scenario == "roll-replay-conflict" and len(ca.changes) == 2:
+            self.reply(409, {}, location="/another-account")
             return
         if ca.scenario in {
             "roll-conflict",
@@ -9289,6 +9633,7 @@ class RolloverHandler(MldsaHandler):
                 "roll-recovery-start-error",
                 "roll-replay-sync-error",
                 "roll-replay-equivalent",
+                "roll-replay-conflict",
                 "roll-off-unresolved",
                 *KEY_CHANGE_REPLAY_REJECTIONS,
             }
@@ -9872,6 +10217,42 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             print(f"PASS {scenario}: pending key naming another account kept both")
             return
 
+        if scenario == "roll-replay-conflict":
+            # A replayed change answered with a conflict cannot settle the
+            # first submission, and the pending key names another account:
+            # both keys stay, at 0600, and the bootstrap backs off.
+            failed = "account key recovery failed, status 200"
+            wait_for(lambda: failed in log.read_text(), proc, ca, log, failed)
+            assert_orders_held(ca, proc, key_changes=1)
+            proc = start()
+            wait_for(
+                lambda: (
+                    len(ca.changes) == 2
+                    and log.read_text().count(failed) >= 2
+                    and log.read_text().count("next attempt in") >= 2
+                ),
+                proc,
+                ca,
+                log,
+                "the conflicting replay did not fail recovery",
+            )
+            notes = log.read_text()
+            assert "keyChange conflict names another ACME account" in notes
+            assert "keyChange outcome is uncertain, status 409" in notes
+            assert len(ca.changes) == 2, len(ca.changes)
+            assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+            assert public_spki(pending) == ca.pending_account[2]
+            assert stat.S_IMODE(pending.stat().st_mode) == 0o600
+            assert stat.S_IMODE(ca.key_file.stat().st_mode) == 0o600
+            assert ca.account[0] == alg, ca.account[0]
+            pair = [(True, alg), (True, "ML-DSA-65")]
+            assert ca.account_posts[:6] == [(False, alg), *pair, (True, alg), *pair], (
+                ca.account_posts
+            )
+            assert_orders_held(ca, proc, key_changes=2)
+            print(f"PASS {scenario}: conflicting replay kept both keys")
+            return
+
         uncertain = {
             "roll-late",
             "roll-error",
@@ -10025,6 +10406,9 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
                 status = KEY_CHANGE_UNCERTAIN_PROBLEMS[scenario][0]
                 assert f"keyChange outcome is uncertain, status {status}" in notes
                 assert "keyChange rejected" not in notes
+                if scenario == "roll-problem-json-media-type":
+                    refused = "keyChange error response is not application/problem+json"
+                    assert refused in notes
                 assert len(ca.changes) == 1, len(ca.changes)
                 assert ca.account[0] == alg, ca.account[0]
                 assert ca.account_posts == [
@@ -10427,6 +10811,7 @@ def run_case(nginx, root, cert, key, scenario):
                 "ari-429-hold",
                 "ari-serial-order",
                 "ari-quit-inflight",
+                "ari-tail-due",
             }
             else (NAME, OTHER, THIRD)
             if scenario in {"ari-chain-due-first", "ari-bootstrap-overlap"}
@@ -10643,6 +11028,9 @@ http {{
     if scenario == "pq-renew":
         check_pq_renew(path, ca, nginx_args, proc, cleanup)
         return
+    if scenario == "pq-store-damaged":
+        check_pq_store_damaged(path, ca, nginx_args, proc, cleanup)
+        return
     if scenario == "pq-renew-multiworker":
         check_pq_renew_multiworker(path, ca, nginx_args, proc, cleanup)
         return
@@ -10793,6 +11181,8 @@ http {{
         return
     if scenario in {*PQ_REJECTED, "pq-mtc", *MTC_EXPECT}:
         check_pq_download(scenario, log, proc, ca, hashes)
+        if scenario == "pq-mtc-landmark-expiring" and mtc_expect() == "verify":
+            check_mtc_landmark_lapse(log, proc, ca)
         return
     if scenario in ALT_EXPECT:
         check_pq_alternates(scenario, log, proc, ca, hashes)
@@ -11053,6 +11443,7 @@ DEFAULT_SCENARIOS = (
     "pq-hot",
     "pq-renew",
     "pq-renew-multiworker",
+    "pq-store-damaged",
     *sorted(ARI_CASES),
     "pq-store-noreplace",
     "pq-store-noreplace-crash",
@@ -11108,8 +11499,10 @@ SCENARIO_WEIGHTS = {
     "ari-bootstrap-overlap": 72,
     "ari-quit-inflight": 14,
     "ari-same-validity": 27,
+    "ari-recheck-error": 85,
     **{name: 20 for name in DEFAULT_SCENARIOS if name.startswith("pq-store-no")},
     **dict.fromkeys(("pq-store-recovery", "pq-store-first-crash"), 20),
+    "pq-store-damaged": 35,
 }
 # Shard 1 of run.sh also runs the other fixtures and builds.
 FIRST_SHARD_EXTRA = 120

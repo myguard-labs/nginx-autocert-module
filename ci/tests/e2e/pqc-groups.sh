@@ -59,9 +59,8 @@ identify() {
     fi
 }
 
-if ! [[ $port_a =~ ^[0-9]{1,5}$ && $port_b =~ ^[0-9]{1,5}$ ]] \
-    || (( 10#$port_a < 1 || 10#$port_a > 65535 || 10#$port_b < 1 \
-          || 10#$port_b > 65535 || 10#$port_a == 10#$port_b )); then
+if ! [[ $port_a =~ ^[1-9][0-9]{0,4}$ && $port_b =~ ^[1-9][0-9]{0,4}$ ]] \
+    || (( port_a > 65535 || port_b > 65535 || port_a == port_b )); then
     fail 'choose two distinct loopback ports between 1 and 65535'
 fi
 
@@ -108,9 +107,9 @@ http {
     autocert_store_path "$prefix/store";
     autocert_ca https://127.0.0.1:1/directory;
     autocert_profile shortlived;
-    # Prevent any account or provider call before ACME transport is created.
-    # In startup checks we require this trust-loading failure, not a timeout.
-    autocert_ca_trusted_certificate "$prefix/nonexistent-ca.pem";
+    # Nothing listens on the CA port, and the trust file is unrelated to any CA.
+    # In startup checks we require the failed registration, not a timeout.
+    autocert_ca_trusted_certificate "$prefix/unmanaged.pem";
     autocert_challenge tls-alpn-01;
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_session_cache off;
@@ -178,11 +177,9 @@ start() {
         rc=0
         probe "$port_a" - "$version" 'P-256:P-384:X25519' "$ready_group" "$ready_leaf" || rc=$?
         if [[ $rc = 0 ]]; then
-            if grep -Fq 'autocert: failed to build ACME client' "$log"; then
-                grep -Fq "$prefix/nonexistent-ca.pem" "$log" \
-                    || fail "ACME client stopped for a reason other than fixture trust"
-                if grep -Fq 'autocert: registering ACME account' "$log"; then
-                    fail "unexpected ACME account activity"
+            if grep -Fq 'autocert: ACME account registration failed for https://127.0.0.1:1/directory' "$log"; then
+                if grep -Fq 'autocert: ACME account ready' "$log"; then
+                    fail "unexpected ACME account"
                 fi
                 return
             fi

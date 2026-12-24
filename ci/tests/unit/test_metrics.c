@@ -774,8 +774,9 @@ test_order_table(void)
                                           NGX_AUTOCERT_METRICS_KEY_PQ, 1);
     ngx_autocert_metrics_record(&pool, &a, NGX_AUTOCERT_METRICS_KEY_PQ,
                                 NGX_DECLINED, 500);
-    ngx_autocert_metrics_window(&pool, &a, 1000, 2000, 100, 900);
+    ngx_autocert_metrics_window(&pool, &a, 1000, 2000, 100, 900, 77);
     ngx_autocert_metrics_lookup(&pool, &a, NGX_AUTOCERT_METRICS_KEY_PQ, &o);
+    CHECK(o.ari_id == 77, "table: ARI window CertID hash set");
     CHECK(o.declined == 1 && o.success == 0 && o.failure == 0
           && o.last_order == 500, "table: declined counts on its own");
     CHECK(o.ari_start == 1000 && o.ari_end == 2000 && o.ari_nb == 100
@@ -786,8 +787,8 @@ test_order_table(void)
     ngx_autocert_metrics_lookup(&pool, &a, NGX_AUTOCERT_METRICS_KEY_PQ, &o);
     CHECK(o.ari_start == 0 && o.ari_end == 0 && o.declined == 1,
           "table: sync clears the ARI window, keeps the counters");
-    ngx_autocert_metrics_window(&pool, &a, 1000, 2000, 100, 900);
-    ngx_autocert_metrics_window(&pool, &a, 0, 0, 0, 0);
+    ngx_autocert_metrics_window(&pool, &a, 1000, 2000, 100, 900, 77);
+    ngx_autocert_metrics_window(&pool, &a, 0, 0, 0, 0, 0);
     ngx_autocert_metrics_lookup(&pool, &a, NGX_AUTOCERT_METRICS_KEY_PQ, &o);
     CHECK(o.known && o.ari_start == 0 && o.ari_end == 0 && o.declined == 1,
           "table: ARI window cleared, counters kept");
@@ -850,7 +851,93 @@ typedef struct {
     ngx_array_t  *names;
 } ngx_autocert_ca_entry_t;
 
+/* The stored leaf as the scrape reads it. */
+static const char  *leaf_certid;
+static ngx_int_t    leaf_rc;
+static time_t       leaf_na;
+static unsigned     leaf_reads, pools;
+
+static ngx_pool_t   test_pool;
+
+ngx_pool_t *
+ngx_create_pool(size_t size, ngx_log_t *log)
+{
+    (void) size;
+    (void) log;
+    pools++;
+    return &test_pool;
+}
+
+void
+ngx_destroy_pool(ngx_pool_t *pool)
+{
+    (void) pool;
+    pools--;
+}
+
+static ngx_int_t
+ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
+    ngx_pool_t *pool, ngx_str_t *certid, time_t *not_before,
+    time_t *not_after, ngx_log_t *log)
+{
+    (void) root;
+    (void) store;
+    (void) pool;
+    (void) log;
+    leaf_reads++;
+    certid->data = (u_char *) leaf_certid;
+    certid->len = strlen(leaf_certid);
+    *not_before = 100;
+    *not_after = leaf_na;
+    return leaf_rc;
+}
+
 #include "generated_metrics_sync.inc"
+
+
+static uint64_t
+scraped_certid(time_t ari_end)
+{
+    ngx_autocert_metrics_pq_t  pq;
+    ngx_str_t                  root, seg;
+    ngx_log_t                  log;
+
+    ngx_memzero(&pq, sizeof(pq));
+    ngx_str_null(&root);
+    ngx_str_null(&seg);
+    pq.not_before = 100;
+    pq.not_after = 900;
+    pq.order.ari_nb = 100;
+    pq.order.ari_na = 900;
+    pq.order.ari_end = ari_end;
+    ngx_autocert_metrics_pq_certid(&root, &seg, &pq, &log);
+
+    return pq.certid;
+}
+
+
+static void
+test_pq_certid(void)
+{
+    ngx_str_t  a = ngx_string("key.serialA");
+
+    leaf_certid = "key.serialA";
+    leaf_rc = NGX_OK;
+    leaf_na = 900;
+    CHECK(scraped_certid(2000) == ngx_autocert_metrics_certid_hash(&a),
+          "certid: the stored leaf is identified");
+    CHECK(scraped_certid(0) == 0 && leaf_reads == 1,
+          "certid: no window, no read");
+    leaf_certid = "key.serialB";
+    CHECK(scraped_certid(2000) != ngx_autocert_metrics_certid_hash(&a),
+          "certid: a replacement leaf differs");
+    leaf_na = 901;
+    CHECK(scraped_certid(2000) == 0, "certid: a leaf replaced mid scrape");
+    leaf_na = 900;
+    leaf_rc = NGX_DECLINED;
+    CHECK(scraped_certid(2000) == 0, "certid: an unreadable CertID");
+    CHECK(pools == 0, "certid: every pool is destroyed");
+}
 
 
 static void
@@ -971,6 +1058,8 @@ test_order_families(void)
     pq[0].order.ari_end = 1700000003;
     pq[0].order.ari_nb = 1690000000;
     pq[0].order.ari_na = 1710000000;
+    pq[0].order.ari_id = 77;
+    pq[0].certid = 77;
     pq[0].status = NGX_AUTOCERT_METRICS_PQ_VALID;
     pq[0].not_before = 1690000000;
     pq[0].not_after = 1710000000;
@@ -1013,6 +1102,22 @@ test_order_families(void)
     free(b);
     pq[0].not_before--;
 
+    /* A replacement leaf with the same dates. */
+    pq[0].certid = 78;
+    b = render(&s, &len);
+    CHECK(b != NULL && strstr(b, "renewal_window") == NULL,
+          "window: another leaf with equal dates gives no sample");
+    free(b);
+
+    pq[0].certid = 0;
+    pq[0].order.ari_id = 0;
+    b = render(&s, &len);
+    CHECK(b != NULL && strstr(b, "renewal_window") == NULL,
+          "window: no CertID gives no sample");
+    free(b);
+    pq[0].certid = 77;
+    pq[0].order.ari_id = 77;
+
     pq[0].status = NGX_AUTOCERT_METRICS_PQ_UNUSABLE;
     b = render(&s, &len);
     CHECK(b != NULL && strstr(b, "renewal_window") == NULL,
@@ -1049,6 +1154,7 @@ main(void)
     test_order_table();
     test_sync_pass_full_zone();
     test_order_families();
+    test_pq_certid();
 
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);

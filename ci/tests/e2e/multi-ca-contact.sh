@@ -4,7 +4,7 @@
 # first-vhost email").
 #
 # Two vhosts, each pinned (SRV-scope `autocert_ca`) to a DIFFERENT CA directory,
-# each with its OWN `autocert on <email>`. The fix binds the account contact
+# each with its OWN `autocert_contact`. The fix binds the account contact
 # per-CA group, so each CA's newAccount must carry ITS vhost's mailto — not the
 # first-vhost email shared across both CAs.
 #

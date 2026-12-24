@@ -239,6 +239,7 @@ typedef struct {
     time_t       ari_end;
     time_t       ari_nb;       /* validity of the leaf the window is for */
     time_t       ari_na;
+    uint64_t     ari_id;       /* hash of its RFC 9773 CertID; 0: none */
 } ngx_autocert_metrics_order_t;
 
 #define NGX_AUTOCERT_METRICS_CERT_VALID    0
@@ -265,6 +266,7 @@ typedef struct {
     ngx_uint_t   status;       /* NGX_AUTOCERT_METRICS_PQ_* */
     time_t       not_before;   /* meaningful only when status is VALID */
     time_t       not_after;    /* meaningful only when status is VALID */
+    uint64_t     certid;       /* hash of the stored leaf's CertID; 0: none */
     ngx_autocert_metrics_order_t  order;
 } ngx_autocert_metrics_pq_t;
 
@@ -302,7 +304,24 @@ ngx_autocert_metrics_pq_window_current(const ngx_autocert_metrics_pq_t *pq)
     return pq->order.known && pq->order.ari_end != 0
            && pq->status == NGX_AUTOCERT_METRICS_PQ_VALID
            && pq->order.ari_nb == pq->not_before
-           && pq->order.ari_na == pq->not_after;
+           && pq->order.ari_na == pq->not_after
+           && pq->order.ari_id != 0 && pq->order.ari_id == pq->certid;
+}
+
+
+/* FNV-1a of a CertID, to tell one leaf from another; never 0, which stands
+ * for no CertID. */
+static ngx_inline uint64_t
+ngx_autocert_metrics_certid_hash(const ngx_str_t *certid)
+{
+    size_t    i;
+    uint64_t  h = 14695981039346656037ULL;
+
+    for (i = 0; i < certid->len; i++) {
+        h = (h ^ certid->data[i]) * 1099511628211ULL;
+    }
+
+    return h != 0 ? h : 1;
 }
 
 
@@ -530,11 +549,12 @@ ngx_autocert_metrics_record(ngx_slab_pool_t *shpool, const ngx_str_t *name,
 }
 
 
-/* Store the CA's renewal window for a PQ name and the validity of the leaf it
- * was given for; zeros clear it. */
+/* Store the CA's renewal window for a PQ name and the validity and CertID hash
+ * of the leaf it was given for; zeros clear it. */
 static ngx_inline void
 ngx_autocert_metrics_window(ngx_slab_pool_t *shpool, const ngx_str_t *name,
-    time_t start, time_t end, time_t not_before, time_t not_after)
+    time_t start, time_t end, time_t not_before, time_t not_after,
+    uint64_t certid)
 {
     ngx_uint_t                    b;
     ngx_autocert_metrics_node_t  *n;
@@ -550,6 +570,7 @@ ngx_autocert_metrics_window(ngx_slab_pool_t *shpool, const ngx_str_t *name,
         n->order.ari_end = end;
         n->order.ari_nb = not_before;
         n->order.ari_na = not_after;
+        n->order.ari_id = certid;
     }
 
     ngx_shmtx_unlock(&shpool->mutex);
@@ -865,7 +886,7 @@ ngx_autocert_metrics_render(ngx_autocert_metrics_out_t *out,
             "autocert_certificate_renewal_timestamp_seconds", "gauge",
             "Unix seconds from which renewal of the stored leaf certificate is "
             "due. The next renewal sweep, up to 12 hours later, starts the "
-            "order.");
+            "order. A retry backoff after a failed order can delay it.");
 
         for (i = 0; i < s->ncerts; i++) {
             if (s->certs[i].status != NGX_AUTOCERT_METRICS_CERT_VALID) {

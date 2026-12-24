@@ -212,6 +212,13 @@ struct ngx_autocert_order_s {
 ngx_int_t ngx_autocert_order_start(ngx_autocert_order_t *order);
 
 
+/* The longest snapshot header ngx_autocert_order_publish_pq() writes and the
+ * worker cache reads, including the blank line that ends it. */
+#define NGX_AUTOCERT_PQ_HEADER_MAX      1280
+/* Hex digits of the random id in the header's second line. */
+#define NGX_AUTOCERT_PQ_GENERATION_LEN  32
+
+
 /* Publish a validated PQ candidate while holding the driver lock.
  * NGX_DECLINED means the file was installed but cleanup or directory
  * durability is unconfirmed; callers must not assume the previous snapshot

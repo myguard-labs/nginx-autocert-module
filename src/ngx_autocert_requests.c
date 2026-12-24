@@ -395,6 +395,9 @@ ngx_autocert_requests_lookup(ngx_autocert_requests_sh_t *sh, ngx_str_t *host,
 ngx_int_t
 ngx_autocert_requests_ensure(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
 {
+    static time_t                denied_logged;   /* the last cap warning */
+    time_t                       now;
+    ngx_uint_t                   level;
     ngx_slab_pool_t             *shpool;
     ngx_autocert_requests_sh_t  *sh;
     ngx_autocert_request_t      *rn;
@@ -443,7 +446,18 @@ ngx_autocert_requests_ensure(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
     if (sh->count >= NGX_AUTOCERT_REQUESTS_MAX) {
         ngx_shmtx_unlock(&shpool->mutex);
         if (shm_zone->shm.log != NULL) {
-            ngx_log_error(NGX_LOG_WARN, shm_zone->shm.log, 0,
+            /* A consumer may call this per request, with remote names: warn
+             * once a minute per process, the rest at debug. A clock that
+             * stepped back warns again. */
+            now = ngx_time();
+            level = NGX_LOG_DEBUG;
+            if (denied_logged == 0 || now < denied_logged
+                || now - denied_logged >= 60)
+            {
+                denied_logged = now;
+                level = NGX_LOG_WARN;
+            }
+            ngx_log_error(level, shm_zone->shm.log, 0,
                           "autocert: runtime request \"%V\" denied "
                           "(cap %ui reached)",
                           &norm, (ngx_uint_t) NGX_AUTOCERT_REQUESTS_MAX);

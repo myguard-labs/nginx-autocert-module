@@ -174,10 +174,14 @@ ngx_autocert_order_pause(ngx_autocert_order_t *order)
 }
 
 
+static unsigned     downloads;
+
+
 static ngx_int_t
 ngx_autocert_order_download(ngx_autocert_order_t *order)
 {
     (void) order;
+    downloads++;
     return NGX_ERROR;
 }
 
@@ -266,6 +270,69 @@ check_poll_holds(void)
                          1, 0, 7200, NULL, 0, 7200000);
     failed |= check_poll("earlier hold does not end a good reply",
                          0, 200, 0, NULL, 7200, 7200000);
+    return failed;
+}
+
+
+/* A finished order is downloaded only from a URL inside the URI grammar. */
+static int
+check_cert_url(const char *name, const char *cert_url, ngx_uint_t usable)
+{
+    char                         json[256];
+    int                          ok;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.pool = ngx_create_pool(4096, &test_log);
+    ngx_str_set(&order.domain, "a.example.com");
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(order.pool != NULL && req.pool != NULL);
+    req.data = &order;
+    req.status = 200;
+    snprintf(json, sizeof(json),
+             "{\"status\":\"valid\",\"certificate\":\"%s\"}", cert_url);
+    req.body_out.data = (u_char *) json;
+    req.body_out.len = strlen(json);
+    retry_after_header.len = 0;
+    actions = downloads = 0;
+    logged[0] = '\0';
+
+    ngx_autocert_order_poll_order_done(&req, NGX_OK);
+
+    /* The download stub fails, so both outcomes finish the order. */
+    ok = downloads == usable && actions == FAILED
+         && (strstr(logged, "invalid character") != NULL) == !usable
+         && (order.cert_url.len != 0) == usable;
+    printf("%s %s (downloads=%u)\n", ok ? "PASS" : "FAIL", name, downloads);
+    ngx_destroy_pool(order.pool);
+    return !ok;
+}
+
+
+static int
+check_cert_urls(void)
+{
+    int  failed;
+
+    failed = check_cert_url("certificate URL",
+                            "https://ca.example/cert/a%2Fb?x=1", 1);
+    failed |= check_cert_url("certificate URL with a space",
+                             "https://ca.example/cert/a b", 0);
+    failed |= check_cert_url("certificate URL with '<'",
+                             "https://ca.example/cert/<", 0);
+    failed |= check_cert_url("certificate URL with a fragment",
+                             "https://ca.example/cert#1", 0);
+    failed |= check_cert_url("certificate URL with a dot segment",
+                             "https://ca.example/a/../cert", 0);
+    failed |= check_cert_url("certificate URL with a bad escape",
+                             "https://ca.example/cert/%zz", 0);
+    failed |= check_cert_url("certificate URL with a cut escape",
+                             "https://ca.example/cert/%2", 0);
+    failed |= check_cert_url("certificate URL without a host",
+                             "https://", 0);
     return failed;
 }
 
@@ -682,6 +749,6 @@ main(void)
     failed |= check("invalid response", "{", 0, 0, FAILED, 0, NULL);
     failed |= check("valid authorization", "{\"status\":\"valid\",\"challenges\":[]}",
                     0, 0, FINALIZED, 0, NULL);
-    return failed | check_offers() | check_poll_holds()
+    return failed | check_offers() | check_poll_holds() | check_cert_urls()
            | check_lost_account();
 }

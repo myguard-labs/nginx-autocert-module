@@ -299,7 +299,8 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 	# shellcheck source=ci/tests/unit/lib/slice.sh
 	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
 	src="$WORKSPACE/src/ngx_autocert_metrics.c"
-	for fn in ngx_autocert_metrics_key_types ngx_autocert_metrics_sync_pass; do
+	for fn in ngx_autocert_metrics_key_types ngx_autocert_metrics_sync_pass \
+		ngx_autocert_metrics_pq_certid; do
 		start=$(slice_find_start "$src" "$fn") &&
 			slice_function "$src" "$start" "$fn" || exit 1
 	done
@@ -337,6 +338,10 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_runtime_store.sh"
 
+# ML-DSA-65 failure history and the next renewalInfo fetch.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_pq_sched.sh"
+
 # When the next sweep is armed: passed renewal deadlines and failure backoff.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_sched_rearm.sh"
@@ -344,6 +349,10 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 # The ML-DSA-65 metric hooks, driven by the driver code that calls them.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_pq_hooks.sh"
+
+# PQ snapshot publication on real files: stages left by a crash.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_pq_publish.sh"
 
 # When a CA is asked for an account again: doubling, Retry-After, outages.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \

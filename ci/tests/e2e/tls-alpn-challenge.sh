@@ -85,8 +85,8 @@ http {
     ssl_protocols TLSv1.2 TLSv1.3;
     autocert_store_path $PREFIX/store;
     autocert_ca https://127.0.0.1:1/directory;
-    # Stop ACME client setup before any provider connection from this fixture.
-    autocert_ca_trusted_certificate $PREFIX/absent-ca.pem;
+    # Nothing listens on the CA port, and the trust file is unrelated to any CA.
+    autocert_ca_trusted_certificate $PREFIX/$DEFAULT_DOMAIN.pem;
     $challenge_config
     server {
         listen 127.0.0.1:$PORT ssl default_server;

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build and run the production code that saves and loads an account key, and
-# stop or break it at every step. No CA, no server; the keys are thrown away.
+# stop or break it at every step; then the reading of a keyChange reply, with
+# every allocation of its parse failed. No CA, no server.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,7 +19,9 @@ ACCOUNT="$ROOT/src/ngx_autocert_account.c"
 	grep -E '^#define NGX_AUTOCERT_(ROLLOVER_(TAG|VERSION)|ACCOUNT_KEY_(LIMIT|STAGE))[[:space:]]' "$ACCOUNT"
 	sed -n '/^struct ngx_autocert_account_recovery_s {/,/^};/p' "$ACCOUNT"
 	for name in open_keydir dup json_safe read_marker read_key write \
-		publish_key save_key load_key; do
+		publish_key save_key load_key single_header location url_comparable \
+		recovery_type bad_nonce_type str_eq kid_log_safe rollover_algorithms \
+		is_problem rollover_done submit; do
 		start=$(slice_find_start "$ACCOUNT" "ngx_autocert_account_$name")
 		slice_function "$ACCOUNT" "$start" "ngx_autocert_account_$name"
 	done

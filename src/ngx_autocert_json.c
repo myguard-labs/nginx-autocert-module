@@ -27,6 +27,7 @@ typedef struct {
     u_char      *last;    /* one past the end */
     ngx_pool_t  *pool;
     ngx_uint_t   depth;
+    ngx_uint_t   nomem;   /* an allocation failed */
 } ngx_autocert_json_ctx_t;
 
 
@@ -68,6 +69,8 @@ ngx_autocert_json_alloc(ngx_autocert_json_ctx_t *c,
     v = ngx_pcalloc(c->pool, sizeof(ngx_autocert_json_value_t));
     if (v != NULL) {
         v->type = type;
+    } else {
+        c->nomem = 1;
     }
     return v;
 }
@@ -76,17 +79,32 @@ ngx_autocert_json_alloc(ngx_autocert_json_ctx_t *c,
 ngx_autocert_json_value_t *
 ngx_autocert_json_parse(ngx_pool_t *pool, u_char *data, size_t len)
 {
+    ngx_autocert_json_value_t  *v;
+
+    (void) ngx_autocert_json_parse_status(pool, data, len, &v);
+
+    return v;
+}
+
+
+ngx_int_t
+ngx_autocert_json_parse_status(ngx_pool_t *pool, u_char *data, size_t len,
+    ngx_autocert_json_value_t **root)
+{
     ngx_autocert_json_ctx_t     c;
     ngx_autocert_json_value_t  *v;
 
+    *root = NULL;
+
     if (data == NULL || len == 0) {
-        return NULL;
+        return NGX_DECLINED;
     }
 
     c.p = data;
     c.last = data + len;
     c.pool = pool;
     c.depth = 0;
+    c.nomem = 0;
 
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, pool->log, 0,
                    "autocert: json parse start, %uz bytes", len);
@@ -98,7 +116,7 @@ ngx_autocert_json_parse(ngx_pool_t *pool, u_char *data, size_t len)
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, pool->log, 0,
                        "autocert: json parse failed at offset %z",
                        (ssize_t) (c.p - data));
-        return NULL;
+        return c.nomem ? NGX_ERROR : NGX_DECLINED;
     }
 
     /* Whole input must be a single value; only trailing whitespace allowed. */
@@ -107,10 +125,11 @@ ngx_autocert_json_parse(ngx_pool_t *pool, u_char *data, size_t len)
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, pool->log, 0,
                        "autocert: json trailing data at offset %z",
                        (ssize_t) (c.p - data));
-        return NULL;
+        return NGX_DECLINED;
     }
 
-    return v;
+    *root = v;
+    return NGX_OK;
 }
 
 
@@ -191,7 +210,11 @@ ngx_autocert_json_object(ngx_autocert_json_ctx_t *c)
         }
 
         m = ngx_pcalloc(c->pool, sizeof(ngx_autocert_json_member_t));
-        if (m == NULL || ngx_autocert_json_string_raw(c, &m->name) != NGX_OK) {
+        if (m == NULL) {
+            c->nomem = 1;
+            return NULL;
+        }
+        if (ngx_autocert_json_string_raw(c, &m->name) != NGX_OK) {
             return NULL;
         }
 
@@ -261,6 +284,7 @@ ngx_autocert_json_array(ngx_autocert_json_ctx_t *c)
 
         e = ngx_pcalloc(c->pool, sizeof(ngx_autocert_json_element_t));
         if (e == NULL) {
+            c->nomem = 1;
             return NULL;
         }
         e->value = ngx_autocert_json_value(c);
@@ -400,6 +424,7 @@ ngx_autocert_json_string_raw(ngx_autocert_json_ctx_t *c, ngx_str_t *out)
 
     dst = ngx_pnalloc(c->pool, span);
     if (dst == NULL && span != 0) {
+        c->nomem = 1;
         return NGX_ERROR;
     }
     out->data = dst;

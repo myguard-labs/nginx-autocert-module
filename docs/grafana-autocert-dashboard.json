@@ -73,7 +73,7 @@
       "id": 2,
       "type": "stat",
       "title": "Past the renewal point",
-      "description": "Valid certificates whose renewal is due. The order starts at the next renewal sweep, up to 12 hours later, so a healthy certificate can show here for that long.",
+      "description": "Valid certificates whose renewal is due. The order starts at the next renewal sweep, up to 12 hours later, so a healthy certificate can show here for that long. A retry backoff after a failed order can add to that delay.",
       "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [

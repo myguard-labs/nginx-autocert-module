@@ -211,14 +211,16 @@ ngx_autocert_metrics_pq_order_done(ngx_cycle_t *cycle, ngx_str_t *name,
 
 void
 ngx_autocert_metrics_pq_window(ngx_cycle_t *cycle, ngx_str_t *name,
-    time_t start, time_t end, time_t not_before, time_t not_after)
+    time_t start, time_t end, time_t not_before, time_t not_after,
+    const ngx_str_t *certid)
 {
     ngx_slab_pool_t  *shpool;
 
     shpool = ngx_autocert_metrics_pool(ngx_autocert_metrics_main_conf(cycle));
     if (shpool != NULL) {
         ngx_autocert_metrics_window(shpool, name, start, end,
-                                    not_before, not_after);
+            not_before, not_after,
+            certid != NULL ? ngx_autocert_metrics_certid_hash(certid) : 0);
     }
 }
 
@@ -378,6 +380,38 @@ ngx_autocert_metrics_add_cert(ngx_http_autocert_main_conf_t *amcf,
                                 name, key_type, &c->order);
 
     ngx_autocert_metrics_read_cert(amcf, c, key_type, log);
+}
+
+
+/* Which leaf is stored, read only when a window of this validity is recorded.
+ * Left 0 when it cannot be read, which hides the window. */
+static void
+ngx_autocert_metrics_pq_certid(ngx_str_t *root, ngx_str_t *seg,
+    ngx_autocert_metrics_pq_t *pq, ngx_log_t *log)
+{
+    time_t       nb, na;
+    ngx_str_t    certid;
+    ngx_pool_t  *pool;
+
+    if (pq->order.ari_end == 0 || pq->order.ari_nb != pq->not_before
+        || pq->order.ari_na != pq->not_after)
+    {
+        return;
+    }
+
+    pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, log);
+    if (pool == NULL) {
+        return;
+    }
+
+    if (ngx_autocert_pq_snapshot_certid(root, seg, pool, &certid, &nb, &na,
+                                        log) == NGX_OK
+        && nb == pq->not_before && na == pq->not_after)
+    {
+        pq->certid = ngx_autocert_metrics_certid_hash(&certid);
+    }
+
+    ngx_destroy_pool(pool);
 }
 
 
@@ -571,6 +605,7 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
             pq->name = names[j];
             pq->not_before = 0;
             pq->not_after = 0;
+            pq->certid = 0;
             pq->status = NGX_AUTOCERT_METRICS_PQ_UNUSABLE;
             ngx_autocert_metrics_lookup(ngx_autocert_metrics_pool(amcf),
                                         &names[j], NGX_AUTOCERT_METRICS_KEY_PQ,
@@ -588,6 +623,7 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
                                                    &pq->not_after, &quiet);
             if (rc == NGX_OK) {
                 pq->status = NGX_AUTOCERT_METRICS_PQ_VALID;
+                ngx_autocert_metrics_pq_certid(&amcf->path, &seg, pq, &quiet);
 
             } else if (rc == NGX_AGAIN || rc == NGX_ERROR) {
                 pq->status = NGX_AUTOCERT_METRICS_PQ_ERROR;
