@@ -103,6 +103,8 @@
 /* Challenge types listed in an error: bytes per type, and escaped in total. */
 #define NGX_AUTOCERT_LOG_TYPE_MAX       32
 #define NGX_AUTOCERT_LOG_OFFERED_MAX    512
+/* Bytes of a problem document's "detail" in an error, before escaping. */
+#define NGX_AUTOCERT_LOG_DETAIL_MAX     200
 
 /* PQC-08b alternate polling. Each alternate has its own budget: a 202 waits
  * for its Retry-After (or the default), plus up to 10% jitter. A single wait
@@ -428,6 +430,8 @@ ngx_autocert_order_start(ngx_autocert_order_t *order)
     order->poll_tries = 0;
     order->order_poll_tries = 0;
     order->finalize_retried = 0;
+    order->csr_key_type = order->key_type;
+    order->key_step = 0;
     order->download_retried = 0;
     order->retry_after = 0;
     order->alt_n = 0;
@@ -2791,15 +2795,17 @@ ngx_autocert_order_finalize(ngx_autocert_order_t *order)
 
     /* conf key_type enum and crypto curve enum share identical ordering
      * (P256,P384,RSA2048,RSA3072,RSA4096) — map 1:1 by value. */
-    curve = (ngx_uint_t) order->key_type;
+    curve = order->csr_key_type;
 
     /* A ready->re-finalize cycle (finalize-400 recovery) re-enters here; free
-     * the prior key handle first so it does not leak in the long-lived worker.
+     * the prior key handle first so it does not leak in the long-lived worker,
+     * and wipe its PEM, which the new key's PEM replaces.
      */
     if (order->cert_key != NULL) {
         ngx_http_autocert_key_free(order->cert_key);
         order->cert_key = NULL;
     }
+    ngx_http_autocert_cleanse(&order->cert_key_pem);
 
 #if (NGX_THREADS)
     /*
@@ -2895,10 +2901,75 @@ ngx_autocert_order_finalize_csr(ngx_autocert_order_t *order)
 }
 
 
+/* Read the problem document of a failed finalize. `reason` becomes
+ * " (TYPE: DETAIL)" for the log, or stays empty: this is text from the CA, so
+ * both parts are cut short and escaped into `buf`. Returns 1 if the CA refused
+ * the key or the CSR made with it. */
+static ngx_uint_t
+ngx_autocert_order_key_refused(ngx_autocert_acme_request_t *req, u_char *buf,
+    ngx_str_t *reason)
+{
+    static const ngx_str_t      type_key = ngx_string("type");
+    static const ngx_str_t      detail_key = ngx_string("detail");
+    static const ngx_str_t      prefix =
+        ngx_string("urn:ietf:params:acme:error:");
+    ngx_autocert_json_value_t  *root;
+    ngx_str_t                   type, detail;
+    ngx_uint_t                  refused = 0;
+    u_char                     *p;
+
+    root = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                   req->body_out.len);
+    if (ngx_autocert_order_unique_string(root, &type_key, &type) != NGX_OK
+        || type.len == 0)
+    {
+        return 0;
+    }
+
+    if (type.len > prefix.len
+        && ngx_memcmp(type.data, prefix.data, prefix.len) == 0)
+    {
+        type.data += prefix.len;
+        type.len -= prefix.len;
+
+        refused = req->status == 400
+                  && ((type.len == sizeof("badCSR") - 1
+                       && ngx_memcmp(type.data, "badCSR", type.len) == 0)
+                      || (type.len == sizeof("badPublicKey") - 1
+                          && ngx_memcmp(type.data, "badPublicKey", type.len)
+                             == 0));
+    }
+
+    p = ngx_cpymem(buf, " (", 2);
+    p = (u_char *) ngx_escape_json(p, type.data,
+                                   ngx_min(type.len,
+                                           NGX_AUTOCERT_LOG_TYPE_MAX));
+    if (ngx_autocert_order_unique_string(root, &detail_key, &detail) == NGX_OK
+        && detail.len != 0)
+    {
+        p = ngx_cpymem(p, ": ", 2);
+        p = (u_char *) ngx_escape_json(p, detail.data,
+                                       ngx_min(detail.len,
+                                               NGX_AUTOCERT_LOG_DETAIL_MAX));
+    }
+    *p++ = ')';
+
+    reason->data = buf;
+    reason->len = p - buf;
+
+    return refused;
+}
+
+
 static void
 ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 {
     ngx_autocert_order_t  *order;
+    ngx_str_t              reason = ngx_null_string;
+    ngx_uint_t             refused, step;
+    u_char                 buf[sizeof(" (: )")
+                               + 6 * (NGX_AUTOCERT_LOG_TYPE_MAX
+                                      + NGX_AUTOCERT_LOG_DETAIL_MAX)];
 
     if (req == NULL) {
         return;
@@ -2911,17 +2982,38 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                    "autocert: finalize done rc:%i status:%ui", rc,
                    req->status);
 
+    refused = rc == NGX_OK && req->status >= 400 && !order->pqc
+              && ngx_autocert_order_key_refused(req, buf, &reason);
+
+    /* One step per order: the CSR key is P-256 from here on. The old key stays
+     * until the next finalize replaces it. */
+    step = refused && order->key_default
+           && order->csr_key_type == order->key_type;
+
     /* A 400/403 here is recoverable: the CA can report a valid authorization
      * before its order reaches "ready". Poll the same durable order and
-     * re-finalize its prepared CSR once, for both classical and PQ orders. */
-    if (rc == NGX_OK && (req->status == 400 || req->status == 403)
-        && !order->finalize_retried)
+     * re-finalize its prepared CSR once, for both classical and PQ orders.
+     * A refusal of the P-256 key as well is final. */
+    if (step
+        || (rc == NGX_OK && (req->status == 400 || req->status == 403)
+            && !order->finalize_retried
+            && !(refused && order->csr_key_type != order->key_type)))
     {
-        ngx_log_error(
-            NGX_LOG_WARN, order->log, 0,
-            "autocert: finalize got %ui for \"%V\"; polling order "
-            "until ready, then retrying",
-            req->status, &order->domain );
+        if (step) {
+            ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                          "autocert: the CA refused a p384 key for \"%V\"%V; "
+                          "trying p256 in the same order",
+                          &order->domain, &reason);
+            order->csr_key_type = NGX_HTTP_AUTOCERT_KEY_P256;
+            order->key_step = 1;
+
+        } else {
+            ngx_log_error(
+                NGX_LOG_WARN, order->log, 0,
+                "autocert: finalize got %ui for \"%V\"; polling order "
+                "until ready, then retrying",
+                req->status, &order->domain );
+        }
         ngx_destroy_pool(req->pool);
 
         ngx_memzero(&order->order_timer, sizeof(ngx_event_t));
@@ -2973,7 +3065,10 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         /* Finalize returns the order object (200). The order may already be
          * "valid" with a certificate URL, or still "processing" -> poll. */
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: finalize failed, status %ui", req->status);
+                      "autocert: finalize failed for \"%V\", status %ui%V%s",
+                      &order->domain, req->status, &reason,
+                      refused ? "; set autocert_key_type to a type this CA "
+                                "accepts" : "");
         ngx_destroy_pool(req->pool);
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
@@ -3151,8 +3246,12 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
     if (ready) {
         /* The order reached "ready" after an early finalize was rejected.
          * Re-finalize exactly once (the flag also gates finalize_done's
-         * recovery, so a second rejection is terminal -- no infinite loop). */
-        if (order->finalize_retried) {
+         * recovery, so a second rejection is terminal -- no infinite loop).
+         * The one P-256 step after a refused key does not use up that retry. */
+        if (order->key_step) {
+            order->key_step = 0;
+
+        } else if (order->finalize_retried) {
             ngx_log_error(
                 NGX_LOG_ERR, order->log, 0,
                 "autocert: order \"%V\" still 'ready' after a finalize "
@@ -3160,8 +3259,10 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
                 &order->domain );
             ngx_autocert_order_finish(order, NGX_ERROR);
             return;
+
+        } else {
+            order->finalize_retried = 1;
         }
-        order->finalize_retried = 1;
         ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                       "autocert: order \"%V\" now ready, re-finalizing",
                       &order->domain);
@@ -3215,7 +3316,10 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
         }
 
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: order did not become valid");
+                      "autocert: order did not become valid%s",
+                      order->key_step
+                      ? " after the CA refused its p384 key; set "
+                        "autocert_key_type p256" : "");
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
     }

@@ -2637,6 +2637,7 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     order->dns_propagation_delay = acf->dns_propagation_delay;
     order->dns_hook_timeout = acf->dns_hook_timeout;
     order->key_type = key_type; /* dual-cert: this variant's leaf key type */
+    order->key_default = !pqc && acf->key_type_default;
     order->store = acf->store;
     order->store_path = acf->path;
     order->pqc = pqc;

@@ -612,10 +612,45 @@ done:
 #endif
 
 
+/* Say once per load that an explicit autocert_key_type replaces the default,
+ * if any server has autocert on. Done here and not in the parser: the
+ * configured error log is open now. */
+static void
+ngx_http_autocert_log_key_override(ngx_cycle_t *cycle)
+{
+    /* in the order of ngx_http_autocert_key_type_e */
+    static const char *const  names[] = {
+        "p256", "p384", "rsa2048", "rsa3072", "rsa4096"
+    };
+    ngx_http_autocert_main_conf_t  *amcf;
+    ngx_uint_t                     *kt, i, n;
+
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+    if (amcf == NULL || amcf->enabled_servers == 0) {
+        return;
+    }
+
+    kt = amcf->key_types->elts;
+    n = amcf->key_types->nelts;         /* one, or one EC and one RSA */
+
+    for (i = 0; i < n; i++) {
+        if (kt[i] == NGX_HTTP_AUTOCERT_KEY_P384) {
+            return;
+        }
+    }
+
+    ngx_log_error(NGX_LOG_INFO, cycle->log, 0,
+                  "autocert_key_type \"%s%s%s\" is used instead of the "
+                  "default p384", names[kt[0]], n > 1 ? " " : "",
+                  n > 1 ? names[kt[1]] : "");
+}
+
+
 static ngx_int_t
 ngx_http_autocert_init_module(ngx_cycle_t *cycle)
 {
     ngx_autocert_cert_cb_cycle_publish(cycle);
+    ngx_http_autocert_log_key_override(cycle);
 
 #if !(NGX_WIN32)
     ngx_http_autocert_create_store(cycle);
@@ -1082,6 +1117,7 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
             return NGX_CONF_ERROR;
         }
         *kt = NGX_HTTP_AUTOCERT_KEY_P384;
+        amcf->key_type_default = 1;
     }
     amcf->key_type = *(ngx_uint_t *) amcf->key_types->elts;   /* element 0 */
     ngx_conf_init_uint_value(amcf->store, NGX_HTTP_AUTOCERT_STORE_SECURE);

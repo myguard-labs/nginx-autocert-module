@@ -65,6 +65,7 @@ PORT_BASES=(
     14090 15590
     14092 15592 18092
     14093 14094 18093
+    14095
 )
 
 set_port() {
@@ -146,6 +147,7 @@ SCRIPTS=(
   retry-after.sh:sudo
   mock-400-repoll.sh:sudo
   mock-finalize-ready.sh:sudo
+  key-type-fallback.sh
   mock-download-400-retry.sh:sudo
   mock-order-poll-retry.sh:sudo
   mock-dns-fake-peer.sh:sudo

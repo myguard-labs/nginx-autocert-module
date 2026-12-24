@@ -1,5 +1,9 @@
 Changes unreleased
 
+    *) Change: when the CA refuses the default P-384 key, the order is
+       finalized once more with a P-256 key; an explicit autocert_key_type
+       is never replaced.
+
     *) Change: an order for an IP address asks for the "shortlived" profile
        when autocert_profile is not set and the CA lists that profile, as
        Let's Encrypt requires; 'autocert_profile "";' turns this off.
