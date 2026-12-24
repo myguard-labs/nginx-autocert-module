@@ -1,4 +1,4 @@
-# sync-sha: 1d59e6a8d341436eaeebc1ea6f90b12651f702a03fa8d40da470098f6c3fe481
+# sync-sha: 6e4318f001a44e1b2bf99e8fed323ce40db4b6a580e677536cf7022fef4652b6
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -566,6 +566,31 @@ jobs:
             bash "$GITHUB_WORKSPACE/ci/tests/e2e/quic-seed.sh" || rc=$?
           # A fork runs on a hosted image whose openssl may lack QUIC.
           [ "$rc" -eq 0 ] || { [ "$rc" -eq 77 ] && [ "$FORK_PR" = true ]; }
+
+      # Linux has renameat2(), so the store path used on FreeBSD needs its own
+      # build. Host ports below 5001 stay clear of a concurrent e2e job.
+      - name: Renewal without renameat2 (FreeBSD store path)
+        env:
+          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y python3-cryptography
+          rm -rf norenameat2 && mkdir norenameat2
+          tar -xzf "$HOME/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz" \
+            -C norenameat2 --strip-components=1
+          cd norenameat2
+          AUTOCERT_TEST=1 AUTOCERT_TEST_NO_RENAMEAT2=1 ./configure \
+            --with-compat --with-threads --with-http_ssl_module \
+            --with-cc="ccache cc" --with-cc-opt="-Wall -Wextra -Werror" \
+            --add-dynamic-module="$GITHUB_WORKSPACE" > configure.log 2>&1 \
+            || { tail -40 configure.log; exit 1; }
+          make -j"$(nproc)" > make.log 2>&1 || { tail -40 make.log; exit 1; }
+          sudo env SERVER_BIN="$PWD/objs/nginx" NGX_BUILD_DIR="$PWD" \
+            AC_E2E_NO_RENAMEAT2=1 PREFIX=/tmp/ac-renewal-norenameat2 \
+            AC_PORT_5001=4443 AC_PORT_5002=4002 AC_PORT_14000=4000 \
+            AC_PORT_15000=4001 AC_PORT_15353=4053 \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/renewal.sh"
 
   unit-tests:
     name: Unit tests

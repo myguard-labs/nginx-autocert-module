@@ -354,6 +354,29 @@ ngx_int_t ngx_autocert_get_conf(ngx_cycle_t *cycle, ngx_autocert_conf_t *out);
 #ifndef RENAME_EXCHANGE
 #define RENAME_EXCHANGE (1 << 1)
 #endif
+#elif !(NGX_WIN32)
+/* No renameat2() here: these only let the callers compile. The wrapper below
+ * returns NGX_DECLINED without looking at them. */
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1 << 1)
+#endif
+#endif
+
+/*
+ * 1 on a POSIX system without renameat2(): the store then renames directories
+ * one at a time and repairs an interrupted update, see
+ * ngx_autocert_order_swap_by_rename(). Decided when compiling: Linux on a
+ * filesystem without RENAME_EXCHANGE still defers. The test macro selects it
+ * on Linux.
+ */
+#if !(NGX_WIN32)                                                              \
+    && (!defined(__linux__) || (NGX_AUTOCERT_TEST_NO_RENAMEAT2))
+#define NGX_AUTOCERT_NO_RENAMEAT2  1
+#else
+#define NGX_AUTOCERT_NO_RENAMEAT2  0
 #endif
 
 
@@ -375,10 +398,26 @@ ngx_int_t ngx_autocert_get_conf(ngx_cycle_t *cycle, ngx_autocert_conf_t *out);
 
 #if !(NGX_WIN32)
 
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+/* FreeBSD reports a symlink refused by O_NOFOLLOW as EMLINK. The callers test
+ * for what Linux reports. */
+static ngx_inline int
+ngx_autocert_open_result(int fd, int flags)
+{
+    if (fd == -1 && errno == EMLINK && (flags & O_NOFOLLOW)) {
+        errno = (flags & O_DIRECTORY) ? ENOTDIR : ELOOP;
+    }
+    return fd;
+}
+#else
+#define ngx_autocert_open_result(fd, flags)  fd
+#endif
+
+
 static ngx_inline int
 ngx_autocert_openat(int dfd, const char *name, int flags)
 {
-    return openat(dfd, name, flags);
+    return ngx_autocert_open_result(openat(dfd, name, flags), flags);
 }
 
 
@@ -392,7 +431,7 @@ static ngx_inline int
 ngx_autocert_openat_mode(int dfd, const char *name, int flags,
     ngx_autocert_mode_t mode)
 {
-    return openat(dfd, name, flags, mode);
+    return ngx_autocert_open_result(openat(dfd, name, flags, mode), flags);
 }
 
 
@@ -448,7 +487,8 @@ static ngx_inline ngx_int_t
 ngx_autocert_renameat2(int oldfd, const char *oldp, int newfd,
     const char *newp, unsigned int flags)
 {
-#if defined(__linux__) && defined(SYS_renameat2)
+#if defined(__linux__) && defined(SYS_renameat2)                              \
+    && !(NGX_AUTOCERT_NO_RENAMEAT2)
     if (syscall(SYS_renameat2, oldfd, oldp, newfd, newp, flags) == 0) {
         return NGX_OK;
     }
@@ -463,6 +503,33 @@ ngx_autocert_renameat2(int oldfd, const char *oldp, int newfd,
     return NGX_DECLINED;
 #endif
 }
+
+
+/*
+ * Rename without replacing an existing entry. NGX_ERROR with NGX_EEXIST when
+ * the new name is taken.
+ *
+ * Without renameat2() the check and the rename are two steps. The store lock
+ * keeps other drivers out between them. For a directory not even an outsider
+ * can lose data: rename(2) replaces at most an empty directory.
+ */
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+static ngx_inline ngx_int_t
+ngx_autocert_rename_noreplace(int oldfd, const char *oldp, int newfd,
+    const char *newp)
+{
+    ngx_autocert_stat_t  st;
+
+    if (ngx_autocert_fstatat(newfd, newp, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        ngx_set_errno(NGX_EEXIST);
+        return NGX_ERROR;
+    }
+    if (ngx_errno != NGX_ENOENT) {
+        return NGX_ERROR;
+    }
+    return renameat(oldfd, oldp, newfd, newp) == 0 ? NGX_OK : NGX_ERROR;
+}
+#endif
 
 /*
  * Store-scan directory enumeration (W12). Every call site takes the fd from
@@ -542,6 +609,12 @@ ngx_autocert_closedir(ngx_autocert_dir_t *dh)
 }
 
 #endif /* !(NGX_WIN32) */
+
+#if !(NGX_AUTOCERT_NO_RENAMEAT2)
+/* Linux and Windows; the other form is above. */
+#define ngx_autocert_rename_noreplace(oldfd, oldp, newfd, newp)              \
+    ngx_autocert_renameat2(oldfd, oldp, newfd, newp, RENAME_NOREPLACE)
+#endif
 
 
 /*
@@ -1636,6 +1709,7 @@ static ngx_inline ngx_int_t
 ngx_autocert_check_owner_mode(int fd, ngx_log_t *log, const char *what,
     ngx_uint_t secret)
 {
+    ngx_int_t            rc;
     ngx_autocert_stat_t  st;
     ngx_autocert_mode_t  bad;
 
@@ -1655,14 +1729,15 @@ ngx_autocert_check_owner_mode(int fd, ngx_log_t *log, const char *what,
         return NGX_ERROR;
     }
 
-    if (ngx_autocert_owner_check(fd, &st, log) != NGX_OK) {
+    rc = ngx_autocert_owner_check(fd, &st, log);
+    if (rc == NGX_DECLINED) {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "autocert: %s is not owned by the worker euid "
                       "(refusing to adopt it)", what);
-        return NGX_ERROR;
     }
 
-    return NGX_OK;
+    /* NGX_ERROR: the owner could not be read, logged by the check. */
+    return rc == NGX_OK ? NGX_OK : NGX_ERROR;
 }
 
 

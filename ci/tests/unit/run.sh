@@ -362,6 +362,11 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_account_key.sh"
 
+# The same for the driver's part without renameat2(): an interrupted store
+# update at start, and the move of the legacy account key.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_driver_recover.sh"
+
 # Compare the publisher's diagnostic with the add-hook owner without spawning it.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_dns_notice.sh"
@@ -399,9 +404,18 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 # who owns the inode or what it is writable by -- this guard closes that gap.
 # Exercises real owner-only / group-writable / world-readable dirs and files
 # in a temp tree.
+# The test compiles the guard a second time, sliced, over an injected owner.
+(
+	# shellcheck source=ci/tests/unit/lib/slice.sh
+	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
+	src="$WORKSPACE/src/ngx_autocert_shared.h"
+	start=$(slice_find_start "$src" ngx_autocert_check_owner_mode)
+	echo "static ngx_int_t"
+	slice_function "$src" "$((start + 1))" ngx_autocert_check_owner_mode
+) >owner_mode.inc
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC \
-	"$WORKSPACE/ci/tests/unit/test_owner_mode.c" \
+	-I. "$WORKSPACE/ci/tests/unit/test_owner_mode.c" \
 	"$NGX/objs/src/core/ngx_string.o" -o test_owner_mode $SANITIZE_LIBS
 ./test_owner_mode
 

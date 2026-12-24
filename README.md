@@ -889,7 +889,7 @@ directory keeps its unhashed name. An IPv6
 address is stored under
 `_ip6_<normalized-hex>` (IPv4 verbatim). Certificates are committed
 atomically via `renameat2` on Linux ≥ 3.15: the whole per-domain directory is
-swapped in one syscall, so a half-written pair is never served. On a POSIX
+swapped in one syscall, so a half-written pair is never served. On a Linux
 filesystem lacking `RENAME_EXCHANGE` / `RENAME_NOREPLACE` the commit is
 deferred (the existing cert is kept and renewal retries) rather than risking a
 mismatched pair.
@@ -912,6 +912,15 @@ the matching key is already in place when it does). A reader that catches the
 brief window between the two renames sees a key/cert mismatch, which is
 rejected and retried rather than served; a crash in that window self-heals,
 because a corrupt stored cert is treated as due for reissue.
+
+FreeBSD has no `renameat2()`. The module is tested on FreeBSD 14.5 and 15.2
+(amd64); other BSDs are untested. The guarantee is weaker than on Linux: a renewal
+renames the live directory aside and then renames the new one into place, so for
+a short time there is no directory under the live name. A crash in that window
+is repaired at the next start. A worker that has not loaded the name yet serves
+the bootstrap certificate for about a second. The module takes a lock on the
+store for these steps; you and other tools do not, so do not change the store
+while nginx runs.
 
 Other files, subdirectories and symlinks in a `<domain>/` directory survive a
 renewal: right after the swap they are moved from the old directory back into the

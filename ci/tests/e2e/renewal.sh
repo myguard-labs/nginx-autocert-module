@@ -27,6 +27,9 @@
 # Inputs (env):
 #   SERVER_BIN   - path to the built nginx/angie binary (required)
 #   NGX_BUILD_DIR- build dir holding objs/*.so (defaults to dir of SERVER_BIN)
+#   AC_E2E_NO_RENAMEAT2=1 - fail unless the module was built without
+#                  renameat2() (AUTOCERT_TEST_NO_RENAMEAT2=1); such a build
+#                  also runs the interrupted-update case, others skip it
 
 set -euo pipefail
 
@@ -43,6 +46,14 @@ NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
+
+# Only a build without renameat2() has the message for putting a pair back.
+NO_RENAMEAT2=0
+if grep -qa 'after an interrupted update' "$HTTP_SO"; then NO_RENAMEAT2=1; fi
+if [ "${AC_E2E_NO_RENAMEAT2:-}" = 1 ] && [ "$NO_RENAMEAT2" != 1 ]; then
+    echo "::error::AC_E2E_NO_RENAMEAT2=1 but $HTTP_SO was built with renameat2()"
+    exit 1
+fi
 
 PREFIX="${PREFIX:-/tmp/ac-renewal}"
 ac_prefix_require "$PREFIX"
@@ -372,27 +383,32 @@ echo "✓ lifetime shorter than renew_before: not reissued across a sweep"
 # Restart under the small renew_before so the reads below and the M9 control
 # run against an instance with a known sweep period.
 echo "== restart with small renew_before (quiesce store before verification) =="
-"$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s stop
-# `-s stop` signals the master and returns; it does not wait. A fixed sleep is
-# both too long on an idle runner and too short on a loaded one, and what it
-# hides is the old master still holding the store (or its listening socket)
-# when the new instance starts below -- which would let the 2h instance's
-# scheduler reissue into the store the consistency checks are about to read,
-# i.e. exactly the race this test exists to close. Poll for real exit instead.
-NGINX_PID_FILE="$PREFIX/logs/nginx.pid"
-for _ in $(seq 1 100); do
-    [ -e "$NGINX_PID_FILE" ] || break
-    old_pid=$(cat "$NGINX_PID_FILE" 2>/dev/null || true)
-    [ -n "$old_pid" ] || break
-    if pid_gone "$old_pid"; then break; fi
-    sleep 0.1
-done
-if [ -e "$NGINX_PID_FILE" ] \
-   && old_pid=$(cat "$NGINX_PID_FILE" 2>/dev/null) \
-   && [ -n "$old_pid" ] && ! pid_gone "$old_pid"; then
-    echo "::error::nginx master $old_pid not seen to exit within 10s of -s stop"
-    exit 1
-fi
+# Stop the server and wait until the master is gone.
+stop_server() {
+    "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s stop
+    # `-s stop` signals the master and returns; it does not wait. A fixed sleep is
+    # both too long on an idle runner and too short on a loaded one, and what it
+    # hides is the old master still holding the store (or its listening socket)
+    # when the new instance starts below -- which would let the 2h instance's
+    # scheduler reissue into the store the checks that follow are about to read,
+    # i.e. exactly the race this test exists to close. Poll for real exit instead.
+    local _ old_pid NGINX_PID_FILE
+    NGINX_PID_FILE="$PREFIX/logs/nginx.pid"
+    for _ in $(seq 1 100); do
+        [ -e "$NGINX_PID_FILE" ] || break
+        old_pid=$(cat "$NGINX_PID_FILE" 2>/dev/null || true)
+        [ -n "$old_pid" ] || break
+        if pid_gone "$old_pid"; then break; fi
+        sleep 0.1
+    done
+    if [ -e "$NGINX_PID_FILE" ] \
+       && old_pid=$(cat "$NGINX_PID_FILE" 2>/dev/null) \
+       && [ -n "$old_pid" ] && ! pid_gone "$old_pid"; then
+        echo "::error::nginx master $old_pid not seen to exit within 10s of -s stop"
+        exit 1
+    fi
+}
+stop_server
 switch_renew_before 2h 60s "quiesce"
 "$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
 "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
@@ -412,7 +428,60 @@ for d in "$DOMAIN_A" "$DOMAIN_B"; do
     # The atomic-swap commit (renameat2 RENAME_EXCHANGE) must leave no staging dir.
     [ ! -e "$PREFIX/store/$d.tmp" ] || { echo "::error::staging $d.tmp left after renewal swap"; ls -la "$PREFIX/store/$d.tmp"; exit 1; }
 done
+# Without renameat2() the live dir is moved to ".~0~" during an update. No
+# build may leave one behind.
+LEFT=$(find "$PREFIX/store" -name '*.~0~')
+[ -z "$LEFT" ] || { echo "::error::left after the renewal swap: $LEFT"; exit 1; }
 echo "✓ renewed key/chain pairs are consistent, no staging leftover (atomic swap)"
+
+# --- Interrupted update (builds without renameat2()) ------------------------
+# A crash between the two renames leaves only "<name>.~0~". A start must put it
+# back and serve the same certificate without ordering a new one.
+if [ "$NO_RENAMEAT2" = 1 ]; then
+    echo "== live dir moved to .~0~, start =="
+    TLS_PORT="${AC_PORT_5001:-5001}"
+    LIVE_A="$PREFIX/store/$DOMAIN_A"
+    order_lines() {
+        grep -c 'starting ACME order for' "$PREFIX/logs/error.log" || [[ $? == 1 ]]
+    }
+    served_serial() {
+        timeout 5 openssl s_client -connect "127.0.0.1:${TLS_PORT}" \
+            -servername "$DOMAIN_A" </dev/null 2>/dev/null \
+            | openssl x509 -noout -serial 2>/dev/null || true
+    }
+    SERIAL_CRASH=$(openssl x509 -in "$CHAIN_A" -noout -serial)
+    stop_server
+    mv "$LIVE_A" "$LIVE_A.~0~"
+    cp "$PREFIX/conf/nginx.conf" "$PREFIX/conf/nginx.conf.plain"
+    # Nothing uses the CA's tls-alpn port here: http-01 only.
+    sed -i "s/server_name ${DOMAIN_A};/server_name ${DOMAIN_A}; listen 127.0.0.1:${TLS_PORT} ssl;/" \
+        "$PREFIX/conf/nginx.conf"
+    grep -q "listen 127.0.0.1:${TLS_PORT} ssl;" "$PREFIX/conf/nginx.conf" \
+        || { echo "::error::could not add a TLS listener to nginx.conf"; exit 1; }
+    ORDERS_BEFORE=$(order_lines)
+    [ "$ORDERS_BEFORE" -gt 0 ] \
+        || { echo "::error::no order line in the log; the order check proves nothing"; exit 1; }
+    "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
+    SERVED=""
+    for _ in $(seq 1 60); do
+        SERVED=$(served_serial)
+        [ "$SERVED" = "$SERIAL_CRASH" ] && break
+        [ "$(order_lines)" = "$ORDERS_BEFORE" ] || break
+        sleep 0.5
+    done
+    [ "$(order_lines)" = "$ORDERS_BEFORE" ] \
+        || { echo "::error::a new order was started instead of putting ${DOMAIN_A}.~0~ back"; grep autocert "$PREFIX/logs/error.log" | tail -30; exit 1; }
+    [ "$SERVED" = "$SERIAL_CRASH" ] \
+        || { echo "::error::served '${SERVED}', want ${SERIAL_CRASH}"; grep autocert "$PREFIX/logs/error.log" | tail -30; exit 1; }
+    [ ! -e "$LIVE_A.~0~" ] && [ "$(openssl x509 -in "$CHAIN_A" -noout -serial)" = "$SERIAL_CRASH" ] \
+        || { echo "::error::${DOMAIN_A} was not put back in the store"; ls -la "$PREFIX/store"; exit 1; }
+    stop_server
+    mv "$PREFIX/conf/nginx.conf.plain" "$PREFIX/conf/nginx.conf"
+    "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
+    echo "✓ interrupted update repaired at start: same certificate served, no new order"
+else
+    echo "SKIP interrupted-update case: module built with renameat2() (needs AUTOCERT_TEST_NO_RENAMEAT2=1)"
+fi
 
 # --- Negative cases (M9): staleness detection -------------------------------
 # The instance is already running under the small renew_before from the quiesce
