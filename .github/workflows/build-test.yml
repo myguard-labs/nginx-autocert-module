@@ -1,4 +1,4 @@
-# sync-sha: 6e4318f001a44e1b2bf99e8fed323ce40db4b6a580e677536cf7022fef4652b6
+# sync-sha: 86b1b9f50c240510f180c80b9a4948d80c46dd6bc541606deeb26e86238b050f
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -566,6 +566,20 @@ jobs:
             bash "$GITHUB_WORKSPACE/ci/tests/e2e/quic-seed.sh" || rc=$?
           # A fork runs on a hosted image whose openssl may lack QUIC.
           [ "$rc" -eq 0 ] || { [ "$rc" -eq 77 ] && [ "$FORK_PR" = true ]; }
+          # HTTP/3 authority parity, then its negative control.
+          SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" AC_TEST_PORT=18398 \
+            PREFIX=/tmp/ac-http01-authority-h3 \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/http01-authority.sh" 2>&1 \
+            | tee authority.log
+          SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" AC_TEST_PORT=18399 \
+            PREFIX=/tmp/ac-http01-authority-h3-control \
+            AC_AUTHORITY_AUTOCERT_ON=1 \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/http01-authority.sh" 2>&1 \
+            | tee authority-control.log
+          if grep -q -- '-- (f) SKIPPED' authority.log authority-control.log; then
+            [ "$FORK_PR" = true ] ||
+              { echo "::error::http01-authority.sh skipped the HTTP/3 case"; exit 1; }
+          fi
 
       # Linux has renameat2(), so the store path used on FreeBSD needs its own
       # build. Host ports below 5001 stay clear of a concurrent e2e job.
