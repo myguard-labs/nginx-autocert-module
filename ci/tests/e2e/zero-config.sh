@@ -310,14 +310,10 @@ challenge "unset, autocert not enabled" http-01 none \
 # The magnolia preset offers no tls-alpn-01. The CA line is the final value of
 # each server, set at http or server level. Config tests only, no CA traffic.
 mag="server { listen 443 ssl; $on autocert_ca magnolia; }"
-mags="server { listen 443 ssl; $on autocert_staging magnolia; }"
 le="server { listen 443 ssl; $on autocert_ca letsencrypt; }"
 NO_CA=1 challenge "magnolia at http, 443 only" http-01 magnolia+no80 \
 	"autocert_ca magnolia; $on443"
-NO_CA=1 challenge "staging magnolia at http, 443 only" http-01 magnolia+no80 \
-	"autocert_staging magnolia; $on443"
 challenge "magnolia at server, 443 only" http-01 magnolia+no80 "$mag"
-challenge "staging magnolia at server, 443 only" http-01 magnolia+no80 "$mags"
 challenge "one server of two on magnolia" http-01 magnolia+no80 \
 	"$mag server { listen 443 ssl; server_name c.example.com; autocert on; }"
 challenge "magnolia, port 80 and 443" http-01 magnolia \

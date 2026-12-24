@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Static guard for the e2e scripts, run by run-all.sh before the suite:
 #   * every generated http{} config that uses autocert names its CA, so none
-#     falls back to Let's Encrypt production ("autocert_staging off" selects it,
-#     so it names nothing). A config only ever passed to `nginx -t` may instead
+#     falls back to Let's Encrypt production. A config only ever passed to `nginx -t` may instead
 #     say "# ca-guard: -t only" on its `http {` line.
 #   * every container and network a script creates carries the owner label
 #     e2e-reap.sh relies on.
@@ -21,7 +20,7 @@ check_dir() {
             # CA counts in directive position only, not among the arguments.
             function done_unit() {
                 if (start && !named && block ~ /autocert/ \
-                    && block !~ /[;{}][[:space:]]*autocert_(ca[[:space:]]|staging[[:space:]]+(on|letsencrypt|magnolia)[[:space:]]*;)/) {
+                    && block !~ /[;{}][[:space:]]*autocert_ca[[:space:]]/) {
                     printf "%s:%d: autocert config without autocert_ca\n", file, start
                     bad = 1
                 }
@@ -119,9 +118,7 @@ reject() {   # reject <name> <file content>
         exit 1
     fi
 }
-reject staging-off $'http {\n    autocert on;\n    autocert_staging off;\n}\nEOF'
-reject staging-off-quoted $'http {\n    autocert on;\n    autocert_staging "off";\n}\nEOF'
-reject staging-off-split $'http {\n    autocert on;\n    autocert_staging off\n    ;\n}\nEOF'
+reject staging $'http {\n    autocert on;\n    autocert_staging on;\n}\nEOF'
 reject brace-next-line $'http\n{\n    autocert on;\n}\nEOF'
 reject brace-after-comment $'http # main\n\n    # block\n{\n    autocert on;\n}\nEOF'
 reject http-argument $'http {\n    log_format x\nhttp\n;\n    autocert on;\n}\nEOF'
@@ -145,10 +142,8 @@ reject quoted-command "docker run -d $label x; sh -c 'docker run -d x'"
 # and accept configs that name a CA, and labelled docker commands.
 mkdir "$tmp/ok"
 printf 'http { autocert on; autocert_ca https://127.0.0.1:1/dir; }\nEOF\n' > "$tmp/ok/good.sh"
-printf 'http {\n    autocert on;\n    autocert_staging on;\n}\nEOF\n' > "$tmp/ok/staging.sh"
-printf 'http {\n    autocert on;\n    autocert_staging magnolia;\n}\nEOF\n' > "$tmp/ok/preset.sh"
-printf 'http {\n    autocert on;\n    autocert_staging "on";\n}\nEOF\n' > "$tmp/ok/quoted.sh"
-printf 'http {\n    autocert on;\n    autocert_staging\n        on\n    ;\n}\nEOF\n' > "$tmp/ok/lines.sh"
+printf 'http {\n    autocert on;\n    autocert_ca magnolia;\n}\nEOF\n' > "$tmp/ok/preset.sh"
+printf 'http {\n    autocert on;\n    autocert_ca "magnolia";\n}\nEOF\n' > "$tmp/ok/quoted.sh"
 printf 'http {\n    autocert on;\n    autocert_ca\n        https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/ca-lines.sh"
 printf 'http\n{\n    autocert on;\n    autocert_ca https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/brace.sh"
 printf 'http {# main\n    autocert on;# x\n    log_format x "a #b";\n    autocert_ca https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/comment.sh"

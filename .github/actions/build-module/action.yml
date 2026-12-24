@@ -1,4 +1,4 @@
-# sync-sha: a4a1a101046b96abc8d3d2d71f2232e4f9549efc7059b120bac6dab64dd54b39
+# sync-sha: 1f557a635d24bcba46b6f46026edf4a804b47a2c202e56bea6c04489aa133f3e
 name: Build module + load/serve tests
 description: >
   Fetch one flavor (nginx | angie), configure + build the autocert dynamic
@@ -144,7 +144,7 @@ runs:
             autocert_ca https://acme-staging-v02.api.letsencrypt.org/directory;
             autocert_renew_before 10d;
             autocert_key_type secp256r1;
-            autocert_store_layout secure;
+            autocert_store_layout default;
             autocert_store_path $PREFIX/store;   # writable by the unprivileged runner; the worker-0 driver creates + locks it
             autocert_challenge tls-alpn-01;
             server {

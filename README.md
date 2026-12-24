@@ -195,13 +195,14 @@ http {
                                                  #   "mailto:mailto:..." -> the CA rejects the account
                                                  #   with a 400 invalidContact.
     autocert_ca         https://acme-v02.api.letsencrypt.org/directory;
-                                                 # http,server | default: LE production (a URL, or letsencrypt, google, magnolia)
-    autocert_staging    off;                     # http,server | default: off (on = staging of the CA named above, else LE; or letsencrypt, google, magnolia)
+                                                 # http,server | default: LE production (a URL, or letsencrypt, letsencrypt-staging, google, google-staging, magnolia)
     autocert_store_path       /var/lib/autocert;       # http only   | default: autocert     (relative → resolved against the directory of nginx.conf)
     autocert_store_layout      default;                 # http only   | default: default       (default | certbot)
     autocert_key_type   p384;                     # http only   | default: p384          (p384 | p256 | rsa2048 | rsa3072(=rsa) | rsa4096; list up to one EC + one RSA for a dual cert)
     autocert_challenge  tls-alpn-01;              # http only   | default: tls-alpn-01, or http-01 if a name has no 443 ssl or on magnolia  (tls-alpn-01 | http-01 | dns-01)
     autocert_renew_before 7d;                     # http only   | default: 7d           (renew this long before notAfter)
+
+    autocert_pqc        auto;                     # http,server | default: auto          (auto | hybrid | off; hybrid prefers X25519MLKEM768)
 
     # ---- resolver used to REACH the CA (not for dns-01 validation) ----
     autocert_resolver         127.0.0.1 [::1];    # http only   | default: core `resolver`, else resolv.conf
@@ -294,25 +295,24 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert on\|off` | http, server | `off` | Master switch. Set in `http{}` or `server{}`, it lets a `listen ... ssl` vhost without `ssl_certificate` load. |
 | `autocert_contact <email>` | http, server | (none) | ACME account contact email — a **bare** address, no `mailto:` prefix (the module adds one). One `@`, non-empty both sides. Picked per CA group — the first non-empty contact from a vhost in that group. Sent only when the account is created: a later change does not update an existing account (RFC 8555 s7.3.1). Update it at the CA with another ACME client that uses the same `account.key`, or start a new account: stop nginx, move that CA's `account.key` out of its directory and start again. A CA that requires EAB may want new EAB credentials for that. None of this applies while `account.key.next` exists: then follow the pending-rollover steps under `autocert_pqc_account_rollover` below instead. (Was the optional 2nd arg of `autocert on`.) |
 | `autocert_wildcard *.rest [*.rest …]` | http, server | (none) | Declare wildcard SAN(s) for this scope **without** putting `*.` in `server_name` (which would also make the vhost a subdomain catch-all). In `http{}` it applies to every enabled vhost; a `server{}` occurrence adds to that vhost. **dns-01 only.** A concrete `server_name` the wildcard covers (one leading label, e.g. `a.example.com` under `*.example.com`) is served from the wildcard cert, not issued separately. Repeatable; sole-leading-label form only. |
-| `autocert_ca <url\|name>` | http, server | `letsencrypt` | ACME directory URL, or one of the [CA names](#ca-names) `letsencrypt`, `google`, `magnolia`. Each distinct directory is its own CA group. A URL keeps the single-origin pin and cannot be combined with `autocert_staging` other than `off`. |
-| `autocert_staging off\|on\|letsencrypt\|google\|magnolia` | http, server | `off` | Use a test directory. `on` means the CA named in `autocert_ca`, or Let's Encrypt without one. A name selects that CA's staging directory and must match a name in `autocert_ca`. |
+| `autocert_ca <url\|name>` | http, server | `letsencrypt` | ACME directory URL, or one of the [CA names](#ca-names) `letsencrypt`, `letsencrypt-staging`, `google`, `google-staging`, `magnolia`. Each distinct directory is its own CA group. A URL keeps the single-origin pin. |
+| `autocert_staging on\|off` | http, server | (unset) | Deprecated, logs a warning. `on` is `autocert_ca letsencrypt-staging;`. `off` without `autocert_ca` in the same block is `autocert_ca letsencrypt;`. |
 | `autocert_ca_trusted_certificate <file>` | http, server | (none) | PEM trust bundle verifying a private CA's TLS endpoint. CA-bound: a server that overrides the CA does **not** inherit it. Made absolute against the nginx prefix. |
 | `autocert_ca_issuance_certificate <file>` | http, server | (none) | PEM trust anchor the **issued certificate chain** must verify against, checked before a new cert can replace the live one. Defence in depth against a buggy or compromised CA. Unset = no chain verification (the default; the check is opt-in). **Not** the same as `autocert_ca_trusted_certificate` — that anchors the CA's TLS *endpoint*, and a CA may serve its API under one root while signing certificates under another, in which case pointing this at the transport bundle rejects every issuance. Point it at the CA's issuing certificate or its root; an intermediate is accepted as the terminating anchor. CA-bound; made absolute against the nginx prefix. |
 | `autocert_eab_kid <key-id>` | http, server | (none) | EAB key identifier ([RFC 8555 §7.3.4](https://datatracker.ietf.org/doc/html/rfc8555#section-7.3.4)) for CAs requiring External Account Binding. Both-or-neither with `autocert_eab_hmac_key`. CA-bound. |
 | `autocert_eab_hmac_key <b64url>` | http, server | (none) | EAB HMAC key (base64url). Paired with `autocert_eab_kid`. CA-bound. |
 | `autocert_store_path <path>` | http | `autocert` (→ `autocert` beside `nginx.conf`) | Root of the cert / account-key store. Relative paths resolve against the directory of `nginx.conf`, not the CWD. The default directory is [created at start](#default-store-directory). |
-| `autocert_store_layout default\|certbot` | http | `default` | On-disk layout: the module's own hardened layout, or a certbot-compatible `live/` layout. (`secure` accepted as an alias for `default`.) |
+| `autocert_store_layout default\|certbot` | http | `default` | On-disk layout: the module's own hardened layout, or a certbot-compatible `live/` layout. (The old name `secure` still means `default`, with a warning.) |
 | `autocert_key_type <type> [type …]` | http | `p384` | Key type(s) for issued leaf certs. Accepts `p384`, `p256`, `rsa2048`, `rsa3072` (alias `rsa`), `rsa4096` — case-insensitive, with the OpenSSL/long aliases (`secp384r1`, `prime256v1`/`secp256r1`, `ecdsa-p384`/`ecdsa-p256`, `rsa-2048`, …) also accepted. List up to **one EC + one RSA** type (max 2 effective; ≥3 args or two of the same family is rejected) to issue and serve a **dual** EC+RSA pair per vhost — OpenSSL then picks the cert each client's handshake supports. The ACME account key stays ECDSA P-384 regardless. **RSA keygen runs on nginx's shared `default` thread pool** so the multi-hundred-millisecond prime search does not stall the worker's event loop; configuring an RSA type provisions that pool at nginx's built-in 32 threads / 65536-entry queue **in every worker**. Declare it explicitly to size it down (`thread_pool default threads=2 max_queue=64;`) — but note the pool is shared with `aio threads` and the file cache, so shrinking it reduces their capacity too. Without threads, without that pool, or if the pool refuses the task, the key is generated inline exactly as before: one stall, never a failed renewal. EC types provision no threads at all. |
 | `autocert_challenge http-01\|tls-alpn-01\|dns-01` | http | `tls-alpn-01`, or `http-01` when a name has no `443 ssl` listener or a server uses `magnolia` (see [TLS-ALPN-01 by default](#challenge-tls-alpn-01-by-default)) | ACME challenge type. `dns-01` is required for wildcards and requires both DNS hooks. |
 | `autocert_renew_before <time>` | http | `7d` | Renew this long before a cert's `notAfter`, or one third of the certificate's own lifetime before it if that is less. Must be `> 0` and `≤ 89d`, or config load fails: public certificates live at most about 90 days, so a larger value is a mistake. |
-| `autocert_runtime_ttl <time>` | http | `7d` | Idle TTL for **runtime-requested** names (the bounded shared registry a consumer module fills — see [Runtime cert requests](#runtime-cert-api-for-other-modules)). A node idle longer than this is evicted, freeing its cap slot and closing its SNI serve gate; its on-disk cert is kept (a re-learned host reuses it). "Idle" means no consumer `ensure()` and no certificate issued, renewed or reused — a failed order does not count, so a de-labelled host ages out even while its orders keep failing. `0` disables eviction (learned hosts persist until restart; the 64-name cap can then wedge). Config names are never swept. |
-| `autocert_handshake_load_limit <n>` | http | `64` | Per-worker **budget of synchronous certificate loads on the TLS handshake path per second**, across all names; a budget, not a hard cap (see below). Serving a cached certificate costs nothing and is not charged; only a name whose cache entry has not been refreshed this second is, and such a refresh is charged **one unit per config-enabled key type** — a dual-key (EC + RSA) deployment therefore spends 2 units per name, so `64` admits at most 32 name refreshes a second, not 64: 24 in a second of first attempts, which cannot use the 16-unit reserve, and up to 32 in a second of retries (see below). Beyond the budget the load is **deferred**: the handshake installs the certificate already cached for that exact name (or, if it has none, lets nginx serve the server's configured/bootstrap certificate, as it does before issuance) and retries on the next handshake in the next second. Another name's certificate is never served and the handshake is never failed. This exists because the per-name once-per-second reload throttle cannot bound a flood of **distinct** SNIs — each is a fresh cache entry and so a fresh open + read + PEM parse on the event loop, with the client choosing how many. Each worker enforces its own independent budget. It is not a hard cap: a refresh batch that does not fit the general share is still admitted once a second, using that whole second's budget (the below-threshold rule under **Fairness**), even when the batch is larger than the limit. On a PQ-enabled server that batch can include one owed PQ snapshot read, so at limit 1 with one key type a classical load and a PQ read run in the same second; the limit does not bound that extra read. A worker therefore performs at most the larger of the limit and the enabled key types + 1 loads a second (the larger of the limit and the enabled key types when no PQ read is owed), and the instance-wide estimate is `worker_processes` × that. `0` disables the cap (unbounded, pre-1.x behaviour). A worker with more configured names than the budget allows serves the bootstrap certificate for not-yet-warmed names after start or reload, until each name's first load is admitted. Under sustained traffic above the budget, with every name handshaking each second in the same order, the names warmed first spend the general share again every second, so a name that arrives late can stay deferred, serving the bootstrap certificate, for as long as that traffic lasts. This is a real behavior change from the old unbounded default; size the limit by the rule under **Fairness** to stay out of that regime. For a classical-only deployment (`autocert_pqc off`) a refresh batch is indivisible and a first attempt cannot use the reserve, so `floor((limit - reserve) / enabled key types)` is the first-attempt throughput: how many not-yet-deferred names one second can warm. It is not a bound on the whole warm-up time. From the next second the names it deferred are retries, which take the general share first and then the reserve, one whole batch at a time, so a second of retries can warm up to `floor((limit - reserve) / enabled key types) + floor(reserve / enabled key types)` names. Limit 8 with 2 key types (general share 6, reserve 2) warms seven names in 2 seconds when the 3 names warmed first do not handshake again in the second: 3 in the first, then 3 deferred names in the general share and a fourth in the reserve. If those 3 handshake every second, they spend the general share each time, and the deferred names share the single reserve batch. Limit 3 with 2 key types (general share 2, reserve 1, which fits no batch) warms one name a second, so 3 names take 3 seconds when the names warmed first do not handshake again in the next seconds. If a warmed name handshakes first every second, it spends the general share each time and the deferred names stay deferred for as long as that traffic lasts. When the general share fits no whole batch (limit 2 with 2 key types, or any limit below the enabled key-type count) the first-attempt throughput is zero, yet nothing stalls: one name is still admitted each second, using that whole second's budget (the below-threshold rule under **Fairness**). On a PQ-enabled server these figures are only upper bounds: concurrent PQ snapshot reads and PQ-only seconds (below) take units from the same budget, and the unit paid for a refresh is not refunded when no read follows. **Fairness:** a quarter of each second's budget (at least one unit, whenever the limit is 2 or more) is reserved for names a previous second's budget already deferred. In the second a flood starts, its names have never been loaded and so are all first attempts: they can only spend the other three quarters and cannot touch the reserve at all. From the next second onward the flood's own names have themselves been deferred and do compete for the reserve — but only a name this server is configured to serve (directly, by wildcard, or already issued at runtime) ever gets a cache entry, so the set of deferred names is bounded by **your** configured name set and cannot be inflated by however many distinct SNIs a client invents. A deferred name is therefore retried within a small number of seconds, rather than being pushed back for as long as the flood lasts at any size. The guarantee weakens once the deferred set exceeds what one second's budget can refresh: past that point a name that consistently arrives last in each second can still be pushed back, so, on a classical-only deployment, **size the limit above your configured name count times the number of enabled key types** if you want the strong property. On a PQ-enabled server that rule is not enough: PQ snapshot reads and the non-refundable unit paid for PQ work draw on the same general share, so leave headroom for them. At limit 8 with three dual-key names (6 units), one name's refresh plus three new PQ snapshot reads takes 5 of the 6 general units; the other two names then fit neither the unit left nor, both at once, the 2-unit reserve, so at least one of them is deferred. A deferred name that draws on the reserve is not charged twice, and the units charged per second never exceed the configured limit. On a worker that is not at its budget the reserve is never reached, so the split has no effect. This retry-only split itself only holds when the limit can fit one whole batch beside the reserve — `limit >= (enabled key types) + reserve`, i.e. `limit >= 3` for a dual EC+RSA deployment (2 key types + 1-unit reserve). Below that threshold a single name's refresh batch does not fit in the general share alone, so it is admitted once per second charged against **both** pools regardless of retry status, and there is no fairness split at that limit. **PQ snapshots:** on a server whose `autocert_pqc` policy is not `off`, the worker loads a name's PQ standalone snapshot and up to two alternates (`alternate-1`, `alternate-2`). Every actual read of a new or changed snapshot costs one more unit, taken only from the non-reserved share, never from the reserve: the unit paid for the refresh covers the first read, each further read in that second costs one more unit, and a read the budget denies waits for a later second, whose paid unit goes first to the snapshot the last scan denied first, then on in scan order; a denied snapshot waits for at most two reads of that name's other snapshots, so a snapshot that keeps changing cannot hold back the others. An unchanged or absent snapshot adds no unit of its own. The unit paid for the refresh is charged when that refresh is admitted, whenever the name's snapshots have not been checked yet or an earlier read was denied, and is not refunded when no read follows (every snapshot absent, unchanged, backing off or refused by the byte cap below), so count it when sizing a small limit. At limit = enabled key types + reserve (`2` with one key type, `3` with two) one name's classical refresh fills that share by itself, so once that name serves a usable certificate such a PQ read takes its own second; PQ-only and classical seconds for that name then strictly alternate, so a PQ-only second is always followed by a classical refresh of that name. When the limit cannot fit a batch beside a reserve (`1`, or `2` with two key types), the read rides that name's next once-per-second refresh. Each worker holds at most 32 MiB of PQ snapshots, enough for a full set of any one name; a snapshot that would exceed it is refused with a "PQ cache byte budget full" warning, adds no unit of its own, keeps that variant's last good generation and is retried with backoff (1, 2, 4 ... 64 s). Other names' valid snapshots are never evicted to make room; expired ones are released, also for names without traffic, while the worker serves other names. |
-| `autocert_profile <name>` | http | (none) | ACME issuance profile requested in the order (ACME Profiles draft). Let's Encrypt requires `shortlived` to issue an IP-address certificate. Omitted when unset (CA default profile). Restricted to `A-Z a-z 0-9 . _ -`. |
-| `autocert_pqc auto\|off\|require` | http, server | `auto` | Draft policy. |
-| `autocert_pqc_prefer_hybrid on\|off` | http, server | `off` | TLS opt-in. |
-| `autocert_pqc_profile <url> <profile> ML-DSA-65` | http | (none) | Lab only. |
-| `autocert_pqc_account_rollover on\|off` | http | `off` | Lab only. |
-| `autocert_pqc_mtc_ca <file> [landmarks=<file> subtrees=<file>]` | http | (none) | Lab only. MTC CA anchors and optional landmark trust for a PQ Merkle Tree Certificate proof. Requires `autocert_pqc_profile`. Built with the MTC API, the module needs the same libcrypto at run time. |
+| `autocert_runtime_ttl <time>` | http | (none) | Deprecated, has no effect: accepted with a warning. **Runtime-requested** names (see [Runtime cert requests](#runtime-cert-api-for-other-modules)) are evicted after 7 days idle. |
+| `autocert_handshake_load_limit <n>` | http | `64` | Certificate loads from disk that each worker may do per second on the TLS handshake path, across all names (`0` = no limit). A name over the limit gets its cached or the bootstrap certificate and is retried. Raise it when more than about 80 names (40 with an EC and an RSA certificate) all get traffic right after a start or reload. |
+| `autocert_profile <name>` | http | (none) | ACME issuance profile requested in every order (ACME Profiles draft). When unset, an IP-address name asks for `shortlived` if the CA's directory lists it, and other names ask for no profile. `""` never asks for one. Restricted to `A-Z a-z 0-9 . _ -`. |
+| `autocert_pqc auto\|hybrid\|off` | http, server | `auto` | Post-quantum policy. `auto` keeps the TLS groups of OpenSSL, `hybrid` also prefers `X25519MLKEM768`, `off` disables the module's PQ features. `require` is refused: strict PQC is not implemented. |
+| `autocert_pqc_profile <url> <profile> ML-DSA-65` | http | (none) | Lab only, needs a build with `AUTOCERT_EXPERIMENTAL=1`. |
+| `autocert_pqc_account_rollover on\|off` | http | `off` | Lab only, needs a build with `AUTOCERT_EXPERIMENTAL=1`. |
+| `autocert_pqc_mtc_ca <file> [landmarks=<file> subtrees=<file>]` | http | (none) | Lab only, needs a build with `AUTOCERT_EXPERIMENTAL=1`. MTC CA anchors and optional landmark trust for a PQ Merkle Tree Certificate proof. Requires `autocert_pqc_profile`. Built with the MTC API, the module needs the same libcrypto at run time. |
 | `autocert_resolver <addr> [addr…]` | http | core `resolver`, else `/etc/resolv.conf` (see [Default resolver](#default-resolver)) | DNS resolver(s) used to reach the CA host. Same `address[:port] valid= ipv6=` syntax as core `resolver`. |
 | `autocert_resolver_timeout <time>` | http | `30s` | Timeout for that DNS resolution. Must be `<= 3600s` — rejected at config load rather than silently capped at runtime. |
 | `autocert_dns_hook_add <path>` | http | (none) | Absolute path to the executable that **publishes** the dns-01 TXT record. Required when challenge is `dns-01`. |
@@ -323,14 +323,12 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 
 **Config-time rejections to know about:**
 
-- A URL in `autocert_ca` with `autocert_staging` other than `off` → emerg (mutually exclusive).
-- Different CA names in `autocert_ca` and `autocert_staging` → emerg.
+- `autocert_staging on` with `autocert_ca` in the same block → emerg (mutually exclusive).
 - A word in `autocert_ca` that is neither a URL nor a CA name → emerg.
 - An `autocert_ca` URL that is not `https://` → emerg.
 - An `autocert_eab_hmac_key` that is not base64url without padding → emerg.
 - An `autocert_ca_trusted_certificate` or `autocert_ca_issuance_certificate` file that is missing or holds neither a certificate nor a CRL → emerg. A reload is refused too; the running workers keep their configuration.
-- `google` without both EAB directives → emerg.
-- With a CA name or `google` staging involved, a `server` block with only one of `autocert_ca` / `autocert_staging`, where inheriting the other one from `http` would select a different CA directory → emerg. Set both in the `server` block.
+- `google` or `google-staging` without both EAB directives → emerg.
 - `dns-01` selected but a hook missing → emerg (`requires both …`).
 - `autocert_eab_kid` / `autocert_eab_hmac_key` — one set without the other → emerg.
 - `autocert_wildcard` with a non `*.`-form argument → emerg (sole-leading-label only).
@@ -362,13 +360,13 @@ without SNI.
 
 **PQC policy in this draft:**
 
-A server setting overrides the inherited `http` setting. With the default
-`autocert_pqc_prefer_hybrid off`, `autocert_pqc auto` leaves native OpenSSL
-group selection unchanged, even when `auto` is set explicitly.
-On a managed server in `auto` mode, set `autocert_pqc_prefer_hybrid on;`
+A server setting overrides the inherited `http` setting. The default
+`autocert_pqc auto` leaves native OpenSSL group selection unchanged.
+On a managed server, set `autocert_pqc hybrid;`
 to prefer `X25519MLKEM768` for TLS 1.3 when supported by the OpenSSL backend
 and the ClientHello hook (stock nginx 1.29.2+ or Angie 1.12.0+).
-The opt-in replaces the connection's group list with the hybrid preference
+Everything else works as with `auto`.
+`hybrid` replaces the connection's group list with the hybrid preference
 plus OpenSSL's built-in `DEFAULT` list, so classical-only clients can still
 connect. It does not preserve OpenSSL-wide group tuning such as a `Groups`
 setting in `openssl.cnf`. The preference follows the SNI-selected server,
@@ -383,6 +381,9 @@ At notice log level, the module reports configuration status per managed
 server and CA group, not the algorithms negotiated by a connection. TLS
 group selection does not switch CA directories, change `autocert_profile`
 (the classical ACME profile), or require a post-quantum certificate.
+
+The three `autocert_pqc_*` directives in this section are experimental. Only a
+module built with `AUTOCERT_EXPERIMENTAL=1` set for `./configure` has them.
 
 For local interoperability testing, `autocert_pqc_profile <directory-url>
 <profile> ML-DSA-65;` in `http` opts one exact HTTPS ACME directory into an
@@ -420,7 +421,7 @@ certificate. Each validated alternate is published to its own private snapshot.
 The order releases the shared slot between polls so classical renewals keep
 running. Configure the CA mapping explicitly.
 
-With `autocert_pqc auto`, a TLS 1.3 client can get a current ML-DSA-65
+With `autocert_pqc auto` or `hybrid`, a TLS 1.3 client can get a current ML-DSA-65
 credential if it supports that signature algorithm and signals trust in the
 certificate path. Annotated X.509 paths need compatible algorithms for every
 certificate signature the client verifies. The module checks ECDSA using the
@@ -755,8 +756,6 @@ address in `server_name` *is* the identifier.
 ```nginx
 http {
     autocert_challenge tls-alpn-01;   # the default here; or http-01, see below
-    autocert_profile   shortlived;    # required by Let's Encrypt for IP certs
-    autocert_renew_before 2d;         # IP certs are short-lived (~6 days)
 
     server {
         listen 443 ssl;
@@ -786,9 +785,10 @@ Constraints, all enforced at config load or issuance:
   and ALPN selection, so validation fails. See
   [TLS-ALPN-01 by default](#challenge-tls-alpn-01-by-default).
 - **Profile:** Let's Encrypt only issues IP certs under its `shortlived`
-  profile, so set `autocert_profile shortlived;`. The profile is sent in the
-  ACME `newOrder` (ACME Profiles draft); leave it unset for CAs that don't
-  require one.
+  profile. autocert asks for that profile by itself when the CA's directory
+  lists it, and for none otherwise. An explicit `autocert_profile` always wins
+  and applies to every name; `autocert_profile "";` asks for no profile. An IP
+  certificate already in the store stays in use until its normal renewal.
 - **Short validity:** LE IP certs live ~6 days. No extra setting is needed:
   each certificate's renewal window is the smaller of `autocert_renew_before`
   and one third of its own lifetime (about 2 days here). The renewal sweep
@@ -808,11 +808,13 @@ certificate while a matching managed certificate is unavailable.
 
 ## CA names
 
-| Name | Production directory | Staging directory | EAB |
-|---|---|---|---|
-| `letsencrypt` | `https://acme-v02.api.letsencrypt.org/directory` | `https://acme-staging-v02.api.letsencrypt.org/directory` | no |
-| `google` | `https://dv.acme-v02.api.pki.goog/directory` | `https://dv.acme-v02.test-api.pki.goog/directory` | required |
-| `magnolia` | none | `https://acme.insecure.exp.magnolia-ca.dev/directory` | no |
+| Name | Directory | EAB |
+|---|---|---|
+| `letsencrypt` | `https://acme-v02.api.letsencrypt.org/directory` | no |
+| `letsencrypt-staging` | `https://acme-staging-v02.api.letsencrypt.org/directory` | no |
+| `google` | `https://dv.acme-v02.api.pki.goog/directory` | required |
+| `google-staging` | `https://dv.acme-v02.test-api.pki.goog/directory` | required |
+| `magnolia` (test only) | `https://acme.insecure.exp.magnolia-ca.dev/directory` | no |
 
 ```nginx
 autocert_ca           google;
@@ -820,24 +822,22 @@ autocert_eab_kid      <keyId>;
 autocert_eab_hmac_key <b64MacKey>;
 ```
 
-A server's `autocert_ca` or `autocert_staging` replaces both settings from
-`http`. If a CA name or `google` staging is involved and keeping the other
-`http` setting would select a different directory, the configuration is
-rejected: set both in the `server` block. A server that replaces them also
-needs its own EAB lines. A name and its URL share
-one CA group and account, except `magnolia` (see [below](#magnolia-test-ca)).
+A server's `autocert_ca` replaces the one from `http`. Such a server does not
+inherit the EAB, `autocert_ca_trusted_certificate` and
+`autocert_ca_issuance_certificate` lines from `http` either. A name and its URL
+share one CA group and account, except `magnolia` (see [below](#magnolia-test-ca)).
 
 Google Trust Services needs an External Account Binding key. Enable the Public
 CA API in your Google Cloud project, get the role
 `roles/publicca.externalAccountKeyCreator`, and run
 `gcloud publicca external-account-keys create`. It prints `keyId` and
-`b64MacKey` once. Staging needs its own key from the Public CA preprod endpoint.
+`b64MacKey` once. `google-staging` needs its own key from the Public CA preprod endpoint.
 
 ---
 
 ## Magnolia test CA
 
-`autocert_ca magnolia;` or `autocert_staging magnolia;` selects the Insecure service of the Magnolia
+`autocert_ca magnolia;` selects the Insecure service of the Magnolia
 experimental Merkle Tree Certificate (MTC) CA run by Geomys
 (`https://acme.insecure.exp.magnolia-ca.dev/directory`). Use this service
 only for tests. The service skips domain validation, so the test name needs
@@ -853,7 +853,7 @@ fail. An explicit `autocert_ca` URL does not change the default. With
 `tls-alpn-01`.
 
 ```nginx
-autocert_staging      magnolia;
+autocert_ca           magnolia;
 autocert_renew_before 2d;
 ```
 
@@ -982,7 +982,7 @@ standalone holds one). Every variant is validated, kept, removed, expired
 and backed off independently, and its header variant field must equal its
 file name.
 
-With `autocert_pqc auto`, a TLS 1.3 client can select an eligible MTC
+With `autocert_pqc auto` or `hybrid`, a TLS 1.3 client can select an eligible MTC
 alternate by requesting a matching Trust Anchor Identifier on a backend
 that supports per-connection selection. A matching TAI or an issuer name
 in `certificate_authorities` can select an eligible standalone credential.
@@ -1140,7 +1140,7 @@ too: `icacls C:\path\to\store /t`.
    (`accountDoesNotExist`), the module registers again with the same
    account key, after the same delays. No reload is needed.
 4. **Test against staging.** Let's Encrypt production is the default.
-   Use `autocert_staging on;` to exercise issuance against staging.
+   Use `autocert_ca letsencrypt-staging;` to exercise issuance against staging.
    This uses a separate ACME account and keeps test orders outside
    production rate limits. Staging certificates require staging trust.
    For tests without a publicly reachable server, see
@@ -1230,7 +1230,7 @@ terminal).
    issuance, flips state on completion, and renews `ISSUED` runtime certs on
    the normal `autocert_renew_before` schedule. If a driver exits mid-order,
    another driver can retry the abandoned claim while the host is still
-   within its idle TTL, or at any age when idle eviction is off. Claims with
+   within its idle TTL. Claims with
    an uncertain owner, including legacy claims without owner information,
    are left alone. A consumer never touches certs, paths, or PEM data — those
    stay entirely inside autocert.
@@ -1241,7 +1241,7 @@ terminal).
    extra renewal or eviction scan. Without a runtime registry there is no
    extra timer.
 4. **Keep-alive** — the registry is a bounded table (64 names), so idle nodes
-   are evicted after `autocert_runtime_ttl` (default 7d). Each `ensure()` call
+   are evicted after 7 days. Each `ensure()` call
    refreshes the node's idle clock: a consumer that periodically re-asserts
    its hosts (e.g. on every label-discovery sweep) keeps them alive
    indefinitely, while a de-labelled host silently ages out — freeing its cap
@@ -1301,6 +1301,9 @@ make
 ```
 
 The backoff end-to-end test reads retry deadlines from the debug log.
+
+The experimental `autocert_pqc_*` directives need `AUTOCERT_EXPERIMENTAL=1`, set
+the same way.
 
 `AUTOCERT_TEST=1` is consumed at configure time only (it bakes
 `-DNGX_AUTOCERT_TEST=1` into the generated Makefile), so it is set on `./configure`

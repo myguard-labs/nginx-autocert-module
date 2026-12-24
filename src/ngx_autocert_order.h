@@ -92,8 +92,9 @@ struct ngx_autocert_order_s {
     ngx_str_t                        store_path;     /* cert store dir (M6b) */
     ngx_uint_t                       store; /* ngx_http_autocert_store_e */
 
-    /* ACME Profiles: CA issuance profile emitted in newOrder ("shortlived" for
-     * LE IP certs). "" = omit the field. */
+    /* ACME Profiles: CA issuance profile emitted in newOrder. "" = omit the
+     * field; data NULL (not configured) lets an IP order use "shortlived" if
+     * the CA's directory lists it. */
     ngx_str_t                        profile;
     ngx_uint_t                       pqc;            /* ML-DSA-65 order */
     ngx_uint_t                       pqc_created;    /* CA accepted newOrder */

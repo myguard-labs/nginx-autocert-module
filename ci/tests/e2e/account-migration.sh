@@ -128,7 +128,10 @@ pid $mixed/logs/nginx.pid;
 user root;
 events {}
 http {
-    # No resolver: both groups stop locally after preparing their account keys.
+    # A dead loopback resolver: both groups stop there after preparing their
+    # account keys, so the CA is never contacted.
+    autocert_resolver 127.0.0.1:1;
+    autocert_resolver_timeout 1s;
     autocert on;
     autocert_store_path $mixed/store;
     server {
@@ -139,7 +142,7 @@ http {
     server {
         listen ${AC_PORT_8081:-8081};
         server_name preset.example.com;
-        autocert_staging magnolia;
+        autocert_ca magnolia;
     }
 }
 EOF

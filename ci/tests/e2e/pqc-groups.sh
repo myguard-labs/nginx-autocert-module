@@ -254,20 +254,20 @@ for policy in '' 'autocert_pqc auto;'; do
     stop
 done
 
-opt_in='autocert_pqc_prefer_hybrid on;'
-mixed_config "$candidate_so" "$opt_in $seed" '' 'autocert_pqc_prefer_hybrid off;'
+opt_in='autocert_pqc hybrid;'
+mixed_config "$candidate_so" "$opt_in $seed" '' 'autocert_pqc auto;'
 start "$candidate" unmanaged "$classical"
-grep -Fq 'mode=auto tls=hybrid-groups-configured' "$log" "$prefix/server.out" || fail "candidate hybrid status"
-preferred || fail "candidate auto SNI on unmanaged-default listener"
-printf 'PASS candidate auto SNI on unmanaged-default listener (%s)\n' "$(<"$probe_log")"
-check 'candidate auto default without SNI' "$port_b" - 13 "$both" "$hybrid" auto
-check 'candidate auto SNI on auto-default listener' \
+grep -Fq 'mode=hybrid tls=hybrid-groups-configured' "$log" "$prefix/server.out" || fail "candidate hybrid status"
+preferred || fail "candidate hybrid SNI on unmanaged-default listener"
+printf 'PASS candidate hybrid SNI on unmanaged-default listener (%s)\n' "$(<"$probe_log")"
+check 'candidate hybrid default without SNI' "$port_b" - 13 "$both" "$hybrid" auto
+check 'candidate hybrid SNI on auto-default listener' \
     "$port_b" auto.example.test 13 "$both" "$hybrid" auto
-check 'candidate server opt-out on opted-in default listener' \
+check 'candidate server auto on hybrid default listener' \
     "$port_b" override.example.test 13 "$both" "$classical" override
-check 'candidate auto with classical-only client' \
+check 'candidate hybrid with classical-only client' \
     "$port_a" auto.example.test 13 P-256 "$classical" auto
-check 'candidate auto with hybrid-only client' \
+check 'candidate hybrid with hybrid-only client' \
     "$port_a" auto.example.test 13 "$hybrid" "$hybrid" auto
 check 'candidate disjoint groups fail at TLS' \
     "$port_a" auto.example.test 13 brainpoolP256r1tls13 alert auto
@@ -341,7 +341,7 @@ printf 'PASS strict require rejected at config time\n'
 
 unsupported() {
     local run=$1
-    grep -Fq 'mode=auto tls=unchanged(backend-algorithms-unavailable)' "$log" "$prefix/server.out" \
+    grep -Fq 'mode=hybrid tls=unchanged(backend-algorithms-unavailable)' "$log" "$prefix/server.out" \
         || fail "$run did not report hybrid group unavailable"
     check "$run auto falls back" "$port_a" auto.example.test 13 "$both" "$classical" auto
     check "$run auto default without SNI falls back" "$port_b" - 13 "$both" "$classical" auto

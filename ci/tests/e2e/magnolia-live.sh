@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Opt-in live issuance against the Magnolia Insecure test CA
-# (autocert_staging magnolia). That CA validates nothing, so the runner needs
+# (autocert_ca magnolia). That CA validates nothing, so the runner needs
 # outbound HTTPS, with no public address, DNS records or port 80.
 # The local certificate checks use Python 3 with the cryptography package.
 #
@@ -127,7 +127,7 @@ events {}
 http {
     resolver $RESOLVERS ipv6=off;   # the CA host is dual-stack; most runners lack IPv6
     autocert on;
-    autocert_staging magnolia;
+    autocert_ca magnolia;
     autocert_renew_before 2d;
     autocert_store_path $PREFIX/store;
     autocert_key_type p256 rsa2048;

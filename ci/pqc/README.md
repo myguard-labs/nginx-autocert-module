@@ -221,9 +221,8 @@ an account request can start. Its server-only OpenSSL config starts from
 P-256 without an nginx TLS group directive on either auto vhost. The exact
 hybrid assertion must fail against baseline with a verified leaf and an
 observed P-256 group, then pass against the candidate with `X25519MLKEM768`
-and `autocert_pqc_prefer_hybrid on`. The candidate keeps P-256 for implicit
-and explicit `auto` without that flag and for a server that overrides an
-inherited opt-in with `autocert_pqc_prefer_hybrid off`. A separate
+and `autocert_pqc hybrid`. The candidate keeps P-256 for implicit and
+explicit `auto`, including a server that overrides an inherited `hybrid`. A separate
 hybrid-only baseline check must fail at TLS key-share selection. The
 unsupported-backend simulation rejects hybrid group configuration on the
 candidate without changing its code or disabling classical TLS. Optionally
@@ -257,7 +256,7 @@ selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
 For `pq-select-strict`, `pq-strict-routing`, `pq-strict-credentials`,
 `pq-strict-lifecycle`, and `pq-strict-separate-listeners`,
 configure the pinned nginx build
-with `AUTOCERT_TEST=1`,
+with `AUTOCERT_TEST=1`, `AUTOCERT_EXPERIMENTAL=1`,
 `AUTOCERT_TEST_PQC_REQUIRE=1` and `AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1`.
 The experimental CI job runs these scenarios against its separate standalone
 test build. For a focused local run, use the matching OpenSSL CLI in an offline
@@ -297,8 +296,8 @@ or untrusted client certificates, and the seeded `acme-tls/1` handshake
 including the challenge SAN and critical `acmeIdentifier` extension.
 The routing and credentials fixtures plant local snapshots without an ACME server.
 Issuance provenance and production config acceptance remain with PQC-18.
-The key-exchange and ACME transport fixtures use the build with only the first
-two flags.
+The key-exchange and ACME transport fixtures use the same build with
+`AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=0`.
 
 ## ACME transport under `autocert_pqc require`
 
@@ -375,6 +374,7 @@ The same checks cover intermediate certificates, with controls for an exact
 ECDSA signature, a curve mismatch, an omitted issuer and Ed25519 offers.
 
 The package runner separately builds with `AUTOCERT_TEST=1`,
+`AUTOCERT_EXPERIMENTAL=1`,
 `AUTOCERT_TEST_PQC_REQUIRE=1` and `AUTOCERT_TEST_PQC_REQUIRE_LANDMARK=1`.
 Its strict profile requires the shared per-connection credential API.
 The `pq-strict-landmark` scenario exercises full managed HTTP TLS 1.3 over TCP

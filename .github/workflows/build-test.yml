@@ -1,4 +1,4 @@
-# sync-sha: f311c9a0a5a74d43d4e36e474269e52cb65acbbadab17a2d3b4b70092714dd67
+# sync-sha: 1d59e6a8d341436eaeebc1ea6f90b12651f702a03fa8d40da470098f6c3fe481
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -496,6 +496,9 @@ jobs:
               exit 1
             fi
           done
+          # Deprecated and lab-only directives in the same prod build.
+          AC_PRODUCTION=1 SERVER_BIN="$PWD/$BIN" \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/config-rejects.sh"
           ccache -s || true
 
       - name: Slow-drip total-read budget (#37)

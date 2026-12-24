@@ -1,13 +1,14 @@
 /*
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
- * Run the real authorization, order poll and certificate download callbacks,
- * JSON reader and pool copies; replace only the actions that would publish,
- * make an ACME request, arm a timer or finish an order.
+ * Run the real directory, newOrder, authorization, order poll and certificate
+ * download callbacks, JSON reader and pool copies; replace only the actions
+ * that would publish, make an ACME request, arm a timer or finish an order.
  */
 
 #include "ngx_autocert_alpn.h"
 #include "ngx_autocert_challenge.h"
+#include "ngx_autocert_ident.h"
 #include "ngx_autocert_json.h"
 #include "ngx_autocert_order.h"
 #include "ngx_autocert_shared.h"
@@ -722,6 +723,154 @@ check_offers(void)
 }
 
 
+static char  posted[512];
+
+
+ngx_int_t
+ngx_autocert_account_post(ngx_autocert_account_t *acct, ngx_str_t *url,
+    ngx_str_t *payload, ngx_autocert_acme_handler_pt handler, void *data)
+{
+    (void) acct; (void) url; (void) handler; (void) data;
+    assert(payload->len < sizeof(posted));
+    memcpy(posted, payload->data, payload->len);
+    posted[payload->len] = '\0';
+    return NGX_OK;
+}
+
+
+static void
+ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
+    ngx_int_t rc)
+{
+    (void) req; (void) rc;
+    abort();
+}
+
+
+#if (NGX_THREADS)
+/* Only a PQ order generates its key this early. */
+static ngx_int_t
+ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t kind)
+{
+    (void) order; (void) kind;
+    abort();
+}
+#endif
+
+
+#include "order_directory.inc"
+
+
+#define DIRECTORY(meta)                                                       \
+    "{\"newOrder\":\"https://ca.example/new\"" meta "}"
+#define PROFILES(value)  DIRECTORY(",\"meta\":{\"profiles\":" value "}")
+#define LISTED           PROFILES("{\"classic\":\"c\",\"shortlived\":\"s\"}")
+#define MEMBERS_8(p)                                                          \
+    "\"" p "0\":\"\",\"" p "1\":\"\",\"" p "2\":\"\",\"" p "3\":\"\","          \
+    "\"" p "4\":\"\",\"" p "5\":\"\",\"" p "6\":\"\",\"" p "7\":\"\","
+
+
+/* The profile an order asks for; configured NULL: autocert_profile not set. */
+static int
+check_profile(const char *name, const char *domain, const char *configured,
+    const char *json, const char *want)
+{
+    char                         body[256];
+    int                          ok;
+    ngx_uint_t                   chosen;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.pool = ngx_create_pool(4096, &test_log);
+    order.domain.data = (u_char *) domain;
+    order.domain.len = strlen(domain);
+    order.profile.data = (u_char *) configured;
+    order.profile.len = configured ? strlen(configured) : 0;
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(order.pool != NULL && req.pool != NULL);
+    req.data = &order;
+    req.status = 200;
+    req.body_out.data = (u_char *) json;
+    req.body_out.len = strlen(json);
+    retry_after_header.len = 0;
+    actions = 0;
+    logged[0] = posted[0] = '\0';
+
+    ngx_autocert_order_directory_done(&req, NGX_OK);
+
+    snprintf(body, sizeof(body),
+             "{%s%s%s\"identifiers\":[{\"type\":\"%s\",\"value\":\"%s\"}]}",
+             want ? "\"profile\":\"" : "", want ? want : "",
+             want ? "\"," : "",
+             strspn(domain, "0123456789abcdef.:") == strlen(domain)
+             ? "ip" : "dns", domain);
+    chosen = want != NULL && configured == NULL;
+    ok = actions == 0 && strcmp(posted, body) == 0
+         && (strstr(logged, "offers profile \"shortlived\"") != NULL) == chosen;
+    printf("%s %s (%s)\n", ok ? "PASS" : "FAIL", name, posted);
+    ngx_destroy_pool(order.pool);
+    return !ok;
+}
+
+
+static int
+check_profiles(void)
+{
+    int  failed;
+
+    failed = check_profile("IPv4 name, profile listed", "192.0.2.1", NULL,
+                           LISTED, "shortlived");
+    failed |= check_profile("IPv6 name, profile listed", "2001:db8::1", NULL,
+                            LISTED, "shortlived");
+    failed |= check_profile("IP name, other profiles only", "192.0.2.1", NULL,
+                            PROFILES("{\"classic\":\"c\"}"), NULL);
+    failed |= check_profile("IP name, no profiles", "192.0.2.1", NULL,
+                            DIRECTORY(",\"meta\":{}"), NULL);
+    failed |= check_profile("IP name, no meta", "192.0.2.1", NULL,
+                            DIRECTORY(""), NULL);
+    failed |= check_profile("DNS name, profile listed", "a.example.com", NULL,
+                            LISTED, NULL);
+    failed |= check_profile("explicit profile wins", "192.0.2.1", "classic",
+                            LISTED, "classic");
+    failed |= check_profile("explicit empty profile wins", "192.0.2.1", "",
+                            LISTED, NULL);
+
+    /* Malformed lists choose nothing, and the order still goes out. */
+    failed |= check_profile("profiles is an array", "192.0.2.1", NULL,
+                            PROFILES("[\"shortlived\"]"), NULL);
+    failed |= check_profile("profiles is a string", "192.0.2.1", NULL,
+                            PROFILES("\"shortlived\""), NULL);
+    failed |= check_profile("meta is null", "192.0.2.1", NULL,
+                            DIRECTORY(",\"meta\":null"), NULL);
+    failed |= check_profile("description is not a string", "192.0.2.1", NULL,
+                            PROFILES("{\"shortlived\":1}"), NULL);
+    failed |= check_profile("profile listed twice", "192.0.2.1", NULL,
+                            PROFILES("{\"shortlived\":\"a\","
+                                     "\"shortlived\":\"b\"}"), NULL);
+    failed |= check_profile("longer profile name", "192.0.2.1", NULL,
+                            PROFILES("{\"shortlived2\":\"a\"}"), NULL);
+    failed |= check_profile("64 profiles", "192.0.2.1", NULL,
+                            PROFILES("{" MEMBERS_8("a") MEMBERS_8("b")
+                                     MEMBERS_8("c") MEMBERS_8("d")
+                                     MEMBERS_8("e") MEMBERS_8("f")
+                                     MEMBERS_8("g")
+                                     "\"h0\":\"\",\"h1\":\"\",\"h2\":\"\","
+                                     "\"h3\":\"\",\"h4\":\"\",\"h5\":\"\","
+                                     "\"h6\":\"\",\"shortlived\":\"s\"}"),
+                            "shortlived");
+    failed |= check_profile("65 profiles", "192.0.2.1", NULL,
+                            PROFILES("{" MEMBERS_8("a") MEMBERS_8("b")
+                                     MEMBERS_8("c") MEMBERS_8("d")
+                                     MEMBERS_8("e") MEMBERS_8("f")
+                                     MEMBERS_8("g") MEMBERS_8("h")
+                                     "\"shortlived\":\"s\"}"), NULL);
+    return failed;
+}
+
+
 int
 main(void)
 {
@@ -750,5 +899,5 @@ main(void)
     failed |= check("valid authorization", "{\"status\":\"valid\",\"challenges\":[]}",
                     0, 0, FINALIZED, 0, NULL);
     return failed | check_offers() | check_poll_holds() | check_cert_urls()
-           | check_lost_account();
+           | check_lost_account() | check_profiles();
 }

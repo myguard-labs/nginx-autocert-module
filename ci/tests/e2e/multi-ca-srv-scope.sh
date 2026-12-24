@@ -2,7 +2,7 @@
 #
 # per-vhost multi-CA SRV-scope (M4, #15) — pure nginx, no CA needed.
 #
-# M4 makes the CA knobs (autocert_ca / _staging / _ca_certificate / _eab_kid /
+# M4 makes the CA knobs (autocert_ca / _ca_certificate / _eab_kid /
 # _eab_hmac_key) MAIN+SRV scope: a server{} block can override the http{}
 # default CA. This test proves the config layer end to end WITHOUT issuance
 # (the worker-0 driver stays single-CA until M5, so it only registers against
@@ -10,7 +10,6 @@
 #
 #   * inheritance  — a vhost with no autocert_ca uses the http{} global CA
 #   * override     — a vhost with its own autocert_ca lands in its own CA group
-#   * staging      — autocert_staging at server scope is an override too
 #   * grouping     — distinct effective CA URLs => distinct ca_list entries,
 #                    asserted via the "N name(s) ... across M CA(s)" log line
 #
@@ -104,72 +103,6 @@ echo "✓ 3 names / 2 distinct CAs: per-vhost override creates a 2nd CA group"
 
 "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s stop 2>/dev/null || true
 sleep 0.5
-
-# --- negative: server-scope staging<->ca exclusion must fail config ----------
-echo "== negative: server autocert_staging + autocert_ca must fail config =="
-cat > "$PREFIX/conf/bad.conf" <<EOF
-load_module $HTTP_SO;
-error_log $PREFIX/logs/bad.log notice;
-events {}
-http {
-    autocert_store_path $PREFIX/store;
-    server {
-        listen ${AC_PORT_8083:-8083};
-        server_name d.example.com;
-        autocert on;
-        autocert_staging on;
-        autocert_ca https://127.0.0.1:3/ca-c;
-    }
-}
-EOF
-
-if "$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/bad.conf" 2>"$PREFIX/logs/bad.err"; then
-    echo "::error::staging+ca at server scope was accepted"; cat "$PREFIX/logs/bad.err"; exit 1
-fi
-grep -q "mutually exclusive" "$PREFIX/logs/bad.err" \
-    || { echo "::error::expected 'mutually exclusive'"; cat "$PREFIX/logs/bad.err"; exit 1; }
-echo "✓ server-scope staging<->ca exclusion enforced"
-
-# --- positive: server autocert_staging on overrides a global autocert_ca ------
-# (Codex M4 #1) The selector {ca,staging} is a unit: an explicit server staging
-# must NOT inherit the global CA and collide — it switches that vhost to the LE
-# staging CA, yielding a 2nd CA group.
-echo "== positive: server staging overrides global CA (2 CA groups) =="
-cat > "$PREFIX/conf/stg.conf" <<EOF
-load_module $HTTP_SO;
-error_log $PREFIX/logs/stg.log notice;
-events {}
-http {
-    autocert on;
-    autocert_contact admin@example.com;
-    autocert_ca https://127.0.0.1:1/ca-a;
-    autocert_store_path $PREFIX/store;
-    server {
-        listen ${AC_PORT_8084:-8084};
-        server_name p.example.com;
-        autocert on;
-    }
-    server {
-        listen ${AC_PORT_8085:-8085};
-        server_name q.example.com;
-        autocert on;
-        autocert_staging on;
-    }
-}
-EOF
-
-# The regression this guards: pre-fix, the server inherited the global
-# autocert_ca and then tripped the staging<->ca exclusion. Config must now be
-# ACCEPTED, with no "mutually exclusive" error.
-if ! "$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/stg.conf" 2>"$PREFIX/logs/stg.err"; then
-    echo "::error::staging override over a global autocert_ca was rejected"
-    cat "$PREFIX/logs/stg.err"; exit 1
-fi
-if grep -q "mutually exclusive" "$PREFIX/logs/stg.err"; then
-    echo "::error::staging override collided with inherited global CA"
-    cat "$PREFIX/logs/stg.err"; exit 1
-fi
-echo "✓ server staging overrides global autocert_ca cleanly (no selector collision)"
 
 # --- negative: same name under two different CAs must fail config (M5 LOW) -----
 # One server_name issues ONE certificate from ONE CA. Two vhosts that both list
