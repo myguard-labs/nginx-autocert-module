@@ -1,4 +1,4 @@
-# sync-sha: 6f7f0789df3400ae9deb1770ab7f601ea0070257b228c9e2148a65a03cbbc162
+# sync-sha: 37cbb72d21eb101c56cd249dd3ea9e060d81ec6ed32373eef5246b6b70f7e45c
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
@@ -174,7 +174,8 @@ jobs:
         run: bash ci/pqc/run-distro.sh
 
   # FreeBSD has no renameat2(), so the store takes another path there.
-  # ci/tests/freebsd/run.sh does the work; "prepare" runs on the runner first.
+  # ci/tests/freebsd/run.sh does the work; "prepare" runs on the runner first and
+  # ci/tests/freebsd/vm.sh boots the VM for the rest.
   freebsd:
     name: FreeBSD (${{ matrix.release }})
     runs-on: ubuntu-latest
@@ -190,13 +191,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Install QEMU
+        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+        with:
+          packages: qemu-system-x86 qemu-utils xorriso
       - name: Fetch nginx and build Pebble for FreeBSD
         run: bash ci/tests/freebsd/run.sh prepare
       - name: Build, unit tests, issue and renew in a FreeBSD VM
-        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915  # v1.6.1
-        with:
-          release: ${{ matrix.release }}
-          sync: rsync
-          copyback: false
-          prepare: pkg install -y bash curl gsed
-          run: bash ci/tests/freebsd/run.sh
+        env:
+          RELEASE: ${{ matrix.release }}
+        run: bash ci/tests/freebsd/vm.sh "$RELEASE"
