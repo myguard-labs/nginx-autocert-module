@@ -89,6 +89,9 @@ struct ngx_autocert_order_s {
     ngx_str_t                        domain;         /* identifier (one) */
     ngx_shm_zone_t                  *challenge_zone; /* M5 token store */
     ngx_uint_t                       key_type;       /* cert key curve (M6b) */
+    /* key_type is the built-in default: the order may use P-256 instead if the
+     * CA refuses it. key_type stays the slot for storage and backoff. */
+    ngx_uint_t                       key_default;
     ngx_str_t                        store_path;     /* cert store dir (M6b) */
     ngx_uint_t                       store; /* ngx_http_autocert_store_e */
 
@@ -164,6 +167,8 @@ struct ngx_autocert_order_s {
     ngx_uint_t                       poll_tries;       /* authz poll counter */
     ngx_uint_t                       order_poll_tries; /* order poll counter */
     ngx_uint_t finalize_retried; /* re-finalized after ready? */
+    ngx_uint_t                       csr_key_type; /* key of the next CSR */
+    ngx_uint_t                       key_step; /* P-256 CSR not sent yet */
     ngx_uint_t download_retried; /* re-downloaded after transient non-200? */
     ngx_uint_t                       challenge_set;    /* token in store? */
     uint64_t                         alpn_publication; /* 0 if unpublished */
@@ -239,6 +244,18 @@ ngx_int_t ngx_autocert_order_retry_delay(ngx_str_t *value, time_t now);
  */
 ngx_int_t ngx_autocert_order_mtc_ca_check(ngx_log_t *log, ngx_str_t *path,
     ngx_str_t *landmarks, ngx_str_t *subtrees);
+
+/* As NGX_AUTOCERT_NO_RENAMEAT2; this header can come before the shared one. */
+#if !(NGX_WIN32)                                                              \
+    && (!defined(__linux__) || (NGX_AUTOCERT_TEST_NO_RENAMEAT2))
+/*
+ * Repair an interrupted store update of <domain> in the store container <cfd>,
+ * while holding the store lock. NGX_OK: the old certificate is live again, read
+ * it once more. NGX_DECLINED: nothing to put back. NGX_ERROR: failed, logged.
+ */
+ngx_int_t ngx_autocert_order_recover(ngx_log_t *log, int cfd,
+    ngx_str_t *domain);
+#endif
 
 void ngx_autocert_order_free(ngx_autocert_order_t *order);
 

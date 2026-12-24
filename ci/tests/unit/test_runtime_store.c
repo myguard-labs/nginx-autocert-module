@@ -6,10 +6,20 @@
  * real files. Synthetic PEM text tests filesystem publication, not TLS/ACME.
  * Allocation, logging, scheduler/backoff and shared requests are isolated;
  * path pinning, seeding, writes, fsync, rename and marker I/O stay production.
+ *
+ * Built a second time with -DNGX_AUTOCERT_TEST_NO_RENAMEAT2=1 for the publish
+ * path without renameat2(), with the cases of test_runtime_store_rename.inc.c.
  */
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_event.h>
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+/* shared.h and the recovery call renameat() itself: the seam goes first. */
+static int (*const real_renameat)(int, const char *, int, const char *)
+    = renameat;
+static int test_renameat(int, const char *, int, const char *);
+#define renameat test_renameat
+#endif
 #include "ngx_autocert_order.h"
 #include "ngx_http_autocert_conf.h"
 #include "ngx_autocert_shared.h"
@@ -52,6 +62,13 @@ static int flush_errno, flush_faults;
 static unsigned unflushed_logs, refused_logs;
 static char trace[256];
 
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+/* Die after the Nth traced call; fail the Nth rename or directory flush. */
+static unsigned crash_at, crash_ops, rename_calls, flush_calls, faults;
+static unsigned fail_rename[2], fail_flush_at, alert_logs;
+static int fault_errno;
+#endif
+
 static void
 trace_call(char call)
 {
@@ -60,6 +77,11 @@ trace_call(char call)
         trace[len] = call;
         trace[len + 1] = '\0';
     }
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+    if (crash_at != 0 && ++crash_ops == crash_at) {
+        _exit(42);
+    }
+#endif
 }
 
 static void
@@ -73,6 +95,9 @@ test_log(int err, const char *fmt, ...)
     left_out_kept_logs += strstr(fmt, "files left out of") != NULL;
     unflushed_logs += strstr(fmt, "published but not flushed") != NULL;
     refused_logs += strstr(fmt, "cannot flush the last update") != NULL;
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+    alert_logs += strstr(fmt, "could not be put back") != NULL;
+#endif
     if (strstr(fmt, "could not be renamed to keep") != NULL) {
         aside_err_logs++;
         aside_errno = err;
@@ -109,6 +134,55 @@ test_openat_mode(int fd, const char *leaf, int flags, ngx_autocert_mode_t mode)
     return ngx_autocert_openat_mode(fd, leaf, flags, mode);
 }
 
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+
+static int
+test_renameat(int oldfd, const char *old, int newfd, const char *new)
+{
+    rename_calls++;
+    if (rename_calls == fail_rename[0] || rename_calls == fail_rename[1]) {
+        faults++;
+        errno = fault_errno;
+        return -1;
+    }
+    int rc = real_renameat(oldfd, old, newfd, new);
+    if (rc == 0) {
+        trace_call('m');
+    }
+    return rc;
+}
+
+/* The same seams as test_renameat2 has, on the no-replace rename. */
+static ngx_int_t
+test_rename_noreplace(int oldfd, const char *old, int newfd, const char *new)
+{
+    /* The second rename of a swap: the staging dir takes the live name. */
+    int publish = strcmp(new, "marker.example") == 0
+                  && strstr(old, ".~0~") == NULL;
+    int aside = strstr(new, ".~") != NULL && strstr(new, ".~0~") == NULL;
+
+    if (decline_swap && publish) {
+        swap_faults++;
+        errno = EIO;
+        return NGX_ERROR;
+    }
+    if (fail_aside && (aside || oldfd != newfd)) {
+        errno = fail_aside;
+        return NGX_ERROR;
+    }
+    if (fail_move && oldfd != newfd) {
+        errno = EACCES;
+        return NGX_ERROR;
+    }
+    ngx_int_t rc = ngx_autocert_rename_noreplace(oldfd, old, newfd, new);
+    if (crash_after_swap && publish) {
+        _exit(rc == NGX_OK ? 0 : 1);
+    }
+    return rc;
+}
+
+#else
+
 static ngx_int_t
 test_renameat2(int oldfd, const char *old, int newfd, const char *new,
     unsigned flags)
@@ -134,6 +208,8 @@ test_renameat2(int oldfd, const char *old, int newfd, const char *new,
     }
     return rc;
 }
+
+#endif
 
 static int
 is_foreign(const struct stat *st)
@@ -214,6 +290,13 @@ test_fsync_dir(int fd)
 {
     struct stat st;
 
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+    if (++flush_calls == fail_flush_at) {
+        faults++;
+        errno = fault_errno;
+        return -1;
+    }
+#endif
     if (fstatat(fd, "marker.example", &st, AT_SYMLINK_NOFOLLOW) != 0) {
         trace_call('d');
         return fsync(fd);
@@ -258,7 +341,12 @@ test_fdopendir(int fd)
 #undef ngx_time
 #define ngx_time() ((time_t)0)
 #define ngx_autocert_openat_mode test_openat_mode
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+#undef ngx_autocert_rename_noreplace
+#define ngx_autocert_rename_noreplace test_rename_noreplace
+#else
 #define ngx_autocert_renameat2 test_renameat2
+#endif
 #define ngx_autocert_fdopendir test_fdopendir
 #define ngx_autocert_unlinkat test_unlinkat
 #define ngx_autocert_linkat test_linkat
@@ -413,8 +501,15 @@ static ngx_int_t ngx_autocert_order_set_aside_at(ngx_autocert_order_t *, int,
     u_char *);
 static void ngx_autocert_order_keep_old_at(ngx_autocert_order_t *, int,
     const char *, const char *, ngx_uint_t);
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+static ngx_int_t ngx_autocert_order_swap_by_rename(ngx_autocert_order_t *, int,
+    u_char *, const char *, const char *);
+static ngx_int_t ngx_autocert_order_recover_at(ngx_autocert_order_t *, int,
+    const u_char *, const char *, const char *);
+#else
 static ngx_int_t ngx_autocert_order_swap_dirs_at(ngx_autocert_order_t *, int,
     const char *, const char *);
+#endif
 static ngx_int_t ngx_autocert_order_write_tmp_at(ngx_autocert_order_t *, int,
     const char *, ngx_str_t *, ngx_uint_t);
 
@@ -846,6 +941,29 @@ test_cleanup(char *path, ngx_cycle_t *cycle)
 #define LIVE   "marker.example"
 #define STAGE  LIVE ".tmp"
 #define ASIDE  LIVE ".~1~"
+#define OLD    LIVE ".~0~"
+
+/*
+ * Where a failed flush leaves the old files, and the order of calls: 'd' and
+ * 'c' flushes, 'x' an exchange, 'r' or 'm' a rename, 'u' an unlink.
+ */
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+#define UNFLUSHED        OLD
+#define UNFLUSHED_LEFT   OLD
+#define TRACE_FIRST      "dmc"
+#define TRACE_RENEW      "dmmcmcu"
+#define TRACE_RENEW_INT  "dmmcccmcu"
+#define TRACE_UNFLUSHED  "dmmccumd"
+#define REFUSED_LOGS     0      /* the recovery refuses, with its fsync log */
+#else
+#define UNFLUSHED        STAGE
+#define UNFLUSHED_LEFT   ASIDE
+#define TRACE_FIRST      "drc"
+#define TRACE_RENEW      "dxcu"
+#define TRACE_RENEW_INT  "dxcccu"
+#define TRACE_UNFLUSHED  "dxcurd"
+#define REFUSED_LOGS     1
+#endif
 
 /* Store one generation for an EC (0) or RSA (1) key and check the live pair. */
 static void
@@ -1535,7 +1653,7 @@ test_flush(char *path, int certbot, ngx_cycle_t *cycle)
     flush_faults = -1;
     trace[0] = '\0';
     store_pair(&order, cfd, 0, 0);
-    CHECK(strcmp(trace, "drc") == 0, "first issuance: rename, then flush");
+    CHECK(strcmp(trace, TRACE_FIRST) == 0, "first issuance: rename, then flush");
     CHECK(unflushed_logs == 1, "unflushed first issuance is logged");
     CHECK(!exists(cfd, STAGE), "first issuance leaves no staging dir");
 
@@ -1545,7 +1663,8 @@ test_flush(char *path, int certbot, ngx_cycle_t *cycle)
         flush_faults = intr;
         trace[0] = '\0';
         store_pair(&order, cfd, 0, 1);
-        CHECK(strncmp(trace, intr ? "dxcccu" : "dxcu", intr ? 6 : 4) == 0,
+        const char *want = intr ? TRACE_RENEW_INT : TRACE_RENEW;
+        CHECK(strncmp(trace, want, strlen(want)) == 0,
               "renewal: swap, flush, then delete");
         CHECK(!exists(cfd, STAGE) && unflushed_logs == 1,
               "flushed renewal cleans up");
@@ -1559,13 +1678,13 @@ test_flush(char *path, int certbot, ngx_cycle_t *cycle)
     flush_faults = -1;
     trace[0] = '\0';
     store_pair(&order, cfd, 0, 2);
-    CHECK(strcmp(trace, "dxcurd") == 0,
+    CHECK(strcmp(trace, TRACE_UNFLUSHED) == 0,
           "failed flush: marker removed, README moved back, nothing else");
     CHECK(unflushed_logs == 2, "unflushed renewal is logged");
-    check_pair(cfd, STAGE, 0, 1);
-    check_pair(cfd, STAGE, 1, 1);
+    check_pair(cfd, UNFLUSHED, 0, 1);
+    check_pair(cfd, UNFLUSHED, 1, 1);
     check_pair(cfd, LIVE, 1, 1);
-    CHECK(!exists(cfd, STAGE "/" NGX_AUTOCERT_RUNTIME_MARKER),
+    CHECK(!exists(cfd, UNFLUSHED "/" NGX_AUTOCERT_RUNTIME_MARKER),
           "old marker is not kept");
     check_text(cfd, LIVE "/README", "keep");
 
@@ -1575,17 +1694,19 @@ test_flush(char *path, int certbot, ngx_cycle_t *cycle)
     generation(&order, 3, key, chain);
     ngx_int_t rc = ngx_autocert_order_store(&order);
     complete(&order, rc);
-    CHECK(rc == NGX_ERROR && refused_logs == 1, "store is refused and logged");
+    CHECK(rc == NGX_ERROR && refused_logs == REFUSED_LOGS,
+          "store is refused and logged");
     CHECK(strcmp(trace, "c") == 0, "refused store changes nothing");
     check_pair(cfd, LIVE, 0, 2);
-    check_pair(cfd, STAGE, 0, 1);
+    check_pair(cfd, UNFLUSHED, 0, 1);
 
     /* The flush works again: first flush, then clear the old files. */
     flush_faults = 0;
     trace[0] = '\0';
     store_pair(&order, cfd, 0, 4);
     CHECK(strncmp(trace, "cu", 2) == 0, "leftover is flushed before deletion");
-    CHECK(!exists(cfd, STAGE) && !exists(cfd, ASIDE), "old files are cleared");
+    CHECK(!exists(cfd, UNFLUSHED) && !exists(cfd, ASIDE),
+          "old files are cleared");
     check_pair(cfd, LIVE, 1, 1);
     check_text(cfd, LIVE "/README", "keep");
 
@@ -1598,15 +1719,25 @@ test_flush(char *path, int certbot, ngx_cycle_t *cycle)
     CHECK(unflushed_logs == 3, "unflushed left-out renewal is logged");
     CHECK(!exists(cfd, STAGE) && !exists(cfd, LIVE "/privkey.rsa.pem"),
           "foreign pair is left out");
-    check_pair(cfd, ASIDE, 0, 4);
-    check_pair(cfd, ASIDE, 1, 1);
+    check_pair(cfd, UNFLUSHED_LEFT, 0, 4);
+    check_pair(cfd, UNFLUSHED_LEFT, 1, 1);
     store_pair(&order, cfd, 0, 6);
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+    /* The recovery drops from ".~0~" what the live dir has, too. */
+    check_pair(cfd, ASIDE, 1, 1);
+    CHECK(!exists(cfd, OLD), "no .~0~ is left");
+#else
     check_pair(cfd, ASIDE, 0, 4);
+#endif
 
     assert(close(cfd) == 0);
     printf("TEST flush-order-%s: %s\n", certbot ? "certbot" : "secure",
            failures == before ? "PASS" : "FAIL");
 }
+
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+#include "test_runtime_store_rename.inc.c"
+#endif
 
 static void
 test_foreign(char *path, int certbot, ngx_cycle_t *cycle)
@@ -1716,6 +1847,9 @@ main(int argc, char **argv)
         assert(len >= 0 && len < (int) sizeof(path));
         test_flush(path, certbot, &cycle);
     }
+#if NGX_AUTOCERT_TEST_NO_RENAMEAT2
+    test_rename(argv[1], &cycle);
+#endif
     len = snprintf(path, sizeof(path), "%s/cleanup", argv[1]);
     assert(len >= 0 && len < (int) sizeof(path));
     test_cleanup(path, &cycle);

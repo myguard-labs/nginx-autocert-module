@@ -1,5 +1,9 @@
 Changes unreleased
 
+    *) Change: when the CA refuses the default P-384 key, the order is
+       finalized once more with a P-256 key; an explicit autocert_key_type
+       is never replaced.
+
     *) Change: an order for an IP address asks for the "shortlived" profile
        when autocert_profile is not set and the CA lists that profile, as
        Let's Encrypt requires; 'autocert_profile "";' turns this off.
@@ -14,6 +18,10 @@ Changes unreleased
 
     *) Feature: "autocert_pqc hybrid" prefers the X25519MLKEM768 group for
        TLS 1.3 handshakes.
+
+    *) Feature: the module builds on FreeBSD, and stores and renews
+       certificates without renameat2(). It is tested on
+       FreeBSD 14.5 and 15.2.
 
     *) Security: on Windows the owner check of the store, the keys and the
        snapshots always passed, so files of any owner were used. The owner

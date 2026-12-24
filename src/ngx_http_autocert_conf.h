@@ -233,6 +233,7 @@ typedef struct {
     ngx_array_t *key_types;         /* ngx_uint_t list (dual-cert, Phase B);
                                        key_type above == key_types[0] for the
                                        not-yet-array-aware consumers. */
+    ngx_uint_t   key_type_default;  /* autocert_key_type is not set */
     ngx_uint_t   store;             /* ngx_http_autocert_store_e */
     ngx_str_t    path;              /* cert store directory */
     ngx_uint_t   path_default;      /* autocert_store_path is not set */

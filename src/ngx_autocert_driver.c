@@ -340,6 +340,102 @@ ngx_autocert_mkdirat_secure(ngx_cycle_t *cycle, int pfd, const char *leaf)
     return fd;
 }
 
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+
+/* Flush the per-CA account directory and the two directories above it. */
+static ngx_int_t
+ngx_autocert_flush_account_dirs(int bfd, int cafd)
+{
+    int        accfd;
+    ngx_err_t  err;
+
+    if (ngx_autocert_fsync_dir(cafd) == -1) {
+        return NGX_ERROR;
+    }
+
+    accfd = ngx_autocert_openat(bfd, "accounts",
+                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (accfd == -1) {
+        return NGX_ERROR;
+    }
+    if (ngx_autocert_fsync_dir(accfd) == -1) {
+        err = ngx_errno;
+        (void) ngx_autocert_close(accfd);
+        ngx_set_errno(err);
+        return NGX_ERROR;
+    }
+    (void) ngx_autocert_close(accfd);
+
+    return ngx_autocert_fsync_dir(bfd) == -1 ? NGX_ERROR : NGX_OK;
+}
+
+
+/*
+ * Move the legacy <path>/account.key to its CA directory on a system without
+ * renameat2(): link, flush, unlink, flush. linkat() never replaces a key, and
+ * the flush keeps a crash from losing the only copy. After a crash in between,
+ * both names are the same file and the next start removes the legacy one.
+ */
+static void
+ngx_autocert_move_account_key(ngx_cycle_t *cycle, int bfd, int cafd,
+    const u_char *key_path)
+{
+    ngx_err_t            err;
+    ngx_autocert_stat_t  st, flat;
+
+    if (ngx_autocert_linkat(bfd, "account.key", cafd, "account.key", 0) == -1)
+    {
+        err = ngx_errno;
+
+        if (ngx_autocert_fstatat(bfd, "account.key", &flat,
+                                 AT_SYMLINK_NOFOLLOW) == -1
+            && ngx_errno == NGX_ENOENT)
+        {
+            return;                     /* no legacy key */
+        }
+
+        if (err != NGX_EEXIST) {
+            /* non-fatal: a fresh per-CA key is generated at key_path */
+            ngx_log_error(NGX_LOG_WARN, cycle->log, err,
+                          "autocert: account key migration link failed "
+                          "(-> \"%s\")", key_path);
+            return;
+        }
+
+        if (ngx_autocert_fstatat(bfd, "account.key", &flat,
+                                 AT_SYMLINK_NOFOLLOW) == -1
+            || ngx_autocert_fstatat(cafd, "account.key", &st,
+                                    AT_SYMLINK_NOFOLLOW) == -1
+            || st.st_dev != flat.st_dev || st.st_ino != flat.st_ino)
+        {
+            return;                     /* this CA has its own key */
+        }
+    }
+
+    if (ngx_autocert_flush_account_dirs(bfd, cafd) != NGX_OK) {
+        ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_errno,
+                      "autocert: flushing the migrated account key \"%s\" "
+                      "failed; keeping the legacy name too", key_path);
+        return;
+    }
+
+    if (ngx_autocert_unlinkat(bfd, "account.key", 0) == -1) {
+        ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_errno,
+                      "autocert: removing the legacy name of account key "
+                      "\"%s\" failed", key_path);
+        return;
+    }
+
+    /* If this is lost, the next start removes the legacy name again. */
+    (void) ngx_autocert_fsync_dir(bfd);
+
+    ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                  "autocert: migrated account key -> \"%s\"", key_path);
+}
+
+#endif
+
+
 /*
  * Ensure the CA group's account directory exists (0700)
  * and, when allowed, migrate the legacy flat <path>/account.key into it ONCE
@@ -434,6 +530,9 @@ ngx_autocert_prepare_account_key(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return NULL;
     }
 
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+    ngx_autocert_move_account_key(cycle, bfd, cafd, key_path);
+#else
     /* Migrate <path>/account.key to the group's account directory,
      * both relative to pinned dir fds. RENAME_NOREPLACE never clobbers a key
      * that raced into the destination after our absence check. */
@@ -482,6 +581,7 @@ ngx_autocert_prepare_account_key(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
             }
         }
     }
+#endif
 
     (void) ngx_autocert_close(cafd);
     (void) ngx_autocert_close(bfd);
@@ -2100,6 +2200,47 @@ ngx_autocert_cert_read_due(ngx_int_t rc)
 }
 
 
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+/*
+ * Put the old certificate of <name> back if its last store update was
+ * interrupted. All callers run in the driver, which holds the store lock.
+ * NGX_OK: read it again. NGX_DECLINED: nothing to put back. NGX_ERROR: failed,
+ * logged; the store would refuse a new certificate too.
+ */
+static ngx_int_t
+ngx_autocert_name_recover(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name)
+{
+    int         cfd;
+    u_char      container[NGX_MAX_PATH + sizeof("/live")];
+    u_char     *p;
+    ngx_int_t   rc;
+
+    /* The caller has checked that a longer path fits in NGX_MAX_PATH. */
+    p = ngx_cpymem(container, acf->path.data, acf->path.len);
+    if (acf->store == NGX_HTTP_AUTOCERT_STORE_CERTBOT) {
+        p = ngx_cpymem(p, "/live", sizeof("/live") - 1);
+    }
+    *p = '\0';
+
+    cfd = ngx_autocert_open_dir_path((char *) container, 0, 0);
+    if (cfd == -1) {
+        if (ngx_errno == NGX_ENOENT) {
+            return NGX_DECLINED;        /* nothing stored yet */
+        }
+        ngx_log_error(NGX_LOG_ERR, cycle->log, ngx_errno,
+                      "autocert: open store dir \"%s\" failed", container);
+        return NGX_ERROR;
+    }
+
+    rc = ngx_autocert_order_recover(cycle->log, cfd, name);
+    (void) ngx_autocert_close(cfd);
+
+    return rc;
+}
+#endif
+
+
 /*
  * Decide whether `name` needs an order now: true if no fullchain.pem is stored
  * yet, if it is invalid, or if it is inside its renewal window. Transient
@@ -2129,6 +2270,9 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t   priv;
     ngx_http_autocert_leaf_info_t  info;
     u_char      seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+    ngx_uint_t  recovered = 0;
+#endif
 
     if (read_result != NULL) {
         *read_result = NGX_OK;
@@ -2251,6 +2395,9 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                         || key_type == NGX_HTTP_AUTOCERT_KEY_RSA4096)
                            ? EVP_PKEY_RSA : EVP_PKEY_EC;
 
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+    read_again:
+#endif
         if (reuse_pool != NULL) {
             rc = ngx_http_autocert_reuse_cert_not_after(reuse_pool,
                      (char *) path, &not_after, &info, name,
@@ -2259,6 +2406,16 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
             rc = ngx_http_autocert_cert_not_after((char *) path, &not_after,
                      &info, name, (char *) key_path, cycle->log);
         }
+
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+        if (rc == NGX_DECLINED && !recovered) {
+            recovered = 1;
+            rc = ngx_autocert_name_recover(cycle, acf, name);
+            if (rc == NGX_OK) {
+                goto read_again;
+            }
+        }
+#endif
 
         if (rc != NGX_OK) {
             ngx_int_t  due = ngx_autocert_cert_read_due(rc);
@@ -2637,6 +2794,7 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     order->dns_propagation_delay = acf->dns_propagation_delay;
     order->dns_hook_timeout = acf->dns_hook_timeout;
     order->key_type = key_type; /* dual-cert: this variant's leaf key type */
+    order->key_default = !pqc && acf->key_type_default;
     order->store = acf->store;
     order->store_path = acf->path;
     order->pqc = pqc;
