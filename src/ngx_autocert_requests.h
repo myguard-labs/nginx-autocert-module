@@ -154,7 +154,8 @@ typedef enum {
     NGX_AUTOCERT_REQ_ISSUED = 3,  /* cert obtained + on disk */
     NGX_AUTOCERT_REQ_FAILED =
         4,                      /* order failed; retry gated by next_eligible */
-    NGX_AUTOCERT_REQ_DENIED = 5 /* rejected (cap/charset/policy); terminal */
+    NGX_AUTOCERT_REQ_DENIED = 5 /* bad name: final; over the cap: not stored,
+                                 * a later ensure() may succeed */
 } ngx_autocert_request_state_e;
 
 /* One runtime request. host bytes follow the node inline (str-rbtree

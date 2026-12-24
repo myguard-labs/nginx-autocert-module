@@ -258,6 +258,15 @@ policy_ 0 clean docs
 policy_ 1 bypass-yaml-extension runners
 policy_ 1 bypass-yaml-extension docs
 
+# docs reads .github/CI.md, not README.md: a workflow named only in the README
+# is still undocumented, a CI.md row for a missing workflow is a stale claim,
+# and a README path to a missing workflow is still a dead link.
+policy_msg_ docs-readme-only-mention docs 'extra\.yml exists under \.github/workflows/ but is not mentioned in \.github/CI\.md'
+policy_msg_ docs-ci-dead-row docs '\.github/CI\.md references \.github/workflows/nosuch\.yml'
+policy_msg_ docs-readme-dead-link docs 'README\.md references \.github/workflows/nosuch\.yml'
+policy_msg_ docs-ci-dead-table-row docs '\.github/CI\.md references \.github/workflows/nosuch\.yml'
+policy_msg_ docs-readme-dead-badge docs 'README\.md references \.github/workflows/nosuch\.yml'
+
 # `on: [pull_request]` / `on: pull_request` are the same trigger as the mapping
 # form; both used to skip the runner-trust check, as did an inline
 # pull_request_target.

@@ -128,8 +128,9 @@ ngx_int_t state = ngx_autocert_requests_ensure(my_conf->requests_zone, &host);
 
 switch (state) {
 case NGX_AUTOCERT_REQ_DENIED:
-    /* over the 64-name cap, or host failed charset/wildcard validation —
-     * terminal, do not retry this exact host without operator action. */
+    /* Over the 64-name cap, or a bad or wildcard name. A bad name stays
+     * denied. An over-cap host is not stored, so a later ensure() succeeds
+     * once a slot is free. */
     break;
 case NGX_AUTOCERT_REQ_UNKNOWN:
     /* zone missing/version-mismatched; autocert integration is off. */
