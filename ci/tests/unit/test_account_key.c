@@ -73,6 +73,10 @@ static const char  *foreign;        /* this name belongs to another user */
     } while (0)
 
 
+static u_char  logged[1024];
+static int     said_foreign, said_unknown;
+
+
 void
 ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
 #ifdef ngx_src_file
@@ -83,8 +87,22 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
 #ifdef ngx_src_file
     (void) filename;
 #endif
+    va_list  args;
+    u_char  *p;
+
     (void) level; (void) log; (void) err;
     refusals += strstr(fmt, "not application/problem+json") != NULL;
+
+    va_start(args, fmt);
+    p = ngx_vslprintf(logged, logged + sizeof(logged) - 1, fmt, args);
+    va_end(args);
+    *p = '\0';
+    if (strstr((char *) logged, "is not owned by") != NULL) {
+        said_foreign = 1;
+    }
+    if (strstr((char *) logged, "owner could not be checked") != NULL) {
+        said_unknown = 1;
+    }
 }
 
 
@@ -363,6 +381,15 @@ ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
 
 
 #define NGX_AUTOCERT_TEST_ROLLOVER_FAULT(name)  0
+/* The owner check of this inode answers owner_rc: NGX_ERROR is an owner that
+ * cannot be read (win32 only). */
+static ino_t      unknown_ino;
+static ngx_int_t  owner_rc = NGX_ERROR;
+#undef ngx_autocert_owner_check
+#define ngx_autocert_owner_check(fd, st, log)                                 \
+    ((void) (fd), (void) (log),                                               \
+     unknown_ino != 0 && (st)->st_ino == unknown_ino ? owner_rc               \
+     : (st)->st_uid == geteuid() ? NGX_OK : NGX_DECLINED)
 
 #include "account_key.inc"
 
@@ -1172,6 +1199,70 @@ test_parse_nomem(void)
 }
 
 
+/* A key or leftover with an unreadable or foreign owner: refused, and nothing
+ * is made, replaced or removed. */
+static void
+test_owner(void)
+{
+    file_t  key, next, now;
+
+    what = "owner";
+    path = BY_RENAME;
+    test_log.log_level = NGX_LOG_DEBUG;
+    reset();
+    CHECK(load() == NGX_OK, "no first key");
+    snap(KEY, &key);
+
+    unknown_ino = key.st.st_ino;
+    owner_rc = NGX_ERROR;
+    said_foreign = said_unknown = 0;
+    trace[0] = '\0';
+    CHECK(load() == NGX_ERROR, "key with an unreadable owner loaded");
+    CHECK(said_unknown && !said_foreign, "unreadable owner called foreign");
+    CHECK(trace[0] == '\0', "files changed: %s", trace);
+    CHECK(ngx_autocert_account_key_unchanged(dirfd_, KEY, key.st.st_ino,
+                                             &test_log) == 0,
+          "unreadable owner taken as unchanged");
+    snap(KEY, &now);
+    CHECK(same_file(&key, &now), "key changed");
+
+    owner_rc = NGX_DECLINED;
+    said_foreign = said_unknown = 0;
+    CHECK(load() == NGX_ERROR, "foreign key loaded");
+    CHECK(said_foreign && !said_unknown, "foreign owner not named");
+    unknown_ino = 0;
+    CHECK(ngx_autocert_account_key_unchanged(dirfd_, KEY, key.st.st_ino,
+                                             &test_log) == 1,
+          "own key not unchanged");
+
+    /* A pending key stays. */
+    path = PENDING;
+    CHECK(save_pending() == NGX_OK, "no pending key");
+    snap(NEXT, &next);
+    unknown_ino = next.st.st_ino;
+    owner_rc = NGX_ERROR;
+    said_foreign = said_unknown = 0;
+    trace[0] = '\0';
+    CHECK(load() == NGX_ERROR, "unreadable pending key accepted");
+    CHECK(said_unknown && !said_foreign, "unreadable owner called foreign");
+    CHECK(trace[0] == '\0', "files changed: %s", trace);
+    snap(NEXT, &now);
+    CHECK(same_file(&next, &now), "pending key changed");
+
+    /* So does a leftover stage: it may not be ours. */
+    reset();
+    path = BY_RENAME;
+    CHECK(load() == NGX_OK, "no first key");
+    put(STAGE, "partial", 7, 0600);
+    snap(STAGE, &next);
+    unknown_ino = next.st.st_ino;
+    trace[0] = '\0';
+    CHECK(load() == NGX_OK, "existing key refused");
+    CHECK(exists(STAGE), "stage with an unreadable owner removed");
+    unknown_ino = 0;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -1214,6 +1305,7 @@ main(int argc, char **argv)
     test_stage_object();
     test_leftover();
     refuse_native = 0;
+    test_owner();
     reset();
     (void) close(dirfd_);
     test_replies();

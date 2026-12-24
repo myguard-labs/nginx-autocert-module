@@ -12,6 +12,13 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "../../../src/ngx_autocert_shared.h"
+/* An owner that cannot be read (win32 only) or a foreign one, injected. */
+static ngx_int_t owner_fault;       /* NGX_OK (0): the real uid comparison */
+#undef ngx_autocert_owner_check
+#define ngx_autocert_owner_check(fd, st, log)                                 \
+    ((void) (fd), (void) (log),                                               \
+     owner_fault != NGX_OK ? owner_fault                                      \
+     : (st)->st_uid == geteuid() ? NGX_OK : NGX_DECLINED)
 /* The nsec identity cases need the build tree configured with this module,
  * whose config probes struct stat for st_mtim/st_ctim. */
 #if defined(__linux__) && !(NGX_AUTOCERT_HAVE_STAT_NSEC)
@@ -836,6 +843,50 @@ lookup(const char *host)
     return (ngx_autocert_cert_t *) ngx_str_rbtree_lookup(
         &ngx_autocert_cache_rbtree, &name,
         ngx_crc32_short(name.data, name.len));
+}
+
+/* The serving key: an unreadable owner is transient, never a reissue. */
+static void
+check_key_owner(const char *host)
+{
+    char         path[512];
+    ngx_str_t    pem;
+    ngx_pool_t  *pool;
+
+    pool = ngx_create_pool(4096, cycle.log);
+    CHECK(pool != NULL);
+    snprintf(path, sizeof(path), "%s/%s/privkey.pem", root, host);
+
+    owner_fault = NGX_ERROR;
+    CHECK(ngx_http_autocert_read_key(pool, path, &pem, cycle.log)
+          == NGX_ERROR);
+    CHECK(ngx_http_autocert_key_pairs_with(path, leaf, pool, cycle.log)
+          == NGX_ERROR);
+    /* A handshake refuses the pair all the same. */
+    SSL_free(serve(host, 0));
+
+    owner_fault = NGX_DECLINED;
+    CHECK(ngx_http_autocert_read_key(pool, path, &pem, cycle.log)
+          == NGX_ABORT);
+    CHECK(ngx_http_autocert_key_pairs_with(path, leaf, pool, cycle.log)
+          == NGX_ABORT);
+    ngx_cached_time->sec += 1;
+    SSL_free(serve(host, 0));
+
+    owner_fault = NGX_OK;
+    CHECK(ngx_http_autocert_key_pairs_with(path, leaf, pool, cycle.log)
+          == NGX_OK);
+    ngx_cached_time->sec += 1;
+    SSL_free(serve(host, 1));
+
+    CHECK(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/%s/fullchain.pem", root, host);
+    CHECK(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/%s", root, host);
+    CHECK(rmdir(path) == 0);
+
+    ngx_destroy_pool(pool);
+    puts("PASS serving key owner: unreadable, foreign, own, handshake");
 }
 
 static void
@@ -1764,6 +1815,25 @@ check_pq_snapshot_validity(void)
     check_pq_chain_expiry();
     ngx_worker = 0;
     check_pq_snapshot_content();
+
+    /* An owner that cannot be read is retried; only a foreign one orders.
+     * Header only: this snapshot has no chain for worker 0 to load. */
+    ngx_worker = 1;
+    pq_hdr_nb = "2026-12-17T16:22:44Z";
+    pq_hdr_na = "2027-03-17T16:22:44Z";
+    write_pq_snapshot("validity.example.com", "validity.example.com",
+                      "validity.example.com");
+    owner_fault = NGX_ERROR;
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_AGAIN);
+    owner_fault = NGX_DECLINED;
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_DECLINED);
+    owner_fault = NGX_OK;
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+          == NGX_OK);
+    remove_pq_snapshot("validity.example.com");
+    ngx_worker = 0;
 
     /* A store key that cannot name a snapshot path is deterministic. */
     seg.data = (u_char *) ".hidden";
@@ -5034,6 +5104,60 @@ check_log_limits(ngx_autocert_cert_t *cert)
     CHECK(log_lines == 4);
     write_key(key_path, leaf_key);
     RELOAD(NGX_OK);
+
+    /* A key the policy refuses is limited like any other rejection, and a
+     * silent failure (no key) does not use up the minute. */
+    check_step = "refused serving key";
+    times[1].tv_sec++;
+    CHECK(utimensat(AT_FDCWD, chain_path, times, 0) == 0);
+    ngx_cached_time->sec += 60;
+    CHECK(unlink(key_path) == 0);
+    log_lines = 0;
+    RELOAD(NGX_ERROR);
+    CHECK(log_lines == 0);
+    write_key(key_path, leaf_key);
+
+#define TWICE_ONE_LINE(text)                                                  \
+    log_lines = 0;                                                            \
+    RELOAD(NGX_ERROR);                                                        \
+    RELOAD(NGX_ERROR);                                                        \
+    CHECK(log_lines == 1 && strstr(last_error, (text)) != NULL);              \
+    ngx_cached_time->sec += 60;                                               \
+    RELOAD(NGX_ERROR);                                                        \
+    CHECK(log_lines == 2);                                                    \
+    ngx_cached_time->sec += 60
+
+    CHECK(chmod(key_path, 0640) == 0);
+    TWICE_ONE_LINE("accessible by group/other");
+
+    /* Callers of read_key still report every refusal. */
+    {
+        ngx_pool_t  *pool = ngx_create_pool(4096, cycle.log);
+        ngx_str_t    pem;
+
+        CHECK(pool != NULL);
+        log_lines = 0;
+        CHECK(ngx_http_autocert_read_key(pool, key_path, &pem,
+                                         &connection_log) == NGX_ABORT);
+        CHECK(ngx_http_autocert_read_key(pool, key_path, &pem,
+                                         &connection_log) == NGX_ABORT);
+        CHECK(log_lines == 2);
+        ngx_destroy_pool(pool);
+    }
+
+    CHECK(chmod(key_path, 0600) == 0);
+    owner_fault = NGX_DECLINED;
+    TWICE_ONE_LINE("not owned by the worker");
+    owner_fault = NGX_OK;
+
+    CHECK(unlink(key_path) == 0);
+    CHECK(mkdir(key_path, 0700) == 0);
+    TWICE_ONE_LINE("not a regular file");
+    CHECK(rmdir(key_path) == 0);
+#undef TWICE_ONE_LINE
+
+    write_key(key_path, leaf_key);
+    RELOAD(NGX_OK);
 #undef RELOAD
 
     ngx_cached_time->sec = start;
@@ -5050,7 +5174,8 @@ int main(void)
     ngx_slab_pool_t *slab;
     ngx_array_t names;
     ngx_str_t configured[] = { ngx_string("config.example.com"),
-                               ngx_string("*.wild.example.com") };
+                               ngx_string("*.wild.example.com"),
+                               ngx_string("owner.example.com") };
     ngx_autocert_cert_t *saved;
     SSL *held, *ssl;
     X509_EXTENSION *san;
@@ -5088,7 +5213,7 @@ int main(void)
     CHECK(ngx_autocert_requests_init_zone(&zone, NULL) == NGX_OK);
     ctx.requests_zone = &zone;
     names.elts = configured;
-    names.nelts = 2;
+    names.nelts = 3;
     ctx.names = &names;
     ctx.slot_mask = 1;
     ctx.slot_count = 1;
@@ -5125,6 +5250,8 @@ int main(void)
     SSL_free(serve("config.example.com", 1));
     CHECK(ngx_autocert_cache_pool->log == cycle.log);
     SSL_free(serve("sub.wild.example.com", 1));
+    write_leaf("owner.example.com");
+    check_key_owner("owner.example.com");
     check_pq_admit();
     check_pq_identifier();
     check_pq_snapshot_validity();

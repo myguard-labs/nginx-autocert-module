@@ -21,7 +21,7 @@ ACCOUNT="$ROOT/src/ngx_autocert_account.c"
 	for name in open_keydir dup json_safe read_marker read_key write \
 		publish_key save_key load_key single_header location url_comparable \
 		recovery_type bad_nonce_type str_eq kid_log_safe rollover_algorithms \
-		is_problem rollover_done submit; do
+		is_problem rollover_done submit key_unchanged; do
 		start=$(slice_find_start "$ACCOUNT" "ngx_autocert_account_$name")
 		slice_function "$ACCOUNT" "$start" "ngx_autocert_account_$name"
 	done

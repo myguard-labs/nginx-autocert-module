@@ -418,6 +418,14 @@ static ngx_int_t ngx_autocert_order_swap_dirs_at(ngx_autocert_order_t *, int,
 static ngx_int_t ngx_autocert_order_write_tmp_at(ngx_autocert_order_t *, int,
     const char *, ngx_str_t *, ngx_uint_t);
 
+/* The file whose owner cannot be read (win32 only), by inode. */
+static ino_t owner_unknown;
+#undef ngx_autocert_owner_check
+#define ngx_autocert_owner_check(fd, st, log)                                 \
+    ((void) (fd), (void) (log),                                               \
+     owner_unknown != 0 && (st)->st_ino == owner_unknown ? NGX_ERROR          \
+     : (st)->st_uid == geteuid() ? NGX_OK : NGX_DECLINED)
+
 #include "runtime_store.inc"
 
 static void
@@ -1404,6 +1412,14 @@ test_other_owner_errors(ngx_autocert_order_t *order, int cfd)
     write_faults = 0;
     check_text(cfd, LIVE "/fullchain.rsa.pem", chain);
     CHECK(!exists(cfd, ASIDE) && left_logs == 0, "nothing was left out");
+
+    /* An owner that cannot be read says nothing about the file. */
+    struct stat  key_st;
+    assert(fstatat(cfd, LIVE "/privkey.rsa.pem", &key_st, 0) == 0);
+    owner_unknown = key_st.st_ino;
+    check_refused(order, cfd, "key owner not readable");
+    owner_unknown = 0;
+    CHECK(!exists(cfd, ASIDE) && left_logs == 0, "unknown owner left out");
 
     /* No name for the old files, for another reason than taken names. */
     make_foreign(cfd, in_dir(LIVE, pair_name[1][0]), 0600);

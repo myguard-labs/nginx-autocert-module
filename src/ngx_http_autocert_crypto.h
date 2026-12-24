@@ -300,6 +300,9 @@ ngx_int_t ngx_http_autocert_read_pem(ngx_pool_t *pool, int fd, off_t fsize,
     ngx_str_t *out);
 ngx_int_t ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path,
     ngx_str_t *out, ngx_log_t *log);
+/* As above, with the level of the refusal lines; *said: one was written. */
+ngx_int_t ngx_http_autocert_read_key_at(ngx_pool_t *pool, const char *path,
+    ngx_str_t *out, ngx_log_t *log, ngx_uint_t level, ngx_uint_t *said);
 
 /* Check the PEM after the leaf; optionally retain intermediates in chain.
  * The caller owns the BIO and any certificates added to the stack. */
