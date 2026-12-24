@@ -18,6 +18,7 @@
 
 #include "ngx_autocert_alpn.h"
 #include "ngx_autocert_ident.h"
+#include "ngx_autocert_requests.h"
 #include "ngx_http_autocert_crypto.h"
 
 
@@ -221,31 +222,13 @@ ngx_autocert_alpn_lookup(ngx_autocert_alpn_sh_t *sh, ngx_str_t *domain,
 /* A different certificate store lock on reload can let two drivers share
  * this zone. Keep a published pair whenever its owner might still need it. */
 static ngx_uint_t
-ngx_autocert_alpn_owner_busy(ngx_pid_t owner)
+ngx_autocert_alpn_owner_busy(ngx_pid_t owner, uint64_t publication)
 {
-#if (NGX_WIN32)
-    HANDLE  process;
-    DWORD   status;
-#endif
-
-    if (owner == 0) {
-        return 0;
-    }
-    if (owner == ngx_pid) {
-        return 1;
-    }
-
-#if (NGX_WIN32)
-    process = OpenProcess(SYNCHRONIZE, FALSE, owner);
-    if (process == NULL) {
-        return GetLastError() != ERROR_INVALID_PARAMETER;
-    }
-    status = WaitForSingleObject(process, 0);
-    CloseHandle(process);
-    return status != WAIT_OBJECT_0;
-#else
-    return owner < 0 || kill(owner, 0) == 0 || ngx_errno != NGX_ESRCH;
-#endif
+    /* The high half is the owner's incarnation, 0 in a pair that an older
+     * version published. */
+    return owner != 0
+           && !ngx_autocert_requests_owner_gone(owner,
+                                                (uint32_t) (publication >> 32));
 }
 
 
@@ -256,6 +239,7 @@ ngx_autocert_alpn_busy(ngx_shm_zone_t *shm_zone, ngx_str_t *domain)
     ngx_autocert_alpn_node_t  *an;
     ngx_pid_t                owner;
     uint32_t                 hash;
+    uint64_t                 publication;
 
     if (domain->len == 0 || domain->len > NGX_AUTOCERT_ALPN_DOMAIN_MAX) {
         return 0;
@@ -267,9 +251,10 @@ ngx_autocert_alpn_busy(ngx_shm_zone_t *shm_zone, ngx_str_t *domain)
     ngx_shmtx_lock(&shpool->mutex);
     an = ngx_autocert_alpn_lookup(shpool->data, domain, hash);
     owner = an == NULL ? 0 : an->owner_pid;
+    publication = an == NULL ? 0 : an->publication;
     ngx_shmtx_unlock(&shpool->mutex);
 
-    return ngx_autocert_alpn_owner_busy(owner);
+    return ngx_autocert_alpn_owner_busy(owner, publication);
 }
 
 
@@ -280,7 +265,7 @@ ngx_autocert_alpn_store(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
     ngx_slab_pool_t           *shpool;
     ngx_autocert_alpn_sh_t    *sh;
     ngx_autocert_alpn_node_t  *an;
-    uint32_t                   hash;
+    uint32_t                   hash, incarnation;
     u_char                    *cp, *kp;
 
     if (domain->len == 0 || domain->len > NGX_AUTOCERT_ALPN_DOMAIN_MAX
@@ -302,14 +287,18 @@ ngx_autocert_alpn_store(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
                    "autocert: alpn set \"%V\" cert %uz bytes key %uz bytes",
                    domain, cert->len, key->len);
 
+    incarnation = publication != NULL ? ngx_autocert_requests_incarnation() : 0;
+
     ngx_shmtx_lock(&shpool->mutex);
 
     an = ngx_autocert_alpn_lookup(sh, domain, hash);
-    if (an != NULL && ngx_autocert_alpn_owner_busy(an->owner_pid)) {
+    if (an != NULL
+        && ngx_autocert_alpn_owner_busy(an->owner_pid, an->publication))
+    {
         ngx_shmtx_unlock(&shpool->mutex);
         return NGX_BUSY;
     }
-    if (publication != NULL && sh->last_publication == UINT64_MAX) {
+    if (publication != NULL && sh->last_publication >= 0xffffffff) {
         ngx_shmtx_unlock(&shpool->mutex);
         return NGX_ERROR;
     }
@@ -392,7 +381,8 @@ published:
         an->publication = 0;
     } else {
         an->owner_pid = ngx_pid;
-        an->publication = ++sh->last_publication;
+        an->publication = ((uint64_t) incarnation << 32)
+                          | ++sh->last_publication;
         *publication = an->publication;
     }
 

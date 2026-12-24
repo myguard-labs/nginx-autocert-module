@@ -23,10 +23,36 @@
 
 #include "test_slab.h"
 
-#include "../../../src/ngx_autocert_requests.h"
-
 #include <stdarg.h>
 #include <stdio.h>
+
+/* The owner lookup reads the system through these calls; the shims below can
+ * refuse, interrupt or count them. */
+static int      test_kill(pid_t pid, int sig);
+#define kill(pid, sig)         test_kill(pid, sig)
+#if (NGX_LINUX)
+static int      test_open(const char *path, int flags);
+static ssize_t  test_read(int fd, void *buf, size_t size);
+#define open(path, flags)      test_open(path, flags)
+#define read(fd, buf, size)    test_read(fd, buf, size)
+#elif (NGX_FREEBSD)
+static int      test_sysctl(int *mib, void *old, size_t *len);
+#define sysctl(mib, n, old, len, new, newlen)  test_sysctl(mib, old, len)
+#endif
+
+/* The production TU itself, for its static parsers. The linker wraps no call
+ * to a function that this TU defines, so redirect the log call here. */
+void            __wrap_ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
+    ngx_err_t err, const char *fmt, ...);
+#define ngx_log_error_core     __wrap_ngx_log_error_core
+
+#include "../../../src/ngx_autocert_requests.c"
+
+#undef ngx_log_error_core
+#undef kill
+#undef open
+#undef read
+#undef sysctl
 
 
 static int          failures;
@@ -1309,6 +1335,527 @@ gc_find(ngx_shm_zone_t *zone, ngx_str_t *host)
     return NULL;
 }
 
+#if (NGX_LINUX || NGX_FREEBSD)
+
+static struct {
+    unsigned  reads;         /* lookups of a start time */
+    unsigned  refuse_own;    /* our own start time cannot be read */
+    unsigned  refuse_other;  /* that of another process cannot be read */
+    unsigned  interrupt_open;  /* this many calls end with EINTR first */
+    unsigned  interrupt_read;
+    unsigned  read_error;    /* read() fails after the open */
+    unsigned  short_reads;   /* read() returns one byte at a time */
+    int       clock_step;    /* FreeBSD: boot time and ki_start moved */
+    unsigned  clock_moves;   /* FreeBSD: a step during the lookup */
+    int       kill_error;
+} probe;
+
+
+static int
+test_kill(pid_t pid, int sig)
+{
+    if (probe.kill_error) {
+        errno = probe.kill_error;
+        return -1;
+    }
+    return kill(pid, sig);
+}
+
+
+#if (NGX_LINUX)
+
+static int
+test_open(const char *path, int flags)
+{
+    CHECK((flags & O_CLOEXEC) && (flags & O_ACCMODE) == O_RDONLY,
+          "owner lookup: opens read-only and close-on-exec");
+    probe.reads++;
+    if (probe.interrupt_open) {
+        probe.interrupt_open--;
+        errno = EINTR;
+        return -1;
+    }
+    /* Without the status file our own stat proves nothing. */
+    if (strcmp(path, "/proc/self/status") == 0 ? probe.refuse_own
+                                               : probe.refuse_other)
+    {
+        errno = EACCES;
+        return -1;
+    }
+    return open(path, flags);
+}
+
+
+static ssize_t
+test_read(int fd, void *buf, size_t size)
+{
+    if (probe.interrupt_read) {
+        probe.interrupt_read--;
+        errno = EINTR;
+        return -1;
+    }
+    if (probe.read_error) {
+        errno = EIO;
+        return -1;
+    }
+    return read(fd, buf, probe.short_reads ? 1 : size);
+}
+
+
+/* Field 22 of a process whose name has no ")", read without the module. */
+static uint32_t
+system_incarnation(pid_t pid)
+{
+    char                path[64];
+    int                 n;
+    FILE               *f;
+    unsigned long long  start = 0;
+
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int) pid);
+    f = fopen(path, "r");
+    if (f == NULL) {
+        return 0;
+    }
+    n = fscanf(f, "%*d (%*[^)]) %*c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s"
+               " %*s %*s %*s %*s %*s %*s %*s %*s %llu", &start);
+    fclose(f);
+    return n == 1 ? (uint32_t) (start % 2147483647) + 1 : 0;
+}
+
+
+/* "<pid> (<name>) S 4 5 ... 21 <start> 23 24", as the kernel writes it */
+static size_t
+make_stat(char *buf, size_t size, const char *pid, const char *name,
+    const char *start)
+{
+    int     i;
+    size_t  n;
+
+    n = snprintf(buf, size, "%s (%s) S", pid, name);
+    for (i = 4; i < 22; i++) {
+        n += snprintf(buf + n, size - n, " %d", i);
+    }
+    n += snprintf(buf + n, size - n, " %s 23 24\n", start);
+    return n;
+}
+
+
+static uint32_t
+parse_stat(const char *pid, const char *name, const char *start)
+{
+    char    buf[512];
+    size_t  n;
+
+    n = make_stat(buf, sizeof(buf), pid, name, start);
+    return ngx_autocert_requests_parse_stat((u_char *) buf, n, 42);
+}
+
+
+static void
+test_owner_parsers(void)
+{
+    char        buf[512];
+    size_t      i, n, end;
+    ngx_uint_t  early = 0;
+
+    CHECK(ngx_autocert_requests_fold_start(0) == 1
+          && ngx_autocert_requests_fold_start(0x7ffffffe) == 0x7fffffff
+          && ngx_autocert_requests_fold_start(0x7fffffff) == 1
+          && ngx_autocert_requests_fold_start(UINT64_MAX) != 0,
+          "incarnation: 31 bits, never 0");
+
+    CHECK(parse_stat("42", "nginx", "9000") == 9001,
+          "stat: field 22 is the start time");
+    CHECK(parse_stat("42", "a) R 1 (b c) d", "9000") == 9001
+          && parse_stat("42", ")))", "9000") == 9001
+          && parse_stat("42", "", "9000") == 9001,
+          "stat: the name may hold spaces and parentheses, or nothing");
+    CHECK(parse_stat("421", "nginx", "9000") == 0
+          && parse_stat("4", "nginx", "9000") == 0
+          && parse_stat("", "nginx", "9000") == 0,
+          "stat: another PID in field 1 is refused");
+    CHECK(parse_stat("42", "nginx", "") == 0
+          && parse_stat("42", "nginx", "x9") == 0
+          && parse_stat("42", "nginx", "9x") == 0
+          && parse_stat("42", "nginx", "-9") == 0,
+          "stat: a start time that is no number is refused");
+    CHECK(parse_stat("42", "nginx", "18446744073709551616") == 0
+          && parse_stat("42", "nginx", "99999999999999999999999") == 0,
+          "stat: a start time over 64 bits is refused");
+
+    n = make_stat(buf, sizeof(buf), "42", "nginx", "9000");
+    end = strstr(buf, " 9000 ") - buf + sizeof(" 9000 ") - 1;
+    for (i = 0; i < end; i++) {
+        early += ngx_autocert_requests_parse_stat((u_char *) buf, i, 42) != 0;
+    }
+    CHECK(early == 0, "stat: a short read never gives a cut number");
+    CHECK(end < n
+          && ngx_autocert_requests_parse_stat((u_char *) buf, end, 42) == 9001,
+          "stat: the space after field 22 completes it");
+    CHECK(ngx_autocert_requests_parse_stat((u_char *) "42 (nginx S 1 2", 15, 42)
+          == 0, "stat: a name without an end is refused");
+
+#define SAME_NS(text)                                                         \
+    ngx_autocert_requests_same_pid_ns((u_char *) text, sizeof(text) - 1, 42)
+
+    CHECK(SAME_NS("Name:\tnginx\nNSpid:\t42\nNSpgid:\t42\n"),
+          "PID namespace: one number, ours, is our namespace");
+    CHECK(!SAME_NS("Name:\tnginx\nNSpid:\t42\t42\nNSpgid:\t42\t42\n")
+          && !SAME_NS("Name:\tnginx\nNSpid:\t900\t42\nNSpgid:\t900\t42\n"),
+          "PID namespace: an outer /proc is refused, also with an equal PID");
+    CHECK(!SAME_NS("Name:\tnginx\nNSpid:\t421\nPid:\t42\n")
+          && !SAME_NS("Name:\tnginx\nPid:\t42\n")
+          && !SAME_NS("Name:\tnginx\nNSpid:\t42")
+          && !SAME_NS(""),
+          "PID namespace: another PID, no line or a cut line is refused");
+#undef SAME_NS
+}
+
+#else /* NGX_FREEBSD */
+
+/* The real calls, optionally with a clock that was stepped: that moves the
+ * boot time and, with it, every ki_start. */
+static int
+test_sysctl(int *mib, void *old, size_t *len)
+{
+    int                 rc;
+    static unsigned     boots;
+    struct kinfo_proc  *kp;
+
+    if (mib[1] == KERN_BOOTTIME) {
+        rc = sysctl(mib, 2, old, len, NULL, 0);
+        ((struct timeval *) old)->tv_sec += probe.clock_step;
+        if (probe.clock_moves && (++boots & 1) == 0) {
+            ((struct timeval *) old)->tv_sec++;
+        }
+        return rc;
+    }
+
+    probe.reads++;
+    if (mib[3] == getpid() ? probe.refuse_own : probe.refuse_other) {
+        errno = ESRCH;
+        return -1;
+    }
+    rc = sysctl(mib, 4, old, len, NULL, 0);
+    kp = old;
+    kp->ki_start.tv_sec += probe.clock_step;
+    return rc;
+}
+
+#endif
+
+
+/* The child runs until it is killed. */
+static pid_t
+live_process(void)
+{
+    pid_t  pid;
+
+    pid = fork();
+    if (pid == 0) {
+        for ( ;; ) {
+            pause();
+        }
+    }
+    return pid;
+}
+
+
+static void
+reap(pid_t pid)
+{
+    (void) kill(pid, SIGKILL);
+    (void) waitpid(pid, NULL, 0);
+}
+
+
+/* In a child, so that no value of its own is known yet. */
+static int
+own_value_in_child(uint32_t parent)
+{
+    uint32_t  other = parent % 0x7fffffff + 1;
+    int       bad;
+
+    failures = 0;
+    probe.refuse_own = 1;
+    CHECK(ngx_autocert_requests_incarnation() == 0,
+          "own incarnation: not inherited over a fork");
+    CHECK(ngx_autocert_requests_owner_gone(getppid(), other) == 0,
+          "owner: nothing is compared while our own value is unknown");
+    CHECK(ngx_autocert_requests_owner_gone(getpid(), other) == 0,
+          "owner: our own PID stays while our own value is unknown");
+    CHECK(ngx_autocert_requests_owner_gone(getppid(), other) == 0
+          && (ngx_pid_t) -ngx_autocert_requests_own_claim(getpid()) == getpid()
+          && ngx_autocert_requests_own_claim(getpid()) == -(time_t) getpid(),
+          "claim: plain -PID without an incarnation");
+    probe.refuse_own = 0;
+#if (NGX_LINUX)
+    probe.interrupt_open = 2;
+    probe.interrupt_read = 2;
+    probe.short_reads = 1;
+    CHECK(ngx_autocert_requests_incarnation() == system_incarnation(getpid()),
+          "own incarnation: a failure is not kept, EINTR and short reads work");
+    probe.short_reads = 0;
+#else
+    CHECK(ngx_autocert_requests_incarnation() != 0,
+          "own incarnation: a failure is not kept");
+#endif
+    CHECK(ngx_autocert_requests_owner_gone(getppid(), other) == 1,
+          "owner: compared once our own value is known");
+    bad = failures;
+    fflush(NULL);
+    _exit(bad ? 1 : 0);
+}
+
+
+static void
+test_owner_incarnation(void)
+{
+    int       fd, status = -1;
+    pid_t     live, child;
+    uint32_t  own, right, wrong, own_wrong;
+
+    fd = dup(2);
+    close(fd);
+
+    own = ngx_autocert_requests_incarnation();
+    CHECK(own != 0 && own <= 0x7fffffff, "own incarnation: known, 31 bits");
+
+    probe.refuse_own = 1;
+    CHECK(ngx_autocert_requests_incarnation() == own,
+          "own incarnation: read once");
+    probe.refuse_own = 0;
+
+    child = fork();
+    if (child == 0) {
+        own_value_in_child(own);
+    }
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && status == 0,
+          "own incarnation: the cases in the child pass");
+
+    live = live_process();
+    if (live <= 0) {
+        CHECK(0, "owner: start a live process");
+        return;
+    }
+    right = ngx_autocert_requests_read_incarnation(live);
+#if (NGX_LINUX)
+    CHECK(own == system_incarnation(getpid())
+          && right == system_incarnation(live),
+          "incarnation: matches the system for us and for another process");
+#endif
+    CHECK(right != 0, "owner: the start time of a live process is known");
+    wrong = right % 0x7fffffff + 1;
+    own_wrong = own % 0x7fffffff + 1;
+
+    CHECK(ngx_autocert_requests_owner_gone(live, right) == 0,
+          "owner: a live process with its own incarnation stays");
+    CHECK(ngx_autocert_requests_owner_gone(live, wrong) == 1,
+          "owner: a recycled PID is gone");
+    probe.reads = 0;
+    CHECK(ngx_autocert_requests_owner_gone(live, 0) == 0 && probe.reads == 0,
+          "owner: a live PID without an incarnation stays, without a lookup");
+    CHECK(ngx_autocert_requests_owner_gone(getpid(), own) == 0
+          && ngx_autocert_requests_owner_gone(getpid(), 0) == 0,
+          "owner: our own claim stays, tagged or not");
+    CHECK(ngx_autocert_requests_owner_gone(getpid(), own_wrong) == 1,
+          "owner: our own PID with another incarnation is gone");
+    CHECK(ngx_autocert_requests_owner_gone(0, wrong) == 0
+          && ngx_autocert_requests_owner_gone(-1, wrong) == 0
+          && ngx_autocert_requests_owner_gone(-live, wrong) == 0,
+          "owner: PID 0 and a negative PID are never gone");
+
+    probe.refuse_other = 1;
+    CHECK(ngx_autocert_requests_owner_gone(live, wrong) == 0,
+          "owner: an unreadable start time keeps the owner");
+    probe.refuse_other = 0;
+#if (NGX_LINUX)
+    probe.read_error = 1;
+    CHECK(ngx_autocert_requests_owner_gone(live, wrong) == 0,
+          "owner: a failed read keeps the owner");
+    probe.read_error = 0;
+#else
+    probe.clock_step = 3600;
+    CHECK(ngx_autocert_requests_owner_gone(live, right) == 0,
+          "owner: a clock step does not change an incarnation");
+    probe.clock_step = 0;
+    probe.clock_moves = 1;
+    CHECK(ngx_autocert_requests_owner_gone(live, wrong) == 0,
+          "owner: a clock step during the lookup keeps the owner");
+    probe.clock_moves = 0;
+#endif
+
+    probe.kill_error = EPERM;
+    CHECK(ngx_autocert_requests_owner_gone(live, right) == 0
+          && ngx_autocert_requests_owner_gone(live, 0) == 0,
+          "owner: a refused signal is a live process");
+    probe.kill_error = ESRCH;
+    probe.reads = 0;
+    CHECK(ngx_autocert_requests_owner_gone(live, right) == 1
+          && ngx_autocert_requests_owner_gone(live, 0) == 1
+          && probe.reads == 0,
+          "owner: no such process is gone, without a lookup");
+    probe.kill_error = 0;
+
+    reap(live);
+    CHECK(ngx_autocert_requests_owner_gone(live, right) == 1,
+          "owner: gone after its exit");
+
+    CHECK(dup(2) == fd, "owner lookup: leaves no descriptor open");
+    close(fd);
+}
+
+
+/* One PENDING node with this claim: does either entry point take it? */
+static ngx_uint_t
+claim_taken(ngx_shm_zone_t *zone, ngx_pool_t *pool, ngx_array_t *out,
+    ngx_autocert_request_t *rn, time_t claim, ngx_uint_t idle_driver)
+{
+    ngx_int_t  n;
+
+    rn->state = NGX_AUTOCERT_REQ_PENDING;
+    rn->last_attempt = claim;
+    out->nelts = 0;
+    n = idle_driver
+        ? ngx_autocert_requests_drain_idle_driver(zone, pool, out, 60)
+        : ngx_autocert_requests_drain(zone, pool, out, 1);
+
+    CHECK(n == (ngx_int_t) out->nelts && rn->state == NGX_AUTOCERT_REQ_PENDING
+          && rn->last_attempt
+             == (n == 1 ? ngx_autocert_requests_own_claim(getpid()) : claim),
+          "claim: stamped as ours when taken, untouched when kept");
+    return n == 1;
+}
+
+
+#if (NGX_TIME_T_SIZE >= 8)
+
+static time_t
+tagged(uint32_t incarnation, pid_t pid)
+{
+    return -(time_t) (((uint64_t) incarnation << 32) | (uint32_t) pid);
+}
+
+#endif
+
+
+static void
+test_claim_incarnation(void)
+{
+    ngx_shm_zone_t          *zone;
+    ngx_pool_t              *pool;
+    ngx_array_t             *out;
+    ngx_autocert_request_t  *rn;
+    ngx_str_t                host = S("recycled-owner.example.com");
+    ngx_uint_t               idle;
+    pid_t                    live;
+    time_t                   now = ngx_time();
+    uint32_t                 own, right, wrong, own_wrong;
+
+    zone = ngx_autocert_test_zone_create();
+    pool = ngx_create_pool(4096, ngx_cycle->log);
+    live = live_process();
+    if (zone == NULL || pool == NULL || live <= 0
+        || ngx_autocert_requests_init_zone(zone, NULL) != NGX_OK
+        || (out = ngx_array_create(pool, 1, sizeof(ngx_str_t))) == NULL)
+    {
+        CHECK(0, "claim incarnation: prepare fixture");
+        if (live > 0) {
+            reap(live);
+        }
+        return;
+    }
+    (void) ngx_autocert_requests_ensure(zone, &host);
+    CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 1,
+          "claim incarnation: claim a new name");
+    rn = gc_find(zone, &host);
+
+    own = ngx_autocert_requests_incarnation();
+    right = ngx_autocert_requests_read_incarnation(live);
+
+    CHECK(rn->last_attempt < 0
+          && (ngx_pid_t) -rn->last_attempt == getpid(),
+          "claim: an older version reads our PID");
+
+#if (NGX_TIME_T_SIZE >= 8)
+
+    wrong = right % 0x7fffffff + 1;
+    own_wrong = own % 0x7fffffff + 1;
+
+    CHECK(rn->last_attempt == tagged(own, getpid()),
+          "claim: carries our incarnation above the PID");
+    CHECK((ngx_pid_t) -tagged(0x7fffffff, 0x7fffffff) == 0x7fffffff
+          && tagged(0x7fffffff, 0x7fffffff) < 0,
+          "claim: the largest PID and incarnation fit");
+
+    for (idle = 0; idle < 2; idle++) {
+        CHECK(claim_taken(zone, pool, out, rn, tagged(wrong, live), idle),
+              "claim: a recycled PID gives the name back");
+        CHECK(!claim_taken(zone, pool, out, rn, tagged(right, live), idle),
+              "claim: a live owner keeps the name");
+        CHECK(!claim_taken(zone, pool, out, rn, -(time_t) live, idle),
+              "claim: an untagged claim of a live PID is kept");
+        CHECK(!claim_taken(zone, pool, out, rn, now, idle)
+              && !claim_taken(zone, pool, out, rn, 0, idle),
+              "claim: a timestamp is no owner");
+        CHECK(claim_taken(zone, pool, out, rn, tagged(own_wrong, getpid()),
+                          idle),
+              "claim: our own PID with another incarnation gives it back");
+        CHECK(claim_taken(zone, pool, out, rn, tagged(own, getpid()), idle)
+              == idle
+              && claim_taken(zone, pool, out, rn, -(time_t) getpid(), idle)
+                 == idle,
+              "claim: only the idle driver takes back its own claim");
+
+        probe.refuse_other = 1;
+        CHECK(!claim_taken(zone, pool, out, rn, tagged(wrong, live), idle),
+              "claim: an unreadable start time keeps the claim");
+        probe.refuse_other = 0;
+
+        rn->next_eligible = now + 60;
+        CHECK(!claim_taken(zone, pool, out, rn, tagged(wrong, live), idle),
+              "claim: a recycled PID still waits for the deadline");
+        rn->next_eligible = 0;
+    }
+
+    rn->last_seen = now - 61;
+    CHECK(!claim_taken(zone, pool, out, rn, tagged(wrong, live), 1),
+          "claim: a recycled PID past the idle TTL is left to GC");
+    rn->last_seen = now;
+
+#else
+
+    (void) own_wrong;
+    (void) wrong;
+    CHECK(own != 0 && right != 0 && rn->last_attempt == -(time_t) getpid(),
+          "claim: a 32-bit time_t carries the PID only");
+    for (idle = 0; idle < 2; idle++) {
+        CHECK(!claim_taken(zone, pool, out, rn, -(time_t) live, idle)
+              && !claim_taken(zone, pool, out, rn, now, idle),
+              "claim: a live owner keeps the name, a timestamp is no owner");
+    }
+
+#endif
+
+    reap(live);
+    CHECK(claim_taken(zone, pool, out, rn, -(time_t) live, 0),
+          "claim: an untagged claim of a dead PID gives the name back");
+
+    ngx_destroy_pool(pool);
+    ngx_autocert_test_zone_destroy();
+}
+
+#else
+
+static int
+test_kill(pid_t pid, int sig)
+{
+    return kill(pid, sig);
+}
+
+#endif
+
+
 static void
 test_abandoned_claim(void)
 {
@@ -1427,7 +1974,6 @@ test_interrupted_claim(void)
     ngx_uint_t               states[] = { NGX_AUTOCERT_REQ_REQUESTED,
                                           NGX_AUTOCERT_REQ_FAILED };
     time_t                   now = ngx_time();
-    time_t                   self = -(time_t) ngx_getpid();
 
     zone = ngx_autocert_test_zone_create();
     CHECK(zone != NULL, "interrupted claim: create zone");
@@ -1459,7 +2005,7 @@ test_interrupted_claim(void)
         out->nelts = 0;
         CHECK(ngx_autocert_requests_drain(zone, pool, out, 1) == 1
               && rn->state == NGX_AUTOCERT_REQ_PENDING
-              && rn->last_attempt == self,
+              && (ngx_pid_t) -rn->last_attempt == ngx_getpid(),
               "interrupted claim: published tag alone does not strand a node");
     }
 
@@ -1489,7 +2035,8 @@ test_interrupted_claim(void)
           && out->nelts == 1,
           "same PID: idle driver reclaims at the deadline");
     CHECK(gc_find(zone, &host) == rn
-          && rn->state == NGX_AUTOCERT_REQ_PENDING && rn->last_attempt == self
+          && rn->state == NGX_AUTOCERT_REQ_PENDING
+          && (ngx_pid_t) -rn->last_attempt == ngx_getpid()
           && rn->available == 1 && rn->fail_count == 1 && rn->last_seen == now,
           "same PID: identity, availability, failure streak and age survive");
     out->nelts = 0;
@@ -2033,6 +2580,13 @@ main(void)
     test_list_issued();
     test_abandoned_claim();
     test_interrupted_claim();
+#if (NGX_LINUX || NGX_FREEBSD)
+#if (NGX_LINUX)
+    test_owner_parsers();
+#endif
+    test_owner_incarnation();
+    test_claim_incarnation();
+#endif
     test_gc();
     test_gc_failing();
     test_gc_logs();

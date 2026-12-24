@@ -13,6 +13,10 @@
 
 #include "ngx_autocert_requests.h"
 
+#if (NGX_FREEBSD)
+#include <sys/user.h>
+#endif
+
 
 /* Retry backoff: base doubled per failure, clamped. Used by set_state(FAILED)
  * only when the caller passes next_eligible == 0 (0 => "compute it for me"). */
@@ -578,38 +582,357 @@ ngx_autocert_requests_available(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
 }
 
 
+#if (NGX_LINUX || NGX_FREEBSD || NGX_WIN32)
+
+/* Fold a process start time into an incarnation, 1 to 2^31-1. */
+static uint32_t
+ngx_autocert_requests_fold_start(uint64_t start)
+{
+    return (uint32_t) (start % 0x7fffffff) + 1;
+}
+
+#endif
+
+
+#if (NGX_LINUX)
+
+/* Read at most `size` bytes of a /proc file. Returns 0 on any failure. */
+static size_t
+ngx_autocert_requests_read_proc(const u_char *path, u_char *buf, size_t size)
+{
+    int      fd;
+    size_t   len;
+    ssize_t  n;
+
+    do {
+        fd = open((const char *) path, O_RDONLY|O_CLOEXEC);
+    } while (fd == -1 && ngx_errno == NGX_EINTR);
+
+    if (fd == -1) {
+        return 0;
+    }
+
+    len = 0;
+
+    while (len < size) {
+        n = read(fd, buf + len, size - len);
+
+        if (n == -1) {
+            if (ngx_errno == NGX_EINTR) {
+                continue;
+            }
+            len = 0;
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        len += (size_t) n;
+    }
+
+    (void) close(fd);
+
+    return len;
+}
+
+
+/* Does this /proc/self/status show our PID namespace? An outer namespace's
+ * /proc lists more than one number for us, and there our PIDs name other
+ * processes. The same PID in /proc/self/stat could be a coincidence. */
+static ngx_uint_t
+ngx_autocert_requests_same_pid_ns(const u_char *buf, size_t len, ngx_pid_t pid)
+{
+    u_char  line[sizeof("\nNSpid:\t\n") + NGX_INT64_LEN];
+    size_t  i, n;
+
+    n = ngx_sprintf(line, "\nNSpid:\t%P\n", pid) - line;
+
+    for (i = 0; i + n <= len; i++) {
+        if (ngx_memcmp(buf + i, line, n) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* The start time in clock ticks since boot, field 22 of /proc/<pid>/stat, as
+ * an incarnation. A clock step does not change it. 0: cannot be parsed. */
+static uint32_t
+ngx_autocert_requests_parse_stat(const u_char *buf, size_t len, ngx_pid_t pid)
+{
+    u_char         head[NGX_INT64_LEN + sizeof(" (")];
+    size_t         n;
+    uint64_t       start;
+    ngx_uint_t     spaces;
+    const u_char  *p, *digits, *last;
+
+    n = ngx_sprintf(head, "%P (", pid) - head;
+
+    if (len < n || ngx_memcmp(buf, head, n) != 0) {
+        return 0;
+    }
+
+    last = buf + len;
+
+    /* The process name can hold spaces and ")", so start at the last ")". */
+    for (p = last; p > buf && p[-1] != ')'; p--) { /* void */ }
+
+    if (p == buf) {
+        return 0;
+    }
+
+    /* Field 3 follows the first space from here. */
+    for (spaces = 0; spaces < 20; p++) {
+        if (p == last) {
+            return 0;
+        }
+        if (*p == ' ') {
+            spaces++;
+        }
+    }
+
+    start = 0;
+
+    for (digits = p; p < last && *p >= '0' && *p <= '9'; p++) {
+        if (start > (UINT64_MAX - 9) / 10) {
+            return 0;
+        }
+        start = start * 10 + (*p - '0');
+    }
+
+    /* Without the next space the number may be cut off. */
+    if (p == digits || p == last || *p != ' ') {
+        return 0;
+    }
+
+    return ngx_autocert_requests_fold_start(start);
+}
+
+#endif
+
+
+#if (NGX_WIN32)
+
+/* The creation time never changes. 0: not readable through this handle. */
+static uint32_t
+ngx_autocert_requests_read_incarnation(HANDLE process)
+{
+    FILETIME  created, exited, kernel, user;
+
+    if (GetProcessTimes(process, &created, &exited, &kernel, &user) == 0) {
+        return 0;
+    }
+
+    return ngx_autocert_requests_fold_start(
+               ((uint64_t) created.dwHighDateTime << 32)
+               | created.dwLowDateTime);
+}
+
+#else
+
+/* 0: the start time of this process cannot be read. */
+static uint32_t
+ngx_autocert_requests_read_incarnation(ngx_pid_t pid)
+{
+#if (NGX_LINUX)
+
+    u_char  path[sizeof("/proc//stat") + NGX_INT64_LEN];
+    u_char  buf[512];
+    size_t  len;
+
+    ngx_sprintf(path, "/proc/%P/stat%Z", pid);
+
+    len = ngx_autocert_requests_read_proc(path, buf, sizeof(buf));
+
+    return ngx_autocert_requests_parse_stat(buf, len, pid);
+
+#elif (NGX_FREEBSD)
+
+    int                boot_mib[2], proc_mib[4];
+    size_t             len;
+    int64_t            start;
+    struct timeval     before, after;
+    struct kinfo_proc  kp;
+
+    boot_mib[0] = CTL_KERN;
+    boot_mib[1] = KERN_BOOTTIME;
+
+    proc_mib[0] = CTL_KERN;
+    proc_mib[1] = KERN_PROC;
+    proc_mib[2] = KERN_PROC_PID;
+    proc_mib[3] = pid;
+
+    len = sizeof(before);
+    if (sysctl(boot_mib, 2, &before, &len, NULL, 0) == -1
+        || len != sizeof(before))
+    {
+        return 0;
+    }
+
+    len = sizeof(kp);
+    if (sysctl(proc_mib, 4, &kp, &len, NULL, 0) == -1
+        || len != sizeof(kp) || kp.ki_structsize != (int) sizeof(kp)
+        || kp.ki_pid != pid)
+    {
+        return 0;
+    }
+
+    len = sizeof(after);
+    if (sysctl(boot_mib, 2, &after, &len, NULL, 0) == -1
+        || len != sizeof(after))
+    {
+        return 0;
+    }
+
+    /* The kernel adds the boot time to ki_start, and a clock step moves the
+     * boot time. Take it off again, unless it moved during these reads. */
+    if (before.tv_sec != after.tv_sec || before.tv_usec != after.tv_usec) {
+        return 0;
+    }
+
+    start = ((int64_t) kp.ki_start.tv_sec - before.tv_sec) * 1000000
+            + kp.ki_start.tv_usec - before.tv_usec;
+
+    return start > 0 ? ngx_autocert_requests_fold_start((uint64_t) start) : 0;
+
+#else
+
+    (void) pid;
+
+    return 0;
+
+#endif
+}
+
+#endif
+
+
+uint32_t
+ngx_autocert_requests_incarnation(void)
+{
+    ngx_pid_t         self;
+#if (NGX_LINUX)
+    u_char            buf[4096];
+    size_t            len;
+#endif
+    static uint32_t   incarnation;
+    static ngx_pid_t  pid;
+
+    self = ngx_getpid();
+
+    /* A fork inherits the value, not the PID. Do not keep a failure. */
+    if (incarnation != 0 && pid == self) {
+        return incarnation;
+    }
+
+    incarnation = 0;
+    pid = self;
+
+#if (NGX_WIN32)
+    incarnation = ngx_autocert_requests_read_incarnation(GetCurrentProcess());
+#else
+
+#if (NGX_LINUX)
+    len = ngx_autocert_requests_read_proc((u_char *) "/proc/self/status", buf,
+                                          sizeof(buf));
+    if (!ngx_autocert_requests_same_pid_ns(buf, len, self)) {
+        return 0;
+    }
+#endif
+
+    incarnation = ngx_autocert_requests_read_incarnation(self);
+#endif
+
+    return incarnation;
+}
+
+
 /* A different store lock can be acquired on reload while the old driver
  * still owns a claim in this zone. Only a definitely dead owner is safe to
  * replace. Unknown owners and ambiguous liveness fail closed. */
-static ngx_int_t
-ngx_autocert_requests_owner_dead(time_t claim, ngx_pid_t self)
+ngx_uint_t
+ngx_autocert_requests_owner_gone(ngx_pid_t pid, uint32_t incarnation)
 {
-    ngx_pid_t  owner;
+    uint32_t  self, current;
 #if (NGX_WIN32)
-    HANDLE     process;
-    DWORD      status;
+    HANDLE    process;
 #endif
 
-    if (claim >= 0) {
+    if (pid <= 0) {
         return 0;
     }
 
-    owner = (ngx_pid_t) -claim;
-    if (owner == self) {
-        return 0;
+    /* Without our own value nothing proves that another one can be trusted. */
+    self = incarnation != 0 ? ngx_autocert_requests_incarnation() : 0;
+
+    if (pid == ngx_getpid()) {
+        return self != 0 && self != incarnation;
     }
 
 #if (NGX_WIN32)
-    process = OpenProcess(SYNCHRONIZE, FALSE, owner);
+
+    process = OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                          pid);
+    if (process == NULL && GetLastError() != ERROR_INVALID_PARAMETER) {
+        process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    }
     if (process == NULL) {
         return GetLastError() == ERROR_INVALID_PARAMETER;
     }
-    status = WaitForSingleObject(process, 0);
+
+    if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+        CloseHandle(process);
+        return 1;
+    }
+
+    current = self != 0 ? ngx_autocert_requests_read_incarnation(process) : 0;
     CloseHandle(process);
-    return status == WAIT_OBJECT_0;
+
 #else
-    return kill(owner, 0) == -1 && ngx_errno == NGX_ESRCH;
+
+    if (kill(pid, 0) == -1 && ngx_errno == NGX_ESRCH) {
+        return 1;
+    }
+
+    current = self != 0 ? ngx_autocert_requests_read_incarnation(pid) : 0;
+
 #endif
+
+    return current != 0 && current != incarnation;
+}
+
+
+/* A claim is the negative of (incarnation << 32 | PID). A 32-bit time_t has
+ * room for the PID only. */
+static time_t
+ngx_autocert_requests_own_claim(ngx_pid_t self)
+{
+#if (NGX_TIME_T_SIZE >= 8)
+    return -(time_t) (((uint64_t) ngx_autocert_requests_incarnation() << 32)
+                      | (uint32_t) self);
+#else
+    return -(time_t) self;
+#endif
+}
+
+
+/* Returns PID 0 for a timestamp, and incarnation 0 for an untagged claim. */
+static ngx_pid_t
+ngx_autocert_requests_claim_owner(time_t claim, uint32_t *incarnation)
+{
+    uint64_t  owner;
+
+    if (claim >= 0) {
+        *incarnation = 0;
+        return 0;
+    }
+
+    owner = 0 - (uint64_t) claim;
+    *incarnation = (uint32_t) (owner >> 32);
+
+    return (ngx_pid_t) (uint32_t) owner;
 }
 
 
@@ -623,9 +946,10 @@ ngx_autocert_requests_drain_claims(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
     ngx_rbtree_node_t           *node, *sentinel;
     ngx_str_t                   *host;
     u_char                      *data;
-    time_t                       now;
+    time_t                       now, claim;
+    uint32_t                     incarnation;
     ngx_int_t                    claimed;
-    ngx_pid_t                    self;
+    ngx_pid_t                    self, owner;
 
     if (shm_zone == NULL || shm_zone->shm.addr == NULL
         || pool == NULL || out == NULL)
@@ -642,6 +966,7 @@ ngx_autocert_requests_drain_claims(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
 
     now = ngx_time();
     self = ngx_getpid();
+    claim = ngx_autocert_requests_own_claim(self);
     claimed = 0;
 
     ngx_shmtx_lock(&shpool->mutex);
@@ -676,8 +1001,11 @@ ngx_autocert_requests_drain_claims(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
                 continue;
             }
 
-            if ((!idle_driver || rn->last_attempt != -(time_t) self)
-                && !ngx_autocert_requests_owner_dead(rn->last_attempt, self))
+            owner = ngx_autocert_requests_claim_owner(rn->last_attempt,
+                                                      &incarnation);
+
+            if ((!idle_driver || owner != self)
+                && !ngx_autocert_requests_owner_gone(owner, incarnation))
             {
                 continue;
             }
@@ -709,7 +1037,7 @@ ngx_autocert_requests_drain_claims(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
 
         /* A worker can die holding the mutex. Publish the owner first so an
          * interrupted fresh claim never leaves an unowned PENDING node. */
-        rn->last_attempt = -(time_t) self;
+        rn->last_attempt = claim;
 #if (NGX_WIN32)
         MemoryBarrier(); /* nginx's Win32 ngx_memory_barrier() is empty */
 #else

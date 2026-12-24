@@ -29,6 +29,11 @@ static ngx_shm_zone_t ngx_autocert_test_zone;
 static ngx_shm_zone_t ngx_autocert_test_zone_next;   /* the "new cycle" zone */
 static ngx_log_t     ngx_autocert_test_log;
 
+#if (NGX_HAVE_DEBUG_MALLOC)
+/* On FreeBSD ngx_slab.o reads this global of the OS init. */
+ngx_uint_t  ngx_debug_malloc;
+#endif
+
 /*
  * Build a usable shm zone over a malloc'd arena. Returns the zone pointer the
  * store init/set/get/remove functions take. Must call ngx_autocert_test_globals

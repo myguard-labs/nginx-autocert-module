@@ -69,7 +69,11 @@ typedef struct {
     ngx_rbtree_node_t   node;        /* node.key = ngx_crc32 of the domain */
     ngx_str_t           cert;        /* slab-allocated leaf cert PEM */
     ngx_str_t           key;         /* slab-allocated private key PEM */
-    uint64_t            publication; /* nonzero for an order-owned pair */
+    uint64_t            publication; /* nonzero for an order-owned pair: the
+                                        incarnation of the owner in the high 32
+                                        bits (0: unknown, see
+                                        ngx_autocert_requests_incarnation()),
+                                        a counter in the low 32 */
     ngx_pid_t           owner_pid;
     u_short             domain_len;
     u_char              domain[1];   /* domain_len bytes, inline */
@@ -80,7 +84,7 @@ typedef struct {
 typedef struct {
     ngx_rbtree_t        rbtree;
     ngx_rbtree_node_t   sentinel;
-    uint64_t            last_publication;
+    uint64_t            last_publication; /* the counter, ends at 2^32-1 */
 } ngx_autocert_alpn_sh_t;
 
 
@@ -124,8 +128,10 @@ ngx_int_t ngx_autocert_alpn_remove(ngx_shm_zone_t *shm_zone, ngx_str_t *domain);
 ngx_uint_t ngx_autocert_alpn_busy(ngx_shm_zone_t *shm_zone, ngx_str_t *domain);
 
 /* Publish for the current process. Returns the new zone-local publication ID
- * on NGX_OK and leaves it untouched on NGX_BUSY or NGX_ERROR. A live or
- * unknown owner keeps its pair. A definitely dead owner's pair is reusable. */
+ * on NGX_OK and leaves it untouched on NGX_BUSY or NGX_ERROR. Compare IDs for
+ * equality only. A live or unknown owner keeps its pair. The pair of an owner
+ * that is certainly gone is reusable, also when its PID was given to another
+ * process. */
 ngx_int_t ngx_autocert_alpn_publish(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
     ngx_str_t *cert, ngx_str_t *key, uint64_t *publication);
 

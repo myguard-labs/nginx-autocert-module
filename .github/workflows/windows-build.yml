@@ -1,4 +1,4 @@
-# sync-sha: e1780e25d567739a6d3b00241527f6cd3b26a2c122cf11bca89ae1eb4a310a95
+# sync-sha: 6f17d148038a3ed1f86c46456cb68ec421817f82f8fdca585b69c90c6de5e2a3
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -89,7 +89,8 @@ jobs:
           # unaffected -- only a wedged one dies.
           Invoke-WebRequest -Uri "https://nginx.org/download/$tarball" `
             -OutFile $tarball `
-            -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60
+            -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60 `
+            -MaximumRetryCount 5 -RetryIntervalSec 5
 
           # Same rule as the Linux fetches: a changed upstream archive fails the
           # build rather than getting compiled. -ne on the string compare is
@@ -162,7 +163,8 @@ jobs:
             # Skip the transfer on a cache hit; the hash check below still runs.
             if (-not (Test-Path $tar)) {
               Invoke-WebRequest -Uri $d.url -OutFile $tar `
-                -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60
+                -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60 `
+                -MaximumRetryCount 5 -RetryIntervalSec 5
             }
             $actual = (Get-FileHash $tar -Algorithm SHA256).Hash.ToLower()
             if ($actual -ne $d.sha) {
@@ -1070,7 +1072,8 @@ jobs:
           Invoke-WebRequest `
             -Uri 'https://github.com/letsencrypt/pebble/releases/download/v2.10.1/pebble-windows-amd64.zip' `
             -OutFile $pebbleZip `
-            -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60
+            -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60 `
+            -MaximumRetryCount 5 -RetryIntervalSec 5
           $actual = (Get-FileHash $pebbleZip -Algorithm SHA256).Hash.ToLower()
           if ($actual -ne $pebbleZipSha256) {
             throw "sha256 mismatch for pebble-windows-amd64.zip: got $actual, want $pebbleZipSha256"
@@ -1098,7 +1101,8 @@ jobs:
             @{ Uri = "$pebbleRaw/localhost/key.pem";     Out = $pebbleKeyPath;  Sha = $pebbleTlsKeyfileSha256 }
           )) {
             Invoke-WebRequest -Uri $f.Uri -OutFile $f.Out `
-              -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60
+              -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60 `
+              -MaximumRetryCount 5 -RetryIntervalSec 5
             if (-not (Test-Path $f.Out) -or (Get-Item $f.Out).Length -eq 0) {
               throw "failed to fetch $($f.Uri)"
             }
@@ -2197,7 +2201,7 @@ jobs:
         run: |
           set -euo pipefail
           tarball="nginx-${NGINX_VERSION}.tar.gz"
-          curl -fsSL -o "$tarball" "https://nginx.org/download/${tarball}"
+          curl -fsSL --retry 5 --retry-connrefused -o "$tarball" "https://nginx.org/download/${tarball}"
           echo "${NGINX_VERSION_SHA256}  ${tarball}" | sha256sum -c -
           tar -xzf "$tarball"
 
@@ -2238,7 +2242,7 @@ jobs:
           # -f only when absent: a cache hit means the file is already here and
           # already pinned by sha256, so re-fetching it buys nothing.
           fetch() {
-            [ -f "$2" ] || curl -fsSL -o "$2" "$1"
+            [ -f "$2" ] || curl -fsSL --retry 5 --retry-connrefused -o "$2" "$1"
             echo "$3  $2" | sha256sum -c -
             tar -xzf "$2"
           }

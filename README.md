@@ -1018,7 +1018,8 @@ remembered, so a later `ensure()` can succeed once a slot is free.
    failures per host per hour. Configured names have no such cap; they have the
    backoff and the CA's `Retry-After`. Certificates renew on the normal window.
    If a driver exits mid-order, another can retry the claim while the host is
-   within its idle TTL. Claims with an uncertain owner, including old ones without
+   within its idle TTL, also when the system has since given the old process ID
+   to another process. Claims with an uncertain owner, including old ones without
    owner data, are left alone. A consumer never touches certificates, paths or
    PEM data. With a runtime issuer, worker 0 checks the registry every five
    seconds between renewal sweeps, so new requests and due retries start on that
