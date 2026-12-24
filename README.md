@@ -165,7 +165,8 @@ of the two directives.
   Wildcards require `dns-01` and your DNS hooks.
 - Set `autocert_key_type` to choose ECDSA P-384 (the default), P-256,
   RSA-2048, RSA-3072 or RSA-4096. A dual configuration issues one EC and
-  one RSA certificate and lets OpenSSL select a compatible one.
+  one RSA certificate and lets OpenSSL select a compatible one. Only the
+  default is ever replaced, by P-256, when the CA refuses a P-384 key.
 - Use External Account Binding (EAB) if the CA requires a key ID and HMAC
   key for `newAccount`. ZeroSSL, Sectigo and Google are examples.
 - Choose the default store layout or the certbot-compatible
@@ -303,7 +304,7 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 | `autocert_eab_hmac_key <b64url>` | http, server | (none) | EAB HMAC key (base64url). Paired with `autocert_eab_kid`. CA-bound. |
 | `autocert_store_path <path>` | http | `autocert` (→ `autocert` beside `nginx.conf`) | Root of the cert / account-key store. Relative paths resolve against the directory of `nginx.conf`, not the CWD. The default directory is [created at start](#default-store-directory). |
 | `autocert_store_layout default\|certbot` | http | `default` | On-disk layout: the module's own hardened layout, or a certbot-compatible `live/` layout. (The old name `secure` still means `default`, with a warning.) |
-| `autocert_key_type <type> [type …]` | http | `p384` | Key type(s) for issued leaf certs. Accepts `p384`, `p256`, `rsa2048`, `rsa3072` (alias `rsa`), `rsa4096` — case-insensitive, with the OpenSSL/long aliases (`secp384r1`, `prime256v1`/`secp256r1`, `ecdsa-p384`/`ecdsa-p256`, `rsa-2048`, …) also accepted. List up to **one EC + one RSA** type (max 2 effective; ≥3 args or two of the same family is rejected) to issue and serve a **dual** EC+RSA pair per vhost — OpenSSL then picks the cert each client's handshake supports. The ACME account key stays ECDSA P-384 regardless. **RSA keygen runs on nginx's shared `default` thread pool** so the multi-hundred-millisecond prime search does not stall the worker's event loop; configuring an RSA type provisions that pool at nginx's built-in 32 threads / 65536-entry queue **in every worker**. Declare it explicitly to size it down (`thread_pool default threads=2 max_queue=64;`) — but note the pool is shared with `aio threads` and the file cache, so shrinking it reduces their capacity too. Without threads, without that pool, or if the pool refuses the task, the key is generated inline exactly as before: one stall, never a failed renewal. EC types provision no threads at all. |
+| `autocert_key_type <type> [type …]` | http | `p384` | Key type(s) for issued leaf certs. Accepts `p384`, `p256`, `rsa2048`, `rsa3072` (alias `rsa`), `rsa4096` — case-insensitive, with the OpenSSL/long aliases (`secp384r1`, `prime256v1`/`secp256r1`, `ecdsa-p384`/`ecdsa-p256`, `rsa-2048`, …) also accepted. **Default fallback:** when the directive is unset and the CA refuses the P-384 key at finalize (`badCSR` or `badPublicKey`), the same order is finalized once more with a P-256 key, logged at `notice`. A value you set is never replaced, not even `p384`; a set value that leaves `p384` out is logged once per load at `info` when a server has `autocert on`. List up to **one EC + one RSA** type (max 2 effective; ≥3 args or two of the same family is rejected) to issue and serve a **dual** EC+RSA pair per vhost — OpenSSL then picks the cert each client's handshake supports. The ACME account key stays ECDSA P-384 regardless. **RSA keygen runs on nginx's shared `default` thread pool** so the multi-hundred-millisecond prime search does not stall the worker's event loop; configuring an RSA type provisions that pool at nginx's built-in 32 threads / 65536-entry queue **in every worker**. Declare it explicitly to size it down (`thread_pool default threads=2 max_queue=64;`) — but note the pool is shared with `aio threads` and the file cache, so shrinking it reduces their capacity too. Without threads, without that pool, or if the pool refuses the task, the key is generated inline exactly as before: one stall, never a failed renewal. EC types provision no threads at all. |
 | `autocert_challenge http-01\|tls-alpn-01\|dns-01` | http | `tls-alpn-01`, or `http-01` when a name has no `443 ssl` listener or a server uses `magnolia` (see [TLS-ALPN-01 by default](#challenge-tls-alpn-01-by-default)) | ACME challenge type. `dns-01` is required for wildcards and requires both DNS hooks. |
 | `autocert_renew_before <time>` | http | `7d` | Renew this long before a cert's `notAfter`, or one third of the certificate's own lifetime before it if that is less. Must be `> 0` and `≤ 89d`, or config load fails: public certificates live at most about 90 days, so a larger value is a mistake. |
 | `autocert_runtime_ttl <time>` | http | (none) | Deprecated, has no effect: accepted with a warning. **Runtime-requested** names (see [Runtime cert requests](#runtime-cert-api-for-other-modules)) are evicted after 7 days idle. |
@@ -1161,7 +1162,10 @@ This module exposes **no nginx variables**. Apart from the opt-in
 `autocert_metrics;` in a `location` serves Prometheus text metrics (format
 0.0.4): certificate expiry and state per name and key type, ML-DSA-65 snapshot
 expiry, ACME order results, and the runtime request registry. It is off unless configured, and the
-output names every managed host, so keep it on a restricted listener:
+output names every managed host, so keep it on a restricted listener.
+The `key_type` label comes from the configuration, not from the stored
+certificate: a P-256 certificate issued by the default fallback is reported as
+`p384`.
 
 ```nginx
 server {
