@@ -20,7 +20,9 @@ sed -n '/^#define NGX_AUTOCERT_SCHED_FLOOR[[:space:]].*60 \* 1000/p;
 sed -n 's/^\(#define NGX_AUTOCERT_KICK_RETRY[A-Z_]*[[:space:]]*[0-9(][0-9 *)]*\).*/\1/p' \
 	"$DRIVER" >>"$BUILD/sched_rearm.inc"
 for fn in sched_classic_note sched_rescan sched_past_mark sched_recheck sweep_interval sched_tighten \
-	sched_ca_live sched_handler sched_pump order_issued bootstrap_delay account_done; do
+	sched_ca_live sched_handler sched_try_variant sched_pump_ca sched_base_interval \
+	sched_pqc_wake sched_soonest sched_rearm sched_pump order_issued bootstrap_delay \
+	account_done; do
 	name="ngx_autocert_$fn"
 	start=$(slice_find_start "$DRIVER" "$name")
 	slice_function "$DRIVER" "$start" "$name" >>"$BUILD/sched_rearm.inc"
@@ -39,8 +41,10 @@ if [[ -n ${SANITIZE:-} ]]; then
 	SAN_FLAGS=("-fsanitize=address,undefined" -fno-sanitize-recover=all)
 fi
 for t in sched_rearm runtime_pump; do
+	# Without NGX_DEBUG some callbacks do not use their cycle; nginx builds so too.
 	# shellcheck disable=SC2086
 	"${CC:-gcc}" -O2 ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -Wall -Wextra -Werror \
+		-Wno-unused-parameter \
 		"${INC[@]}" "$DIR/test_$t.c" -lcrypto -o "$BUILD/test_$t"
 	"$BUILD/test_$t"
 done

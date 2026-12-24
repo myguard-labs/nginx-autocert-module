@@ -1105,9 +1105,9 @@ too: `icacls C:\path\to\store /t`.
 
 1. **Start the driver.** Worker 0 bootstraps the ACME account, orders
    certificates and schedules renewal. With `master_process off`, the
-   single process runs the driver, and a reload turns off background key
-   generation (RSA, ML-DSA-65) until nginx is restarted. A `flock` on
-   `<path>/.driver.lock`
+   single process runs the driver. After a reload in this mode nginx can open
+   no connections, so no certificate is issued or renewed until nginx is
+   restarted. A `flock` on `<path>/.driver.lock`
    keeps it single across reload generations. The other workers serve
    challenges and certificates.
 2. **Serve the requested name.** The TLS callback checks SNI against the

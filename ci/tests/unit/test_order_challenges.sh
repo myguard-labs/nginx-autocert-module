@@ -28,7 +28,8 @@ src="$root/src/ngx_autocert_order.c"
 		slice_function "$acme" "$start" "$name"
 	done
 } >"$build/order_offers.inc"
-for fn in dup token_safe authz_done; do
+for fn in dup token_safe select_challenge build_keyauth publish_challenge \
+	authz_done; do
 	name="ngx_autocert_order_$fn"
 	start=$(slice_find_start "$src" "$name")
 	slice_function "$src" "$start" "$name"
@@ -37,7 +38,7 @@ done >"$build/order_challenges.inc"
 	grep -E '^#define NGX_AUTOCERT_(ORDER_FIN_(POLL_MAX|DELAY)|CLASSIC_HOLD_MAX) ' "$src"
 	for fn in url_target alt_url_normal url_escapes cert_url_usable \
 		date_shape http_date retry_delay note_retry_after poll_delay \
-		classic_hold_excessive poll_order_done; do
+		classic_hold_excessive poll_status poll_order_done; do
 		name="ngx_autocert_order_$fn"
 		start=$(slice_find_start "$src" "$name")
 		slice_function "$src" "$start" "$name"

@@ -1615,6 +1615,303 @@ ngx_autocert_sweep_interval(ngx_msec_t ceiling, time_t window)
 }
 
 
+/* Order one (name, keytype) variant if it is due and nothing holds it.
+ * Returns 1 once its order is started, 0 to go on with the next variant. */
+static ngx_uint_t
+ngx_autocert_sched_try_variant(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_ca_state_t *state, ngx_uint_t i, ngx_uint_t k)
+{
+    ngx_str_t   *name = (ngx_str_t *) state->entry->names->elts + i;
+    ngx_uint_t   key_type = ((ngx_uint_t *) acf->cert_key_types->elts)[k];
+    ngx_uint_t   slot = i * state->backoff_nkt + k;
+    time_t       next_at = NGX_MAX_TIME_T_VALUE;
+    ngx_int_t    rc;
+
+    /* Per-(name,keytype) failure backoff before any disk/clock
+     * check. */
+    if (state->backoff[slot].next_eligible > ngx_time()) {
+        ngx_autocert_sched_classic_note(
+            state->backoff[slot].next_eligible);
+        ngx_log_debug2(
+            NGX_LOG_DEBUG_CORE, cycle->log, 0,
+            "autocert: name \"%V\" held by backoff until %T", name,
+            state->backoff[slot].next_eligible );
+        return 0;
+    }
+
+    if (!ngx_autocert_name_due(cycle, acf, name, key_type,
+                               &next_at))
+    {
+        ngx_autocert_sched_classic_note(next_at);
+        ngx_autocert_sched_due_at =
+            ngx_min(ngx_autocert_sched_due_at, next_at);
+        ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                       "autocert: name \"%V\" not due", name);
+        return 0;
+    }
+
+    if (ngx_autocert_pqc_alpn_busy(acf, name)) {
+        ngx_autocert_sched_classic_note(0);
+        ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                       "autocert: name \"%V\" awaits its PQ "
+                       "ALPN challenge", name);
+        return 0;
+    }
+
+    ngx_autocert_sched_cur_ca = ngx_autocert_sched_ca;
+    ngx_autocert_sched_cur =
+        slot; /* (CA, name, keytype) in flight */
+
+    /* The cursor passes this name now; its new deadline is only
+     * known after the order, so ask for a rescan soon. */
+    ngx_autocert_sched_classic_note(
+        ngx_time() + NGX_AUTOCERT_PQC_UNKNOWN_RETRY);
+
+    rc = ngx_autocert_start_order_for(cycle, acf, state, name,
+                                      key_type, 0, 0);
+    if (rc == NGX_OK) {
+        return 1;           /* order_complete will pump again */
+    }
+    if (rc != NGX_BUSY) {
+        ngx_autocert_metrics_order_done(cycle, name, key_type, rc);
+    }
+    /* The launch failed or another driver owns the key. Back off
+     * this variant and try the next. */
+    ngx_autocert_backoff_record(state, slot, 0);
+    ngx_autocert_sched_classic_note(
+        state->backoff[slot].next_eligible);
+
+    return 0;
+}
+
+
+/* Order one CA's first due variant from the cursor on; 1 if one started. */
+static ngx_uint_t
+ngx_autocert_sched_pump_ca(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_ca_state_t *state)
+{
+    ngx_uint_t  nkt;
+
+    nkt = state->backoff_nkt;           /* == acf->cert_key_types->nelts */
+
+    while (ngx_autocert_sched_index < state->entry->names->nelts) {
+        ngx_uint_t  i = ngx_autocert_sched_index;
+
+        while (ngx_autocert_sched_kt < nkt) {
+            ngx_uint_t  k = ngx_autocert_sched_kt++;
+
+            if (ngx_autocert_sched_try_variant(cycle, acf, state, i, k)) {
+                return 1;
+            }
+        }
+
+        /* This name's keytypes are exhausted; advance to the next name. */
+        ngx_autocert_sched_index++;
+        ngx_autocert_sched_kt = 0;
+    }
+
+    return 0;
+}
+
+
+/* The sweep interval without any hold: half the smallest renewal window, and
+ * no more than the runtime TTL. */
+static ngx_msec_t
+ngx_autocert_sched_base_interval(ngx_autocert_conf_t *acf)
+{
+    ngx_msec_t  interval = NGX_AUTOCERT_SCHED_INTERVAL;
+
+    if (acf->configured && acf->renew_before > 0) {
+        time_t  window = acf->renew_before;
+
+        if (ngx_autocert_sched_window > 0
+            && ngx_autocert_sched_window < window)
+        {
+            window = ngx_autocert_sched_window;
+        }
+        interval = ngx_autocert_sweep_interval(interval, window);
+    }
+
+    /* Idle-TTL GC runs on this tick too: bound the interval to the TTL so
+     * eviction lag never exceeds one TTL period (a 12h tick would let a
+     * short TTL — e.g. the e2e's seconds-scale one — sit unevicted for
+     * hours). Same 64-bit-then-narrow discipline as renew_before above;
+     * the caller's FLOOR still applies, so a tiny TTL can't busy-loop. */
+    if (acf->configured && acf->runtime_ttl > 0
+        && acf->requests_zone != NULL)
+    {
+        uint64_t  ttl_ms = (uint64_t) acf->runtime_ttl * 1000;
+        if (ttl_ms < (uint64_t) interval) {
+            interval = (ngx_msec_t) ttl_ms;
+        }
+    }
+
+    return interval;
+}
+
+
+/* Lower *soonest to the next wake one CA's PQ names need, and *hint to the
+ * first renewal hint no hold delays. */
+static void
+ngx_autocert_sched_pqc_wake(ngx_autocert_ca_state_t *s, time_t now,
+    time_t *soonest, time_t *hint)
+{
+    ngx_uint_t  i, n;
+
+    if (!ngx_autocert_pqc_has_names(s)) {
+        return;
+    }
+
+    /* A CA hold can prevent even allocating its attempt array. */
+    n = s->pqc != NULL ? s->entry->names->nelts : 1;
+    for (i = 0; i < n; i++) {
+        time_t  e = s->pqc_retry_after;
+
+        if (s->pqc != NULL) {
+            if (s->pqc[i].backoff.next_eligible > e) {
+                e = s->pqc[i].backoff.next_eligible;
+            }
+            /* PQC-11a: a stored snapshot entering its renewal
+             * window wakes the sweep, so a short lifetime is
+             * renewed before it expires. */
+            if (s->pqc[i].next_due > e) {
+                e = s->pqc[i].next_due;
+            }
+
+            /* PQC-11c: a renewalInfo fetch coming due wakes the
+             * sweep too (next_due already holds an accepted hint). */
+            if (ngx_autocert_ari_enabled(s, &s->pqc[i])) {
+                time_t  f = ngx_max(s->pqc_retry_after,
+                                    s->pqc[i].backoff.next_eligible);
+
+                /* Never fetched (a first issuance behind the
+                 * cursor): due as soon as the holds allow. */
+                f = ngx_max(f, ngx_max(s->pqc[i].ari_next,
+                                       s->ari_hold));
+                if (s->pqc[i].ari_next == 0) {
+                    f = ngx_max(f, now);
+                }
+                if ((s->pqc[i].ari_next == 0 || f > now
+                     || f > ngx_autocert_sched_sweep_start)
+                    && (*soonest == 0 || f < *soonest))
+                {
+                    *soonest = f;
+                }
+            }
+        }
+
+        /* A renewal hint that no hold delays. */
+        if (s->pqc != NULL && e > now && s->pqc[i].ari_at == e
+            && s->pqc[i].next_due == e && (*hint == 0 || e < *hint))
+        {
+            *hint = e;
+        }
+
+        /* The serial slot may have been occupied as a hold expired.
+         * Include deadlines that could have held this sweep, not
+         * those already elapsed when the cursor last reset. */
+        if ((e > now || e > ngx_autocert_sched_sweep_start)
+            && (*soonest == 0 || e < *soonest))
+        {
+            *soonest = e;
+        }
+    }
+}
+
+
+/* The first hold or deadline to wake for, 0 when there is none. */
+static time_t
+ngx_autocert_sched_soonest(time_t now, time_t *hint)
+{
+    time_t      soonest = 0;
+    ngx_uint_t  c, i;
+
+    /* If any name under any CA is backing off, wake when the soonest hold
+     * expires (so a 60s backoff isn't stuck behind a 12h sweep). */
+    for (c = 0; c < ngx_autocert_ca_states_n; c++) {
+        ngx_autocert_ca_state_t  *s = &ngx_autocert_ca_states[c];
+
+        for (i = 0; i < s->backoff_n; i++) {
+            time_t  e = s->backoff[i].next_eligible;
+            if ((e > now || e > ngx_autocert_sched_sweep_start)
+                && (soonest == 0 || e < soonest))
+            {
+                soonest = e;
+            }
+        }
+
+        ngx_autocert_sched_pqc_wake(s, now, &soonest, hint);
+    }
+
+    /* A name the cursor passed as not due may have fallen due since. A
+     * failed order is not counted here: its backoff decides. */
+    if (ngx_autocert_sched_due_at <= now
+        && (soonest == 0 || ngx_autocert_sched_due_at < soonest))
+    {
+        soonest = ngx_autocert_sched_due_at;
+    }
+
+    return soonest;
+}
+
+
+/* Arm the next sweep.
+ *
+ * Sweep again no later than half the smallest renewal window, capped at
+ * the 12h ceiling and floored so a tiny window can't busy-loop. A fixed
+ * 12h would miss windows shorter than 12h and let a cert expire between
+ * sweeps.
+ */
+static void
+ngx_autocert_sched_rearm(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
+{
+    ngx_msec_t  interval = ngx_autocert_sched_base_interval(acf);
+    time_t      now = ngx_time();
+    time_t      hint = 0;
+    time_t      soonest = ngx_autocert_sched_soonest(now, &hint);
+
+    if (soonest != 0 && soonest <= now) {
+        ngx_log_debug0(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                       "autocert: retry eligibility elapsed "
+                       "during sweep");
+        interval = NGX_AUTOCERT_SCHED_FLOOR;
+
+    } else if (soonest != 0) {
+        /* 64-bit multiply BEFORE the ngx_msec_t narrow (mirrors the
+         * renew_before math above). */
+        uint64_t until = (uint64_t) ( soonest - now ) * 1000;
+        /* Compare before the narrow: a PQ renewal time can be weeks
+         * away, past a 32-bit ngx_msec_t. */
+        if (until < (uint64_t) interval) {
+            interval = (ngx_msec_t) until;
+        }
+    }
+
+    if (interval < NGX_AUTOCERT_SCHED_FLOOR) {
+        interval = NGX_AUTOCERT_SCHED_FLOOR;
+    }
+
+    /* A hint inside the floor gets one wake of its own, its window may
+     * close first. At most one such wake per floor: a later hint needs
+     * that distance, an earlier one replaces the pending wake. */
+    if (hint != 0
+        && (hint == ngx_autocert_sched_hint
+            || hint >= ngx_autocert_sched_hint
+                       + NGX_AUTOCERT_SCHED_FLOOR / 1000
+            || (hint < ngx_autocert_sched_hint
+                && ngx_autocert_sched_hint > now))
+        && (uint64_t) (hint - now) * 1000 < (uint64_t) interval)
+    {
+        interval = (ngx_msec_t) (hint - now) * 1000;
+        ngx_autocert_sched_hint = hint;
+    }
+    ngx_add_timer(&ngx_autocert_sched_timer, interval);
+    ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                   "autocert: scheduler sweep completed; next in %M ms",
+                   interval);
+}
+
+
 /*
  * Advance the (CA, name) cursor from (sched_ca, sched_index), launching an
  * order for the first due name under a live CA engine. One order in flight
@@ -1626,7 +1923,6 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
 {
     ngx_autocert_conf_t       acf;
     ngx_autocert_ca_state_t  *state;
-    ngx_str_t                *names, *name;
 
     ngx_memzero(&acf, sizeof(ngx_autocert_conf_t));
 
@@ -1669,8 +1965,6 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
          ngx_autocert_sched_ca++, ngx_autocert_sched_index = 0,
          ngx_autocert_sched_kt = 0)
     {
-        ngx_uint_t  *kts, nkt;
-
         state = &ngx_autocert_ca_states[ngx_autocert_sched_ca];
 
         /* A CA whose account never came up is skipped (its names can't issue).
@@ -1687,80 +1981,8 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
             continue;
         }
 
-        names = state->entry->names->elts;
-        kts = acf.cert_key_types->elts;
-        nkt = state->backoff_nkt;       /* == acf.cert_key_types->nelts */
-
-        while (ngx_autocert_sched_index < state->entry->names->nelts) {
-            ngx_uint_t  i = ngx_autocert_sched_index;
-
-            name = &names[i];
-
-            while (ngx_autocert_sched_kt < nkt) {
-                ngx_uint_t  k = ngx_autocert_sched_kt++;
-                ngx_uint_t  key_type = kts[k];
-                ngx_uint_t  slot = i * nkt + k;
-                time_t      next_at = NGX_MAX_TIME_T_VALUE;
-                ngx_int_t   rc;
-
-                /* Per-(name,keytype) failure backoff before any disk/clock
-                 * check. */
-                if (state->backoff[slot].next_eligible > ngx_time()) {
-                    ngx_autocert_sched_classic_note(
-                        state->backoff[slot].next_eligible);
-                    ngx_log_debug2(
-                        NGX_LOG_DEBUG_CORE, cycle->log, 0,
-                        "autocert: name \"%V\" held by backoff until %T", name,
-                        state->backoff[slot].next_eligible );
-                    continue;
-                }
-
-                if (!ngx_autocert_name_due(cycle, &acf, name, key_type,
-                                           &next_at))
-                {
-                    ngx_autocert_sched_classic_note(next_at);
-                    ngx_autocert_sched_due_at =
-                        ngx_min(ngx_autocert_sched_due_at, next_at);
-                    ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
-                                   "autocert: name \"%V\" not due", name);
-                    continue;
-                }
-
-                if (ngx_autocert_pqc_alpn_busy(&acf, name)) {
-                    ngx_autocert_sched_classic_note(0);
-                    ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
-                                   "autocert: name \"%V\" awaits its PQ "
-                                   "ALPN challenge", name);
-                    continue;
-                }
-
-                ngx_autocert_sched_cur_ca = ngx_autocert_sched_ca;
-                ngx_autocert_sched_cur =
-                    slot; /* (CA, name, keytype) in flight */
-
-                /* The cursor passes this name now; its new deadline is only
-                 * known after the order, so ask for a rescan soon. */
-                ngx_autocert_sched_classic_note(
-                    ngx_time() + NGX_AUTOCERT_PQC_UNKNOWN_RETRY);
-
-                rc = ngx_autocert_start_order_for(cycle, &acf, state, name,
-                                                  key_type, 0, 0);
-                if (rc == NGX_OK) {
-                    return;             /* order_complete will pump again */
-                }
-                if (rc != NGX_BUSY) {
-                    ngx_autocert_metrics_order_done(cycle, name, key_type, rc);
-                }
-                /* The launch failed or another driver owns the key. Back off
-                 * this variant and try the next. */
-                ngx_autocert_backoff_record(state, slot, 0);
-                ngx_autocert_sched_classic_note(
-                    state->backoff[slot].next_eligible);
-            }
-
-            /* This name's keytypes are exhausted; advance to the next name. */
-            ngx_autocert_sched_index++;
-            ngx_autocert_sched_kt = 0;
+        if (ngx_autocert_sched_pump_ca(cycle, &acf, state)) {
+            return;                     /* order_complete will pump again */
         }
     }
 
@@ -1786,164 +2008,7 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
 
 rearm:
 
-    /*
-     * Sweep again no later than half the smallest renewal window, capped at
-     * the 12h ceiling and floored so a tiny window can't busy-loop. A fixed
-     * 12h would miss windows shorter than 12h and let a cert expire between
-     * sweeps.
-     */
-    {
-        ngx_msec_t  interval = NGX_AUTOCERT_SCHED_INTERVAL;
-        time_t      now = ngx_time();
-        time_t      soonest = 0;
-        time_t      hint = 0;
-        ngx_uint_t  c, i;
-
-        if (acf.configured && acf.renew_before > 0) {
-            time_t  window = acf.renew_before;
-
-            if (ngx_autocert_sched_window > 0
-                && ngx_autocert_sched_window < window)
-            {
-                window = ngx_autocert_sched_window;
-            }
-            interval = ngx_autocert_sweep_interval(interval, window);
-        }
-
-        /* Idle-TTL GC runs on this tick too: bound the interval to the TTL so
-         * eviction lag never exceeds one TTL period (a 12h tick would let a
-         * short TTL — e.g. the e2e's seconds-scale one — sit unevicted for
-         * hours). Same 64-bit-then-narrow discipline as renew_before above;
-         * the FLOOR below still applies, so a tiny TTL can't busy-loop. */
-        if (acf.configured && acf.runtime_ttl > 0
-            && acf.requests_zone != NULL)
-        {
-            uint64_t  ttl_ms = (uint64_t) acf.runtime_ttl * 1000;
-            if (ttl_ms < (uint64_t) interval) {
-                interval = (ngx_msec_t) ttl_ms;
-            }
-        }
-
-        /* If any name under any CA is backing off, wake when the soonest hold
-         * expires (so a 60s backoff isn't stuck behind a 12h sweep). */
-        for (c = 0; c < ngx_autocert_ca_states_n; c++) {
-            ngx_autocert_ca_state_t  *s = &ngx_autocert_ca_states[c];
-            ngx_uint_t                n;
-
-            for (i = 0; i < s->backoff_n; i++) {
-                time_t  e = s->backoff[i].next_eligible;
-                if ((e > now || e > ngx_autocert_sched_sweep_start)
-                    && (soonest == 0 || e < soonest))
-                {
-                    soonest = e;
-                }
-            }
-            if (!ngx_autocert_pqc_has_names(s)) {
-                continue;
-            }
-
-            /* A CA hold can prevent even allocating its attempt array. */
-            n = s->pqc != NULL ? s->entry->names->nelts : 1;
-            for (i = 0; i < n; i++) {
-                time_t  e = s->pqc_retry_after;
-
-                if (s->pqc != NULL) {
-                    if (s->pqc[i].backoff.next_eligible > e) {
-                        e = s->pqc[i].backoff.next_eligible;
-                    }
-                    /* PQC-11a: a stored snapshot entering its renewal
-                     * window wakes the sweep, so a short lifetime is
-                     * renewed before it expires. */
-                    if (s->pqc[i].next_due > e) {
-                        e = s->pqc[i].next_due;
-                    }
-
-                    /* PQC-11c: a renewalInfo fetch coming due wakes the
-                     * sweep too (next_due already holds an accepted hint). */
-                    if (ngx_autocert_ari_enabled(s, &s->pqc[i])) {
-                        time_t  f = ngx_max(s->pqc_retry_after,
-                                            s->pqc[i].backoff.next_eligible);
-
-                        /* Never fetched (a first issuance behind the
-                         * cursor): due as soon as the holds allow. */
-                        f = ngx_max(f, ngx_max(s->pqc[i].ari_next,
-                                               s->ari_hold));
-                        if (s->pqc[i].ari_next == 0) {
-                            f = ngx_max(f, now);
-                        }
-                        if ((s->pqc[i].ari_next == 0 || f > now
-                             || f > ngx_autocert_sched_sweep_start)
-                            && (soonest == 0 || f < soonest))
-                        {
-                            soonest = f;
-                        }
-                    }
-                }
-
-                /* A renewal hint that no hold delays. */
-                if (s->pqc != NULL && e > now && s->pqc[i].ari_at == e
-                    && s->pqc[i].next_due == e && (hint == 0 || e < hint))
-                {
-                    hint = e;
-                }
-
-                /* The serial slot may have been occupied as a hold expired.
-                 * Include deadlines that could have held this sweep, not
-                 * those already elapsed when the cursor last reset. */
-                if ((e > now || e > ngx_autocert_sched_sweep_start)
-                    && (soonest == 0 || e < soonest))
-                {
-                    soonest = e;
-                }
-            }
-        }
-        /* A name the cursor passed as not due may have fallen due since. A
-         * failed order is not counted here: its backoff decides. */
-        if (ngx_autocert_sched_due_at <= now
-            && (soonest == 0 || ngx_autocert_sched_due_at < soonest))
-        {
-            soonest = ngx_autocert_sched_due_at;
-        }
-        if (soonest != 0 && soonest <= now) {
-            ngx_log_debug0(NGX_LOG_DEBUG_CORE, cycle->log, 0,
-                           "autocert: retry eligibility elapsed "
-                           "during sweep");
-            interval = NGX_AUTOCERT_SCHED_FLOOR;
-
-        } else if (soonest != 0) {
-            /* 64-bit multiply BEFORE the ngx_msec_t narrow (mirrors the
-             * renew_before math above). */
-            uint64_t until = (uint64_t) ( soonest - now ) * 1000;
-            /* Compare before the narrow: a PQ renewal time can be weeks
-             * away, past a 32-bit ngx_msec_t. */
-            if (until < (uint64_t) interval) {
-                interval = (ngx_msec_t) until;
-            }
-        }
-
-        if (interval < NGX_AUTOCERT_SCHED_FLOOR) {
-            interval = NGX_AUTOCERT_SCHED_FLOOR;
-        }
-
-        /* A hint inside the floor gets one wake of its own, its window may
-         * close first. At most one such wake per floor: a later hint needs
-         * that distance, an earlier one replaces the pending wake. */
-        if (hint != 0
-            && (hint == ngx_autocert_sched_hint
-                || hint >= ngx_autocert_sched_hint
-                           + NGX_AUTOCERT_SCHED_FLOOR / 1000
-                || (hint < ngx_autocert_sched_hint
-                    && ngx_autocert_sched_hint > now))
-            && (uint64_t) (hint - now) * 1000 < (uint64_t) interval)
-        {
-            interval = (ngx_msec_t) (hint - now) * 1000;
-            ngx_autocert_sched_hint = hint;
-        }
-        ngx_add_timer(&ngx_autocert_sched_timer, interval);
-        ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
-                       "autocert: scheduler sweep completed; next in %M ms",
-                       interval);
-    }
+    ngx_autocert_sched_rearm(cycle, &acf);
 }
 
 
