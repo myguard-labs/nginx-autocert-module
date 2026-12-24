@@ -17,7 +17,7 @@ check on its own. The `.githooks/pre-commit` hook calls
 | `lint-ci-cadence.sh` | `.github/workflows/` | a `workflow_call` member carries no `push:`/`pull_request:` of its own, so it runs once per change rather than twice on two uncancellable concurrency keys (`schedule:` allowed) |
 | `lint-ci-secrets.sh` | `.github/workflows/` | a `workflow_call` member declares the secrets it needs with `required: true`; callers wire them by name and never use `secrets: inherit` |
 | `lint-sync-stamp.sh` | `.github/workflows/`, `.github/scripts/`, `.github/actions/` | every skeleton-shared file carries a current `# sync-sha:` stamp, so an adopter can diff two repos' `--list` output and see exactly what drifted |
-| `lint-docs-drift.sh` | `.github/workflows/`, `README.md` | every workflow documented, every documented workflow exists |
+| `lint-docs-drift.sh` | `.github/workflows/`, `.github/CI.md`, `README.md` | every workflow documented in `.github/CI.md`, every documented workflow exists; README dead workflow links |
 | `lint-python.sh` | `*.py` | ruff `check --select E,W,F,B,SIM,I,UP` plus `format --check`; rules are selected EXPLICITLY because ruff's default set omits F401/E402. `dup_module_names.py` also rejects a module-level name assigned twice by direct statements with no mention in between |
 | `lint-spelling.sh` | all tracked files | codespell over prose, comments and log strings; vendored trees excluded via `lib.sh` |
 | `run-all.sh` | all of the above | runs every check, reports once |
@@ -268,7 +268,7 @@ jobs:
 EOF
 LINT_ONLY=ci-runners  ci/linter/run-all.sh    # -> runs-on is not a trust split
 LINT_ONLY=ci-ports    ci/linter/run-all.sh    # -> starts the driver, no band
-LINT_ONLY=docs-drift  ci/linter/run-all.sh    # -> workflow not in README.md
+LINT_ONLY=docs-drift  ci/linter/run-all.sh    # -> workflow not in .github/CI.md
 rm .github/workflows/_probe.yml
 
 # Runner LABELS, on a workflow no pull request can reach. Nothing else reads

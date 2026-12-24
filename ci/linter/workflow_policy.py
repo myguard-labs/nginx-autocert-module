@@ -5,7 +5,7 @@
 
     ci/linter/workflow_policy.py runners     runner trust boundary + pool labels
     ci/linter/workflow_policy.py ports       per-job test port bands
-    ci/linter/workflow_policy.py docs        README <-> workflows drift
+    ci/linter/workflow_policy.py docs        .github/CI.md <-> workflows drift
     ci/linter/workflow_policy.py cadence     one PR entry point per member
     ci/linter/workflow_policy.py secrets     typed per-member secrets, no inherit
 
@@ -696,33 +696,50 @@ def check_ports() -> int:
 
 
 def check_docs() -> int:
-    """Every workflow is documented, and every documented workflow exists.
+    """Every workflow is documented in .github/CI.md, and every documented one exists.
 
     The drift this catches is silent in both directions and neither direction
-    fails anything else: a workflow added without a README row is a gate nobody
-    knows exists (so nobody notices when it is later removed), and a README row
-    for a deleted workflow is a badge that 404s and a claim of coverage the repo
-    does not have. Structural facts only -- deliberately NOT exact job counts or
-    durations, which are the brittle claims that get a drift check deleted.
+    fails anything else: a workflow added without a CI.md row is a gate nobody
+    knows exists (so nobody notices when it is later removed), and a CI.md row
+    for a deleted workflow is a claim of coverage the repo does not have. The
+    README keeps its own path-qualified dead-link check. Structural facts only
+    -- deliberately NOT exact job counts or durations, which are the brittle
+    claims that get a drift check deleted.
     """
     errors: list[str] = []
+    ci_md = ROOT / ".github" / "CI.md"
+    if not ci_md.is_file():
+        print("lint-docs-drift: no .github/CI.md", file=sys.stderr)
+        return 2
+    text = ci_md.read_text(encoding="utf-8")
     readme = ROOT / "README.md"
     if not readme.is_file():
         print("lint-docs-drift: no README.md", file=sys.stderr)
         return 2
-    text = readme.read_text(encoding="utf-8")
+    readme_text = readme.read_text(encoding="utf-8")
 
     names = {p.name for p in workflows()}
     for name in sorted(names):
         if name not in text:
             errors.append(
                 f"{name} exists under .github/workflows/ but is not mentioned "
-                "in README.md -- an undocumented gate"
+                "in .github/CI.md -- an undocumented gate"
             )
     # Only PATH-QUALIFIED references. A bare "ci.yml" in prose could mean any
     # file; ".github/workflows/ci.yml" is unambiguously a claim that this repo
     # has that workflow, which is the claim worth checking.
-    for ref in sorted(set(re.findall(r"\.github/workflows/([\w.-]+\.ya?ml)", text))):
+    # A table row in CI.md is such a claim too: its first cell names a workflow.
+    refs = set(re.findall(r"\.github/workflows/([\w.-]+\.ya?ml)", text))
+    refs |= set(re.findall(r"^\| `([\w.-]+\.ya?ml)` \|", text, re.M))
+    for ref in sorted(refs):
+        if ref not in names:
+            errors.append(
+                f".github/CI.md references .github/workflows/{ref}, which does not "
+                "exist -- a dead link or a stale claim"
+            )
+    for ref in sorted(
+        set(re.findall(r"(?:\.github|actions)/workflows/([\w.-]+\.ya?ml)", readme_text))
+    ):
         if ref not in names:
             errors.append(
                 f"README.md references .github/workflows/{ref}, which does not "
@@ -731,7 +748,7 @@ def check_docs() -> int:
     return report(
         "lint-docs-drift",
         errors,
-        f"{len(names)} workflow(s), all documented in README.md",
+        f"{len(names)} workflow(s), all documented in .github/CI.md",
     )
 
 
