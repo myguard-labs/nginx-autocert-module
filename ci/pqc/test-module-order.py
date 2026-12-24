@@ -9899,6 +9899,996 @@ http {{
     return config
 
 
+# The old change stays uncertain until a restart or the 30 s retry settles it.
+ROLLOVER_UNCERTAIN = {
+    "roll-late",
+    "roll-error",
+    "roll-retry",
+    "roll-nonce-limit",
+    "roll-replay-equivalent",
+}
+
+
+class RolloverRun:
+    """State of one rollover scenario, shared by its phases."""
+
+    def __init__(self, cleanup, ca, path, scenario):
+        self.cleanup = cleanup
+        self.ca = ca
+        self.path = path
+        self.scenario = scenario
+        self.log = path / "error.log"
+        self.alg = "ES256" if scenario == "roll-p256" else "ES384"
+        self.cert = self.args = self.env = self.fault = None
+        self.planted_pending = self.proc = self.first_proc = None
+        self.pending = self.stage = None
+        self.gate = path / "keygen-gate"
+
+    def start(self):
+        self.proc = subprocess.Popen(self.args, env=self.env, stdout=subprocess.DEVNULL)
+        self.cleanup.callback(stop_nginx, self.proc)
+        return self.proc
+
+
+def plant_rollover_state(case):
+    """Plant the account key, pending key, marker and stage the scenario needs."""
+    ca = case.ca
+    path = case.path
+    scenario = case.scenario
+    alg = case.alg
+    ca.key_file = plant_account_key(path, ca, alg)
+    ca.original_pem = ca.key_file.read_bytes()
+    ca.original_spki = public_spki(ca.key_file)
+    if scenario == "roll-fresh":
+        ca.key_file.unlink()
+        ca.original_spki = None
+    pending = case.pending = ca.key_file.with_name("account.key.next")
+    stage = case.stage = pending.with_name("account.key.next.tmp")
+    marker_cases = ROLLOVER_MARKERS
+    if scenario in marker_cases:
+        key_alg = "ES384" if scenario == "roll-marker-classical" else "ML-DSA-65"
+        plant_account_key(path, ca, key_alg, "account.key.next")
+        marker = {
+            "roll-marker-other": f"# nginx-autocert-keyChange 1 {ca.base}"
+            "/another-account\n",
+            "roll-marker-version": "# nginx-autocert-keyChange 2 invalid\n",
+            "roll-marker-origin": "# nginx-autocert-keyChange 1 "
+            "https://127.0.0.1:1/account-id\n",
+            "roll-marker-unsafe": "# nginx-autocert-keyChange 1 "
+            f'{ca.base}/account-"id\n',
+            "roll-unmarked-old-alg": "",
+        }.get(scenario, f"# nginx-autocert-keyChange 1 {ca.base}/account-id\n")
+        pending.write_bytes(marker.encode() + pending.read_bytes())
+        pending.chmod(0o600)
+        case.planted_pending = pending.read_bytes()
+        if scenario == "roll-marker-old-bad-key":
+            ca.applied_spki = public_spki(pending)
+    if scenario in {"roll-stage-restart", "roll-stage-cleanup-error"}:
+        stage.write_bytes(b"incomplete pending key")
+        stage.chmod(0o600)
+
+
+def setup_rollover_env(case):
+    """Build the fault hook and test seams of the scenario."""
+    ca = case.ca
+    path = case.path
+    scenario = case.scenario
+    pending = case.pending
+    stage = case.stage
+    gate = case.gate
+    env = None
+    fault = {
+        "roll-create-error": [
+            "-DFAIL_KEY_CREATE",
+            "-DOPEN_FAULT_MODE=O_CREAT",
+            '-DOPEN_FAULT_NAME="account.key.next.tmp"',
+        ],
+        "roll-dir-sync-error": ["-DFAIL_PENDING_SYNC"],
+        "roll-next-stat-error": ["-DFAIL_PENDING_SYNC"],
+        "roll-parent-sync-error": ["-DFAIL_PARENT_SYNC"],
+        "roll-publish-collision": ["-DFAIL_PUBLISH_COLLISION"],
+        "roll-stat-error": ["-DFAIL_PENDING_FSTAT"],
+        "roll-post-start-error": ["-DFAIL_NONCE_CONNECT"],
+        "roll-recovery-start-error": ["-DFAIL_NONCE_CONNECT"],
+        "roll-parent-sync-interrupted": [
+            "-DFAIL_PARENT_SYNC",
+            "-DPARENT_SYNC_EINTR",
+        ],
+    }.get(scenario)
+    if scenario in ROLLOVER_STAGE_FAULTS:
+        fault = [
+            "-DFAIL_STAGE",
+            f"-DSTAGE_FAULT={ROLLOVER_STAGE_FAULTS[scenario][0]}",
+        ]
+    if fault is not None:
+        env = recovery_fault_hook(path, pending.parent, 0, fault, ca.server_port)
+        if scenario == "roll-post-start-error":
+            env["RECOVERY_CONNECT_TRIGGER"] = str(pending)
+        if scenario == "roll-stat-error" or scenario in ROLLOVER_STAGE_FAULTS:
+            env["RECOVERY_STAT_TRIGGER"] = str(stage)
+    test_rollover = {
+        "roll-jwk-error": "jwk",
+        "roll-post-unavailable": "post",
+        "roll-next-stat-error": "next-stat",
+        "roll-conflict-compare-fault": "compare",
+        "roll-reload": f"gate:{gate}",
+    }.get(scenario)
+    if test_rollover is not None:
+        env = (os.environ if env is None else env) | {
+            "AUTOCERT_TEST_ROLLOVER": test_rollover
+        }
+    if scenario == "roll-marker-both-alg":
+        env = (os.environ if env is None else env) | {
+            "AUTOCERT_TEST_BOOTSTRAP_COMPLETED": "1"
+        }
+    case.env = env
+    case.fault = fault
+
+
+def check_rollover_config_refused(case):
+    """nginx -t refuses the configuration of this scenario."""
+    log = case.log
+    scenario = case.scenario
+    checked = subprocess.run(
+        [*case.args, "-t"], capture_output=True, timeout=10, check=False
+    )
+    notes = checked.stderr.decode() + log.read_text()
+    assert checked.returncode != 0 and ROLLOVER_CONFIG_ERRORS[scenario] in notes, notes
+    print(f"PASS {scenario}: nginx configuration refused")
+
+
+def check_publish_collision(case):
+    """An existing pending file blocks the bootstrap."""
+    ca = case.ca
+    log = case.log
+    alg = case.alg
+    pending = case.pending
+    stage = case.stage
+    proc = case.proc
+    wait_for(
+        lambda: "ACME account registration failed" in log.read_text(),
+        proc,
+        ca,
+        log,
+        "pending-file collision did not block the account bootstrap",
+    )
+    assert pending.read_bytes() == b"existing pending file"
+    assert ca.key_file.read_bytes() == ca.original_pem
+    assert not stage.exists()
+    assert not ca.changes
+    assert ca.account_posts == [(False, alg)]
+    assert_orders_held(ca, proc, key_changes=0)
+    print("PASS roll-publish-collision: existing pending name retained")
+
+
+def check_unproven_pending_name(case):
+    """A failed stat cannot rule out a pending name."""
+    ca = case.ca
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    pending = case.pending
+    stage = case.stage
+    proc = case.proc
+    # The save failed, and a failed lookup cannot rule out a pending
+    # name, so the CA stays dead instead of releasing orders.
+    wait_for(
+        lambda: "retrying bootstrap for the dead CA(s)" in log.read_text(),
+        proc,
+        ca,
+        log,
+        "an unproven pending name released orders",
+    )
+    notes = log.read_text()
+    assert "fixture failed pending account key directory fsync" in notes
+    assert "stat pending account key after a failed save failed" in notes
+    assert "could not start ACME account keyChange; keeping the current key" in notes
+    assert ca.key_file.read_bytes() == ca.original_pem
+    assert not pending.exists() and not stage.exists()
+    assert not ca.changes
+    assert ca.account_posts == [(False, alg)], ca.account_posts
+    assert_orders_held(ca, proc, key_changes=0)
+    print(f"PASS {scenario}: unproven pending name kept orders waiting")
+
+
+def check_marker_old_bad_key(case):
+    """The CA refuses the old key of a marked rollover."""
+    ca = case.ca
+    path = case.path
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    pending = case.pending
+    proc = case.proc
+    # The old key's badPublicKey selects the pending-key probe,
+    # whose 200 confirms the original account: the pending key is
+    # promoted, and only then does the old key go.
+    chain = path / "store" / NAME / "fullchain.pem"
+    wait_for(
+        chain.is_file,
+        proc,
+        ca,
+        log,
+        "the confirmed pending key did not release orders",
+    )
+    notes = log.read_text()
+    assert "account key recovery failed" not in notes
+    assert not pending.exists()
+    assert ca.account[0] == "ML-DSA-65", ca.account[0]
+    assert public_spki(ca.key_file) == ca.applied_spki == ca.account[2]
+    assert ca.key_authorizations, "no verified HTTP-01 key authorization"
+    assert ca.account_posts[:2] == [(True, alg), (True, "ML-DSA-65")], ca.account_posts
+    assert not ca.changes
+    assert not ca.failures, ca.failures
+    # A challenge may still be validating when nginx stops.
+    stop_nginx(proc)
+    drain_ca(ca)
+    assert_teardown_failures(ca)
+    assert ca.key_change_attempts == 0, ca.key_change_attempts
+    print(f"PASS {scenario}: old key badPublicKey, pending key confirmed")
+
+
+def check_marker(case):
+    """A planted marker or pending key that must be retained."""
+    ca = case.ca
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    pending = case.pending
+    planted_pending = case.planted_pending
+    proc = case.proc
+    # The old key names /account-id, not the marker's URL, so it
+    # cannot prove the change unapplied: the pending key is probed.
+    marker = (
+        "pending account rollover unresolved"
+        if scenario == "roll-marker-other"
+        else "account key recovery failed"
+        if scenario
+        in {
+            "roll-unmarked-old-alg",
+            "roll-marker-both-alg",
+            "roll-marker-both-bad-key",
+        }
+        else "marked pending key is not ML-DSA-65"
+        if scenario == "roll-marker-classical"
+        else "invalid pending account rollover marker"
+    )
+    wait_for(lambda: marker in log.read_text(), proc, ca, log, marker)
+    assert pending.read_bytes() == planted_pending
+    assert ca.key_file.read_bytes() == ca.original_pem
+    assert not ca.order_attempts and not ca.changes
+    expected_posts = (
+        [(True, alg), (True, "ML-DSA-65")]
+        if scenario
+        in {
+            "roll-marker-other",
+            "roll-marker-both-alg",
+            "roll-marker-both-bad-key",
+        }
+        else [(True, alg)]
+        if scenario == "roll-unmarked-old-alg"
+        else []
+    )
+    assert ca.account_posts == expected_posts, ca.account_posts
+    rebind = "the old account key names another ACME account URL"
+    assert (rebind in log.read_text()) == (scenario == "roll-marker-other")
+    assert "neither account key exists" not in log.read_text()
+    if scenario == "roll-marker-both-alg":
+        # The pending key's badSignatureAlgorithm ends the CA for
+        # this worker: the bootstrap pass ends without a retry.
+        done = "autocert: test bootstrap pass completed"
+        wait_for(lambda: done in log.read_text(), proc, ca, log, done)
+        notes = log.read_text()
+        assert "account key recovery failed, status 400" in notes
+        assert "retrying bootstrap for the dead CA(s)" not in notes, (
+            "a CA that rejects both key algorithms was retried"
+        )
+        assert ca.account_posts == expected_posts, ca.account_posts
+        assert pending.read_bytes() == planted_pending
+    if scenario == "roll-marker-both-bad-key":
+        # The pending key is refused too: no probe confirmed either
+        # key, so both files stay.
+        notes = log.read_text()
+        assert "account key recovery failed, status 400" in notes
+        assert "pending account rollover unresolved" not in notes
+    assert_orders_held(ca, proc, key_changes=0)
+    print(f"PASS {scenario}: original account and pending key retained")
+
+
+def crash_and_restart(case):
+    """Kill nginx after the CA applied the keyChange, then restart."""
+    ca = case.ca
+    path = case.path
+    log = case.log
+    pending = case.pending
+    proc = case.proc
+    try:
+        wait_for(ca.applied.is_set, proc, ca, log, "CA did not apply keyChange")
+        assert not ca.order_attempts and pending.exists()
+        assert ca.key_file.read_bytes() == ca.original_pem
+        proc.kill()
+        proc.wait(timeout=5)
+    finally:
+        ca.killed.set()
+    drain_ca(ca)
+    assert_orders_held(ca, key_changes=1)
+    for sock in path.glob("*.sock"):
+        assert stat.S_ISSOCK(sock.lstat().st_mode)
+        sock.unlink()
+    proc = case.start()
+
+
+def check_reload(case):
+    """A reload retires the account while its keygen is held."""
+    ca = case.ca
+    path = case.path
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    pending = case.pending
+    stage = case.stage
+    gate = case.gate
+    proc = case.proc
+    # Retire the account while its keygen thread is held; the late
+    # key is then released. A master_process-off reload cannot open
+    # outbound connections, so the new cycle sends no ACME traffic.
+    # nginx never starts the new cycle's thread pools and would crash
+    # at exit destroying one, so the module must not add the default
+    # pool for the PQC profile and rollover that stay configured.
+    started = gate.with_name("keygen-gate.started")
+    wait_for(started.exists, proc, ca, log, "keygen did not reach its gate")
+    config = (path / "nginx.conf").read_text()
+    assert "autocert_pqc_profile " in config
+    assert "autocert_pqc_account_rollover on;" in config
+    proc.send_signal(signal.SIGHUP)
+    # The driver logs this after the reload freed the old account,
+    # which detaches it from the keygen task.
+    rearmed = "re-arming driver against new cycle"
+    wait_for(
+        lambda: rearmed in log.read_text(),
+        proc,
+        ca,
+        log,
+        "the reload did not retire the old account",
+    )
+    assert "turned off background key generation" in log.read_text()
+    gate.touch()
+    wait_for(
+        lambda: "released rollover key of a retired account" in log.read_text(),
+        proc,
+        ca,
+        log,
+        "the retired account's late key was not released",
+    )
+    assert proc.poll() is None, "nginx exited after the late key release"
+    assert not pending.exists() and not stage.exists()
+    assert ca.key_file.read_bytes() == ca.original_pem
+    assert ca.changes == [], ca.changes
+    assert ca.account_posts == [(False, alg)], ca.account_posts
+    assert not ca.failures, ca.failures
+    stop_nginx(proc)
+    assert proc.returncode == 0, proc.returncode
+    drain_ca(ca)
+    assert_orders_held(ca, key_changes=0)
+    print(f"PASS {scenario}: retired account's late rollover key released")
+
+
+def check_pending_other(case):
+    """The pending key's 200 cannot promote it."""
+    ca = case.ca
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    pending = case.pending
+    proc = case.proc
+    # A pending-key 200 naming another account URL, or a spelling
+    # of the account URL that cannot be compared, cannot promote
+    # that key, so recovery fails and both keys stay.
+    failed = "account key recovery failed, status 200"
+    wait_for(lambda: failed in log.read_text(), proc, ca, log, failed)
+    notes = log.read_text()
+    assert "the old account key names another ACME account URL" not in notes
+    assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+    assert public_spki(pending) == ca.pending_account[2]
+    assert len(ca.changes) == 1, len(ca.changes)
+    assert ca.account[0] == "ML-DSA-65", ca.account[0]
+    assert ca.account_posts == [
+        (False, alg),
+        (True, alg),
+        (True, "ML-DSA-65"),
+    ], ca.account_posts
+    assert_orders_held(ca, proc, key_changes=1)
+    print(f"PASS {scenario}: pending key naming another account kept both")
+
+
+def check_replay_conflict(case):
+    """A replayed keyChange is answered with a conflict."""
+    ca = case.ca
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    pending = case.pending
+    proc = case.proc
+    # A replayed change answered with a conflict cannot settle the
+    # first submission, and the pending key names another account:
+    # both keys stay, at 0600, and the bootstrap backs off.
+    failed = "account key recovery failed, status 200"
+    wait_for(lambda: failed in log.read_text(), proc, ca, log, failed)
+    assert_orders_held(ca, proc, key_changes=1)
+    proc = case.start()
+    wait_for(
+        lambda: (
+            len(ca.changes) == 2
+            and log.read_text().count(failed) >= 2
+            and log.read_text().count("next attempt in") >= 2
+        ),
+        proc,
+        ca,
+        log,
+        "the conflicting replay did not fail recovery",
+    )
+    notes = log.read_text()
+    assert "keyChange conflict names another ACME account" in notes
+    assert "keyChange outcome is uncertain, status 409" in notes
+    assert len(ca.changes) == 2, len(ca.changes)
+    assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+    assert public_spki(pending) == ca.pending_account[2]
+    assert stat.S_IMODE(pending.stat().st_mode) == 0o600
+    assert stat.S_IMODE(ca.key_file.stat().st_mode) == 0o600
+    assert ca.account[0] == alg, ca.account[0]
+    pair = [(True, alg), (True, "ML-DSA-65")]
+    assert ca.account_posts[:6] == [(False, alg), *pair, (True, alg), *pair], (
+        ca.account_posts
+    )
+    assert_orders_held(ca, proc, key_changes=2)
+    print(f"PASS {scenario}: conflicting replay kept both keys")
+
+
+def check_replay_sync_error(case):
+    """The replay waits for the pending key's directory flush."""
+    ca = case.ca
+    path = case.path
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    pending = case.pending
+    proc = case.proc
+    # A crash after publishing .next may leave its name unflushed.
+    # The restarted replay must flush the directory before it can
+    # send the pending key to the CA, or keep both keys.
+    assert_orders_held(ca, proc, key_changes=1)
+    case.env = recovery_fault_hook(
+        path, pending.parent, 0, ["-DFAIL_PENDING_SYNC"], ca.server_port
+    )
+    proc = case.start()
+    replay = "fsync pending account key directory before replay failed"
+    wait_for(
+        lambda: replay in log.read_text() or len(ca.changes) > 1,
+        proc,
+        ca,
+        log,
+        "the replay did not report its failed directory flush",
+    )
+    assert len(ca.changes) == 1, "replay sent an unflushed pending key"
+    wait_for(
+        lambda: log.read_text().count("pending account rollover unresolved") >= 2,
+        proc,
+        ca,
+        log,
+        "the declined replay did not leave recovery unresolved",
+    )
+    assert len(ca.changes) == 1, "replay sent an unflushed pending key"
+    assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+    assert public_spki(pending) == ca.pending_account[2]
+    assert ca.account[0] == alg, ca.account[0]
+    pair = [(True, alg), (True, "ML-DSA-65")]
+    assert ca.account_posts == [(False, alg), *pair, *pair], ca.account_posts
+    assert_orders_held(ca, proc, key_changes=1)
+    print(f"PASS {scenario}: unflushed pending key kept, 1 keyChange")
+
+
+def check_incomparable_conflict(case):
+    """A 409 that cannot show another account keeps both keys."""
+    ca = case.ca
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    proc = case.proc
+    # A 409 Location with a fragment or a byte outside the URI
+    # grammar, or on another origin, or a comparison that
+    # failed, cannot show another account, so it must not
+    # discard the pending key. A 409 reporting badNonce, or an
+    # ambiguous problem type, neither discards nor promotes it,
+    # whichever account it names.
+    notes = log.read_text()
+    assert "keyChange outcome is uncertain, status 409" in notes
+    assert "keyChange conflict names another ACME account" not in notes
+    assert len(ca.changes) == 1, len(ca.changes)
+    assert ca.account[0] == alg, ca.account[0]
+    assert ca.account_posts == [
+        (False, alg),
+        (True, alg),
+        (True, "ML-DSA-65"),
+    ], ca.account_posts
+    assert_orders_held(ca, proc, key_changes=1)
+    print(f"PASS {scenario}: incomparable 409 Location kept both keys")
+
+
+def check_rebind_unapplied(case):
+    """The old key names another account; nothing was applied."""
+    ca = case.ca
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    pending = case.pending
+    proc = case.proc
+    # The old key names another account and the CA never
+    # applied the change: the pending key is probed, never
+    # replayed under the other account, and both keys stay.
+    rebind = "the old account key names another ACME account URL"
+    assert_orders_held(ca, proc, key_changes=1)
+    proc = case.start()
+    wait_for(
+        lambda: log.read_text().count("pending account rollover unresolved") >= 2,
+        proc,
+        ca,
+        log,
+        "the restarted recovery did not stay unresolved",
+    )
+    notes = log.read_text()
+    assert notes.count(rebind) == 2, notes.count(rebind)
+    # The old key's 200 no longer fails recovery; each attempt
+    # ends on the pending key's accountDoesNotExist (status 400).
+    assert "account key recovery failed, status 200" not in notes
+    assert len(ca.changes) == 1, "replayed keyChange for another account"
+    assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+    assert public_spki(pending) == ca.pending_account[2]
+    assert ca.account[0] == alg, ca.account[0]
+    pair = [(True, alg), (True, "ML-DSA-65")]
+    assert ca.account_posts == [(False, alg), *pair, *pair], ca.account_posts
+    assert_orders_held(ca, proc, key_changes=1)
+    print(f"PASS {scenario}: pending key probed, not replayed, both kept")
+
+
+def check_unproven_problem(case):
+    """A reply that proves no refusal keeps both keys."""
+    ca = case.ca
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    proc = case.proc
+    # A reply without one usable problem type, or a 408, does
+    # not prove a refusal, so both keys stay.
+    notes = log.read_text()
+    status = KEY_CHANGE_UNCERTAIN_PROBLEMS[scenario][0]
+    assert f"keyChange outcome is uncertain, status {status}" in notes
+    assert "keyChange rejected" not in notes
+    if scenario == "roll-problem-json-media-type":
+        refused = "keyChange error response is not application/problem+json"
+        assert refused in notes
+    assert len(ca.changes) == 1, len(ca.changes)
+    assert ca.account[0] == alg, ca.account[0]
+    assert ca.account_posts == [
+        (False, alg),
+        (True, alg),
+        (True, "ML-DSA-65"),
+    ], ca.account_posts
+    assert_orders_held(ca, proc, key_changes=1)
+    print(f"PASS {scenario}: unproven problem kept both keys")
+
+
+def check_replay_rejected(case):
+    """A rejected replay keeps both keys."""
+    ca = case.ca
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    pending = case.pending
+    proc = case.proc
+    # A rejected replay cannot settle the first, uncertain
+    # submission, so both keys stay and orders keep waiting.
+    assert_orders_held(ca, proc, key_changes=1)
+    proc = case.start()
+    wait_for(
+        lambda: (
+            len(ca.changes) == 2
+            and log.read_text().count("pending account rollover unresolved") >= 2
+        ),
+        proc,
+        ca,
+        log,
+        "the rejected replay did not leave recovery unresolved",
+    )
+    notes = log.read_text()
+    assert KEY_CHANGE_REJECTION_LOGS[scenario] in notes
+    assert notes.count("keyChange outcome is uncertain") == 2
+    assert len(ca.changes) == 2, len(ca.changes)
+    assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+    assert public_spki(pending) == ca.pending_account[2]
+    assert ca.account[0] == alg, ca.account[0]
+    pair = [(True, alg), (True, "ML-DSA-65")]
+    assert ca.account_posts == [(False, alg), *pair, (True, alg), *pair], (
+        ca.account_posts
+    )
+    assert_orders_held(ca, proc, key_changes=2)
+    print(f"PASS {scenario}: rejected replay kept both keys")
+
+
+def check_off_unresolved(case):
+    """Recovery with the directive off sends no replay."""
+    ca = case.ca
+    path = case.path
+    log = case.log
+    scenario = case.scenario
+    alg = case.alg
+    pending = case.pending
+    proc = case.proc
+    # The first change failed without applying. With the
+    # directive off, recovery still probes both keys and holds
+    # orders, but sends no keyChange and no replay.
+    assert_orders_held(ca, proc, key_changes=1)
+    config = path / "nginx.conf"
+    config.write_text(
+        config.read_text().replace(
+            "autocert_pqc_account_rollover on;",
+            "autocert_pqc_account_rollover off;",
+        )
+    )
+    proc = case.start()
+    wait_for(
+        lambda: log.read_text().count("pending account rollover unresolved") >= 2,
+        proc,
+        ca,
+        log,
+        "the directive-off restart did not keep recovery unresolved",
+    )
+    assert_orders_held(ca, proc, key_changes=1)
+    notes = log.read_text()
+    assert notes.count("keyChange outcome is uncertain") == 1
+    assert len(ca.changes) == 1, "keyChange or replay with rollover off"
+    assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+    assert public_spki(pending) == ca.pending_account[2]
+    assert ca.account[0] == alg, ca.account[0]
+    pair = [(True, alg), (True, "ML-DSA-65")]
+    assert ca.account_posts == [(False, alg), *pair, *pair], ca.account_posts
+    print(f"PASS {scenario}: directive off kept both keys, no replay")
+
+
+def restart_after_uncertain(case):
+    """Restart, or wait in process, after an unresolved rollover."""
+    ca = case.ca
+    path = case.path
+    scenario = case.scenario
+    alg = case.alg
+    proc = case.proc
+    if scenario != "roll-retry":
+        assert_orders_held(ca, proc)
+    if scenario == "roll-recovery-start-error":
+        (path / "fail-next-ca-connect").unlink()
+    if scenario == "roll-late":
+        # Both probes ran with the old account state. The original
+        # change now takes effect, even though its connection closed.
+        assert ca.account_posts == [
+            (False, alg),
+            (True, alg),
+            (True, "ML-DSA-65"),
+        ]
+        ca.account = ca.pending_account
+    if scenario == "roll-late":
+        config = path / "nginx.conf"
+        config.write_text(
+            config.read_text().replace(
+                "autocert_pqc_account_rollover on;",
+                "autocert_pqc_account_rollover off;",
+            )
+        )
+    if scenario != "roll-retry":
+        proc = case.start()
+
+
+def check_unresolved_rollover(case):
+    """The pending key is preserved and orders wait. True ends the scenario."""
+    ca = case.ca
+    log = case.log
+    scenario = case.scenario
+    pending = case.pending
+    proc = case.proc
+    marker = (
+        "ACME account registration failed"
+        if scenario == "roll-recovery-start-error"
+        else "pending account rollover unresolved"
+    )
+    wait_for(
+        lambda: marker in log.read_text(),
+        proc,
+        ca,
+        log,
+        "uncertain rollover did not preserve the pending key",
+    )
+    assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
+    assert public_spki(pending) == ca.pending_account[2]
+    assert not ca.order_attempts, "orders ran while the pending key remained unresolved"
+    if scenario == "roll-replay-sync-error":
+        check_replay_sync_error(case)
+        return True
+    if scenario in {
+        "roll-conflict-fragment",
+        "roll-conflict-invalid-byte",
+        "roll-conflict-compare-fault",
+        "roll-conflict-type-empty",
+        "roll-conflict-bad-nonce",
+        "roll-same-conflict-bad-nonce",
+        "roll-conflict-dup-type",
+        "roll-same-conflict-dup-type",
+        "roll-conflict-type-number",
+        "roll-conflict-other-origin",
+    }:
+        check_incomparable_conflict(case)
+        return True
+    if scenario == "roll-rebind-unapplied":
+        check_rebind_unapplied(case)
+        return True
+    if scenario in KEY_CHANGE_UNCERTAIN_PROBLEMS:
+        check_unproven_problem(case)
+        return True
+    if scenario in KEY_CHANGE_REPLAY_REJECTIONS:
+        check_replay_rejected(case)
+        return True
+    if scenario == "roll-off-unresolved":
+        check_off_unresolved(case)
+        return True
+    restart_after_uncertain(case)
+    return False
+
+
+def wait_rollover_published(case):
+    """Wait for every certificate after the rollover."""
+    ca = case.ca
+    path = case.path
+    log = case.log
+    scenario = case.scenario
+    proc = case.proc
+    first_proc = case.first_proc
+    # roll-mixed also manages the autocert_pqc off server.
+    for name in ca.names:
+        chain = path / "store" / name / "fullchain.pem"
+        wait_for(
+            chain.is_file,
+            proc,
+            ca,
+            log,
+            f"rollover bootstrap did not publish the {name} certificate",
+            # The in-process retry waits for the 30 s bootstrap kick.
+            timeout=45 if scenario == "roll-retry" else 14,
+        )
+    if scenario == "roll-retry":
+        assert proc is first_proc and proc.poll() is None, "nginx restarted"
+        assert "retrying bootstrap for the dead CA(s)" in log.read_text()
+
+
+def check_rollover_account(case, expected):
+    """Check the key files and keyChange count; return that count."""
+    ca = case.ca
+    scenario = case.scenario
+    alg = case.alg
+    pending = case.pending
+    stage = case.stage
+    assert ca.account[0] == expected, (
+        f"keyChange did not make {expected} the active account"
+    )
+    assert not pending.exists()
+    if scenario == "roll-stage-restart":
+        assert not stage.exists(), "unpublished key stage survived bootstrap"
+    if scenario == "roll-stage-cleanup-error":
+        assert stage.read_bytes() == b"incomplete pending key"
+    elif scenario == "roll-stage-unlink-error":
+        assert stage.is_file(), "the failed stage unlink removed the stage"
+    elif scenario in ROLLOVER_STAGE_FAULTS:
+        assert not stage.exists(), "a failed pending key stage remained"
+    assert public_spki(ca.key_file) == ca.account[2]
+    assert ca.key_authorizations, "no verified HTTP-01 key authorization"
+    changes = (
+        0
+        if scenario in ROLLOVER_DISABLED
+        or scenario in {"roll-no-provider", "roll-no-threads"}
+        else 1
+    )
+    if scenario in {
+        "roll-bad-nonce",
+        "roll-error",
+        "roll-retry",
+        "roll-recovery-start-error",
+        "roll-replay-equivalent",
+    }:
+        changes = 2
+    if scenario == "roll-nonce-limit":
+        changes = 3
+    assert len(ca.changes) == changes, [nonce for _, nonce in ca.changes]
+    assert ca.key_change_attempts == changes, ca.key_change_attempts
+    if expected == alg:
+        assert ca.key_file.read_bytes() == ca.original_pem
+    return changes
+
+
+def check_rollover_outcome_log(case, notes):
+    """Log lines that show how the keyChange reply was judged."""
+    scenario = case.scenario
+    proc = case.proc
+    first_proc = case.first_proc
+    if scenario == "roll-unsupported":
+        assert "badSignatureAlgorithm, CA algorithms: ES256 ES384\n" in notes
+    if scenario in KEY_CHANGE_REJECTIONS:
+        assert KEY_CHANGE_REJECTION_LOGS[scenario] in notes
+        assert "keyChange outcome is uncertain" not in notes
+    if scenario in {
+        "roll-conflict",
+        "roll-conflict-type-single",
+        "roll-conflict-not-json",
+    }:
+        assert "keyChange conflict names another ACME account" in notes
+        assert "keyChange outcome is uncertain" not in notes
+    if scenario == "roll-same-conflict-type-single":
+        assert "keyChange outcome is uncertain" not in notes
+    if scenario in {
+        "roll-conflict-equivalent",
+        "roll-conflict-dot-segment",
+        "roll-conflict-bad-escape",
+        "roll-conflict-kid-dot-segment",
+    }:
+        assert "keyChange outcome is uncertain, status 409" in notes
+        assert "keyChange conflict names another ACME account" not in notes
+    if scenario in KEY_CHANGE_APPLIED_BAD_NONCE:
+        # Retrying would replace the uncertain reply to the applied
+        # change with the CA's answer to a stale old-key request.
+        status = KEY_CHANGE_APPLIED_BAD_NONCE[scenario][0]
+        assert f"keyChange outcome is uncertain, status {status}" in notes
+        assert "retrying POST" not in notes
+        assert "keyChange rejected" not in notes
+    if scenario == "roll-rebind":
+        # The pending key settles the change on the first boot.
+        assert (
+            "the old account key names another ACME account URL; "
+            "checking the pending key" in notes
+        )
+        assert "account key recovery failed" not in notes
+        assert proc is first_proc, "roll-rebind needed a restart"
+    if scenario in {"roll-pending-equivalent", "roll-replay-equivalent"}:
+        # Another spelling of the account URL names the same account:
+        # the pending key's 200 promotes it, and the old key's 200
+        # allows the replay. Every kid POST still signs with the stored
+        # account URL (RolloverHandler checks it).
+        assert "the old account key names another ACME account URL" not in notes
+        assert "account key recovery failed, status 200" not in notes
+        if scenario == "roll-pending-equivalent":
+            assert "account key recovery failed" not in notes
+            assert proc is first_proc, "the pending key was not promoted at once"
+
+
+def check_rollover_failure_log(case, notes):
+    """Log lines of the local failure the scenario injected."""
+    ca = case.ca
+    scenario = case.scenario
+    fault = case.fault
+    if scenario == "roll-long-kid":
+        assert "with its rollover marker exceeds 65536 bytes" in notes, (
+            "the size-limit failure was not logged"
+        )
+    if (
+        fault is not None or scenario in {"roll-jwk-error", "roll-long-kid"}
+    ) and scenario not in ROLLOVER_START_KEPT:
+        assert (
+            "could not start ACME account keyChange; keeping the current key" in notes
+        )
+    if scenario == "roll-post-start-error":
+        # The first refused CA connect must be the keyChange POST itself,
+        # not a request sent before it.
+        refused = notes.index("fixture refused account nonce connect")
+        sent = re.findall(r'autocert: request \S+ "[^"]*"', notes[:refused])
+        assert sent and sent[-1] == (
+            f'autocert: request POST "{ca.base}/key-change"'
+        ), sent[-3:]
+    if scenario in ROLLOVER_STAGE_FAULTS:
+        assert ROLLOVER_STAGE_FAULTS[scenario][1] in notes, scenario
+    if scenario == "roll-stage-write-error":
+        assert notes.count("fixture interrupted pending key stage write") == 1
+        assert notes.count("fixture failed pending key stage write") == 1
+    if scenario == "roll-parent-sync-interrupted":
+        assert notes.count("fixture interrupted account key parent fsync") == 1
+        assert notes.count("fixture flushed account key parent after interrupt") == 1
+        assert "open or sync key dir component failed" not in notes
+    if scenario == "roll-dir-sync-error":
+        assert "fsync pending account key directory failed" in notes
+    if scenario == "roll-parent-sync-error":
+        assert "open or sync key dir component failed" in notes
+    if scenario == "roll-stat-error":
+        assert "stat pending account key failed" in notes
+    if scenario == "roll-account-dup":
+        assert "cannot roll over an unverified account URL" in notes
+    if scenario == "roll-post-unavailable":
+        assert "account rollover keygen thread unavailable" in notes
+    if scenario == "roll-no-algorithms":
+        assert "badSignatureAlgorithm, CA algorithms: (none usable)" in notes
+    if scenario == "roll-no-provider":
+        assert "acme=classic(backend-algorithms-unavailable)" in notes
+    if scenario == "roll-no-threads":
+        assert "autocert_pqc_account_rollover needs nginx threads" in notes
+        assert "acme=classic(not-implemented)" in notes
+
+
+def check_rollover_posts(case):
+    """The account POSTs the CA received."""
+    ca = case.ca
+    scenario = case.scenario
+    alg = case.alg
+    probes = []
+    if scenario in ROLLOVER_UNCERTAIN or scenario in {
+        "roll-crash",
+        "roll-rebind",
+        "roll-conflict-equivalent",
+        "roll-conflict-dot-segment",
+        "roll-conflict-bad-escape",
+        "roll-conflict-kid-dot-segment",
+        "roll-wrong-location",
+        "roll-duplicate-location",
+        "roll-old-alg-dropped",
+        "roll-pending-equivalent",
+        *KEY_CHANGE_APPLIED_BAD_NONCE,
+    }:
+        probes = [(True, alg), (True, "ML-DSA-65")]
+    if scenario in {
+        "roll-error",
+        "roll-retry",
+        "roll-nonce-limit",
+        "roll-recovery-start-error",
+        "roll-replay-equivalent",
+    }:
+        probes.append((True, alg))
+    if scenario == "roll-late":
+        probes.extend([(True, alg), (True, "ML-DSA-65")])
+    assert ca.account_posts == [(False, alg), *probes], ca.account_posts
+    if scenario in {"roll-old-alg-dropped", "roll-late"}:
+        # Each account probe signs a nonce fetched for it, none carried over.
+        assert ca.probe_nonces == ca.nonce_gets, (ca.probe_nonces, ca.nonce_gets)
+
+
+def check_restart_rollover_off(case):
+    """The promoted key registers again after a restart with rollover off."""
+    ca = case.ca
+    path = case.path
+    log = case.log
+    pending = case.pending
+    proc = case.proc
+    promoted = ca.key_file.read_bytes()
+    assert not ca.failures, ca.failures
+    stop_nginx(proc)
+    # Stopping nginx may close a CA response already in flight. These
+    # transport errors belong to the intentional restart boundary.
+    # Drain first, so none is recorded after the list is cleared.
+    drain_ca(ca)
+    assert_teardown_failures(ca)
+    config = path / "nginx.conf"
+    config.write_text(
+        config.read_text().replace(
+            "autocert_pqc_account_rollover on;",
+            "autocert_pqc_account_rollover off;",
+        )
+    )
+    proc = case.start()
+    wait_for(
+        lambda: (
+            len(ca.account_posts) == 2
+            and log.read_text().count("ACME account registered, kid") == 2
+        ),
+        proc,
+        ca,
+        log,
+        "restart did not register the existing ML-DSA-65 account",
+    )
+    assert ca.account_posts[-1] == (False, "ML-DSA-65")
+    assert ca.key_file.read_bytes() == promoted and not pending.exists()
+    assert len(ca.changes) == 1
+
+
 def run_rollover_case(nginx, root, cert, tls_key, scenario):
     path = root / scenario
     path.mkdir()
@@ -9911,431 +10901,49 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
         ca = cleanup.enter_context(
             running_ca(path, scenario, cert, tls_key, names, factory=RolloverCA)
         )
-        alg = "ES256" if scenario == "roll-p256" else "ES384"
-        ca.key_file = plant_account_key(path, ca, alg)
-        ca.original_pem = ca.key_file.read_bytes()
-        ca.original_spki = public_spki(ca.key_file)
-        if scenario == "roll-fresh":
-            ca.key_file.unlink()
-            ca.original_spki = None
-        pending = ca.key_file.with_name("account.key.next")
-        stage = pending.with_name("account.key.next.tmp")
-        marker_cases = ROLLOVER_MARKERS
-        if scenario in marker_cases:
-            key_alg = "ES384" if scenario == "roll-marker-classical" else "ML-DSA-65"
-            plant_account_key(path, ca, key_alg, "account.key.next")
-            marker = {
-                "roll-marker-other": f"# nginx-autocert-keyChange 1 {ca.base}"
-                "/another-account\n",
-                "roll-marker-version": "# nginx-autocert-keyChange 2 invalid\n",
-                "roll-marker-origin": "# nginx-autocert-keyChange 1 "
-                "https://127.0.0.1:1/account-id\n",
-                "roll-marker-unsafe": "# nginx-autocert-keyChange 1 "
-                f'{ca.base}/account-"id\n',
-                "roll-unmarked-old-alg": "",
-            }.get(scenario, f"# nginx-autocert-keyChange 1 {ca.base}/account-id\n")
-            pending.write_bytes(marker.encode() + pending.read_bytes())
-            pending.chmod(0o600)
-            planted_pending = pending.read_bytes()
-            if scenario == "roll-marker-old-bad-key":
-                ca.applied_spki = public_spki(pending)
-        if scenario in {"roll-stage-restart", "roll-stage-cleanup-error"}:
-            stage.write_bytes(b"incomplete pending key")
-            stage.chmod(0o600)
+        case = RolloverRun(cleanup, ca, path, scenario)
+        case.cert = cert
+        plant_rollover_state(case)
         args = [nginx, "-p", path, "-c", rollover_config(path, cert, ca), "-e", log]
+        case.args = args
         if scenario in ROLLOVER_CONFIG_ERRORS:
-            checked = subprocess.run(
-                [*args, "-t"], capture_output=True, timeout=10, check=False
-            )
-            notes = checked.stderr.decode() + log.read_text()
-            assert (
-                checked.returncode != 0 and ROLLOVER_CONFIG_ERRORS[scenario] in notes
-            ), notes
-            print(f"PASS {scenario}: nginx configuration refused")
+            check_rollover_config_refused(case)
             return
 
-        env = None
-        fault = {
-            "roll-create-error": [
-                "-DFAIL_KEY_CREATE",
-                "-DOPEN_FAULT_MODE=O_CREAT",
-                '-DOPEN_FAULT_NAME="account.key.next.tmp"',
-            ],
-            "roll-dir-sync-error": ["-DFAIL_PENDING_SYNC"],
-            "roll-next-stat-error": ["-DFAIL_PENDING_SYNC"],
-            "roll-parent-sync-error": ["-DFAIL_PARENT_SYNC"],
-            "roll-publish-collision": ["-DFAIL_PUBLISH_COLLISION"],
-            "roll-stat-error": ["-DFAIL_PENDING_FSTAT"],
-            "roll-post-start-error": ["-DFAIL_NONCE_CONNECT"],
-            "roll-recovery-start-error": ["-DFAIL_NONCE_CONNECT"],
-            "roll-parent-sync-interrupted": [
-                "-DFAIL_PARENT_SYNC",
-                "-DPARENT_SYNC_EINTR",
-            ],
-        }.get(scenario)
-        if scenario in ROLLOVER_STAGE_FAULTS:
-            fault = [
-                "-DFAIL_STAGE",
-                f"-DSTAGE_FAULT={ROLLOVER_STAGE_FAULTS[scenario][0]}",
-            ]
-        if fault is not None:
-            env = recovery_fault_hook(path, pending.parent, 0, fault, ca.server_port)
-            if scenario == "roll-post-start-error":
-                env["RECOVERY_CONNECT_TRIGGER"] = str(pending)
-            if scenario == "roll-stat-error" or scenario in ROLLOVER_STAGE_FAULTS:
-                env["RECOVERY_STAT_TRIGGER"] = str(stage)
-        gate = path / "keygen-gate"
-        test_rollover = {
-            "roll-jwk-error": "jwk",
-            "roll-post-unavailable": "post",
-            "roll-next-stat-error": "next-stat",
-            "roll-conflict-compare-fault": "compare",
-            "roll-reload": f"gate:{gate}",
-        }.get(scenario)
-        if test_rollover is not None:
-            env = (os.environ if env is None else env) | {
-                "AUTOCERT_TEST_ROLLOVER": test_rollover
-            }
-        if scenario == "roll-marker-both-alg":
-            env = (os.environ if env is None else env) | {
-                "AUTOCERT_TEST_BOOTSTRAP_COMPLETED": "1"
-            }
-
-        def start():
-            child = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL)
-            cleanup.callback(stop_nginx, child)
-            return child
-
-        proc = start()
+        setup_rollover_env(case)
+        case.start()
         if scenario == "roll-publish-collision":
-            wait_for(
-                lambda: "ACME account registration failed" in log.read_text(),
-                proc,
-                ca,
-                log,
-                "pending-file collision did not block the account bootstrap",
-            )
-            assert pending.read_bytes() == b"existing pending file"
-            assert ca.key_file.read_bytes() == ca.original_pem
-            assert not stage.exists()
-            assert not ca.changes
-            assert ca.account_posts == [(False, alg)]
-            assert_orders_held(ca, proc, key_changes=0)
-            print("PASS roll-publish-collision: existing pending name retained")
+            check_publish_collision(case)
             return
         if scenario == "roll-next-stat-error":
-            # The save failed, and a failed lookup cannot rule out a pending
-            # name, so the CA stays dead instead of releasing orders.
-            wait_for(
-                lambda: "retrying bootstrap for the dead CA(s)" in log.read_text(),
-                proc,
-                ca,
-                log,
-                "an unproven pending name released orders",
-            )
-            notes = log.read_text()
-            assert "fixture failed pending account key directory fsync" in notes
-            assert "stat pending account key after a failed save failed" in notes
-            assert (
-                "could not start ACME account keyChange; keeping the current key"
-                in notes
-            )
-            assert ca.key_file.read_bytes() == ca.original_pem
-            assert not pending.exists() and not stage.exists()
-            assert not ca.changes
-            assert ca.account_posts == [(False, alg)], ca.account_posts
-            assert_orders_held(ca, proc, key_changes=0)
-            print(f"PASS {scenario}: unproven pending name kept orders waiting")
+            check_unproven_pending_name(case)
             return
         if scenario == "roll-marker-old-bad-key":
-            # The old key's badPublicKey selects the pending-key probe,
-            # whose 200 confirms the original account: the pending key is
-            # promoted, and only then does the old key go.
-            chain = path / "store" / NAME / "fullchain.pem"
-            wait_for(
-                chain.is_file,
-                proc,
-                ca,
-                log,
-                "the confirmed pending key did not release orders",
-            )
-            notes = log.read_text()
-            assert "account key recovery failed" not in notes
-            assert not pending.exists()
-            assert ca.account[0] == "ML-DSA-65", ca.account[0]
-            assert public_spki(ca.key_file) == ca.applied_spki == ca.account[2]
-            assert ca.key_authorizations, "no verified HTTP-01 key authorization"
-            assert ca.account_posts[:2] == [(True, alg), (True, "ML-DSA-65")], (
-                ca.account_posts
-            )
-            assert not ca.changes
-            assert not ca.failures, ca.failures
-            # A challenge may still be validating when nginx stops.
-            stop_nginx(proc)
-            drain_ca(ca)
-            assert_teardown_failures(ca)
-            assert ca.key_change_attempts == 0, ca.key_change_attempts
-            print(f"PASS {scenario}: old key badPublicKey, pending key confirmed")
+            check_marker_old_bad_key(case)
             return
-        if scenario in marker_cases:
-            # The old key names /account-id, not the marker's URL, so it
-            # cannot prove the change unapplied: the pending key is probed.
-            marker = (
-                "pending account rollover unresolved"
-                if scenario == "roll-marker-other"
-                else "account key recovery failed"
-                if scenario
-                in {
-                    "roll-unmarked-old-alg",
-                    "roll-marker-both-alg",
-                    "roll-marker-both-bad-key",
-                }
-                else "marked pending key is not ML-DSA-65"
-                if scenario == "roll-marker-classical"
-                else "invalid pending account rollover marker"
-            )
-            wait_for(lambda: marker in log.read_text(), proc, ca, log, marker)
-            assert pending.read_bytes() == planted_pending
-            assert ca.key_file.read_bytes() == ca.original_pem
-            assert not ca.order_attempts and not ca.changes
-            expected_posts = (
-                [(True, alg), (True, "ML-DSA-65")]
-                if scenario
-                in {
-                    "roll-marker-other",
-                    "roll-marker-both-alg",
-                    "roll-marker-both-bad-key",
-                }
-                else [(True, alg)]
-                if scenario == "roll-unmarked-old-alg"
-                else []
-            )
-            assert ca.account_posts == expected_posts, ca.account_posts
-            rebind = "the old account key names another ACME account URL"
-            assert (rebind in log.read_text()) == (scenario == "roll-marker-other")
-            assert "neither account key exists" not in log.read_text()
-            if scenario == "roll-marker-both-alg":
-                # The pending key's badSignatureAlgorithm ends the CA for
-                # this worker: the bootstrap pass ends without a retry.
-                done = "autocert: test bootstrap pass completed"
-                wait_for(lambda: done in log.read_text(), proc, ca, log, done)
-                notes = log.read_text()
-                assert "account key recovery failed, status 400" in notes
-                assert "retrying bootstrap for the dead CA(s)" not in notes, (
-                    "a CA that rejects both key algorithms was retried"
-                )
-                assert ca.account_posts == expected_posts, ca.account_posts
-                assert pending.read_bytes() == planted_pending
-            if scenario == "roll-marker-both-bad-key":
-                # The pending key is refused too: no probe confirmed either
-                # key, so both files stay.
-                notes = log.read_text()
-                assert "account key recovery failed, status 400" in notes
-                assert "pending account rollover unresolved" not in notes
-            assert_orders_held(ca, proc, key_changes=0)
-            print(f"PASS {scenario}: original account and pending key retained")
+        if scenario in ROLLOVER_MARKERS:
+            check_marker(case)
             return
         if scenario == "roll-crash":
-            try:
-                wait_for(ca.applied.is_set, proc, ca, log, "CA did not apply keyChange")
-                assert not ca.order_attempts and pending.exists()
-                assert ca.key_file.read_bytes() == ca.original_pem
-                proc.kill()
-                proc.wait(timeout=5)
-            finally:
-                ca.killed.set()
-            drain_ca(ca)
-            assert_orders_held(ca, key_changes=1)
-            for sock in path.glob("*.sock"):
-                assert stat.S_ISSOCK(sock.lstat().st_mode)
-                sock.unlink()
-            proc = start()
+            crash_and_restart(case)
 
         if scenario == "roll-reload":
-            # Retire the account while its keygen thread is held; the late
-            # key is then released. A master_process-off reload cannot open
-            # outbound connections, so the new cycle sends no ACME traffic.
-            # nginx never starts the new cycle's thread pools and would crash
-            # at exit destroying one, so the module must not add the default
-            # pool for the PQC profile and rollover that stay configured.
-            started = gate.with_name("keygen-gate.started")
-            wait_for(started.exists, proc, ca, log, "keygen did not reach its gate")
-            config = (path / "nginx.conf").read_text()
-            assert "autocert_pqc_profile " in config
-            assert "autocert_pqc_account_rollover on;" in config
-            proc.send_signal(signal.SIGHUP)
-            # The driver logs this after the reload freed the old account,
-            # which detaches it from the keygen task.
-            rearmed = "re-arming driver against new cycle"
-            wait_for(
-                lambda: rearmed in log.read_text(),
-                proc,
-                ca,
-                log,
-                "the reload did not retire the old account",
-            )
-            assert "turned off background key generation" in log.read_text()
-            gate.touch()
-            wait_for(
-                lambda: "released rollover key of a retired account" in log.read_text(),
-                proc,
-                ca,
-                log,
-                "the retired account's late key was not released",
-            )
-            assert proc.poll() is None, "nginx exited after the late key release"
-            assert not pending.exists() and not stage.exists()
-            assert ca.key_file.read_bytes() == ca.original_pem
-            assert ca.changes == [], ca.changes
-            assert ca.account_posts == [(False, alg)], ca.account_posts
-            assert not ca.failures, ca.failures
-            stop_nginx(proc)
-            assert proc.returncode == 0, proc.returncode
-            drain_ca(ca)
-            assert_orders_held(ca, key_changes=0)
-            print(f"PASS {scenario}: retired account's late rollover key released")
+            check_reload(case)
             return
-
         if scenario in {"roll-pending-other", "roll-pending-kid-dot-segment"}:
-            # A pending-key 200 naming another account URL, or a spelling
-            # of the account URL that cannot be compared, cannot promote
-            # that key, so recovery fails and both keys stay.
-            failed = "account key recovery failed, status 200"
-            wait_for(lambda: failed in log.read_text(), proc, ca, log, failed)
-            notes = log.read_text()
-            assert "the old account key names another ACME account URL" not in notes
-            assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
-            assert public_spki(pending) == ca.pending_account[2]
-            assert len(ca.changes) == 1, len(ca.changes)
-            assert ca.account[0] == "ML-DSA-65", ca.account[0]
-            assert ca.account_posts == [
-                (False, alg),
-                (True, alg),
-                (True, "ML-DSA-65"),
-            ], ca.account_posts
-            assert_orders_held(ca, proc, key_changes=1)
-            print(f"PASS {scenario}: pending key naming another account kept both")
+            check_pending_other(case)
             return
-
         if scenario == "roll-replay-conflict":
-            # A replayed change answered with a conflict cannot settle the
-            # first submission, and the pending key names another account:
-            # both keys stay, at 0600, and the bootstrap backs off.
-            failed = "account key recovery failed, status 200"
-            wait_for(lambda: failed in log.read_text(), proc, ca, log, failed)
-            assert_orders_held(ca, proc, key_changes=1)
-            proc = start()
-            wait_for(
-                lambda: (
-                    len(ca.changes) == 2
-                    and log.read_text().count(failed) >= 2
-                    and log.read_text().count("next attempt in") >= 2
-                ),
-                proc,
-                ca,
-                log,
-                "the conflicting replay did not fail recovery",
-            )
-            notes = log.read_text()
-            assert "keyChange conflict names another ACME account" in notes
-            assert "keyChange outcome is uncertain, status 409" in notes
-            assert len(ca.changes) == 2, len(ca.changes)
-            assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
-            assert public_spki(pending) == ca.pending_account[2]
-            assert stat.S_IMODE(pending.stat().st_mode) == 0o600
-            assert stat.S_IMODE(ca.key_file.stat().st_mode) == 0o600
-            assert ca.account[0] == alg, ca.account[0]
-            pair = [(True, alg), (True, "ML-DSA-65")]
-            assert ca.account_posts[:6] == [(False, alg), *pair, (True, alg), *pair], (
-                ca.account_posts
-            )
-            assert_orders_held(ca, proc, key_changes=2)
-            print(f"PASS {scenario}: conflicting replay kept both keys")
+            check_replay_conflict(case)
             return
 
-        uncertain = {
-            "roll-late",
-            "roll-error",
-            "roll-retry",
-            "roll-nonce-limit",
-            "roll-replay-equivalent",
-        }
-        first_proc = proc
-        if scenario in uncertain or scenario in {
-            "roll-recovery-start-error",
-            "roll-replay-sync-error",
-            "roll-conflict-fragment",
-            "roll-conflict-invalid-byte",
-            "roll-conflict-compare-fault",
-            "roll-conflict-type-empty",
-            "roll-conflict-bad-nonce",
-            "roll-same-conflict-bad-nonce",
-            "roll-conflict-dup-type",
-            "roll-same-conflict-dup-type",
-            "roll-conflict-type-number",
-            "roll-conflict-other-origin",
-            "roll-off-unresolved",
-            "roll-rebind-unapplied",
-            *KEY_CHANGE_REPLAY_REJECTIONS,
-            *KEY_CHANGE_UNCERTAIN_PROBLEMS,
-        }:
-            marker = (
-                "ACME account registration failed"
-                if scenario == "roll-recovery-start-error"
-                else "pending account rollover unresolved"
-            )
-            wait_for(
-                lambda: marker in log.read_text(),
-                proc,
-                ca,
-                log,
-                "uncertain rollover did not preserve the pending key",
-            )
-            assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
-            assert public_spki(pending) == ca.pending_account[2]
-            assert not ca.order_attempts, (
-                "orders ran while the pending key remained unresolved"
-            )
-            if scenario == "roll-replay-sync-error":
-                # A crash after publishing .next may leave its name unflushed.
-                # The restarted replay must flush the directory before it can
-                # send the pending key to the CA, or keep both keys.
-                assert_orders_held(ca, proc, key_changes=1)
-                env = recovery_fault_hook(
-                    path, pending.parent, 0, ["-DFAIL_PENDING_SYNC"], ca.server_port
-                )
-                proc = start()
-                replay = "fsync pending account key directory before replay failed"
-                wait_for(
-                    lambda: replay in log.read_text() or len(ca.changes) > 1,
-                    proc,
-                    ca,
-                    log,
-                    "the replay did not report its failed directory flush",
-                )
-                assert len(ca.changes) == 1, "replay sent an unflushed pending key"
-                wait_for(
-                    lambda: (
-                        log.read_text().count("pending account rollover unresolved")
-                        >= 2
-                    ),
-                    proc,
-                    ca,
-                    log,
-                    "the declined replay did not leave recovery unresolved",
-                )
-                assert len(ca.changes) == 1, "replay sent an unflushed pending key"
-                assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
-                assert public_spki(pending) == ca.pending_account[2]
-                assert ca.account[0] == alg, ca.account[0]
-                pair = [(True, alg), (True, "ML-DSA-65")]
-                assert ca.account_posts == [(False, alg), *pair, *pair], (
-                    ca.account_posts
-                )
-                assert_orders_held(ca, proc, key_changes=1)
-                print(f"PASS {scenario}: unflushed pending key kept, 1 keyChange")
-                return
-            if scenario in {
+        case.first_proc = case.proc
+        if (
+            scenario in ROLLOVER_UNCERTAIN
+            or scenario
+            in {
+                "roll-recovery-start-error",
+                "roll-replay-sync-error",
                 "roll-conflict-fragment",
                 "roll-conflict-invalid-byte",
                 "roll-conflict-compare-fault",
@@ -10346,375 +10954,24 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
                 "roll-same-conflict-dup-type",
                 "roll-conflict-type-number",
                 "roll-conflict-other-origin",
-            }:
-                # A 409 Location with a fragment or a byte outside the URI
-                # grammar, or on another origin, or a comparison that
-                # failed, cannot show another account, so it must not
-                # discard the pending key. A 409 reporting badNonce, or an
-                # ambiguous problem type, neither discards nor promotes it,
-                # whichever account it names.
-                notes = log.read_text()
-                assert "keyChange outcome is uncertain, status 409" in notes
-                assert "keyChange conflict names another ACME account" not in notes
-                assert len(ca.changes) == 1, len(ca.changes)
-                assert ca.account[0] == alg, ca.account[0]
-                assert ca.account_posts == [
-                    (False, alg),
-                    (True, alg),
-                    (True, "ML-DSA-65"),
-                ], ca.account_posts
-                assert_orders_held(ca, proc, key_changes=1)
-                print(f"PASS {scenario}: incomparable 409 Location kept both keys")
-                return
-            if scenario == "roll-rebind-unapplied":
-                # The old key names another account and the CA never
-                # applied the change: the pending key is probed, never
-                # replayed under the other account, and both keys stay.
-                rebind = "the old account key names another ACME account URL"
-                assert_orders_held(ca, proc, key_changes=1)
-                proc = start()
-                wait_for(
-                    lambda: (
-                        log.read_text().count("pending account rollover unresolved")
-                        >= 2
-                    ),
-                    proc,
-                    ca,
-                    log,
-                    "the restarted recovery did not stay unresolved",
-                )
-                notes = log.read_text()
-                assert notes.count(rebind) == 2, notes.count(rebind)
-                # The old key's 200 no longer fails recovery; each attempt
-                # ends on the pending key's accountDoesNotExist (status 400).
-                assert "account key recovery failed, status 200" not in notes
-                assert len(ca.changes) == 1, "replayed keyChange for another account"
-                assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
-                assert public_spki(pending) == ca.pending_account[2]
-                assert ca.account[0] == alg, ca.account[0]
-                pair = [(True, alg), (True, "ML-DSA-65")]
-                assert ca.account_posts == [(False, alg), *pair, *pair], (
-                    ca.account_posts
-                )
-                assert_orders_held(ca, proc, key_changes=1)
-                print(f"PASS {scenario}: pending key probed, not replayed, both kept")
-                return
-            if scenario in KEY_CHANGE_UNCERTAIN_PROBLEMS:
-                # A reply without one usable problem type, or a 408, does
-                # not prove a refusal, so both keys stay.
-                notes = log.read_text()
-                status = KEY_CHANGE_UNCERTAIN_PROBLEMS[scenario][0]
-                assert f"keyChange outcome is uncertain, status {status}" in notes
-                assert "keyChange rejected" not in notes
-                if scenario == "roll-problem-json-media-type":
-                    refused = "keyChange error response is not application/problem+json"
-                    assert refused in notes
-                assert len(ca.changes) == 1, len(ca.changes)
-                assert ca.account[0] == alg, ca.account[0]
-                assert ca.account_posts == [
-                    (False, alg),
-                    (True, alg),
-                    (True, "ML-DSA-65"),
-                ], ca.account_posts
-                assert_orders_held(ca, proc, key_changes=1)
-                print(f"PASS {scenario}: unproven problem kept both keys")
-                return
-            if scenario in KEY_CHANGE_REPLAY_REJECTIONS:
-                # A rejected replay cannot settle the first, uncertain
-                # submission, so both keys stay and orders keep waiting.
-                assert_orders_held(ca, proc, key_changes=1)
-                proc = start()
-                wait_for(
-                    lambda: (
-                        len(ca.changes) == 2
-                        and log.read_text().count("pending account rollover unresolved")
-                        >= 2
-                    ),
-                    proc,
-                    ca,
-                    log,
-                    "the rejected replay did not leave recovery unresolved",
-                )
-                notes = log.read_text()
-                assert KEY_CHANGE_REJECTION_LOGS[scenario] in notes
-                assert notes.count("keyChange outcome is uncertain") == 2
-                assert len(ca.changes) == 2, len(ca.changes)
-                assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
-                assert public_spki(pending) == ca.pending_account[2]
-                assert ca.account[0] == alg, ca.account[0]
-                pair = [(True, alg), (True, "ML-DSA-65")]
-                assert ca.account_posts == [(False, alg), *pair, (True, alg), *pair], (
-                    ca.account_posts
-                )
-                assert_orders_held(ca, proc, key_changes=2)
-                print(f"PASS {scenario}: rejected replay kept both keys")
-                return
-            if scenario == "roll-off-unresolved":
-                # The first change failed without applying. With the
-                # directive off, recovery still probes both keys and holds
-                # orders, but sends no keyChange and no replay.
-                assert_orders_held(ca, proc, key_changes=1)
-                config = path / "nginx.conf"
-                config.write_text(
-                    config.read_text().replace(
-                        "autocert_pqc_account_rollover on;",
-                        "autocert_pqc_account_rollover off;",
-                    )
-                )
-                proc = start()
-                wait_for(
-                    lambda: (
-                        log.read_text().count("pending account rollover unresolved")
-                        >= 2
-                    ),
-                    proc,
-                    ca,
-                    log,
-                    "the directive-off restart did not keep recovery unresolved",
-                )
-                assert_orders_held(ca, proc, key_changes=1)
-                notes = log.read_text()
-                assert notes.count("keyChange outcome is uncertain") == 1
-                assert len(ca.changes) == 1, "keyChange or replay with rollover off"
-                assert pending.is_file() and ca.key_file.read_bytes() == ca.original_pem
-                assert public_spki(pending) == ca.pending_account[2]
-                assert ca.account[0] == alg, ca.account[0]
-                pair = [(True, alg), (True, "ML-DSA-65")]
-                assert ca.account_posts == [(False, alg), *pair, *pair], (
-                    ca.account_posts
-                )
-                print(f"PASS {scenario}: directive off kept both keys, no replay")
-                return
-            if scenario != "roll-retry":
-                assert_orders_held(ca, proc)
-            if scenario == "roll-recovery-start-error":
-                (path / "fail-next-ca-connect").unlink()
-            if scenario == "roll-late":
-                # Both probes ran with the old account state. The original
-                # change now takes effect, even though its connection closed.
-                assert ca.account_posts == [
-                    (False, alg),
-                    (True, alg),
-                    (True, "ML-DSA-65"),
-                ]
-                ca.account = ca.pending_account
-            if scenario == "roll-late":
-                config = path / "nginx.conf"
-                config.write_text(
-                    config.read_text().replace(
-                        "autocert_pqc_account_rollover on;",
-                        "autocert_pqc_account_rollover off;",
-                    )
-                )
-            if scenario != "roll-retry":
-                proc = start()
+                "roll-off-unresolved",
+                "roll-rebind-unapplied",
+                *KEY_CHANGE_REPLAY_REJECTIONS,
+                *KEY_CHANGE_UNCERTAIN_PROBLEMS,
+            }
+        ) and check_unresolved_rollover(case):
+            return
 
-        # roll-mixed also manages the autocert_pqc off server.
-        for name in ca.names:
-            chain = path / "store" / name / "fullchain.pem"
-            wait_for(
-                chain.is_file,
-                proc,
-                ca,
-                log,
-                f"rollover bootstrap did not publish the {name} certificate",
-                # The in-process retry waits for the 30 s bootstrap kick.
-                timeout=45 if scenario == "roll-retry" else 14,
-            )
-        if scenario == "roll-retry":
-            assert proc is first_proc and proc.poll() is None, "nginx restarted"
-            assert "retrying bootstrap for the dead CA(s)" in log.read_text()
-        expected = "ML-DSA-65" if scenario in ROLLOVER_PQ else alg
-        assert ca.account[0] == expected, (
-            f"keyChange did not make {expected} the active account"
-        )
-        assert not pending.exists()
-        if scenario == "roll-stage-restart":
-            assert not stage.exists(), "unpublished key stage survived bootstrap"
-        if scenario == "roll-stage-cleanup-error":
-            assert stage.read_bytes() == b"incomplete pending key"
-        elif scenario == "roll-stage-unlink-error":
-            assert stage.is_file(), "the failed stage unlink removed the stage"
-        elif scenario in ROLLOVER_STAGE_FAULTS:
-            assert not stage.exists(), "a failed pending key stage remained"
-        assert public_spki(ca.key_file) == ca.account[2]
-        assert ca.key_authorizations, "no verified HTTP-01 key authorization"
-        changes = (
-            0
-            if scenario in ROLLOVER_DISABLED
-            or scenario in {"roll-no-provider", "roll-no-threads"}
-            else 1
-        )
-        if scenario in {
-            "roll-bad-nonce",
-            "roll-error",
-            "roll-retry",
-            "roll-recovery-start-error",
-            "roll-replay-equivalent",
-        }:
-            changes = 2
-        if scenario == "roll-nonce-limit":
-            changes = 3
-        assert len(ca.changes) == changes, [nonce for _, nonce in ca.changes]
-        assert ca.key_change_attempts == changes, ca.key_change_attempts
-        if expected == alg:
-            assert ca.key_file.read_bytes() == ca.original_pem
-        notes = log.read_text()
-        if scenario == "roll-unsupported":
-            assert "badSignatureAlgorithm, CA algorithms: ES256 ES384\n" in notes
-        if scenario in KEY_CHANGE_REJECTIONS:
-            assert KEY_CHANGE_REJECTION_LOGS[scenario] in notes
-            assert "keyChange outcome is uncertain" not in notes
-        if scenario in {
-            "roll-conflict",
-            "roll-conflict-type-single",
-            "roll-conflict-not-json",
-        }:
-            assert "keyChange conflict names another ACME account" in notes
-            assert "keyChange outcome is uncertain" not in notes
-        if scenario == "roll-same-conflict-type-single":
-            assert "keyChange outcome is uncertain" not in notes
-        if scenario in {
-            "roll-conflict-equivalent",
-            "roll-conflict-dot-segment",
-            "roll-conflict-bad-escape",
-            "roll-conflict-kid-dot-segment",
-        }:
-            assert "keyChange outcome is uncertain, status 409" in notes
-            assert "keyChange conflict names another ACME account" not in notes
-        if scenario in KEY_CHANGE_APPLIED_BAD_NONCE:
-            # Retrying would replace the uncertain reply to the applied
-            # change with the CA's answer to a stale old-key request.
-            status = KEY_CHANGE_APPLIED_BAD_NONCE[scenario][0]
-            assert f"keyChange outcome is uncertain, status {status}" in notes
-            assert "retrying POST" not in notes
-            assert "keyChange rejected" not in notes
-        if scenario == "roll-rebind":
-            # The pending key settles the change on the first boot.
-            assert (
-                "the old account key names another ACME account URL; "
-                "checking the pending key" in notes
-            )
-            assert "account key recovery failed" not in notes
-            assert proc is first_proc, "roll-rebind needed a restart"
-        if scenario in {"roll-pending-equivalent", "roll-replay-equivalent"}:
-            # Another spelling of the account URL names the same account:
-            # the pending key's 200 promotes it, and the old key's 200
-            # allows the replay. Every kid POST still signs with the stored
-            # account URL (RolloverHandler checks it).
-            assert "the old account key names another ACME account URL" not in notes
-            assert "account key recovery failed, status 200" not in notes
-            if scenario == "roll-pending-equivalent":
-                assert "account key recovery failed" not in notes
-                assert proc is first_proc, "the pending key was not promoted at once"
-        if scenario == "roll-long-kid":
-            assert "with its rollover marker exceeds 65536 bytes" in notes, (
-                "the size-limit failure was not logged"
-            )
-        if (
-            fault is not None or scenario in {"roll-jwk-error", "roll-long-kid"}
-        ) and scenario not in ROLLOVER_START_KEPT:
-            assert (
-                "could not start ACME account keyChange; keeping the current key"
-                in notes
-            )
-        if scenario == "roll-post-start-error":
-            # The first refused CA connect must be the keyChange POST itself,
-            # not a request sent before it.
-            refused = notes.index("fixture refused account nonce connect")
-            sent = re.findall(r'autocert: request \S+ "[^"]*"', notes[:refused])
-            assert sent and sent[-1] == (
-                f'autocert: request POST "{ca.base}/key-change"'
-            ), sent[-3:]
-        if scenario in ROLLOVER_STAGE_FAULTS:
-            assert ROLLOVER_STAGE_FAULTS[scenario][1] in notes, scenario
-        if scenario == "roll-stage-write-error":
-            assert notes.count("fixture interrupted pending key stage write") == 1
-            assert notes.count("fixture failed pending key stage write") == 1
-        if scenario == "roll-parent-sync-interrupted":
-            assert notes.count("fixture interrupted account key parent fsync") == 1
-            assert (
-                notes.count("fixture flushed account key parent after interrupt") == 1
-            )
-            assert "open or sync key dir component failed" not in notes
-        if scenario == "roll-dir-sync-error":
-            assert "fsync pending account key directory failed" in notes
-        if scenario == "roll-parent-sync-error":
-            assert "open or sync key dir component failed" in notes
-        if scenario == "roll-stat-error":
-            assert "stat pending account key failed" in notes
-        if scenario == "roll-account-dup":
-            assert "cannot roll over an unverified account URL" in notes
-        if scenario == "roll-post-unavailable":
-            assert "account rollover keygen thread unavailable" in notes
-        if scenario == "roll-no-algorithms":
-            assert "badSignatureAlgorithm, CA algorithms: (none usable)" in notes
-        if scenario == "roll-no-provider":
-            assert "acme=classic(backend-algorithms-unavailable)" in notes
-        if scenario == "roll-no-threads":
-            assert "autocert_pqc_account_rollover needs nginx threads" in notes
-            assert "acme=classic(not-implemented)" in notes
-
-        probes = []
-        if scenario in uncertain or scenario in {
-            "roll-crash",
-            "roll-rebind",
-            "roll-conflict-equivalent",
-            "roll-conflict-dot-segment",
-            "roll-conflict-bad-escape",
-            "roll-conflict-kid-dot-segment",
-            "roll-wrong-location",
-            "roll-duplicate-location",
-            "roll-old-alg-dropped",
-            "roll-pending-equivalent",
-            *KEY_CHANGE_APPLIED_BAD_NONCE,
-        }:
-            probes = [(True, alg), (True, "ML-DSA-65")]
-        if scenario in {
-            "roll-error",
-            "roll-retry",
-            "roll-nonce-limit",
-            "roll-recovery-start-error",
-            "roll-replay-equivalent",
-        }:
-            probes.append((True, alg))
-        if scenario == "roll-late":
-            probes.extend([(True, alg), (True, "ML-DSA-65")])
-        assert ca.account_posts == [(False, alg), *probes], ca.account_posts
-        if scenario in {"roll-old-alg-dropped", "roll-late"}:
-            # Each account probe signs a nonce fetched for it, none carried over.
-            assert ca.probe_nonces == ca.nonce_gets, (ca.probe_nonces, ca.nonce_gets)
+        wait_rollover_published(case)
+        expected = "ML-DSA-65" if scenario in ROLLOVER_PQ else case.alg
+        changes = check_rollover_account(case, expected)
+        notes = case.log.read_text()
+        check_rollover_outcome_log(case, notes)
+        check_rollover_failure_log(case, notes)
+        check_rollover_posts(case)
 
         if scenario in {"roll-p256", "roll-eab"}:
-            promoted = ca.key_file.read_bytes()
-            assert not ca.failures, ca.failures
-            stop_nginx(proc)
-            # Stopping nginx may close a CA response already in flight. These
-            # transport errors belong to the intentional restart boundary.
-            # Drain first, so none is recorded after the list is cleared.
-            drain_ca(ca)
-            assert_teardown_failures(ca)
-            config = path / "nginx.conf"
-            config.write_text(
-                config.read_text().replace(
-                    "autocert_pqc_account_rollover on;",
-                    "autocert_pqc_account_rollover off;",
-                )
-            )
-            proc = start()
-            wait_for(
-                lambda: (
-                    len(ca.account_posts) == 2
-                    and log.read_text().count("ACME account registered, kid") == 2
-                ),
-                proc,
-                ca,
-                log,
-                "restart did not register the existing ML-DSA-65 account",
-            )
-            assert ca.account_posts[-1] == (False, "ML-DSA-65")
-            assert ca.key_file.read_bytes() == promoted and not pending.exists()
-            assert len(ca.changes) == 1
+            check_restart_rollover_off(case)
         assert ca.eab_checked == (2 if scenario == "roll-eab" else 0)
         assert not ca.failures, ca.failures
 
