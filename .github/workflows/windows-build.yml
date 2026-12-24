@@ -1,4 +1,4 @@
-# sync-sha: 78797c3af6d18ec481bbfd26775734d77e0242ea058432241ddd118fac1d0cfe
+# sync-sha: f02c5f1c6a9afc6120d38f4b3ee84c9764f996265f45ff3d77d3e7629bd21978
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -1581,6 +1581,7 @@ jobs:
             throw "renewal step: openssl at $openssl is not runnable (exit $vRc): $vOut"
           }
           Write-Host "using openssl at $openssl ($($vOut.Trim()))"
+          "OPENSSL_EXE=$openssl" >> $env:GITHUB_ENV
 
           $chain    = "$root/store/$hostIp/fullchain.pem"
           $key      = "$root/store/$hostIp/privkey.pem"
@@ -1950,6 +1951,146 @@ jobs:
             Get-Process -Name 'pebble*' -ErrorAction SilentlyContinue |
               Stop-Process -Force -ErrorAction SilentlyContinue
           }
+
+          exit 0
+
+      # Uses the store the renewal step leaves (Pebble stopped): the keys the
+      # module wrote must load, and the same keys under a foreign owner, with
+      # the DACL unchanged, must be refused.
+      - name: Runtime store-owner test (foreign-owned keys are refused)
+        shell: pwsh
+        working-directory: nginx-${{ env.NGINX_VERSION }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $root    = 'w18r'
+          $hostIp  = '127.0.0.1'
+          $tlsPort = 8447
+          $log     = "$root/logs/error.log"
+
+          # Same autocert_ca as the renewal step: it names the account key.
+          $conf = (Get-Content -Raw "$root/conf/nginx.conf") -replace `
+            'listen 5012;', "listen 5012; listen ${hostIp}:${tlsPort} ssl;"
+          if ($conf -notmatch ' ssl;') { throw "renewal config has no 'listen 5012;'" }
+          Set-Content -Encoding ascii -Path "$root/conf/owner.conf" -Value $conf
+
+          $storeCerts = "$root/store/$hostIp"
+          $keys = @("$storeCerts/privkey.pem", "$storeCerts/privkey.rsa.pem")
+          $account = @(Get-ChildItem "$root/store/accounts" -Recurse -Filter 'account.key')
+          if ($account.Count -ne 1) { throw "want one account.key, found $($account.Count)" }
+          $keys += $account[0].FullName
+
+          $stored = foreach ($f in 'fullchain.pem', 'fullchain.rsa.pem') {
+            $s = & $env:OPENSSL_EXE x509 -in "$storeCerts/$f" -noout -serial
+            if ($LASTEXITCODE -ne 0) { throw "cannot read the serial of $f" }
+            "$s".Trim()
+          }
+
+          function Show-Log { Get-Content $log -Tail 80 -ErrorAction SilentlyContinue | Write-Host }
+
+          # Serial of the certificate served without SNI, '' if none.
+          function Get-ServedSerial {
+            Set-Content -Encoding ascii -Path "$root/s_client.in" -Value 'Q'
+            $p = Start-Process -FilePath $env:OPENSSL_EXE -PassThru -NoNewWindow `
+              -ArgumentList 's_client', '-connect', "${hostIp}:${tlsPort}", '-noservername' `
+              -RedirectStandardInput "$root/s_client.in" `
+              -RedirectStandardOutput "$root/s_client.out" `
+              -RedirectStandardError "$root/s_client.err"
+            if (-not $p.WaitForExit(10000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              return ''
+            }
+            $pem = [regex]::Match("$(Get-Content -Raw "$root/s_client.out")",
+              '(?s)-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----').Value
+            if (-not $pem) { return '' }
+            Set-Content -Encoding ascii -Path "$root/served.pem" -Value $pem
+            return "$(& $env:OPENSSL_EXE x509 -in "$root/served.pem" -noout -serial)".Trim()
+          }
+
+          # Start nginx, wait for the account key verdict, handshake, stop.
+          function Invoke-Run([string] $verdict) {
+            Remove-Item $log -Force -ErrorAction SilentlyContinue
+            $proc = Start-Process -FilePath (Resolve-Path .\objs\nginx.exe) `
+                      -ArgumentList '-p', $root, '-c', 'conf/owner.conf' `
+                      -PassThru -NoNewWindow
+            try {
+              $seen = $false
+              foreach ($i in 1..80) {
+                if ((Test-Path $log) -and
+                    (Select-String -Path $log -Quiet -SimpleMatch -Pattern $verdict)) {
+                  $seen = $true; break
+                }
+                if ($proc.HasExited) { break }
+                Start-Sleep -Milliseconds 250
+              }
+              if (-not $seen) { Show-Log; throw "no '$verdict' line in the error log" }
+              $serial = ''
+              foreach ($i in 1..20) {
+                $serial = Get-ServedSerial
+                if ($serial) { break }
+                Start-Sleep -Milliseconds 500
+              }
+              if (-not $serial) { Show-Log; throw "no TLS handshake on port $tlsPort" }
+              return @{ serial = $serial; log = (Get-Content -Raw $log) }
+            }
+            finally {
+              $ErrorActionPreference = 'Continue'
+              & .\objs\nginx.exe -p $root -c conf/owner.conf -s stop 2>&1 | Out-String | Write-Host
+              if (-not $proc.WaitForExit(10000)) {
+                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+              }
+              Get-Process -Name nginx -ErrorAction SilentlyContinue |
+                Stop-Process -Force -ErrorAction SilentlyContinue
+              $left = $true
+              foreach ($i in 1..120) {
+                if (-not (Get-Process -Name nginx -ErrorAction SilentlyContinue)) {
+                  $left = $false; break
+                }
+                Start-Sleep -Milliseconds 250
+              }
+              $ErrorActionPreference = 'Stop'
+              if ($left) { throw "nginx did not exit within 30 seconds of the forced stop" }
+            }
+          }
+
+          # ---------- own keys: accepted and served ----------
+          $own = Invoke-Run 'loaded account key from'
+          if ($stored -notcontains $own.serial) {
+            Write-Host $own.log
+            throw "own keys: served $($own.serial), not a stored certificate ($stored)"
+          }
+          Write-Host "OK own keys: account key loaded, stored certificate served"
+
+          # ---------- foreign owner (LocalService), same DACL: refused ----------
+          foreach ($k in $keys) {
+            $dacl = (Get-Acl $k).GetSecurityDescriptorSddlForm('Access')
+            # Needs SeRestorePrivilege, which the elevated runner account has.
+            icacls $k /setowner '*S-1-5-19' | Write-Host
+            if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $k" }
+            $owner = (Get-Acl $k).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+            if ($owner -ne 'S-1-5-19') { throw "owner of $k is still $owner" }
+            if ((Get-Acl $k).GetSecurityDescriptorSddlForm('Access') -ne $dacl) {
+              throw "the owner change altered the DACL of $k"
+            }
+            # Still readable, so a refusal is about the owner, not access.
+            Get-Content -Raw $k | Out-Null
+          }
+
+          $bad = Invoke-Run 'could not start ACME account registration'
+          Write-Host $bad.log
+          foreach ($want in @(
+              'is not owned by the helper user',
+              'serving key is not owned by the worker euid (refusing to adopt it)')) {
+            if (-not $bad.log.Contains($want)) { throw "foreign owner: no '$want' line" }
+          }
+          foreach ($no in 'loaded account key', 'cannot read the owner',
+                          'cannot read our own account') {
+            if ($bad.log.Contains($no)) { throw "foreign owner: unexpected '$no' line" }
+          }
+          if ($stored -contains $bad.serial) {
+            throw "foreign owner: the stored certificate $($bad.serial) was served"
+          }
+          Write-Host "OK foreign-owned keys refused, stored certificate not served"
 
           exit 0
 

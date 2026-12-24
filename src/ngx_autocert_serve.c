@@ -2658,7 +2658,8 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     ngx_int_t           chain_rc;
     ngx_int_t           rc = NGX_ERROR;
     ngx_pool_t         *tmp;
-    ngx_uint_t          level;
+    ngx_uint_t          level, said;
+    ngx_autocert_log_stamp_t  stamp;
 
     /* Null so the cleanse at `done:` is safe if a PEM read fails. */
     ngx_str_null(&key_pem);
@@ -2769,10 +2770,20 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     chain_rc = ngx_http_autocert_read_pem(tmp, fd, st.st_size, &chain_pem);
     ngx_autocert_close(fd);
 
-    if (chain_rc != NGX_OK
-        || ngx_http_autocert_read_key(tmp, (const char *) key_path,
-                                      &key_pem, log) != NGX_OK)
-    {
+    if (chain_rc != NGX_OK) {
+        goto done;
+    }
+
+    /* A refused key is read again on every reload: limit its line, and give
+     * the minute back when the read wrote none. */
+    stamp = c->logged[slot];
+    level = ngx_autocert_log_level(&c->logged[slot], 10, NGX_LOG_ERR);
+    chain_rc = ngx_http_autocert_read_key_at(tmp, (const char *) key_path,
+                                             &key_pem, log, level, &said);
+    if (!said) {
+        c->logged[slot] = stamp;
+    }
+    if (chain_rc != NGX_OK) {
         goto done;
     }
 
@@ -3598,10 +3609,16 @@ done:
 }
 
 
+/* A pointer of its own: the one reason that says nothing about the file. */
+static const char  ngx_autocert_pq_owner_unknown[] = "owner could not be read";
+
+
 /* The same ownership and mode policy as a serving key, plus a single link. */
 static const char *
-ngx_autocert_pq_stat_check(ngx_autocert_stat_t *st)
+ngx_autocert_pq_stat_check(int fd, ngx_autocert_stat_t *st, ngx_log_t *log)
 {
+    ngx_int_t  owner;
+
     if (!S_ISREG(st->st_mode) || st->st_nlink != 1) {
         return "not a single-link regular file";
     }
@@ -3610,8 +3627,10 @@ ngx_autocert_pq_stat_check(ngx_autocert_stat_t *st)
         return "accessible by group/other";
     }
 
-    if (st->st_uid != ngx_autocert_geteuid()) {
-        return "not owned by the worker euid";
+    owner = ngx_autocert_owner_check(fd, st, log);
+    if (owner != NGX_OK) {
+        return owner == NGX_DECLINED ? "not owned by the worker euid"
+                                     : ngx_autocert_pq_owner_unknown;
     }
 
     if (st->st_size <= 0 || st->st_size > NGX_AUTOCERT_PQ_SNAPSHOT_MAX) {
@@ -4116,7 +4135,7 @@ ngx_autocert_cache_pq_open(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         return NGX_DONE;
 
     } else {
-        *reason = ngx_autocert_pq_stat_check(st);
+        *reason = ngx_autocert_pq_stat_check(*fd, st, log);
 
         if (*reason != NULL && !ngx_autocert_cache_pq_seen(pv, st)) {
             ngx_autocert_cache_pq_forget(pv);
@@ -4318,9 +4337,10 @@ ngx_autocert_pq_snapshot_content(u_char *path, int fd,
  * means there is no usable snapshot (absent, refused by policy including a
  * leaf symlink, a socket or EACCES/EPERM open, malformed, damaged), so an
  * order is due, bounded by the order backoff; NGX_AGAIN is a transient failure
- * (other open errors, stat, short read, no memory) the scheduler retries on a
- * later sweep without ordering; NGX_ABORT means the store key cannot name a
- * snapshot path (unsafe key, path too long), which no retry fixes.
+ * (other open errors, stat, unreadable owner, short read, no memory) the
+ * scheduler retries on a later sweep without ordering; NGX_ABORT means the
+ * store key cannot name a snapshot path (unsafe key, path too long), which no
+ * retry fixes.
  */
 ngx_int_t
 ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
@@ -4378,9 +4398,15 @@ ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
         return NGX_AGAIN;
     }
 
-    reason = ngx_autocert_pq_stat_check(&st);
+    reason = ngx_autocert_pq_stat_check(fd, &st, log);
     if (reason != NULL) {
         ngx_autocert_close(fd);
+        if (reason == ngx_autocert_pq_owner_unknown) {
+            ngx_log_error(NGX_LOG_WARN, log, 0,
+                          "autocert: cannot check the owner of PQ standalone "
+                          "snapshot \"%s\"", path);
+            return NGX_AGAIN;
+        }
         goto invalid;
     }
 
@@ -4491,7 +4517,7 @@ ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
     }
 
     if (ngx_autocert_fstat(fd, &st) == -1 || st.st_nlink == 0
-        || ngx_autocert_pq_stat_check(&st) != NULL)
+        || ngx_autocert_pq_stat_check(fd, &st, log) != NULL)
     {
         ngx_autocert_close(fd);
         return NGX_ERROR;

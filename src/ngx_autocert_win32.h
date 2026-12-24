@@ -118,8 +118,7 @@ typedef unsigned int  ngx_autocert_mode_t;
  * Six members: st_mode, st_nlink, st_size, st_mtime, st_uid, st_ino are the
  * only fields any call site in this repo reads (grepped for every
  * `\.st_[a-z]+`/`->st_[a-z]+` against a `struct stat`/`ngx_autocert_stat_t`
- * in src/ — account.c's ownership check reads st_uid,
- * ngx_http_autocert_cache_reload's and ngx_http_autocert_read_file's
+ * in src/ — ngx_http_autocert_cache_reload's and ngx_http_autocert_read_file's
  * freshness logic in serve.c reads st_mtime and (audit MINOR) st_ino). st_size
  * is `off_t` — nginx's own `__int64` typedef on win32 — so the existing
  * `<= 0` / `> NGX_AUTOCERT_REQUEST_NAME_MAX` checks keep 64-bit semantics; a
@@ -138,13 +137,10 @@ typedef unsigned int  ngx_autocert_mode_t;
  * ngx_open_file_cache already uses for this purpose. Note NTFS file IDs are
  * not stable across a volume format-and-restore the way an inode number
  * mostly is, but they ARE stable across the rename+replace an ACME renewal
- * performs, which is what this guards. st_uid has no win32 meaning, same as
- * ngx_autocert_geteuid() above (W7): the shim bodies set it to the identical
- * placeholder ngx_autocert_geteuid() returns, so account.c's
- * `st.st_uid != ngx_autocert_geteuid()` ownership check keeps compiling and
- * takes the same "always unprivileged, always safe default" branch geteuid()
- * already documents — this is not a new privilege decision, real ownership
- * verification is still W11 (key ACL) as already noted above.
+ * performs, which is what this guards. st_uid is a placeholder, always
+ * equal to ngx_autocert_geteuid(): it says nothing about the owner. Owner
+ * checks go through ngx_autocert_owner_check() (ngx_autocert_shared.h), which
+ * reads the owner SID from the handle.
  *
  * The `S_IF*`/`S_IS*`/`S_IRWX*` macros are `#ifndef`-guarded rather than
  * defined unconditionally: MinGW-w64's own headers may already supply some
@@ -287,8 +283,8 @@ typedef int  ngx_autocert_dirfd_t;
  * geteuid() has no win32 meaning. The POSIX callers use it only for a
  * "are we root?" style check; on win32 that question is answered by token
  * elevation, not a uid. Returning a non-zero constant makes the caller take
- * the unprivileged branch, which is the safe default. W11 revisits privilege
- * checks properly when it implements the key ACL.
+ * the unprivileged branch, which is the safe default. Never compare st_uid
+ * with it to check an owner: ngx_autocert_owner_check() does that.
  */
 #define ngx_autocert_geteuid()          ((ngx_uid_t) 1)
 
@@ -1853,10 +1849,8 @@ ngx_autocert_win32_mode_from_dacl(HANDLE h, ngx_autocert_mode_t *mode_bits)
  * still the documented DESIGN approximation; its group/other bits, as of
  * W11, are no longer a fixed constant — they come from
  * ngx_autocert_win32_mode_from_dacl() below, the real DACL on the file. See
- * that function's comment for the fail-closed contract and for why st_uid
- * (unlike st_mode) stays the placeholder ngx_autocert_geteuid() always
- * returned: the ownership half of account.c's guard is still not
- * meaningful on win32, only the permission half is now real.
+ * that function's comment for the fail-closed contract. st_uid stays a
+ * placeholder; ngx_autocert_owner_check() checks the real owner.
  *
  * The target's file-vs-directory type is not known up front, so the first
  * open is directory-agnostic: plain ngx_autocert_openat() sets

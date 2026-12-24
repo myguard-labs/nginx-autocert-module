@@ -334,7 +334,8 @@ ngx_autocert_account_load_key(ngx_autocert_account_t *acct)
         if (ngx_autocert_fstatat(dfd, NGX_AUTOCERT_ACCOUNT_KEY_STAGE, &stage,
                                 AT_SYMLINK_NOFOLLOW) == 0
             && S_ISREG(stage.st_mode)
-            && stage.st_uid == ngx_autocert_geteuid())
+            && ngx_autocert_owner_check_at(dfd, NGX_AUTOCERT_ACCOUNT_KEY_STAGE,
+                                           &stage, acct->log) == NGX_OK)
         {
             if (ngx_autocert_unlinkat(dfd, NGX_AUTOCERT_ACCOUNT_KEY_STAGE, 0)
                 != 0)
@@ -504,6 +505,7 @@ ngx_autocert_account_read_key(ngx_autocert_account_t *acct, int fd,
     ssize_t      n;
     size_t       off;
     ngx_int_t    rc;
+    ngx_int_t            owner;
 
     {
         ngx_autocert_stat_t  st;
@@ -534,10 +536,14 @@ ngx_autocert_account_read_key(ngx_autocert_account_t *acct, int fd,
                           suffix);
             return NGX_ERROR;
         }
-        if (st.st_uid != ngx_autocert_geteuid()) {
+        owner = ngx_autocert_owner_check(fd, &st, acct->log);
+        if (owner != NGX_OK) {
             ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                          "autocert: account key \"%V%s\" is not owned by "
-                          "the helper user", &acct->key_path, suffix);
+                          "autocert: account key \"%V%s\" %s",
+                          &acct->key_path, suffix,
+                          owner == NGX_DECLINED
+                          ? "is not owned by the helper user"
+                          : "refused: its owner could not be checked");
             return NGX_ERROR;
         }
         pem.len = (size_t) st.st_size;
@@ -1357,14 +1363,14 @@ ngx_autocert_account_post_account(ngx_autocert_account_t *acct)
 /* Check the names against the keys just probed before changing either name. */
 static ngx_uint_t
 ngx_autocert_account_key_unchanged(int dfd, const char *leaf,
-    ngx_file_uniq_t ino)
+    ngx_file_uniq_t ino, ngx_log_t *log)
 {
     ngx_autocert_stat_t  st;
 
     return ngx_autocert_fstatat(dfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0
            && S_ISREG(st.st_mode) && st.st_ino == ino
            && (st.st_mode & (S_IRWXG | S_IRWXO)) == 0
-           && st.st_uid == ngx_autocert_geteuid();
+           && ngx_autocert_owner_check_at(dfd, leaf, &st, log) == NGX_OK;
 }
 
 
@@ -1429,10 +1435,10 @@ ngx_autocert_account_resolve_pending(ngx_autocert_account_t *acct,
     ngx_int_t                        rc;
 
     if (!ngx_autocert_account_key_unchanged(dfd, "account.key",
-                                            recovery->key_ino)
+                                            recovery->key_ino, acct->log)
         || !ngx_autocert_account_key_unchanged(dfd,
                                      NGX_AUTOCERT_ACCOUNT_KEY_NEXT,
-                                     recovery->next_ino)
+                                     recovery->next_ino, acct->log)
         || !ngx_autocert_account_key_contents_unchanged(acct, 0)
         || !ngx_autocert_account_key_contents_unchanged(acct, 1))
     {

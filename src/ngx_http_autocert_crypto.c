@@ -1511,22 +1511,28 @@ ngx_http_autocert_read_pem(ngx_pool_t *pool, int fd, off_t fsize,
  * Open a stored private key under the policy serving applies to it: a regular
  * file, no group/other access, owned by our euid. NGX_OK returns the open fd
  * and its stat. NGX_ABORT is a persistent refusal the caller answers by
- * replacing the key. NGX_ERROR (errno set) is an open or fstat failure that a
- * retry may cure. O_NONBLOCK keeps a planted FIFO from stalling the worker.
+ * replacing the key. NGX_ERROR (errno set) is an open, fstat or owner-query
+ * failure that a retry may cure. O_NONBLOCK keeps a planted FIFO from
+ * stalling the worker. A refusal is logged at `level`, and *said is set when
+ * one is, so that a caller can limit the repeats.
  */
 static ngx_int_t
 ngx_http_autocert_open_key(const char *path, int *fd, ngx_autocert_stat_t *st,
-    ngx_log_t *log)
+    ngx_log_t *log, ngx_uint_t level, ngx_uint_t *said)
 {
     ngx_err_t  err;
+    ngx_int_t  owner;
+
+    *said = 0;
 
     *fd = ngx_autocert_open_file_path(path, O_RDONLY | O_NONBLOCK);
     if (*fd == -1) {
         err = errno;
         if (err == EACCES || err == EPERM) {
-            ngx_log_error(NGX_LOG_ERR, log, err,
+            ngx_log_error(level, log, err,
                           "autocert: serving key \"%s\" is not readable "
                           "(refusing to adopt it)", path);
+            *said = 1;
             return NGX_ABORT;
         }
 
@@ -1547,21 +1553,33 @@ ngx_http_autocert_open_key(const char *path, int *fd, ngx_autocert_stat_t *st,
     }
 
     if (!S_ISREG(st->st_mode)) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        ngx_log_error(level, log, 0,
                       "autocert: serving key is not a regular file "
                       "(refusing to adopt it)");
     } else if (st->st_mode & (S_IRWXG | S_IRWXO)) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        ngx_log_error(level, log, 0,
                       "autocert: serving key is accessible by group/other "
                       "(refusing to adopt it)");
-    } else if (st->st_uid != ngx_autocert_geteuid()) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+    } else {
+        /* win32 logs an unreadable owner itself */
+        *ngx_autocert_owner_log_level() = level;
+        owner = ngx_autocert_owner_check(*fd, st, log);
+        *ngx_autocert_owner_log_level() = NGX_LOG_ERR;
+        if (owner == NGX_OK) {
+            return NGX_OK;
+        }
+        if (owner == NGX_ERROR) {
+            *said = 1;
+            (void) ngx_autocert_close(*fd);
+            errno = EIO;
+            return NGX_ERROR;
+        }
+        ngx_log_error(level, log, 0,
                       "autocert: serving key is not owned by the worker "
                       "euid (refusing to adopt it)");
-    } else {
-        return NGX_OK;
     }
 
+    *said = 1;
     (void) ngx_autocert_close(*fd);
 
     return NGX_ABORT;
@@ -1572,11 +1590,22 @@ ngx_int_t
 ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path, ngx_str_t *out,
     ngx_log_t *log)
 {
+    ngx_uint_t  said;
+
+    return ngx_http_autocert_read_key_at(pool, path, out, log, NGX_LOG_ERR,
+                                         &said);
+}
+
+
+ngx_int_t
+ngx_http_autocert_read_key_at(ngx_pool_t *pool, const char *path,
+    ngx_str_t *out, ngx_log_t *log, ngx_uint_t level, ngx_uint_t *said)
+{
     int                  fd;
     ngx_int_t            rc;
     ngx_autocert_stat_t  st;
 
-    rc = ngx_http_autocert_open_key(path, &fd, &st, log);
+    rc = ngx_http_autocert_open_key(path, &fd, &st, log, level, said);
     if (rc != NGX_OK) {
         return rc;
     }

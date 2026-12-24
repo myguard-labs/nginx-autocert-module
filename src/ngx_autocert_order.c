@@ -5589,59 +5589,6 @@ ngx_autocert_order_pq_recover_links(ngx_autocert_order_t *order, int dir,
 }
 #endif
 
-#if (NGX_WIN32)
-/* The win32 stat shim has no UID. Compare the real object owner on its
- * pinned handle with the worker's user and kernel-assigned default owner. */
-static ngx_int_t
-ngx_autocert_order_pq_owner(int fd, ngx_log_t *log, const char *what)
-{
-    PSID                  owner;
-    PSECURITY_DESCRIPTOR  sd;
-    BYTE                  user[SECURITY_MAX_SID_SIZE];
-    BYTE                  default_owner[SECURITY_MAX_SID_SIZE];
-    DWORD                 err;
-    ngx_int_t             match;
-
-    owner = NULL;
-    sd = NULL;
-    err = GetSecurityInfo(ngx_autocert_fd_handle(fd), SE_FILE_OBJECT,
-                          OWNER_SECURITY_INFORMATION, &owner, NULL, NULL,
-                          NULL, &sd);
-    if (err == ERROR_SUCCESS) {
-        if (owner == NULL || !IsValidSid(owner)) {
-            err = ERROR_INVALID_OWNER;
-        } else {
-            err = ngx_autocert_win32_token_sid(TokenUser, user, sizeof(user));
-            if (err == ERROR_SUCCESS) {
-                err = ngx_autocert_win32_token_sid(TokenOwner, default_owner,
-                                                   sizeof(default_owner));
-            }
-        }
-    }
-
-    match = err == ERROR_SUCCESS
-            && (EqualSid(owner, (PSID) user)
-                || EqualSid(owner, (PSID) default_owner));
-    if (sd != NULL) {
-        LocalFree(sd);
-    }
-    if (err != ERROR_SUCCESS) {
-        SetLastError(err);
-        errno = ngx_autocert_win32_errno(err);
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
-                      "autocert: cannot inspect owner of %s", what);
-        return NGX_ERROR;
-    }
-    if (!match) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
-                      "autocert: %s is not owned by the worker "
-                      "(refusing to adopt it)", what);
-        return NGX_ERROR;
-    }
-    return NGX_OK;
-}
-#endif
-
 
 static int
 ngx_autocert_order_pq_dir(ngx_autocert_order_t *order, int parent,
@@ -5665,11 +5612,7 @@ ngx_autocert_order_pq_dir(ngx_autocert_order_t *order, int parent,
         return -1;
     }
 
-    if (ngx_autocert_check_owner_mode(fd, order->log, name, 1) != NGX_OK
-#if (NGX_WIN32)
-        || ngx_autocert_order_pq_owner(fd, order->log, name) != NGX_OK
-#endif
-       ) {
+    if (ngx_autocert_check_owner_mode(fd, order->log, name, 1) != NGX_OK) {
         (void) ngx_autocert_close(fd);
         return -1;
     }
@@ -5683,9 +5626,10 @@ static ngx_int_t
 ngx_autocert_order_pq_file(ngx_autocert_order_t *order, int dir,
     const char *name)
 {
+    ngx_uint_t           owned;
     ngx_autocert_stat_t  st;
 #if (NGX_WIN32)
-    int                 fd;
+    int                  fd;
 
     fd = ngx_autocert_openat(dir, name,
                             O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -5703,10 +5647,7 @@ ngx_autocert_order_pq_file(ngx_autocert_order_t *order, int dir,
         (void) ngx_autocert_close(fd);
         return NGX_ERROR;
     }
-    if (ngx_autocert_order_pq_owner(fd, order->log, name) != NGX_OK) {
-        (void) ngx_autocert_close(fd);
-        return NGX_ERROR;
-    }
+    owned = ngx_autocert_owner_check(fd, &st, order->log) == NGX_OK;
     (void) ngx_autocert_close(fd);
 #else
 
@@ -5719,10 +5660,10 @@ ngx_autocert_order_pq_file(ngx_autocert_order_t *order, int dir,
                       "autocert: stat PQ file \"%s\" failed", name);
         return NGX_ERROR;
     }
+    owned = ngx_autocert_owner_check(-1, &st, order->log) == NGX_OK;
 #endif
 
-    if (!S_ISREG(st.st_mode) || st.st_nlink != 1
-        || st.st_uid != ngx_autocert_geteuid()
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || !owned
         || (st.st_mode & (S_IRWXG | S_IRWXO)) != 0)
     {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
@@ -6032,12 +5973,7 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
     ngx_str_null(&chunks[2]);
 
     if (ngx_autocert_check_owner_mode(bfd, order->log, "store directory", 0)
-        != NGX_OK
-#if (NGX_WIN32)
-        || ngx_autocert_order_pq_owner(bfd, order->log, "store directory")
-           != NGX_OK
-#endif
-       )
+        != NGX_OK)
     {
         goto done;
     }
@@ -7010,11 +6946,17 @@ ngx_autocert_order_copy_live_at(ngx_autocert_order_t *order, int lfd, int sfd,
         goto failed;
     }
 
+    rc = is_key && S_ISREG(st.st_mode)
+         ? ngx_autocert_owner_check(fd, &st, order->log) : NGX_OK;
+    if (rc == NGX_ERROR) {
+        goto failed;            /* unknown owner: keep the live pair */
+    }
+
     if (!S_ISREG(st.st_mode)) {
         *why = "not a regular file";
         rc = NGX_DECLINED;
 
-    } else if (is_key && (st.st_uid != ngx_autocert_geteuid()
+    } else if (is_key && (rc != NGX_OK
                           || (st.st_mode & (S_IRWXG | S_IRWXO))))
     {
         *why = "key has another owner or group/other access";

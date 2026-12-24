@@ -1081,6 +1081,24 @@ If a previous run created the store as root, fix it once with
 `chown -R <worker-user> <autocert_store_path>`. Worker 0 also holds a singleton lock at
 `<path>/.driver.lock` (`0600`).
 
+On Windows the store directory, the keys and the PQ snapshots must be owned by
+the account nginx runs as (or that account's default owner), by `Administrators`
+or by `LocalSystem`; `fullchain.pem` is exempt here too. Any other owner is
+refused with the same lines as above (the account key: `is not owned by the
+helper user`), also when the ACL grants nginx
+access. To correct it, run this in an elevated prompt:
+
+```bat
+icacls C:\path\to\store /setowner "*S-1-5-32-544" /t
+```
+
+`S-1-5-32-544` is the `Administrators` group. First make sure you know where the
+files came from: after this command their owner no longer stops nginx from using
+them. The ACL entries stay as they are. The previous owner loses the rights that
+come with ownership, but keeps every access an entry grants. nginx still refuses
+a key or snapshot that an entry opens to another account, so check the entries
+too: `icacls C:\path\to\store /t`.
+
 ---
 
 ## How it works

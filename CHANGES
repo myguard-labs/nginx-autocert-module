@@ -1,8 +1,14 @@
 Changes unreleased
 
+    *) Security: on Windows the owner check of the store, the keys and the
+       snapshots always passed, so files of any owner were used. The owner
+       must now be the account nginx runs as, Administrators or LocalSystem;
+       see "Store permissions" in README for how to correct it.
+
     *) Change: error_log levels were adjusted, and lines that repeat on every
-       handshake, once a second for a rejected stored certificate, or on every
-       refused runtime request are shown once a minute, the repeats at debug.
+       handshake, once a second for a rejected stored certificate or a refused
+       private key, or on every refused runtime request are shown once a
+       minute, the repeats at debug.
 
     *) Change: the validity period of a loaded certificate is read once, when
        the certificate is loaded, instead of at every TLS handshake.

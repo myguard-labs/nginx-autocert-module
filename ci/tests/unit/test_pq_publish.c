@@ -18,6 +18,14 @@ static int test_renameat(int oldfd, const char *old, int newfd,
 
 static time_t test_time(time_t *out);
 
+/* Set: the owner of this inode cannot be read (win32 only). */
+static ino_t  unreadable_ino;
+#undef ngx_autocert_owner_check
+#define ngx_autocert_owner_check(fd, st, log)                                 \
+    ((void) (fd), (void) (log),                                               \
+     (st)->st_ino == unreadable_ino ? NGX_ERROR                               \
+     : (st)->st_uid == geteuid() ? NGX_OK : NGX_DECLINED)
+
 #define ngx_autocert_renameat2 test_renameat2
 #define renameat test_renameat   /* over an existing snapshot */
 #define time(out) test_time(out)
@@ -283,6 +291,16 @@ check_stale_stages(void)
         CHECK(present("alternate-2.tmp"));
         CHECK(unlink(path_of("held")) == 0);
     }
+    CHECK(publish(0, 0) == NGX_OK);
+    CHECK(!present("alternate-2.tmp"));
+
+    /* And one whose owner cannot be read. */
+    crash(2);
+    CHECK(stat(path_of("alternate-2.tmp"), &after) == 0);
+    unreadable_ino = after.st_ino;
+    CHECK(publish(0, 0) == NGX_OK);
+    CHECK(present("alternate-2.tmp"));
+    unreadable_ino = 0;
     CHECK(publish(0, 0) == NGX_OK);
     CHECK(!present("alternate-2.tmp"));
 }

@@ -756,6 +756,18 @@ bash "$WORKSPACE/ci/tests/unit/extract_win32_rename.sh"
 	"$WORKSPACE/ci/tests/unit/test_win32_rename_replace.c" $SANITIZE_LIBS
 "$BUILD_DIR/test_win32_rename_replace"
 
+# win32 owner of the store, the keys and the snapshots: the stat shim has no
+# uid, so ngx_autocert_owner_check() compares SIDs. Same host-slice approach, with
+# stand-ins for the security and token calls. The extract script also refuses
+# a new comparison with the placeholder uid anywhere in src/*.c.
+bash "$WORKSPACE/ci/tests/unit/extract_win32_owner.sh"
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC \
+	-Ici/tests/unit \
+	-o "$BUILD_DIR/test_win32_owner_sid" \
+	"$WORKSPACE/ci/tests/unit/test_win32_owner_sid.c" $SANITIZE_LIBS
+"$BUILD_DIR/test_win32_owner_sid"
+
 # Config-time name/contact validation (audit MINOR): server_name/
 # autocert_wildcard values land verbatim, unescaped, in the ACME newOrder
 # JSON and as a filesystem path segment; autocert_contact's email is

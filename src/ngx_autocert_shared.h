@@ -1361,11 +1361,244 @@ ngx_autocert_win32_dacl_mode(const ngx_int_t *is_owner,
 
 
 /*
+ * Whether a win32 owner SID may own the store, a key or a snapshot. SIDs are
+ * passed as their binary form; an empty one means "could not be read" and is
+ * always refused. Accepted:
+ *
+ *   - the token user and the token's default owner: what we create ourselves
+ *     gets one of the two;
+ *   - BUILTIN\Administrators and LocalSystem: a store prepared from an
+ *     elevated shell or by a deployment tool. Neither can be set as owner
+ *     without already having those rights, and the DACL walk tolerates both.
+ *
+ * Any other account is refused, other service accounts included.
+ *
+ * Compiled on every platform so the Linux unit tests run it.
+ */
+static ngx_inline ngx_uint_t
+ngx_autocert_win32_owner_trusted(const ngx_str_t *owner,
+    const ngx_str_t *user, const ngx_str_t *default_owner)
+{
+    /* S-1-5-32-544 and S-1-5-18 */
+    static const u_char  admins[] = { 1, 2, 0, 0, 0, 0, 0, 5,
+                                      32, 0, 0, 0, 32, 2, 0, 0 };
+    static const u_char  local_system[] = { 1, 1, 0, 0, 0, 0, 0, 5,
+                                            18, 0, 0, 0 };
+
+    if (owner->len == 0 || user->len == 0 || default_owner->len == 0) {
+        return 0;
+    }
+
+    return (owner->len == user->len
+            && memcmp(owner->data, user->data, user->len) == 0)
+           || (owner->len == default_owner->len
+               && memcmp(owner->data, default_owner->data,
+                         default_owner->len) == 0)
+           || (owner->len == sizeof(admins)
+               && memcmp(owner->data, admins, sizeof(admins)) == 0)
+           || (owner->len == sizeof(local_system)
+               && memcmp(owner->data, local_system, sizeof(local_system))
+                  == 0);
+}
+
+
+/* The level of the win32 "cannot read" lines of the next owner check: the
+ * serving path lowers it for a repeat and puts NGX_LOG_ERR back. */
+static ngx_inline ngx_uint_t *
+ngx_autocert_owner_log_level(void)
+{
+    static ngx_uint_t  level = NGX_LOG_ERR;
+
+    return &level;
+}
+
+
+/*
+ * ngx_autocert_owner_check(fd, st, log): is the open object ours? `st` is its
+ * fstat. NGX_OK: yes. NGX_DECLINED: a foreign owner. NGX_ERROR: unknown, as
+ * the owner or our token could not be read (win32 only); refuse, but do not
+ * replace anything because of it. ngx_autocert_owner_check_at(dfd, name, st,
+ * log): the same for a name whose no-follow fstatat gave `st`; a name that no
+ * longer opens as that file is NGX_ERROR.
+ *
+ * On win32 st_uid is a constant, so the owner SID is read from the handle.
+ * Use these, never st_uid itself, in code that is built there.
+ */
+#if (NGX_WIN32)
+
+/* The token that new objects are created with: the thread's when it
+ * impersonates, else the process's. Returns ERROR_SUCCESS or the error. */
+static ngx_inline DWORD
+ngx_autocert_win32_effective_token(HANDLE *token)
+{
+    DWORD  err;
+
+    *token = NULL;
+
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, token)) {
+        err = GetLastError();
+        if (err != ERROR_NO_TOKEN) {
+            return err != ERROR_SUCCESS ? err : ERROR_INVALID_HANDLE;
+        }
+
+        *token = NULL;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) {
+            err = GetLastError();
+            return err != ERROR_SUCCESS ? err : ERROR_INVALID_HANDLE;
+        }
+    }
+
+    return *token != NULL ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
+
+
+/* NGX_OK: trusted owner. NGX_DECLINED: foreign owner, not logged here.
+ * NGX_ERROR: the owner or our token could not be read (logged). */
+static ngx_inline ngx_int_t
+ngx_autocert_win32_check_owner(HANDLE h, ngx_log_t *log)
+{
+    PSID                  sid, user_sid, default_sid;
+    DWORD                 err, len;
+    HANDLE                token;
+    ngx_int_t             rc;
+    ngx_str_t             owner, user, default_owner;
+    PSECURITY_DESCRIPTOR  sd;
+    /* The struct is followed by the SID it points to. */
+    union {
+        TOKEN_USER   info;
+        BYTE         bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } ubuf;
+    union {
+        TOKEN_OWNER  info;
+        BYTE         bytes[sizeof(TOKEN_OWNER) + SECURITY_MAX_SID_SIZE];
+    } obuf;
+
+    /* INVALID_HANDLE_VALUE is also the pseudo handle of this process, whose
+     * owner is us. */
+    if (h == NULL || h == INVALID_HANDLE_VALUE) {
+        ngx_log_error(*ngx_autocert_owner_log_level(), log,
+                      ERROR_INVALID_HANDLE,
+                      "autocert: cannot read the owner of a store object");
+        return NGX_ERROR;
+    }
+
+    sid = NULL;
+    sd = NULL;
+    err = GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                          &sid, NULL, NULL, NULL, &sd);
+    if (err == ERROR_SUCCESS && (sid == NULL || !IsValidSid(sid))) {
+        err = ERROR_INVALID_OWNER;
+    }
+    if (err != ERROR_SUCCESS) {
+        ngx_log_error(*ngx_autocert_owner_log_level(), log, err,
+                      "autocert: cannot read the owner of a store object");
+        if (sd != NULL) {
+            LocalFree(sd);
+        }
+        return NGX_ERROR;
+    }
+
+    ngx_memzero(&ubuf, sizeof(ubuf));
+    ngx_memzero(&obuf, sizeof(obuf));
+    user_sid = NULL;
+    default_sid = NULL;
+
+    err = ngx_autocert_win32_effective_token(&token);
+    if (err == ERROR_SUCCESS) {
+        if (GetTokenInformation(token, TokenUser, &ubuf, sizeof(ubuf), &len)
+            && GetTokenInformation(token, TokenOwner, &obuf, sizeof(obuf),
+                                   &len))
+        {
+            user_sid = ubuf.info.User.Sid;
+            default_sid = obuf.info.Owner;
+        } else {
+            err = GetLastError();
+        }
+        CloseHandle(token);
+    }
+
+    if (user_sid == NULL || !IsValidSid(user_sid)
+        || default_sid == NULL || !IsValidSid(default_sid))
+    {
+        ngx_log_error(*ngx_autocert_owner_log_level(), log,
+                      err != ERROR_SUCCESS ? err : ERROR_INVALID_SID,
+                      "autocert: cannot read our own account to check the "
+                      "owner of a store object");
+        rc = NGX_ERROR;
+
+    } else {
+        owner.len = GetLengthSid(sid);
+        owner.data = (u_char *) sid;
+        user.len = GetLengthSid(user_sid);
+        user.data = (u_char *) user_sid;
+        default_owner.len = GetLengthSid(default_sid);
+        default_owner.data = (u_char *) default_sid;
+
+        rc = ngx_autocert_win32_owner_trusted(&owner, &user, &default_owner)
+             ? NGX_OK : NGX_DECLINED;
+    }
+
+    if (sd != NULL) {
+        LocalFree(sd);
+    }
+
+    return rc;
+}
+
+
+static ngx_inline ngx_int_t
+ngx_autocert_owner_check(int fd, const ngx_autocert_stat_t *st, ngx_log_t *log)
+{
+    (void) st;
+
+    return ngx_autocert_win32_check_owner(ngx_autocert_fd_handle(fd), log);
+}
+
+
+static ngx_inline ngx_int_t
+ngx_autocert_owner_check_at(int dfd, const char *name,
+    const ngx_autocert_stat_t *st, ngx_log_t *log)
+{
+    int                  fd;
+    ngx_int_t            rc;
+    ngx_autocert_stat_t  now;
+
+    fd = ngx_autocert_openat(dfd, name,
+                             O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd == -1) {
+        return NGX_ERROR;
+    }
+
+    /* The name may have moved on since the caller's fstatat. */
+    rc = NGX_ERROR;
+    if (ngx_autocert_fstat(fd, &now) == 0 && now.st_ino == st->st_ino) {
+        rc = ngx_autocert_owner_check(fd, &now, log);
+    }
+
+    (void) ngx_autocert_close(fd);
+
+    return rc;
+}
+
+#else
+
+/* Macros, like ngx_autocert_geteuid(): a test can redefine the euid. */
+#define ngx_autocert_owner_check(fd, st, log)                                 \
+    ((void) (fd), (void) (log),                                               \
+     (st)->st_uid == ngx_autocert_geteuid() ? NGX_OK : NGX_DECLINED)
+
+#define ngx_autocert_owner_check_at(dfd, name, st, log)                       \
+    ((void) (name), ngx_autocert_owner_check(dfd, st, log))
+
+#endif
+
+
+/*
  * Refuse an already-open directory or file fd unless it is owned by our own
  * euid and cannot be modified by anyone else. ngx_autocert_fstat()
- * fabricates a POSIX-shaped st_mode/st_uid on both platforms (win32's side
- * walks the real DACL via ngx_autocert_win32_dacl_mode() above), so this one
- * check is portable without an #ifdef.
+ * gives a POSIX-shaped st_mode on both platforms (win32's side walks the real
+ * DACL via ngx_autocert_win32_dacl_mode() above) and ngx_autocert_owner_check()
+ * reads the owner, so this one check is portable without an #ifdef.
  *
  * Both the store directory (adopted, not created, whenever it already
  * exists — driver.c's trylock) and the stored serving key (serve.c's cache
@@ -1421,7 +1654,7 @@ ngx_autocert_check_owner_mode(int fd, ngx_log_t *log, const char *what,
         return NGX_ERROR;
     }
 
-    if (st.st_uid != ngx_autocert_geteuid()) {
+    if (ngx_autocert_owner_check(fd, &st, log) != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "autocert: %s is not owned by the worker euid "
                       "(refusing to adopt it)", what);
