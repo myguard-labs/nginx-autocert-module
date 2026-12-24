@@ -1,4 +1,4 @@
-# sync-sha: f02c5f1c6a9afc6120d38f4b3ee84c9764f996265f45ff3d77d3e7629bd21978
+# sync-sha: 5a4763b41e80af507c15888492d091b932feabf4cf713629b23839f4b0e175e3
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -2062,14 +2062,22 @@ jobs:
           Write-Host "OK own keys: account key loaded, stored certificate served"
 
           # ---------- foreign owner (LocalService), same DACL: refused ----------
+          $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
           foreach ($k in $keys) {
-            $dacl = (Get-Acl $k).GetSecurityDescriptorSddlForm('Access')
+            # The restore may add the auto-inherited flag (AI), which grants nothing.
+            $dacl = (Get-Acl $k).GetSecurityDescriptorSddlForm('Access') -replace '^D:PAI', 'D:P'
+            # A key DACL grants no WRITE_OWNER: lend the rights, then put it back.
+            icacls $k /grant "*${me}:(WO,WDAC)" | Write-Host
+            if ($LASTEXITCODE -ne 0) { throw "icacls /grant failed on $k" }
             # Needs SeRestorePrivilege, which the elevated runner account has.
             icacls $k /setowner '*S-1-5-19' | Write-Host
             if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $k" }
+            $acl = [System.Security.AccessControl.FileSecurity]::new()
+            $acl.SetSecurityDescriptorSddlForm($dacl, 'Access')
+            [System.IO.FileSystemAclExtensions]::SetAccessControl((Get-Item $k), $acl)
             $owner = (Get-Acl $k).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
             if ($owner -ne 'S-1-5-19') { throw "owner of $k is still $owner" }
-            if ((Get-Acl $k).GetSecurityDescriptorSddlForm('Access') -ne $dacl) {
+            if (((Get-Acl $k).GetSecurityDescriptorSddlForm('Access') -replace '^D:PAI', 'D:P') -ne $dacl) {
               throw "the owner change altered the DACL of $k"
             }
             # Still readable, so a refusal is about the owner, not access.
