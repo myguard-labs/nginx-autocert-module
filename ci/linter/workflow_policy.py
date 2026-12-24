@@ -730,7 +730,7 @@ def check_docs() -> int:
     # has that workflow, which is the claim worth checking.
     # A table row in CI.md is such a claim too: its first cell names a workflow.
     refs = set(re.findall(r"\.github/workflows/([\w.-]+\.ya?ml)", text))
-    refs |= set(re.findall(r"^\| `([\w.-]+\.ya?ml)` \|", text, re.M))
+    refs |= set(re.findall(r"^[ \t]*\|[ \t]*`([\w.-]+\.ya?ml)`[ \t]*\|", text, re.M))
     for ref in sorted(refs):
         if ref not in names:
             errors.append(

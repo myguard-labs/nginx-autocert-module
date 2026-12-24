@@ -1,4 +1,4 @@
-# sync-sha: 5a4763b41e80af507c15888492d091b932feabf4cf713629b23839f4b0e175e3
+# sync-sha: e1780e25d567739a6d3b00241527f6cd3b26a2c122cf11bca89ae1eb4a310a95
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -34,6 +34,7 @@ on:
       - 'src/**'
       - 'config'
       - 'ci/tests/unit/test_tls_caps_windows.*'
+      - 'ci/tests/e2e/win32-dns-hook*'
       - '.github/workflows/windows-build.yml'
       - '.github/versions.env'
   push:
@@ -1953,6 +1954,20 @@ jobs:
           }
 
           exit 0
+
+      # order->dns_hook_timed_out is only read on win32, so its reset between
+      # the add and the remove hook can only be tested here. Reuses the Pebble
+      # binary and PEMs the issuance step verified into w18b/.
+      - name: Runtime DNS hook timeout reset test (killed add, clean remove)
+        shell: cmd  # zizmor: ignore[misfeature]
+        working-directory: nginx-${{ env.NGINX_VERSION }}
+        run: |
+          call "%VCVARS%" || exit /b 1
+          cl /nologo /W4 /WX /MT /D_CRT_SECURE_NO_WARNINGS /Fedns-hook.exe ^
+            ..\ci\tests\e2e\win32-dns-hook.c || exit /b 1
+          python ..\ci\tests\e2e\win32-dns-hook-timeout-reset.py ^
+            --nginx objs\nginx.exe --pebble w18b\pebble ^
+            --certs w18b --hook-exe dns-hook.exe --work w18d || exit /b 1
 
       # Uses the store the renewal step leaves (Pebble stopped): the keys the
       # module wrote must load, and the same keys under a foreign owner, with

@@ -25,11 +25,11 @@
 #   a timed-out hook is detected instead by `!WIFEXITED(status)` at :1360,
 #   entirely independently of it. Confirmed by mutation: deleting the :1512
 #   reset leaves this test green, because nothing on POSIX observes the flag.
-#   The reset therefore matters only on win32, which has no behavioral lane
-#   here (no Windows host / Pebble-on-Windows). Until such a lane exists,
-#   ci/tests/unit/assert_dns_hook_timeout_reset.sh -- weak as a source-text
-#   assertion is -- stays as the only guard on the win32-relevant invariant,
-#   and must NOT be dropped on the strength of this file.
+#   The reset therefore matters only on win32. It is tested behaviorally by the
+#   "Runtime DNS hook timeout reset test (killed add, clean remove)" step of
+#   .github/workflows/windows-build.yml (win32-dns-hook-timeout-reset.py).
+#   ci/tests/unit/assert_dns_hook_timeout_reset.sh stays as the cheap source
+#   check that runs without a Windows host.
 #
 # A deterministic mock ACME CA stands in for Pebble (same technique as
 # mock-order-poll-retry.sh): it serves exactly one authorization fetch (the

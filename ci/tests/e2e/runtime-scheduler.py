@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +24,12 @@ RETRY = "retry.example.invalid"
 SWEEP_DONE = "scheduler sweep completed; next in "
 SWEEP = SWEEP_DONE + "43200000 ms"
 BOUND = 8  # 5s timer, plus scheduling and loopback request headroom.
+DUE_INTERVAL = 10  # half of the 20s autocert_renew_before in due_sweep
+
+
+def say(text):
+    # One write per line: the checks run in parallel threads.
+    sys.stdout.write(text + "\n")
 
 
 def wait_for(predicate, label, timeout=BOUND):
@@ -170,7 +177,9 @@ def mock_ca(root):
 
 
 @contextmanager
-def instance(root, consumer, base, *, disabled=False, two_issuers=False):
+def instance(
+    root, consumer, base, *, disabled=False, two_issuers=False, renew_before=None
+):
     binary = Path(os.environ["SERVER_BIN"]).resolve()
     module = (
         Path(os.environ["NGX_BUILD_DIR"]).resolve() / "objs/ngx_http_autocert_module.so"
@@ -187,6 +196,7 @@ def instance(root, consumer, base, *, disabled=False, two_issuers=False):
         if two_issuers
         else ""
     )
+    renewal = f"autocert_renew_before {renew_before}s;" if renew_before else ""
     config.write_text(f"""
 load_module "{module}";
 load_module "{consumer}";
@@ -199,6 +209,7 @@ http {{
     access_log off;
     autocert on;
     autocert_contact admin@example.invalid;
+    {renewal}
     autocert_ca {directory};
     autocert_ca_trusted_certificate "{root / "ca.pem"}";
     autocert_store_path "{root / "store"}";
@@ -220,7 +231,7 @@ http {{
             wait_for(lambda: listening(sock), "local nginx listener did not start")
             yield sock, log.read_text
         except Exception:
-            print(
+            say(
                 "\n".join(
                     line
                     for line in log.read_text().splitlines()
@@ -248,7 +259,7 @@ def post_idle(sock, log, release, orders, _retry_at, _retry_arrivals, _primary_r
     start = time.monotonic()
     assert enqueue(sock, FIRST) == b"204"
     wait_for(lambda: orders[FIRST] == 1, "post-idle enqueue did not reach newOrder")
-    print(f"PASS post-idle enqueue reached local CA in {time.monotonic() - start:.2f}s")
+    say(f"PASS post-idle enqueue reached local CA in {time.monotonic() - start:.2f}s")
     assert enqueue(sock, SECOND) == b"204"
     time.sleep(5.25)  # Cover a full runtime tick while FIRST owns the slot.
     assert launches(log, FIRST) == 1 and launches(log, SECOND) == 0, "orders overlapped"
@@ -269,7 +280,7 @@ def post_idle(sock, log, release, orders, _retry_at, _retry_arrivals, _primary_r
     assert "runtime scheduler armed in 5000 ms" in snapshot, (
         "wrong runtime poll interval"
     )
-    print("PASS serial slot and independent 12h renewal timer")
+    say("PASS serial slot and independent 12h renewal timer")
 
 
 def retry(sock, log, _release, _orders, retry_at, retry_arrivals, _primary_ready):
@@ -289,8 +300,35 @@ def retry(sock, log, _release, _orders, retry_at, retry_arrivals, _primary_ready
     )
     delay = retry_arrivals[1] - eligible
     assert delay >= 0, "mock CA received a runtime retry before Retry-After"
-    print("PASS no retry before the CA-supplied eligibility deadline")
-    print(f"PASS elapsed retry reached local CA {delay:.2f}s after eligibility")
+    say("PASS no retry before the CA-supplied eligibility deadline")
+    say(f"PASS elapsed retry reached local CA {delay:.2f}s after eligibility")
+
+
+def due_sweep(sock, log, release, orders, *_unused):
+    def sweeps():
+        return log().count("scheduler sweep starting")
+
+    armed = f"{SWEEP_DONE}{DUE_INTERVAL * 1000} ms"
+    wait_for(lambda: armed in log(), "initial sweep did not arm the short timer")
+    due = time.monotonic() + DUE_INTERVAL  # the timer expires no later than this
+    assert enqueue(sock, FIRST) == b"204"
+    wait_for(lambda: orders[FIRST] == 1, "held order did not reach newOrder")
+    assert sweeps() == 1 and time.monotonic() < due - 1, (
+        "order was not held before the renewal timer fell due"
+    )
+    assert enqueue(sock, SECOND) == b"204"
+    # Observe past the expiry, which also covers another runtime poll.
+    time.sleep(max(0, due + 1 - time.monotonic()))
+    assert sweeps() == 1, "a sweep started while the order was held"
+    assert launches(log, FIRST) == 1 and launches(log, SECOND) == 0, "orders overlapped"
+    released = time.monotonic()
+    release.set()
+    # Far below DUE_INTERVAL: a rearmed regular timer cannot satisfy this.
+    wait_for(lambda: sweeps() == 2, "due sweep did not start on release", timeout=2)
+    delay = time.monotonic() - released
+    wait_for(lambda: orders[SECOND] == 1, "queued order did not run after release")
+    wait_for(lambda: log().count(armed) == 2, "due sweep did not rearm the timer")
+    say(f"PASS sweep due during a runtime order started {delay:.2f}s after release")
 
 
 def disabled(sock, log, _release, orders, _retry_at, _retry_arrivals, _primary_ready):
@@ -299,7 +337,7 @@ def disabled(sock, log, _release, orders, _retry_at, _retry_arrivals, _primary_r
     assert not orders and "scheduler armed" not in log(), (
         "disabled runtime started a timer/order"
     )
-    print("PASS disabled runtime rejected enqueue and did not arm scheduling")
+    say("PASS disabled runtime rejected enqueue and did not arm scheduling")
 
 
 def late_issuer(sock, log, release, orders, _retry_at, _retry_arrivals, primary_ready):
@@ -318,32 +356,40 @@ def late_issuer(sock, log, release, orders, _retry_at, _retry_arrivals, primary_
     release.set()
     assert enqueue(sock, FIRST) == b"204"
     wait_for(lambda: orders[FIRST] == 1, "recovered primary did not serve runtime")
-    print("PASS primary recovery armed runtime polling without restarting renewal")
+    say("PASS primary recovery armed runtime polling without restarting renewal")
+
+
+def run_check(check, consumer):
+    # Keep the UNIX socket below sun_path even with a long inherited TMPDIR.
+    with tempfile.TemporaryDirectory(prefix="ac-sched-", dir="/tmp") as directory:
+        root = Path(directory)
+        try:
+            with (
+                mock_ca(root) as (base, release, orders, retry_at, arrivals, ready),
+                instance(
+                    root,
+                    consumer,
+                    base,
+                    disabled=check is disabled,
+                    two_issuers=check is late_issuer,
+                    renew_before=2 * DUE_INTERVAL if check is due_sweep else None,
+                ) as (
+                    sock,
+                    log,
+                ),
+            ):
+                check(sock, log, release, orders, retry_at, arrivals, ready)
+        except AssertionError as error:
+            return f"{check.__name__}: {error}"
+    return None
 
 
 def main(consumer):
-    failed = []
-    for check in (post_idle, retry, disabled, late_issuer):
-        # Keep the UNIX socket below sun_path even with a long inherited TMPDIR.
-        with tempfile.TemporaryDirectory(prefix="ac-sched-", dir="/tmp") as directory:
-            root = Path(directory)
-            try:
-                with (
-                    mock_ca(root) as (base, release, orders, retry_at, arrivals, ready),
-                    instance(
-                        root,
-                        consumer,
-                        base,
-                        disabled=check is disabled,
-                        two_issuers=check is late_issuer,
-                    ) as (
-                        sock,
-                        log,
-                    ),
-                ):
-                    check(sock, log, release, orders, retry_at, arrivals, ready)
-            except AssertionError as error:
-                failed.append(f"{check.__name__}: {error}")
+    # Each check has its own directory, server and CA port, so they run together.
+    checks = (post_idle, retry, due_sweep, disabled, late_issuer)
+    with ThreadPoolExecutor(len(checks)) as pool:
+        results = pool.map(lambda check: run_check(check, consumer), checks)
+        failed = [result for result in results if result]
     if failed:
         raise SystemExit("\n".join(failed))
 

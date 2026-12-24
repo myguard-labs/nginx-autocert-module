@@ -265,7 +265,47 @@ policy_msg_ docs-readme-only-mention docs 'extra\.yml exists under \.github/work
 policy_msg_ docs-ci-dead-row docs '\.github/CI\.md references \.github/workflows/nosuch\.yml'
 policy_msg_ docs-readme-dead-link docs 'README\.md references \.github/workflows/nosuch\.yml'
 policy_msg_ docs-ci-dead-table-row docs '\.github/CI\.md references \.github/workflows/nosuch\.yml'
+policy_msg_ docs-ci-dead-table-row docs '\.github/CI\.md references \.github/workflows/nospace\.yml'
 policy_msg_ docs-readme-dead-badge docs 'README\.md references \.github/workflows/nosuch\.yml'
+
+# A commit that only deletes CI.md or a workflow must still run the check.
+docsroot="$(mktemp -d)" || exit 2
+docs_git_() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "$docsroot" \
+        -c user.name=selftest -c user.email=selftest@example.invalid \
+        -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"
+}
+docs_staged_() {
+    local want="$1" what="$2" out got=0
+    out="$(cd "$docsroot" && env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+        LINT_MODE=staged bash ci/linter/lint-docs-drift.sh 2>&1)" || got=$?
+    if [ "$got" = "$want" ]; then
+        echo "ok   docs-drift staged: $what (exit $got)"
+    else
+        echo "FAIL docs-drift staged: $what: expected exit $want, got $got" >&2
+        printf '%s\n' "$out" | sed 's/^/       | /' >&2
+        rc=1
+    fi
+}
+mkdir -p "$docsroot/ci/linter" "$docsroot/.github/workflows"
+cp ci/linter/lib.sh ci/linter/lint-docs-drift.sh ci/linter/workflow_policy.py "$docsroot/ci/linter/"
+cp ci/linter/fixtures/policy/clean/README.md "$docsroot/"
+cp ci/linter/fixtures/policy/clean/.github/CI.md "$docsroot/.github/"
+cp ci/linter/fixtures/policy/clean/.github/workflows/*.yml "$docsroot/.github/workflows/"
+cp "$docsroot/.github/workflows/ci.yml" "$docsroot/.github/workflows/extra.yml"
+printf "\n| \`extra.yml\` | removed below |\n" >> "$docsroot/.github/CI.md"
+if docs_git_ init -q && docs_git_ add -A && docs_git_ commit -qm fixture; then
+    docs_staged_ 0 "nothing staged"
+    docs_git_ rm -q .github/CI.md
+    docs_staged_ 2 "CI.md deleted"
+    docs_git_ reset -q --hard
+    docs_git_ rm -q .github/workflows/extra.yml
+    docs_staged_ 1 "workflow deleted"
+else
+    echo "FAIL docs-drift staged: cannot build the fixture repository" >&2
+    rc=1
+fi
+rm -rf "$docsroot"
 
 # `on: [pull_request]` / `on: pull_request` are the same trigger as the mapping
 # form; both used to skip the runner-trust check, as did an inline
