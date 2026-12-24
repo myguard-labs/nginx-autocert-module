@@ -240,6 +240,18 @@ ngx_int_t ngx_autocert_order_retry_delay(ngx_str_t *value, time_t now);
 ngx_int_t ngx_autocert_order_mtc_ca_check(ngx_log_t *log, ngx_str_t *path,
     ngx_str_t *landmarks, ngx_str_t *subtrees);
 
+/* As NGX_AUTOCERT_NO_RENAMEAT2; this header can come before the shared one. */
+#if !(NGX_WIN32)                                                              \
+    && (!defined(__linux__) || (NGX_AUTOCERT_TEST_NO_RENAMEAT2))
+/*
+ * Repair an interrupted store update of <domain> in the store container <cfd>,
+ * while holding the store lock. NGX_OK: the old certificate is live again, read
+ * it once more. NGX_DECLINED: nothing to put back. NGX_ERROR: failed, logged.
+ */
+ngx_int_t ngx_autocert_order_recover(ngx_log_t *log, int cfd,
+    ngx_str_t *domain);
+#endif
+
 void ngx_autocert_order_free(ngx_autocert_order_t *order);
 
 /*

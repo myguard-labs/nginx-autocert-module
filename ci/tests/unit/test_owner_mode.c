@@ -26,7 +26,9 @@
  *   - a group-readable path is still refused when checked as a secret,
  *   - a world-readable key file is refused (secret=1),
  *   - (best-effort, skipped when not root) a path owned by a different uid
- *     is refused.
+ *     is refused,
+ *   - an owner check that says "foreign" logs "is not owned", one that could
+ *     not read the owner (win32 only) refuses without saying so.
  *
  * Exit 0 = all pass; non-zero on first failure count.
  */
@@ -45,17 +47,33 @@
 
 #include "../../../src/ngx_autocert_shared.h"
 
+/* The same function again, over an owner check with an injected verdict. */
+static ngx_int_t  owner_verdict;
+#undef ngx_autocert_owner_check
+#define ngx_autocert_owner_check(fd, st, log)                                 \
+    ((void) (fd), (void) (st), (void) (log), owner_verdict)
+#define ngx_autocert_check_owner_mode  injected_check_owner_mode
+#include "owner_mode.inc"
+#undef ngx_autocert_check_owner_mode
+
 
 /* Trivial link stubs — same idiom as test_store_open.c: this TU never calls
  * anything that would exercise these for real, but ngx_log_error() (used by
  * the guard on its failure paths) needs ngx_log_error_core() to resolve. */
 volatile ngx_cycle_t  *ngx_cycle;
 
+static int      said_foreign;
+
 void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...);
 void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...)
-{ (void) level; (void) log; (void) err; (void) fmt; }
+{
+    (void) level; (void) log; (void) err;
+    if (strstr(fmt, "is not owned") != NULL) {
+        said_foreign++;
+    }
+}
 
 void *ngx_alloc(size_t size, ngx_log_t *log);
 void *ngx_alloc(size_t size, ngx_log_t *log)
@@ -242,6 +260,26 @@ main(void)
     }
     CHECK(ngx_autocert_check_owner_mode(fd, &log, "serving key", 1) == NGX_ERROR,
           "world-readable (0644) serving key refused");
+    (void) close(fd);
+
+    /* 6. The owner verdicts. Both refuse; only a foreign owner is named. */
+    log.log_level = NGX_LOG_DEBUG;
+    snprintf(path, sizeof(path), "%s/store-ok", base);
+    fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd == -1) {
+        perror("open store-ok");
+        return 2;
+    }
+    owner_verdict = NGX_DECLINED;
+    said_foreign = 0;
+    CHECK(injected_check_owner_mode(fd, &log, "store directory", 0)
+          == NGX_ERROR && said_foreign == 1,
+          "a foreign owner is refused and logged as not owned");
+    owner_verdict = NGX_ERROR;
+    said_foreign = 0;
+    CHECK(injected_check_owner_mode(fd, &log, "store directory", 0)
+          == NGX_ERROR && said_foreign == 0,
+          "an unreadable owner is refused and not called foreign");
     (void) close(fd);
 
     if (failures) {

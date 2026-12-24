@@ -27,6 +27,10 @@ fi
 # authorization the :80 handler would serve.
 if [ "${AUTOCERT_TEST:-}" = "1" ]; then
     CFLAGS="$CFLAGS -DNGX_AUTOCERT_TEST=1"
+    # Use the store code of systems without renameat2() (FreeBSD) on Linux.
+    if [ "${AUTOCERT_TEST_NO_RENAMEAT2:-}" = "1" ]; then
+        CFLAGS="$CFLAGS -DNGX_AUTOCERT_TEST_NO_RENAMEAT2=1"
+    fi
     # Test-only "autocert_pqc require". The default here is the independent
     # key exchange matrix. Choose an authentication profile separately.
     if [ "${AUTOCERT_TEST_PQC_REQUIRE:-}" = "1" ]; then

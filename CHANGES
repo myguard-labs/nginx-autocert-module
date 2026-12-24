@@ -15,6 +15,10 @@ Changes unreleased
     *) Feature: "autocert_pqc hybrid" prefers the X25519MLKEM768 group for
        TLS 1.3 handshakes.
 
+    *) Feature: the module builds on FreeBSD, and stores and renews
+       certificates without renameat2(). It is tested on
+       FreeBSD 14.5 and 15.2.
+
     *) Security: on Windows the owner check of the store, the keys and the
        snapshots always passed, so files of any owner were used. The owner
        must now be the account nginx runs as, Administrators or LocalSystem;
