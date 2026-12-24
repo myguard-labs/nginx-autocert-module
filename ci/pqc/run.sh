@@ -57,7 +57,7 @@ with open(sys.argv[1], encoding="utf-8") as source:
 PY
 rg -q 'plants-06' "$scratch/openssl/test/mtc/README.md"
 cd "$scratch/nginx"
-./configure --with-debug --with-http_ssl_module --with-threads \
+AUTOCERT_EXPERIMENTAL=1 ./configure --with-debug --with-http_ssl_module --with-threads \
   --with-cc-opt=-DNGX_AUTOCERT_TEST=1 --add-module="$scratch/addon" \
   --with-ld-opt="-L$scratch/openssl/.openssl/lib" \
   --with-openssl="$scratch/openssl" --with-openssl-opt=no-tests
@@ -147,7 +147,8 @@ CONFIG
 build_require() {
   local builddir=$1 standalone=$2 dependencies
   shift 2
-  AUTOCERT_TEST=1 AUTOCERT_TEST_PQC_REQUIRE=1 AUTOCERT_TEST_PQC_REQUIRE_STANDALONE="$standalone" \
+  AUTOCERT_EXPERIMENTAL=1 AUTOCERT_TEST=1 AUTOCERT_TEST_PQC_REQUIRE=1 \
+    AUTOCERT_TEST_PQC_REQUIRE_STANDALONE="$standalone" \
     ./configure --builddir="$builddir" \
     --with-debug --with-http_ssl_module --with-threads --add-module="$scratch/addon" \
     --with-ld-opt="-L$scratch/openssl/.openssl/lib" \

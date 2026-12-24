@@ -35,7 +35,9 @@
 #include "ngx_autocert_requests.h"
 #include "ngx_autocert_serve.h"
 #include "ngx_autocert_driver.h"
+#if (NGX_AUTOCERT_EXPERIMENTAL)
 #include "ngx_autocert_order.h" /* ngx_autocert_order_mtc_ca_check */
+#endif
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_account.h" /* ngx_autocert_account_json_safe */
 #include "ngx_autocert_acme.h"    /* ngx_autocert_acme_log_url */
@@ -54,7 +56,7 @@
 /* Magnolia "Insecure" experimental MTC CA (Geomys): no domain validation,
  * challenges succeed at once, issues untrusted Merkle Tree Certificates. CI
  * and client testing only; best effort, no availability promise. */
-#define NGX_HTTP_AUTOCERT_STAGING_MAGNOLIA_CA \
+#define NGX_HTTP_AUTOCERT_MAGNOLIA_CA \
     "https://acme.insecure.exp.magnolia-ca.dev/directory"
 
 /* Google Trust Services. Both directories require EAB. */
@@ -137,10 +139,21 @@ static char *ngx_http_autocert_uint_slot(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_challenge(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+#if (NGX_AUTOCERT_EXPERIMENTAL)
 static char *ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_pqc_mtc_ca(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+#else
+static char *ngx_http_autocert_experimental(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
+#endif
+#if !(NGX_AUTOCERT_TEST)
+static char *ngx_http_autocert_ignored(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+#endif
+static char *ngx_http_autocert_pqc_prefer_hybrid(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 static char *ngx_http_autocert_resolver(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_wildcard(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -161,44 +174,42 @@ static ngx_int_t ngx_http_autocert_catchall(ngx_conf_t *cf,
 
 static ngx_conf_enum_t ngx_http_autocert_pqc_modes[] = {
     { ngx_string("auto"), NGX_AUTOCERT_PQC_AUTO },
+    { ngx_string("hybrid"), NGX_AUTOCERT_PQC_HYBRID },
     { ngx_string("off"), NGX_AUTOCERT_PQC_OFF },
     { ngx_string("require"), NGX_AUTOCERT_PQC_REQUIRE },
     { ngx_null_string, 0 }
 };
 
-static ngx_conf_enum_t ngx_http_autocert_staging_presets[] = {
-    { ngx_string("off"), NGX_AUTOCERT_STAGING_OFF },
-    { ngx_string("on"), NGX_AUTOCERT_STAGING_ON },
-    { ngx_string("letsencrypt"), NGX_AUTOCERT_STAGING_LETSENCRYPT },
-    { ngx_string("google"), NGX_AUTOCERT_STAGING_GOOGLE },
-    { ngx_string("magnolia"), NGX_AUTOCERT_STAGING_MAGNOLIA },
-    { ngx_null_string, 0 }
-};
-
-/* CA names accepted by autocert_ca. Magnolia has only a test service. */
+/* CA names accepted by autocert_ca. */
 typedef struct {
     ngx_str_t   name;
-    ngx_str_t   production;
-    ngx_str_t   staging;
-    ngx_uint_t  id;                  /* NGX_AUTOCERT_STAGING_* */
+    ngx_str_t   url;
+    unsigned    eab:1;               /* the CA requires EAB */
+    unsigned    magnolia:1;
 } ngx_http_autocert_ca_preset_t;
 
 static ngx_http_autocert_ca_preset_t ngx_http_autocert_ca_presets[] = {
-    { ngx_string("letsencrypt"), ngx_string(NGX_HTTP_AUTOCERT_DEFAULT_CA),
-      ngx_string(NGX_HTTP_AUTOCERT_STAGING_CA),
-      NGX_AUTOCERT_STAGING_LETSENCRYPT },
-    { ngx_string("google"), ngx_string(NGX_HTTP_AUTOCERT_GOOGLE_CA),
-      ngx_string(NGX_HTTP_AUTOCERT_STAGING_GOOGLE_CA),
-      NGX_AUTOCERT_STAGING_GOOGLE },
+    { ngx_string("letsencrypt"),
+      ngx_string(NGX_HTTP_AUTOCERT_DEFAULT_CA), 0, 0 },
+    { ngx_string("letsencrypt-staging"),
+      ngx_string(NGX_HTTP_AUTOCERT_STAGING_CA), 0, 0 },
+    { ngx_string("google"),
+      ngx_string(NGX_HTTP_AUTOCERT_GOOGLE_CA), 1, 0 },
+    { ngx_string("google-staging"),
+      ngx_string(NGX_HTTP_AUTOCERT_STAGING_GOOGLE_CA), 1, 0 },
     { ngx_string("magnolia"),
-      ngx_string(NGX_HTTP_AUTOCERT_STAGING_MAGNOLIA_CA),
-      ngx_string(NGX_HTTP_AUTOCERT_STAGING_MAGNOLIA_CA),
-      NGX_AUTOCERT_STAGING_MAGNOLIA },
-    { ngx_null_string, ngx_null_string, ngx_null_string, 0 }
+      ngx_string(NGX_HTTP_AUTOCERT_MAGNOLIA_CA), 0, 1 },
+    { ngx_null_string, ngx_null_string, 0, 0 }
 };
 
-static ngx_int_t ngx_http_autocert_check_split(ngx_conf_t *cf,
-    ngx_autocert_ca_conf_t *conf, ngx_autocert_ca_conf_t *prev);
+static char *ngx_http_autocert_warn_staging(ngx_conf_t *cf, void *post,
+    void *data);
+static ngx_int_t ngx_http_autocert_apply_staging(ngx_conf_t *cf,
+    ngx_http_autocert_srv_conf_t *ascf);
+
+static ngx_conf_post_t ngx_http_autocert_staging_post = {
+    ngx_http_autocert_warn_staging
+};
 
 static ngx_command_t ngx_http_autocert_commands[] = {
 
@@ -218,10 +229,10 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       offsetof( ngx_http_autocert_srv_conf_t, pqc_mode ),
       ngx_http_autocert_pqc_modes },
 
+    /* Never released; fails with the name of its replacement. */
     { ngx_string( "autocert_pqc_prefer_hybrid" ),
-      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_FLAG,
-      ngx_conf_set_flag_slot, NGX_HTTP_SRV_CONF_OFFSET,
-      offsetof( ngx_http_autocert_srv_conf_t, pqc_prefer_hybrid ), NULL },
+      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_ANY,
+      ngx_http_autocert_pqc_prefer_hybrid, 0, 0, NULL },
 
     /* ACME account contact email (was the optional 2nd arg of `autocert on`;
      * split out for clarity so `autocert on|off` is a plain switch). MAIN+SRV,
@@ -246,15 +257,12 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       ngx_conf_set_str_slot, NGX_HTTP_SRV_CONF_OFFSET,
       offsetof( ngx_http_autocert_srv_conf_t, ca_conf.ca ), NULL },
 
-    /* Selects a test CA directory: that of the CA named in autocert_ca, or of
-     * the CA named here. Not allowed with an autocert_ca URL. Use in CI/CD to
-     * exercise the full issuance flow without consuming production rate
-     * limits. */
+    /* Deprecated: "on" is "autocert_ca letsencrypt-staging". */
     { ngx_string( "autocert_staging" ),
-      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
-      ngx_conf_set_enum_slot, NGX_HTTP_SRV_CONF_OFFSET,
-      offsetof( ngx_http_autocert_srv_conf_t, ca_conf.staging ),
-      &ngx_http_autocert_staging_presets },
+      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof( ngx_http_autocert_srv_conf_t, old_staging ),
+      &ngx_http_autocert_staging_post },
 
     /*
      * D5 (#16): declare wildcard SAN(s) for this scope without putting a
@@ -276,10 +284,15 @@ static ngx_command_t ngx_http_autocert_commands[] = {
 
     /* autolabel GC: evict runtime registry nodes idle longer than this (the
      * consumer's ensure() and the driver's set_state() both refresh a node's
-     * last_seen). 0 disables eviction. Default 7d (init_main_conf). */
+     * last_seen). Fixed at 7d (init_main_conf); only test builds can set it.
+     * 1.3.0 released the directive, so it is still accepted. */
     { ngx_string( "autocert_runtime_ttl" ), NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
+#if (NGX_AUTOCERT_TEST)
       ngx_conf_set_sec_slot, NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, runtime_ttl ), NULL },
+#else
+      ngx_http_autocert_ignored, 0, 0, NULL },
+#endif
 
     /* Per-worker, per-second ceiling on synchronous cert loads done on the TLS
      * handshake path. Bounds the SNI-flood amplification the per-name throttle
@@ -307,6 +320,7 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       ngx_conf_set_str_slot, NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, profile ), NULL },
 
+#if (NGX_AUTOCERT_EXPERIMENTAL)
     { ngx_string( "autocert_pqc_profile" ),
       NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE3, ngx_http_autocert_pqc_profile,
       NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
@@ -319,6 +333,20 @@ static ngx_command_t ngx_http_autocert_commands[] = {
     { ngx_string( "autocert_pqc_mtc_ca" ),
       NGX_HTTP_MAIN_CONF | NGX_CONF_1MORE, ngx_http_autocert_pqc_mtc_ca,
       NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
+#else
+    /* Lab directives; a build without them says how to get them. */
+    { ngx_string( "autocert_pqc_profile" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_ANY, ngx_http_autocert_experimental,
+      0, 0, NULL },
+
+    { ngx_string( "autocert_pqc_account_rollover" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_ANY, ngx_http_autocert_experimental,
+      0, 0, NULL },
+
+    { ngx_string( "autocert_pqc_mtc_ca" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_ANY, ngx_http_autocert_experimental,
+      0, 0, NULL },
+#endif
 
     /* M4b: outbound ACME client transport knobs (http{}-global). */
 
@@ -805,15 +833,20 @@ static char *
 ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
 {
     ngx_http_autocert_main_conf_t  *amcf = conf;
+    ngx_http_autocert_srv_conf_t   *amain;
 
     /*
-     * M4: the CA knobs (ca/staging/ca_certificate/eab_*) are now MAIN+SRV
-     * scope and live in srv_conf.ca_conf. Their defaulting + validation
-     * (staging<->ca exclusion, default CA, ca_certificate abspath, EAB
-     * both-or-neither) moved to ngx_http_autocert_resolve_ca_conf(), run
-     * per effective server ca_conf in postconfig. init_main_conf keeps only
-     * the genuinely instance-wide knobs below.
+     * M4: the CA knobs (ca/ca_certificate/eab_*) are now MAIN+SRV scope and
+     * live in srv_conf.ca_conf. Their defaulting + validation (default CA,
+     * ca_certificate abspath, EAB both-or-neither) moved to
+     * ngx_http_autocert_resolve_ca_conf(), run per effective server ca_conf in
+     * postconfig. init_main_conf keeps only the genuinely instance-wide knobs
+     * below, and applies an http{} autocert_staging before servers inherit it.
      */
+    amain = ngx_http_conf_get_module_srv_conf(cf, ngx_http_autocert_module);
+    if (ngx_http_autocert_apply_staging(cf, amain) != NGX_OK) {
+        return NGX_CONF_ERROR;
+    }
 
     /* User spec: 7d default (industry-safer 30d noted but honoring request). */
     ngx_conf_init_value(amcf->renew_before, 7 * 24 * 60 * 60);
@@ -859,23 +892,18 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
      * worker's cache is empty, same as cold start) until each name's first
      * load is admitted. Under sustained traffic above the budget the names
      * warmed first spend the general share again every second, so a late name
-     * can stay deferred while that traffic lasts. Size the limit by the README
-     * Fairness rule to stay out of that regime.
+     * can stay deferred while that traffic lasts. The README row of
+     * autocert_handshake_load_limit says when to raise it.
      */
     ngx_conf_init_uint_value(amcf->handshake_load_limit, 64);
-
-    if (amcf->runtime_ttl < 0) {
-        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                      "autocert_runtime_ttl must be >= 0 (0 = off)");
-        return NGX_CONF_ERROR;
-    }
 
     /*
      * autocert_profile is emitted verbatim into the newOrder JSON, so restrict
      * it to the safe token charset [A-Za-z0-9._-] at config load. This both
      * guarantees no JSON-injection into the order payload and matches the shape
      * of CA-defined profile names (e.g. Let's Encrypt "shortlived", "classic").
-     * "" (unset) is fine: the field is then omitted entirely.
+     * "" is fine: the field is then omitted entirely. Unset (data NULL) also
+     * lets the order flow choose "shortlived" for an IP name.
      */
     if (amcf->profile.len) {
         ngx_uint_t  i;
@@ -897,6 +925,8 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
     }
 
     ngx_conf_init_value(amcf->pqc_account_rollover, 0);
+
+#if (NGX_AUTOCERT_EXPERIMENTAL)
     if (amcf->pqc_account_rollover && amcf->pqc_profile.len == 0) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "autocert_pqc_account_rollover requires "
@@ -954,6 +984,7 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
             return NGX_CONF_ERROR;
         }
     }
+#endif
 
     if (amcf->key_types == NGX_CONF_UNSET_PTR) {
         ngx_uint_t  *kt;
@@ -1179,11 +1210,9 @@ ngx_http_autocert_create_srv_conf(ngx_conf_t *cf)
     /* ascf->email is zeroed by pcalloc */
     ascf->enable = NGX_CONF_UNSET;
     ascf->pqc_mode = NGX_CONF_UNSET_UINT;
-    ascf->pqc_prefer_hybrid = NGX_CONF_UNSET;
 
-    /* pcalloc leaves the CA strings unset. The staging preset needs an
-     * explicit sentinel so the merge can distinguish unset from off. */
-    ascf->ca_conf.staging = NGX_CONF_UNSET_UINT;
+    /* pcalloc leaves the CA strings unset. */
+    ascf->old_staging = NGX_CONF_UNSET;
 
     /* D5: UNSET_PTR so merge can tell "no autocert_wildcard here" from "empty".
      */
@@ -1204,64 +1233,41 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_str_value(conf->email, prev->email, "");
     ngx_conf_merge_uint_value(conf->pqc_mode, prev->pqc_mode,
                               NGX_AUTOCERT_PQC_AUTO);
-    ngx_conf_merge_value(conf->pqc_prefer_hybrid, prev->pqc_prefer_hybrid, 0);
+
+    /* An autocert_staging of this server counts as its autocert_ca below. A
+     * server without autocert is not checked. */
+    if (conf->enable == 1
+        && ngx_http_autocert_apply_staging(cf, conf) != NGX_OK)
+    {
+        return NGX_CONF_ERROR;
+    }
 
     /*
-     * M4 CA-config inheritance. The CA selector is the pair {autocert_ca,
-     * autocert_staging}; the ancillary knobs (ca_certificate and
-     * issuance_certificate trust bundles, EAB key-id + HMAC) are CA-BOUND
-     * credentials/roots.
-     *
-     * Rule 1 (selector is a unit): a server that explicitly sets EITHER ca or
-     * staging fully owns the selector and inherits NEITHER from the http{}
-     * default — so `server { autocert_staging on; }` overrides a global
-     * `autocert_ca` cleanly instead of inheriting it and then tripping the
-     * staging<->ca mutual-exclusion check.
-     *
-     * Rule 2 (CA-bound credentials follow selector inheritance): the trust
-     * bundles + EAB credentials inherit from the global ONLY when the server
-     * leaves BOTH CA selectors unset. Explicitly setting either selector
-     * suppresses inheritance even if the effective CA is unchanged. Such a
-     * server must set its trust and EAB values explicitly.
+     * M4 CA-config inheritance. The trust bundles (ca_certificate and
+     * issuance_certificate) and the EAB key-id + HMAC are CA-BOUND: they
+     * inherit from the http{} default ONLY when the server does not set
+     * autocert_ca. Setting it suppresses inheritance even if the effective CA
+     * is unchanged. Such a server must set its trust and EAB values
+     * explicitly.
      *
      * Strings use a raw data==NULL inherit (NOT ngx_conf_merge_str_value) so
      * the "unset" signal survives into postconfig's resolve step.
      */
-    {
-        ngx_flag_t  inherit_selector;
+    if (conf->ca_conf.ca.data == NULL) {
+        conf->ca_conf.ca = prev->ca_conf.ca;
 
-        /* staging starts NGX_CONF_UNSET_UINT; ca starts NULL. */
-        inherit_selector = (conf->ca_conf.ca.data == NULL
-                            && conf->ca_conf.staging == NGX_CONF_UNSET_UINT);
-
-        if (!inherit_selector && conf->enable == 1
-            && ngx_http_autocert_check_split(cf, &conf->ca_conf,
-                                             &prev->ca_conf) != NGX_OK)
-        {
-            return NGX_CONF_ERROR;
+        if (conf->ca_conf.ca_certificate.data == NULL) {
+            conf->ca_conf.ca_certificate = prev->ca_conf.ca_certificate;
         }
-
-        if (inherit_selector) {
-            conf->ca_conf.ca = prev->ca_conf.ca;
-            conf->ca_conf.staging = prev->ca_conf.staging;
+        if (conf->ca_conf.issuance_certificate.data == NULL) {
+            conf->ca_conf.issuance_certificate =
+                prev->ca_conf.issuance_certificate;
         }
-        ngx_conf_init_uint_value(conf->ca_conf.staging,
-                                 NGX_AUTOCERT_STAGING_OFF);
-
-        if (inherit_selector) {
-            if (conf->ca_conf.ca_certificate.data == NULL) {
-                conf->ca_conf.ca_certificate = prev->ca_conf.ca_certificate;
-            }
-            if (conf->ca_conf.issuance_certificate.data == NULL) {
-                conf->ca_conf.issuance_certificate =
-                                            prev->ca_conf.issuance_certificate;
-            }
-            if (conf->ca_conf.eab_kid.data == NULL) {
-                conf->ca_conf.eab_kid = prev->ca_conf.eab_kid;
-            }
-            if (conf->ca_conf.eab_hmac_key.data == NULL) {
-                conf->ca_conf.eab_hmac_key = prev->ca_conf.eab_hmac_key;
-            }
+        if (conf->ca_conf.eab_kid.data == NULL) {
+            conf->ca_conf.eab_kid = prev->ca_conf.eab_kid;
+        }
+        if (conf->ca_conf.eab_hmac_key.data == NULL) {
+            conf->ca_conf.eab_hmac_key = prev->ca_conf.eab_hmac_key;
         }
     }
 
@@ -1310,94 +1316,51 @@ ngx_http_autocert_find_ca(ngx_str_t *name)
 }
 
 
-/*
- * The directory that autocert_ca plus autocert_staging select, or NULL if the
- * pair is not valid.
- */
-static ngx_str_t *
-ngx_http_autocert_directory(ngx_str_t *ca, ngx_uint_t staging)
+static char *
+ngx_http_autocert_warn_staging(ngx_conf_t *cf, void *post, void *data)
 {
-    ngx_uint_t                      id;
-    ngx_http_autocert_ca_preset_t  *preset, *p;
+    ngx_flag_t  *on = data;
 
-    preset = NULL;
+    if (*on) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "the \"autocert_staging\" directive is deprecated, use "
+            "\"autocert_ca letsencrypt-staging;\" instead");
 
-    if (ca->data != NULL) {
-        preset = ngx_http_autocert_find_ca(ca);
-
-        if (preset == NULL) {
-            return staging == NGX_AUTOCERT_STAGING_OFF
-                   && ngx_strnstr(ca->data, "://", ca->len) != NULL
-                   ? ca : NULL;
-        }
+    } else {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "the \"autocert_staging\" directive is deprecated, remove it, or "
+            "use \"autocert_ca letsencrypt;\" to override a CA set in http");
     }
 
-    id = staging;
-    if (id == NGX_AUTOCERT_STAGING_OFF || id == NGX_AUTOCERT_STAGING_ON) {
-        id = preset != NULL ? preset->id : NGX_AUTOCERT_STAGING_LETSENCRYPT;
-    }
-
-    if (preset != NULL && preset->id != id) {
-        return NULL;
-    }
-
-    for (p = ngx_http_autocert_ca_presets; p->id != id; p++) {
-        /* void */
-    }
-
-    return staging != NGX_AUTOCERT_STAGING_OFF ? &p->staging : &p->production;
+    return NGX_CONF_OK;
 }
 
 
-/*
- * A server that sets one of autocert_ca / autocert_staging replaces both. When
- * a CA name is involved, inheriting the other directive could be meant instead.
- * Reject if both readings are valid and select different directories.
- */
+/* Turn the deprecated autocert_staging of one block into its autocert_ca. */
 static ngx_int_t
-ngx_http_autocert_check_split(ngx_conf_t *cf, ngx_autocert_ca_conf_t *conf,
-    ngx_autocert_ca_conf_t *prev)
+ngx_http_autocert_apply_staging(ngx_conf_t *cf,
+    ngx_http_autocert_srv_conf_t *ascf)
 {
-    ngx_str_t    ca, *alone, *merged;
-    ngx_uint_t   staging;
-
-    if (ngx_http_autocert_find_ca(&prev->ca) == NULL
-        && ngx_http_autocert_find_ca(&conf->ca) == NULL
-        && prev->staging != NGX_AUTOCERT_STAGING_GOOGLE
-        && conf->staging != NGX_AUTOCERT_STAGING_GOOGLE)
-    {
+    if (ascf->old_staging == NGX_CONF_UNSET) {
         return NGX_OK;
     }
 
-    staging = conf->staging;
-    ngx_conf_init_uint_value(staging, NGX_AUTOCERT_STAGING_OFF);
-    alone = ngx_http_autocert_directory(&conf->ca, staging);
+    if (ascf->ca_conf.ca.data != NULL) {
+        if (ascf->old_staging) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                "\"autocert_staging\" and \"autocert_ca\" are mutually "
+                "exclusive");
+            return NGX_ERROR;
+        }
 
-    ca = conf->ca.data != NULL ? conf->ca : prev->ca;
-    if (conf->staging == NGX_CONF_UNSET_UINT) {
-        staging = prev->staging;
-        ngx_conf_init_uint_value(staging, NGX_AUTOCERT_STAGING_OFF);
-
-    } else if (ca.data == NULL
-               && prev->staging == NGX_AUTOCERT_STAGING_GOOGLE)
-    {
-        /* "autocert_staging google" also names the CA. */
-        ngx_str_set(&ca, "google");
+        return NGX_OK;
     }
-    merged = ngx_http_autocert_directory(&ca, staging);
 
-    if (alone != NULL && merged != NULL
-        && (alone->len != merged->len
-            || ngx_strncmp(alone->data, merged->data, alone->len) != 0))
-    {
-        ngx_str_t  a = ngx_autocert_acme_log_url(cf->pool, alone);
-        ngx_str_t  m = ngx_autocert_acme_log_url(cf->pool, merged);
+    if (ascf->old_staging) {
+        ngx_str_set(&ascf->ca_conf.ca, "letsencrypt-staging");
 
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-            "ambiguous CA: this server block alone selects \"%V\", with the "
-            "http settings it selects \"%V\"; set both \"autocert_ca\" "
-            "and \"autocert_staging\" in the server block", &a, &m);
-        return NGX_ERROR;
+    } else {
+        ngx_str_set(&ascf->ca_conf.ca, "letsencrypt");
     }
 
     return NGX_OK;
@@ -1405,78 +1368,52 @@ ngx_http_autocert_check_split(ngx_conf_t *cf, ngx_autocert_ca_conf_t *conf,
 
 
 /*
- * Turn autocert_ca (URL, CA name or unset) and autocert_staging into the
- * directory URL. require_eab is off for the http{} default, because a server
- * may add the EAB credentials there.
+ * Turn autocert_ca (URL, CA name or unset) into the directory URL.
+ * require_eab is off for the http{} default, because a server may add the EAB
+ * credentials there.
  */
 static ngx_int_t
 ngx_http_autocert_select_ca(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac,
     ngx_uint_t require_eab)
 {
-    ngx_uint_t                      id;
-    ngx_http_autocert_ca_preset_t  *preset, *p;
+    ngx_http_autocert_ca_preset_t  *preset;
 
-    preset = NULL;
-
-    if (cac->ca.data != NULL) {
-        preset = ngx_http_autocert_find_ca(&cac->ca);
-
-        if (preset == NULL) {
-            if (ngx_strnstr(cac->ca.data, "://", cac->ca.len) == NULL) {
-                ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
-
-                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                    "unknown CA \"%V\" in \"autocert_ca\": use a directory "
-                    "URL, \"letsencrypt\", \"google\" or \"magnolia\"",
-                    &url);
-                return NGX_ERROR;
-            }
-
-            if (cac->staging != NGX_AUTOCERT_STAGING_OFF) {
-                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                    "\"autocert_staging\" and \"autocert_ca\" are mutually "
-                    "exclusive with a CA URL");
-                return NGX_ERROR;
-            }
-
-            return NGX_OK;
-        }
+    if (cac->ca.data == NULL) {
+        ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_DEFAULT_CA);
+        return NGX_OK;
     }
 
-    id = cac->staging;
-    if (id == NGX_AUTOCERT_STAGING_OFF || id == NGX_AUTOCERT_STAGING_ON) {
-        id = preset != NULL ? preset->id : NGX_AUTOCERT_STAGING_LETSENCRYPT;
-    }
+    preset = ngx_http_autocert_find_ca(&cac->ca);
 
-    if (preset != NULL && preset->id != id) {
-        for (p = ngx_http_autocert_ca_presets; p->id != id; p++) {
-            /* void */
+    if (preset == NULL) {
+        if (ngx_strnstr(cac->ca.data, "://", cac->ca.len) == NULL) {
+            ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                "unknown CA \"%V\" in \"autocert_ca\": use a directory "
+                "URL, \"letsencrypt\", \"letsencrypt-staging\", "
+                "\"google\", \"google-staging\" or \"magnolia\"",
+                &url);
+            return NGX_ERROR;
         }
 
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-            "\"autocert_ca %V\" and \"autocert_staging %V\" name different "
-            "CAs", &preset->name, &p->name);
-        return NGX_ERROR;
+        return NGX_OK;
     }
 
-    for (preset = ngx_http_autocert_ca_presets; preset->id != id; preset++) {
-        /* void */
-    }
-
-    if (require_eab && id == NGX_AUTOCERT_STAGING_GOOGLE
+    if (require_eab && preset->eab
         && (cac->eab_kid.data == NULL || cac->eab_hmac_key.data == NULL))
     {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-            "CA \"google\" requires External Account Binding: set "
-            "\"autocert_eab_kid\" and \"autocert_eab_hmac_key\"");
+            "CA \"%V\" requires External Account Binding: set "
+            "\"autocert_eab_kid\" and \"autocert_eab_hmac_key\"",
+            &preset->name);
         return NGX_ERROR;
     }
 
-    cac->ca = cac->staging != NGX_AUTOCERT_STAGING_OFF
-              ? preset->staging : preset->production;
+    cac->ca = preset->url;
 
-    /* A Magnolia name selects the preset's origin policy and account. */
-    if (id == NGX_AUTOCERT_STAGING_MAGNOLIA) {
+    /* The name, not the URL, selects Magnolia's origin policy and account. */
+    if (preset->magnolia) {
         cac->staging = NGX_AUTOCERT_STAGING_MAGNOLIA;
     }
 
@@ -1607,6 +1544,22 @@ ngx_http_autocert_reserve_keygen_pool(ngx_conf_t *cf, ngx_uint_t flag)
 #endif
 
 
+static char *
+ngx_http_autocert_pqc_prefer_hybrid(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    return "is replaced by \"autocert_pqc hybrid;\"";
+}
+
+
+#if !(NGX_AUTOCERT_EXPERIMENTAL)
+static char *
+ngx_http_autocert_experimental(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    return "is experimental: build the module with AUTOCERT_EXPERIMENTAL=1 "
+           "to use it";
+}
+#else
 static char *
 ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -1744,6 +1697,7 @@ ngx_http_autocert_pqc_mtc_ca(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     amcf->pqc_mtc_ca = value[1];
     return NGX_CONF_OK;
 }
+#endif
 
 
 /* Probe the actual HTTP context without changing it. The standalone
@@ -1877,7 +1831,6 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     /* OpenSSL's system-wide group policy is not inspectable here. Only
      * replace it when explicitly requested. Keep diagnostics for require. */
     ascf->pqc_tls = ascf->pqc_mode == NGX_AUTOCERT_PQC_AUTO
-                    && !ascf->pqc_prefer_hybrid
                     ? NGX_AUTOCERT_PQC_HYBRID_OPT_IN_OFF
                     : ngx_http_autocert_pqc_tls(sscf,
                           ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE
@@ -1926,8 +1879,10 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     amcf->pqc_groups |= ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS;
 
     ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                  "autocert: pqc server \"%V\" mode=auto tls=%s%s%s "
+                  "autocert: pqc server \"%V\" mode=%s tls=%s%s%s "
                   "acme=%s(%s)", &cscf->server_name,
+                  ascf->pqc_mode == NGX_AUTOCERT_PQC_HYBRID
+                  ? "hybrid" : "auto",
                   ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS
                   ? "" : "unchanged(",
                   ngx_http_autocert_pqc_reason(ascf->pqc_tls),
@@ -1958,7 +1913,7 @@ ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
     ngx_http_core_srv_conf_t     **cscfp = servers->elts;
     ngx_autocert_ca_entry_t       *entries = groups->elts;
     ngx_http_autocert_srv_conf_t  *ascf;
-    ngx_uint_t                     s, n;
+    ngx_uint_t                     s, n, mode;
 
     /* Catch-all vhosts may add no name but still contribute policy to an
      * existing group. Do not create a group or revalidate its account here. */
@@ -1975,9 +1930,13 @@ ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
                 continue;
             }
 
+            /* HYBRID differs from AUTO only in the served TLS groups. */
+            mode = ascf->pqc_mode == NGX_AUTOCERT_PQC_HYBRID
+                   ? NGX_AUTOCERT_PQC_AUTO : ascf->pqc_mode;
+
             /* An off vhost must not hide the shared auto fallback reason. */
-            entries[n].pqc_modes |= ascf->pqc_mode;
-            if (ascf->pqc_mode == NGX_AUTOCERT_PQC_AUTO) {
+            entries[n].pqc_modes |= mode;
+            if (mode == NGX_AUTOCERT_PQC_AUTO) {
                 entries[n].pqc_acme = ascf->pqc_acme;
             }
             break;
@@ -3179,13 +3138,10 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
                 wildcard = 1;
             }
 
-            /* Merged, not yet resolved: a CA name or a staging selector. */
+            /* Merged, not yet resolved: still a CA name. */
             preset = ngx_http_autocert_find_ca(&ascf->ca_conf.ca);
 
-            if (ascf->ca_conf.staging == NGX_AUTOCERT_STAGING_MAGNOLIA
-                || (preset != NULL
-                    && preset->id == NGX_AUTOCERT_STAGING_MAGNOLIA))
-            {
+            if (preset != NULL && preset->magnolia) {
                 magnolia = cscfp[s];
             }
         }
@@ -3349,12 +3305,11 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
      * M4 (Codex #5): validate the http{}-level CA default even when no enabled
      * server reaches resolve_ca_conf() below. Before M4 the CA knobs were
      * http{}-global and init_main_conf validated them unconditionally; now the
-     * per-server resolve is the only validation, so `http { autocert_staging
-     * on; autocert_ca ...; }` with no `autocert on` anywhere would slip
-     * through. Resolve a COPY of the main-level srv default (merge has already
-     * run, so mutating the real one would be harmless, but a copy avoids a
-     * needless second ca_certificate abspath pass on a value a server may also
-     * resolve).
+     * per-server resolve is the only validation, so an unknown CA name with no
+     * `autocert on` anywhere would slip through. Resolve a COPY of the
+     * main-level srv default (merge has already run, so mutating the real one
+     * would be harmless, but a copy avoids a needless second ca_certificate
+     * abspath pass on a value a server may also resolve).
      */
     {
         ngx_http_autocert_srv_conf_t  *amain;
@@ -3362,9 +3317,6 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
 
         amain = ngx_http_conf_get_module_srv_conf(cf, ngx_http_autocert_module);
         dflt = amain->ca_conf;
-        /* The main-level srv_conf never goes through the child merge.
-         * Apply the same default here before resolving its CA. */
-        ngx_conf_init_uint_value(dflt.staging, NGX_AUTOCERT_STAGING_OFF);
         if (ngx_http_autocert_resolve_ca_conf(cf, &dflt, 0) != NGX_OK) {
             return NGX_ERROR;
         }
@@ -4241,6 +4193,17 @@ ngx_http_autocert_uint_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
+#if !(NGX_AUTOCERT_TEST)
+static char *
+ngx_http_autocert_ignored(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                       "\"%V\" has no effect and can be removed", &cmd->name);
+    return NGX_CONF_OK;
+}
+#endif
+
+
 static char *
 ngx_http_autocert_store(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -4254,10 +4217,14 @@ ngx_http_autocert_store(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     /* "default" is the module's own hardened layout (was "secure" — renamed so
      * it doesn't imply the certbot layout is insecure). "secure" still
-     * accepted. */
-    if (ngx_strcmp(value[1].data, "default") == 0
-        || ngx_strcmp(value[1].data, "secure") == 0)
-    {
+     * accepted, with a warning. */
+    if (ngx_strcmp(value[1].data, "secure") == 0) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "\"autocert_store_layout secure\" is deprecated, "
+                           "use \"default\"");
+        amcf->store = NGX_HTTP_AUTOCERT_STORE_SECURE;
+
+    } else if (ngx_strcmp(value[1].data, "default") == 0) {
         amcf->store = NGX_HTTP_AUTOCERT_STORE_SECURE;
 
     } else if (ngx_strcmp(value[1].data, "certbot") == 0) {

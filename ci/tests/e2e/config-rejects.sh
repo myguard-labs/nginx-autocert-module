@@ -10,6 +10,8 @@
 # Inputs (env):
 #   SERVER_BIN   - path to the built nginx/angie binary (required)
 #   NGX_BUILD_DIR- build dir holding objs/*.so (defaults to dir of SERVER_BIN)
+#   AC_PRODUCTION- 1: the module was built without AUTOCERT_TEST
+#   AC_EXPERIMENTAL- 1: it was built with AUTOCERT_EXPERIMENTAL=1
 
 set -euo pipefail
 
@@ -295,6 +297,10 @@ http {  # ca-guard: -t only
 }
 EOF
 expect_accept "IP server_names + autocert_profile under http-01"
+sed -i 's/autocert_profile shortlived;/autocert_profile "";/' \
+    "$PREFIX/conf/nginx.conf"
+grep -q 'autocert_profile "";' "$PREFIX/conf/nginx.conf"
+expect_accept "empty autocert_profile"
 
 # --- Catch-all placeholders "_" and "" ---------------------------------------
 
@@ -507,88 +513,20 @@ for bad in exa..mple.com -- _foo __; do
     echo "✓ catch-all (e): server_name $bad still rejected"
 done
 
-# autocert_staging presets: off | on | letsencrypt | magnolia. "on" stays the
-# Let's Encrypt staging alias; "magnolia" selects the Magnolia Insecure MTC CA.
-expect_reject "autocert_staging unknown preset" \
-    "    autocert_staging bogus;" \
-    "invalid value \"bogus\""
-expect_reject "autocert_staging duplicate" \
-    "    autocert_staging magnolia; autocert_staging on;" \
-    "is duplicate"
-expect_reject "autocert_staging magnolia + autocert_ca" \
-    "    autocert_staging magnolia; autocert_ca https://127.0.0.1:1/ca;" \
-    "mutually exclusive"
-
-# Write two vhosts with separate CA selectors. By default they claim the
-# same name so a conflict reports both effective URLs.
-write_staging_pair() {
-    write_catchall "autocert on;" \
-"    server { listen $PORT; server_name s.example.com; $1; }
-    server { listen $PORT; server_name ${3:-s.example.com}; $2; }"
-}
-
-MAGNOLIA_URL="https://acme.insecure.exp.magnolia-ca.dev/directory"
-LE_STAGING_URL="https://acme-staging-v02.api.letsencrypt.org/directory"
-
-write_staging_pair "autocert_staging magnolia" "autocert_staging letsencrypt"
-rc=0
-out=$("$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" 2>&1) || rc=$?
-if [ "$rc" -eq 0 ]; then
-    echo "::error::autocert_staging magnolia vs letsencrypt: same name accepted"
-    exit 1
-fi
-for want in "\"$MAGNOLIA_URL\"" "\"$LE_STAGING_URL\""; do
-    if ! grep -qF "$want" <<<"$out"; then
-        echo "::error::autocert_staging preset did not resolve to $want"
-        printf '%s\n' "$out" | sed 's/^/    /'
-        exit 1
-    fi
-done
-echo "✓ autocert_staging magnolia and letsencrypt resolve to their directories"
-
-# "on" and "letsencrypt" are one CA URL, so the shared name is not a conflict.
-write_staging_pair "autocert_staging on" "autocert_staging letsencrypt"
-expect_accept "autocert_staging on == letsencrypt"
-write_staging_pair "autocert_staging letsencrypt" "autocert_ca $LE_STAGING_URL"
-expect_accept "autocert_staging letsencrypt == explicit LE staging"
-write_staging_pair "autocert_staging magnolia" "autocert_staging magnolia"
-expect_accept "autocert_staging magnolia"
-write_staging_pair "autocert_staging off" "autocert_staging off"
-expect_accept "autocert_staging off"
-
-for first in "autocert_staging magnolia" "autocert_ca $MAGNOLIA_URL"; do
-    if [ "$first" = "autocert_staging magnolia" ]; then
-        second="autocert_ca $MAGNOLIA_URL"
-    else
-        second="autocert_staging magnolia"
-    fi
-    write_staging_pair "$first" "$second" explicit.example.com
-    run_catchall
-    [ "$CATCHALL_RC" -eq 0 ] || catchall_fail "mixed Magnolia: $first first"
-    expect_line_count "mixed Magnolia: $first first" 1 \
-        "[notice] autocert: 2 name(s) enabled for issuance across 2 CA(s)"
-done
-echo "✓ Magnolia preset and explicit directory use separate CA groups in both orders"
-
-write_staging_pair "autocert_staging magnolia" "autocert_ca $MAGNOLIA_URL"
-run_catchall
-[ "$CATCHALL_RC" -ne 0 ] || catchall_fail "mixed Magnolia: shared name accepted"
-expect_match_count "mixed Magnolia: shared name conflict" 1 \
-    "different origin policies for CA"
-echo "✓ Magnolia preset and explicit directory cannot claim the same name"
-
-# autocert_ca names: letsencrypt | google | magnolia.
 LE_URL="https://acme-v02.api.letsencrypt.org/directory"
+LE_STAGING_URL="https://acme-staging-v02.api.letsencrypt.org/directory"
 GTS_URL="https://dv.acme-v02.api.pki.goog/directory"
 GTS_STAGING_URL="https://dv.acme-v02.test-api.pki.goog/directory"
+MAGNOLIA_URL="https://acme.insecure.exp.magnolia-ca.dev/directory"
 EAB="autocert_eab_kid k; autocert_eab_hmac_key aG1hYw;"
 
 # $1 label, $2 http{} lines, $3 server lines, $4 lines of a second vhost with
 # the same server_name. It is accepted only if both land in the same CA group.
+# $5 gives the second vhost another name.
 write_ca_pair() {
     write_catchall "autocert on; $2" \
 "    server { listen $PORT; server_name n.example.com; $3 }
-    server { listen $PORT; server_name n.example.com; $4 }"
+    server { listen $PORT; server_name ${5:-n.example.com}; $4 }"
 }
 expect_ca() {
     write_ca_pair "$1" "$2" "$3" "$4"
@@ -606,12 +544,18 @@ expect_ca_reject() {
 }
 
 # The probe tells different directories apart.
-write_ca_pair probe "" "autocert_ca letsencrypt;" "autocert_ca $LE_STAGING_URL;"
+write_ca_pair probe "" "autocert_ca letsencrypt;" \
+    "autocert_ca letsencrypt-staging;"
 run_catchall
 [ "$CATCHALL_RC" -ne 0 ] || catchall_fail "CA probe: two CAs share a name"
+for want in "\"$LE_URL\"" "\"$LE_STAGING_URL\""; do
+    grep -qF "$want" <<<"$CATCHALL_LOG" \
+        || catchall_fail "CA probe: no $want in the conflict"
+done
 
 # A name and its URL, in both contexts.
-for spec in "letsencrypt|$LE_URL|" "google|$GTS_URL|$EAB"; do
+for spec in "letsencrypt|$LE_URL|" "letsencrypt-staging|$LE_STAGING_URL|" \
+    "google|$GTS_URL|$EAB" "google-staging|$GTS_STAGING_URL|$EAB"; do
     IFS='|' read -r name url eab <<<"$spec"
     expect_ca "http autocert_ca $name" "autocert_ca $name; $eab" "" \
         "autocert_ca $url; $eab"
@@ -619,9 +563,18 @@ for spec in "letsencrypt|$LE_URL|" "google|$GTS_URL|$EAB"; do
         "autocert_ca $url; $eab"
 done
 expect_ca "http autocert_ca magnolia" "autocert_ca magnolia;" "" \
-    "autocert_staging magnolia;"
-expect_ca "server autocert_ca magnolia" "" "autocert_ca magnolia;" \
-    "autocert_staging magnolia;"
+    "autocert_ca magnolia;"
+
+# The name magnolia keeps its own CA group, apart from its URL.
+for pair in "magnolia $MAGNOLIA_URL" "$MAGNOLIA_URL magnolia"; do
+    read -r first second <<<"$pair"
+    write_ca_pair mixed "" "autocert_ca $first;" "autocert_ca $second;" \
+        explicit.example.com
+    run_catchall
+    [ "$CATCHALL_RC" -eq 0 ] || catchall_fail "mixed Magnolia: $first first"
+    expect_line_count "mixed Magnolia: $first first" 1 \
+        "[notice] autocert: 2 name(s) enabled for issuance across 2 CA(s)"
+done
 write_ca_pair magnolia "" "autocert_ca magnolia;" "autocert_ca $MAGNOLIA_URL;"
 run_catchall
 [ "$CATCHALL_RC" -ne 0 ] || catchall_fail "autocert_ca magnolia == URL"
@@ -636,104 +589,94 @@ expect_ca "server google over http letsencrypt" "autocert_ca letsencrypt;" \
     "autocert_ca google; $EAB" "autocert_ca $GTS_URL; $EAB"
 expect_ca "server URL over http name" "autocert_ca magnolia;" \
     "autocert_ca $LE_URL;" "autocert_ca letsencrypt;"
-expect_ca "server staging google over http name" "autocert_ca letsencrypt;" \
-    "autocert_staging google; $EAB" "autocert_ca $GTS_STAGING_URL; $EAB"
-expect_ca "server staging letsencrypt over http google" \
-    "autocert_ca google; $EAB" "autocert_staging letsencrypt;" \
-    "autocert_ca $LE_STAGING_URL;"
 
-# Staging with each name, same and different levels.
-for spec in "letsencrypt|$LE_STAGING_URL|" "google|$GTS_STAGING_URL|$EAB"; do
-    IFS='|' read -r name url eab <<<"$spec"
-    for st in on "$name"; do
-        expect_ca "server autocert_ca $name + staging $st" "" \
-            "autocert_ca $name; autocert_staging $st; $eab" \
-            "autocert_ca $url; $eab"
-        expect_ca "http autocert_ca $name + staging $st" \
-            "autocert_ca $name; autocert_staging $st; $eab" "" \
-            "autocert_ca $url; $eab"
-    done
-    expect_ca "autocert_staging $name alone" "" "autocert_staging $name; $eab" \
-        "autocert_ca $url; $eab"
-done
-for st in on magnolia; do
-    expect_ca "autocert_ca magnolia + staging $st" "" \
-        "autocert_ca magnolia; autocert_staging $st;" \
-        "autocert_staging magnolia;"
-done
-
-# Conflicts.
-for pair in "letsencrypt google" "google letsencrypt" "letsencrypt magnolia" \
-    "google magnolia" "magnolia letsencrypt" "magnolia google"; do
-    read -r name st <<<"$pair"
-    expect_ca_reject "autocert_ca $name + staging $st" "" \
-        "autocert_ca $name; autocert_staging $st; $EAB" \
-        "\"autocert_ca $name\" and \"autocert_staging $st\" name different CAs"
-done
-expect_ca_reject "http autocert_ca google + staging letsencrypt" \
-    "autocert_ca google; autocert_staging letsencrypt; $EAB" "" \
-    "name different CAs"
-expect_ca_reject "autocert_ca URL + staging google" "" \
-    "autocert_ca $GTS_URL; autocert_staging google; $EAB" "mutually exclusive"
-
-# A server with one of the two lines must not depend on how it merges with http.
-split="ambiguous CA: this server block alone selects"
-# $1 http{} lines, $2 server line
-reject_split() {
-    expect_ca_reject "http '$1', server '$2'" "$1" "$2 $EAB" "$split"
+# autocert_staging on|off still works, with a warning per use.
+warn='^\[warn\] the "autocert_staging" directive is deprecated, '
+warn_on="${warn}use \"autocert_ca letsencrypt-staging;\" instead in "
+warn_off="${warn}remove it, or use \"autocert_ca letsencrypt;\" to override"
+# expect_old <label> <http lines> <server lines> <same CA> <on|off warnings>
+expect_old() {
+    write_ca_pair "$1" "$2" "$3" "$4"
+    run_catchall
+    [ "$CATCHALL_RC" -eq 0 ] || catchall_fail "$1: rejected"
+    expect_match_count "$1: on warning" "${5% *}" "$warn_on"
+    expect_match_count "$1: off warning" "${5#* }" "$warn_off"
+    echo "✓ $1 accepted with a warning"
 }
-for st in off on; do
-    reject_split "autocert_ca google; $EAB" "autocert_staging $st;"
-    reject_split "autocert_ca magnolia;" "autocert_staging $st;"
-    reject_split "autocert_staging google; $EAB" "autocert_staging $st;"
+expect_old "http staging on" "autocert_staging on;" "" \
+    "autocert_ca $LE_STAGING_URL;" "1 0"
+expect_old "http staging off" "autocert_staging off;" "" \
+    "autocert_ca $LE_URL;" "0 1"
+expect_old "server staging on" "" "autocert_staging on;" \
+    "autocert_ca $LE_STAGING_URL;" "1 0"
+expect_old "server staging off" "" "autocert_staging off;" \
+    "autocert_ca $LE_URL;" "0 1"
+expect_old "server staging on over http URL" "autocert_ca $GTS_URL;" \
+    "autocert_staging on;" "autocert_ca $LE_STAGING_URL;" "1 0"
+expect_old "server staging off over http URL" "autocert_ca $GTS_URL;" \
+    "autocert_staging off;" "autocert_ca $LE_URL;" "0 1"
+expect_old "server staging off over http staging on" "autocert_staging on;" \
+    "autocert_staging off;" "autocert_ca $LE_URL;" "1 1"
+expect_old "server URL over http staging on" "autocert_staging on;" \
+    "autocert_ca $GTS_URL;" "autocert_ca $GTS_URL;" "1 0"
+expect_old "staging off before a URL" "" \
+    "autocert_staging off; autocert_ca $GTS_URL;" "autocert_ca $GTS_URL;" "0 1"
+expect_old "staging off after a URL" "" \
+    "autocert_ca $GTS_URL; autocert_staging off;" "autocert_ca $GTS_URL;" "0 1"
+expect_old "http staging off with a URL" \
+    "autocert_staging off; autocert_ca $GTS_URL;" "" "autocert_ca $GTS_URL;" \
+    "0 1"
+# Like autocert_ca, it stops the http EAB lines from being inherited.
+for spec in "on letsencrypt-staging" "off letsencrypt"; do
+    read -r st ca <<<"$spec"
+    write_ca_pair eab "$EAB" "autocert_staging $st;" "autocert_ca $ca; $EAB"
+    run_catchall
+    [ "$CATCHALL_RC" -ne 0 ] || catchall_fail "staging $st inherits http EAB"
+    expect_match_count "staging $st does not inherit http EAB" 1 \
+        'is configured with conflicting'
+    echo "✓ server staging $st does not inherit http EAB"
 done
-for st in google letsencrypt on; do
-    for name in google letsencrypt; do
-        [ "$st" = on ] || [ "$st" = "$name" ] || continue
-        reject_split "autocert_staging $st; $EAB" "autocert_ca $name;"
-    done
+both="\"autocert_staging\" and \"autocert_ca\" are mutually exclusive"
+for ca in "$GTS_URL" letsencrypt; do
+    expect_ca_reject "server staging on + autocert_ca $ca" "" \
+        "autocert_staging on; autocert_ca $ca;" "$both"
+    expect_ca_reject "server autocert_ca $ca + staging on" "" \
+        "autocert_ca $ca; autocert_staging on;" "$both"
+    expect_ca_reject "http staging on + autocert_ca $ca" \
+        "autocert_staging on; autocert_ca $ca;" "" "$both"
 done
-expect_ca "http letsencrypt, server staging on" "autocert_ca letsencrypt;" \
-    "autocert_staging on;" "autocert_ca $LE_STAGING_URL;"
-expect_ca "http letsencrypt, server staging off" "autocert_ca letsencrypt;" \
-    "autocert_staging off;" "autocert_ca $LE_URL;"
-expect_ca "http staging on, server magnolia" "autocert_staging on;" \
-    "autocert_ca magnolia;" "autocert_staging magnolia;"
-expect_ca "http staging on, server URL" "autocert_staging on;" \
-    "autocert_ca $LE_URL;" "autocert_ca letsencrypt; autocert_staging off;"
-expect_ca "http staging letsencrypt, server google" \
-    "autocert_staging letsencrypt;" "autocert_ca google; $EAB" \
-    "autocert_ca $GTS_URL; $EAB"
-expect_ca "http google, server staging magnolia" "autocert_ca google; $EAB" \
-    "autocert_staging magnolia;" "autocert_ca magnolia;"
-expect_ca "http staging google, server staging google" \
-    "autocert_staging google; $EAB" "autocert_staging google; $EAB" \
-    "autocert_ca $GTS_STAGING_URL; $EAB"
-expect_ca "http URL, server staging off" "autocert_ca $GTS_URL;" \
-    "autocert_staging off;" "autocert_ca $LE_URL;"
-write_catchall "autocert on; autocert_ca google; $EAB" \
+write_catchall "autocert_staging on; autocert_ca $GTS_URL;" ""
+run_catchall
+[ "$CATCHALL_RC" -ne 0 ] || catchall_fail "staging on + URL without a server"
+expect_match_count "staging on + URL without a server" 1 'mutually exclusive'
+echo "✓ http staging on + autocert_ca rejected without any server"
+write_catchall "autocert on;" \
 "    server { listen $PORT; server_name n.example.com; }
-    server { listen $PORT; server_name off.example.com; autocert off; autocert_staging off; }"
-expect_accept "disabled server is not checked"
+    server { listen $PORT; server_name off.example.com; autocert off;
+             autocert_staging on; autocert_ca $GTS_URL; }"
+expect_accept "staging on + autocert_ca on a server with autocert off"
+expect_ca_reject "autocert_staging magnolia" "" "autocert_staging magnolia;" \
+    "invalid value \"magnolia\""
+expect_ca_reject "autocert_staging duplicate" "" \
+    "autocert_staging off; autocert_staging on;" "is duplicate"
 
-# google needs EAB.
-need="CA \"google\" requires External Account Binding"
-expect_ca_reject "http google without EAB" "autocert_ca google;" "" "$need"
-expect_ca_reject "server google without EAB" "" "autocert_ca google;" "$need"
-expect_ca_reject "staging google without EAB" "" "autocert_staging google;" \
-    "$need"
-expect_ca_reject "google staging on without EAB" "" \
-    "autocert_ca google; autocert_staging on;" "$need"
-expect_ca_reject "google with kid only" "" \
-    "autocert_ca google; autocert_eab_kid k;" "$need"
-expect_ca_reject "server google does not inherit http EAB" "$EAB" \
-    "autocert_ca google;" "$need"
+# google and google-staging need EAB.
+for name in google google-staging; do
+    need="CA \"$name\" requires External Account Binding"
+    expect_ca_reject "http $name without EAB" "autocert_ca $name;" "" "$need"
+    expect_ca_reject "server $name without EAB" "" "autocert_ca $name;" "$need"
+    expect_ca_reject "$name with kid only" "" \
+        "autocert_ca $name; autocert_eab_kid k;" "$need"
+    expect_ca_reject "server $name does not inherit http EAB" "$EAB" \
+        "autocert_ca $name;" "$need"
+done
 expect_ca "server EAB with http google" "autocert_ca google;" "$EAB" \
     "autocert_ca $GTS_URL; $EAB"
 
 # Unknown words.
 unknown="unknown CA \"zerossl\" in \"autocert_ca\": use a directory URL,"
-unknown="$unknown \"letsencrypt\", \"google\" or \"magnolia\""
+unknown="$unknown \"letsencrypt\", \"letsencrypt-staging\", \"google\","
+unknown="$unknown \"google-staging\" or \"magnolia\""
 expect_ca_reject "http autocert_ca unknown word" "autocert_ca zerossl;" "" \
     "$unknown"
 expect_ca_reject "server autocert_ca unknown word" "" "autocert_ca zerossl;" \
@@ -809,5 +752,44 @@ for dir in autocert_ca_trusted_certificate autocert_ca_issuance_certificate; do
     server { listen $PORT; server_name \"\"; $dir $PREFIX/absent.pem; }"
     expect_accept "$dir of a server that issues nothing is not checked"
 done
+
+# Deprecated spellings load with a warning; the lab directives need their switch.
+vhost="    server { listen $PORT; server_name n.example.com; }"
+secure='^\[warn\] "autocert_store_layout secure" is deprecated, use "default" in '
+for spec in "secure 1" "default 0"; do
+    read -r layout count <<<"$spec"
+    write_catchall "autocert on; autocert_store_layout $layout;" "$vhost"
+    run_catchall
+    [ "$CATCHALL_RC" -eq 0 ] || catchall_fail "layout $layout: rejected"
+    expect_match_count "layout $layout warning" "$count" "$secure"
+    echo "✓ autocert_store_layout $layout accepted, $count warning(s)"
+done
+
+# Test builds still set the TTL; others ignore it and say so.
+ignored='^\[warn\] "autocert_runtime_ttl" has no effect and can be removed in '
+want=0
+[ "${AC_PRODUCTION:-0}" != 1 ] || want=2
+write_catchall "autocert on; autocert_runtime_ttl 1d;" "$vhost"
+run_catchall
+[ "$CATCHALL_RC" -eq 0 ] || catchall_fail "autocert_runtime_ttl: rejected"
+expect_match_count "autocert_runtime_ttl warning" "$((want / 2))" "$ignored"
+if [ "$want" != 0 ]; then
+    write_catchall "autocert on; autocert_runtime_ttl 1d;
+    autocert_runtime_ttl 0;" "$vhost"
+    run_catchall
+    [ "$CATCHALL_RC" -eq 0 ] || catchall_fail "autocert_runtime_ttl x2: rejected"
+    expect_match_count "autocert_runtime_ttl x2 warnings" "$want" "$ignored"
+fi
+echo "✓ autocert_runtime_ttl accepted"
+
+if [ "${AC_EXPERIMENTAL:-0}" != 1 ]; then
+    for line in "autocert_pqc_profile https://127.0.0.1:1/d p ML-DSA-65" \
+        "autocert_pqc_account_rollover on" "autocert_pqc_mtc_ca ca.pem"; do
+        name=${line%% *}
+        want="\"$name\" directive is experimental: build the module with"
+        expect_ca_reject "$name without the switch" "$line;" "" \
+            "$want AUTOCERT_EXPERIMENTAL=1 to use it"
+    done
+fi
 
 echo "✓✓ config-time rejection checks verified"

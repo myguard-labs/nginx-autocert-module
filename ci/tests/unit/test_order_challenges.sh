@@ -54,6 +54,14 @@ done >"$build/order_challenges.inc"
 		slice_function "$src" "$start" "$name"
 	done
 } >"$build/order_lost.inc"
+{
+	grep -E '^#define NGX_AUTOCERT_ORDER_PROFILE_MEMBERS ' "$src"
+	for fn in unique_member profile_advertised new_order directory_done; do
+		name="ngx_autocert_order_$fn"
+		start=$(slice_find_start "$src" "$name")
+		slice_function "$src" "$start" "$name"
+	done
+} >"$build/order_directory.inc"
 
 san_flags=()
 if [[ -n ${SANITIZE:-} ]]; then
@@ -67,5 +75,6 @@ fi
 	"$dir/test_order_challenges.c" "$root/src/ngx_autocert_json.c" \
 	"$ngx/objs/src/core/ngx_palloc.o" "$ngx/objs/src/core/ngx_string.o" \
 	"$ngx/objs/src/core/ngx_parse_time.o" \
+	"$ngx/objs/src/core/ngx_inet.o" \
 	"$ngx/objs/src/os/unix/ngx_alloc.o" -o "$build/test_order_challenges"
 "$build/test_order_challenges"

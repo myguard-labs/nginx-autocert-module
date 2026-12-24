@@ -293,7 +293,7 @@
       "id": 10,
       "type": "bargauge",
       "title": "ML-DSA-65 snapshot days until expiry",
-      "description": "Only names in a CA group with autocert_pqc_profile.",
+      "description": "Only names in a CA group with autocert_pqc_profile (lab builds only).",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 23 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [

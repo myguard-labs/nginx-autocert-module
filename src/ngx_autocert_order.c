@@ -611,6 +611,7 @@ static void
 ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
 {
+    static const ngx_str_t      shortlived = ngx_string("shortlived");
     ngx_autocert_order_t       *order = req->data;
     ngx_autocert_json_value_t  *root;
     ngx_str_t                   no;
@@ -633,6 +634,21 @@ ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
             ok = order->pqc
                  ? ngx_autocert_order_profile_advertised(root, &order->profile)
                  : NGX_OK;
+
+            /* Let's Encrypt issues IP certificates under this profile only.
+             * An explicit autocert_profile wins, also an empty one. */
+            if (!order->pqc && order->profile.data == NULL
+                && ngx_autocert_str_is_ip(&order->domain, NULL) != 0
+                && ngx_autocert_order_profile_advertised(root, &shortlived)
+                   == NGX_OK)
+            {
+                order->profile = shortlived;
+                ngx_log_error(NGX_LOG_INFO, order->log, 0,
+                              "autocert: the CA offers profile \"%V\", using "
+                              "it for IP address \"%V\"", &order->profile,
+                              &order->domain);
+            }
+
             ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                            "autocert: discovered newOrder \"%V\"",
                            &order->new_order_url);
@@ -691,7 +707,7 @@ ngx_autocert_order_new_order(ngx_autocert_order_t *order)
     /*
      * {"profile":"<p>",}{"identifiers":[{"type":"<type>","value":"<domain>"}]}
      * The optional profile member (ACME Profiles draft) is emitted only when
-     * autocert_profile is set — LE requires "shortlived" for IP certs. The
+     * autocert_profile is set or directory_done chose one for an IP. The
      * profile value is a CA-defined token (letters/digits/'-'), no JSON-special
      * chars, so it needs no escaping. It is placed FIRST inside the object.
      */

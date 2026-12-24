@@ -43,6 +43,13 @@ if [ "${AUTOCERT_TEST:-}" = "1" ]; then
     fi
 fi
 
+# Lab-only PQ directives (autocert_pqc_profile, autocert_pqc_account_rollover,
+# autocert_pqc_mtc_ca): compiled in only when AUTOCERT_EXPERIMENTAL=1 is
+# exported at configure time.
+if [ "${AUTOCERT_EXPERIMENTAL:-}" = "1" ]; then
+    CFLAGS="$CFLAGS -DNGX_AUTOCERT_EXPERIMENTAL=1"
+fi
+
 # One module ships from this addon:
 #   - ngx_http_autocert_module : HTTP module; directives, config model, crypto,
 #                                per-SNI cert serving, AND the ACME engine driver

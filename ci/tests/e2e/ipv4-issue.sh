@@ -20,6 +20,10 @@
 # the store segment is the verbatim IPv4 literal; the leaf's SAN is an
 # *iPAddress* (NOT a DNS name); and cert pubkey == stored privkey.
 #
+# The CA lists two profiles. The first order names "classic" explicitly. Without
+# autocert_profile the stored 90-day leaf must stay in use, and a new order for
+# the address must ask for "shortlived" (6 days) and not be repeated.
+#
 # IPv6 store round-trip is deliberately NOT covered here — the IPv6 store
 # segment is mangled (`_ip6_` + zero-padded groups) and deserves its own test.
 #
@@ -93,6 +97,10 @@ for i in $(seq 1 30); do
 done
 curl -sf -X POST "http://127.0.0.1:${MGMT_PORT}/add-a" \
     -d "{\"host\":\"pebble.\",\"addresses\":[\"127.0.0.1\"]}" >/dev/null
+for name in ip-a ip-b; do
+    curl -sf -X POST "http://127.0.0.1:${MGMT_PORT}/add-a" \
+        -d "{\"host\":\"$name.autocert.test.\",\"addresses\":[\"${HOST_IP}\"]}" >/dev/null
+done
 
 # tlsPort points at a closed port to prove tls-alpn-01 is never used: the VA
 # only dials httpPort for this challenge.
@@ -106,7 +114,11 @@ cat > "$PREFIX/pebble-config.json" <<EOF
     "httpPort": ${HTTP_PORT},
     "tlsPort": ${AC_PORT_5998:-5998},
     "ocspResponderURL": "",
-    "externalAccountBindingRequired": false
+    "externalAccountBindingRequired": false,
+    "profiles": {
+      "classic": { "description": "90 days", "validityPeriod": 7776000 },
+      "shortlived": { "description": "6 days", "validityPeriod": 518400 }
+    }
   }
 }
 EOF
@@ -144,9 +156,10 @@ http {
     autocert_ca_trusted_certificate $PREFIX/ca.pem;
     autocert_store_path $PREFIX/store;
     autocert_challenge http-01;
+    autocert_profile classic;
     server {
         listen ${HTTP_PORT};
-        server_name ${HOST_IP};
+        server_name ${HOST_IP}; # more names
         autocert on;
     }
 }
@@ -231,5 +244,45 @@ CERT_PUB=$(openssl x509 -in "$CHAIN" -noout -pubkey 2>/dev/null | openssl md5)
 KEY_PUB=$(openssl pkey -in "$KEY" -pubout 2>/dev/null | openssl md5)
 [ "$CERT_PUB" = "$KEY_PUB" ] || { echo "::error::cert pubkey != stored privkey"; exit 1; }
 echo "✓ issued certificate public key matches the stored private key"
+
+
+serial() { openssl x509 -in "$CHAIN" -noout -serial; }
+lives_days() { # <days>: the leaf lives this long, within an hour
+    local from to
+    from=$(date -d "$(openssl x509 -in "$CHAIN" -noout -startdate | cut -d= -f2)" +%s)
+    to=$(date -d "$(openssl x509 -in "$CHAIN" -noout -enddate | cut -d= -f2)" +%s)
+    [ $((to - from)) -gt $(($1 * 86400 - 3600)) ] && [ $((to - from)) -lt $(($1 * 86400 + 3600)) ]
+}
+chosen() { grep -c "offers profile \"shortlived\", using it for IP address \"${HOST_IP}\"" "$PREFIX/logs/error.log" || true; }
+# Names are swept in order: once the name added last has its certificate, the
+# address before it has been checked by the new driver.
+reload_and_wait() { # <new last name>
+    "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s reload
+    for _ in $(seq 1 90); do
+        [ -s "$PREFIX/store/$1/fullchain.pem" ] && return 0
+        sleep 1
+    done
+    echo "::error::$1 got no certificate after the reload"
+    tail -40 "$PREFIX/logs/error.log"
+    exit 1
+}
+
+lives_days 90 || { echo "::error::explicit autocert_profile classic was not used"; exit 1; }
+[ "$(chosen)" = 0 ] || { echo "::error::shortlived chosen over an explicit profile"; exit 1; }
+echo "✓ an explicit autocert_profile wins"
+
+before=$(serial)
+sed -i -e '/autocert_profile classic;/d' -e 's/; # more names/ ip-a.autocert.test; # more names/' "$PREFIX/conf/nginx.conf"
+reload_and_wait ip-a.autocert.test
+[ "$(serial)" = "$before" ] && [ "$(chosen)" = 0 ] \
+    || { echo "::error::the stored 90-day certificate was reissued"; exit 1; }
+echo "✓ the stored certificate stays in use without autocert_profile"
+
+rm -r "${PREFIX:?}/store/${HOST_IP}"
+sed -i 's/; # more names/ ip-b.autocert.test; # more names/' "$PREFIX/conf/nginx.conf"
+reload_and_wait ip-b.autocert.test
+lives_days 6 || { echo "::error::the IP order did not get the shortlived profile"; exit 1; }
+[ "$(chosen)" = 1 ] || { echo "::error::want one shortlived order, got $(chosen)"; exit 1; }
+echo "✓ without autocert_profile an IP order asks for shortlived, once"
 
 echo "✓✓ full IPv4-literal issuance verified end-to-end (RFC 8738, http-01)"

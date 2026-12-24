@@ -41,7 +41,7 @@ export LD_LIBRARY_PATH="$lib"
 cd "$scratch/nginx"
 configure_package() {
   local builddir=$1
-  ./configure --builddir="$builddir" --with-debug --with-http_ssl_module --with-threads \
+  AUTOCERT_EXPERIMENTAL=1 ./configure --builddir="$builddir" --with-debug --with-http_ssl_module --with-threads \
     --with-cc-opt="-I$inc -I$scratch/pkg/usr/include" --add-module="$scratch/addon" \
     --with-ld-opt="-L$lib -Wl,-rpath,$lib -lssl-myguard -lcrypto-myguard" ||
     { cat "$builddir/autoconf.err" >&2; exit 1; }

@@ -113,7 +113,8 @@ typedef enum {
 typedef enum {
     NGX_AUTOCERT_PQC_AUTO = 1,
     NGX_AUTOCERT_PQC_OFF = 2,
-    NGX_AUTOCERT_PQC_REQUIRE = 4
+    NGX_AUTOCERT_PQC_REQUIRE = 4,
+    NGX_AUTOCERT_PQC_HYBRID = 8   /* counts as AUTO in a CA group */
 } ngx_autocert_pqc_mode_e;
 
 /* Config-time disposition, not a measured handshake or issuance result. */
@@ -133,25 +134,19 @@ typedef enum {
     NGX_AUTOCERT_PQC_REQUIRE_GROUPS
 } ngx_autocert_pqc_status_e;
 
-/* autocert_staging values. ON means the CA named in autocert_ca, else
- * LETSENCRYPT. The names also identify the autocert_ca presets. */
-#define NGX_AUTOCERT_STAGING_OFF          0
-#define NGX_AUTOCERT_STAGING_LETSENCRYPT  1
-#define NGX_AUTOCERT_STAGING_MAGNOLIA     2
-#define NGX_AUTOCERT_STAGING_GOOGLE       3
-#define NGX_AUTOCERT_STAGING_ON           4
+/* ca_conf.staging of a CA selected by the name "magnolia", else 0. */
+#define NGX_AUTOCERT_STAGING_MAGNOLIA     1
 
 /*
  * multi-CA M1 (#15 residual): the CA-identifying knobs grouped into one struct
- * so they live per-server (autocert_ca / _staging / _ca_certificate / _eab_kid
- * / _eab_hmac_key). M4 gives srv_conf its own ca_conf and merges global→server;
+ * so they live per-server (autocert_ca / _ca_certificate / _eab_kid /
+ * _eab_hmac_key). M4 gives srv_conf its own ca_conf and merges global→server;
  * M2 groups names by effective CA into main_conf.ca_list; M5's driver iterates
  * ca_list and drives one ACME engine per CA from each entry's ca_conf.
  */
 typedef struct {
     ngx_str_t    ca;                /* ACME directory URL */
-    ngx_uint_t   staging;           /* autocert_staging preset, see
-                                     * NGX_AUTOCERT_STAGING_* */
+    ngx_uint_t   staging;           /* 0 or NGX_AUTOCERT_STAGING_MAGNOLIA */
     ngx_str_t    ca_certificate;    /* PEM trust bundle to verify the CA, "" */
     ngx_str_t    issuance_certificate;
                                     /* PEM trust anchor for the ISSUED chain,
@@ -203,7 +198,6 @@ typedef struct {
     unsigned     enable_local:1;
     ngx_str_t    email;    /* optional ACME account contact, "" if absent */
     ngx_uint_t   pqc_mode;  /* ngx_autocert_pqc_mode_e */
-    ngx_flag_t   pqc_prefer_hybrid;
     ngx_autocert_pqc_status_e pqc_tls;
     ngx_autocert_pqc_status_e pqc_acme;
 
@@ -211,9 +205,9 @@ typedef struct {
      * here via SRV_CONF_OFFSET; merge_srv_conf folds the http{} default into
      * each server, postconfig resolves + validates each effective ca_conf and
      * groups names by CA URL and Magnolia preset selection into
-     * main_conf.ca_list. staging starts UNSET_UINT so merge can tell
-     * "not set" from "off". */
+     * main_conf.ca_list. */
     ngx_autocert_ca_conf_t  ca_conf;
+    ngx_flag_t   old_staging;   /* deprecated autocert_staging on|off */
 
     /* D5 (#16): explicit wildcard SANs (autocert_wildcard *.example.com ...).
      * MAIN+SRV scope, stored here via SRV_CONF_OFFSET; merge_srv_conf folds the
@@ -248,7 +242,7 @@ typedef struct {
     /* ACME Profiles (draft-aaron-acme-profiles): the CA-defined issuance
      * profile requested in newOrder. Let's Encrypt requires the "shortlived"
      * profile for IP-address certs. "" = omit the field (CA default profile).
-     */
+     * Not set (data NULL): IP names use "shortlived" if the CA lists it. */
     ngx_str_t    profile;
     ngx_str_t    pqc_directory;
     ngx_str_t    pqc_profile;
@@ -345,7 +339,7 @@ typedef struct {
      * churning distinct runtime hosts wedges at the cap. A node's last_seen is
      * refreshed on every consumer ensure() and driver set_state(); the sched
      * tick evicts nodes idle past this TTL (+ removes their A6 marker).
-     * 0 = GC off (pre-TTL behavior: learned hosts persist forever). */
+     * 7d; only test builds can change it (0 = GC off). */
     time_t           runtime_ttl;
 
     /* Max synchronous certificate loads (open + read + PEM parse) a worker will

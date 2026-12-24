@@ -119,35 +119,40 @@ check default-auto accept "$static server { $managed }" \
     "pqc CA group 1 mode=auto acme=$acme_fallback"
 check explicit-auto accept "$static server { $managed autocert_pqc auto; }" \
     'pqc server "managed.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme='
-check server-hybrid-opt-in accept "$static autocert_pqc_prefer_hybrid off;
-    server { $managed autocert_pqc_prefer_hybrid on; }" \
-    "regex:pqc server \"managed[.]example[.]test\" mode=auto tls=$tls_status acme=" \
+check server-hybrid accept "$static autocert_pqc auto;
+    server { $managed autocert_pqc hybrid; }" \
+    "regex:pqc server \"managed[.]example[.]test\" mode=hybrid tls=$tls_status acme=" \
     "pqc CA group 1 mode=auto acme=$acme_fallback"
-check inherited-hybrid-opt-in accept "$static autocert_pqc_prefer_hybrid on;
+check hybrid-group-reason accept "$static server { $managed autocert_pqc hybrid;
+    autocert_ca https://custom.example.test/directory; }" \
+    'pqc CA group 1 mode=auto acme=classic(custom-ca-unqualified)'
+check inherited-hybrid accept "$static autocert_pqc hybrid;
     server { $managed }
-    server { listen $PORT ssl; server_name native.example.test;
-             autocert_pqc_prefer_hybrid off; }
+    server { listen $PORT ssl; server_name native.example.test; autocert_pqc auto; }
     server { listen $PORT ssl; server_name off.example.test; autocert_pqc off; }" \
-    "regex:pqc server \"managed[.]example[.]test\" mode=auto tls=$tls_status acme=" \
+    "regex:pqc server \"managed[.]example[.]test\" mode=hybrid tls=$tls_status acme=" \
     'pqc server "native.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme=' \
-    'pqc server "off.example.test" mode=off tls=disabled acme=disabled'
-check invalid-hybrid-flag reject 'autocert_pqc_prefer_hybrid auto;' \
-    'invalid value "auto" in "autocert_pqc_prefer_hybrid" directive'
-check missing-hybrid-flag reject 'autocert_pqc_prefer_hybrid;' \
-    'invalid number of arguments in "autocert_pqc_prefer_hybrid" directive'
-check duplicate-hybrid-flag reject \
-    'autocert_pqc_prefer_hybrid on; autocert_pqc_prefer_hybrid off;' \
-    '"autocert_pqc_prefer_hybrid" directive is duplicate'
-check location-hybrid-flag reject 'server {
-    location / { autocert_pqc_prefer_hybrid on; }
-}' '"autocert_pqc_prefer_hybrid" directive is not allowed here'
+    'pqc server "off.example.test" mode=off tls=disabled acme=disabled' \
+    'pqc CA group 1 mode=auto+off acme=classic('
+
+check server-hybrid-over-off accept "$static autocert_pqc off;
+    server { $managed autocert_pqc hybrid; }" \
+    'pqc server "managed.example.test" mode=hybrid'
+
+old='"autocert_pqc_prefer_hybrid" directive is replaced by "autocert_pqc hybrid;"'
+for value in ' on' ' off' ''; do
+    check "old-http-directive$value" reject \
+        "$static autocert_pqc_prefer_hybrid$value; server { $managed }" "$old"
+    check "old-server-directive$value" reject \
+        "$static server { $managed autocert_pqc_prefer_hybrid$value; }" "$old"
+done
 check mixed-vhosts-and-cas accept "$static
     autocert_pqc off;
     server { listen $PORT ssl; server_name inherited.example.test; }
     server { listen $PORT ssl; server_name override.example.test; autocert_pqc auto; }
     server { listen $PORT ssl; server_name custom.example.test; autocert_pqc auto;
              autocert_ca https://custom.example.test/directory; }
-    server { listen $PORT ssl; server_name staging.example.test; autocert_staging on; }
+    server { listen $PORT ssl; server_name staging.example.test; autocert_ca letsencrypt-staging; }
     server { listen $PORT ssl; server_name static.example.test; autocert off;
              autocert_pqc require; }" \
     'pqc server "inherited.example.test" mode=off tls=disabled acme=disabled' \
@@ -182,7 +187,7 @@ check inherited-require-fails-closed reject "$static autocert_pqc require;
     server { $managed }" \
     '"autocert_pqc require" cannot be enforced for server "managed.example.test"' \
     'strict PQC is not implemented'
-check opted-in-require-fails-closed reject "$static autocert_pqc_prefer_hybrid on;
+check inherited-hybrid-require-fails-closed reject "$static autocert_pqc hybrid;
     server { $managed autocert_pqc require; }" \
     '"autocert_pqc require" cannot be enforced for server "managed.example.test"' \
     'strict PQC is not implemented'
@@ -201,15 +206,15 @@ check duplicate-mode reject 'autocert_pqc auto; autocert_pqc off;' \
 check no-tls-context reject "autocert_pqc require;
     server { listen $PORT; server_name plaintext.example.test; }" \
     'TLS: no-tls-context'
-check explicit-curves accept "$static autocert_pqc_prefer_hybrid on;
+check explicit-curves accept "$static autocert_pqc hybrid;
     ssl_ecdh_curve prime256v1;
     server { $managed }" 'tls=unchanged(operator-groups)'
 check explicit-groups-require reject "$static ssl_conf_command Groups P-256;
     server { $managed autocert_pqc require; }" 'TLS: operator-groups'
-check explicit-curves-alias accept "$static autocert_pqc_prefer_hybrid on;
+check explicit-curves-alias accept "$static autocert_pqc hybrid;
     server { $managed ssl_conf_command Curves P-256; }" \
     'tls=unchanged(operator-groups)'
-check tls12-only accept "$static autocert_pqc_prefer_hybrid on;
+check tls12-only accept "$static autocert_pqc hybrid;
     server { $managed ssl_protocols TLSv1.2; }" \
     'tls=unchanged(tls13-disabled)'
 check custom-ca-require reject "$static server { $managed autocert_pqc require;
