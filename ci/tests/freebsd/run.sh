@@ -213,6 +213,17 @@ for unit in test_runtime_store test_driver_recover test_account_key; do
     STORE_NORENAME=1 NGX_BUILD_DIR="$WORK/nginx" CC="${CC:-cc}" \
         UNIT_BUILD_DIR="$WORK/unit/$unit" bash "$ROOT/ci/tests/unit/$unit.sh"
 done
+# The registry test reads the FreeBSD process start time of a claim owner.
+core="$WORK/nginx/objs/src/core"
+os="$WORK/nginx/objs/src/os/unix"
+"${CC:-cc}" -Wall -Wextra -Werror -I"$WORK/nginx/src/core" \
+    -I"$WORK/nginx/src/event" -I"$WORK/nginx/src/os/unix" -I"$WORK/nginx/objs" \
+    "$ROOT/ci/tests/unit/test_requests.c" \
+    "$core/ngx_palloc.o" "$core/ngx_string.o" "$os/ngx_time.o" \
+    "$core/ngx_times.o" "$os/ngx_alloc.o" "$core/ngx_slab.o" \
+    "$core/ngx_rbtree.o" "$core/ngx_crc32.o" "$core/ngx_shmtx.o" \
+    "$core/ngx_array.o" -Wl,--wrap=ngx_pnalloc -o "$WORK/unit/test_requests"
+"$WORK/unit/test_requests"
 
 echo "== 4. issue and renew against Pebble =="
 for name in a.example.com d.example.com; do

@@ -49,6 +49,10 @@ owner also rejects a graceful reload over a foreign layout. Perform a true
 stop/start for an ABI-changing upgrade so nginx allocates a fresh arena; retiring
 workers still share the old arena during an ordinary reload.
 
+The owner tag stored in `last_attempt` has a new form, so that a reused process
+ID is not taken for the old owner. The layout and `NGX_AUTOCERT_API_VERSION` are
+unchanged, and consumers need not re-vendor for this.
+
 ## 2. Attach the zone in your module's postconfig
 
 ```c

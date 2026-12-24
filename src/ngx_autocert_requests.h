@@ -171,8 +171,9 @@ typedef struct {
      * identity, time and key before binding it. ABI: added in version 3. */
     ngx_uint_t          available;
     time_t              first_seen;
-    time_t              last_attempt; /* negative owner PID for a driver claim,
-                                        otherwise a driver activity timestamp */
+    time_t              last_attempt; /* negative for a driver claim, see
+                                        ngx_autocert_requests_drain(), else
+                                        a driver activity timestamp */
     time_t              last_seen; /* idle-TTL marker: stamped on insert, on
                                       every ensure() hit (the consumer re-
                                       asserting the host is still wanted) and
@@ -296,12 +297,36 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *shm_zone,
     ngx_str_t *host, time_t next_eligible);
 
 /*
+ * Private owner identity, shared with the TLS-ALPN store. A PID alone does not
+ * name an owner: the system can give it to another process later.
+ *
+ * The incarnation is a 31-bit value from the start time of a process, 0 when
+ * it is unknown. Two different values prove two different processes; equal
+ * values prove nothing. The first call that can read it caches our own value.
+ * Call both only from the event thread of a worker.
+ */
+NGX_AUTOCERT_REQUESTS_API uint32_t
+ngx_autocert_requests_incarnation(void);
+
+/* Whether the process that recorded this PID and incarnation is certainly
+ * gone: there is no such process, or the PID now has another incarnation.
+ * Everything else, such as an unknown incarnation on either side or a refused
+ * lookup, returns 0. Safe under the slab mutex: no allocation, no logging. */
+NGX_AUTOCERT_REQUESTS_API ngx_uint_t
+ngx_autocert_requests_owner_gone(ngx_pid_t pid, uint32_t incarnation);
+
+/*
  * Driver-side drain-and-claim (autocert worker-0 only). Under the slab mutex,
  * claims eligible REQUESTED/FAILED nodes and PENDING nodes whose recorded
- * owner has exited. It stamps PENDING with the claiming worker's PID and
- * appends a COPY of the host (allocated from `pool`) to `out`. A live or
- * unknown owner is never reclaimed here. Every claim honors next_eligible.
- * The owner tag uses the existing last_attempt slot without changing layout.
+ * owner has exited. It stamps PENDING with the claiming worker and appends a
+ * COPY of the host (allocated from `pool`) to `out`. A live or unknown owner
+ * is never reclaimed here. Every claim honors next_eligible.
+ *
+ * The owner tag uses the existing last_attempt slot without changing layout:
+ * -((incarnation << 32) | PID), see ngx_autocert_requests_incarnation(). It
+ * is plain -PID when the incarnation is unknown, when time_t has 32 bits, and
+ * in claims of older versions. A cast of the negated value to ngx_pid_t gives
+ * the PID in every form.
  *
  * At most `max` hosts are claimed per call (0 = no limit); the rest stay
  * REQUESTED for the next tick. The caller MUST, for each returned host, either
@@ -321,7 +346,8 @@ ngx_autocert_requests_drain(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
 
 /* Private serial-driver entry point. Claims at most one node. The caller must
  * have no live order or undisposed claim of its own. Only with that invariant
- * can a PENDING node tagged with this PID be treated as abandoned.
+ * can a PENDING node tagged with this PID be treated as abandoned, whatever
+ * its incarnation.
  * When ttl > 0, leave idle-expired PENDING nodes for GC. */
 NGX_AUTOCERT_REQUESTS_API ngx_int_t
 ngx_autocert_requests_drain_idle_driver(ngx_shm_zone_t *shm_zone,

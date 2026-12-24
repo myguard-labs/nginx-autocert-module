@@ -1,5 +1,9 @@
 Changes unreleased
 
+    *) Bugfix: after a worker died during an order and the system gave its
+       process ID to another process, a runtime name stayed pending until its
+       idle time ran out, and a tls-alpn-01 challenge name stayed busy.
+
     *) Change: when the CA refuses the default P-384 key, the order is
        finalized once more with a P-256 key; an explicit autocert_key_type
        is never replaced.

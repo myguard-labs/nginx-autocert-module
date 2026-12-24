@@ -131,11 +131,11 @@ http {{
     autocert on;
     autocert_contact admin@example.com;
     autocert_ca https://127.0.0.1:{CA_PORT}/dir;
-    autocert_ca_trusted_certificate {win}/ca.pem;
-    autocert_store_path {win}/store;
+    autocert_ca_trusted_certificate "{win}/ca.pem";
+    autocert_store_path "{win}/store";
     autocert_challenge dns-01;
-    autocert_dns_hook_add {win}/hooks/add.exe;
-    autocert_dns_hook_remove {win}/hooks/remove.exe;
+    autocert_dns_hook_add "{win}/hooks/add.exe";
+    autocert_dns_hook_remove "{win}/hooks/remove.exe";
     autocert_dns_propagation_delay 0;
     autocert_dns_hook_timeout {HOOK_TIMEOUT};
     server {{

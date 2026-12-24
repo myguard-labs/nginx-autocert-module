@@ -19,6 +19,7 @@
 #include "test_slab.h"
 
 #include "../../../src/ngx_autocert_alpn.h"
+#include "../../../src/ngx_autocert_requests.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -86,6 +87,7 @@ static unsigned   owner_probe_calls;
 
 void *__real_ngx_pnalloc(ngx_pool_t *p, size_t size);
 void __real_ngx_shmtx_lock(ngx_shmtx_t *mtx);
+int __real_kill(pid_t pid, int sig);
 
 
 int
@@ -643,6 +645,9 @@ test_reload_preserves_certs(void)
     }
     owner_probe_pid = ngx_pid == 2 ? 3 : 2;
     node->owner_pid = owner_probe_pid;
+    /* No incarnation, as an older version published it: only the probe counts. */
+    original = (uint32_t) original;
+    node->publication = original;
     CHECK(ngx_autocert_alpn_busy(new_zone, &d) && owner_probe_calls == 1,
           "reload: a known live owner holds its key");
     CHECK(ngx_autocert_alpn_release(new_zone, &d, original) == NGX_DECLINED,
@@ -660,7 +665,7 @@ test_reload_preserves_certs(void)
     CHECK(!ngx_autocert_alpn_busy(new_zone, &d),
           "reload: a confirmed dead owner leaves its key available");
     CHECK(ngx_autocert_alpn_publish(new_zone, &d, &replacement, &new_key,
-                                  &current) == NGX_OK && current > original,
+                                  &current) == NGX_OK && current != original,
           "reload: recovery publishes the new pair with a different ID");
     CHECK(ngx_autocert_alpn_release(old, &d, original) == NGX_DECLINED,
           "reload: a stale publication ID cannot remove the current pair");
@@ -680,14 +685,137 @@ test_reload_preserves_certs(void)
           == NGX_ERROR && current == 0,
           "reload: a malformed pair does not return a publication ID");
 
-    sh_after->last_publication = UINT64_MAX - 1;
+    sh_after->last_publication = 0xfffffffe;
     CHECK(ngx_autocert_alpn_publish(new_zone, &d, &c, &k, &current) == NGX_OK
-          && current == UINT64_MAX, "reload: final representable ID succeeds");
+          && (uint32_t) current == 0xffffffff,
+          "reload: final representable ID succeeds");
     CHECK(ngx_autocert_alpn_release(new_zone, &d, current) == NGX_OK,
           "reload: final representable ID can be released");
+    original = current;
     CHECK(ngx_autocert_alpn_publish(new_zone, &d, &c, &k, &current) == NGX_ERROR
-          && current == UINT64_MAX, "reload: publication IDs never wrap");
+          && current == original && sh_after->last_publication == 0xffffffff,
+          "reload: publication IDs never wrap");
+    CHECK(ngx_autocert_alpn_set(new_zone, &d, &c, &k) == NGX_OK,
+          "reload: test seeding needs no publication ID");
 
+    ngx_autocert_test_zone_destroy();
+}
+
+
+/* A live process, and the incarnation it reads for itself. */
+static pid_t
+live_process(uint32_t *incarnation)
+{
+    int    fd[2];
+    pid_t  pid;
+
+    if (pipe(fd) == -1) {
+        return -1;
+    }
+    pid = fork();
+    if (pid == 0) {
+        *incarnation = ngx_autocert_requests_incarnation();
+        if (write(fd[1], incarnation, sizeof(*incarnation)) == -1) {
+            _exit(1);
+        }
+        for ( ;; ) {
+            pause();
+        }
+    }
+    close(fd[1]);
+    if (pid > 0
+        && read(fd[0], incarnation, sizeof(*incarnation))
+           != (ssize_t) sizeof(*incarnation))
+    {
+        *incarnation = 0;
+    }
+    close(fd[0]);
+    return pid;
+}
+
+
+static void
+test_owner_incarnation(void)
+{
+    ngx_shm_zone_t            *zone;
+    ngx_autocert_alpn_node_t  *node;
+    ngx_autocert_alpn_sh_t    *sh;
+    ngx_str_t                  d = S("recycled.example.com");
+    ngx_str_t                  c = S("first cert"), k = S("first key");
+    ngx_str_t                  c2 = S("second cert"), k2 = S("second key");
+    ngx_str_t                  oc, ok;
+    uint32_t                   own, right = 0, other;
+    uint64_t                   id = 0, next = 0;
+    pid_t                      live;
+
+    zone = ngx_autocert_test_zone_create();
+    live = live_process(&right);
+    if (zone == NULL || live <= 0
+        || ngx_autocert_alpn_init_zone(zone, NULL) != NGX_OK
+        || ngx_autocert_alpn_publish(zone, &d, &c, &k, &id) != NGX_OK)
+    {
+        CHECK(0, "incarnation: prepare fixture");
+        if (live > 0) {
+            (void) __real_kill(live, SIGKILL);
+            (void) waitpid(live, NULL, 0);
+        }
+        return;
+    }
+    sh = ((ngx_slab_pool_t *) zone->shm.addr)->data;
+    node = test_alpn_lookup(sh, &d, ngx_crc32_long(d.data, d.len));
+    own = ngx_autocert_requests_incarnation();
+
+    CHECK(own != 0 && right != 0,
+          "incarnation: known for us and for the live process");
+    CHECK(id == (((uint64_t) own << 32) | 1) && node->publication == id
+          && sh->last_publication == 1,
+          "incarnation: high half of the ID, over a plain counter");
+
+    /* The same PID, published by an earlier process. */
+    other = own % 0x7fffffff + 1;
+    CHECK(ngx_autocert_alpn_busy(zone, &d),
+          "incarnation: our own pair is busy");
+    node->publication = 1;
+    CHECK(ngx_autocert_alpn_busy(zone, &d),
+          "incarnation: an untagged pair with our PID is busy");
+    node->publication = ((uint64_t) other << 32) | 1;
+    CHECK(!ngx_autocert_alpn_busy(zone, &d),
+          "incarnation: our PID with another incarnation is not busy");
+
+    owner_probe_pid = live;
+    owner_probe_error = 0;
+    node->owner_pid = live;
+    node->publication = ((uint64_t) right << 32) | 1;
+    CHECK(ngx_autocert_alpn_busy(zone, &d)
+          && ngx_autocert_alpn_publish(zone, &d, &c2, &k2, &next) == NGX_BUSY,
+          "incarnation: a live owner keeps its pair");
+    owner_probe_error = NGX_EPERM;
+    CHECK(ngx_autocert_alpn_busy(zone, &d),
+          "incarnation: a live owner of another user keeps its pair");
+    owner_probe_error = 0;
+    node->publication = 1;
+    CHECK(ngx_autocert_alpn_busy(zone, &d)
+          && ngx_autocert_alpn_publish(zone, &d, &c2, &k2, &next) == NGX_BUSY
+          && next == 0,
+          "incarnation: an untagged pair of a live PID is kept");
+
+    other = right % 0x7fffffff + 1;
+    node->publication = ((uint64_t) other << 32) | 1;
+    CHECK(!ngx_autocert_alpn_busy(zone, &d),
+          "incarnation: a recycled PID leaves the key available");
+    CHECK(ngx_autocert_alpn_publish(zone, &d, &c2, &k2, &next) == NGX_OK
+          && next == (((uint64_t) own << 32) | 2) && node->owner_pid == ngx_pid,
+          "incarnation: the pair of a recycled PID is replaced");
+    oc.len = 0; oc.data = NULL; ok.len = 0; ok.data = NULL;
+    CHECK(ngx_autocert_alpn_get(zone, &d, pool, &oc, &ok) == NGX_OK
+          && eq(&oc, &c2) && eq(&ok, &k2),
+          "incarnation: the new pair is served");
+    CHECK(ngx_autocert_alpn_release(zone, &d, 2) == NGX_DECLINED
+          && ngx_autocert_alpn_release(zone, &d, next) == NGX_OK,
+          "incarnation: release needs the whole ID");
+
+    (void) __real_kill(live, SIGKILL);
+    (void) waitpid(live, NULL, 0);
     ngx_autocert_test_zone_destroy();
 }
 
@@ -741,6 +869,7 @@ main(void)
     ngx_autocert_test_zone_destroy();
 
     test_reload_preserves_certs();   /* owns its own zone */
+    test_owner_incarnation();        /* likewise */
 
     ngx_destroy_pool(pool);
 

@@ -239,17 +239,22 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 # selected by which init callback runs; the `data` param carries the
 # OLD cycle's shm header on nginx's zone-reuse (reload) path and is
 # adopted, which the reload tests here exercise.
+# The test includes the production TU; requests.o is for test_alpn below. The
+# second build selects the claim format of a 32-bit time_t.
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -c \
 	"$WORKSPACE/src/ngx_autocert_requests.c" -o requests.o
-# shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -c \
-	"$WORKSPACE/ci/tests/unit/test_requests.c" \
-	-o test_requests_tu.o
-# shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_requests test_requests_tu.o requests.o \
-	$STORE_OBJS $SANITIZE_LIBS -Wl,--wrap=ngx_log_error_core,--wrap=ngx_pnalloc
-./test_requests
+for time_t_size in 8 4; do
+	# shellcheck disable=SC2086
+	"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -DNGX_TIME_T_SIZE=$time_t_size \
+		-Wall -Wextra -Werror $CORE_INC -c \
+		"$WORKSPACE/ci/tests/unit/test_requests.c" \
+		-o test_requests_tu.o
+	# shellcheck disable=SC2086
+	"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_requests test_requests_tu.o \
+		$STORE_OBJS $SANITIZE_LIBS -Wl,--wrap=ngx_pnalloc
+	./test_requests
+done
 
 # autolabel A3.4: pure rate-cap + wildcard-cover primitives
 # (ngx_autocert_ratecap.h). Header-only; the test provides link stubs
@@ -525,7 +530,7 @@ bash "$WORKSPACE/ci/tests/unit/assert_dns_hook_timeout_reset.sh"
 	"$WORKSPACE/src/ngx_http_autocert_crypto.c" -o alpn_crypto.o
 # Wrap only the ALPN test binary for allocation and owner-liveness controls.
 # shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_alpn test_alpn_tu.o alpn.o alpn_crypto.o \
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_alpn test_alpn_tu.o alpn.o requests.o alpn_crypto.o \
 	$STORE_OBJS "$NGX/objs/src/core/ngx_inet.o" -lssl -lcrypto $SANITIZE_LIBS \
 	-Wl,--wrap=ngx_pnalloc -Wl,--wrap=ngx_shmtx_lock -Wl,--wrap=kill
 ./test_alpn
