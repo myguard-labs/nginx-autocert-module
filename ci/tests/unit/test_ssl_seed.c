@@ -52,29 +52,31 @@ reset_ssl(ngx_http_ssl_srv_conf_t *ssl)
     fail_at = 0;
 }
 
-int
-main(void)
+/* The configuration tree the checks share; static storage starts zeroed. */
+static ngx_conf_t cf;
+static ngx_http_conf_ctx_t ctx, server_ctx[4];
+static ngx_http_core_main_conf_t cmcf;
+static ngx_http_core_srv_conf_t servers[4], *ptrs[4];
+static ngx_http_ssl_srv_conf_t parent, ssl[4];
+static ngx_http_autocert_srv_conf_t amain, ac[4];
+static ngx_array_t owned;
+static void *main_conf[3] = {&cmcf, NULL, NULL};
+static void *parent_conf[3] = {NULL, &parent, &amain};
+static void *server_conf[4][3] = {{NULL, &ssl[0], &ac[0]},
+                                 {NULL, &ssl[1], &ac[1]},
+                                 {NULL, &ssl[2], &ac[2]},
+                                 {NULL, &ssl[3], &ac[3]}};
+/* 0: ssl, 1: quic only, 2: plain, 3: shares the ssl address with 0 */
+static ngx_http_core_srv_conf_t *on_plain[1] = {&servers[2]};
+static ngx_http_core_srv_conf_t *on_ssl[2] = {&servers[3], &servers[0]};
+static ngx_http_core_srv_conf_t *on_quic[1] = {&servers[1]};
+static ngx_http_conf_addr_t tcp[2], udp[1];
+static ngx_http_conf_port_t port[2];
+static ngx_array_t ports;
+
+static void
+setup_conf(void)
 {
-    ngx_conf_t cf = {0};
-    ngx_http_conf_ctx_t ctx = {0}, server_ctx[4] = {0};
-    ngx_http_core_main_conf_t cmcf = {0};
-    ngx_http_core_srv_conf_t servers[4] = {0}, *ptrs[4];
-    ngx_http_ssl_srv_conf_t parent = {0}, ssl[4] = {0};
-    ngx_http_autocert_srv_conf_t amain = {0}, ac[4] = {0};
-    ngx_array_t owned = {0};
-    void *main_conf[3] = {&cmcf, NULL, NULL};
-    void *parent_conf[3] = {NULL, &parent, &amain};
-    void *server_conf[4][3] = {{NULL, &ssl[0], &ac[0]},
-                              {NULL, &ssl[1], &ac[1]},
-                              {NULL, &ssl[2], &ac[2]},
-                              {NULL, &ssl[3], &ac[3]}};
-    /* 0: ssl, 1: quic only, 2: plain, 3: shares the ssl address with 0 */
-    ngx_http_core_srv_conf_t *on_plain[1] = {&servers[2]};
-    ngx_http_core_srv_conf_t *on_ssl[2] = {&servers[3], &servers[0]};
-    ngx_http_core_srv_conf_t *on_quic[1] = {&servers[1]};
-    ngx_http_conf_addr_t tcp[2] = {0}, udp[1] = {0};
-    ngx_http_conf_port_t port[2] = {0};
-    ngx_array_t ports = {0};
     unsigned i;
 
     ngx_http_core_module.ctx_index = 0;
@@ -112,6 +114,12 @@ main(void)
         ssl[i].certificate_keys = NGX_CONF_UNSET_PTR;
         ac[i].enable = NGX_CONF_UNSET;
     }
+}
+
+/* one server with "autocert on": what bootstrap seeds and keeps */
+static void
+check_server_level(void)
+{
     ac[0].enable = 1;
     CHECK("bootstrap", ngx_http_autocert_seed_ssl(&cf) == NGX_CONF_OK
           && ssl[0].certificates == &arrays[0]
@@ -135,6 +143,13 @@ main(void)
     CHECK("NULL is not UNSET_PTR", ngx_http_autocert_seed_ssl(&cf)
           == NGX_CONF_OK && ssl[0].certificates == NULL && allocations == 2);
     ssl[0].certificates = NGX_CONF_UNSET_PTR;
+}
+
+static void
+check_disabled_and_inherited(void)
+{
+    unsigned i;
+
     ac[0].enable = 0;
     CHECK("disabled", ngx_http_autocert_seed_ssl(&cf) == NGX_CONF_OK
           && allocations == 2);
@@ -167,6 +182,12 @@ main(void)
         CHECK("allocation error", ngx_http_autocert_seed_ssl(&cf)
               == NGX_CONF_ERROR && allocations == i);
     }
+}
+
+static void
+check_http_level(void)
+{
+    unsigned i;
 
     cmcf.servers.nelts = 4;
     parent.certificates = NGX_CONF_UNSET_PTR;
@@ -209,6 +230,15 @@ main(void)
     reset_ssl(ssl);
     CHECK("no ports table", ngx_http_autocert_seed_ssl(&cf) == NGX_CONF_OK
           && SEEDED(2) && UNTOUCHED(0) && UNTOUCHED(1) && allocations == 2);
+}
+
+int
+main(void)
+{
+    setup_conf();
+    check_server_level();
+    check_disabled_and_inherited();
+    check_http_level();
     printf("%u checks passed\n", checks);
     return 0;
 }
