@@ -699,6 +699,34 @@ test_hint_wake(ngx_cycle_t *cycle)
           "a local renewal time keeps the floor");
 }
 
+/* The interval before any hold: the 12h ceiling, or half the smallest
+ * renewal window, or the runtime TTL. */
+static void
+test_base_interval(void)
+{
+    const ngx_msec_t     ceiling = 12 * 60 * 60 * 1000;
+    static int           zone;
+    ngx_autocert_conf_t  acf;
+
+    ngx_memzero(&acf, sizeof(acf));
+    ngx_autocert_sched_window = 0;
+    acf.configured = 1;
+    acf.renew_before = 30 * 24 * 60 * 60;
+    CHECK(ngx_autocert_sched_base_interval(&acf) == ceiling,
+          "a long renewal window keeps the plain interval");
+    acf.renew_before = 3600;
+    CHECK(ngx_autocert_sched_base_interval(&acf) == 1800 * 1000,
+          "a short renew_before halves into the interval");
+    ngx_autocert_sched_window = 600;
+    CHECK(ngx_autocert_sched_base_interval(&acf) == 300 * 1000,
+          "a shorter certificate window shortens it further");
+    ngx_autocert_sched_window = 0;
+    acf.runtime_ttl = 120;
+    acf.requests_zone = (ngx_shm_zone_t *) &zone;
+    CHECK(ngx_autocert_sched_base_interval(&acf) == 120 * 1000,
+          "the runtime TTL bounds the interval");
+}
+
 int
 main(void)
 {
@@ -756,6 +784,7 @@ main(void)
 
     test_ari_first_fetch(&cycle);
     test_hint_wake(&cycle);
+    test_base_interval();
 
     test_long_sweep(&cycle, 1, 8, 1);
     test_long_sweep(&cycle, 1, 16, 1);

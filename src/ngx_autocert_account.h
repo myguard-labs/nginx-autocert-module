@@ -41,6 +41,8 @@
 
 #if (NGX_THREADS)
 void ngx_autocert_account_pool_initialized(ngx_cycle_t *cycle);
+/* Whether the thread pools of this cycle were started. */
+ngx_uint_t ngx_autocert_account_pool_started(ngx_cycle_t *cycle);
 #endif
 
 

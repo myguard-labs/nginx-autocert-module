@@ -58,6 +58,13 @@ ngx_autocert_account_pool_initialized(ngx_cycle_t *cycle)
 {
     ngx_autocert_rollover_pool_cycle = cycle;
 }
+
+
+ngx_uint_t
+ngx_autocert_account_pool_started(ngx_cycle_t *cycle)
+{
+    return cycle == ngx_autocert_rollover_pool_cycle;
+}
 #endif
 
 
@@ -3293,7 +3300,7 @@ ngx_autocert_account_rollover(ngx_autocert_account_t *acct,
         ngx_autocert_account_rollover_test_load();
     }
 #endif
-    if (tp != NULL && acct->cycle == ngx_autocert_rollover_pool_cycle
+    if (tp != NULL && ngx_autocert_account_pool_started(acct->cycle)
         && !ngx_autocert_rollover_task.event.active
         && !NGX_AUTOCERT_TEST_ROLLOVER_FAULT("post"))
     {

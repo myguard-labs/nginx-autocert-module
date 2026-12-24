@@ -5168,6 +5168,41 @@ check_log_limits(ngx_autocert_cert_t *cert)
     puts("PASS log limits: once a minute per site and per cache slot");
 }
 
+/*
+ * A cached slot whose key type is no longer config-enabled is dropped: the
+ * RSA slot is released and marked never loaded, the EC slot keeps serving.
+ */
+static void
+check_slot_drop(void)
+{
+    const char *host = "slotdrop.example.com";
+    ngx_autocert_cert_t *cert;
+    ngx_autocert_slot_t *rsa;
+
+    ctx.slot_count = 2;
+    ctx.slot_mask = 3;
+    issue(host);
+    write_leaf(host);
+    write_rsa_leaf(host);
+    ngx_cached_time->sec += 1;
+    SSL_free(serve(host, 1));
+    cert = lookup(host);
+    CHECK(cert != NULL && cert->slots[NGX_AUTOCERT_SLOT_EC].cert != NULL);
+    CHECK(cert->slots[NGX_AUTOCERT_SLOT_RSA].cert != NULL);
+
+    ctx.slot_mask = 1;
+    ctx.slot_count = 1;
+    ngx_cached_time->sec += 1;
+    SSL_free(serve(host, 1));
+    rsa = &cert->slots[NGX_AUTOCERT_SLOT_RSA];
+    CHECK(rsa->cert == NULL && rsa->chain == NULL && rsa->key == NULL);
+    CHECK(rsa->mtime == -1 && rsa->uniq == NGX_AUTOCERT_UNIQ_NEVER_LOADED);
+    CHECK(cert->slots[NGX_AUTOCERT_SLOT_EC].cert != NULL);
+    remove_rsa_leaf(host);
+    puts("PASS worker cache: a cached slot whose key type is disabled is "
+         "dropped");
+}
+
 int main(void)
 {
     ngx_shm_zone_t zone;
@@ -5320,6 +5355,7 @@ int main(void)
     SSL_free(serve("replacement.example.com", 1));
     check_pq_variants();
     check_pq_select();
+    check_slot_drop();
     ngx_autocert_serve_reload();
     SSL_CTX_free(pqs_seed_ctx);
     SSL_CTX_free(ssl_ctx);
@@ -5331,6 +5367,7 @@ int main(void)
     remove_leaf("config.example.com");
     remove_leaf("_wildcard_.wild.example.com");
     remove_leaf("replacement.example.com");
+    remove_leaf("slotdrop.example.com");
     snprintf(path, sizeof(path), "%s/.pqc", root);
     CHECK(rmdir(path) == 0 || errno == ENOENT); /* absent if PQ was skipped */
     for (i = 0; i < total_hosts; i++) {
