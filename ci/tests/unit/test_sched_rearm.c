@@ -5,13 +5,15 @@
  * Execute the shipped sweep handler and pump to see in which order the names
  * are served and when the next sweep is armed. Certificate reads, orders and
  * runtime work are modelled; the clock moves while an order or the runtime
- * pump runs.
+ * pump runs. A CA whose account comes up late goes through the shipped
+ * registration callback.
  */
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_event.h>
 #include "ngx_http_autocert_conf.h"
 #include "ngx_autocert_shared.h"
+#include <openssl/evp.h>
 #include <stdio.h>
 
 #define SLOTS      4               /* (CA, name, keytype) triples */
@@ -49,7 +51,11 @@ static unsigned    failures;
 #undef ngx_log_debug2
 #define ngx_log_debug2(...)
 #undef ngx_add_timer
-#define ngx_add_timer(ev, ms) ((void) (ev), delay = (ms))
+#define ngx_add_timer(ev, ms)                                               \
+    (delay = (ms), (ev)->timer_set = 1,                                     \
+     (ev)->timer.key = ngx_current_msec + delay)
+#undef ngx_destroy_pool
+#define ngx_destroy_pool(pool) ((void) (pool))
 #define ngx_quit 0
 #define ngx_terminate 0
 #define ngx_exiting 0
@@ -72,9 +78,24 @@ typedef struct {
 } ngx_autocert_pqc_attempt_t;
 
 typedef struct {
+    ngx_log_t   *log;
+    void        *data;
+    EVP_PKEY    *key;
+    ngx_uint_t   rollover_attempted;
+    ngx_uint_t   answered;
+    ngx_int_t    retry_after;
+} ngx_autocert_account_t;
+
+typedef struct {
     ngx_autocert_ca_entry_t     *entry;
     void                        *account;
+    ngx_pool_t                  *account_pool;
     ngx_uint_t                   account_live;
+    ngx_uint_t                   account_declined;
+    ngx_uint_t                   account_pqc;
+    ngx_uint_t                   rollover_attempted;
+    ngx_uint_t                   bootstrap_fails;
+    ngx_msec_t                   bootstrap_at;
     ngx_autocert_backoff_t      *backoff;
     ngx_uint_t                   backoff_n;
     ngx_uint_t                   backoff_nkt;
@@ -89,6 +110,7 @@ static ngx_autocert_ca_state_t  *ngx_autocert_ca_states = ca_state;
 static ngx_uint_t                ngx_autocert_ca_states_n;
 static ngx_autocert_order_t      order;
 static ngx_autocert_conf_t       test_conf;
+static ngx_cycle_t              *ngx_autocert_cycle;
 static void                     *ngx_autocert_order;
 static void                     *ngx_autocert_ari_pool;
 static void                     *ngx_autocert_pqc_paused;
@@ -243,6 +265,20 @@ ngx_autocert_ari_enabled(ngx_autocert_ca_state_t *state,
     return 0;
 }
 
+static void
+ngx_autocert_account_free(ngx_autocert_account_t *acct)
+{
+    (void) acct;
+}
+
+/* The end of the chain; both CAs of the late CA test are past it. */
+static void
+ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
+{
+    (void) cycle;
+    CHECK(ca_idx == ngx_autocert_ca_states_n, "the last CA registered");
+}
+
 #include "sched_rearm.inc"
 
 static void
@@ -324,6 +360,7 @@ start_sweep(ngx_cycle_t *cycle, time_t takes)
     sweep_takes = takes;
     delay = 0;
     served[0] = '\0';
+    ngx_autocert_sched_timer.timer_set = 0;     /* it just expired */
     ngx_autocert_sched_handler(&ev);
 }
 
@@ -468,6 +505,101 @@ test_long_sweep(ngx_cycle_t *cycle, ngx_uint_t cas, ngx_uint_t n,
     CHECK(orders > total, "passed deadlines are served during the sweep");
 }
 
+/* The registration of the second CA ends. A failed rollover keyChange that
+ * stays uncertain ends like any other failure; the next kick confirms it. */
+static void
+second_ca(ngx_int_t rc, ngx_uint_t rollover)
+{
+    static ngx_log_t        log;
+    ngx_autocert_account_t  acct;
+
+    ngx_memzero(&acct, sizeof(acct));
+    acct.log = &log;
+    acct.data = &ca_state[1];
+    acct.key = EVP_PKEY_new();
+    acct.answered = 1;
+    acct.rollover_attempted = rollover;
+    if (rc == NGX_OK) {
+        ca_state[1].account = &order;
+    }
+    ngx_autocert_account_done(&acct, rc);
+    CHECK(ca_state[1].account_live == (ngx_uint_t) (rc == NGX_OK),
+          "the account of the second CA");
+    EVP_PKEY_free(acct.key);
+}
+
+/* CA 1 armed the scheduler; CA 2 failed its first registration and gets its
+ * account later. Its name is served at most one floor after that. */
+static void
+test_late_ca(ngx_cycle_t *cycle, ngx_uint_t rollover)
+{
+    const ngx_msec_t  ceiling = 12 * 60 * 60 * 1000;
+    ngx_uint_t        i;
+
+    printf("late CA%s\n", rollover ? " after a rollover" : "");
+    ngx_autocert_cycle = cycle;
+    ngx_autocert_sched_timer.handler = ngx_autocert_sched_handler;
+    for (i = 0; i < SLOTS; i++) {
+        window[i] = LONG_TIME;
+    }
+
+    /* The sweep is over and its timer pending. */
+    layout(2, 1, 1);
+    ca_state[1].account_live = 0;
+    ca_state[1].account = NULL;
+    second_ca(NGX_ERROR, rollover);
+    CHECK(ca_state[1].rollover_attempted == rollover, "rollover remembered");
+    ngx_memzero(due_at, sizeof(due_at));
+    expect(cycle, 10, "0", "the dead CA is skipped");
+    CHECK(delay == ceiling, "a dead CA does not shorten the interval");
+    ngx_current_msec += 30 * 1000;
+    fake_now += 30;
+    second_ca(NGX_OK, 0);
+    CHECK(ngx_autocert_sched_timer.timer_set
+          && ngx_autocert_sched_timer.timer.key
+             == ngx_current_msec + NGX_AUTOCERT_SCHED_FLOOR,
+          "a late CA pulls the idle sweep to the floor");
+    expect(cycle, 10, "1", "the late CA is served by that sweep");
+    CHECK(delay == ceiling, "the next sweep is a regular one");
+
+    /* The sweep has passed CA 2; only runtime orders are left. */
+    layout(2, 1, 1);
+    ca_state[1].account_live = 0;
+    ca_state[1].account = NULL;
+    second_ca(NGX_ERROR, rollover);
+    due_at[0] = fake_now + LONG_TIME;
+    due_at[1] = 0;
+    runtime_left = 1;
+    start_sweep(cycle, 0);
+    CHECK(strcmp(served, "R") == 0, "a sweep past the dead CA");
+    second_ca(NGX_OK, 0);
+    CHECK(ngx_autocert_order != NULL && !ngx_autocert_sched_timer.timer_set,
+          "a late CA leaves the running sweep alone");
+    for (i = 0; ngx_autocert_order != NULL && i < 20; i++) {
+        finish_order(10);
+    }
+    if (strchr(served, '1') == NULL) {
+        CHECK(delay == NGX_AUTOCERT_SCHED_FLOOR,
+              "the running sweep is followed by one at the floor");
+        expect(cycle, 10, "1", "the late CA is served by the next sweep");
+    }
+
+    /* CA 2 is still ahead of the running sweep. */
+    layout(2, 1, 1);
+    ca_state[1].account_live = 0;
+    ca_state[1].account = NULL;
+    ngx_memzero(due_at, sizeof(due_at));
+    start_sweep(cycle, 0);
+    CHECK(strcmp(served, "0") == 0, "the order of the first CA runs");
+    second_ca(NGX_OK, 0);
+    for (i = 0; ngx_autocert_order != NULL && i < 20; i++) {
+        finish_order(10);
+    }
+    CHECK(strcmp(served, "01") == 0, "each name is ordered once");
+
+    ngx_autocert_sched_timer.handler = NULL;
+}
+
 int
 main(void)
 {
@@ -519,6 +651,9 @@ main(void)
     test_order(&cycle, 1, 2, 2);
     test_order(&cycle, 2, 2, 1);
     test_order(&cycle, 2, 1, 2);
+
+    test_late_ca(&cycle, 0);
+    test_late_ca(&cycle, 1);
 
     test_long_sweep(&cycle, 1, 8, 1);
     test_long_sweep(&cycle, 1, 16, 1);

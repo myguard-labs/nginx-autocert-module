@@ -326,9 +326,9 @@ test_reload_stamp_transitions(void)
               == NGX_AUTOCERT_REQ_REQUESTED,
           "stamp: feature live after promotion");
 
-    /* DISABLING autocert (names removed / module unloaded) must make the zone
-     * inactive on the next reload: only the consumer callback runs, no driver
-     * exists to drain the tree. The tree and its layout identity both survive. */
+    /* DISABLING autocert (names removed / module unloaded) must make the
+     * helpers inert in the next cycle: only the consumer callback runs, no
+     * driver exists to drain the tree. The tree and its stamp both survive. */
     {
         ngx_shm_zone_t  *third;
 
@@ -336,8 +336,9 @@ test_reload_stamp_transitions(void)
         CHECK(ngx_autocert_requests_init_zone_consumer(third, NULL) == NGX_OK,
               "stamp: consumer init on a previously-owned zone");
         sh = ((ngx_slab_pool_t *) third->shm.addr)->data;
-        CHECK(sh->api_version == NGX_AUTOCERT_API_INACTIVE_VERSION,
-              "stamp: autocert disabled -> current layout inactive");
+        CHECK(sh->api_version == NGX_AUTOCERT_API_VERSION
+                  && !ngx_autocert_requests_active(third),
+              "stamp: autocert disabled -> this cycle is inactive");
         CHECK(sh->count == 1, "stamp: the tree itself survives the demotion");
         CHECK(ngx_autocert_requests_state(third, &h)
                   == NGX_AUTOCERT_REQ_UNKNOWN,
@@ -355,6 +356,113 @@ test_reload_stamp_transitions(void)
                   == NGX_AUTOCERT_REQ_REQUESTED,
               "stamp: carried node survives disable/re-enable");
     }
+
+    ngx_autocert_test_zone_destroy();
+}
+
+
+/* Whether every helper works on the zone (on) or is inert (!on). */
+static ngx_uint_t
+helpers_are(ngx_shm_zone_t *zone, ngx_str_t *host, ngx_uint_t on)
+{
+    ngx_pool_t   *pool;
+    ngx_array_t  *out;
+    ngx_uint_t    ok;
+
+    pool = ngx_create_pool(1024, ngx_cycle->log);
+    out = pool ? ngx_array_create(pool, 4, sizeof(ngx_str_t)) : NULL;
+    if (out == NULL) {
+        return 0;
+    }
+
+    ok = ngx_autocert_requests_active(zone) == on
+         && ngx_autocert_requests_ensure(zone, host)
+            == (ngx_int_t) (on ? NGX_AUTOCERT_REQ_ISSUED
+                               : NGX_AUTOCERT_REQ_UNKNOWN)
+         && ngx_autocert_requests_state(zone, host)
+            == (ngx_int_t) (on ? NGX_AUTOCERT_REQ_ISSUED
+                               : NGX_AUTOCERT_REQ_UNKNOWN)
+         && ngx_autocert_requests_available(zone, host) == (ngx_int_t) on
+         && ngx_autocert_requests_set_state(zone, host,
+                                            NGX_AUTOCERT_REQ_ISSUED, 0)
+            == (on ? NGX_OK : NGX_ERROR)
+         && ngx_autocert_requests_drain(zone, pool, out, 0) == (on ? 0 : -1)
+         && ngx_autocert_requests_list_issued(zone, pool, out, 0)
+            == (on ? 1 : -1)
+         && ngx_autocert_requests_gc(zone, 100, pool, out) == (on ? 0 : -1);
+
+    ngx_destroy_pool(pool);
+    return ok;
+}
+
+
+/*
+ * A reload can fail after the zone callbacks ran. The old workers then go on
+ * with their own zone object and the shared arena, so no callback may change
+ * what they see. Each cycle has its own zone object here, as in nginx.
+ */
+static void
+test_failed_reload_keeps_activity(void)
+{
+    ngx_shm_zone_t   first, failed, enabled, disabled, again, legacy;
+    ngx_shm_zone_t  *zone;
+    ngx_str_t        h = S("kept.example.com");
+
+    zone = ngx_autocert_test_zone_create();
+    CHECK(zone != NULL, "failed reload: zone create");
+    if (zone == NULL) {
+        return;
+    }
+
+    /* Consumer only; enabling autocert fails. */
+    first = *zone;
+    CHECK(!ngx_autocert_requests_active(NULL)
+          && !ngx_autocert_requests_active(&first),
+          "failed reload: no zone, or one before init, is not active");
+    CHECK(ngx_autocert_requests_init_zone_consumer(&first, NULL) == NGX_OK,
+          "failed reload: consumer creates the zone");
+    failed = *ngx_autocert_test_zone_reload(&first);
+    CHECK(ngx_autocert_requests_init_zone(&failed, first.data) == NGX_OK,
+          "failed reload: owner init before the reload fails");
+    CHECK(helpers_are(&first, &h, 0),
+          "failed reload: old workers without autocert stay inert");
+
+    /* Enabling it succeeds. */
+    enabled = *ngx_autocert_test_zone_reload(&first);
+    CHECK(ngx_autocert_requests_init_zone(&enabled, first.data) == NGX_OK
+          && ngx_autocert_requests_ensure(&enabled, &h)
+             == NGX_AUTOCERT_REQ_REQUESTED
+          && ngx_autocert_requests_set_state(&enabled, &h,
+                                             NGX_AUTOCERT_REQ_ISSUED, 0)
+             == NGX_OK
+          && helpers_are(&enabled, &h, 1),
+          "failed reload: a successful enable works");
+
+    /* Removing it fails. */
+    failed = *ngx_autocert_test_zone_reload(&enabled);
+    CHECK(ngx_autocert_requests_init_zone_consumer(&failed, enabled.data)
+          == NGX_OK,
+          "failed reload: consumer init before the reload fails");
+    CHECK(helpers_are(&enabled, &h, 1),
+          "failed reload: old workers with autocert keep serving");
+
+    /* Removing it succeeds: only the new cycle is inert, also after one more
+     * reload, and the old workers can still finish. */
+    disabled = *ngx_autocert_test_zone_reload(&enabled);
+    CHECK(ngx_autocert_requests_init_zone_consumer(&disabled, enabled.data)
+          == NGX_OK && helpers_are(&disabled, &h, 0),
+          "failed reload: a successful disable works");
+    CHECK(helpers_are(&enabled, &h, 1),
+          "failed reload: retiring workers can finish");
+    again = *ngx_autocert_test_zone_reload(&disabled);
+    CHECK(ngx_autocert_requests_init_zone_consumer(&again, disabled.data)
+          == NGX_OK && helpers_are(&again, &h, 0),
+          "failed reload: the next cycle without autocert is inert too");
+
+    /* An autocert with an older copy of the file leaves zone->data NULL. */
+    legacy = *ngx_autocert_test_zone_reload(&again);
+    CHECK(legacy.data == NULL && helpers_are(&legacy, &h, 1),
+          "failed reload: an older owner is recognised by its stamp");
 
     ngx_autocert_test_zone_destroy();
 }
@@ -1143,8 +1251,8 @@ test_list_issued(void)
  * TU, and this harness is single-process — the "driver" side of the contract),
  * then verifies: idle non-PENDING nodes are evicted (host copied to out,
  * count decremented, slot reusable), PENDING and fresh nodes survive, and
- * both keep-alive paths (ensure() hit, set_state()) actually refresh
- * last_seen.
+ * both keep-alive paths (ensure() hit, a recorded ISSUED) refresh last_seen
+ * while failed, held and re-queued work does not.
  */
 static ngx_autocert_request_t *
 gc_find(ngx_shm_zone_t *zone, ngx_str_t *host)
@@ -1377,6 +1485,82 @@ done:
 }
 
 
+/* Failed work must not keep a host that no consumer asserts any more. */
+static void
+test_gc_failing(void)
+{
+    ngx_shm_zone_t              *zone;
+    ngx_pool_t                  *pool;
+    ngx_array_t                 *out;
+    ngx_autocert_requests_sh_t  *sh;
+    ngx_autocert_request_t      *rn;
+    ngx_str_t                    host = S("gc-failing.example.com");
+    ngx_uint_t                   states[] = { NGX_AUTOCERT_REQ_REQUESTED,
+                                              NGX_AUTOCERT_REQ_PENDING,
+                                              NGX_AUTOCERT_REQ_FAILED };
+    ngx_uint_t                   i;
+    time_t                       ttl = 100, now = ngx_time();
+
+    zone = ngx_autocert_test_zone_create();
+    if (zone == NULL
+        || ngx_autocert_requests_init_zone(zone, NULL) != NGX_OK)
+    {
+        CHECK(0, "gc failing: fresh zone");
+        return;
+    }
+    pool = ngx_create_pool(4096, ngx_cycle->log);
+    out = pool ? ngx_array_create(pool, 8, sizeof(ngx_str_t)) : NULL;
+    if (out == NULL) {
+        CHECK(0, "gc failing: pool");
+        goto done;
+    }
+    sh = ((ngx_slab_pool_t *) zone->shm.addr)->data;
+
+    /* Each step of a failing order leaves the age alone. */
+    (void) ngx_autocert_requests_ensure(zone, &host);
+    rn = gc_find(zone, &host);
+    rn->last_seen = now - ttl;
+    for (i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        (void) ngx_autocert_requests_set_state(zone, &host, states[i], 0);
+        CHECK(rn->state == states[i] && rn->last_seen == now - ttl,
+              "gc failing: an attempt does not refresh the idle age");
+    }
+    CHECK(rn->fail_count == 1 && rn->next_eligible > now,
+          "gc failing: the failure backoff still advances");
+    CHECK(ngx_autocert_requests_gc(zone, ttl, pool, out) == 0,
+          "gc failing: exactly at the TTL the host stays");
+
+    /* Still asserted: kept. */
+    rn->last_seen = now - ttl - 1;
+    CHECK(ngx_autocert_requests_ensure(zone, &host) == NGX_AUTOCERT_REQ_FAILED
+          && ngx_autocert_requests_gc(zone, ttl, pool, out) == 0,
+          "gc failing: an asserted host survives");
+
+    /* The renewal of an issued host: only its success counts. */
+    rn->last_seen = now - ttl - 1;
+    (void) ngx_autocert_requests_record_issuance(zone, &host, 0);
+    CHECK(rn->last_seen >= now
+          && ngx_autocert_requests_gc(zone, ttl, pool, out) == 0,
+          "gc failing: a successful renewal keeps the host");
+    rn->last_seen = now - ttl - 1;
+    (void) ngx_autocert_requests_set_state(zone, &host,
+                                           NGX_AUTOCERT_REQ_REQUESTED, 0);
+    (void) ngx_autocert_requests_set_state(zone, &host,
+                                           NGX_AUTOCERT_REQ_FAILED, 0);
+    CHECK(ngx_autocert_requests_gc(zone, ttl, pool, out) == 1
+          && sh->count == 0
+          && ngx_autocert_requests_state(zone, &host)
+             == NGX_AUTOCERT_REQ_UNKNOWN,
+          "gc failing: an unasserted host expires and frees its slot");
+
+done:
+    if (pool != NULL) {
+        ngx_destroy_pool(pool);
+    }
+    ngx_autocert_test_zone_destroy();
+}
+
+
 static void
 test_gc(void)
 {
@@ -1467,9 +1651,8 @@ test_gc(void)
     /*
      * Regression: a PENDING node whose completion was LOST must age out.
      *
-     * set_state() rejects every write while the zone carries the INACTIVE
-     * stamp, so an order failing during a consumer-only cycle records neither
-     * FAILED nor REQUESTED. Before this was fixed, gc() skipped PENDING
+     * A worker that exits during its order records neither FAILED nor
+     * REQUESTED. Before this was fixed, gc() skipped PENDING
      * unconditionally, so the node sat there forever: no disk marker for
      * startup seeding to repair, and a reload reuses the zone, so only a full
      * restart freed the name. Push it past the TTL and it must be collected.
@@ -1499,7 +1682,7 @@ test_gc(void)
               == NGX_AUTOCERT_REQ_REQUESTED,
           "gc: ensure() hit refreshes last_seen (node kept)");
 
-    /* keep-alive path 2: set_state() refreshes last_seen */
+    /* keep-alive path 2: a recorded ISSUED refreshes last_seen */
     rn = gc_find(zone, &fresh);
     rn->last_seen = ngx_time() - ttl - 10;
     (void) ngx_autocert_requests_set_state(zone, &fresh,
@@ -1508,7 +1691,7 @@ test_gc(void)
     n = ngx_autocert_requests_gc(zone, ttl, pool, out);
     CHECK(n == 0 && ngx_autocert_requests_state(zone, &fresh)
               == NGX_AUTOCERT_REQ_ISSUED,
-          "gc: set_state() refreshes last_seen (node kept)");
+          "gc: ISSUED refreshes last_seen (node kept)");
 
     /* A transient reuse retry releases PENDING without pretending that the
      * consumer has called ensure() again. Its hold must not defeat idle GC. */
@@ -1820,9 +2003,11 @@ main(void)
     test_abandoned_claim();
     test_interrupted_claim();
     test_gc();
+    test_gc_failing();
     test_gc_logs();
     test_reload_preserves_tree();
     test_reload_stamp_transitions();
+    test_failed_reload_keeps_activity();
     test_reload_rejects_foreign_layout();
     test_reload_accepts_empty_legacy_zone();
 

@@ -359,7 +359,7 @@ def run():
         conf = root / "nginx.conf"
         process = None
 
-        def write_config(renew, seed, ttl="10s"):
+        def write_config(renew, seed, ttl="1h"):
             conf.write_text(f"""load_module {MODULE};
 {("user root;" if os.geteuid() == 0 else "")}
 master_process on;

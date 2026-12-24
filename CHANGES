@@ -16,6 +16,20 @@ Changes unreleased
        ignored, so a window inside one second was discarded and one ending
        a fraction after the certificate expires was accepted.
 
+    *) Bugfix: a failed order counted as activity for autocert_runtime_ttl,
+       so a runtime name that no module asked for any more and that kept
+       failing was never removed and held one of the 64 places. Only a
+       request for the name or a certificate in place counts now.
+
+    *) Bugfix: a reload that added or removed autocert and then failed
+       switched runtime names on or off in the workers that kept running.
+       A module that uses runtime names must be rebuilt with the new
+       ngx_autocert_requests.c and .h for the full fix.
+
+    *) Bugfix: a runtime request for a configured name was reported as
+       issued when its stored certificate could not be read, and as not
+       issued while a valid certificate was due for renewal.
+
     *) Feature: autocert_ca accepts the names letsencrypt, google and
        magnolia besides a URL. autocert_staging accepts google, and
        "autocert_staging on" selects the staging directory of the named CA.
@@ -115,6 +129,22 @@ Changes unreleased
     *) Bugfix: a failed allocation while the certificate callback checked a
        certificate could leave an OpenSSL error queued and fail the
        handshake.
+
+    *) Bugfix: a PQ certificate chain with a damaged BEGIN line was stored
+       and served without that certificate. Such a chain is now refused, and
+       the previous PQ certificate stays in use.
+
+    *) Bugfix: a failed allocation while a new PQ certificate was matched with
+       its key counted as a mismatch, so the file was not read again until it
+       changed. It is now retried.
+
+    *) Bugfix: expired PQ certificates of names without traffic kept their
+       share of the 32 MB each worker may hold, so a new PQ certificate could
+       be refused. A worker now releases them while it serves other names.
+
+    *) Bugfix: when autocert_handshake_load_limit held back several PQ
+       certificates of one name, one held back later could be read first.
+       The one that has waited longest is now read first.
 
     *) Bugfix: a name denied by autocert_handshake_load_limit could use the
        share reserved for retries within the same second, so names in a flood

@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * ngx_http_autocert_module — automatic ACME certificate provisioning.
  *
- * M0: module skeleton plus `autocert on|off [email];` (http{} global or
- *     server{} per-vhost; per-vhost overrides global).
+ * M0: module skeleton plus `autocert on|off;` (http{} global or
+ *     server{} per-vhost; per-vhost overrides global). The contact is set by
+ *     `autocert_contact`.
  * M2: the global tuning directives (`autocert_ca`, `autocert_renew_before`,
  *     `autocert_key_type`, `autocert_store`, `autocert_path`,
  *     `autocert_challenge`) and the config-model walk that, at the end of
@@ -2149,12 +2150,6 @@ ngx_http_autocert_bind_ca_email(ngx_conf_t *cf, ngx_autocert_ca_entry_t *ce,
 
 
 /*
- * Run after the whole http{} config is parsed and merged. Walk every server,
- * and for each one with autocert enabled, copy its server_name strings into
- * the main-conf name array (deduplicated) AND into its CA's ca_list group. Then
- * size and register the shared zone that publishes that set to the helper.
- */
-/*
  * D5: autocert_wildcard setter. Validates each arg is a sole-leading-label
  * wildcard ("*.example.com") and accumulates them on the scope's srv_conf
  * (lazily creating the array), so repeated directives and the MAIN+SRV merge
@@ -2393,7 +2388,7 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
         /* Dup name, same CA URL: this vhost adds no new name, but it must still
          * pass the SAME trust/EAB-conflict gate a name-contributing vhost does
          * (ngx_http_autocert_ca_entry rejects a same-URL group reconfigured
-         * with a different ca_certificate/EAB), and its `autocert on <email>`
+         * with a different ca_certificate/EAB), and its `autocert_contact`
          * binds to the CA group's contact. Route through ca_entry so the dup
          * path can't bypass that validation; the entry already exists so no
          * group grows. */
@@ -3222,6 +3217,12 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
 }
 
 
+/*
+ * Run after the whole http{} config is parsed and merged. Walk every server,
+ * and for each one with autocert enabled, copy its server_name strings into
+ * the main-conf name array (deduplicated) AND into its CA's ca_list group. Then
+ * size and register the shared zone that publishes that set to the helper.
+ */
 static ngx_int_t
 ngx_http_autocert_postconfig(ngx_conf_t *cf)
 {
@@ -3888,9 +3889,9 @@ ngx_http_autocert_resolver(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 
 /*
- * autocert on|off [email];
+ * autocert on|off;
  *
- * arg[1] is the on/off flag; optional arg[2] is the ACME account email.
+ * arg[1] is the on/off flag. The ACME account email is set by autocert_contact.
  */
 static char *
 ngx_http_autocert(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)

@@ -2577,6 +2577,11 @@ def check_pq_cache(path, ca, nginx_args, proc):
             pq_snapshot_rebuild(
                 valid, chain_bytes=len(leaf_pem) + 5, key_bytes=len(key_pem) - 5
             ),
+            "malformed certificate chain",
+        ),
+        (
+            "key-pem",
+            valid.replace(b"BEGIN PRIVATE", b"BEGIN PRIVATX"),
             "malformed private key",
         ),
         (
@@ -2706,9 +2711,11 @@ PQ_SELECT_SIGALGS = "ECDSA+SHA256:ECDSA+SHA384:rsa_pss_rsae_sha256"
 
 
 def pq_select_chain(
-    path, subject, label, *, san=f"DNS:{NAME}", issuer_key=("ML-DSA-65",), signopts=()
-):
-    """A self-signed CA and an ML-DSA-65 leaf issued by it."""
+    path, subject, label, *, san=f"DNS:{NAME}", issuer_key=("ML-DSA-65",), signopts=(),
+    via=None, via_signopts=(),
+):  # fmt: skip
+    """A self-signed CA and an ML-DSA-65 leaf issued by it, or by an
+    intermediate named `via` (written to <label>-int.pem) below that CA."""
     ca_key, ca_pem = path / f"{label}-ca.key", path / f"{label}-ca.pem"
     openssl(
         "req", "-x509", "-newkey", *issuer_key, "-nodes", "-keyout", ca_key,
@@ -2716,6 +2723,24 @@ def pq_select_chain(
         "-addext", "basicConstraints=critical,CA:TRUE",
         "-addext", "keyUsage=critical,keyCertSign",
     )  # fmt: skip
+    issuer_pem, issuer_priv = ca_pem, ca_key
+    if via is not None:
+        issuer_pem = path / f"{label}-int.pem"
+        issuer_priv = path / f"{label}-int.key"
+        csr, ext = path / f"{label}-int.csr", path / f"{label}-int.ext"
+        openssl(
+            "req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-keyout", issuer_priv,
+            "-out", csr, "-subj", f"/CN={via}",
+        )  # fmt: skip
+        ext.write_text(
+            "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n",
+            encoding="ascii",
+        )
+        openssl(
+            "x509", "-req", "-in", csr, "-CA", ca_pem, "-CAkey", ca_key,
+            "-out", issuer_pem, "-days", 1, "-extfile", ext, "-set_serial", 6,
+            *via_signopts,
+        )  # fmt: skip
     leaf_key, leaf_csr = path / f"{label}.key", path / f"{label}.csr"
     leaf_pem, ext = path / f"{label}.pem", path / f"{label}.ext"
     openssl(
@@ -2724,24 +2749,41 @@ def pq_select_chain(
     )  # fmt: skip
     ext.write_text(f"subjectAltName={san}\n", encoding="ascii")
     openssl(
-        "x509", "-req", "-in", leaf_csr, "-CA", ca_pem, "-CAkey", ca_key,
+        "x509", "-req", "-in", leaf_csr, "-CA", issuer_pem, "-CAkey", issuer_priv,
         "-out", leaf_pem, "-days", 1, "-extfile", ext, "-set_serial", 7, *signopts,
     )  # fmt: skip
     return ca_pem, leaf_pem, leaf_key
 
 
-def pq_select_client(sock, name, sigalgs, *, version="-tls1_3", ca_file=None):
-    """One pinned s_client handshake: (first server certificate DER, text)."""
+def pq_select_client(
+    sock, name, sigalgs, *, version="-tls1_3", ca_file=None, anchor=None
+):
+    """One pinned s_client handshake: (first server certificate DER, text).
+    With `anchor`, the sent chain must verify for `name` against it alone."""
     cmd = [
         os.environ.get("PQC_OPENSSL", "openssl"), "s_client", "-unix", str(sock),
         "-servername", name, version, "-sigalgs", sigalgs, "-showcerts",
     ]  # fmt: skip
     if ca_file is not None:
         cmd += ["-requestCAfile", str(ca_file)]
+    if anchor is not None:
+        cmd += [
+            "-no-CAfile", "-no-CApath", "-no-CAstore", "-verifyCAfile", str(anchor),
+            "-verify_return_error", "-verify_hostname", name,
+        ]  # fmt: skip
     done = subprocess.run(cmd, input=b"", capture_output=True, timeout=10, check=False)
     text = (done.stdout + done.stderr).decode("utf-8", "replace")
     assert done.returncode == 0, f"s_client rc={done.returncode}: {text[-1500:]}"
     return pem_der(done.stdout), text
+
+
+def pq_sent_chain(text):
+    """Every certificate of the -showcerts list, in wire order, as DER."""
+    listing = text.split("Certificate chain\n", 1)[1].split("\n---\n", 1)[0]
+    blocks = re.findall(
+        r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", listing, re.DOTALL
+    )
+    return [pem_der(block.encode("ascii")) for block in blocks]
 
 
 def spki_sha256(cert_pem=None, key_pem=None):
@@ -3297,6 +3339,63 @@ def check_pq_select(path, ca, nginx_args, proc):
         assert der == pem_der(other_chain), "second name did not get its own cert"
         assert spki_sha256(cert_pem=der_pem(der)) != pq_spki
         print("PASS pq-select cross-sni: second name never gets the PQ leaf")
+
+        # Root -> intermediate -> leaf. The client names and trusts only the
+        # root, so selection must match it through the held intermediate, and
+        # the handshake verifies only if that intermediate is sent.
+        root, deep_leaf, deep_key = pq_select_chain(
+            path, "PQS Deep Root", "deep", via="PQS Deep Intermediate"
+        )
+        intermediate = path / "deep-int.pem"
+        pq_tai_publish(
+            valid, snapshot, deep_leaf.read_bytes() + intermediate.read_bytes(),
+            deep_key.read_bytes(),
+        )  # fmt: skip
+        time.sleep(1.1)
+        der, text = pq_select_client(sock, NAME, pq_sigalgs, ca_file=root, anchor=root)
+        sent = pq_sent_chain(text)
+        expected = [pem_der(c.read_bytes()) for c in (deep_leaf, intermediate)]
+        assert sent == expected, f"sent {len(sent)} certificates: {text[-1500:]}"
+        assert "Verify return code: 0 (ok)" in text, text[-1500:]
+        assert re.search(r"Peer signature type: mldsa65", text), text[-1500:]
+        print("PASS pq-select three-level: leaf and intermediate, verified to root")
+
+        # An RSA root signs the intermediate with PKCS#1 SHA-512. s_client sends no
+        # signature_algorithms_cert, so signature_algorithms also limits the
+        # chain's certificate signatures (RFC 8446 4.2.3). Both clients can
+        # verify mldsa65 and name the root; only rsa_pkcs1_sha512 differs.
+        # (OpenSSL lets an offered RSA-PSS scheme cover PKCS#1 of its digest, so
+        # the digest must be one the base list lacks.)
+        root, rsa_leaf, rsa_key = pq_select_chain(
+            path, "PQS RSA Chain Root", "rsaroot", issuer_key=("rsa:2048",),
+            via="PQS RSA Chain Intermediate", via_signopts=("-sha512",),
+        )  # fmt: skip
+        intermediate = path / "rsaroot-int.pem"
+        signed, _ = openssl("x509", "-noout", "-text", "-in", intermediate)
+        assert b"Signature Algorithm: sha512WithRSAEncryption" in signed, signed
+        pq_tai_publish(
+            valid, snapshot, rsa_leaf.read_bytes() + intermediate.read_bytes(),
+            rsa_key.read_bytes(),
+        )  # fmt: skip
+        time.sleep(1.1)
+        der, text = pq_select_client(
+            sock, NAME, f"{pq_sigalgs}:rsa_pkcs1_sha512", ca_file=root, anchor=root
+        )
+        expected = [pem_der(c.read_bytes()) for c in (rsa_leaf, intermediate)]
+        assert pq_sent_chain(text) == expected, text[-1500:]
+        assert re.search(r"Peer signature type: mldsa65", text), text[-1500:]
+        print("PASS pq-select chain-sigalg offered: PQ chain, verified to root")
+        rejected = "PQ chain not acceptable to the peer"
+        before = log.read_text().count(rejected)
+        der, _ = pq_select_client(sock, NAME, pq_sigalgs, ca_file=root)
+        assert der == classic, "unoffered chain signature got the PQ leaf"
+        assert log.read_text().count(rejected) == before + 1, "chain check not reached"
+        print("PASS pq-select chain-sigalg unoffered: chain rejected, EC/RSA")
+        staged = snapshot.with_name("fixture.tmp")
+        staged.write_bytes(snapshot_data)
+        staged.chmod(0o600)
+        staged.replace(snapshot)
+        time.sleep(1.1)
         if os.environ.get("PQC_TEST_TAI") == "1":
             check_pq_tai(
                 path, sock, off_sock, log, ca, valid, (issuer_pem, leaf_pem, leaf_key),

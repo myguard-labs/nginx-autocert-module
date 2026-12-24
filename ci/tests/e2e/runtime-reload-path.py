@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""New runtime names after a reload that loads a module from another path.
+"""Runtime names across reloads that swap modules or fail.
 
 The requests zone survives a reload, but the module that created it may not.
 The consumer creates the zone here, then autocert is enabled, then the modules
-are loaded from other paths. No CA is contacted: the configured one is a closed
-loopback port.
+are loaded from other paths. A reload that fails after the zone was set up must
+not switch runtime names on or off in the workers that stay. No CA is contacted:
+the configured one is a closed loopback port.
 """
 
 import os
@@ -83,7 +84,7 @@ class Server:
                 [binary, "-p", root, "-c", self.config], stderr=stderr
             )
 
-    def configure(self, autocert, consumer):
+    def configure(self, autocert, consumer, listen=""):
         load = f'load_module "{self.root}/{consumer}/consumer.so";'
         enable = metrics = ""
         if autocert:
@@ -108,6 +109,7 @@ http {{
     {ca}
     server {{
         listen "unix:{self.sock}";
+        {listen}
         server_name ~^.+$;
         location /enqueue {{ runtime_scheduler_test_enqueue; }}
         {metrics}
@@ -138,9 +140,25 @@ http {{
             "reload did not replace the worker",
         )
 
-    def enqueue(self, name):
+    def fail_reload(self, autocert, consumer):
+        """Fail on a busy port, which nginx opens after it set up the zones."""
+        failures = len(self.logged("still could not bind"))
+        workers = self.workers()
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            port = busy.getsockname()[1]
+            self.configure(autocert, consumer, f"listen 127.0.0.1:{port};")
+            self.master.send_signal(signal.SIGHUP)
+            wait_for(
+                lambda: len(self.logged("still could not bind")) > failures,
+                "the reload did not fail on the busy port",
+            )
+        assert self.workers() == workers, "the failed reload replaced the worker"
+
+    def enqueue(self, name, expected="204"):
         reply = finish(connect(self.sock), enqueue_message(name))
-        assert status(reply) == "204", f"enqueue {name}: {status(reply)}"
+        assert status(reply) == expected, f"enqueue {name}: {status(reply)}"
 
     def names(self):
         reply = finish(connect(self.sock), b"GET /metrics HTTP/1.0\r\n\r\n")
@@ -189,21 +207,39 @@ def check(server, autocert, consumer):
     assert server.workers() == workers, "a worker was restarted"
 
 
+def check_failed_reload(server):
+    server.start()
+    server.enqueue("early", "409")
+    server.fail_reload("a", "a")
+    server.enqueue("early", "409")
+
+    server.reload("a", "a")
+    server.enqueue("one")
+    server.fail_reload(None, "a")
+    server.enqueue("two")
+    expected = dict.fromkeys(("one", "two"), "requested")
+    assert server.names() == expected, f"wrong names: {server.names()}"
+
+    server.reload(None, "a")
+    server.enqueue("late", "409")
+
+
 def main(consumer):
     failed = []
-    for label, paths in (
-        ("same paths", ("a", "a")),
-        ("consumer from another path", ("a", "b")),
-        ("both modules from another path", ("b", "b")),
+    for label, run in (
+        ("same paths", lambda server: check(server, "a", "a")),
+        ("consumer from another path", lambda server: check(server, "a", "b")),
+        ("both modules from another path", lambda server: check(server, "b", "b")),
+        ("failed reloads", check_failed_reload),
     ):
         # Keep the UNIX socket below sun_path even with a long inherited TMPDIR.
         with tempfile.TemporaryDirectory(prefix="ac-path-", dir="/tmp") as directory:
             server = Server(Path(directory), consumer)
             try:
-                check(server, *paths)
+                run(server)
                 crash = server.logged(r"worker process \d+ exited on signal \d+")
                 assert not crash, crash
-                print(f"PASS {label}: old and new names kept, no worker crash")
+                print(f"PASS {label}: names as expected, no worker crash")
             except AssertionError as error:
                 time.sleep(0.5)  # Let the master log a crash it is still reaping.
                 crash = server.logged(r"\[(?:alert|emerg)\] .*")

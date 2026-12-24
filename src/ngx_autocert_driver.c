@@ -3254,6 +3254,41 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
 
     /*
+     * Idle-TTL GC: evict registry nodes whose last_seen is older than
+     * autocert_runtime_ttl (0 = off). The registry is a bounded table
+     * (NGX_AUTOCERT_REQUESTS_MAX); without eviction a gateway churning
+     * distinct runtime hosts wedges at the cap (ensure() => REQ_DENIED).
+     * Wanted hosts never age out: the consumer's ensure() and every recorded
+     * ISSUED refresh last_seen; failed orders and re-queues do not.
+     * GC also evicts PENDING nodes once their idle age exceeds the TTL.
+     * The claim path leaves such nodes for GC instead of retrying them.
+     * Run it before the claims below: a retry keeps its old age, and the node
+     * of an order launched here must survive until its outcome is recorded.
+     *
+     * For each evicted host, remove its A6 marker — otherwise the next true
+     * restart's runtime_seed() would resurrect the node the GC just removed.
+     * The rearm clamp in the sched handler bounds the tick interval to the
+     * TTL so eviction lag never exceeds one TTL period.
+     */
+    if (maintenance && acf->runtime_ttl > 0) {
+        ngx_array_t  *evicted;
+        ngx_str_t    *ev;
+        ngx_int_t     n_ev;
+        ngx_uint_t    j;
+
+        evicted = ngx_array_create(pool, 4, sizeof(ngx_str_t));
+        if (evicted != NULL) {
+            n_ev = ngx_autocert_requests_gc(acf->requests_zone,
+                                            acf->runtime_ttl, pool, evicted);
+            ev = evicted->elts;
+
+            for (j = 0; n_ev > 0 && j < (ngx_uint_t) n_ev; j++) {
+                ngx_autocert_runtime_marker_remove(cycle, acf, &ev[j]);
+            }
+        }
+    }
+
+    /*
      * Drain ONE host at a time (max=1) and dispose of it before claiming the
      * next. This avoids claiming the whole REQUESTED backlog and then releasing
      * most of it back. Each drain claims at most one host; a pump can drain
@@ -3288,24 +3323,27 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         h = hosts->elts;                /* exactly one host (max=1) */
 
         {
-        ngx_str_t  *cover;
+        ngx_str_t   *cover;
+        ngx_uint_t   available;
 
         if (ngx_autocert_name_is_config(h, &cover)) {
             /*
              * Operator already manages this name; the config sweep owns its
-             * issuance+renewal. Mark ISSUED when the covering name is not
-             * due; this includes skipped checks such as overlong paths and
-             * transient certificate read errors. If it is due, release to
-             * REQUESTED with a short hold so the config sweep can run before
-             * the next check, without spinning.
+             * issuance+renewal. Mark ISSUED only when the check found a valid
+             * pair, also while its renewal is due. "Not due" would not do: a
+             * read error is not due either. Otherwise release to REQUESTED
+             * with a short hold so the config sweep can run before the next
+             * check, without spinning.
              *
-             * A3.4 MINOR (a): freshness is checked against the COVERING config
+             * A3.4 MINOR (a): the pair is checked for the COVERING config
              * name (`cover`), not the concrete host — a wildcard
              * "*.example.com" stores its cert under "_wildcard_.example.com",
-             * so name_due(host) would stat the wrong path and never see the
-             * cert, spinning the host on the 300s re-check forever.
+             * so a check for the host would stat the wrong path and never see
+             * the cert, spinning the host on the 300s re-check forever.
              */
-            if (!ngx_autocert_name_due(cycle, acf, cover, key_type, NULL)) {
+            (void) ngx_autocert_name_check(cycle, acf, cover, key_type,
+                                           &available, NULL, NULL, NULL, NULL);
+            if (available) {
                 (void) ngx_autocert_requests_set_state(acf->requests_zone, h,
                                                    NGX_AUTOCERT_REQ_ISSUED, 0);
                 ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
@@ -3317,7 +3355,8 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                     ngx_time() + 300 /* s: re-check after config sweep */ );
                 ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                                "autocert: runtime host \"%V\" is a config name "
-                               "not yet issued; deferring to config sweep", h);
+                               "without a usable cert; deferring to config "
+                               "sweep", h);
             }
             continue;
         }
@@ -3332,8 +3371,7 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
             }
             if (reuse_rc == NGX_AGAIN || ngx_autocert_pqc_alpn_busy(acf, h)) {
                 /* Retry before launching another order if reuse could not be
-                 * checked or the paused PQ order still owns the SNI key.
-                 * Release the claim without refreshing its idle age. */
+                 * checked or the paused PQ order still owns the SNI key. */
                 (void) ngx_autocert_requests_defer_reuse(acf->requests_zone,
                                                           h, ngx_time() + 5);
                 continue;
@@ -3417,8 +3455,7 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                                                NGX_AUTOCERT_REQ_FAILED, 0);
     }
 
-    /* Only the regular sweep checks issued certificates or collects idle
-     * rows. */
+    /* Only the regular sweep checks issued certificates. */
     if (!maintenance) {
         ngx_destroy_pool(pool);
         return;
@@ -3463,39 +3500,6 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                         "autocert: runtime cert \"%V\" is due for renewal; "
                         "re-queued", &iv[j]);
                 }
-            }
-        }
-    }
-
-    /*
-     * Idle-TTL GC: evict registry nodes whose last_seen is older than
-     * autocert_runtime_ttl (0 = off). The registry is a bounded table
-     * (NGX_AUTOCERT_REQUESTS_MAX); without eviction a gateway churning
-     * distinct runtime hosts wedges at the cap (ensure() => REQ_DENIED).
-     * Live hosts never age out: the consumer's ensure() and every driver
-     * set_state() (including the renewal re-queue above) refresh last_seen.
-     * GC also evicts PENDING nodes once their idle age exceeds the TTL.
-     * The claim path leaves such nodes for GC instead of retrying them.
-     *
-     * For each evicted host, remove its A6 marker — otherwise the next true
-     * restart's runtime_seed() would resurrect the node the GC just removed.
-     * The rearm clamp in the sched handler bounds the tick interval to the
-     * TTL so eviction lag never exceeds one TTL period.
-     */
-    if (acf->runtime_ttl > 0) {
-        ngx_array_t  *evicted;
-        ngx_str_t    *ev;
-        ngx_int_t     n_ev;
-        ngx_uint_t    j;
-
-        evicted = ngx_array_create(pool, 4, sizeof(ngx_str_t));
-        if (evicted != NULL) {
-            n_ev = ngx_autocert_requests_gc(acf->requests_zone,
-                                            acf->runtime_ttl, pool, evicted);
-            ev = evicted->elts;
-
-            for (j = 0; n_ev > 0 && j < (ngx_uint_t) n_ev; j++) {
-                ngx_autocert_runtime_marker_remove(cycle, acf, &ev[j]);
             }
         }
     }

@@ -281,10 +281,12 @@ cache_calloc(size_t size, ngx_log_t *log)
  * internal error), ERR_R_MALLOC_FAILURE queued; name_fault_rc 1 is the
  * match OpenSSL 3.5 can report from the subject CN after the SAN decode
  * failed. name_fault_final queues an ASN1 decoding reason instead, a cause no
- * retry can fix. fail_pnalloc_size fails the next ngx_pnalloc of exactly
+ * retry can fix. fail_match_at fails the nth key match the same way: no match,
+ * ERR_R_MALLOC_FAILURE queued. fail_pnalloc_size fails the next ngx_pnalloc of exactly
  * that many bytes: a snapshot's read buffer, sized by its st_size. */
 static unsigned fail_bio_at, fail_sk_at, fail_x509_at, fail_key_at;
 static unsigned fail_pubkey_at, fail_pool_at, fail_encode_at, fail_name_at;
+static unsigned fail_match_at;
 static int name_fault_rc, name_fault_final;
 static size_t fail_pnalloc_size;
 static unsigned pq_faults;
@@ -393,6 +395,16 @@ static int
 cache_i2d_pubkey(const EVP_PKEY *a, unsigned char **out)
 {
     return fault_due(&fail_encode_at) ? -1 : i2d_PUBKEY(a, out);
+}
+
+static int
+cache_x509_check_private_key(const X509 *x, const EVP_PKEY *key)
+{
+    if (fault_due(&fail_match_at)) {
+        ERR_raise(ERR_LIB_CRYPTO, ERR_R_MALLOC_FAILURE);
+        return 0;
+    }
+    return X509_check_private_key(x, key);
 }
 
 static int
@@ -553,6 +565,7 @@ cache_peer_ca_list(const SSL *ssl)
 #define PEM_read_bio_PrivateKey cache_pem_read_bio_key
 #define i2d_X509_PUBKEY cache_i2d_x509_pubkey
 #define i2d_PUBKEY cache_i2d_pubkey
+#define X509_check_private_key cache_x509_check_private_key
 #define X509_check_host cache_x509_check_host
 #define X509_check_ip_asc cache_x509_check_ip_asc
 #define X509_cmp_time cache_x509_cmp_time
@@ -935,6 +948,8 @@ check_not_regular(ngx_autocert_cert_t *cert)
 /* write_pq_file() knobs, reset after each file: a notBefore (0: a minute
  * ago), a chain whose PEM start line is broken, pq_intermediate: 1 adds
  * one real intermediate after the leaf, 2 also a malformed one after it,
+ * 3 one whose BEGIN line is damaged, 4 the same with a real one after it,
+ * 5 a real one with blank lines around it, the last without a newline,
  * and pq_other_key: the key block holds another ML-DSA-65 key. */
 static time_t pq_not_before;
 static int pq_bad_chain;
@@ -975,7 +990,7 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     X509_EXTENSION *ext;
     BIO *chain = BIO_new(BIO_s_mem()), *pem = BIO_new(BIO_s_mem());
     char *chain_data, *key_data, path[512], stage[520], names[300];
-    long chain_len, key_len;
+    long chain_len, key_len, inter_at;
     unsigned i;
     FILE *file;
 
@@ -1007,7 +1022,21 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
             pq_set_issuer(inter, pq_inter_issuer);
         }
         CHECK(X509_sign(inter, key, NULL) > 0);
+        if (pq_intermediate == 5) {
+            CHECK(BIO_puts(chain, "\n") > 0);
+        }
+        inter_at = BIO_get_mem_data(chain, &chain_data);
         CHECK(PEM_write_bio_X509(chain, inter) == 1);
+        if (pq_intermediate == 3 || pq_intermediate == 4) {
+            CHECK(BIO_get_mem_data(chain, &chain_data) > inter_at);
+            chain_data[inter_at] = 'X';         /* "X----BEGIN" */
+        }
+        if (pq_intermediate == 4) {
+            CHECK(PEM_write_bio_X509(chain, inter) == 1);
+        }
+        if (pq_intermediate == 5) {
+            CHECK(BIO_puts(chain, "\n \t\r\n\n ") > 0);
+        }
         X509_free(inter);
     }
     if (pq_intermediate == 2) {     /* PEM framing, not a certificate */
@@ -1767,6 +1796,7 @@ typedef char pq_files_match_variants[
 #define PQM "pqm.example.com"   /* variant and identifier rejects */
 #define PQL "pql.example.com"   /* per-read charge, alternation, T7 */
 #define PQO "pqo.example.com"   /* per-worker byte cap */
+#define PQS "pqs.example.com"   /* idle name of the expiry sweep */
 #define PQE "pqe.example.com"   /* LRU eviction with external references */
 
 static unsigned io_mark_opens[PQ_PATHS], io_mark_reads[PQ_PATHS];
@@ -2161,6 +2191,7 @@ check_pq_variant_retry(void)
         { "leaf public-key decode", &fail_pubkey_at, 1, 0, 0, 0 },
         { "keyless leaf SPKI encoding", &fail_encode_at, 1, 0, 1, 0 },
         { "keyless leaf key encoding", &fail_encode_at, 2, 0, 1, 0 },
+        { "leaf key match", &fail_match_at, 1, 0, 0, 0 },
         { "leaf name check", &fail_name_at, 1, 0, 0, 0 },
         { "leaf name check internal error", &fail_name_at, 1, 0, 0, -1 },
         { "leaf name check subject fallback", &fail_name_at, 1, 0, 0, 1 },
@@ -2313,6 +2344,33 @@ check_pq_variant_retry(void)
     c = pq_step("retry: malformed trailing intermediate, not re-read", PQM);
     CHECK(io_opens() == 111 && io_reads() == 0);
     CHECK(c->pq[1].slot.cert == held);
+
+    /* OpenSSL skips a block whose BEGIN line is damaged: the chain must not
+     * be served without it, whether or not another certificate follows. */
+    for (i = 3; i <= 4; i++) {
+        pq_intermediate = (int) i;
+        write_pq_variant(PQM, 1);
+        pq_stamp(1);
+        snprintf(step, sizeof(step), "retry: damaged BEGIN, %s",
+                 i == 3 ? "last certificate" : "middle certificate");
+        c = pq_step(step, PQM);
+        CHECK(io_reads() == 10);
+        CHECK(c->pq[1].slot.cert == held);
+        check_pq_final(c, 1);
+        c = pq_step("retry: damaged BEGIN, not re-read", PQM);
+        CHECK(io_opens() == 111 && io_reads() == 0);
+        CHECK(c->pq[1].slot.cert == held);
+    }
+    pq_intermediate = 5;
+    write_pq_variant(PQM, 1);
+    pq_stamp(1);
+    c = pq_step("retry: blank lines around an intermediate", PQM);
+    CHECK(io_reads() == 10);
+    check_pq_holds(c, 1, PQM);
+    CHECK(c->pq[1].slot.cert != held);
+    CHECK(sk_X509_num(c->pq[1].slot.chain) == 1);
+    check_pq_final(c, 1);
+    check_tally();
 
     held = c->pq[2].slot.cert;
     CHECK(held != NULL);
@@ -2954,7 +3012,7 @@ check_pq_variant_backoff(void)
 }
 
 /*
- * The paid unit goes to the first variant the last scan denied, so a variant
+ * The paid unit goes to the variant denied longest ago, so a variant
  * that changes before every refresh cannot keep a stable owed one from being
  * read: off the threshold (limit 3, one slot) with alternate-1 re-changed
  * before every paid window, and at the threshold (limit 2, one slot) with
@@ -2973,18 +3031,18 @@ check_pq_variant_rotation(void)
     }
     pq_second("rotation limit 3: standalone read, alternates owed", 1, 100,
               2, 1);
-    CHECK(io_opens() == 111 && c->pq_next == 1);
+    CHECK(io_opens() == 111 && c->pq_order[0] == 1);
     write_pq_variant(PQL, 1);
     pq_second("rotation limit 3: alternate-1 owed first", 1, 10, 2, 1);
-    CHECK(io_opens() == 111 && c->pq_next == 2);
+    CHECK(io_opens() == 111 && c->pq_order[0] == 2);
     check_pq_holds(c, 1, PQL);
     write_pq_variant(PQL, 1);
     pq_second("rotation limit 3: alternate-2 despite alternate-1 change", 1, 1,
               2, 1);
-    CHECK(io_opens() == 111 && c->pq_next == 1);
+    CHECK(io_opens() == 111 && c->pq_order[0] == 1);
     check_pq_holds(c, 2, PQL);
     pq_second("rotation limit 3: alternate-1, settled", 1, 10, 2, 0);
-    CHECK(c->pq_next == 0);
+    CHECK(c->pq_order[0] == 0);
     check_pq_holds(c, 1, PQL);
 
     ctx.load_limit = 2;                 /* one slot: reserve 1, general 1 */
@@ -2992,30 +3050,50 @@ check_pq_variant_rotation(void)
         write_pq_variant(PQL, v);
     }
     pq_second("T8 limit 2: classical, all owed", 1, 0, 1, 1);
-    CHECK(c->pq_next == 0);
+    CHECK(c->pq_order[0] == 0);
     write_pq_variant(PQL, 0);
     pq_second("T8 limit 2: PQ only, standalone", 0, 100, 1, 1);
-    CHECK(c->pq_next == 1);
+    CHECK(c->pq_order[0] == 1);
     check_pq_holds(c, 0, PQL);
     pq_second("T8 limit 2: classical", 1, 0, 1, 1);
     write_pq_variant(PQL, 0);
     pq_second("T8 limit 2: PQ only, alternate-1 despite standalone change",
               0, 10, 1, 1);
-    CHECK(c->pq_next == 2);
+    CHECK(c->pq_order[0] == 2);
     check_pq_holds(c, 1, PQL);
     pq_second("T8 limit 2: classical again", 1, 0, 1, 1);
     write_pq_variant(PQL, 0);
     pq_second("T8 limit 2: PQ only, alternate-2 despite standalone change",
               0, 1, 1, 1);
-    CHECK(c->pq_next == 0);
+    CHECK(c->pq_order[0] == 0);
     check_pq_holds(c, 2, PQL);
     pq_second("T8 limit 2: classical, standalone owed", 1, 0, 1, 1);
     pq_second("T8 limit 2: PQ only, settled", 0, 100, 1, 0);
     check_pq_holds(c, 0, PQL);
+
+    /* Staggered denials: standalone is denied one second before alternate-2
+     * and is read first, though alternate-2 follows alternate-1 in index
+     * order. */
+    write_pq_variant(PQL, 0);
+    write_pq_variant(PQL, 1);
+    pq_second("age limit 2: classical, two owed", 1, 0, 1, 1);
+    pq_second("age limit 2: PQ only, standalone", 0, 100, 1, 1);
+    write_pq_variant(PQL, 0);
+    pq_second("age limit 2: classical, standalone denied again", 1, 0, 1, 1);
+    write_pq_variant(PQL, 2);
+    pq_second("age limit 2: PQ only, alternate-1, alternate-2 denied",
+              0, 10, 1, 1);
+    pq_second("age limit 2: classical, both still owed", 1, 0, 1, 1);
+    pq_second("age limit 2: PQ only, the older denial", 0, 100, 1, 1);
+    CHECK(io_opens() == 111);
+    check_pq_holds(c, 0, PQL);
+    pq_second("age limit 2: classical, alternate-2 owed", 1, 0, 1, 1);
+    pq_second("age limit 2: PQ only, settled", 0, 1, 1, 0);
+    check_pq_holds(c, 2, PQL);
     check_tally();
     ctx.load_limit = 0;
     track_chain = 0;
-    puts("PASS PQ variants: the paid read goes to the first denied variant, "
+    puts("PASS PQ variants: the paid read goes to the longest denied variant, "
          "so a re-changed variant cannot starve another");
 }
 
@@ -3079,6 +3157,109 @@ check_pq_variant_cap(void)
     ctx.load_limit = 0;
     puts("PASS PQ variants: per-worker byte cap refuses, keeps last good, "
          "charges nothing and adopts after room and backoff");
+}
+
+#define SWEEP_NAMES (NGX_AUTOCERT_PQ_SWEEP_MAX + 4)
+
+static unsigned
+sweep_held(void)
+{
+    char host[80];
+    unsigned i, held = 0;
+
+    for (i = 0; i < SWEEP_NAMES; i++) {
+        snprintf(host, sizeof(host), "sweep%u.example.com", i);
+        held += lookup(host)->pq[0].slot.cert != NULL;
+    }
+    return held;
+}
+
+/*
+ * T9: expired generations of idle names are released by another name's
+ * refresh, in time for its own load at the byte cap and also under a
+ * policy-off server. Valid ones stay, no PQ file of the idle name is touched,
+ * and one second visits at most NGX_AUTOCERT_PQ_SWEEP_MAX entries.
+ */
+static void
+check_pq_variant_sweep(void)
+{
+    ngx_autocert_cert_t *c, *idle;
+    X509 *held;
+    char host[80];
+    time_t bound, checked;
+    unsigned i, left;
+
+    issue(PQS);
+    write_leaf(PQS);
+    write_pq_file(PQS, "standalone", "standalone", PQS,
+                  PQS ",DNS:grown." PQS, ngx_time() + 3);
+    write_pq_variant(PQS, 1);
+    idle = pq_step("sweep: idle name, cold", PQS);
+    check_pq_holds(idle, 0, PQS);
+    check_pq_holds(idle, 1, PQS);
+    held = idle->pq[1].slot.cert;
+    checked = idle->checked;
+    pq_offset = NGX_AUTOCERT_PQ_CACHE_BYTES_MAX - ngx_autocert_cache_pq_bytes;
+    ngx_autocert_cache_pq_bytes += pq_offset;
+    write_pq_variant(PQO, 2);
+    c = pq_step("sweep: not expired, cap full", PQO);
+    CHECK(io_opens() == 111 && io_reads() == 0);
+    CHECK(idle->pq[0].slot.cert != NULL && c->pq[2].slot.cert == NULL);
+    CHECK(c->pq[2].backoff == 1);
+    ngx_cached_time->sec += 2;
+    c = pq_step("sweep: expired, room for another name", PQO);
+    CHECK(io_opens() == 111 && io_reads() == 1);
+    CHECK(idle->pq[0].slot.cert == NULL && idle->pq[1].slot.cert == held);
+    CHECK(idle->checked == checked);
+    check_pq_holds(c, 2, PQO);
+    check_tally();
+    ngx_autocert_cache_pq_bytes -= pq_offset;
+    pq_offset = 0;
+
+    write_pq_file(PQS, "standalone", "standalone", PQS, PQS, ngx_time() + 2);
+    idle = pq_step("sweep: idle name again", PQS);
+    check_pq_holds(idle, 0, PQS);
+    held = idle->pq[1].slot.cert;
+    ngx_cached_time->sec += 2;
+    vhost.pq_load = 0;
+    pq_step("sweep: policy off", PQO);
+    CHECK(io_opens() == 0);
+    CHECK(idle->pq[0].slot.cert == NULL && idle->pq[1].slot.cert == held);
+    check_tally();
+    vhost.pq_load = 1;
+
+    bound = ngx_time() + SWEEP_NAMES + 2;
+    for (i = 0; i < SWEEP_NAMES; i++) {
+        snprintf(host, sizeof(host), "sweep%u.example.com", i);
+        issue(host);
+        write_leaf(host);
+        write_pq_file(host, "standalone", "standalone", host, host, bound);
+        pq_step("sweep: many idle names", host);
+    }
+    CHECK(sweep_held() == SWEEP_NAMES);
+    ngx_cached_time->sec = bound;
+    vhost.pq_load = 0;
+    pq_step("sweep: first pass", PQO);
+    left = sweep_held();
+    CHECK(left < SWEEP_NAMES);
+    CHECK(left >= SWEEP_NAMES - NGX_AUTOCERT_PQ_SWEEP_MAX);
+    check_step = "sweep: once a second";
+    SSL_free(serve(PQV, 1));
+    CHECK(lookup(PQV)->checked == ngx_time());      /* admitted as well */
+    CHECK(sweep_held() == left);
+    pq_step("sweep: second pass", PQO);
+    CHECK(sweep_held() == 0);
+    CHECK(idle->pq[1].slot.cert == held);
+    check_tally();
+    vhost.pq_load = 1;
+
+    for (i = 0; i < SWEEP_NAMES; i++) {
+        snprintf(host, sizeof(host), "sweep%u.example.com", i);
+        remove_leaf(host);
+        remove_pq_segment(host);
+    }
+    puts("PASS PQ variants: expired generations of idle names are released "
+         "by other names' refreshes, valid ones stay, bounded per second");
 }
 
 /* D5: a worker reload releases every variant; the next refresh cold-loads. */
@@ -3147,6 +3328,7 @@ check_pq_variant_evict(void)
     }
     CHECK(lookup(PQE) == NULL && lookup(PQV) == NULL);
     CHECK(ngx_autocert_cache_pq_bytes == 0);       /* fills hold no PQ */
+    CHECK(ngx_queue_empty(&ngx_autocert_cache_pq_queue));
     check_tally();
     for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
         CHECK(X509_check_private_key(x[v], k[v]) == 1);
@@ -3179,8 +3361,9 @@ check_pq_variants(void)
     check_pq_variant_backoff();
     check_pq_variant_rotation();
     check_pq_variant_cap();
+    check_pq_variant_sweep();
     check_pq_variant_reload();
-    gc_n(4);                            /* PQV, PQM, PQL, PQO */
+    gc_n(5 + SWEEP_NAMES);              /* PQV, PQM, PQL, PQO, PQS, sweep */
     check_pq_variant_evict();
     vhost.pq_load = 0;
     check_step = NULL;
@@ -3188,11 +3371,13 @@ check_pq_variants(void)
     remove_pq_segment(PQM);
     remove_pq_segment(PQL);
     remove_pq_segment(PQO);
+    remove_pq_segment(PQS);
     remove_pq_segment(PQE);
     remove_leaf(PQV);
     remove_leaf(PQM);
     remove_leaf(PQL);
     remove_leaf(PQO);
+    remove_leaf(PQS);
     remove_leaf(PQE);
 }
 

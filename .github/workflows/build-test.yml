@@ -1,4 +1,4 @@
-# sync-sha: 9cfb739f0fed43e1b7dc80fffdff4ef8943fb5c209e8562daca0aadaaa82aece
+# sync-sha: f311c9a0a5a74d43d4e36e474269e52cb65acbbadab17a2d3b4b70092714dd67
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -533,6 +533,36 @@ jobs:
             "$HOME/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz"
           run_slowloris angie "$ANGIE_VERSION" \
             "$HOME/.cache/src-tarballs/angie-${ANGIE_VERSION}.tar.gz"
+
+      # The shared build has no http_v3, so the QUIC cases get their own build.
+      - name: QUIC cases (http_v3 build)
+        env:
+          FORK_PR: ${{ github.event.pull_request.head.repo.fork }}
+          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
+        run: |
+          set -euo pipefail
+          rm -rf quic && mkdir quic
+          tar -xzf "$HOME/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz" \
+            -C quic --strip-components=1
+          cd quic
+          AUTOCERT_TEST=1 ./configure --with-compat --with-threads \
+            --with-http_ssl_module --with-http_v2_module --with-http_v3_module \
+            --with-cc="ccache cc" --with-cc-opt="-Wall -Wextra -Werror" \
+            --add-dynamic-module="$GITHUB_WORKSPACE" > configure.log 2>&1 \
+            || { tail -40 configure.log; exit 1; }
+          make -j"$(nproc)" > make.log 2>&1 || { tail -40 make.log; exit 1; }
+          BIN="$PWD/objs/nginx"
+          # zero-config binds 80 and 443; its skip must not pass unnoticed.
+          sudo env SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/zero-config.sh" 2>&1 | tee zero.log
+          if grep -q '^SKIP 443 quic' zero.log; then
+            echo "::error::zero-config.sh skipped the quic cases"; exit 1
+          fi
+          rc=0
+          SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/quic-seed.sh" || rc=$?
+          # A fork runs on a hosted image whose openssl may lack QUIC.
+          [ "$rc" -eq 0 ] || { [ "$rc" -eq 77 ] && [ "$FORK_PR" = true ]; }
 
   unit-tests:
     name: Unit tests

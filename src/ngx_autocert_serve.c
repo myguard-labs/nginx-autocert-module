@@ -157,8 +157,13 @@ typedef struct {
 typedef struct {
     ngx_str_node_t      sn;          /* {node (key=crc32), str=host}; first! */
     ngx_queue_t         queue;       /* runtime LRU; configured names pinned */
+    ngx_queue_t         pq_queue;    /* sweep queue link while pq_queued */
     ngx_autocert_slot_t slots[NGX_AUTOCERT_NSLOTS];   /* EC, RSA */
     ngx_autocert_pq_variant_t  pq[NGX_AUTOCERT_PQ_NVARIANTS];  /* PQC-10c */
+    u_char              pq_order[NGX_AUTOCERT_PQ_NVARIANTS];
+                                 /* order of the next PQ scan: denied
+                                  * variants first, the longest denied in
+                                  * front (ngx_autocert_cache_pq_refresh) */
     time_t              checked; /* last time we stat()'d, coarse (all slots) */
     time_t              denied;  /* the second that set `deferred` */
     unsigned            runtime:1;
@@ -169,10 +174,8 @@ typedef struct {
                                     * or changed snapshot variant; a later
                                     * admission pays a read
                                     * (ngx_autocert_cache_admit) */
-    unsigned            pq_next:2; /* the variant the next PQ scan starts
-                                    * at: the first one the last scan's
-                                    * budget denied, else 0
-                                    * (ngx_autocert_cache_pq_refresh) */
+    unsigned            pq_queued:1; /* linked for the expiry sweep
+                                      * (ngx_autocert_cache_pq_sweep) */
     unsigned            pq_only:1; /* the last refresh was a PQ-only second,
                                     * so the next one is classical
                                     * (ngx_autocert_cache_admit) */
@@ -271,9 +274,11 @@ static ngx_uint_t           ngx_autocert_cache_runtime_count;
  * Snapshot bytes held by PQ variants in this worker, never more than
  * NGX_AUTOCERT_PQ_CACHE_BYTES_MAX: a snapshot that would push the tally past
  * the cap is refused and retried, never made room for by evicting another
- * name's generations (ngx_autocert_cache_pq_load()).
+ * name's valid generations (ngx_autocert_cache_pq_load()). The queue holds
+ * every entry with a PQ generation; the sweep releases expired ones.
  */
 static off_t                ngx_autocert_cache_pq_bytes;
+static ngx_queue_t          ngx_autocert_cache_pq_queue;
 
 /*
  * Per-worker budget for synchronous certificate loads on the handshake path.
@@ -398,6 +403,7 @@ static void ngx_autocert_cache_pq_drop(ngx_autocert_pq_variant_t *pv);
 static void ngx_autocert_cache_pq_release(ngx_autocert_cert_t *c);
 static void ngx_autocert_cache_pq_purge(ngx_autocert_cert_t *c,
     ngx_str_t *store, time_t now, ngx_log_t *log);
+static void ngx_autocert_cache_pq_sweep(time_t now);
 static void ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c,
     ngx_str_t *store, ngx_autocert_serve_ctx_t *sctx, time_t now,
     ngx_uint_t paid, ngx_log_t *log);
@@ -1218,6 +1224,11 @@ ngx_autocert_cache_pq_release(ngx_autocert_cert_t *c)
     for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
         ngx_autocert_cache_pq_drop(&c->pq[v]);
     }
+
+    if (c->pq_queued) {
+        ngx_queue_remove(&c->pq_queue);
+        c->pq_queued = 0;
+    }
 }
 
 
@@ -1267,6 +1278,7 @@ ngx_autocert_cache_get(ngx_str_t *store, uint32_t hash, ngx_uint_t runtime)
         c->pq[v].slot.uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
         c->pq[v].seen_mtime = -1;
         c->pq[v].seen_uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
+        c->pq_order[v] = (u_char) v;
     }
 
     if (runtime) {
@@ -1664,6 +1676,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                         &ngx_autocert_cache_sentinel,
                         ngx_str_rbtree_insert_value);
         ngx_queue_init(&ngx_autocert_cache_lru);
+        ngx_queue_init(&ngx_autocert_cache_pq_queue);
         ngx_autocert_cache_runtime_count = 0;
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
                        "autocert: initialized worker cert cache");
@@ -1923,6 +1936,9 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                                                       &identity, sctx,
                                                       c->log);
             }
+
+            /* Before the refresh below, which may need the bytes. */
+            ngx_autocert_cache_pq_sweep(now);
 
             /* The private PQ variants: the admission paid for a cold load
              * or an owed warm read. Warm refreshes charge only actual reads. */
@@ -2773,15 +2789,14 @@ typedef char ngx_autocert_pq_cache_holds_one_name[
     (NGX_AUTOCERT_PQ_CACHE_BYTES_MAX
      >= NGX_AUTOCERT_PQ_NVARIANTS * NGX_AUTOCERT_PQ_SNAPSHOT_MAX) ? 1 : -1];
 
+/* Entries one expiry sweep visits. */
+#define NGX_AUTOCERT_PQ_SWEEP_MAX  16
+
 /* Each variant's file name, which its header's variant= value must equal. */
 static const ngx_str_t  ngx_autocert_pq_variants[] = {
     ngx_string("standalone"), ngx_string("alternate-1"),
     ngx_string("alternate-2")
 };
-
-/* pq_next is a 2-bit variant index. */
-typedef char ngx_autocert_pq_next_fits[
-    (NGX_AUTOCERT_PQ_NVARIANTS <= 4) ? 1 : -1];
 
 typedef char ngx_autocert_pq_variants_match_alt_max[
     (sizeof(ngx_autocert_pq_variants) / sizeof(ngx_str_t)
@@ -3060,7 +3075,8 @@ ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key, ngx_uint_t *final)
  * so the unchanged file is read again once the backoff lets it.
  * A leaf without a decoded public key is classified by its stored key bytes
  * (ngx_autocert_pq_keyless_leaf). A decoded key that differs from the private
- * key is a final mismatch.
+ * key is a final mismatch, unless the error queue shows that the comparison
+ * itself ran out of memory: that clears *final.
  * The name check decodes the leaf's SANs again, so an allocation failure
  * there reports no match: the OpenSSL error queue is cleared first and a
  * transient entry after a failed check clears *final. A real mismatch queues
@@ -3081,7 +3097,13 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
         return ngx_autocert_pq_keyless_leaf(leaf, key, final);
     }
 
+    ERR_clear_error();
     if (X509_check_private_key(leaf, key) != 1) {
+        if (ngx_http_autocert_openssl_error_transient(0)) {
+            *final = 0;
+            return "leaf key check failed";
+        }
+
         return "private key does not match the leaf";
     }
 
@@ -3126,6 +3148,59 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
 
 
 /*
+ * OpenSSL skips every line outside a PEM block, so a certificate whose BEGIN
+ * line is damaged would just be missing from the parsed chain. RFC 8555
+ * section 9.1 allows no text there: accept only blank lines and the BEGIN
+ * lines of the blocks a CA sends. The PEM reads check what is inside a block.
+ */
+static ngx_int_t
+ngx_autocert_pq_chain_text(u_char *p, size_t len)
+{
+    u_char            *last, *eol, *end;
+    size_t             n;
+    ngx_uint_t         inside;
+    static const char  cert[] = "-----BEGIN CERTIFICATE-----";
+    static const char  prop[] = "-----BEGIN CERTIFICATE PROPERTIES-----";
+
+    last = p + len;
+
+    for (inside = 0; p < last; p = eol + 1) {
+        eol = ngx_strlchr(p, last, '\n');
+        if (eol == NULL) {
+            eol = last;
+        }
+
+        if (inside) {
+            inside = eol - p < 9 || ngx_memcmp(p, "-----END ", 9) != 0;
+            continue;
+        }
+
+        end = eol;
+        while (end > p
+               && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
+        {
+            end--;
+        }
+
+        n = end - p;
+        if (n == 0) {
+            continue;
+        }
+
+        if ((n != sizeof(cert) - 1 || ngx_memcmp(p, cert, n) != 0)
+            && (n != sizeof(prop) - 1 || ngx_memcmp(p, prop, n) != 0))
+        {
+            return NGX_DECLINED;
+        }
+
+        inside = 1;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
  * Parse the two payloads split by the recorded counts into `out`. An
  * allocation failure clears *final, like a leaf before its notBefore: the
  * same bytes may parse once memory recovers. Malformed content stays final.
@@ -3159,6 +3234,13 @@ ngx_autocert_pq_payload(u_char *data, ngx_autocert_pq_header_t *h,
         if (rc == NGX_ERROR) {
             goto oom;
         }
+        reason = "malformed certificate chain";
+        goto done;
+    }
+
+    if (ngx_autocert_pq_chain_text(data + h->header_len, h->chain_bytes)
+        != NGX_OK)
+    {
         reason = "malformed certificate chain";
         goto done;
     }
@@ -4155,8 +4237,8 @@ ngx_autocert_cache_serving(ngx_autocert_cert_t *c,
  * a policy that is not off while the cold load is unpaid or a read of a new
  * or changed snapshot variant was denied (pq_owed). Owed work costs one extra
  * unit, from the general pool only, so it never spends the retry reserve; it
- * pays the first read of the window, taken first by the variant the last
- * scan denied first (ngx_autocert_cache_pq_refresh()), and every further
+ * pays the first read of the window, taken first by the variant whose read
+ * was denied longest ago (ngx_autocert_cache_pq_refresh()), and every further
  * read charges its own unit (ngx_autocert_cache_pq_load()):
  *
  *   - Off the threshold below, the extra unit rides the classical batch as one
@@ -4265,19 +4347,65 @@ ngx_autocert_cache_pq_purge(ngx_autocert_cert_t *c, ngx_str_t *store,
 
 
 /*
+ * An entry is otherwise purged only when its own name refreshes, so expired
+ * generations of idle names would keep their bytes under the cap. At most
+ * once a second, visit the next NGX_AUTOCERT_PQ_SWEEP_MAX entries that hold
+ * PQ generations, in turn, and purge them in memory. It runs in an admitted
+ * refresh: without handshakes nothing needs the room.
+ */
+static void
+ngx_autocert_cache_pq_sweep(time_t now)
+{
+    ngx_uint_t            n, v;
+    ngx_queue_t          *q, *last;
+    ngx_autocert_cert_t  *c;
+    static time_t         swept;
+
+    if (now == swept || ngx_queue_empty(&ngx_autocert_cache_pq_queue)) {
+        return;
+    }
+
+    swept = now;
+    last = ngx_queue_last(&ngx_autocert_cache_pq_queue);
+
+    for (n = 0; n < NGX_AUTOCERT_PQ_SWEEP_MAX; n++) {
+        q = ngx_queue_head(&ngx_autocert_cache_pq_queue);
+        c = ngx_queue_data(q, ngx_autocert_cert_t, pq_queue);
+
+        ngx_autocert_cache_pq_purge(c, &c->sn.str, now, ngx_cycle->log);
+
+        ngx_queue_remove(q);
+        c->pq_queued = 0;
+
+        for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+            if (c->pq[v].slot.cert != NULL) {
+                ngx_queue_insert_tail(&ngx_autocert_cache_pq_queue, q);
+                c->pq_queued = 1;
+                break;
+            }
+        }
+
+        if (q == last) {
+            break;
+        }
+    }
+}
+
+
+/*
  * PQC-10b/10c: refresh the private PQ variants inside an admitted refresh
  * window, so at most once per second per name. `paid` is set when
  * ngx_autocert_cache_admit() charged the cold load or an owed read; it covers
  * the first variant that actually needs a read, and every other read charges
  * one unit of its own. A read the budget denies is owed to a later window.
- * The scan starts at pq_next and wraps, and pq_next becomes the first variant
- * (in scan order) the budget denied. A scan reads nothing after its first
- * denial, so the cursor moves past every read and never past a denied
- * variant: a denied read waits for at most NGX_AUTOCERT_PQ_NVARIANTS - 1
- * reads of other variants, and a variant that changes before every refresh
- * cannot keep the paid unit from another owed one. The order is scan order,
- * not the age of a denial. An unchanged or absent variant ahead of it still
- * costs only an open (and fstat).
+ * The scan follows pq_order. Afterwards the variants the budget denied move
+ * to its front, in the order they were scanned, and the others follow in
+ * index order. Earlier denials were already in front, so the paid unit goes
+ * to the variant denied longest ago; a read or a backoff ends its denial. A
+ * denied read therefore waits for at most NGX_AUTOCERT_PQ_NVARIANTS - 1 reads
+ * of other variants, and a variant that changes before every refresh cannot
+ * keep the paid unit from another owed one. An unchanged or absent variant
+ * ahead of it still costs only an open (and fstat).
  * Generations past not_after are purged without I/O. A final reject is not
  * re-read until that file changes. A transient failure (including an
  * allocation failure or a leaf before its notBefore) keeps that variant's
@@ -4292,18 +4420,16 @@ ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
     ngx_log_t *log)
 {
     ngx_int_t                   rc;
-    ngx_uint_t                  i, v, start, owed = 0;
+    ngx_uint_t                  i, v, denied = 0, owed = 0;
     const char                 *reason;
+    u_char                      order[NGX_AUTOCERT_PQ_NVARIANTS];
     ngx_autocert_pq_variant_t  *pv;
 
     c->pq_checked = 1;
     ngx_autocert_cache_pq_purge(c, store, now, log);
 
-    start = c->pq_next;
-    c->pq_next = 0;
-
     for (i = 0; i < NGX_AUTOCERT_PQ_NVARIANTS; i++) {
-        v = (start + i) % NGX_AUTOCERT_PQ_NVARIANTS;
+        v = c->pq_order[i];
         pv = &c->pq[v];
 
         if (now < pv->retry) {
@@ -4315,10 +4441,8 @@ ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
                                         &reason, log);
 
         if (rc == NGX_BUSY) {
-            if (!owed) {
-                c->pq_next = v;
-            }
-            owed = 1;
+            order[owed++] = (u_char) v;
+            denied |= (ngx_uint_t) 1 << v;
 
         } else if (rc == NGX_AGAIN) {
             pv->retry = now + ((time_t) 1 << pv->backoff);
@@ -4337,11 +4461,23 @@ ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
                           &ngx_autocert_pq_variants[v], store, reason);
             ERR_clear_error();
         }
+
+        if (pv->slot.cert != NULL && !c->pq_queued) {
+            ngx_queue_insert_tail(&ngx_autocert_cache_pq_queue, &c->pq_queue);
+            c->pq_queued = 1;
+        }
     }
 
     /* A BUSY variant keeps retry <= now, so the next admitted refresh tries
      * it again: owed always names a read some later window can perform. */
-    c->pq_owed = owed;
+    c->pq_owed = owed != 0;
+
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        if (!(denied & ((ngx_uint_t) 1 << v))) {
+            order[owed++] = (u_char) v;
+        }
+    }
+    ngx_memcpy(c->pq_order, order, sizeof(order));
 }
 
 

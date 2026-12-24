@@ -39,7 +39,9 @@ copy**:
   check instead of silently running the wrong layout's code.
 
 Bump-tracking: if autocert changes `NGX_AUTOCERT_API_VERSION`, re-vendor both
-files. A stale consumer sees the zone's stamped version compare unequal and
+files. Re-vendor them as well when a release note says that these two files
+changed: a consumer with an older copy still turns runtime names off for the old
+workers when a reload that removes autocert fails. A stale consumer sees the zone's stamped version compare unequal and
 labels the integration "off" — it never mis-parses a foreign layout. The new
 owner also rejects a graceful reload over a foreign layout. Perform a true
 stop/start for an ABI-changing upgrade so nginx allocates a fresh arena; retiring
@@ -64,9 +66,9 @@ my_module_postconfig(ngx_conf_t *cf)
      * OWNER callback; overwriting it would mark the API inactive and disable
      * runtime certs even though autocert is present.
      *
-     * Do NOT test zone->data — nginx leaves it NULL at config time. The requests
-     * header lives inside the slab arena at shpool->data; the init callback's
-     * data argument is unused. zone->data is not an ownership marker. */
+     * Do NOT test or set zone->data. nginx leaves it NULL at config time, and
+     * the init callbacks use it to record whether autocert is active in this
+     * cycle. The requests header lives inside the slab arena at shpool->data. */
     if (zone->init == NULL) {
         zone->init = ngx_autocert_requests_init_zone_consumer;
     }
@@ -86,10 +88,11 @@ NOT guaranteed by config file order alone, so both sides must be order-safe:
 |---|---|
 | autocert first | autocert installs the owner init; your `zone->init == NULL` test fails, you leave it alone; zone stamps `NGX_AUTOCERT_API_VERSION`. |
 | consumer first | you install the consumer init; autocert then **overrides** it with the owner init (it deliberately claims the zone) and stamps `NGX_AUTOCERT_API_VERSION`. |
-| autocert absent (or disabled) | only your consumer init runs, stamps `NGX_AUTOCERT_API_INACTIVE_VERSION`; every helper fails safe and the runtime-cert feature is inert, while the current layout identity is retained. |
+| autocert absent (or disabled) | only your consumer init runs. It marks the zone inactive for this configuration cycle, so every helper fails safe and the runtime-cert feature is inert. A new zone is stamped `NGX_AUTOCERT_API_INACTIVE_VERSION`; an existing stamp of the same layout is kept. |
 
-On a reload, active version `N` and inactive version `N` can switch safely in
-either direction without touching the tree. A legacy zero stamp is accepted
+A reload can enable or disable autocert without touching the tree. Whether it is
+active belongs to one configuration cycle: when a reload fails, the old workers
+keep the state they had, and after a successful one they can finish. A legacy zero stamp is accepted
 only when the tree is empty. A non-empty zero stamp or any foreign-version arena
 is never relabelled: the consumer remains inert, while the owner rejects the
 reload and asks for a full stop/start.
@@ -97,15 +100,15 @@ reload and asks for a full stop/start.
 ## 3. Check the zone is actually live before using it
 
 ```c
-ngx_slab_pool_t *shpool = (ngx_slab_pool_t *) zone->shm.addr;
-ngx_autocert_requests_sh_t *sh = shpool->data;
-
-if (sh == NULL || sh->api_version != NGX_AUTOCERT_API_VERSION) {
+if (!ngx_autocert_requests_active(zone)) {
     /* autocert absent, or a version you don't understand: disable the
      * runtime-cert feature and fall back to whatever your module does
      * without it (e.g. serve HTTP-only, or via a pre-provisioned cert). */
 }
 ```
+
+Do not compare `api_version` yourself: the stamp is shared by all workers and
+stays active after a reload that disables autocert.
 
 Every helper in `ngx_autocert_requests.h` (`ensure`/`state`/`set_state`) does
 this check internally and returns `REQ_UNKNOWN` on a bad/absent zone, so a
