@@ -35,7 +35,8 @@ for fn in dup token_safe authz_done; do
 done >"$build/order_challenges.inc"
 {
 	grep -E '^#define NGX_AUTOCERT_(ORDER_FIN_(POLL_MAX|DELAY)|CLASSIC_HOLD_MAX) ' "$src"
-	for fn in date_shape http_date retry_delay note_retry_after poll_delay \
+	for fn in url_target alt_url_normal url_escapes cert_url_usable \
+		date_shape http_date retry_delay note_retry_after poll_delay \
 		classic_hold_excessive poll_order_done; do
 		name="ngx_autocert_order_$fn"
 		start=$(slice_find_start "$src" "$name")

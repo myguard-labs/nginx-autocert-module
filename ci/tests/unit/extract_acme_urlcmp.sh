@@ -11,7 +11,7 @@
 #                         compare_url, same_origin, same_resource,
 #                         compare_resource
 # ngx_autocert_account.c: url_comparable (the 409 keyChange guard)
-# ngx_autocert_order.c:   url_target, alt_url_normal, alt_add (the alternate
+# ngx_autocert_order.c:   url_target, alt_url_normal, url_escapes, alt_add (the
 #                         certificate link guard)
 #
 # These sources pull in the ACME client, resolver, SSL and event code, so only
@@ -74,7 +74,7 @@ for fn in ngx_autocert_acme_ipv6_addr ngx_autocert_acme_same_host \
 done
 slice_into "$ACCOUNT" ngx_autocert_account_url_comparable
 for fn in ngx_autocert_order_url_target ngx_autocert_order_alt_url_normal \
-	ngx_autocert_order_alt_add; do
+	ngx_autocert_order_url_escapes ngx_autocert_order_alt_add; do
 	slice_into "$ORDER" "$fn"
 done
 

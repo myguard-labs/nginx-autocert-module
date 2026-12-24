@@ -107,7 +107,7 @@ static ngx_pool_t                *ngx_autocert_pqc_paused_pool;
 static ngx_pool_t                *ngx_autocert_ari_pool;
 static ngx_uint_t                 ngx_autocert_ari_starting;
 static ngx_uint_t  ngx_autocert_pqc_ca, ngx_autocert_pqc_index,
-    ngx_autocert_pqc_revisit, ngx_autocert_sched_ca,
+    ngx_autocert_pqc_revisit, ngx_autocert_pqc_recheck, ngx_autocert_sched_ca,
     ngx_autocert_sched_index, ngx_autocert_sched_kt,
     ngx_autocert_sched_mark_ca, ngx_autocert_sched_mark_index,
     ngx_autocert_sched_mark_kt, ngx_autocert_sched_replayed;

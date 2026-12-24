@@ -41,7 +41,9 @@ copy**:
 Bump-tracking: if autocert changes `NGX_AUTOCERT_API_VERSION`, re-vendor both
 files. Re-vendor them as well when a release note says that these two files
 changed: a consumer with an older copy still turns runtime names off for the old
-workers when a reload that removes autocert fails. A stale consumer sees the zone's stamped version compare unequal and
+workers when a reload that removes autocert fails. With several consumer
+modules, re-vendor all of them together: an older copy beside a newer one can
+keep runtime names on after autocert is removed. A stale consumer sees the zone's stamped version compare unequal and
 labels the integration "off" — it never mis-parses a foreign layout. The new
 owner also rejects a graceful reload over a foreign layout. Perform a true
 stop/start for an ABI-changing upgrade so nginx allocates a fresh arena; retiring
@@ -214,6 +216,8 @@ if (reg != NULL) {
 Your callback is invoked **first** on every handshake, and autocert falls back to
 its store whenever you return `NGX_DECLINED` — so an explicit per-container cert
 wins over an ACME-issued one, and everything else is autocert's.
+The one exception is an ACME validation handshake (`acme-tls/1` ALPN). autocert
+answers it with the challenge certificate, and your callback is not called.
 
 **Resolve it with `dlsym`, not a direct call.** nginx `dlopen()`s modules with
 `RTLD_NOW | RTLD_GLOBAL`. `RTLD_NOW` is *eager*: a direct reference to

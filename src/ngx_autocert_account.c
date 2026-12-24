@@ -1517,35 +1517,45 @@ ngx_autocert_account_recovery_member(ngx_autocert_json_value_t *root,
 }
 
 
+/* The one header with this name: NGX_DECLINED if absent, NGX_ERROR if it is
+ * repeated. */
 static ngx_int_t
-ngx_autocert_account_location(ngx_autocert_acme_request_t *req,
-    ngx_str_t **loc)
+ngx_autocert_account_single_header(ngx_autocert_acme_request_t *req,
+    const char *name, ngx_str_t **value)
 {
     ngx_autocert_acme_header_t  *h;
     ngx_uint_t                  i;
-    const ngx_str_t             name = ngx_string("Location");
+    size_t                      len = ngx_strlen(name);
 
     /* A successful ACME response has an allocated header array: the parser
      * creates it before returning NGX_DONE. NULL is unreachable here after
      * rc == NGX_OK; retain this guard for a future parser contract change. */
-    *loc = NULL;
+    *value = NULL;
     if (req->headers == NULL) {
         return NGX_ERROR;
     }
 
     h = req->headers->elts;
     for (i = 0; i < req->headers->nelts; i++) {
-        if (h[i].name.len == name.len
-            && ngx_strncasecmp(h[i].name.data, name.data, name.len) == 0)
+        if (h[i].name.len == len
+            && ngx_strncasecmp(h[i].name.data, (u_char *) name, len) == 0)
         {
-            if (*loc != NULL) {
+            if (*value != NULL) {
                 return NGX_ERROR;
             }
-            *loc = &h[i].value;
+            *value = &h[i].value;
         }
     }
 
-    return *loc == NULL ? NGX_DECLINED : NGX_OK;
+    return *value == NULL ? NGX_DECLINED : NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_autocert_account_location(ngx_autocert_acme_request_t *req,
+    ngx_str_t **loc)
+{
+    return ngx_autocert_account_single_header(req, "Location", loc);
 }
 
 
@@ -1847,7 +1857,7 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
         {
             ngx_destroy_pool(req->pool);
 
-            ngx_log_error(NGX_LOG_NOTICE, acct->log, 0,
+            ngx_log_error(NGX_LOG_INFO, acct->log, 0,
                           "autocert: newAccount badNonce, retrying with the "
                           "nonce from the error");
 
@@ -2177,7 +2187,9 @@ ngx_autocert_account_submit(ngx_autocert_account_t *acct, ngx_str_t *url,
     }
     ngx_memcpy(acct->post_url.data, url->data, url->len);
     acct->post_url.len = url->len;
-    ngx_memcpy(acct->post_payload.data, payload->data, payload->len);
+    if (payload->len != 0) {       /* POST-as-GET: data is NULL */
+        ngx_memcpy(acct->post_payload.data, payload->data, payload->len);
+    }
     acct->post_payload.len = payload->len;
     acct->post_accept = *accept;
 
@@ -2580,7 +2592,7 @@ ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         ngx_destroy_pool(req->pool);
 
         if (fresh) {
-            ngx_log_error(NGX_LOG_NOTICE, acct->log, 0,
+            ngx_log_error(NGX_LOG_INFO, acct->log, 0,
                           "autocert: badNonce, retrying POST with the nonce "
                           "from the error");
 
@@ -2956,6 +2968,24 @@ ngx_autocert_account_rollover_algorithms(ngx_autocert_account_t *acct,
 }
 
 
+/* Whether the response has the media type of an ACME problem document (RFC
+ * 8555 s6.7), with or without parameters. */
+static ngx_uint_t
+ngx_autocert_account_is_problem(ngx_autocert_acme_request_t *req)
+{
+    static const u_char  media[] = "application/problem+json";
+    const size_t         len = sizeof(media) - 1;
+    ngx_str_t           *type;
+
+    return ngx_autocert_account_single_header(req, "Content-Type", &type)
+               == NGX_OK
+           && type->len >= len
+           && ngx_strncasecmp(type->data, (u_char *) media, len) == 0
+           && (type->len == len || type->data[len] == ';'
+               || type->data[len] == ' ' || type->data[len] == '\t');
+}
+
+
 static void
 ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
@@ -2978,14 +3008,19 @@ ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
              * 4xx branch. Either way its Location neither promotes nor
              * rejects, and the probes decide. A 409 without a "type"
              * member, or without a JSON object body, is left to its
-             * Location. */
-            root = ngx_autocert_json_parse(req->pool, req->body_out.data,
-                                           req->body_out.len);
+             * Location. A body that could not be parsed for lack of memory
+             * may hold any type, so it is uncertain too. */
+            uncertain = ngx_autocert_json_parse_status(req->pool,
+                            req->body_out.data, req->body_out.len, &root)
+                        == NGX_ERROR;
             type = ngx_autocert_account_recovery_type(root);
-            uncertain = type != NULL
-                        ? type->len == 0
-                          || ngx_autocert_account_bad_nonce_type(type)
-                        : ngx_autocert_json_object_get(root, "type") != NULL;
+            if (type != NULL) {
+                uncertain = type->len == 0
+                            || ngx_autocert_account_bad_nonce_type(type);
+
+            } else if (ngx_autocert_json_object_get(root, "type") != NULL) {
+                uncertain = 1;
+            }
         }
 
         location = ngx_autocert_account_location(req, &loc);
@@ -3029,10 +3064,18 @@ ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
          * apply the change. 408 may follow processing, and 409 is handled
          * above. A badNonce stays uncertain, both the exhausted retry of
          * a 400 and another status the POST layer did not retry: it is
-         * transient, and the replay settles it. */
+         * transient, and the replay settles it. JSON of another media type
+         * may come from something in front of the CA, so it proves nothing. */
         root = ngx_autocert_json_parse(req->pool, req->body_out.data,
                                        req->body_out.len);
         type = ngx_autocert_account_recovery_type(root);
+
+        if (type != NULL && !ngx_autocert_account_is_problem(req)) {
+            ngx_log_error(NGX_LOG_WARN, acct->log, 0,
+                          "autocert: keyChange error response is not "
+                          "application/problem+json");
+            type = NULL;
+        }
 
         if (ngx_autocert_account_str_eq(type,
                 "urn:ietf:params:acme:error:badSignatureAlgorithm"))
@@ -3212,7 +3255,7 @@ ngx_autocert_account_rollover_completion(ngx_event_t *ev)
     if (save_rc == NGX_DECLINED) {
         cleanup = NGX_ERROR;
     }
-    ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+    ngx_log_error(NGX_LOG_WARN, acct->log, 0,
                   "autocert: could not start ACME account keyChange; "
                   "keeping the current key");
     ngx_autocert_account_finish(acct, cleanup);

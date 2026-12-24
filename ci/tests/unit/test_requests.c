@@ -30,6 +30,7 @@
 
 
 static int          failures;
+static int          cap_warnings;   /* "cap reached" lines at warn */
 
 
 /* Version-1 node layout, kept only to reproduce the exact graceful-upgrade
@@ -822,6 +823,30 @@ test_cap(void)
           "host past the cap is DENIED");
     CHECK(ngx_autocert_requests_state(zone, &h) == NGX_AUTOCERT_REQ_UNKNOWN,
           "denied host is not stored");
+
+    /* the warning: once a minute, again when the clock steps back */
+    {
+        ngx_uint_t  old_level = zone->shm.log->log_level;
+        time_t      start = ngx_cached_time->sec;
+
+        zone->shm.log->log_level = NGX_LOG_WARN;
+        ngx_cached_time->sec += 60;
+        cap_warnings = 0;
+        (void) ngx_autocert_requests_ensure(zone, &h);
+        (void) ngx_autocert_requests_ensure(zone, &h);
+        CHECK(cap_warnings == 1, "two denials give one warning");
+        ngx_cached_time->sec += 59;
+        (void) ngx_autocert_requests_ensure(zone, &h);
+        CHECK(cap_warnings == 1, "no second warning within a minute");
+        ngx_cached_time->sec += 1;
+        (void) ngx_autocert_requests_ensure(zone, &h);
+        CHECK(cap_warnings == 2, "a warning again after a minute");
+        ngx_cached_time->sec -= 30;
+        (void) ngx_autocert_requests_ensure(zone, &h);
+        CHECK(cap_warnings == 3, "a clock step back does not mute it");
+        ngx_cached_time->sec = start;
+        zone->shm.log->log_level = old_level;
+    }
 
     /* re-ensuring an EXISTING host at cap still works (no new alloc) */
     h.len = (size_t) (ngx_snprintf(buf, sizeof(buf), "h0.example.com") - buf);
@@ -1776,6 +1801,12 @@ __wrap_ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
 
     (void) log;
     (void) err;
+
+    if (level == NGX_LOG_WARN
+        && ngx_strstr(fmt, "(cap %ui reached)") != NULL)
+    {
+        cap_warnings++;
+    }
 
     if (gc_log_mutex == NULL
         || (level != NGX_LOG_WARN && level != NGX_LOG_NOTICE))

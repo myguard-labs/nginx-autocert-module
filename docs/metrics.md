@@ -57,6 +57,8 @@ metrics handler, so a refused client gets `403` and no metrics text.
 appear once per location. Any worker can answer a scrape: every value comes
 from the certificate store on disk, the shared runtime request registry or the
 shared order table the ACME driver fills, never from a single worker's memory.
+The one exception is a damaged ML-DSA-65 snapshot, see
+`autocert_pq_certificate_status`.
 
 ## Prometheus scrape config
 
@@ -89,14 +91,14 @@ runtime; `key_type` is one of `p256`, `p384`, `rsa2048`, `rsa3072`, `rsa4096`.
 | `autocert_renew_before_seconds` | | Configured `autocert_renew_before`. Always present. |
 | `autocert_certificate_status` | `name`, `key_type`, `source`, `status` | One series per stored certificate slot, value `1`. `source` is `config` or `runtime`. `status` is `valid` (present, parseable, covers the name, key family matches the slot), `missing` (no certificate stored yet), `invalid` (stored but unusable: wrong name, wrong key family, unparsable, not readable, refused as a symlink) or `error` (could not be read this time). |
 | `autocert_certificate_expiry_timestamp_seconds` | `name`, `key_type` | `notAfter` of the stored leaf. Only for `status="valid"`. |
-| `autocert_certificate_renewal_timestamp_seconds` | `name`, `key_type` | The time from which renewal of the stored leaf is due: `notAfter` minus the smaller of `autocert_renew_before` and a third of the lifetime. The module starts the order at the next renewal sweep, up to 12 hours later. Only for `status="valid"`. |
-| `autocert_pq_certificate_status` | `name`, `status` | ML-DSA-65 standalone snapshot slot for names in a CA group with `autocert_pqc_profile`. `status` is `valid`, `unusable` (absent or rejected) or `error` (transient read failure). |
-| `autocert_pq_certificate_expiry_timestamp_seconds` | `name` | `notAfter` of the stored ML-DSA-65 snapshot. Only for `status="valid"`. |
+| `autocert_certificate_renewal_timestamp_seconds` | `name`, `key_type` | The time from which renewal of the stored leaf is due: `notAfter` minus the smaller of `autocert_renew_before` and a third of the lifetime. The module starts the order at the next renewal sweep, up to 12 hours later, or later after a retry backoff. Only for `status="valid"`. |
+| `autocert_pq_certificate_status` | `name`, `status` | ML-DSA-65 standalone snapshot slot for names in a CA group with `autocert_pqc_profile`. `status` is `valid`, `unusable` (absent or rejected) or `error` (transient read failure). Only the worker that runs renewals checks the stored chain and key, so while a damaged snapshot waits for its replacement, a scrape answered by another worker can still show `valid`. |
+| `autocert_pq_certificate_expiry_timestamp_seconds` | `name` | The earliest `notAfter` of the stored ML-DSA-65 leaf and its stored intermediates; for a snapshot written by an older module version, the leaf's. Only for `status="valid"`. |
 | `autocert_orders_total` | `name`, `key_type`, `result` | Finished ACME orders per configured name, first issuance and renewals alike. `result` is `success` or `failure`; both start at 0. |
 | `autocert_last_order_timestamp_seconds` | `name`, `key_type` | When the last order finished, whatever its result. Absent before the first one. |
 | `autocert_pq_orders_total` | `name`, `result` | Finished ML-DSA-65 orders for names in a CA group with `autocert_pqc_profile`. `result` is `success`, `failure` or `declined`: the CA does not offer the profile, which is neither a success nor a failure. |
 | `autocert_pq_last_order_timestamp_seconds` | `name` | When the last ML-DSA-65 order finished, whatever its result. Absent before the first one. |
-| `autocert_pq_renewal_window_start_timestamp_seconds` | `name` | Start of the renewal window the CA suggests for the stored ML-DSA-65 certificate (ACME Renewal Information, RFC 9773). Absent when the CA gave no usable window, and when the stored snapshot is unusable, unreadable or does not have the validity period of the certificate the window was given for. |
+| `autocert_pq_renewal_window_start_timestamp_seconds` | `name` | Start of the renewal window the CA suggests for the stored ML-DSA-65 certificate (ACME Renewal Information, RFC 9773). Absent when the CA gave no usable window, and when the stored snapshot is unusable, unreadable or not the certificate the window was given for. |
 | `autocert_pq_renewal_window_end_timestamp_seconds` | `name` | End of that window. |
 | `autocert_runtime_requests` | `state` | Runtime registry size by state: `requested`, `pending`, `issued`, `failed`, `denied`. Present while the registry is active. |
 | `autocert_runtime_request_state` | `name`, `state` | One series per runtime name, value `1`. |

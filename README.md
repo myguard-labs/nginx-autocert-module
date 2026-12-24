@@ -326,6 +326,9 @@ set an instance-wide default in `http{}` that each `server{}` may override.
 - A URL in `autocert_ca` with `autocert_staging` other than `off` → emerg (mutually exclusive).
 - Different CA names in `autocert_ca` and `autocert_staging` → emerg.
 - A word in `autocert_ca` that is neither a URL nor a CA name → emerg.
+- An `autocert_ca` URL that is not `https://` → emerg.
+- An `autocert_eab_hmac_key` that is not base64url without padding → emerg.
+- An `autocert_ca_trusted_certificate` or `autocert_ca_issuance_certificate` file that is missing or holds neither a certificate nor a CRL → emerg. A reload is refused too; the running workers keep their configuration.
 - `google` without both EAB directives → emerg.
 - With a CA name or `google` staging involved, a `server` block with only one of `autocert_ca` / `autocert_staging`, where inheriting the other one from `http` would select a different CA directory → emerg. Set both in the `server` block.
 - `dns-01` selected but a hook missing → emerg (`requires both …`).
@@ -435,7 +438,8 @@ validated per-name cache and needs no additional file reads. This
 experimental path has a local package-backed interoperability fixture.
 
 The stored standalone snapshot decides when a name gets its next PQ order;
-`autocert_renew_before` does not apply. With the snapshot's lifetime
+`autocert_renew_before` does not apply. Here notAfter is the earliest expiry of
+the leaf and the intermediates stored with it. With the snapshot's lifetime
 L = notAfter - notBefore, the renewal window is W = L/3, clamped to 60
 seconds .. 30 days. A name is due at notAfter - W, moved earlier by a
 per-name jitter of up to W/10, and never later than five minutes (300
@@ -467,14 +471,16 @@ account URL), nothing reaches the CA: it removes any pending key, keeps the
 classical account in service and starts orders. If it cannot remove that key
 or rule out another pending key, orders for that CA wait instead. The next
 nginx start or reload tries again.
-A rejection is definitive when it is a 4xx response whose problem document
-has one non-empty string `type`, or a 409 whose problem type is neither
-badNonce nor ambiguous (an empty, duplicate or non-string `type` member) and whose
+A rejection is definitive when it is a 4xx response sent as
+`application/problem+json` whose document has one non-empty string `type`, or
+a 409 whose problem type is neither badNonce nor ambiguous (an empty,
+duplicate or non-string `type` member) and whose
 `Location` is one safe, same-origin URL of another account, when both it and
 the account URL are well-formed: only URI characters, valid percent escapes,
 no dot segment and no fragment. 408, other 409 responses, badNonce or
 ambiguous problem types of any status (a 400 badNonce is retried once first),
-5xx, transport failures and 4xx responses without such a type are uncertain.
+5xx, transport failures and 4xx responses without that media type or without
+such a type are uncertain.
 A 409 whose problem type is neither badNonce nor ambiguous and whose
 `Location` is exactly the account URL shows that the CA already bound the
 replacement key to the
@@ -553,7 +559,10 @@ autocert_pqc_mtc_ca mtc-ca.pem landmarks=mtc-landmarks.txt subtrees=mtc-subtrees
   line is the latest landmark number. The following lines hold a tree
   size and Unix expiry time, newest first, separated by a space. The
   older tree size bounds each landmark's interval. OpenSSL applies the
-  current time when it loads the active window.
+  current time when it loads the active window. Expiry is checked when a
+  certificate is validated, directly before it is stored; a stored
+  certificate then follows its own dates and is not withdrawn when a
+  landmark expires later.
 - `subtrees=` takes one row per trusted subtree with five space-separated
   fields in order. Supply the CA's relative dotted OID, log number, inclusive
   start index, exclusive end index, and standard padded Base64 hash. Every row
@@ -770,6 +779,12 @@ Constraints, all enforced at config load or issuance:
   `tls-alpn-01`, the CA sends the address's `in-addr.arpa` or `ip6.arpa`
   reverse name as SNI. The challenge certificate identifies the original
   address in its `iPAddress` SAN.
+- **Default server for `tls-alpn-01`:** the reverse name reaches the default
+  server of the 443 listener. If no managed vhost on that listener matches the
+  reverse name, that default must be managed: `443 ssl`, autocert on and no
+  `ssl_reject_handshake on`. An unmanaged default skips autocert's certificate
+  and ALPN selection, so validation fails. See
+  [TLS-ALPN-01 by default](#challenge-tls-alpn-01-by-default).
 - **Profile:** Let's Encrypt only issues IP certs under its `shortlived`
   profile, so set `autocert_profile shortlived;`. The profile is sent in the
   ACME `newOrder` (ACME Profiles draft); leave it unset for CAs that don't
@@ -863,7 +878,13 @@ directory of `nginx.conf`). On disk a domain maps to a segment: literal names us
 wildcard `*.rest` uses `_wildcard_.rest` while that name fits a 255-byte
 filesystem component, then uses `_wildcard_sha256_<digest>` for longer names.
 The writer shortens only the staging sibling when `.tmp` would overflow;
-existing wildcard live directories keep their names. An IPv6
+existing wildcard live directories keep their names.
+After a crash during a renewal, files the module did not write can stay in
+`<domain>.tmp` until the next renewal of that certificate. That renewal removes
+the module's own files there. If anything else remains, it moves the directory
+aside to `<domain>.~N~` (up to `.~9~`). For a long wildcard name, these `.~N~`
+names start with the hashed name of the `.tmp` directory, also when the live
+directory keeps its unhashed name. An IPv6
 address is stored under
 `_ip6_<normalized-hex>` (IPv4 verbatim). Certificates are committed
 atomically via `renameat2` on Linux ≥ 3.15: the whole per-domain directory is
@@ -936,12 +957,14 @@ not on single-vs-dual.
 `<path>/.pqc/<domain>/standalone` (`0600`, inside `0700` directories), under
 the existing store singleton lock. The private file contains a versioned
 header, the downloaded PEM chain with any embedded proof, and its matching
-PKCS#8 private key. The header records the leaf's UTC validity interval,
+PKCS#8 private key. The header records a random id for this snapshot, the
+leaf's UTC validity interval, the earliest expiry in the stored chain,
 the ACME profile, the challenge type used and whether the CA reused an
 authorization. A challenge rejected as already valid records `unknown`, since
 the recovery poll cannot establish when the CA accepted it. SHA-256 digests
 identify the directory, order and certificate
-URLs without storing their text.
+URLs without storing their text. An older module version refuses this version 2
+header, serves the classical certificate and orders again.
 
 Alternates use the same format in the same directory, with `alternate-1` or
 `alternate-2` as the filename and variant field, based on the position among

@@ -8,6 +8,9 @@
  *
  * A stopped process keeps what it wrote, so the crash cases do not prove that
  * the data is flushed before the key gets its name. The call order does that.
+ *
+ * The keyChange reply handler runs with the real JSON parser, whose
+ * allocations can be failed one at a time; what it decides is recorded.
  */
 #include <ngx_config.h>
 #include <ngx_core.h>
@@ -40,6 +43,7 @@ typedef enum { BY_RENAME, BY_LINK, PENDING } path_e;
 static const char *path_name[] = { "rename", "link", "pending" };
 
 static unsigned     failures;
+static unsigned     refusals;       /* media type warnings, at log_level > 0 */
 static const char  *what = "";      /* case, path and step of a failure */
 static path_e       path;
 static unsigned     step;
@@ -79,7 +83,8 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
 #ifdef ngx_src_file
     (void) filename;
 #endif
-    (void) level; (void) log; (void) err; (void) fmt;
+    (void) level; (void) log; (void) err;
+    refusals += strstr(fmt, "not application/problem+json") != NULL;
 }
 
 
@@ -253,6 +258,111 @@ hook_fstatat(int dfd, const char *name, ngx_autocert_stat_t *st, int flags)
 
 static ngx_int_t ngx_autocert_account_save_key(ngx_autocert_account_t *acct,
     int dfd, const char *leaf, EVP_PKEY *key, ngx_file_uniq_t *pending_ino);
+
+/* The parser of a keyChange reply, with allocations that can fail. */
+static unsigned     json_allocs, json_fail_at;
+
+static void *
+hook_pcalloc(ngx_pool_t *pool, size_t size)
+{
+    return ++json_allocs == json_fail_at ? NULL : ngx_pcalloc(pool, size);
+}
+
+
+static void *
+hook_pnalloc(ngx_pool_t *pool, size_t size)
+{
+    return ++json_allocs == json_fail_at ? NULL : ngx_pnalloc(pool, size);
+}
+
+
+#define ngx_pcalloc  hook_pcalloc
+#define ngx_pnalloc  hook_pnalloc
+#include "ngx_autocert_json.c"
+#undef ngx_pcalloc
+#undef ngx_pnalloc
+
+
+/* What the reply handler did. */
+typedef enum { NOTHING, PROBE, PROMOTE, DISCARD, SEVERAL } outcome_e;
+
+static const char  *outcome_name[] = {
+    "nothing", "probe", "promote", "discard", "several things"
+};
+
+static outcome_e    outcome;
+
+static void
+decided(outcome_e o)
+{
+    outcome = outcome == NOTHING ? o : SEVERAL;
+}
+
+
+static void
+ngx_autocert_account_note_reply(ngx_autocert_account_t *acct,
+    ngx_autocert_acme_request_t *req)
+{
+    (void) acct; (void) req;
+}
+
+
+static ngx_int_t
+ngx_autocert_account_resolve_pending(ngx_autocert_account_t *acct,
+    ngx_uint_t promote)
+{
+    (void) acct;
+    decided(promote ? PROMOTE : DISCARD);
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_autocert_account_fetch_register_nonce(ngx_autocert_account_t *acct)
+{
+    (void) acct;
+    decided(PROBE);
+    return NGX_OK;
+}
+
+
+/* Follows a decision, so it records none of its own. */
+static void
+ngx_autocert_account_finish(ngx_autocert_account_t *acct, ngx_int_t rc)
+{
+    (void) acct; (void) rc;
+}
+
+
+/* The comparison has its own test. */
+ngx_int_t
+ngx_autocert_acme_compare_resource(ngx_pool_t *pool, ngx_str_t *a,
+    ngx_str_t *b)
+{
+    (void) pool;
+    return a->len == b->len && ngx_memcmp(a->data, b->data, a->len) == 0
+           ? NGX_OK : NGX_DECLINED;
+}
+
+
+/* A signed POST stops here: nothing is sent. */
+static ngx_int_t
+ngx_autocert_account_fetch_post_nonce(ngx_autocert_account_t *acct)
+{
+    (void) acct;
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
+{
+    (void) acct;
+    return NGX_OK;
+}
+
+
+#define NGX_AUTOCERT_TEST_ROLLOVER_FAULT(name)  0
 
 #include "account_key.inc"
 
@@ -805,6 +915,263 @@ test_leftover(void)
 }
 
 
+#define OTHER    "https://ca.test/acct/2"
+#define PROBLEM  "application/problem+json"
+#define ERR(t)   "{\"type\":\"urn:ietf:params:acme:error:" t "\"}"
+
+typedef struct {
+    const char  *what;
+    ngx_uint_t   status;
+    const char  *body;
+    const char  *type;          /* Content-Type, NULL: none */
+    const char  *type2;         /* a second Content-Type */
+    const char  *location;
+    ngx_uint_t   from_disk;
+    outcome_e    want;
+} reply_t;
+
+
+/* Gives one keyChange reply to the shipped handler. */
+static outcome_e
+answer(const reply_t *r)
+{
+    ngx_autocert_account_t           acct;
+    ngx_autocert_account_recovery_t  recovery;
+    ngx_autocert_acme_request_t      req;
+    ngx_autocert_acme_header_t       h[3];
+    ngx_array_t                      headers;
+    const char                      *names[3], *values[3];
+    unsigned                         i;
+
+    memset(&acct, 0, sizeof(acct));
+    memset(&recovery, 0, sizeof(recovery));
+    memset(&req, 0, sizeof(req));
+    memset(&headers, 0, sizeof(headers));
+    acct.log = &test_log;
+    acct.recovery = &recovery;
+    ngx_str_set(&acct.kid, KID);
+    ngx_str_set(&acct.directory_url, "https://ca.test/directory");
+    recovery.from_disk = r->from_disk;
+
+    names[0] = names[1] = "Content-Type";
+    names[2] = "Location";
+    values[0] = r->type;
+    values[1] = r->type2;
+    values[2] = r->location;
+    for (i = 0; i < 3; i++) {
+        if (values[i] != NULL) {
+            h[headers.nelts].name.data = (u_char *) names[i];
+            h[headers.nelts].name.len = strlen(names[i]);
+            h[headers.nelts].value.data = (u_char *) values[i];
+            h[headers.nelts].value.len = strlen(values[i]);
+            headers.nelts++;
+        }
+    }
+    headers.elts = h;
+
+    req.pool = ngx_create_pool(4096, &test_log);
+    if (req.pool == NULL) {
+        must(-1);
+    }
+    req.data = &acct;
+    req.status = r->status;
+    req.body_out.data = (u_char *) r->body;
+    req.body_out.len = strlen(r->body);
+    req.headers = &headers;
+
+    outcome = NOTHING;
+    json_allocs = 0;
+    ngx_autocert_account_rollover_done(&req, NGX_OK);     /* frees the pool */
+    return outcome;
+}
+
+
+static void
+expect(const reply_t *r, outcome_e want)
+{
+    outcome_e  got = answer(r);
+
+    if (got != want) {
+        printf("FAIL: keyChange %s, failed allocation %u: %s, want %s\n",
+               r->what, json_fail_at, outcome_name[got], outcome_name[want]);
+        failures++;
+    }
+}
+
+
+static void
+test_replies(void)
+{
+    static const reply_t  cases[] = {
+        { "403 problem", 403, ERR("malformed"), PROBLEM,
+          NULL, NULL, 0, DISCARD },
+        { "403 problem, charset", 403, ERR("malformed"),
+          PROBLEM "; charset=utf-8", NULL, NULL, 0, DISCARD },
+        { "403 problem, space", 403, ERR("malformed"), PROBLEM " ;a=b",
+          NULL, NULL, 0, DISCARD },
+        { "403 problem, tab", 403, ERR("malformed"), PROBLEM "\t;a=b",
+          NULL, NULL, 0, DISCARD },
+        { "403 problem, upper case", 403, ERR("malformed"),
+          "APPLICATION/PROBLEM+JSON", NULL, NULL, 0, DISCARD },
+        { "403 json", 403, ERR("malformed"), "application/json",
+          NULL, NULL, 0, PROBE },
+        { "403 no media type", 403, ERR("malformed"), NULL,
+          NULL, NULL, 0, PROBE },
+        { "403 longer media type", 403, ERR("malformed"), PROBLEM "x",
+          NULL, NULL, 0, PROBE },
+        { "403 shorter media type", 403, ERR("malformed"),
+          "application/problem+jso", NULL, NULL, 0, PROBE },
+        { "403 two media types", 403, ERR("malformed"), PROBLEM,
+          PROBLEM, NULL, 0, PROBE },
+        { "400 badPublicKey", 400, ERR("badPublicKey"), PROBLEM,
+          NULL, NULL, 0, DISCARD },
+        { "400 badPublicKey, json", 400, ERR("badPublicKey"),
+          "application/json", NULL, NULL, 0, PROBE },
+        { "400 badSignatureAlgorithm", 400, ERR("badSignatureAlgorithm"),
+          PROBLEM, NULL, NULL, 0, DISCARD },
+        { "400 badSignatureAlgorithm, json", 400,
+          ERR("badSignatureAlgorithm"), "application/json",
+          NULL, NULL, 0, PROBE },
+        { "408 problem", 408, ERR("malformed"), PROBLEM,
+          NULL, NULL, 0, PROBE },
+        { "replayed 403 problem", 403, ERR("malformed"), PROBLEM,
+          NULL, NULL, 1, PROBE },
+        { "409 {} same account", 409, "{}", PROBLEM,
+          NULL, KID, 0, PROMOTE },
+        { "409 { same account", 409, "{", PROBLEM, NULL, KID, 0, PROMOTE },
+        { "409 {} same account, json", 409, "{}", "application/json",
+          NULL, KID, 0, PROMOTE },
+        { "409 { same account, json", 409, "{", "application/json",
+          NULL, KID, 0, PROMOTE },
+        { "409 {} other account", 409, "{}", PROBLEM,
+          NULL, OTHER, 0, DISCARD },
+        { "409 badNonce same account", 409, ERR("badNonce"), PROBLEM,
+          NULL, KID, 0, PROBE }
+    };
+    /* Every allocation of the parse of these fails in turn. */
+    static const reply_t  starved[] = {
+        { "409 badNonce same account", 409, ERR("badNonce"), PROBLEM,
+          NULL, KID, 0, PROBE },
+        { "409 {} other account", 409, "{}", PROBLEM,
+          NULL, OTHER, 0, DISCARD },
+        { "403 problem", 403, ERR("malformed"), PROBLEM,
+          NULL, NULL, 0, DISCARD }
+    };
+    unsigned  i, n, total;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        expect(&cases[i], cases[i].want);
+    }
+
+    /* The media type refusal says why, and only that refusal does. */
+    test_log.log_level = NGX_LOG_WARN;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        refusals = 0;
+        expect(&cases[i], cases[i].want);
+        n = cases[i].status != 409 && cases[i].status != 408
+            && (cases[i].type == NULL || cases[i].type2 != NULL
+                || strncasecmp(cases[i].type, PROBLEM, strlen(PROBLEM)) != 0
+                || strcmp(cases[i].type, PROBLEM "x") == 0);
+        if (refusals != n) {
+            printf("FAIL: keyChange %s: %u media type warnings, want %u\n",
+                   cases[i].what, refusals, n);
+            failures++;
+        }
+    }
+    test_log.log_level = 0;
+
+    for (i = 0; i < sizeof(starved) / sizeof(starved[0]); i++) {
+        json_fail_at = 0;
+        expect(&starved[i], starved[i].want);
+        total = json_allocs;
+        if (total == 0) {
+            printf("FAIL: keyChange %s: no allocation\n", starved[i].what);
+            failures++;
+        }
+        for (n = 1; n <= total; n++) {
+            json_fail_at = n;
+            expect(&starved[i], PROBE);
+        }
+        json_fail_at = 0;
+        expect(&starved[i], starved[i].want);
+    }
+}
+
+
+/* A POST-as-GET has an empty body with no data pointer; SANITIZE=1 refuses a
+ * memcpy() from it. */
+static void
+test_submit(void)
+{
+    static char             body[] = "{}";
+    ngx_str_t               url = ngx_string("https://ca.test/order/1");
+    ngx_str_t               accept = ngx_null_string;
+    ngx_str_t               payload;
+    ngx_autocert_account_t  acct;
+    ngx_int_t               rc;
+    unsigned                i;
+
+    for (i = 0; i < 2; i++) {
+        memset(&acct, 0, sizeof(acct));
+        acct.log = &test_log;
+        acct.key = (EVP_PKEY *) &acct;              /* only tested for NULL */
+        ngx_str_set(&acct.kid, KID);
+        payload.data = i ? (u_char *) body : NULL;
+        payload.len = i ? sizeof(body) - 1 : 0;
+
+        rc = ngx_autocert_account_submit(&acct, &url, &payload, &accept,
+                                         NULL, NULL);
+        if (rc != NGX_OK || acct.post_payload.len != payload.len
+            || (payload.len != 0
+                && memcmp(acct.post_payload.data, body, payload.len) != 0))
+        {
+            printf("FAIL: signed POST with %u body bytes: rc %d\n",
+                   (unsigned) payload.len, (int) rc);
+            failures++;
+        }
+        if (rc == NGX_OK) {
+            ngx_destroy_pool(acct.post_fail_pool);
+            ngx_destroy_pool(acct.post_pool);
+        }
+    }
+}
+
+
+/* A failed allocation is not a malformed document, at any of the sites. */
+static void
+test_parse_nomem(void)
+{
+    static u_char  doc[] = "{\"a\":[1,\"b\",{\"c\":true}],\"d\":null}";
+    ngx_autocert_json_value_t  *root;
+    ngx_pool_t                 *pool;
+    ngx_int_t                   rc;
+    unsigned                    n, total = 0;
+
+    for (n = 0; n == 0 || n <= total; n++) {
+        pool = ngx_create_pool(4096, &test_log);
+        if (pool == NULL) {
+            must(-1);
+        }
+        json_allocs = 0;
+        json_fail_at = n;
+        root = (ngx_autocert_json_value_t *) doc;
+        rc = ngx_autocert_json_parse_status(pool, doc, sizeof(doc) - 1, &root);
+        if (n == 0) {
+            total = json_allocs;
+        }
+        if (n == 0 ? (rc != NGX_OK || root == NULL || total < 8)
+                   : (rc != NGX_ERROR || root != NULL))
+        {
+            printf("FAIL: parse_status, failed allocation %u of %u: rc %d\n",
+                   n, total, (int) rc);
+            failures++;
+        }
+        ngx_destroy_pool(pool);
+    }
+    json_fail_at = 0;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -849,6 +1216,9 @@ main(int argc, char **argv)
     refuse_native = 0;
     reset();
     (void) close(dirfd_);
+    test_replies();
+    test_parse_nomem();
+    test_submit();
 
     if (failures != 0) {
         printf("test_account_key: %u failures\n", failures);

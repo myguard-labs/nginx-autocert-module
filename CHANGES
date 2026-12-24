@@ -1,5 +1,53 @@
 Changes unreleased
 
+    *) Change: error_log levels were adjusted, and lines that repeat on every
+       handshake, once a second for a rejected stored certificate, or on every
+       refused runtime request are shown once a minute, the repeats at debug.
+
+    *) Change: the validity period of a loaded certificate is read once, when
+       the certificate is loaded, instead of at every TLS handshake.
+
+    *) Bugfix: the certificate URL of a finished order was not checked for
+       fragments, dot segments and bytes outside the URI grammar as the
+       alternate certificate URLs are; such an order now fails.
+
+    *) Docs: the IP certificate guide names the managed default server that
+       tls-alpn-01 needs, the callback guide names the challenge exception, the
+       store layout says what a crash can leave behind, and the renewal metric
+       texts mention the retry backoff.
+
+    *) Bugfix: an ML-DSA-65 certificate whose identifier could not be read
+       got no renewalInfo request until its local renewal time, also after
+       another certificate with the same validity replaced it.
+
+    *) Bugfix: an ML-DSA-65 renewal time that passed during the last
+       renewalInfo request of a sweep, or that lay closer than the scheduler
+       floor, was acted on up to one floor late.
+
+    *) Bugfix: the autocert_metrics renewal window of an ML-DSA-65 name was
+       still shown after another certificate with the same validity had
+       replaced the stored one.
+
+    *) Bugfix: an ML-DSA-65 name kept its earlier failure count after its
+       certificate was read as fresh again, so the next renewal's first
+       failure waited longer than the first backoff step.
+
+    *) Bugfix: after a first ML-DSA-65 issuance the ACME renewalInfo request
+       waited for the next periodic sweep, up to 12 hours; it now follows
+       the issuance shortly.
+
+    *) Change: a renewalInfo answer other than 429 or 5xx that cannot be
+       used, such as a 404 or an invalid window, is now retried after six
+       hours regardless of its Retry-After.
+
+    *) Bugfix: a client got the stored ML-DSA certificate although it did
+       not offer the signature algorithm its CA signed it with, or although
+       the certificate's Key Usage did not allow signing. Such a client now
+       gets the EC or RSA certificate.
+
+    *) Bugfix: a stored ML-DSA certificate whose content was damaged was not
+       renewed until its normal date; it is now ordered again.
+
     *) Bugfix: a stored or downloaded certificate with a PEM encryption
        header made OpenSSL prompt for a passphrase on the console; it now
        fails to load without a prompt.
@@ -39,6 +87,18 @@ Changes unreleased
 
     *) Change: an autocert_ca value that is neither a URL nor a CA name now
        fails the configuration test.
+
+    *) Change: an autocert_ca URL that is not https and an
+       autocert_eab_hmac_key that is not unpadded base64url now fail the
+       configuration test. Before, they only failed when the module contacted
+       the CA.
+
+    *) Change: an autocert_ca_trusted_certificate or
+       autocert_ca_issuance_certificate file that is missing, unreadable or
+       holds no PEM certificate or CRL now stops start and reload, as
+       ssl_trusted_certificate does. Old workers keep running after a
+       refused reload. A file that arrives only after start must now exist
+       before it.
 
     *) Bugfix: a crash while the first ACME account key was being written
        could leave a partial account.key, and every later start failed. The
@@ -318,9 +378,10 @@ Changes unreleased
        pending key, keeps the classical account and starts orders; if
        that removal fails or another pending key may exist, orders wait.
        The next start or reload tries again.
-       A 4xx problem response to the first
-       change whose single type member is a non-empty string keeps the
-       classical account, except 408, 409 and badNonce problems.
+       A 4xx application/problem+json
+       response to the first change whose single type member is a non-empty
+       string keeps the classical account, except 408, 409 and badNonce
+       problems.
        So does a 409 whose problem type is neither badNonce nor ambiguous
        (an empty, duplicate or non-string type member) and whose Location is
        one safe, same-origin URL of another account, when both it and the
@@ -476,6 +537,24 @@ Changes unreleased
     *) Bugfix: an encrypted private key in the store now fails to load cleanly
        instead of blocking the worker on a console passphrase prompt it can
        never answer.
+
+    *) Bugfix: a crash while an alternate ML-DSA certificate was being
+       stored could leave its temporary file, which holds a private key, on
+       disk for good. The next stored ML-DSA certificate of that name now
+       removes it.
+
+    *) Bugfix: an ML-DSA certificate whose intermediate expires before it
+       was renewed too late; the renewal now follows the earliest expiry in
+       the chain, and a chain that already expired, or has an intermediate
+       that is not valid yet, is not stored.
+
+    *) Bugfix: a worker could miss a new ML-DSA certificate file whose
+       inode, size and times equalled those of the file it replaced. Each
+       file now carries a random id.
+
+    *) Change: stored ML-DSA certificates use a new file version. Existing
+       files are still read, but an older module version refuses new ones,
+       serves the classical certificate and orders again.
 
 
 Changes with the nginx-autocert-module 1.3.0                     10 Aug 2026

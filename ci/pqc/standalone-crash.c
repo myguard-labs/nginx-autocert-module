@@ -64,9 +64,10 @@ read_crash_point(void)
 static void
 install_no_replace_filter(void)
 {
+    typedef struct seccomp_data  data_t;
     struct sock_filter  filter[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
-                 offsetof(struct seccomp_data, nr)),
+                 offsetof(data_t, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_renameat2, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
@@ -143,7 +144,7 @@ static int
 stage_fd(int fd)
 {
     char     link[64], target[512];
-    char     header[512], *field;
+    char     header[1280], *field;
     struct tm  start = {0};
     int      source;
     ssize_t  len;

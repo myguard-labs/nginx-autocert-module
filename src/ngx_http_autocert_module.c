@@ -29,6 +29,7 @@
 #include <openssl/sha.h> /* SHA256() for the per-CA account-dir hash */
 
 #include "ngx_http_autocert_conf.h"
+#include "ngx_http_autocert_crypto.h" /* base64url decode, cleanse */
 #include "ngx_autocert_challenge.h"
 #include "ngx_autocert_alpn.h"
 #include "ngx_autocert_requests.h"
@@ -1985,9 +1986,85 @@ ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
 }
 
 
+/* Load a PEM trust file the way the ACME client and the order do later. */
+static ngx_int_t
+ngx_http_autocert_check_trust(ngx_conf_t *cf, const char *directive,
+    ngx_str_t *file)
+{
+    X509_STORE  *store;
+
+    if (file->len == 0) {
+        return NGX_OK;
+    }
+
+    store = X509_STORE_new();
+    if (store == NULL) {
+        ngx_ssl_error(NGX_LOG_EMERG, cf->log, 0, "X509_STORE_new() failed");
+        return NGX_ERROR;
+    }
+
+    if (X509_STORE_load_locations(store, (char *) file->data, NULL) != 1) {
+        ngx_ssl_error(NGX_LOG_EMERG, cf->log, 0,
+                      "cannot load \"%V\" from \"%s\"", file, directive);
+        X509_STORE_free(store);
+        return NGX_ERROR;
+    }
+
+    /* A successful load may leave entries in the error queue. */
+    ERR_clear_error();
+    X509_STORE_free(store);
+    return NGX_OK;
+}
+
+
+/* Reject at load what the ACME client would refuse on every attempt. */
+static ngx_int_t
+ngx_http_autocert_check_ca(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac)
+{
+    ngx_int_t  rc;
+    ngx_str_t  key, scheme = ngx_string("https://");
+
+    if (cac->ca.len <= scheme.len
+        || ngx_strncasecmp(cac->ca.data, scheme.data, scheme.len) != 0)
+    {
+        ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "\"autocert_ca\" requires an https:// URL, not "
+                           "\"%V\"", &url);
+        return NGX_ERROR;
+    }
+
+    if (cac->eab_hmac_key.len != 0) {
+        rc = ngx_http_autocert_base64url_decode(cf->temp_pool,
+                                                &cac->eab_hmac_key, &key);
+        if (rc != NGX_OK) {
+            /* Never log the value: it is a secret. */
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "\"autocert_eab_hmac_key\" is not valid "
+                               "base64url without padding");
+            return NGX_ERROR;
+        }
+
+        ngx_http_autocert_cleanse(&key);
+    }
+
+    if (ngx_http_autocert_check_trust(cf, "autocert_ca_trusted_certificate",
+                                      &cac->ca_certificate)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    return ngx_http_autocert_check_trust(cf,
+                                         "autocert_ca_issuance_certificate",
+                                         &cac->issuance_certificate);
+}
+
+
 /*
- * Find or create the entry for a CA group. Returns NULL on allocation failure
- * or conflicting settings within a group.
+ * Find or create the entry for a CA group. Returns NULL on allocation failure,
+ * unusable CA settings or conflicting settings within a group.
  */
 static ngx_autocert_ca_entry_t *
 ngx_http_autocert_ca_entry(ngx_conf_t *cf,
@@ -2049,6 +2126,10 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
         }
 
         return &e[i];
+    }
+
+    if (ngx_http_autocert_check_ca(cf, cac) != NGX_OK) {
+        return NULL;
     }
 
     e = ngx_array_push(amcf->ca_list);

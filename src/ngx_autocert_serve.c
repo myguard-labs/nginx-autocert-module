@@ -78,6 +78,20 @@
  * same-mtime file.
  */
 /*
+ * A log line that can repeat on every handshake or once a second is shown at
+ * its level once per NGX_AUTOCERT_LOG_EVERY seconds, and at debug in between.
+ * One stamp per message site; a cache slot has one for all its sites, so
+ * `kind` keeps one failure from hiding another.
+ */
+#define NGX_AUTOCERT_LOG_EVERY  60
+
+typedef struct {
+    time_t      at;    /* when the line was last shown; 0: never */
+    ngx_uint_t  kind;
+} ngx_autocert_log_stamp_t;
+
+
+/*
  * Dual-cert (Phase B): a name can have an EC and an RSA cert on disk at once
  * (different files in the same dir — see order.c). Each is loaded into its own
  * slot here and ALL present slots are installed on the SSL, so OpenSSL picks
@@ -111,6 +125,12 @@ typedef struct {
     long mtime_ns;                 /* its sub-second mtime and change time: */
     struct timespec ctim;          /* two writes within one second */
 #endif
+    /* Validity of this generation in seconds since 1970, parsed once at load
+     * (ngx_autocert_slot_validity). not_after 0: never usable. */
+    time_t              not_before;      /* the leaf */
+    time_t              not_after;
+    time_t              path_not_before; /* the leaf and every intermediate */
+    time_t              path_not_after;
 } ngx_autocert_slot_t;
 
 /*
@@ -138,9 +158,10 @@ typedef struct {
     ngx_autocert_slot_t slot;    /* ML-DSA-65 generation and file identity */
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     SSL_CREDENTIAL     *credential; /* same generation, with TAI properties */
-    ngx_uint_t          cert_schemes; /* signature schemes for the whole path */
-    unsigned            mtc:1;
 #endif
+    ngx_uint_t          cert_schemes; /* signature schemes: the whole path of
+                                       * an annotated one, else the leaf */
+    unsigned            mtc:1;   /* the leaf carries a proof, no signature */
     time_t              seen_mtime; /* PQC-10b: identity of the last */
     off_t               seen_size;  /* snapshot file given a final */
     ngx_file_uniq_t     seen_uniq;  /* verdict (adopted or rejected) */
@@ -148,6 +169,8 @@ typedef struct {
     long                seen_mtime_ns; /* its sub-second mtime and */
     struct timespec     seen_ctime;    /* change time */
 #endif
+    /* its generation id; zeros: a file without one (version 1, malformed) */
+    u_char              seen_generation[NGX_AUTOCERT_PQ_GENERATION_LEN];
     time_t              retry;   /* no file work before this time after a
                                   * transient failure */
     unsigned            backoff:3;  /* transient retry delay is
@@ -166,6 +189,8 @@ typedef struct {
                                   * front (ngx_autocert_cache_pq_refresh) */
     time_t              checked; /* last time we stat()'d, coarse (all slots) */
     time_t              denied;  /* the second that set `deferred` */
+    ngx_autocert_log_stamp_t  logged[NGX_AUTOCERT_NSLOTS];
+                                 /* why the stored pair was last rejected */
     unsigned            runtime:1;
     unsigned            pq_checked:1; /* an admitted refresh under a PQ policy
                                        * paid the cold load; later refreshes
@@ -329,10 +354,32 @@ static ngx_cycle_t         *ngx_autocert_cert_cb_next_cycle;
 static ngx_int_t ( *ngx_autocert_cert_cb_pending )( SSL *ssl_conn, void *arg );
 static void                *ngx_autocert_cert_cb_pending_arg;
 static ngx_cycle_t         *ngx_autocert_cert_cb_pending_cycle;
+static ngx_uint_t           ngx_autocert_cert_cb_garbage; /* reported once */
+
+
+/* The level for this occurrence; a clock that stepped back shows it again. */
+static ngx_uint_t
+ngx_autocert_log_level(ngx_autocert_log_stamp_t *stamp, ngx_uint_t kind,
+    ngx_uint_t level)
+{
+    time_t  now = ngx_time();
+
+    if (stamp->at != 0 && stamp->kind == kind
+        && now >= stamp->at && now - stamp->at < NGX_AUTOCERT_LOG_EVERY)
+    {
+        return NGX_LOG_DEBUG;
+    }
+
+    stamp->at = now;
+    stamp->kind = kind;
+
+    return level;
+}
 
 
 static int ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg);
 static ngx_int_t ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now);
+static ngx_int_t ngx_autocert_slot_validity(ngx_autocert_slot_t *sl);
 static const char *ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key,
     ngx_uint_t *final);
 /*
@@ -350,9 +397,10 @@ static ngx_uint_t ngx_autocert_pq_chain_ok(SSL *ssl_conn,
     ngx_autocert_pq_variant_t *pv, ngx_log_t *log);
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
 static ngx_autocert_tls_credential_api_t  ngx_autocert_credential_api;
+#endif
 static int  ngx_autocert_sigalgs_conn_index = -1;
 
-/* TLS 1.3 signature schemes supported for annotated certificate paths. */
+/* TLS 1.3 signature schemes supported in PQ certificate paths. */
 static const struct {
     int       key;
     int       curve;
@@ -369,10 +417,13 @@ static const struct {
     { EVP_PKEY_RSA, NID_undef, NID_sha384, 0x0501 },
     { EVP_PKEY_RSA, NID_undef, NID_sha512, 0x0601 },
     { EVP_PKEY_ED25519, NID_undef, NID_undef, 0x0807 },
-    { EVP_PKEY_ED448, NID_undef, NID_undef, 0x0808 },
+    { EVP_PKEY_ED448, NID_undef, NID_undef, 0x0808 }
+#ifdef NID_ML_DSA_65   /* OpenSSL 3.5 */
+    ,
     { NID_ML_DSA_44, NID_undef, NID_undef, 0x0904 },
     { NID_ML_DSA_65, NID_undef, NID_undef, NGX_AUTOCERT_TLS_SIGALG_MLDSA65 },
     { NID_ML_DSA_87, NID_undef, NID_undef, 0x0906 }
+#endif
 };
 
 #define NGX_AUTOCERT_CERT_SCHEMES (sizeof(ngx_autocert_cert_schemes) \
@@ -384,6 +435,7 @@ static const struct {
 typedef char ngx_autocert_cert_schemes_fit[
     (NGX_AUTOCERT_CERT_SCHEMES + 2 <= sizeof(ngx_uint_t) * CHAR_BIT) ? 1 : -1];
 
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
 static ngx_uint_t ngx_autocert_pq_offer_tai(SSL *ssl_conn,
     ngx_autocert_cert_t *cert, ngx_str_t *host, ngx_uint_t sni, time_t now,
     ngx_log_t *log);
@@ -417,7 +469,6 @@ static int ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c,
     SSL *ssl_conn, ngx_autocert_serve_ctx_t *sctx, ngx_str_t *host);
 
 
-#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
 static ngx_uint_t
 ngx_autocert_cert_scheme(unsigned wire)
 {
@@ -453,7 +504,6 @@ ngx_autocert_pq_cert_sigalgs(const u_char *p, size_t len)
 
     return flags;
 }
-#endif
 
 
 static int
@@ -464,7 +514,6 @@ ngx_http_autocert_record_client_hello(SSL *ssl_conn, int *ad, void *arg)
     size_t                len, i, n;
     void                 *flag = NULL;
 
-#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     if (ngx_autocert_sigalgs_conn_index != -1) {
         /* cert_cb cannot read raw ClientHello extensions. */
         if (SSL_client_hello_get0_ext(ssl_conn,
@@ -483,7 +532,6 @@ ngx_http_autocert_record_client_hello(SSL *ssl_conn, int *ad, void *arg)
         }
         flag = NULL;
     }
-#endif
 
     if (arg == NULL) {
         return SSL_CLIENT_HELLO_SUCCESS;
@@ -792,6 +840,19 @@ ngx_http_autocert_serve_vhost(ngx_conf_t *cf, ngx_http_core_srv_conf_t *cscf,
 }
 
 
+/*
+ * Whether to record signature_algorithms_cert on a build without the native
+ * dispatcher. SSL_CTX_set_client_hello_cb() replaces a callback another module
+ * may have set, so set one for this only where the credential API needs the
+ * list or tls-alpn-01 makes the module set its callback anyway.
+ */
+static ngx_flag_t
+ngx_autocert_observe_sigalgs(ngx_flag_t credentials, ngx_shm_zone_t *alpn_zone)
+{
+    return credentials || alpn_zone != NULL;
+}
+
+
 ngx_int_t
 ngx_http_autocert_serve_init(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf)
@@ -803,7 +864,7 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     ngx_http_ssl_srv_conf_t       *sscf;
     ngx_autocert_serve_ctx_t      *sctx;
     ngx_autocert_serve_vhost_t    *shared, *vhost;
-    ngx_flag_t                     observe_sigalgs = 0;
+    ngx_flag_t                     credentials = 0, observe_sigalgs;
 #if (NGX_AUTOCERT_HAVE_NATIVE_CLIENT_HELLO)
     ngx_flag_t                     pqc, require;
 #endif
@@ -825,7 +886,16 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
 
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     ngx_autocert_tls_credential_api(&ngx_autocert_credential_api);
-    observe_sigalgs = ngx_autocert_credential_api.add != NULL;
+    credentials = ngx_autocert_credential_api.add != NULL;
+#endif
+
+    /* Without the list, cert_cb checks signature_algorithms only. The native
+     * dispatcher chains callbacks, so it can always record. */
+    observe_sigalgs = ngx_autocert_observe_sigalgs(credentials,
+                                                   sctx->alpn_zone);
+#if (NGX_AUTOCERT_HAVE_NATIVE_CLIENT_HELLO)
+    observe_sigalgs = 1;
+#endif
     if (observe_sigalgs && ngx_autocert_sigalgs_conn_index == -1) {
         ngx_autocert_sigalgs_conn_index =
             SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
@@ -835,10 +905,9 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
             return NGX_ERROR;
         }
     }
-#endif
 
 #if (NGX_AUTOCERT_REQUIRE_LANDMARK_TEST)
-    if (amcf->pqc_require && !observe_sigalgs) {
+    if (amcf->pqc_require && !credentials) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "autocert: landmark require test needs a shared "
                            "TLS backend with per-connection credentials");
@@ -1444,7 +1513,8 @@ ngx_autocert_cert_cb_register(ngx_int_t (*next)(SSL *ssl_conn, void *arg),
 static ngx_int_t
 ngx_http_autocert_cert_cb_delegate(SSL *ssl_conn, ngx_connection_t *c)
 {
-    ngx_int_t  rc;
+    ngx_int_t   rc;
+    ngx_uint_t  level;
 
     if (ngx_autocert_cert_cb_next == NULL
         || ngx_autocert_cert_cb_next_cycle != (ngx_cycle_t *) ngx_cycle)
@@ -1458,7 +1528,9 @@ ngx_http_autocert_cert_cb_delegate(SSL *ssl_conn, ngx_connection_t *c)
         /* A consumer that returns garbage must not be able to smuggle an
          * unvetted certificate onto the connection, nor silently suppress our
          * own lookup. Treat anything off-contract as "declined" and say so. */
-        ngx_log_error(NGX_LOG_ERR, c->log, 0,
+        level = ngx_autocert_cert_cb_garbage ? NGX_LOG_DEBUG : NGX_LOG_ERR;
+        ngx_autocert_cert_cb_garbage = 1;   /* once per worker */
+        ngx_log_error(level, c->log, 0,
                       "autocert: cert_cb consumer returned %i, expected "
                       "NGX_OK/NGX_DECLINED/NGX_ERROR; ignoring it", rc);
         return NGX_DECLINED;
@@ -1540,6 +1612,9 @@ ngx_http_autocert_local_ip(ngx_connection_t *c,
 static int
 ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 {
+    static ngx_autocert_log_stamp_t  pq_install_logged, pq_no_cert_logged,
+                                     slot_install_logged, no_installable_logged;
+    ngx_uint_t                       level;
     ngx_autocert_serve_vhost_t *vhost = arg;
     ngx_autocert_serve_ctx_t   *sctx = vhost->serve;
     ngx_connection_t          *c;
@@ -2022,7 +2097,8 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 
             SSL_certs_clear(ssl_conn);
             pq_failed = 1;
-            ngx_ssl_error(NGX_LOG_ERR, c->log, 0,
+            level = ngx_autocert_log_level(&pq_install_logged, 0, NGX_LOG_ERR);
+            ngx_ssl_error(level, c->log, 0,
                           "autocert: installing PQ standalone certificate "
                           "for \"%V\" failed%s", &host,
                           require_pq ? "" : ", serving EC/RSA");
@@ -2044,20 +2120,19 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         /* Reload failures retain the last-good slot, but time still advances.
          * Select currently valid slots before clearing the inherited bootstrap,
          * using the same time for selection and binding on this handshake. */
-        /* A validity compare that fails to allocate queues an error. */
-        ERR_set_mark();
         for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
             if (ngx_autocert_slot_usable(&cert->slots[s], now)) {
                 usable |= ((ngx_uint_t) 1U << s);
             }
         }
-        ERR_pop_to_mark();
         if (usable == 0) {
             if (pq_failed) {
                 /* The failed PQ install already dropped the inherited
                  * bootstrap cert, and there is no classical slot to present:
                  * fail closed rather than hand out an empty SSL. */
-                ngx_log_error(NGX_LOG_ERR, c->log, 0,
+                level = ngx_autocert_log_level(&pq_no_cert_logged, 0,
+                                               NGX_LOG_ERR);
+                ngx_log_error(level, c->log, 0,
                               "autocert: no usable cert for \"%V\" after a "
                               "failed PQ install", &host);
                 return 0;
@@ -2105,7 +2180,9 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                 || SSL_use_PrivateKey(ssl_conn, sl->key) != 1
                 || SSL_set1_chain(ssl_conn, sl->chain) != 1)
             {
-                ngx_log_error(NGX_LOG_ERR, c->log, 0,
+                level = ngx_autocert_log_level(&slot_install_logged, 0,
+                                               NGX_LOG_ERR);
+                ngx_log_error(level, c->log, 0,
                               "autocert: installing certificate for \"%V\" "
                               "(slot %ui) failed", &host, s);
                 return 0;
@@ -2117,7 +2194,9 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
             /* Defensive if selection and binding ever diverge: we already
              * cleared the inherited bootstrap cert, so returning 1 would hand
              * the client a certificate-less SSL. Fail the handshake. */
-            ngx_log_error(NGX_LOG_ERR, c->log, 0,
+            level = ngx_autocert_log_level(&no_installable_logged, 0,
+                                           NGX_LOG_ERR);
+            ngx_log_error(level, c->log, 0,
                           "autocert: no installable cert for \"%V\" after "
                           "clearing inherited certs", &host);
             return 0;
@@ -2128,14 +2207,118 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 }
 
 
-/* Availability survives renewal failures; the leaf's validity does not.
- * X509_cmp_time returns zero on malformed times, which must fail closed. */
+/*
+ * One validity bound as seconds since 1970, clamped to 0 ..
+ * NGX_MAX_TIME_T_VALUE. X509_cmp_time() keeps its strict format rules.
+ * NGX_DECLINED: the time does not parse; NGX_AGAIN: out of memory.
+ */
+static ngx_int_t
+ngx_autocert_time_parse(const ASN1_TIME *t, time_t *out)
+{
+    int        days, secs;
+    time_t     zero = 0;
+    int64_t    value;
+    struct tm  epoch, tm;
+
+    ERR_clear_error();
+
+    /* 0 is an error, not "equal"; only an allocation failure is transient. */
+    if (X509_cmp_time(t, &zero) == 0) {
+        return ngx_http_autocert_openssl_error_transient(0) ? NGX_AGAIN
+                                                            : NGX_DECLINED;
+    }
+
+    ngx_memzero(&epoch, sizeof(struct tm));
+    epoch.tm_year = 70;
+    epoch.tm_mday = 1;
+
+    if (ASN1_TIME_to_tm(t, &tm) != 1
+        || OPENSSL_gmtime_diff(&days, &secs, &epoch, &tm) != 1)
+    {
+        return NGX_DECLINED;
+    }
+
+    value = (int64_t) days * 86400 + secs;
+
+    if (value < 0) {
+        value = 0;
+
+    } else if (value > (int64_t) NGX_MAX_TIME_T_VALUE) {
+        value = (int64_t) NGX_MAX_TIME_T_VALUE;
+    }
+
+    *out = (time_t) value;
+
+    return NGX_OK;
+}
+
+
+/* Both bounds of one certificate. A time that does not parse leaves 0, 0:
+ * never usable. NGX_AGAIN: out of memory. */
+static ngx_int_t
+ngx_autocert_cert_window(X509 *cert, time_t *not_before, time_t *not_after)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_autocert_time_parse(X509_get0_notBefore(cert), not_before);
+
+    if (rc == NGX_OK) {
+        rc = ngx_autocert_time_parse(X509_get0_notAfter(cert), not_after);
+    }
+
+    if (rc != NGX_OK) {
+        *not_before = 0;
+        *not_after = 0;
+    }
+
+    return rc == NGX_AGAIN ? NGX_AGAIN : NGX_OK;
+}
+
+
+/*
+ * Parse the validity of a newly loaded generation, so that a handshake only
+ * compares numbers. NGX_AGAIN: out of memory, the load failed and is retried.
+ */
+static ngx_int_t
+ngx_autocert_slot_validity(ngx_autocert_slot_t *sl)
+{
+    int     i, n;
+    time_t  not_before, not_after;
+
+    if (ngx_autocert_cert_window(sl->cert, &sl->not_before, &sl->not_after)
+        != NGX_OK)
+    {
+        return NGX_AGAIN;
+    }
+
+    sl->path_not_before = sl->not_before;
+    sl->path_not_after = sl->not_after;
+
+    n = (sl->chain != NULL) ? sk_X509_num(sl->chain) : 0;
+
+    for (i = 0; i < n; i++) {
+        if (ngx_autocert_cert_window(sk_X509_value(sl->chain, i), &not_before,
+                                     &not_after)
+            != NGX_OK)
+        {
+            return NGX_AGAIN;
+        }
+
+        sl->path_not_before = ngx_max(sl->path_not_before, not_before);
+        sl->path_not_after = ngx_min(sl->path_not_after, not_after);
+    }
+
+    return NGX_OK;
+}
+
+
+/* Availability survives renewal failures; the leaf's validity does not. The
+ * bounds are X509_cmp_time()'s: usable from notBefore, not at notAfter. */
 static ngx_int_t
 ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now)
 {
     return sl->cert != NULL && sl->key != NULL
-           && X509_cmp_time(X509_get0_notBefore(sl->cert), &now) < 0
-           && X509_cmp_time(X509_get0_notAfter(sl->cert), &now) > 0;
+           && sl->not_before <= now && sl->not_after > now;
 }
 
 
@@ -2221,25 +2404,26 @@ ngx_autocert_pq_client_trusts(SSL *ssl_conn, ngx_autocert_slot_t *sl)
 }
 
 
-#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
 /*
  * Without signature_algorithms_cert, TLS 1.3 uses signature_algorithms for
- * certificate signatures too. Compare the entire cached path with the
- * applicable peer list, independently of the CertificateVerify offer.
+ * certificate signatures too. Compare the cached schemes with the applicable
+ * peer list, independently of the CertificateVerify offer.
  */
 static ngx_uint_t
 ngx_autocert_pq_path_sigalgs(SSL *ssl_conn, ngx_uint_t required)
 {
     int            i;
     unsigned char  raw_sign, raw_hash;
-    ngx_uint_t     offered;
+    ngx_uint_t     offered = 0;
 
     if (required & NGX_AUTOCERT_CERT_SIGALGS_UNSUPPORTED) {
         return 0;
     }
 
-    offered = (ngx_uint_t) (uintptr_t) SSL_get_ex_data(ssl_conn,
+    if (ngx_autocert_sigalgs_conn_index != -1) {
+        offered = (ngx_uint_t) (uintptr_t) SSL_get_ex_data(ssl_conn,
                                               ngx_autocert_sigalgs_conn_index);
+    }
     if (offered != 0) {
         return (offered & required) == required;
     }
@@ -2256,7 +2440,6 @@ ngx_autocert_pq_path_sigalgs(SSL *ssl_conn, ngx_uint_t required)
 
     return required == 0;
 }
-#endif
 
 
 /*
@@ -2268,8 +2451,10 @@ ngx_autocert_pq_path_sigalgs(SSL *ssl_conn, ngx_uint_t required)
  * check_cert_usable()), CERT_PKEY_CA_SIGNATURE when every chain certificate's
  * signature does (tls1_check_sig_alg(); a client with no _cert list is held to
  * signature_algorithms), and CERT_PKEY_VALID once the leaf's signature and
- * parameter flags hold. For annotated paths, the cached scheme check
- * replaces the separate CA_SIGNATURE predicate. The latter misses issuer
+ * parameter flags hold. It does not judge the leaf's own signature for a
+ * client without a _cert list, so the cached schemes are checked as well,
+ * except for a leaf that carries a proof. For annotated paths they cover the
+ * whole path and replace the CA_SIGNATURE predicate, which misses issuer
  * curves and can reject pure signatures without a combined NID.
  */
 static ngx_uint_t
@@ -2287,10 +2472,13 @@ ngx_autocert_pq_chain_ok(SSL *ssl_conn, ngx_autocert_pq_variant_t *pv,
 
     sigalgs_ok = sk_X509_num(sl->chain) <= 0 || (rv & CERT_PKEY_CA_SIGNATURE);
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
-    if (pv->credential != NULL && !pv->mtc && (rv & CERT_PKEY_VALID)) {
-        sigalgs_ok = ngx_autocert_pq_path_sigalgs(ssl_conn, pv->cert_schemes);
+    if (pv->credential != NULL && !pv->mtc) {
+        sigalgs_ok = 1;
     }
 #endif
+    if (sigalgs_ok && !pv->mtc && (rv & CERT_PKEY_VALID)) {
+        sigalgs_ok = ngx_autocert_pq_path_sigalgs(ssl_conn, pv->cert_schemes);
+    }
 
     if (!sigalgs_ok || !(rv & CERT_PKEY_VALID)
         || !(rv & CERT_PKEY_EE_SIGNATURE))
@@ -2311,37 +2499,33 @@ ngx_autocert_pq_chain_ok(SSL *ssl_conn, ngx_autocert_pq_variant_t *pv,
  * literals), so an IP-literal SNI never selects it; a connection without SNI
  * is named by its configured local IP and needs an iPAddress SAN. The check
  * reads the SANs alone (ngx_autocert_pq_name_check()), and a wildcard SAN
- * covers one label. A failed check queues no error past this call.
+ * covers one label. A leaf whose Key Usage lacks digitalSignature cannot sign
+ * the handshake (RFC 8446, 4.4.2.2). A failed check queues no error past this
+ * call.
  */
 static ngx_uint_t
 ngx_autocert_pq_selectable(ngx_autocert_slot_t *sl, ngx_str_t *host,
     ngx_uint_t sni, time_t now)
 {
-    int        rc, i, n;
-    const X509 *x;
+    int  rc;
 
-    /* X509_cmp_time() queues ERR_R_MALLOC_FAILURE when its own allocation
-     * fails; one mark covers every exit below. */
+    /* The name check can queue an error; one mark covers every exit below. */
     ERR_set_mark();
     rc = 0;
 
-    if (!ngx_autocert_slot_usable(sl, now)) {
+    /* A client verifies every intermediate's window too. */
+    if (!ngx_autocert_slot_usable(sl, now)
+        || sl->path_not_before > now || sl->path_not_after <= now)
+    {
         goto done;
     }
 
-    /* A client verifies every intermediate's window too, with the leaf's
-     * fail-closed compare (a malformed time returns 0). */
-    n = (sl->chain != NULL) ? sk_X509_num(sl->chain) : 0;
-    for (i = 0; i < n; i++) {
-        x = sk_X509_value(sl->chain, i);
-        if (X509_cmp_time(X509_get0_notBefore(x), &now) >= 0
-            || X509_cmp_time(X509_get0_notAfter(x), &now) <= 0)
-        {
-            goto done;
-        }
+    if ((ngx_autocert_str_is_ip(host, NULL) != 0) == (sni != 0)) {
+        goto done;
     }
 
-    if ((ngx_autocert_str_is_ip(host, NULL) != 0) == (sni != 0)) {
+    /* All bits are set without the extension, none when it is malformed. */
+    if (!(X509_get_key_usage(sl->cert) & KU_DIGITAL_SIGNATURE)) {
         goto done;
     }
 
@@ -2470,9 +2654,11 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     X509               *leaf = NULL;
     STACK_OF(X509)     *chain = NULL;
     EVP_PKEY           *key = NULL;
+    ngx_autocert_slot_t next;
     ngx_int_t           chain_rc;
     ngx_int_t           rc = NGX_ERROR;
     ngx_pool_t         *tmp;
+    ngx_uint_t          level;
 
     /* Null so the cleanse at `done:` is safe if a PEM read fails. */
     ngx_str_null(&key_pem);
@@ -2547,7 +2733,8 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     }
     if (!S_ISREG(st.st_mode)) {
         ngx_autocert_close(fd);
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        level = ngx_autocert_log_level(&c->logged[slot], 1, NGX_LOG_ERR);
+        ngx_log_error(level, log, 0,
                       "autocert: stored fullchain \"%s\" is not a regular file",
                       chain_path);
         return NGX_ERROR;
@@ -2598,7 +2785,8 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
                              NULL);
     if (leaf == NULL) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        level = ngx_autocert_log_level(&c->logged[slot], 2, NGX_LOG_ERR);
+        ngx_log_error(level, log, 0,
                       "autocert: no leaf cert in \"%s\"", chain_path);
         goto done;
     }
@@ -2611,7 +2799,8 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     chain_rc = ngx_http_autocert_read_intermediates(bio, chain);
     if (chain_rc != NGX_OK) {
         if (chain_rc == NGX_ABORT) {
-            ngx_log_error(NGX_LOG_ERR, log, 0,
+            level = ngx_autocert_log_level(&c->logged[slot], 3, NGX_LOG_ERR);
+            ngx_log_error(level, log, 0,
                           "autocert: malformed certificate chain in \"%s\"",
                           chain_path);
         }
@@ -2627,7 +2816,8 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     key = PEM_read_bio_PrivateKey(bio, NULL,
                                    ngx_http_autocert_no_passphrase_cb, NULL);
     if (key == NULL) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        level = ngx_autocert_log_level(&c->logged[slot], 4, NGX_LOG_ERR);
+        ngx_log_error(level, log, 0,
                       "autocert: bad private key in \"%s\"", key_path);
         goto done;
     }
@@ -2640,14 +2830,16 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
 
         reason = ngx_autocert_pq_keyless_leaf(leaf, key, &final);
         if (!final) {
-            ngx_log_error(NGX_LOG_ERR, log, 0, "autocert: %s for \"%V\"",
+            level = ngx_autocert_log_level(&c->logged[slot], 5, NGX_LOG_ERR);
+            ngx_log_error(level, log, 0, "autocert: %s for \"%V\"",
                           reason, host);
             goto done;
         }
     }
 
     if (X509_check_private_key(leaf, key) != 1) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        level = ngx_autocert_log_level(&c->logged[slot], 6, NGX_LOG_ERR);
+        ngx_log_error(level, log, 0,
                       "autocert: key/cert mismatch for \"%V\"", host);
         goto done;
     }
@@ -2666,8 +2858,9 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         EVP_PKEY     *lpk = X509_get0_pubkey(leaf);
 
         if (lpk == NULL || EVP_PKEY_base_id(lpk) != want) {
+            level = ngx_autocert_log_level(&c->logged[slot], 7, NGX_LOG_WARN);
             ngx_log_error(
-                NGX_LOG_ERR, log, 0,
+                level, log, 0,
                 "autocert: stored leaf for \"%V\" is not the expected "
                 "key family for slot %ui; ignoring",
                 host, slot );
@@ -2682,7 +2875,8 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
      * carried in an iPAddress SAN; ngx_autocert_cert_covers dispatches by
      * identifier type. */
     if (!ngx_autocert_cert_covers(leaf, verify)) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        level = ngx_autocert_log_level(&c->logged[slot], 8, NGX_LOG_ERR);
+        ngx_log_error(level, log, 0,
                       "autocert: certificate identity mismatch for \"%V\" "
                       "(store \"%V\")", verify, host);
         goto done;
@@ -2696,9 +2890,21 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     if (X509_cmp_current_time(X509_get0_notBefore(leaf)) >= 0
         || X509_cmp_current_time(X509_get0_notAfter(leaf)) <= 0)
     {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        level = ngx_autocert_log_level(&c->logged[slot], 9, NGX_LOG_ERR);
+        ngx_log_error(level, log, 0,
                       "autocert: certificate for \"%V\" is not currently valid",
                       host);
+        goto done;
+    }
+
+    ngx_memzero(&next, sizeof(ngx_autocert_slot_t));
+    next.cert = leaf;
+    next.chain = chain;
+
+    if (ngx_autocert_slot_validity(&next) != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: out of memory reading the validity period "
+                      "for \"%V\"", host);
         goto done;
     }
 
@@ -2716,6 +2922,10 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     sl->cert = leaf;
     sl->chain = chain;
     sl->key = key;
+    sl->not_before = next.not_before;
+    sl->not_after = next.not_after;
+    sl->path_not_before = next.path_not_before;
+    sl->path_not_after = next.path_not_after;
     sl->mtime = st.st_mtime;
     sl->size = st.st_size;
     sl->uniq = st.st_ino;
@@ -2723,6 +2933,8 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     sl->mtime_ns = st.st_mtim.tv_nsec;
     sl->ctim = st.st_ctim;
 #endif
+
+    c->logged[slot].at = 0;   /* the next rejection is news again */
 
     leaf = NULL;                          /* ownership transferred */
     chain = NULL;
@@ -2769,13 +2981,13 @@ done:
 
 /*
  * PQC-10a: the private snapshots written by ngx_autocert_order_publish_pq() at
- * <store>/.pqc/<segment>/<variant>. A version 1 header in the fixed field
- * order of ngx_autocert_order_pq_header() (written into a 1152-byte buffer) is
+ * <store>/.pqc/<segment>/<variant>. A header in the fixed field order of
+ * ngx_autocert_order_pq_header(), at most NGX_AUTOCERT_PQ_HEADER_MAX bytes, is
  * followed by exactly chain_bytes of the CA certificate response and key_bytes
- * of PKCS#8 PEM. The response is bounded by the ACME receive cap (256 KiB);
- * 16 KiB covers the key PEM.
+ * of PKCS#8 PEM. Version 1, from before the generation id, is still read. The
+ * response is bounded by the ACME receive cap (256 KiB); 16 KiB covers the key
+ * PEM.
  */
-#define NGX_AUTOCERT_PQ_HEADER_MAX    1152
 #define NGX_AUTOCERT_PQ_SNAPSHOT_MAX                                         \
     (NGX_AUTOCERT_PQ_HEADER_MAX + 256 * 1024 + 16 * 1024)
 #define NGX_AUTOCERT_PQ_COUNT_DIGITS  7
@@ -2811,7 +3023,8 @@ typedef char ngx_autocert_pq_variants_match_alt_max[
 #define NGX_AUTOCERT_PQ_F_PROOF       12
 #define NGX_AUTOCERT_PQ_F_CHAIN       16
 #define NGX_AUTOCERT_PQ_F_KEY         17
-#define NGX_AUTOCERT_PQ_NFIELDS       18
+#define NGX_AUTOCERT_PQ_F_CHAIN_EXPIRY  18    /* version 2 only */
+#define NGX_AUTOCERT_PQ_NFIELDS       19
 
 static const ngx_str_t  ngx_autocert_pq_fields[NGX_AUTOCERT_PQ_NFIELDS] = {
     ngx_string("variant"), ngx_string("algorithm"), ngx_string("identifier"),
@@ -2821,18 +3034,28 @@ static const ngx_str_t  ngx_autocert_pq_fields[NGX_AUTOCERT_PQ_NFIELDS] = {
     ngx_string("not_before"), ngx_string("not_after"), ngx_string("trust"),
     ngx_string("proof"), ngx_string("anchor_sha256"),
     ngx_string("landmarks_sha256"), ngx_string("subtrees_sha256"),
-    ngx_string("chain_bytes"), ngx_string("key_bytes")
+    ngx_string("chain_bytes"), ngx_string("key_bytes"),
+    ngx_string("chain_not_after")
 };
+
+/* A version 2 file starts with this, the generation id and a newline. */
+static const ngx_str_t  ngx_autocert_pq_v2 =
+    ngx_string("autocert-pq 2\ngeneration=");
+
+#define NGX_AUTOCERT_PQ_PREFIX_LEN                                           \
+    (sizeof("autocert-pq 2\ngeneration=") - 1                                \
+     + NGX_AUTOCERT_PQ_GENERATION_LEN + 1)
 
 typedef struct {
     ngx_str_t   identifier;
     ngx_str_t   not_before;   /* raw header values, see ngx_autocert_pqdue.h */
     ngx_str_t   not_after;
+    ngx_str_t   chain_not_after;   /* empty in version 1 */
     size_t      header_len;   /* including the blank terminator line */
     size_t      chain_bytes;
     size_t      key_bytes;
-#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     ngx_uint_t  mtc;
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     ngx_uint_t  x509;
 #endif
 } ngx_autocert_pq_header_t;
@@ -2902,6 +3125,65 @@ ngx_autocert_pq_value_is(ngx_str_t *value, const char *want)
 }
 
 
+/* The generation id in the first bytes of a version 2 file, else NULL. */
+static u_char *
+ngx_autocert_pq_generation(u_char *data, size_t len)
+{
+    u_char      *id;
+    ngx_uint_t   i;
+
+    if (len < NGX_AUTOCERT_PQ_PREFIX_LEN
+        || ngx_memcmp(data, ngx_autocert_pq_v2.data, ngx_autocert_pq_v2.len)
+           != 0)
+    {
+        return NULL;
+    }
+
+    id = data + ngx_autocert_pq_v2.len;
+
+    for (i = 0; i < NGX_AUTOCERT_PQ_GENERATION_LEN; i++) {
+        if ((id[i] < '0' || id[i] > '9') && (id[i] < 'a' || id[i] > 'f')) {
+            return NULL;
+        }
+    }
+
+    return id[i] == '\n' ? id : NULL;
+}
+
+
+/*
+ * The header's validity for renewal: from the leaf's notBefore to the
+ * earliest expiry of the stored chain. Version 1 has only the leaf's.
+ */
+static const char *
+ngx_autocert_pq_header_validity(ngx_autocert_pq_header_t *h,
+    time_t *not_before, time_t *not_after)
+{
+    time_t  leaf;
+
+    if (ngx_autocert_pq_time_parse(h->not_before.data, h->not_before.len,
+                                   not_before) != NGX_OK
+        || ngx_autocert_pq_time_parse(h->not_after.data, h->not_after.len,
+                                      &leaf) != NGX_OK)
+    {
+        return "malformed validity";
+    }
+
+    *not_after = leaf;
+
+    if (h->chain_not_after.len != 0
+        && (ngx_autocert_pq_time_parse(h->chain_not_after.data,
+                                       h->chain_not_after.len, not_after)
+            != NGX_OK
+            || *not_after > leaf))
+    {
+        return "malformed validity";
+    }
+
+    return NULL;
+}
+
+
 /*
  * Field semantics, after ngx_autocert_pq_parse_header() fixed the layout. The
  * variant must be the one whose file name was opened: a snapshot copied or
@@ -2945,10 +3227,11 @@ ngx_autocert_pq_check_header(ngx_str_t *value, size_t len,
     h->identifier = value[NGX_AUTOCERT_PQ_F_IDENTIFIER];
     h->not_before = value[NGX_AUTOCERT_PQ_F_NOT_BEFORE];
     h->not_after = value[NGX_AUTOCERT_PQ_F_NOT_AFTER];
-#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    h->chain_not_after = value[NGX_AUTOCERT_PQ_F_CHAIN_EXPIRY];
     h->mtc = ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_TRUST], "mtc")
              && ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_PROOF],
                                          "verified");
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     h->x509 = ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_TRUST], "x509")
               && ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_PROOF],
                                           "absent");
@@ -2958,29 +3241,36 @@ ngx_autocert_pq_check_header(ngx_str_t *value, size_t len,
 
 
 /*
- * Strict version 1 layout: the exact first line, every field once in writer
- * order, and the blank terminator line inside the header cap.
+ * Strict layout: the exact first line, every field of that version once in
+ * writer order, and the blank terminator line inside the header cap.
  */
 static const char *
 ngx_autocert_pq_parse_header(u_char *data, size_t len,
     const ngx_str_t *variant, ngx_autocert_pq_header_t *h)
 {
     u_char       *p, *end, *eol;
-    ngx_uint_t    i;
+    ngx_uint_t    i, nfields;
     ngx_str_t     value[NGX_AUTOCERT_PQ_NFIELDS];
     static const  ngx_str_t  magic = ngx_string("autocert-pq 1\n");
 
     end = data + ngx_min(len, NGX_AUTOCERT_PQ_HEADER_MAX);
 
-    if ((size_t) (end - data) < magic.len
-        || ngx_memcmp(data, magic.data, magic.len) != 0)
+    if (ngx_autocert_pq_generation(data, end - data) != NULL) {
+        p = data + NGX_AUTOCERT_PQ_PREFIX_LEN;
+        nfields = NGX_AUTOCERT_PQ_NFIELDS;
+
+    } else if ((size_t) (end - data) >= magic.len
+               && ngx_memcmp(data, magic.data, magic.len) == 0)
     {
+        p = data + magic.len;
+        nfields = NGX_AUTOCERT_PQ_F_CHAIN_EXPIRY;
+        ngx_str_null(&value[NGX_AUTOCERT_PQ_F_CHAIN_EXPIRY]);
+
+    } else {
         return "unsupported header version";
     }
 
-    p = data + magic.len;
-
-    for (i = 0; i < NGX_AUTOCERT_PQ_NFIELDS; i++) {
+    for (i = 0; i < nfields; i++) {
         eol = ngx_strlchr(p, end, '\n');
         if (eol == NULL) {
             return "unterminated header";
@@ -3066,6 +3356,10 @@ ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key, ngx_uint_t *final)
 }
 
 
+/* Compared by address: ngx_autocert_pq_snapshot_content(). */
+static const char  ngx_autocert_pq_not_yet_valid[] = "leaf is not yet valid";
+
+
 /*
  * Every SNI that maps to this store entry shares the PQ slot, so bind the leaf
  * to the recorded identifier, never to whichever SNI missed first: a wildcard
@@ -3140,7 +3434,7 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
 
     if (cmp > 0) {
         *final = 0;
-        return "leaf is not yet valid";
+        return ngx_autocert_pq_not_yet_valid;
     }
 
     return NULL;
@@ -3447,12 +3741,13 @@ done:
 
     return rc;
 }
+#endif
 
 
 /*
  * Bind ECDSA to the authenticated issuer key's curve as well as the digest
  * in the certificate. If the issuer is absent or the scheme cannot be
- * established, the annotated path is ineligible. This includes RSA-PSS,
+ * established, the path is ineligible. This includes RSA-PSS,
  * which needs both the issuer SPKI form and the signature parameters.
  */
 static ngx_uint_t
@@ -3504,6 +3799,7 @@ ngx_autocert_pq_read_cert_scheme(X509 *cert, X509 *issuer)
 }
 
 
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
 /* The backend sends the same leaf-first path that was parsed and cached. */
 static ngx_uint_t
 ngx_autocert_pq_read_path_schemes(ngx_autocert_slot_t *sl)
@@ -3537,12 +3833,14 @@ ngx_autocert_pq_read_path_schemes(ngx_autocert_slot_t *sl)
  * encoding are not final. The held generation is replaced only on success, so
  * a rejected replacement keeps the last good one. The whole read buffer holds
  * a private key: it is cleansed on every path, before the caller frees it.
+ * Its first `have` bytes were already read from fd.
  */
 static const char *
 ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     int fd, ngx_autocert_stat_t *st, ngx_str_t *store, time_t now,
-    ngx_uint_t *final, u_char *buf, ngx_log_t *log)
+    ngx_uint_t *final, u_char *buf, size_t have, ngx_log_t *log)
 {
+    u_char                   *generation;
     const char               *reason;
     ngx_str_t                 data;
     ngx_autocert_slot_t       sl;
@@ -3550,8 +3848,8 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     ngx_int_t                  tai;
     SSL_CREDENTIAL            *credential = NULL;
-    ngx_uint_t                 cert_schemes = 0;
 #endif
+    ngx_uint_t                 cert_schemes = 0;
 
     *final = 0;
 
@@ -3561,11 +3859,22 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     ngx_memzero(&h, sizeof(ngx_autocert_pq_header_t));
 
     /* A short read may hold part of the key: cleansed below like the rest. */
-    if (ngx_autocert_read(fd, buf, data.len) != (ssize_t) data.len) {
+    if (ngx_autocert_read(fd, buf + have, data.len - have)
+        != (ssize_t) (data.len - have))
+    {
         reason = "read failed";
 
     } else {
         *final = 1;
+
+        generation = ngx_autocert_pq_generation(buf, data.len);
+        if (generation != NULL) {
+            ngx_memcpy(pv->seen_generation, generation,
+                       NGX_AUTOCERT_PQ_GENERATION_LEN);
+        } else {
+            ngx_memzero(pv->seen_generation, NGX_AUTOCERT_PQ_GENERATION_LEN);
+        }
+
         reason = ngx_autocert_pq_parse_header(data.data, data.len,
                                               &ngx_autocert_pq_variants[v],
                                               &h);
@@ -3580,17 +3889,16 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         }
     }
 
+    if (reason == NULL && ngx_autocert_slot_validity(&sl) != NGX_OK) {
+        ngx_autocert_slot_release(&sl);
+        *final = 0;
+        reason = "could not read the validity period";
+    }
+
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     if (reason == NULL) {
         tai = ngx_autocert_pq_tai_credential(data.data + h.header_len,
                                              &h, &sl, v, &credential);
-        if (credential != NULL && !h.mtc) {
-            cert_schemes = ngx_autocert_pq_read_path_schemes(&sl);
-            if (ngx_http_autocert_openssl_error_transient(0)) {
-                ngx_autocert_credential_api.release(credential);
-                tai = NGX_ERROR;
-            }
-        }
         if (tai == NGX_ERROR) {
             ngx_autocert_slot_release(&sl);
             *final = 0;
@@ -3598,6 +3906,31 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         }
     }
 #endif
+
+    /* A proof has no signature scheme. */
+    if (reason == NULL && !h.mtc) {
+        ERR_clear_error();
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+        if (credential != NULL) {
+            cert_schemes = ngx_autocert_pq_read_path_schemes(&sl);
+        } else
+#endif
+        {
+            cert_schemes = ngx_autocert_pq_read_cert_scheme(sl.cert,
+                                                sk_X509_value(sl.chain, 0));
+        }
+
+        if (ngx_http_autocert_openssl_error_transient(0)) {
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+            if (credential != NULL) {
+                ngx_autocert_credential_api.release(credential);
+            }
+#endif
+            ngx_autocert_slot_release(&sl);
+            *final = 0;
+            reason = "could not read the leaf signature scheme";
+        }
+    }
 
     if (reason == NULL) {
         /* Generation swap: the previous one is released only now. */
@@ -3608,9 +3941,9 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         pv->slot = sl;
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
         pv->credential = credential;
+#endif
         pv->cert_schemes = cert_schemes;
         pv->mtc = h.mtc != 0;
-#endif
         ngx_autocert_cache_pq_bytes += st->st_size;
 
         ngx_log_error(NGX_LOG_NOTICE, log, 0,
@@ -3660,8 +3993,8 @@ ngx_autocert_cache_pq_absent(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
  * mtime, size and inode, and where stat reports them the same sub-second
  * mtime and change time. Two publishes between scans can leave a file on a
  * reused inode with the recorded size and mtime second; the finer times
- * tell it apart unless they collide too. Only a publisher generation id
- * would make the check exact.
+ * tell it apart unless they collide too. The caller then compares the
+ * generation id, which makes the check exact for version 2 files.
  */
 static ngx_inline ngx_uint_t
 ngx_autocert_cache_pq_seen(ngx_autocert_pq_variant_t *pv,
@@ -3676,6 +4009,23 @@ ngx_autocert_cache_pq_seen(ngx_autocert_pq_variant_t *pv,
            && pv->seen_ctime.tv_nsec == st->st_ctim.tv_nsec
 #endif
            ;
+}
+
+
+/* Do the first bytes of a file carry the id of the last verdict's file? */
+static ngx_uint_t
+ngx_autocert_cache_pq_same(ngx_autocert_pq_variant_t *pv, u_char *head,
+    size_t len)
+{
+    u_char  *generation;
+
+    generation = ngx_autocert_pq_generation(head, len);
+    if (generation == NULL) {
+        return pv->seen_generation[0] == '\0';
+    }
+
+    return ngx_memcmp(pv->seen_generation, generation,
+                      NGX_AUTOCERT_PQ_GENERATION_LEN) == 0;
 }
 
 
@@ -3783,16 +4133,194 @@ ngx_autocert_cache_pq_open(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 
 
 /*
+ * Files whose content worker 0 already checked for renewal, so a sweep reads
+ * an unchanged one no further than its header. Keyed by the path's hash; a
+ * hash collision only repeats a check, as the file identity must match too.
+ */
+#define NGX_AUTOCERT_PQ_CHECKED_MAX    2048
+#define NGX_AUTOCERT_PQ_CHECKED_PROBE  8
+#define NGX_AUTOCERT_PQ_CHECKED_IDLE   86400
+
+typedef struct {
+    uint32_t     key;
+    time_t       used;
+    uint64_t     file[6];       /* size (0: free entry), mtime, inode and,
+                                 * where stat has them, the finer times */
+    u_char       generation[NGX_AUTOCERT_PQ_GENERATION_LEN];
+    const char  *reason;        /* static string; NULL: usable */
+} ngx_autocert_pq_checked_t;
+
+static ngx_autocert_pq_checked_t
+    ngx_autocert_pq_checked[NGX_AUTOCERT_PQ_CHECKED_MAX];
+
+
+/*
+ * The entry for `key`, else a free one, else one of a name not seen for a
+ * day. NULL when all are in use: evicting a live name would make every sweep
+ * read every file again.
+ */
+static ngx_autocert_pq_checked_t *
+ngx_autocert_pq_checked_entry(uint32_t key, time_t now)
+{
+    ngx_uint_t                  i;
+    ngx_autocert_pq_checked_t  *e, *unused = NULL, *idle = NULL;
+
+    for (i = 0; i < NGX_AUTOCERT_PQ_CHECKED_PROBE; i++) {
+        e = &ngx_autocert_pq_checked[(key % NGX_AUTOCERT_PQ_CHECKED_MAX + i)
+                                     % NGX_AUTOCERT_PQ_CHECKED_MAX];
+
+        if (e->file[0] == 0) {
+            if (unused == NULL) {
+                unused = e;
+            }
+
+        } else if (e->key == key) {
+            return e;
+
+        } else if (idle == NULL
+                   && now - e->used > NGX_AUTOCERT_PQ_CHECKED_IDLE)
+        {
+            idle = e;
+        }
+    }
+
+    return unused != NULL ? unused : idle;
+}
+
+
+/*
+ * Would the chain and key of the snapshot open on `fd` load? Its header is
+ * accepted and its first `want` bytes are in `buf`. NGX_OK also when no
+ * entry is free to remember the answer; NGX_DECLINED sets *reason, a verdict
+ * on the complete content; NGX_AGAIN is a read or allocation failure, logged
+ * here and not remembered. The leaf is judged one second before the header's
+ * notAfter, not now: a header date later than the leaf's is damage that would
+ * postpone the renewal.
+ */
+static ngx_int_t
+ngx_autocert_pq_snapshot_content(u_char *path, int fd,
+    ngx_autocert_stat_t *st, u_char *buf, size_t want, const char **reason,
+    ngx_log_t *log)
+{
+    time_t                      now = ngx_time(), leaf_na = 0;
+    uint32_t                    key;
+    uint64_t                    file[6];
+    ngx_str_t                   data;
+    ngx_uint_t                  final = 1;
+    u_char                     *id;
+    u_char                      generation[NGX_AUTOCERT_PQ_GENERATION_LEN];
+    ngx_autocert_slot_t         sl;
+    ngx_autocert_pq_header_t    h;
+    ngx_autocert_pq_checked_t  *e;
+
+    ngx_memzero(file, sizeof(file));
+    file[0] = (uint64_t) st->st_size;
+    file[1] = (uint64_t) st->st_mtime;
+    file[2] = (uint64_t) st->st_ino;
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+    file[3] = (uint64_t) st->st_mtim.tv_nsec;
+    file[4] = (uint64_t) st->st_ctim.tv_sec;
+    file[5] = (uint64_t) st->st_ctim.tv_nsec;
+#endif
+
+    ngx_memzero(generation, sizeof(generation));
+    id = ngx_autocert_pq_generation(buf, want);
+    if (id != NULL) {
+        ngx_memcpy(generation, id, sizeof(generation));
+    }
+
+    key = ngx_autocert_pq_jitter_seed(path, ngx_strlen(path));
+    e = ngx_autocert_pq_checked_entry(key, now);
+    if (e == NULL) {
+        return NGX_OK;
+    }
+
+    if (e->key == key
+        && ngx_memcmp(e->file, file, sizeof(file)) == 0
+        && ngx_memcmp(e->generation, generation, sizeof(generation)) == 0)
+    {
+        e->used = now;
+        *reason = e->reason;
+        return *reason == NULL ? NGX_OK : NGX_DECLINED;
+    }
+
+    ngx_memzero(&sl, sizeof(ngx_autocert_slot_t));
+    ngx_memzero(&h, sizeof(ngx_autocert_pq_header_t));
+
+    data.len = (size_t) st->st_size;
+    data.data = ngx_alloc(data.len, log);
+    if (data.data == NULL) {
+        return NGX_AGAIN;
+    }
+
+    ngx_memcpy(data.data, buf, want);
+
+    if (data.len > want
+        && ngx_autocert_read(fd, data.data + want, data.len - want)
+           != (ssize_t) (data.len - want))
+    {
+        *reason = "read failed";
+        final = 0;
+
+    } else {
+        *reason = ngx_autocert_pq_parse_header(data.data, data.len,
+                                               &ngx_autocert_pq_variants[0],
+                                               &h);
+        if (*reason == NULL
+            && ngx_autocert_pq_time_parse(h.not_after.data, h.not_after.len,
+                                          &leaf_na) != NGX_OK)
+        {
+            *reason = "malformed validity";
+        }
+
+        if (*reason == NULL) {
+            *reason = ngx_autocert_pq_payload(data.data, &h, leaf_na - 1,
+                                              &sl, &final);
+            if (*reason == ngx_autocert_pq_not_yet_valid) {
+                final = 1;          /* the dates contradict each other */
+            }
+        }
+
+        if (*reason == NULL) {
+            ngx_autocert_slot_release(&sl);
+        }
+    }
+
+    ngx_http_autocert_cleanse(&data);
+    ngx_free(data.data);
+    ERR_clear_error();
+
+    if (!final) {
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+                      "autocert: cannot check PQ standalone snapshot \"%s\" "
+                      "(%s)", path, *reason);
+        return NGX_AGAIN;
+    }
+
+    e->key = key;
+    e->used = now;
+    ngx_memcpy(e->file, file, sizeof(file));
+    ngx_memcpy(e->generation, generation, sizeof(generation));
+    e->reason = *reason;
+
+    return *reason == NULL ? NGX_OK : NGX_DECLINED;
+}
+
+
+/*
  * PQC-11a: the stored standalone snapshot's validity for the renewal
  * scheduler, read like a cold cache load but only up to the header cap: the
- * same open, file policy, strict header parser and identifier check, never
- * the key or chain. NGX_OK fills *not_before and *not_after; NGX_DECLINED
+ * same open, file policy, strict header parser and identifier check. Worker
+ * 0, which runs the scheduler, also checks once per file that the chain and
+ * key would load, unless the dates alone make the name due: a read error must
+ * not hold up that renewal. NGX_OK fills *not_before and *not_after, the
+ * earliest expiry in the stored chain; NGX_DECLINED
  * means there is no usable snapshot (absent, refused by policy including a
- * leaf symlink, a socket or EACCES/EPERM open, malformed), so an order is
- * due, bounded by the order backoff; NGX_AGAIN is a transient failure (other
- * open errors, stat, short read) the scheduler retries on a later sweep
- * without ordering; NGX_ABORT means the store key cannot name a snapshot path
- * (unsafe key, path too long), which no retry fixes.
+ * leaf symlink, a socket or EACCES/EPERM open, malformed, damaged), so an
+ * order is due, bounded by the order backoff; NGX_AGAIN is a transient failure
+ * (other open errors, stat, short read, no memory) the scheduler retries on a
+ * later sweep without ordering; NGX_ABORT means the store key cannot name a
+ * snapshot path (unsafe key, path too long), which no retry fixes.
  */
 ngx_int_t
 ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
@@ -3801,6 +4329,7 @@ ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
     int                        fd, err;
     size_t                     want;
     ssize_t                    n;
+    ngx_int_t                  rc;
     const char                *reason;
     ngx_autocert_stat_t        st;
     ngx_autocert_pq_header_t   h;
@@ -3857,9 +4386,9 @@ ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
 
     want = ngx_min((size_t) st.st_size, sizeof(buf));
     n = ngx_autocert_read(fd, buf, want);
-    ngx_autocert_close(fd);
 
     if (n != (ssize_t) want) {
+        ngx_autocert_close(fd);
         ngx_explicit_memzero(buf, sizeof(buf));
         ngx_log_error(NGX_LOG_WARN, log, 0,
                       "autocert: cannot read PQ standalone snapshot \"%s\"",
@@ -3875,25 +4404,42 @@ ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
     if (reason == NULL) {
         reason = ngx_autocert_pq_identifier(&h.identifier, store);
     }
-    if (reason == NULL
-        && (ngx_autocert_pq_time_parse(h.not_before.data, h.not_before.len,
-                                       not_before) != NGX_OK
-            || ngx_autocert_pq_time_parse(h.not_after.data, h.not_after.len,
-                                          not_after) != NGX_OK))
-    {
-        reason = "malformed validity";
+    if (reason == NULL) {
+        reason = ngx_autocert_pq_header_validity(&h, not_before, not_after);
     }
+
+    rc = reason == NULL ? NGX_OK : NGX_DECLINED;
+
+    if (rc == NGX_OK
+        && ngx_worker == 0
+        && *not_after > *not_before
+        && ngx_time() < ngx_autocert_pq_renew_at(*not_before, *not_after, 0))
+    {
+        rc = ngx_autocert_pq_snapshot_content(path, fd, &st, buf, want,
+                                              &reason, log);
+
+        /* The driver's jitter can make the name due already: a read that
+         * failed for now must not delay that order. */
+        if (rc == NGX_AGAIN
+            && ngx_time() >= ngx_autocert_pq_renew_at(*not_before, *not_after,
+                                                      1000))
+        {
+            rc = NGX_OK;
+        }
+    }
+
+    ngx_autocert_close(fd);
 
     /* A short header leaves part of the payload, possibly key bytes, here. */
     ngx_explicit_memzero(buf, sizeof(buf));
 
-    if (reason == NULL) {
-        return NGX_OK;
+    if (rc != NGX_DECLINED) {
+        return rc;
     }
 
 invalid:
 
-    ngx_log_error(NGX_LOG_NOTICE, log, 0,
+    ngx_log_error(NGX_LOG_WARN, log, 0,
                   "autocert: PQ standalone snapshot for \"%V\" is not usable "
                   "for renewal (%s); ordering", store, reason);
     return NGX_DECLINED;
@@ -3919,7 +4465,7 @@ ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
     ngx_pool_t *pool, ngx_str_t *certid, time_t *not_before,
     time_t *not_after, ngx_log_t *log)
 {
-    int                         fd, der_len;
+    int                         fd, der_len, crit;
     BIO                        *bio = NULL;
     X509                       *leaf = NULL;
     size_t                      want, need, off, slen;
@@ -3927,10 +4473,10 @@ ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
     u_char                     *data, *der = NULL, *p;
     ngx_int_t                   rc;
     const char                 *reason;
+    AUTHORITY_KEYID            *akid = NULL;
     ngx_autocert_stat_t         st;
     const ASN1_INTEGER         *serial;
     ngx_autocert_pq_header_t    h;
-    const ASN1_OCTET_STRING    *keyid;
     u_char                      path[NGX_MAX_PATH];
     u_char                      buf[NGX_AUTOCERT_PQ_HEADER_MAX];
 
@@ -3966,13 +4512,8 @@ ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
     if (rc == NGX_OK && reason == NULL) {
         reason = ngx_autocert_pq_identifier(&h.identifier, store);
     }
-    if (rc == NGX_OK && reason == NULL
-        && (ngx_autocert_pq_time_parse(h.not_before.data, h.not_before.len,
-                                       not_before) != NGX_OK
-            || ngx_autocert_pq_time_parse(h.not_after.data, h.not_after.len,
-                                          not_after) != NGX_OK))
-    {
-        reason = "malformed validity";
+    if (rc == NGX_OK && reason == NULL) {
+        reason = ngx_autocert_pq_header_validity(&h, not_before, not_after);
     }
 
     data = NULL;
@@ -4032,9 +4573,19 @@ ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
 
     rc = NGX_DECLINED;
 
-    keyid = X509_get0_authority_key_id(leaf);
+    /* Decoded here, not by X509_get0_authority_key_id(): that one reports a
+     * failed allocation like a missing extension (crit -1). */
+    ERR_clear_error();
+    akid = X509_get_ext_d2i(leaf, NID_authority_key_identifier, &crit, NULL);
+    if (akid == NULL && crit != -1
+        && ngx_http_autocert_openssl_error_transient(0))
+    {
+        rc = NGX_ERROR;
+        goto done;
+    }
+
     serial = X509_get0_serialNumber(leaf);
-    if (keyid == NULL || serial == NULL) {
+    if (akid == NULL || akid->keyid == NULL || serial == NULL) {
         goto done;
     }
 
@@ -4056,14 +4607,16 @@ ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
 
     certid->len = ngx_autocert_ari_certid(certid->data,
                                           NGX_AUTOCERT_ARI_CERTID_MAX,
-                                          ASN1_STRING_get0_data(keyid),
-                                          (size_t) ASN1_STRING_length(keyid),
+                                          ASN1_STRING_get0_data(akid->keyid),
+                                          (size_t)
+                                              ASN1_STRING_length(akid->keyid),
                                           p, slen);
     rc = certid->len != 0 ? NGX_OK : NGX_DECLINED;
 
 done:
 
     OPENSSL_free(der);
+    AUTHORITY_KEYID_free(akid);
     X509_free(leaf);
     BIO_free(bio);
     ngx_explicit_memzero(data, need);
@@ -4075,12 +4628,14 @@ done:
 
 /*
  * Open variant `v` and compare the pinned file with the last one given a
- * verdict, by the identity ngx_autocert_cache_pq_seen() compares. Returns
+ * verdict, by the identity ngx_autocert_cache_pq_seen() compares and, when
+ * that matches, by the generation id in the file's first bytes. Returns
  * NGX_OK when there is nothing to report (adopted, unchanged, absent or
  * replaced while opening), NGX_DECLINED for a final reject and NGX_AGAIN for a
  * transient failure, both with *reason set, and NGX_BUSY when the load budget
  * denied the read (the caller marks it owed). An unchanged or absent file
- * costs one open (and fstat), and no charge. Every actual read costs one load
+ * costs one open, fstat and a read of those bytes, and no charge; when they
+ * cannot be read, the failure is transient. Every full read costs one load
  * unit: *paid, when set, is the unit the admission already charged, spent on
  * the first read and then cleared. An unpaid read asks the budget before
  * any allocation, on a copy of its state, so a denied read is owed, never
@@ -4097,6 +4652,8 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 {
     int                  fd;
     u_char               path[NGX_MAX_PATH];
+    u_char               head[NGX_AUTOCERT_PQ_PREFIX_LEN];
+    size_t               have = 0;
     ngx_int_t            rc;
     ngx_uint_t              final;
     u_char                 *buf;
@@ -4121,11 +4678,22 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     }
 
     if (ngx_autocert_cache_pq_seen(pv, &st)) {
-        ngx_autocert_close(fd);
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, 0,
-                       "autocert: PQ %V snapshot for \"%V\" unchanged",
-                       &ngx_autocert_pq_variants[v], store);
-        return NGX_OK;
+        /* Shorter than any valid header, so never key bytes. */
+        have = ngx_min((size_t) st.st_size, sizeof(head));
+
+        if (ngx_autocert_read(fd, head, have) != (ssize_t) have) {
+            ngx_autocert_close(fd);
+            *reason = "read failed";
+            return NGX_AGAIN;
+        }
+
+        if (ngx_autocert_cache_pq_same(pv, head, have)) {
+            ngx_autocert_close(fd);
+            ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, 0,
+                           "autocert: PQ %V snapshot for \"%V\" unchanged",
+                           &ngx_autocert_pq_variants[v], store);
+            return NGX_OK;
+        }
     }
 
     /* The file differs from the verdict on record, so forget that verdict
@@ -4185,10 +4753,12 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         ngx_autocert_cache_loadcap = cap;
     }
 
+    ngx_memcpy(buf, head, have);
+
     /* Read the pinned fd: the recorded identity and the bytes describe one
      * file even while a publisher renames a new one into place. */
     *reason = ngx_autocert_cache_pq_read(pv, v, fd, &st, store, now, &final,
-                                         buf, log);
+                                         buf, have, log);
     ngx_destroy_pool(tmp);
     ngx_autocert_close(fd);
 
@@ -4221,12 +4791,10 @@ ngx_autocert_cache_serving(ngx_autocert_cert_t *c,
 
     serving = 0;
 
-    ERR_set_mark();
     for (s = 0; s < NGX_AUTOCERT_NSLOTS && !serving; s++) {
         serving = (sctx->slot_mask & ((ngx_uint_t) 1 << s))
                   && ngx_autocert_slot_usable(&c->slots[s], now);
     }
-    ERR_pop_to_mark();
 
     return serving;
 }
@@ -4605,6 +5173,9 @@ static int
 ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c, SSL *ssl_conn,
     ngx_autocert_serve_ctx_t *sctx, ngx_str_t *host)
 {
+    static ngx_autocert_log_stamp_t  bad_cert_logged, bad_key_logged,
+                                     bad_install_logged;
+    ngx_uint_t                       level;
     ngx_str_t   cert_pem, key_pem;
     ngx_int_t   rc;
     BIO        *bio = NULL;
@@ -4631,7 +5202,8 @@ ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c, SSL *ssl_conn,
     cert = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
                              NULL);
     if (cert == NULL) {
-        ngx_log_error(NGX_LOG_ERR, c->log, 0,
+        level = ngx_autocert_log_level(&bad_cert_logged, 0, NGX_LOG_ERR);
+        ngx_log_error(level, c->log, 0,
                       "autocert: malformed tls-alpn-01 cert for \"%V\"", host);
         goto done;
     }
@@ -4645,7 +5217,8 @@ ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c, SSL *ssl_conn,
     key = PEM_read_bio_PrivateKey(bio, NULL,
                                    ngx_http_autocert_no_passphrase_cb, NULL);
     if (key == NULL) {
-        ngx_log_error(NGX_LOG_ERR, c->log, 0,
+        level = ngx_autocert_log_level(&bad_key_logged, 0, NGX_LOG_ERR);
+        ngx_log_error(level, c->log, 0,
                       "autocert: bad tls-alpn-01 key for \"%V\"", host);
         goto done;
     }
@@ -4669,7 +5242,8 @@ ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c, SSL *ssl_conn,
         || SSL_use_PrivateKey(ssl_conn, key) != 1
         || SSL_set1_chain(ssl_conn, NULL) != 1)
     {
-        ngx_log_error(NGX_LOG_ERR, c->log, 0,
+        level = ngx_autocert_log_level(&bad_install_logged, 0, NGX_LOG_ERR);
+        ngx_log_error(level, c->log, 0,
                       "autocert: installing tls-alpn-01 cert for \"%V\" failed",
                       host);
         goto done;

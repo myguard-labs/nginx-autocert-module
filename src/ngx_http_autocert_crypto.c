@@ -1761,12 +1761,12 @@ ngx_http_autocert_verify_reuse_chain(BIO *bio, X509 *leaf,
                               "autocert: cannot check retained "
                               "TLS server purpose");
             } else {
-                ngx_log_error(NGX_LOG_NOTICE, log, 0,
+                ngx_log_error(NGX_LOG_WARN, log, 0,
                               "autocert: retained leaf has invalid extensions");
             }
             return rc;
         }
-        ngx_log_error(NGX_LOG_NOTICE, log, 0,
+        ngx_log_error(NGX_LOG_WARN, log, 0,
                       "autocert: retained leaf is not valid "
                       "for TLS server use");
         ERR_clear_error();
@@ -1819,7 +1819,7 @@ ngx_http_autocert_verify_reuse_chain(BIO *bio, X509 *leaf,
                           err, X509_verify_cert_error_string(err));
             rc = NGX_ERROR;
         } else {
-            ngx_log_error(NGX_LOG_NOTICE, log, 0,
+            ngx_log_error(NGX_LOG_WARN, log, 0,
                           "autocert: retained chain does not verify against "
                           "the issuance anchor (%d: %s)",
                           err, X509_verify_cert_error_string(err));
