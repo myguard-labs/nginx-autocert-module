@@ -4202,7 +4202,7 @@ ngx_autocert_pq_snapshot_content(u_char *path, int fd,
     ngx_autocert_stat_t *st, u_char *buf, size_t want, const char **reason,
     ngx_log_t *log)
 {
-    time_t                      now = ngx_time(), leaf_na;
+    time_t                      now = ngx_time(), leaf_na = 0;
     uint32_t                    key;
     uint64_t                    file[6];
     ngx_str_t                   data;
