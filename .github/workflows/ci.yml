@@ -1,4 +1,4 @@
-# sync-sha: 37cbb72d21eb101c56cd249dd3ea9e060d81ec6ed32373eef5246b6b70f7e45c
+# sync-sha: 50431f0adb0a2777c02ca6d8e36af582be334abf20d139570eb759e7914e30c5
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
@@ -132,6 +132,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # Not used by the check below; the log then names the tested commit.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Require every shard
         env:
           SHARDS: ${{ needs.pqc-shard.result }}
