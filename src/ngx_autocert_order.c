@@ -1488,7 +1488,9 @@ ngx_autocert_dns_hook_spawn_win32(ngx_autocert_order_t *order, ngx_str_t *hook,
     }
 
     ngx_memzero(&six, sizeof(six));
-    six.StartupInfo.cb = sizeof(six.StartupInfo);
+    /* EXTENDED_STARTUPINFO_PRESENT: the size of the whole extended struct,
+     * else CreateProcessW() fails with ERROR_INVALID_PARAMETER. */
+    six.StartupInfo.cb = sizeof(six);
     ngx_memzero(&pi, sizeof(pi));
 
     /* Open NUL as the child's stdin/stdout/stderr: one inheritable handle,

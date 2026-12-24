@@ -28,6 +28,9 @@ Changes unreleased
        must now be the account nginx runs as, Administrators or LocalSystem;
        see "Store permissions" in README for how to correct it.
 
+    *) Bugfix: on Windows no dns-01 hook could be started: CreateProcessW()
+       failed with "The parameter is incorrect".
+
     *) Change: error_log levels were adjusted, and lines that repeat on every
        handshake, once a second for a rejected stored certificate or a refused
        private key, or on every refused runtime request are shown once a
