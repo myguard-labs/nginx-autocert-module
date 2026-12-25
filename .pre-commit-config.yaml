@@ -23,7 +23,7 @@
 #
 # Detected in this repo:
 #   C source dirs : src
-#   Python dirs   : (none)
+#   Python dirs   : ci
 #   fuzz corpora  : ci/fuzz/corpus, ci/fuzz/corpus_b64, ci/fuzz/corpus_http
 #
 # What is NOT here, and why:
@@ -41,13 +41,15 @@
 # unsafe things with untrusted input and would trip flawfinder forever.
 #
 # Install (once per clone):
-#   pipx install pre-commit && pre-commit install
+#   pipx install pre-commit
+#   git config core.hooksPath .githooks
 #
-# This repo has no tracked .githooks/pre-commit, so .git/hooks/ is what git
-# reads. If you later adopt the tracked-hook design, `git config core.hooksPath
-# .githooks` makes this config unreachable unless that hook calls
-# `pre-commit run --hook-stage pre-commit` itself -- core.hooksPath REPLACES
-# .git/hooks/, it does not add to it.
+# Do NOT run `pre-commit install` in this repo. It writes .git/hooks/pre-commit,
+# and core.hooksPath REPLACES .git/hooks/ entirely -- git consults one or the
+# other, never both, so the config looks installed while nothing ever runs.
+# .githooks/pre-commit invokes `pre-commit run --hook-stage pre-commit` itself,
+# which is what actually runs these hooks; a missing pre-commit binary blocks
+# the commit there rather than being skipped.
 #
 # Run against everything without committing:
 #   pre-commit run --all-files

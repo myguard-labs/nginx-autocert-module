@@ -1,0 +1,19 @@
+name: inputs in run
+description: steps 1 and 2 are safe, steps 3 to 5 must be rejected
+inputs:
+  dir:
+    description: build dir
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+    - shell: bash
+      env:
+        IN_DIR: ${{ inputs.dir }}
+      run: cd "$IN_DIR" && echo "${{ env.inputs }}"
+    - shell: bash
+      run: cd "${{ inputs.dir }}"
+    - shell: bash
+      run: cd "${{ INPUTS.dir }}"
+    - shell: bash
+      run: cd "${{ github.event.inputs.dir }}"
