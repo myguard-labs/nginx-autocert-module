@@ -1,5 +1,11 @@
 Changes unreleased
 
+    *) Feature: one start-up line at "notice" shows the OpenSSL version and
+       whether it offers X25519MLKEM768, ML-DSA-65 and P-384; "nginx -t" now
+       names the directive and the library when an explicit P-384 key type or
+       a PQ order profile cannot work with it, and "autocert_pqc hybrid" warns
+       when the library lacks the group.
+
     *) Bugfix: after a worker died during an order and the system gave its
        process ID to another process, a runtime name stayed pending until its
        idle time ran out, and a tls-alpn-01 challenge name stayed busy.
@@ -11,6 +17,10 @@ Changes unreleased
     *) Change: an order for an IP address asks for the "shortlived" profile
        when autocert_profile is not set and the CA lists that profile, as
        Let's Encrypt requires; 'autocert_profile "";' turns this off.
+
+    *) Change: when autocert_pqc_account_rollover cannot start the key change
+       because of a local error, orders for that CA wait and the change is
+       tried again; before, the CA went on with the old key until a reload.
 
     *) Change: "autocert_runtime_ttl" has no effect any more, idle runtime
        names are removed after 7 days. "autocert_store_layout secure" is the

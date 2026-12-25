@@ -1069,6 +1069,16 @@ A server setting overrides the `http` setting. The default `autocert_pqc auto`
 leaves OpenSSL's group selection as it is. `off` disables the module's PQ
 features.
 
+When a server has `autocert on`, each configuration load logs at `notice` the
+OpenSSL version and whether it offers X25519MLKEM768, ML-DSA-65 and P-384.
+`nginx -t` fails if the library lacks what a setting needs. An
+`autocert_key_type` with `p384` needs P-384, and the `landmarks=` of
+`autocert_pqc_mtc_ca` needs the MTC proof and landmark APIs. Both are checked
+whenever they are set. `autocert_pqc_profile` needs ML-DSA-65, checked only when
+a server with `autocert on` uses the CA of that profile. `autocert_pqc hybrid`
+without X25519MLKEM768 only warns and keeps the library's groups. `auto` needs
+none of these.
+
 ### Hybrid key exchange
 
 On a managed server, `autocert_pqc hybrid;` prefers `X25519MLKEM768` for TLS 1.3.
@@ -1190,10 +1200,11 @@ The module records the account URL in the pending PEM and saves it durably as
   well-formed (URI characters, valid percent escapes, no dot segment or
   fragment).
 - If the module cannot start the change locally (generate, encode or save the key,
-  send the request, or check the account URL), nothing reaches the CA. It removes
-  any pending key, keeps the classical account and starts orders. If it cannot
-  remove that key, or rule out another pending key, orders for that CA wait. The
-  next start or reload tries again.
+  send the request, or check the account URL), nothing reaches the CA and the
+  classical account key stays. Orders for that CA wait, and the module tries again
+  after 30 seconds, then with growing delays up to an hour; the error log names
+  the cause. Certificates already issued stay in use and other CAs go on. Without
+  a running thread pool it does not try again until nginx is restarted.
 - Everything else is **uncertain**: 408, other 409s, badNonce or ambiguous types
   of any status (a 400 badNonce is retried once first), 5xx, transport failures,
   and 4xx without that media type or type. An ambiguous type is empty, duplicate

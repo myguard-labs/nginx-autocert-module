@@ -908,7 +908,7 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
          * An existing key determines its own JWS algorithm. */
         acct->key_type = NGX_HTTP_AUTOCERT_KEY_P384;
         /* Every bootstrap may replay a durable pending key. A new key is
-         * made at most once per process for this CA. */
+         * made until this process sent a keyChange to this CA. */
         acct->rollover = state->entry->pqc_account_rollover;
         acct->rollover_new = !state->rollover_attempted;
         /* Per-CA contact: this CA group's own email, or the legacy

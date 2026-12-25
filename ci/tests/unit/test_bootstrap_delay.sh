@@ -33,7 +33,9 @@ slice() {
 		account_done account_settle
 	slice "$ACCOUNT" account_recovery_member account_start \
 		account_note_reply account_note_lost account_post_fail \
-		account_json_safe account_send_post account_renonce_done
+		account_json_safe account_send_post account_recovery_type \
+		account_bad_nonce_type account_is_bad_nonce \
+		account_fetch_post_nonce account_post_done account_renonce_done
 	slice "$ORDER" order_note_retry_after
 } >"$BUILD/bootstrap_delay.inc"
 

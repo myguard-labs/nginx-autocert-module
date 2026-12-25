@@ -898,9 +898,7 @@ ngx_autocert_account_start(ngx_autocert_account_t *acct, ngx_str_t *method,
 {
     ngx_pool_t                   *pool;
     ngx_autocert_acme_request_t  *req;
-
-    /* Until this request gets a reply, the CA has not answered. */
-    acct->answered = 0;
+    ngx_uint_t                    answered;
 
     pool = ngx_create_pool(NGX_MIN_POOL_SIZE, acct->log);
     if (pool == NULL) {
@@ -923,7 +921,13 @@ ngx_autocert_account_start(ngx_autocert_account_t *acct, ngx_str_t *method,
     req->handler = handler;
     req->data = acct;
 
+    /* Until this request gets a reply, the CA has not answered. One that is
+     * not sent says nothing about the CA. */
+    answered = acct->answered;
+    acct->answered = 0;
+
     if (ngx_autocert_acme_request(req) != NGX_OK) {
+        acct->answered = answered;
         ngx_destroy_pool(pool);
         return NGX_ERROR;
     }
@@ -1005,8 +1009,10 @@ ngx_autocert_account_directory_done(ngx_autocert_acme_request_t *req,
                  * URL leaves rollover off for this CA. */
                 && ngx_autocert_account_url_comparable(&kc))
             {
-                (void) ngx_autocert_account_dup(acct, &acct->key_change_url,
-                                                &kc);
+                /* Without memory for it, fail and retry: the CA has the
+                 * endpoint, so rollover is not off. */
+                ok = ngx_autocert_account_dup(acct, &acct->key_change_url,
+                                              &kc);
             }
 
             /* PQC-11c: RFC 9773 renewalInfo, optional. The CertID is
@@ -1922,11 +1928,15 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
 #if (NGX_THREADS)
     if (result == NGX_OK && acct->rollover_new
         && acct->key_change_url.len != 0
-        && ngx_http_autocert_key_curve_name(acct->key) != NULL
-        && ngx_autocert_account_rollover(acct, req) == NGX_OK)
+        && ngx_http_autocert_key_curve_name(acct->key) != NULL)
     {
-        ngx_destroy_pool(req->pool);
-        return;
+        /* A rollover that cannot start holds the CA: no order runs with the
+         * old key while the operator asked for the new one. */
+        result = ngx_autocert_account_rollover(acct, req);
+        if (result == NGX_OK) {
+            ngx_destroy_pool(req->pool);
+            return;
+        }
     }
 #endif
 
@@ -2289,9 +2299,6 @@ ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
     u_char      *p;
     size_t       size;
 
-    /* An answer to an earlier request does not count for this one. */
-    acct->answered = 0;
-
     alg = ngx_http_autocert_jws_alg(acct->key);
     if (alg == NULL) {
         return NGX_ERROR;
@@ -2343,6 +2350,7 @@ ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
     {
         ngx_pool_t                   *pool;
         ngx_autocert_acme_request_t  *req;
+        ngx_uint_t                    answered;
 
         pool = ngx_create_pool(NGX_MIN_POOL_SIZE, acct->log);
         if (pool == NULL) {
@@ -2379,7 +2387,12 @@ ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
         ngx_memcpy(req->body.data, jws.data, jws.len);
         req->body.len = jws.len;
 
+        /* An answer to an earlier request does not count for this one. */
+        answered = acct->answered;
+        acct->answered = 0;
+
         if (ngx_autocert_acme_request(req) != NGX_OK) {
+            acct->answered = answered;
             ngx_destroy_pool(pool);
             return NGX_ERROR;
         }
@@ -2602,6 +2615,7 @@ ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         && ngx_autocert_account_is_bad_nonce(req))
     {
         acct->post_retried = 1;
+        acct->answered = 1;     /* holds if the retry cannot be sent */
         ngx_destroy_pool(req->pool);
 
         if (fresh) {
@@ -2752,7 +2766,8 @@ static EVP_PKEY                *ngx_autocert_rollover_key;
 
 /* Test builds only: AUTOCERT_TEST_ROLLOVER selects a rollover fault. "jwk"
  * fails the inner JWS key conversion. "post" refuses the keygen task post.
- * "next-stat" fails the pending-name lookup after a failed save.
+ * "pool" hides the thread pool, "keygen" fails the key generation and
+ * "memory" the pool of the request.
  * "compare" makes the 409 Location comparison fail as if out of memory.
  * "gate:<file>" creates <file>.started and holds the keygen thread until
  * <file> exists (at most 20 s), so the suite can retire the account
@@ -2844,37 +2859,6 @@ ngx_autocert_account_rollover_jws(ngx_autocert_account_t *acct,
 }
 
 
-/*
- * After a failed save: 0 when the pending name exists, else the errno of its
- * lookup. Test builds: "next-stat" fails the lookup with EIO.
- */
-static ngx_err_t
-ngx_autocert_account_next_stat(ngx_autocert_account_t *acct, int dfd)
-{
-    ngx_autocert_stat_t  st;
-    ngx_err_t            err = 0;
-
-    if (ngx_autocert_fstatat(dfd, NGX_AUTOCERT_ACCOUNT_KEY_NEXT, &st,
-                             AT_SYMLINK_NOFOLLOW)
-        != 0)
-    {
-        err = ngx_errno;
-    }
-
-    if (NGX_AUTOCERT_TEST_ROLLOVER_FAULT("next-stat")) {
-        err = EIO;
-    }
-
-    if (err != 0 && err != NGX_ENOENT) {
-        ngx_log_error(NGX_LOG_ERR, acct->log, err,
-                      "autocert: stat pending account key after a failed "
-                      "save failed");
-    }
-
-    return err;
-}
-
-
 /* Takes ownership of key only after a durable pending file is published. */
 static ngx_int_t
 ngx_autocert_account_rollover_save(ngx_autocert_account_t *acct, EVP_PKEY *key)
@@ -2883,7 +2867,6 @@ ngx_autocert_account_rollover_save(ngx_autocert_account_t *acct, EVP_PKEY *key)
     ngx_autocert_stat_t               st;
     const char                       *leaf;
     char                              norm[NGX_MAX_PATH];
-    ngx_int_t                         result = NGX_ERROR;
 
     recovery = ngx_pcalloc(acct->pool, sizeof(*recovery));
     if (recovery == NULL) {
@@ -2912,15 +2895,11 @@ ngx_autocert_account_rollover_save(ngx_autocert_account_t *acct, EVP_PKEY *key)
         }
     }
 
-    /* A pending name that appeared after bootstrap is not ours to discard,
-     * and a failed lookup cannot rule one out. Do not release orders until
-     * a later bootstrap resolves that state. */
-    if (ngx_autocert_account_next_stat(acct, recovery->dfd) != NGX_ENOENT) {
-        result = NGX_DECLINED;
-    }
+    /* A pending name that appeared after bootstrap is not ours to discard.
+     * The next bootstrap resolves it. */
     acct->recovery = NULL;
     (void) ngx_autocert_close(recovery->dfd);
-    return result;
+    return NGX_ERROR;
 }
 
 
@@ -3209,7 +3188,8 @@ ngx_autocert_account_rollover_thread(void *data, ngx_log_t *log)
 
     ngx_autocert_tls_probe(NULL, NULL, &caps);
     ngx_autocert_rollover_key =
-        ngx_http_autocert_mldsa65_key_generate(NULL, NULL, &caps);
+        NGX_AUTOCERT_TEST_ROLLOVER_FAULT("keygen")
+        ? NULL : ngx_http_autocert_mldsa65_key_generate(NULL, NULL, &caps);
 }
 
 
@@ -3220,8 +3200,8 @@ ngx_autocert_account_rollover_completion(ngx_event_t *ev)
     EVP_PKEY                *key = ngx_autocert_rollover_key;
     ngx_pool_t              *pool;
     ngx_str_t                jws;
-    ngx_int_t                rc = NGX_ERROR, cleanup = NGX_OK;
-    ngx_int_t                save_rc = NGX_ERROR;
+    ngx_int_t                rc = NGX_ERROR;
+    const char              *cause = "key generation failed";
 
     (void) ev;
 
@@ -3239,16 +3219,30 @@ ngx_autocert_account_rollover_completion(ngx_event_t *ev)
     }
 
     if (key != NULL) {
-        pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, acct->log);
+        cause = "no memory";
+        pool = NGX_AUTOCERT_TEST_ROLLOVER_FAULT("memory")
+               ? NULL : ngx_create_pool(NGX_DEFAULT_POOL_SIZE, acct->log);
         if (pool != NULL) {
             if (ngx_autocert_account_rollover_jws(acct, pool, key, &jws)
-                == NGX_OK
-                && (save_rc = ngx_autocert_account_rollover_save(acct, key))
-                   == NGX_OK)
+                != NGX_OK)
             {
+                cause = "building the request failed";
+
+            } else if (ngx_autocert_account_rollover_save(acct, key)
+                       != NGX_OK)
+            {
+                cause = "saving the new key failed";
+
+            } else {
+                cause = "sending the request failed";
                 key = NULL; /* owned by acct->recovery */
+                /* Set it first: the handler may free acct in this call. */
+                acct->rollover_attempted = 1;
                 rc = ngx_autocert_account_post(acct, &acct->key_change_url,
                          &jws, ngx_autocert_account_rollover_done, acct);
+                if (rc != NGX_OK) {
+                    acct->rollover_attempted = 0;
+                }
             }
             ngx_destroy_pool(pool);
         }
@@ -3262,19 +3256,23 @@ ngx_autocert_account_rollover_completion(ngx_event_t *ev)
         ngx_http_autocert_key_free(key);
     }
     if (acct->recovery != NULL) {
-        /* The outer POST failed to start, so the CA still has the old key. */
-        cleanup = ngx_autocert_account_resolve_pending(acct, 0);
+        /* The outer POST failed to start, so the CA still has the old key.
+         * A pending key that cannot be removed is for the next bootstrap. A
+         * failed directory flush needs no hold until reload here: the CA
+         * never saw this key, and the next one is flushed before its POST. */
+        (void) ngx_autocert_account_resolve_pending(acct, 0);
     }
-    if (save_rc == NGX_DECLINED) {
-        cleanup = NGX_ERROR;
-    }
-    ngx_log_error(NGX_LOG_WARN, acct->log, 0,
-                  "autocert: could not start ACME account keyChange; "
-                  "keeping the current key");
-    ngx_autocert_account_finish(acct, cleanup);
+    ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                  "autocert: could not start ACME account keyChange: %s; "
+                  "orders for this CA wait", cause);
+    ngx_autocert_account_finish(acct, NGX_ERROR);
 }
 
 
+/*
+ * NGX_OK: the key is being generated. NGX_ERROR: a later attempt may work.
+ * NGX_DECLINED: this process has no thread pool, so no attempt can.
+ */
 static ngx_int_t
 ngx_autocert_account_rollover(ngx_autocert_account_t *acct,
     ngx_autocert_acme_request_t *req)
@@ -3283,14 +3281,13 @@ ngx_autocert_account_rollover(ngx_autocert_account_t *acct,
     ngx_str_t           name = ngx_string("default");
     ngx_str_t          *loc;
 
-    acct->rollover_attempted = 1;
-
     if (ngx_autocert_account_location(req, &loc) != NGX_OK
         || !ngx_autocert_account_json_safe(loc)
         || !ngx_autocert_acme_same_origin(req->pool, loc, &acct->directory_url))
     {
         ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                      "autocert: cannot roll over an unverified account URL");
+                      "autocert: cannot roll over an unverified account URL; "
+                      "orders for this CA wait");
         return NGX_ERROR;
     }
 
@@ -3300,8 +3297,17 @@ ngx_autocert_account_rollover(ngx_autocert_account_t *acct,
         ngx_autocert_account_rollover_test_load();
     }
 #endif
-    if (tp != NULL && ngx_autocert_account_pool_started(acct->cycle)
-        && !ngx_autocert_rollover_task.event.active
+    if (tp == NULL || !ngx_autocert_account_pool_started(acct->cycle)
+        || NGX_AUTOCERT_TEST_ROLLOVER_FAULT("pool"))
+    {
+        ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                      "autocert: account rollover needs the \"default\" thread "
+                      "pool, which is not running; orders for this CA wait "
+                      "until nginx is restarted");
+        return NGX_DECLINED;
+    }
+
+    if (!ngx_autocert_rollover_task.event.active
         && !NGX_AUTOCERT_TEST_ROLLOVER_FAULT("post"))
     {
         ngx_autocert_rollover_task.handler =
@@ -3315,7 +3321,8 @@ ngx_autocert_account_rollover(ngx_autocert_account_t *acct,
     }
 
     ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                  "autocert: account rollover keygen thread unavailable");
+                  "autocert: account rollover keygen thread unavailable; "
+                  "orders for this CA wait");
     return NGX_ERROR;
 }
 

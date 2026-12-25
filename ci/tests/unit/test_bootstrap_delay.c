@@ -48,9 +48,17 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
 }
 
 
+static int  real_pools;     /* made by nginx, not counted */
+
+
 static void
 model_free_pool(ngx_pool_t *pool)
 {
+    if (real_pools) {
+        ngx_destroy_pool(pool);
+        return;
+    }
+
     pools--;
     free(pool);
 }
@@ -154,11 +162,10 @@ ngx_http_autocert_jws_sign(ngx_pool_t *pool, EVP_PKEY *key,
 }
 
 
-static void
-ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
-{
-    (void) req; (void) rc;
-}
+static void ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req,
+    ngx_int_t rc);
+static void ngx_autocert_account_renonce_done(ngx_autocert_acme_request_t *req,
+    ngx_int_t rc);
 
 
 static ngx_int_t
@@ -468,7 +475,8 @@ test_request_start(void)
         pools += request_rc != NGX_OK;      /* the model counts its destroy */
         check(ngx_autocert_account_start(&acct, &s, &s, &s, &s, NULL)
               == request_rc, "result of a start");
-        check(!acct.answered, "answer of the request before kept");
+        check(acct.answered == (results[i] != NGX_OK),
+              "answer of the request before kept or lost at a start");
         check(acct.retry_after == 5, "hint lost at a start");
     }
 
@@ -501,6 +509,71 @@ rollover_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 {
     (void) rc;
     ngx_autocert_account_note_reply(req->data, req);
+}
+
+
+/* A POST or newNonce request that is never sent does not turn a CA that
+ * answered into one that is down, so its retry delay keeps growing. */
+static void
+test_unsent_request(void)
+{
+    static const char  nonce_error[] =
+        "{\"type\":\"urn:ietf:params:acme:error:badNonce\"}";
+    ngx_str_t                    delay;
+    ngx_uint_t                   i, fails;
+    ngx_autocert_account_t       acct;
+    ngx_autocert_acme_request_t  req, reserved;
+
+    ngx_memzero(&acct, sizeof(acct));
+    acct.log = &test_log;
+    ngx_str_set(&acct.kid, "k");
+    ngx_str_set(&acct.post_url, "u");
+    ngx_str_set(&acct.nonce, "n");
+    acct.post_pool = ngx_create_pool(NGX_MIN_POOL_SIZE, &test_log);
+    acct.answered = 1;
+    request_rc = NGX_ERROR;
+    real_pools = 1;
+    check(ngx_autocert_account_send_post(&acct) == NGX_ERROR,
+          "unsent POST reported as sent");
+    check(acct.answered == 1, "answer lost by a POST that was not sent");
+
+    fails = 0;
+    for (i = 0; i < 3; i++) {
+        check(ngx_autocert_bootstrap_delay(&fails, acct.answered, 0)
+              == (ngx_msec_t) 30000 << i,
+              "delay does not grow after a POST that was not sent");
+    }
+    (ngx_destroy_pool)(acct.post_pool);
+
+    /* The CA answers badNonce and the retry cannot be sent: with the nonce of
+     * that answer, then without one, which asks newNonce first. */
+    for (i = 0; i < 2; i++) {
+        ngx_memzero(&acct, sizeof(acct));
+        ngx_memzero(&req, sizeof(req));
+        ngx_memzero(&reserved, sizeof(reserved));
+        acct.log = &test_log;
+        ngx_str_set(&acct.kid, "k");
+        ngx_str_set(&acct.post_url, "u");
+        acct.post_pool = ngx_create_pool(NGX_MIN_POOL_SIZE, &test_log);
+        acct.post_fail_req = &reserved;
+        acct.post_handler = rollover_done;
+        acct.post_data = &acct;
+        req.data = &acct;
+        req.status = 400;
+        req.pool = ngx_create_pool(1024, &test_log);
+        req.body_out.data = (u_char *) nonce_error;
+        req.body_out.len = sizeof(nonce_error) - 1;
+        ngx_str_set(&delay, "7");       /* the model: the nonce header */
+        reply_delay = i == 0 ? &delay : NULL;
+        request = NULL;
+        ngx_autocert_account_post_done(&req, NGX_OK);
+        check(request != NULL && acct.post_fail_req == NULL,
+              "badNonce retry not tried or not failed");
+        check(acct.answered == 1, "badNonce answer lost by an unsent retry");
+    }
+
+    real_pools = 0;
+    request_rc = NGX_OK;
 }
 
 
@@ -682,6 +755,7 @@ main(void)
     test_sweep();
     test_request_start();
     test_no_nonce();
+    test_unsent_request();
     test_error_type();
     check(accounts == 0 && pools == 0, "accounts left");
 
