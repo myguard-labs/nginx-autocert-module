@@ -1,4 +1,4 @@
-# sync-sha: e5026bf8703b09f00624cb954913477c546f94fc9f6677183312d611ce721320
+# sync-sha: 66a632d5c20a475e9fcfc07afcb791b82d98a6388d5285adbef75555109970a4
 name: Setup build deps
 description: >
   Install apt packages and, optionally, restore a ccache. Factored out so every
@@ -23,10 +23,14 @@ runs:
     # benefit for the footgun. Plain update+install is simpler and reliable.
     - name: Install apt deps
       shell: bash
+      env:
+        IN_PACKAGES: ${{ inputs.packages }}
       run: |
         set -euo pipefail
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends ${{ inputs.packages }}
+        # read stops at a newline, so join a multi-line list first.
+        read -r -a pkgs <<<"${IN_PACKAGES//$'\n'/ }"
+        sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
 
     # Pin CCACHE_DIR: ccache 4 (the runner default) uses ~/.cache/ccache, but
     # the cache step below saves/restores ~/.ccache. Point ccache at the cached

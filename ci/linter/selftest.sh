@@ -258,6 +258,30 @@ policy_ 0 clean docs
 policy_ 1 bypass-yaml-extension runners
 policy_ 1 bypass-yaml-extension docs
 
+# An input expanded inside a composite action's run: is shell source.
+# Step 1 is a `uses:` step and step 2 reads the value from env: neither counts.
+for step in 3 4 5; do
+    policy_msg_ action-inputs-in-run runners "x/action\.yml: step $step expands inputs inside run:"
+done
+policy_count_ action-inputs-in-run runners 'expands inputs inside run:' 3
+# Forms that semgrep cannot parse in a fixture: 1 = expands inputs, 0 = does not.
+while IFS='|' read -r want expr; do
+    got=$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=ci/linter python3 -c \
+        'import sys, workflow_policy as p; print(int(p._expands_inputs(sys.argv[1])))' "$expr")
+    if [[ "$got" == "$want" ]]; then
+        echo "ok   inputs matcher: $expr -> $want"
+    else
+        echo "FAIL inputs matcher: $expr: expected $want, got $got" >&2; rc=1
+    fi
+done <<'EXPRS'
+1|${{ format('{0}}}/objs', inputs.dir) }}
+1|${{ github.event['inputs'].dir }}
+1|${{ github['event'].inputs['dir'] }}
+0|${{ 'inputs' }}
+0|${{ 'it''s inputs' }}
+0|${{ env['inputs'] }}
+EXPRS
+
 # docs reads .github/CI.md, not README.md: a workflow named only in the README
 # is still undocumented, a CI.md row for a missing workflow is a stale claim,
 # and a README path to a missing workflow is still a dead link.

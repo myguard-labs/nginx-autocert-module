@@ -34,6 +34,8 @@
 #   E,W  pycodestyle       F   pyflakes (unused imports/names, real bugs)
 #   B    bugbear           SIM flake8-simplify
 #   I    import sorting    UP  pyupgrade
+#   PLE  pylint errors     RET return statements
+#   RUF059 unused unpacked variable
 #
 # Three passes, all gating:
 #   ruff check     -- the rule set above. This tree passes it clean today, so a
@@ -64,8 +66,8 @@ rc=0
 
 need ruff "pipx install ruff==0.16.1  (see install-linters.sh)"
 
-say "ruff check (E,W,F,B,SIM,I,UP)"
-ruff check --no-cache --select E,W,F,B,SIM,I,UP "${FILES[@]}" || rc=1
+say "ruff check (E,W,F,B,SIM,I,UP,PLE,RET,RUF059)"
+ruff check --no-cache --select E,W,F,B,SIM,I,UP,PLE,RET,RUF059 "${FILES[@]}" || rc=1
 
 say "ruff format (--check)"
 ruff format --no-cache --check --diff "${FILES[@]}" || rc=1

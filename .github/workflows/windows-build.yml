@@ -1,4 +1,4 @@
-# sync-sha: 6f17d148038a3ed1f86c46456cb68ec421817f82f8fdca585b69c90c6de5e2a3
+# sync-sha: 79ec279f67561bffadc0ebeb9f3f21e8431dbf131189510ac78c18b5f2c6f790
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -1412,6 +1412,9 @@ jobs:
 
               $certPub = & $openssl x509 -in $chain -noout -pubkey 2>$null
               $keyPub  = & $openssl pkey -in $key -pubout 2>$null
+              if (-not $certPub -or -not $keyPub) {
+                throw "could not extract the issued certificate or private key pubkey"
+              }
               if (($certPub -join "`n") -ne ($keyPub -join "`n")) {
                 throw "issued certificate pubkey != stored private key"
               }
@@ -1878,6 +1881,9 @@ jobs:
               # here as a pubkey mismatch.
               $certPubEc = & $openssl x509 -in $chain -noout -pubkey 2>$null
               $keyPubEc  = & $openssl pkey -in $key -pubout 2>$null
+              if (-not $certPubEc -or -not $keyPubEc) {
+                throw "could not extract the renewed EC certificate or private key pubkey"
+              }
               if (($certPubEc -join "`n") -ne ($keyPubEc -join "`n")) {
                 throw "renewed EC certificate pubkey != stored private key (torn commit)"
               }
@@ -1886,6 +1892,9 @@ jobs:
               # The renewed RSA pair must also be internally consistent.
               $certPubRsa = & $openssl x509 -in $chainRsa -noout -pubkey 2>$null
               $keyPubRsa  = & $openssl pkey -in $keyRsa -pubout 2>$null
+              if (-not $certPubRsa -or -not $keyPubRsa) {
+                throw "could not extract the renewed RSA certificate or private key pubkey"
+              }
               if (($certPubRsa -join "`n") -ne ($keyPubRsa -join "`n")) {
                 throw "renewed RSA certificate pubkey != stored private key (torn commit)"
               }
