@@ -615,6 +615,39 @@ done:
 #endif
 
 
+/* What the probe found, kept from postconfiguration for the start-up line
+ * of the same configuration load. */
+static ngx_autocert_tls_caps_t  ngx_http_autocert_tls_report;
+
+
+/* One line per load saying what the linked OpenSSL can do, if any server has
+ * autocert on. */
+static void
+ngx_http_autocert_log_tls_report(ngx_cycle_t *cycle)
+{
+    int                             differs;
+    ngx_autocert_tls_caps_t        *caps = &ngx_http_autocert_tls_report;
+    ngx_http_autocert_main_conf_t  *amcf;
+
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+    if (amcf == NULL || amcf->enabled_servers == 0) {
+        return;
+    }
+
+    differs = OpenSSL_version_num() != OPENSSL_VERSION_NUMBER;
+
+    ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                  "autocert: %s%s%s%s: X25519MLKEM768 %s, ML-DSA-65 %s, "
+                  "P-384 %s", OpenSSL_version(OPENSSL_VERSION),
+                  differs ? " (built with " : "",
+                  differs ? OPENSSL_VERSION_TEXT : "", differs ? ")" : "",
+                  caps->hybrid ? "available" : "not available",
+                  (caps->mldsa & NGX_AUTOCERT_MLDSA_65)
+                  ? "available" : "not available",
+                  caps->p384 ? "available" : "not available");
+}
+
+
 /* Say once per load that an explicit autocert_key_type replaces the default,
  * if any server has autocert on. Done here and not in the parser: the
  * configured error log is open now. */
@@ -654,6 +687,7 @@ ngx_http_autocert_init_module(ngx_cycle_t *cycle)
 {
     ngx_autocert_cert_cb_cycle_publish(cycle);
     ngx_http_autocert_log_key_override(cycle);
+    ngx_http_autocert_log_tls_report(cycle);
 
 #if !(NGX_WIN32)
     ngx_http_autocert_create_store(cycle);
@@ -895,6 +929,8 @@ static ngx_int_t
 ngx_http_autocert_check_pqc_opts(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf)
 {
+    ngx_autocert_tls_caps_t  caps;
+
     if (amcf->pqc_account_rollover && amcf->pqc_profile.len == 0) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "autocert_pqc_account_rollover requires "
@@ -942,6 +978,21 @@ ngx_http_autocert_check_pqc_opts(ngx_conf_t *cf,
                        != NGX_OK)))
         {
             return NGX_ERROR;
+        }
+
+        if (amcf->pqc_mtc_landmarks.len != 0) {
+            ngx_autocert_tls_probe(NULL, NULL, &caps);
+            if (ngx_autocert_tls_mtc_policy(caps.available_apis)
+                != NGX_AUTOCERT_TLS_MTC_VERIFY
+                || !(caps.available_apis & NGX_AUTOCERT_TLS_MTC_LANDMARKS))
+            {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                    "landmark-relative MTC proofs require a TLS library with "
+                    "the MTC proof and landmark trust APIs, which %s does not "
+                    "offer for \"autocert_pqc_mtc_ca\" landmarks=",
+                    OpenSSL_version(OPENSSL_VERSION));
+                return NGX_ERROR;
+            }
         }
 
         if (ngx_autocert_order_mtc_ca_check(cf->log, &amcf->pqc_mtc_ca,
@@ -1941,6 +1992,20 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
                           : NGX_AUTOCERT_HYBRID_GROUPS);
     ascf->pqc_acme = ngx_http_autocert_pqc_acme(amcf, &ascf->ca_conf, caps);
 
+    /* The PQ order profile of this CA cannot work without ML-DSA-65. */
+    if (amcf->pqc_directory.len != 0
+        && amcf->pqc_directory.len == ascf->ca_conf.ca.len
+        && ngx_memcmp(amcf->pqc_directory.data, ascf->ca_conf.ca.data,
+                      ascf->ca_conf.ca.len) == 0
+        && !(caps->mldsa & NGX_AUTOCERT_MLDSA_65))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "\"autocert_pqc_profile\" needs ML-DSA-65, which "
+                           "%s does not offer",
+                           OpenSSL_version(OPENSSL_VERSION));
+        return NGX_ERROR;
+    }
+
     if (ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE) {
 #if (NGX_AUTOCERT_REQUIRE_TEST)
         if (ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS) {
@@ -1980,6 +2045,17 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     }
 
     amcf->pqc_groups |= ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS;
+
+    /* Not an error: a backend without the group keeps its own groups. */
+    if (ascf->pqc_mode == NGX_AUTOCERT_PQC_HYBRID
+        && ascf->pqc_tls == NGX_AUTOCERT_PQC_NO_ALGORITHMS)
+    {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "\"autocert_pqc hybrid\" has no effect for server "
+                           "\"%V\": %s does not offer X25519MLKEM768",
+                           &cscf->server_name,
+                           OpenSSL_version(OPENSSL_VERSION));
+    }
 
     ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                   "autocert: pqc server \"%V\" mode=%s tls=%s%s%s "
@@ -3880,6 +3956,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
 
     amcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_autocert_module);
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+    ngx_memzero(&pqc_caps, sizeof(pqc_caps));
 
 #if (NGX_AUTOCERT_REQUIRE_AUTH_TEST && NGX_HTTP_V3)
     if (ngx_http_autocert_check_quic_policy(cf, cmcf) != NGX_OK) {
@@ -3945,6 +4022,14 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
 
     if (ngx_http_autocert_runtime_ca(cf, amcf, cmcf) != NGX_OK) {
         return NGX_ERROR;
+    }
+
+    /* For the start-up line: probe here if no server's PQ mode needed it. */
+    if (amcf->enabled_servers != 0) {
+        if (!pqc_probed) {
+            ngx_autocert_tls_probe(NULL, NULL, &pqc_caps);
+        }
+        ngx_http_autocert_tls_report = pqc_caps;
     }
 
     if (ngx_http_autocert_default_resolver(cf, amcf) != NGX_OK) {
@@ -4332,6 +4417,7 @@ ngx_http_autocert_key_type(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_str_t   *value = cf->args->elts;
     ngx_uint_t  *kt, kv, i, j;
     ngx_uint_t   have_ec = 0, have_rsa = 0;
+    ngx_autocert_tls_caps_t  caps;
 
     if (amcf->key_types != NGX_CONF_UNSET_PTR) {
         return "is duplicate";
@@ -4401,6 +4487,21 @@ ngx_http_autocert_key_type(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     /* keep the scalar in sync for the not-yet-array-aware consumers */
     amcf->key_type = *(ngx_uint_t *) amcf->key_types->elts;
+
+    kt = amcf->key_types->elts;
+    for (i = 0; i < amcf->key_types->nelts; i++) {
+        if (kt[i] == NGX_HTTP_AUTOCERT_KEY_P384) {
+            ngx_autocert_tls_probe(NULL, NULL, &caps);
+            if (!caps.p384) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "\"autocert_key_type p384\" needs P-384 "
+                                   "ECDSA, which %s does not offer",
+                                   OpenSSL_version(OPENSSL_VERSION));
+                return NGX_CONF_ERROR;
+            }
+            break;
+        }
+    }
 
     return NGX_CONF_OK;
 }
