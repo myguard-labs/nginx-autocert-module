@@ -12,6 +12,10 @@ Changes unreleased
        when autocert_profile is not set and the CA lists that profile, as
        Let's Encrypt requires; 'autocert_profile "";' turns this off.
 
+    *) Change: when autocert_pqc_account_rollover cannot start the key change
+       because of a local error, orders for that CA wait and the change is
+       tried again; before, the CA went on with the old key until a reload.
+
     *) Change: "autocert_runtime_ttl" has no effect any more, idle runtime
        names are removed after 7 days. "autocert_store_layout secure" is the
        old name of "default". Both are accepted with a warning.
@@ -19,10 +23,6 @@ Changes unreleased
     *) Change: the experimental autocert_pqc_profile,
        autocert_pqc_account_rollover and autocert_pqc_mtc_ca directives are
        only in a module built with AUTOCERT_EXPERIMENTAL=1.
-
-    *) Change: when autocert_pqc_account_rollover cannot start the key change
-       because of a local error, orders for that CA wait and the change is
-       tried again; before, the CA went on with the old key until a reload.
 
     *) Feature: "autocert_pqc hybrid" prefers the X25519MLKEM768 group for
        TLS 1.3 handshakes.
