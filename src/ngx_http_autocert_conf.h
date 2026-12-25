@@ -262,8 +262,10 @@ typedef struct {
     /* M16: dns-01 challenge. The driver publishes a TXT record by exec'ing an
      * operator hook (D3), waits dns_propagation_delay, then asks the CA to
      * validate. Hooks "" until set; delay defaults at init_main_conf. */
-    ngx_str_t    dns_hook_add;      /* exec to publish the TXT, "" if unset */
-    ngx_str_t    dns_hook_remove;   /* exec to remove the TXT, "" if unset */
+    ngx_keyval_t dns_hook_add;      /* exec to publish the TXT, "" if unset */
+    ngx_keyval_t dns_hook_remove;   /* exec to remove the TXT, "" if unset */
+                                    /* key: path; value: "end_of_options" to
+                                     * pass "--" as argv[1], else "" */
     time_t       dns_propagation_delay;  /* seconds to wait after publish */
     time_t       dns_hook_timeout;  /* seconds to wait for a hook exec */
 

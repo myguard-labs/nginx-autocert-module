@@ -114,8 +114,8 @@ struct ngx_autocert_order_s {
     ngx_shm_zone_t                  *alpn_zone; /* M10b tls-alpn cert store */
 
     /* M16 dns-01: publish a TXT via the exec hooks, wait, then validate. */
-    ngx_str_t                        dns_hook_add; /* publish-TXT exec, "" */
-    ngx_str_t                        dns_hook_remove;  /* remove-TXT exec, "" */
+    ngx_keyval_t                     dns_hook_add; /* publish-TXT exec, "" */
+    ngx_keyval_t                     dns_hook_remove;  /* remove-TXT exec, "" */
     time_t                           dns_propagation_delay;  /* seconds */
     time_t dns_hook_timeout; /* hook exec wait, secs */
 

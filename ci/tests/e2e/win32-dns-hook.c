@@ -3,6 +3,8 @@
  * remove.exe: the file name picks the role.  Records go beside the exe, as
  * the hook's stdout is NUL.
  *
+ * Both first record their arguments in <role>.args, one per line.
+ *
  * add:    starts a child, records both pids, then sleeps past the hook timeout.
  * remove: records whether the add hook and its child are gone, exits 0.
  */
@@ -76,6 +78,7 @@ main(int argc, char **argv)
 {
     char                 self[MAX_PATH], cmd[MAX_PATH + 16], text[64];
     char                *name;
+    int                  n;
     STARTUPINFOA         si;
     PROCESS_INFORMATION  pi;
 
@@ -96,6 +99,11 @@ main(int argc, char **argv)
     }
 
     *name++ = '\0';
+
+    snprintf(text, sizeof(text), "%.32s.args", name);
+    for (n = 1; n < argc; n++) {
+        record(text, n == 1 ? "w" : "a", argv[n]);
+    }
 
     if (_stricmp(name, "remove.exe") == 0) {
         snprintf(text, sizeof(text), "remove add=%s child=%s",

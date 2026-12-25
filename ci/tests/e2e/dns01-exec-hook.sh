@@ -28,6 +28,10 @@ NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
+# Hook arguments for a TXT value with a leading "-": loopback CA, no Docker.
+NGX_BUILD_DIR="$NGX_BUILD_DIR" SERVER_BIN="$SERVER_BIN" \
+    python3 "$(dirname "${BASH_SOURCE[0]}")/dns01-hook-args.py"
+
 PREFIX="${PREFIX:-/tmp/ac-dns01-hook}"
 ac_prefix_require "$PREFIX"
 NET_NAME="ac-dns01h-net-$$"

@@ -229,7 +229,7 @@ static ngx_int_t ngx_autocert_order_publish_files_at(
 static ngx_int_t ngx_autocert_order_publish_alpn(ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_publish_dns(ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_dns_hook(ngx_autocert_order_t *order,
-    ngx_str_t *hook, ngx_uint_t is_add);
+    ngx_keyval_t *conf, ngx_uint_t is_add);
 static void ngx_autocert_order_dns_hook_timer(ngx_event_t *ev);
 static void ngx_autocert_order_dns_hook_deadline(ngx_event_t *ev);
 static void ngx_autocert_order_dns_hook_done(ngx_autocert_order_t *order,
@@ -1339,7 +1339,8 @@ done:
 
 /*
  * M16 (D3): run a dns-01 operator hook (publish or remove the TXT record) by
- * fork+execve, argv = { hook, "_acme-challenge.<name>", <txt>, NULL }.
+ * fork+execve, argv = { hook, "_acme-challenge.<name>", <txt>, NULL }, or
+ * { hook, "--", "_acme-challenge.<name>", <txt>, NULL } with end_of_options.
  *
  * The hook inherits the worker's environment by design: operators routinely
  * pass DNS-provider credentials to the hook via environment (certbot-manual
@@ -1362,8 +1363,8 @@ done:
 /*
  * Worst-case win32 lpCommandLine size: hook path (NGX_MAX_PATH) + the
  * "_acme-challenge." name (bounded by domain_identifier_safe's own length
- * checks, well under NGX_MAX_PATH) + the fixed 43-char TXT value, each
- * wrapped in quotes and worst-case byte-doubled by
+ * checks, well under NGX_MAX_PATH) + the fixed 43-char TXT value + an optional
+ * "--", each wrapped in quotes and worst-case byte-doubled by
  * ngx_autocert_win32_quote_arg(), plus separators. Generous by design —
  * quote_arg() itself is the hard bound (ENAMETOOLONG on overflow), this only
  * sizes the stack buffer comfortably above any real input.
@@ -1414,6 +1415,7 @@ ngx_autocert_dns_hook_spawn_win32(ngx_autocert_order_t *order, ngx_str_t *hook,
 {
     ngx_int_t                          rc;
     ngx_int_t                          off;
+    ngx_uint_t                         n;
     char cmdline[NGX_AUTOCERT_DNS_HOOK_CMDLINE_MAX];
     HANDLE                              job, proc, thr, nul;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION  jeli;
@@ -1433,16 +1435,11 @@ ngx_autocert_dns_hook_spawn_win32(ngx_autocert_order_t *order, ngx_str_t *hook,
     attrlist = NULL;
     rc = NGX_ERROR;
 
-    /* Build one lpCommandLine string: hook, name, txt -- properly quoted,
-     * never shell-interpreted. argv[] is NULL-terminated {hook, name, txt},
-     * same layout the POSIX arm execve()s. */
-    off = ngx_autocert_win32_quote_arg(argv[0], cmdline, sizeof(cmdline), 0);
-    if (off >= 0) {
-        off = ngx_autocert_win32_quote_arg(argv[1], cmdline, sizeof(cmdline),
-                                            (size_t) off);
-    }
-    if (off >= 0) {
-        off = ngx_autocert_win32_quote_arg(argv[2], cmdline, sizeof(cmdline),
+    /* Build one lpCommandLine string from the NULL-terminated argv[] the
+     * POSIX arm execve()s -- properly quoted, never shell-interpreted. */
+    off = 0;
+    for (n = 0; argv[n] != NULL && off >= 0; n++) {
+        off = ngx_autocert_win32_quote_arg(argv[n], cmdline, sizeof(cmdline),
                                             (size_t) off);
     }
     if (off < 0) {
@@ -1965,14 +1962,16 @@ ngx_autocert_order_dns_hook_deadline(ngx_event_t *ev)
 
 
 static ngx_int_t
-ngx_autocert_order_dns_hook(ngx_autocert_order_t *order, ngx_str_t *hook,
+ngx_autocert_order_dns_hook(ngx_autocert_order_t *order, ngx_keyval_t *conf,
     ngx_uint_t is_add)
 {
+    ngx_str_t        *hook = &conf->key;
     ngx_str_t         name;      /* _acme-challenge.<base> */
     ngx_str_t         base;      /* domain with any leading "*." stripped */
     size_t            i;
     u_char           *hook_cstr, *name_cstr, *txt_cstr;
-    char             *argv[4];
+    char             *argv[5];
+    ngx_uint_t        n;
     ngx_msec_t        timeout_ms;
 
     /* A dns-01 identifier may be a wildcard ("*.example.com", D4); the TXT is
@@ -2042,20 +2041,21 @@ ngx_autocert_order_dns_hook(ngx_autocert_order_t *order, ngx_str_t *hook,
     ngx_memcpy(txt_cstr, order->dns_txt_value.data, order->dns_txt_value.len);
     txt_cstr[order->dns_txt_value.len] = '\0';
 
-    /* argv layout: { hook, "_acme-challenge.<name>", <txt>, NULL }. No `--`
-     * separator. argv[1] always starts with '_' and is never option-like.
-     * argv[2] is base64url(SHA-256(keyauth)): a uniform 43-char string over
+    /* argv layout: { hook, "_acme-challenge.<name>", <txt>, NULL }. The name
+     * always starts with '_' and is never option-like. The TXT value is
+     * base64url(SHA-256(keyauth)): a uniform 43-char string over
      * [A-Za-z0-9_-], so it CAN start with '-' (~1/64 of challenges) and a
-     * getopt-based hook can misparse it as a flag. Inserting `--` here was
-     * considered and rejected: it would change argv[1] for every existing
-     * hook, a breaking change to this documented contract. The mitigation
-     * is the README "DNS-01 hook contract" guidance: read argv[1]/argv[2]
-     * positionally (no getopt), and place `--` before forwarding them to
-     * any other command. */
-    argv[0] = (char *) hook_cstr;
-    argv[1] = (char *) name_cstr;
-    argv[2] = (char *) txt_cstr;
-    argv[3] = NULL;
+     * getopt-based hook can misparse it as a flag. This default is a
+     * documented contract and must not change: `--` goes in front of the name
+     * only for a hook configured with end_of_options. */
+    n = 0;
+    argv[n++] = (char *) hook_cstr;
+    if (conf->value.len != 0) {
+        argv[n++] = (char *) "--";
+    }
+    argv[n++] = (char *) name_cstr;
+    argv[n++] = (char *) txt_cstr;
+    argv[n] = NULL;
 
     ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                   "autocert: dns-01 exec %s hook \"%V\" for \"%V\"",
@@ -2130,7 +2130,7 @@ ngx_autocert_order_publish_dns(ngx_autocert_order_t *order)
      * plumbing test; production dns-01 requires the hook (enforced at config).
      */
     order->dns_set = 1;
-    if (order->dns_hook_add.len != 0) {
+    if (order->dns_hook_add.key.len != 0) {
         ngx_int_t  hook_rc;
 
         order->dns_hook_is_add = 1;
@@ -2361,7 +2361,7 @@ ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         /* Step 6: challenge answer no longer needed once validation completed.
          * DNS removal is asynchronous; do not finalize until its callback has
          * cleared the record (a failed remove remains non-fatal). */
-        if (order->dns_set && order->dns_hook_remove.len != 0) {
+        if (order->dns_set && order->dns_hook_remove.key.len != 0) {
             ngx_int_t  hook_rc;
 
             order->dns_hook_is_add = 0;
@@ -8210,7 +8210,7 @@ ngx_autocert_order_finish(ngx_autocert_order_t *order, ngx_int_t rc)
         ngx_del_timer(&order->dns_delay_timer);
     }
 
-    if (order->dns_set && order->dns_hook_remove.len != 0) {
+    if (order->dns_set && order->dns_hook_remove.key.len != 0) {
         ngx_int_t  hook_rc;
 
         order->dns_hook_is_add = 0;
