@@ -1,4 +1,4 @@
-# sync-sha: a929327e73733e5d138075994b7bf2e3c78d96aabb445a81ff4df545b6b4863a
+# sync-sha: 86b1b9f50c240510f180c80b9a4948d80c46dd6bc541606deeb26e86238b050f
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -359,117 +359,6 @@ jobs:
           dir: ${{ needs.resolve.outputs.angie_dir }}
           sha256: ${{ needs.resolve.outputs.angie_sha256 }}
 
-  # clang is an extra compiler choice; GCC stays the default. This job builds
-  # both servers as a dynamic module (with the test directives) and as a static
-  # one (without them), loads each, and runs the unit suite. The `clang` entry
-  # of the e2e matrix runs the e2e suite on the nginx dynamic build.
-  build-clang:
-    name: Build, load & unit tests (clang)
-    needs: [validation, resolve]
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 25
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup build deps
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-        with:
-          packages: build-essential clang libpcre2-dev zlib1g-dev libssl-dev ccache
-          ccache-key: clang-${{ needs.resolve.outputs.nginx_version }}-${{ needs.resolve.outputs.angie_version }}
-
-      - name: Restore source tarball cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/src-tarballs
-          key: src-tarball-clang-${{ needs.resolve.outputs.nginx_version }}-${{ needs.resolve.outputs.angie_version }}
-
-      - name: Fetch nginx + angie tarballs
-        env:
-          ANGIE_SHA256: ${{ needs.resolve.outputs.angie_sha256 }}
-          ANGIE_URL: ${{ needs.resolve.outputs.angie_url }}
-          ANGIE_VERSION: ${{ needs.resolve.outputs.angie_version }}
-          NGINX_SHA256: ${{ needs.resolve.outputs.nginx_sha256 }}
-          NGINX_URL: ${{ needs.resolve.outputs.nginx_url }}
-          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
-        run: |
-          set -euo pipefail
-          mkdir -p ~/.cache/src-tarballs
-          nginx_tar=~/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz
-          angie_tar=~/.cache/src-tarballs/angie-${ANGIE_VERSION}.tar.gz
-          [ -s "$nginx_tar" ] || curl -fsSL -o "$nginx_tar" "$NGINX_URL"
-          [ -s "$angie_tar" ] || curl -fsSL -o "$angie_tar" "$ANGIE_URL"
-          echo "$NGINX_SHA256  $nginx_tar" | sha256sum -c -
-          echo "$ANGIE_SHA256  $angie_tar" | sha256sum -c -
-
-      - name: Build + load with clang (nginx + angie, dynamic + static)
-        env:
-          ANGIE_VERSION: ${{ needs.resolve.outputs.angie_version }}
-          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
-        run: |
-          set -euo pipefail
-          clang --version
-          # nginx turns unused-parameter off for its own code. GCC keeps that
-          # when -Wextra follows; clang does not, so repeat it after -Wextra.
-          # build <flavor> <version> <dynamic|static>
-          build() {
-            local flavor="$1" version="$2" link="$3"
-            local dir="$GITHUB_WORKSPACE/clang/${flavor}-${link}"
-            local add=--add-dynamic-module test=1 acme=()
-            if [ "$link" = static ]; then add=--add-module; test=0; fi
-            if [ "$flavor" = angie ]; then acme=(--with-http_acme_module); fi
-            rm -rf "$dir"; mkdir -p "$dir"
-            tar -xzf "$HOME/.cache/src-tarballs/${flavor}-${version}.tar.gz" \
-              -C "$dir" --strip-components=1
-            cd "$dir"
-            AUTOCERT_TEST="$test" ./configure --with-compat --with-debug \
-              --with-threads --with-http_ssl_module --with-http_v2_module \
-              "${acme[@]}" --with-cc="ccache clang" \
-              --with-cc-opt="-O2 -Wall -Wextra -Werror -Wno-unused-parameter" \
-              "$add=$GITHUB_WORKSPACE" > configure.log 2>&1 \
-              || { tail -40 configure.log; exit 1; }
-            make -j"$(nproc)" > make.log 2>&1 || { tail -60 make.log; exit 1; }
-            local bin="$dir/objs/$flavor" load=
-            [ -x "$bin" ] || bin="$dir/objs/nginx"
-            if [ "$link" = dynamic ]; then
-              load="load_module $dir/objs/ngx_http_autocert_module.so;"
-            fi
-            mkdir -p load/conf load/logs
-            printf '%s\nevents {}\nhttp {\n  autocert_store_path %s;\n  server { listen 127.0.0.1:8443 ssl; server_name a.example.com; autocert on; }\n}\n' \
-              "$load" "$dir/load/store" > load/conf/nginx.conf
-            "$bin" -t -p "$dir/load" -c "$dir/load/conf/nginx.conf"
-            cd "$GITHUB_WORKSPACE"
-            echo "clang ${link} build of ${flavor} ${version} loads"
-          }
-          for link in dynamic static; do
-            build nginx "$NGINX_VERSION" "$link"
-            build angie "$ANGIE_VERSION" "$link"
-          done
-          ccache -s || true
-
-      - name: Unit tests (clang)
-        env:
-          CC: clang
-          NGX_BUILD_DIR: ${{ github.workspace }}/clang/nginx-dynamic
-          WORKER_CACHE_STRICT: ${{ github.event.pull_request.head.repo.fork && '0' || '1' }}
-        run: bash ci/tests/unit/run.sh
-
-      - name: Upload the nginx dynamic build
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: build-clang
-          path: |
-            clang/nginx-dynamic/objs
-            clang/nginx-dynamic/src
-            clang/nginx-dynamic/auto/feature
-            clang/nginx-dynamic/auto/have
-            clang/nginx-dynamic/auto/init
-            clang/nginx-dynamic/auto/module
-          retention-days: 1
-          if-no-files-found: error
-
   # ABI-drift regression. The prod crash was a struct-offset mismatch: the .so
   # was built against vanilla angie, but our packaged angie carries
   # nginx_dynamic_tls_records (adds ngx_ssl_dyn_rec_t to ngx_ssl_s, +32B,
@@ -817,10 +706,7 @@ jobs:
   # has somewhere to land if the timings justify splitting the suite.
   e2e:
     name: e2e suite (Pebble) [${{ matrix.flavor }}]
-    needs: [resolve, build-nginx, build-clang]
-    # A failed clang build must not skip the GCC entry; the clang entry then
-    # fails on its missing artifact.
-    if: ${{ !cancelled() && needs.build-nginx.result == 'success' }}
+    needs: [resolve, build-nginx]
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","docker"]') }}
     timeout-minutes: 60
     strategy:
@@ -831,11 +717,6 @@ jobs:
           - flavor: nginx
             dir: ${{ needs.resolve.outputs.nginx_dir }}
             port_offset: 0
-          # Both entries run at once and may share a Docker daemon. With this
-          # offset their ports can meet only when they are 27 tests apart.
-          - flavor: clang
-            dir: ${{ needs.resolve.outputs.nginx_dir }}
-            port_offset: 4573
     steps:
       - name: Checkout module
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -883,7 +764,7 @@ jobs:
           # RANDOM test (exit 125), and a rerun "fixed" it only because a new run
           # id yielded a new offset. Keep run_offset small enough that
           #   max(PORT_BASES) + run_offset + flavor_offset + max_slot*100 < 32768.
-          run_offset=$(( (GITHUB_RUN_ID % 6) * 752 ))
+          run_offset=$(( (GITHUB_RUN_ID % 6) * 1500 ))
           port_offset=$(( run_offset + MATRIX_PORT_OFFSET ))
           echo "e2e port offset: run_offset=${run_offset} flavor_offset=${MATRIX_PORT_OFFSET} port_offset=${port_offset}"
 

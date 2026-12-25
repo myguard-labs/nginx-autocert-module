@@ -30,12 +30,10 @@ before you merge.
 | `build-test.yml` | `Build&Test / Resolve nginx + angie versions` | output plumbing only — pins the mainline nginx and Angie versions the build jobs consume |
 | `build-test.yml` | `Build&Test / Build & load (nginx …)` † | latest mainline nginx build, module load, config rejection, no-network serve/lifecycle tests |
 | `build-test.yml` | `Build&Test / Build & load (angie …)` † | latest Angie API compile drift guard |
-| `build-test.yml` | `Build&Test / Build, load & unit tests (clang)` | clang build of nginx and Angie, dynamic and static, module load, unit suite |
 | `build-test.yml` | `Build&Test / Guard suite` | config-rejection and lifecycle guard assertions, ABI-drift guard, `-Werror` strict compile, hidden-symbol check |
 | `build-test.yml` | `Build&Test / Unit tests` | JOSE, JWK, thumbprint, JWS signing, ACME JSON parser happy paths and malformed-input rejection |
 | `build-test.yml` | `Build&Test / Unit tests (ASan+UBSan)` | the same unit suite under AddressSanitizer and UBSan |
 | `build-test.yml` | `Build&Test / e2e suite (Pebble) [nginx]` | Pebble account/order/issuance/renewal/backoff/rate-limit flows |
-| `build-test.yml` | `Build&Test / e2e suite (Pebble) [clang]` | the same flows on the clang build of nginx |
 | `security-scanners.yml` | `Security scanners / Security scanners`, `Security scanners / gitleaks (full history)` | flawfinder gate (`--error-level=4`, so only level 4 and above fails), Semgrep gate (WARNING and ERROR fail) and clang-tidy report |
 | `fuzzing.yml` | `Fuzzing / Fuzz regression (30s/target)` | 30s/target libFuzzer run of the JSON/HTTP/base64url ACME parsers |
 | `lint.yml` | `Lint / Linters` | ci/linter/ shell, nginx-convention and workflow-syntax checks (excludes the C lens; that's `security-scanners.yml`'s job) |
@@ -60,7 +58,7 @@ calls them.
 | Workflow | Cadence | Coverage |
 |---|---|---|
 | `magnolia-live.yml` | PRs to `master` + daily 04:17 UTC | Advisory EC and RSA issuance |
-| `ci-deep.yml` | monthly (day 2, 03:30 UTC) + release/dispatch | exhaustive fuzz (`FUZZ_SECS`, 3600s default), memcheck/helgrind soak, scanners, non-blocking coverage, angie Pebble e2e |
+| `ci-deep.yml` | monthly (day 2, 03:30 UTC) + release/dispatch | exhaustive fuzz (`FUZZ_SECS`, 3600s default), memcheck/helgrind soak, scanners, non-blocking coverage, angie Pebble e2e, clang (nginx and Angie, dynamic and static, module load, unit suite; dynamic nginx with `-flto` under GCC and clang) and Pebble e2e on the clang build of nginx |
 | `valgrind.yml` | manual dispatch | 30s Memcheck-lite soak of the HTTP-01 serve path |
 | `asan.yml` | weekly (Sunday 03:45 UTC) + manual | 30s ASan/UBSan soak of the HTTP-01 serve path. ODR and LSan are off: nginx generates `ngx_module_names` into both the binary and the `.so`, and worker shutdown orphans stock event arrays, while the self-hosted LXC runner blocks LSan's `ptrace`. Valgrind owns leak detection; UAF, overflow and all UBSan checks stay armed. The settings are in `ci/tools/sanitizer-env.sh` |
 | `bump.yml` | weekly (Monday 04:00 UTC), manual | regenerates the pins in [`versions.env`](versions.env) and opens a PR. Not a gate: it produces a reviewable change instead of letting builds drift onto a new upstream on their own |
@@ -123,7 +121,7 @@ update PRs.
 
 [`versions.env`](versions.env) is the single source of truth for the nginx and
 Angie versions and their tarball sha256 digests. `build-test.yml` (`resolve`),
-the angie leg of `ci-deep.yml` and `ci/tools/ci-build.sh` all read it, and
+the angie and clang jobs of `ci-deep.yml` and `ci/tools/ci-build.sh` all read it, and
 every fetch is checked against the recorded digest. Builds therefore no longer
 track whatever upstream happens to be serving: an upstream release used to turn
 a green PR red with no diff, and two jobs in one run could disagree about the

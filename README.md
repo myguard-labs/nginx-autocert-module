@@ -1332,6 +1332,7 @@ The experimental directives need `AUTOCERT_EXPERIMENTAL=1` in the environment of
 `./configure`.
 
 clang is supported too (`./configure --with-cc=clang`); GCC is the default.
+Both can build with LTO: add `--with-cc-opt=-flto --with-ld-opt=-flto`.
 
 [.github/CI.md](.github/CI.md) describes the CI workflows and the test build.
 
