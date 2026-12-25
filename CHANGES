@@ -18,6 +18,10 @@ Changes unreleased
        when autocert_profile is not set and the CA lists that profile, as
        Let's Encrypt requires; 'autocert_profile "";' turns this off.
 
+    *) Change: when autocert_pqc_account_rollover cannot start the key change
+       because of a local error, orders for that CA wait and the change is
+       tried again; before, the CA went on with the old key until a reload.
+
     *) Change: "autocert_runtime_ttl" has no effect any more, idle runtime
        names are removed after 7 days. "autocert_store_layout secure" is the
        old name of "default". Both are accepted with a warning.

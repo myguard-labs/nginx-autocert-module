@@ -76,7 +76,7 @@ struct ngx_autocert_account_s {
     /* outputs (valid on handler NGX_OK) */
     EVP_PKEY                        *key;            /* account key (owned) */
     ngx_str_t                        kid;            /* account URL (pool) */
-    ngx_uint_t                       rollover_attempted;
+    ngx_uint_t                       rollover_attempted; /* keyChange sent */
     ngx_int_t                        retry_after;    /* seconds the CA asked to
                                                       * wait on a failure, 0 */
     ngx_uint_t                       answered;       /* the last request got an
