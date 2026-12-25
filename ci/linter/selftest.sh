@@ -256,7 +256,7 @@ policy_ 0 clean docs
 # A `.yaml` workflow was invisible to every check: unchecked runner, unchecked
 # ports, undocumented gate.
 policy_ 1 bypass-yaml-extension runners
-policy_ 1 bypass-yaml-extension docs
+policy_msg_ bypass-yaml-extension docs 'probe\.yaml exists under \.github/workflows/ but is not mentioned in \.github/CI\.md'
 
 # An input expanded inside a composite action's run: is shell source.
 # Step 1 is a `uses:` step and step 2 reads the value from env: neither counts.
@@ -292,6 +292,40 @@ policy_msg_ docs-ci-dead-table-row docs '\.github/CI\.md references \.github/wor
 policy_msg_ docs-ci-dead-table-row docs '\.github/CI\.md references \.github/workflows/nospace\.yml'
 policy_msg_ docs-readme-dead-badge docs 'README\.md references \.github/workflows/nosuch\.yml'
 
+# docs/README.md names every workflow and source file, and its links resolve.
+# Each case is one change to a copy of the clean fixture.
+techroot="$(mktemp -d)" || exit 2
+tech_() {  # tech_ <expected-exit> <grep-ere> <what> <command run in the copy>
+    local want="$1" want_re="$2" what="$3" out got=0
+    rm -rf "$techroot/tree"
+    cp -r ci/linter/fixtures/policy/clean "$techroot/tree" || exit 2
+    mkdir "$techroot/tree/src"
+    (cd "$techroot/tree" && eval "$4") || exit 2
+    out="$(WORKFLOW_POLICY_ROOT="$techroot/tree" \
+        python3 ci/linter/workflow_policy.py docs 2>&1)" || got=$?
+    if [ "$got" = "$want" ] && printf '%s\n' "$out" | grep -qE "$want_re"; then
+        echo "ok   technical readme: $what (exit $got)"
+    else
+        echo "FAIL technical readme: $what: expected exit $want matching /$want_re/, got $got" >&2
+        printf '%s\n' "$out" | sed 's/^/       | /' >&2
+        rc=1
+    fi
+}
+# The backticks are literal Markdown.
+# shellcheck disable=SC2016
+tech_ 0 'all documented' "anchor, URL and code links pass" \
+    'printf "[a](#x) [b](https://e.invalid/n) [c](../README.md#x) \`[d](no.md)\`\n" >> docs/README.md'
+tech_ 1 'ci\.yml is not mentioned in docs/README\.md' "workflow name removed" \
+    'sed -i "s/ci\.yml/x/g" docs/README.md'
+tech_ 1 'new\.c is not mentioned in docs/README\.md' "source file not named" \
+    ': > src/new.c'
+tech_ 1 'links to no\.md, which does not exist' "dead link" \
+    'printf "[d](no.md)\n" >> docs/README.md'
+tech_ 1 'links to gone\.md, which does not exist' "dead reference link" \
+    'printf "[d]: gone.md\n" >> docs/README.md'
+tech_ 1 'docs/README\.md is missing' "file removed" 'rm docs/README.md'
+rm -rf "$techroot"
+
 # A commit that only deletes CI.md or a workflow must still run the check.
 docsroot="$(mktemp -d)" || exit 2
 docs_git_() {
@@ -315,6 +349,7 @@ mkdir -p "$docsroot/ci/linter" "$docsroot/.github/workflows"
 cp ci/linter/lib.sh ci/linter/lint-docs-drift.sh ci/linter/workflow_policy.py "$docsroot/ci/linter/"
 cp ci/linter/fixtures/policy/clean/README.md "$docsroot/"
 cp ci/linter/fixtures/policy/clean/.github/CI.md "$docsroot/.github/"
+cp -r ci/linter/fixtures/policy/clean/docs "$docsroot/"
 cp ci/linter/fixtures/policy/clean/.github/workflows/*.yml "$docsroot/.github/workflows/"
 cp "$docsroot/.github/workflows/ci.yml" "$docsroot/.github/workflows/extra.yml"
 printf "\n| \`extra.yml\` | removed below |\n" >> "$docsroot/.github/CI.md"
@@ -325,6 +360,9 @@ if docs_git_ init -q && docs_git_ add -A && docs_git_ commit -qm fixture; then
     docs_git_ reset -q --hard
     docs_git_ rm -q .github/workflows/extra.yml
     docs_staged_ 1 "workflow deleted"
+    docs_git_ reset -q --hard
+    docs_git_ rm -q docs/README.md
+    docs_staged_ 1 "technical readme deleted"
 else
     echo "FAIL docs-drift staged: cannot build the fixture repository" >&2
     rc=1

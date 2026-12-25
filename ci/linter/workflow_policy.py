@@ -729,8 +729,34 @@ def check_ports() -> int:
 # docs
 
 
+def _technical_readme_errors(doc: pathlib.Path, names: set[str]) -> list[str]:
+    """docs/README.md names every workflow and source file; its links resolve."""
+    text = doc.read_text(encoding="utf-8")
+    src = ROOT / "src"
+    sources = {p.name for p in src.iterdir() if p.is_file()} if src.is_dir() else set()
+    errors = [
+        f"{name} is not mentioned in docs/README.md"
+        for name in sorted(names | sources)
+        if not re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text)
+    ]
+    # A link inside code is an example, not a link.
+    prose = re.sub(r"^(```|~~~).*?^\1", "", text, flags=re.M | re.S)
+    prose = re.sub(r"`[^`\n]*`", "", prose)
+    targets = re.findall(r"\]\(\s*<?([^)\s>]+)", prose)
+    targets += re.findall(r"^[ \t]*\[[^\]]+\]:[ \t]*<?([^\s>]+)", prose, re.M)
+    for target in targets:
+        if re.match(r"[A-Za-z][\w+.-]*:|#|//", target):
+            continue
+        if not (doc.parent / target.split("#", 1)[0]).exists():
+            errors.append(f"docs/README.md links to {target}, which does not exist")
+    return errors
+
+
 def check_docs() -> int:
     """Every workflow is documented in .github/CI.md, and every documented one exists.
+
+    docs/README.md also names every workflow and every file in src/, and its
+    relative links resolve. Whether its text is still right is left to review.
 
     The drift this catches is silent in both directions and neither direction
     fails anything else: a workflow added without a CI.md row is a gate nobody
@@ -771,6 +797,11 @@ def check_docs() -> int:
                 f".github/CI.md references .github/workflows/{ref}, which does not "
                 "exist -- a dead link or a stale claim"
             )
+    technical = ROOT / "docs" / "README.md"
+    if technical.is_file():
+        errors += _technical_readme_errors(technical, names)
+    else:
+        errors.append("docs/README.md is missing")
     for ref in sorted(
         set(re.findall(r"(?:\.github|actions)/workflows/([\w.-]+\.ya?ml)", readme_text))
     ):
@@ -782,7 +813,7 @@ def check_docs() -> int:
     return report(
         "lint-docs-drift",
         errors,
-        f"{len(names)} workflow(s), all documented in .github/CI.md",
+        f"{len(names)} workflow(s), all documented in .github/CI.md and docs/README.md",
     )
 
 

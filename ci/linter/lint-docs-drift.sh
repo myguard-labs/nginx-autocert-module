@@ -16,6 +16,8 @@
 #     the repo does not actually have.
 # The README keeps only its path-qualified dead-link check: a README link to a
 # workflow that is gone is a badge that 404s.
+# docs/README.md (the technical README) must name every workflow and every file
+# in src/, and each of its relative links must resolve.
 # This is a TEMPLATE repo: its CI.md is the specification nine sibling modules
 # are rolled out against, so a stale claim there propagates.
 #
@@ -29,7 +31,9 @@
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
 
-docs_re='^(\.github/workflows/.*\.ya?ml|\.github/CI\.md|README\.md)$'
+# Besides the checked files: what docs/README.md names (src/) or links to.
+docs_re='^(\.github/workflows/.*\.ya?ml|\.github/CI\.md|README\.md'
+docs_re+='|CONTRIBUTING\.md|ci/linter/README\.md|docs/.*|src/.*)$'
 lint_collect "$docs_re" "$@" || exit 2
 # lint_collect lists only files that still exist; a staged deletion counts too.
 if [ "${#FILES[@]}" -eq 0 ] && [ "$#" -eq 0 ] && [ "${LINT_MODE:-all}" = staged ]; then
@@ -37,7 +41,7 @@ if [ "${#FILES[@]}" -eq 0 ] && [ "$#" -eq 0 ] && [ "${LINT_MODE:-all}" = staged 
         || die "git diff --cached failed"
     mapfile -t FILES < <(grep -E "$docs_re" <<< "$deleted")
 fi
-[ "${#FILES[@]}" -gt 0 ] || { echo "lint-docs-drift: no workflow, CI.md or README changes"; exit 0; }
+[ "${#FILES[@]}" -gt 0 ] || { echo "lint-docs-drift: no workflow, source or documentation changes"; exit 0; }
 
 need python3 "apt-get install python3"
 # Whole-tree by nature: the check compares two SETS, so a narrowed file list

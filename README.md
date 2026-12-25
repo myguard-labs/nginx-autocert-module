@@ -1355,6 +1355,8 @@ renewed certificate in another way than on Linux (see
   — the walkthrough on deb.myguard.nl.
 - **[NGINX modules repository for Debian & Ubuntu](https://deb.myguard.nl/nginx-modules/)**
   — prebuilt packages.
+- **[Technical README](docs/README.md)** — how the module and its CI work,
+  and why.
 - **Source:** <https://github.com/myguard-labs/nginx-autocert-module>
 
 ---
