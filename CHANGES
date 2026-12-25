@@ -1,5 +1,11 @@
 Changes unreleased
 
+    *) Feature: one start-up line at "notice" shows the OpenSSL version and
+       whether it offers X25519MLKEM768, ML-DSA-65 and P-384; "nginx -t" now
+       names the directive and the library when an explicit P-384 key type or
+       a PQ order profile cannot work with it, and "autocert_pqc hybrid" warns
+       when the library lacks the group.
+
     *) Bugfix: after a worker died during an order and the system gave its
        process ID to another process, a runtime name stayed pending until its
        idle time ran out, and a tls-alpn-01 challenge name stayed busy.

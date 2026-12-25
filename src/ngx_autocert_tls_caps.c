@@ -266,6 +266,29 @@ ngx_autocert_tls_mtc_policy(unsigned available_apis)
 }
 
 
+/* Whether the EC implementation chosen by libctx and propq knows the group. */
+static unsigned
+ngx_autocert_tls_probe_group(OSSL_LIB_CTX *libctx, const char *propq,
+    const char *group)
+{
+    unsigned       found;
+    EVP_PKEY      *params;
+    EVP_PKEY_CTX  *ctx;
+
+    params = NULL;
+    ctx = EVP_PKEY_CTX_new_from_name(libctx, "EC", propq);
+    found = ctx != NULL
+            && EVP_PKEY_paramgen_init(ctx) > 0
+            && EVP_PKEY_CTX_set_group_name(ctx, group) > 0
+            && EVP_PKEY_paramgen(ctx, &params) > 0;
+
+    EVP_PKEY_free(params);
+    EVP_PKEY_CTX_free(ctx);
+
+    return found;
+}
+
+
 void
 ngx_autocert_tls_probe(OSSL_LIB_CTX *libctx, const char *propq,
     ngx_autocert_tls_caps_t *caps)
@@ -289,6 +312,8 @@ ngx_autocert_tls_probe(OSSL_LIB_CTX *libctx, const char *propq,
 
     caps->mlkem = 0;
     caps->mldsa = 0;
+    caps->hybrid = 0;
+    caps->p384 = 0;
 
     marked = ERR_set_mark();
 
@@ -306,6 +331,19 @@ ngx_autocert_tls_probe(OSSL_LIB_CTX *libctx, const char *propq,
             caps->mldsa |= sigs[i].bit;
             EVP_SIGNATURE_free(sig);
         }
+    }
+
+    kem = EVP_KEM_fetch(libctx, "X25519MLKEM768", propq);
+    if (kem != NULL) {
+        caps->hybrid = 1;
+        EVP_KEM_free(kem);
+    }
+
+    /* A P-384 key needs both ECDSA and the curve itself. */
+    sig = EVP_SIGNATURE_fetch(libctx, "ECDSA", propq);
+    if (sig != NULL) {
+        caps->p384 = ngx_autocert_tls_probe_group(libctx, propq, "secp384r1");
+        EVP_SIGNATURE_free(sig);
     }
 
     ngx_autocert_tls_probe_apis(caps);

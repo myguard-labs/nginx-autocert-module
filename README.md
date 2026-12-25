@@ -1069,6 +1069,16 @@ A server setting overrides the `http` setting. The default `autocert_pqc auto`
 leaves OpenSSL's group selection as it is. `off` disables the module's PQ
 features.
 
+When a server has `autocert on`, each configuration load logs at `notice` the
+OpenSSL version and whether it offers X25519MLKEM768, ML-DSA-65 and P-384.
+`nginx -t` fails if the library lacks what a setting needs. An
+`autocert_key_type` with `p384` needs P-384, and the `landmarks=` of
+`autocert_pqc_mtc_ca` needs the MTC proof and landmark APIs. Both are checked
+whenever they are set. `autocert_pqc_profile` needs ML-DSA-65, checked only when
+a server with `autocert on` uses the CA of that profile. `autocert_pqc hybrid`
+without X25519MLKEM768 only warns and keeps the library's groups. `auto` needs
+none of these.
+
 ### Hybrid key exchange
 
 On a managed server, `autocert_pqc hybrid;` prefers `X25519MLKEM768` for TLS 1.3.
