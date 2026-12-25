@@ -898,9 +898,7 @@ ngx_autocert_account_start(ngx_autocert_account_t *acct, ngx_str_t *method,
 {
     ngx_pool_t                   *pool;
     ngx_autocert_acme_request_t  *req;
-
-    /* Until this request gets a reply, the CA has not answered. */
-    acct->answered = 0;
+    ngx_uint_t                    answered;
 
     pool = ngx_create_pool(NGX_MIN_POOL_SIZE, acct->log);
     if (pool == NULL) {
@@ -923,7 +921,13 @@ ngx_autocert_account_start(ngx_autocert_account_t *acct, ngx_str_t *method,
     req->handler = handler;
     req->data = acct;
 
+    /* Until this request gets a reply, the CA has not answered. One that is
+     * not sent says nothing about the CA. */
+    answered = acct->answered;
+    acct->answered = 0;
+
     if (ngx_autocert_acme_request(req) != NGX_OK) {
+        acct->answered = answered;
         ngx_destroy_pool(pool);
         return NGX_ERROR;
     }
@@ -2295,9 +2299,6 @@ ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
     u_char      *p;
     size_t       size;
 
-    /* An answer to an earlier request does not count for this one. */
-    acct->answered = 0;
-
     alg = ngx_http_autocert_jws_alg(acct->key);
     if (alg == NULL) {
         return NGX_ERROR;
@@ -2349,6 +2350,7 @@ ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
     {
         ngx_pool_t                   *pool;
         ngx_autocert_acme_request_t  *req;
+        ngx_uint_t                    answered;
 
         pool = ngx_create_pool(NGX_MIN_POOL_SIZE, acct->log);
         if (pool == NULL) {
@@ -2385,7 +2387,12 @@ ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
         ngx_memcpy(req->body.data, jws.data, jws.len);
         req->body.len = jws.len;
 
+        /* An answer to an earlier request does not count for this one. */
+        answered = acct->answered;
+        acct->answered = 0;
+
         if (ngx_autocert_acme_request(req) != NGX_OK) {
+            acct->answered = answered;
             ngx_destroy_pool(pool);
             return NGX_ERROR;
         }
@@ -2608,6 +2615,7 @@ ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         && ngx_autocert_account_is_bad_nonce(req))
     {
         acct->post_retried = 1;
+        acct->answered = 1;     /* holds if the retry cannot be sent */
         ngx_destroy_pool(req->pool);
 
         if (fresh) {
