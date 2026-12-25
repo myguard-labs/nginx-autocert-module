@@ -27,6 +27,9 @@ Changes unreleased
        certificates without renameat2(). It is tested on
        FreeBSD 14.5 and 15.2.
 
+    *) Feature: the module builds with clang. GCC stays the default
+       compiler.
+
     *) Security: on Windows the owner check of the store, the keys and the
        snapshots always passed, so files of any owner were used. The owner
        must now be the account nginx runs as, Administrators or LocalSystem;
