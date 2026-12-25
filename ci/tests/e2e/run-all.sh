@@ -57,7 +57,7 @@ PORT_BASES=(
     14000 14001 14011 14013 14014 14021 14031 14037 14041 14042
     14066 14071 14072 14081 14443 14444
     15000 15001 15353 15354 15355 15356 15357 15358
-    15453 15455 15463 15465 15466 15473 15475 15483 15487 15489
+    15453 15455 15456 15463 15465 15466 15473 15475 15483 15487 15489
     15493 15571 15581 18089 18090 18185 18190 18191
     # http01-authority.sh runs from action.yml and build-test.yml, not from
     # SCRIPTS below; its ports are listed here only so max-port.sh's budget
@@ -308,8 +308,6 @@ fi
 #   - set_ports strides 100 per slot, but PORT_BASES spans 5001..18191 = 13190
 #     ports, so slot N's high bases land on slot N+1's low bases. AC_PORT_15353
 #     at slot 1 IS AC_PORT_15453 at slot 0.
-#   - AC_PORT_15456 (ipv4-issue.sh) is not in PORT_BASES at all, so it is never
-#     offset and every concurrent task publishes the same literal 15456.
 #   - Bases are shared across scripts by design (21 scripts use AC_PORT_5002,
 #     17 use AC_PORT_14000). Harmless sequentially, a collision when they
 #     overlap: tls-alpn-issue.sh and retry-after.sh both take AC_PORT_15453.
