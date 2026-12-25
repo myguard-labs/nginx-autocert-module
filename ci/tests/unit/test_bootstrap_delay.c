@@ -48,9 +48,17 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
 }
 
 
+static int  real_pools;     /* made by nginx, not counted */
+
+
 static void
 model_free_pool(ngx_pool_t *pool)
 {
+    if (real_pools) {
+        ngx_destroy_pool(pool);
+        return;
+    }
+
     pools--;
     free(pool);
 }
@@ -515,15 +523,16 @@ test_unsent_request(void)
     ngx_uint_t                   i, fails;
     ngx_autocert_account_t       acct;
     ngx_autocert_acme_request_t  req, reserved;
-    int                          before = pools;
 
     ngx_memzero(&acct, sizeof(acct));
     acct.log = &test_log;
     ngx_str_set(&acct.kid, "k");
     ngx_str_set(&acct.post_url, "u");
+    ngx_str_set(&acct.nonce, "n");
     acct.post_pool = ngx_create_pool(NGX_MIN_POOL_SIZE, &test_log);
     acct.answered = 1;
     request_rc = NGX_ERROR;
+    real_pools = 1;
     check(ngx_autocert_account_send_post(&acct) == NGX_ERROR,
           "unsent POST reported as sent");
     check(acct.answered == 1, "answer lost by a POST that was not sent");
@@ -563,7 +572,7 @@ test_unsent_request(void)
         check(acct.answered == 1, "badNonce answer lost by an unsent retry");
     }
 
-    pools = before;                     /* real pools, not counted */
+    real_pools = 0;
     request_rc = NGX_OK;
 }
 
