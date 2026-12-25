@@ -156,6 +156,8 @@ static char *ngx_http_autocert_pqc_prefer_hybrid(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 static char *ngx_http_autocert_resolver(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+static char *ngx_http_autocert_dns_hook(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
 static char *ngx_http_autocert_wildcard(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 
@@ -392,15 +394,16 @@ static ngx_command_t ngx_http_autocert_commands[] = {
     /* M16: dns-01 operator exec hooks (D3). Both required when
      * autocert_challenge dns-01 (enforced in init_main_conf). Each is run
      * fork+execve with argv {hook, _acme-challenge.<domain>, <txt>} to publish
-     * (add) / remove the TXT record. Paths must be absolute. http{}-global. */
+     * (add) / remove the TXT record; "end_of_options" puts "--" before the
+     * name. Paths must be absolute. http{}-global. */
 
     { ngx_string( "autocert_dns_hook_add" ),
-      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_str_slot,
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE12, ngx_http_autocert_dns_hook,
       NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, dns_hook_add ), NULL },
 
     { ngx_string( "autocert_dns_hook_remove" ),
-      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_str_slot,
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE12, ngx_http_autocert_dns_hook,
       NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, dns_hook_remove ), NULL },
 
@@ -956,6 +959,38 @@ ngx_http_autocert_check_pqc_opts(ngx_conf_t *cf,
 #endif
 
 
+/* autocert_dns_hook_add|remove <path> [end_of_options]; */
+static char *
+ngx_http_autocert_dns_hook(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    char          *p = conf;
+
+    char          *rv;
+    ngx_str_t     *value;
+    ngx_keyval_t  *hook;
+
+    /* the path is the first member, so this also catches a duplicate */
+    rv = ngx_conf_set_str_slot(cf, cmd, conf);
+    if (rv != NGX_CONF_OK || cf->args->nelts == 2) {
+        return rv;
+    }
+
+    value = cf->args->elts;
+
+    if (ngx_strcmp(value[2].data, "end_of_options") != 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "invalid parameter \"%V\" in \"%V\" directive, "
+                           "expected \"end_of_options\"", &value[2], &value[0]);
+        return NGX_CONF_ERROR;
+    }
+
+    hook = (ngx_keyval_t *) (p + cmd->offset);
+    hook->value = value[2];
+
+    return NGX_CONF_OK;
+}
+
+
 /* The dns-01 hook settings, checked after every default is in place. */
 static ngx_int_t
 ngx_http_autocert_check_dns_hooks(ngx_conf_t *cf,
@@ -980,15 +1015,15 @@ ngx_http_autocert_check_dns_hooks(ngx_conf_t *cf,
      * would resolve unpredictably (mirrors autocert_path in init_main_conf).
      * Reject a given-but-empty value too.
      */
-    if (amcf->dns_hook_add.data != NULL
-        && !ngx_autocert_dns_hook_path_is_absolute(&amcf->dns_hook_add))
+    if (amcf->dns_hook_add.key.data != NULL
+        && !ngx_autocert_dns_hook_path_is_absolute(&amcf->dns_hook_add.key))
     {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
             "\"autocert_dns_hook_add\" must be a non-empty absolute path");
         return NGX_ERROR;
     }
-    if (amcf->dns_hook_remove.data != NULL
-        && !ngx_autocert_dns_hook_path_is_absolute(&amcf->dns_hook_remove))
+    if (amcf->dns_hook_remove.key.data != NULL
+        && !ngx_autocert_dns_hook_path_is_absolute(&amcf->dns_hook_remove.key))
     {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
             "\"autocert_dns_hook_remove\" must be a non-empty absolute path");
@@ -1002,8 +1037,8 @@ ngx_http_autocert_check_dns_hooks(ngx_conf_t *cf,
      * at config rather than at first issuance.
      */
     if (amcf->challenge == NGX_HTTP_AUTOCERT_CHALLENGE_DNS_01
-        && (amcf->dns_hook_add.data == NULL
-            || amcf->dns_hook_remove.data == NULL))
+        && (amcf->dns_hook_add.key.data == NULL
+            || amcf->dns_hook_remove.key.data == NULL))
     {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
             "\"autocert_challenge dns-01\" requires both "

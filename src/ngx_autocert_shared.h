@@ -190,8 +190,8 @@ typedef struct {
      * The flat `ca`/`ca_certificate`/`eab_*` fields the M4 bridge populated
      * from ca_list[0] are gone.
      */
-    ngx_str_t        dns_hook_add;     /* M16 dns-01 publish-TXT exec, "" */
-    ngx_str_t        dns_hook_remove;  /* M16 dns-01 remove-TXT exec, "" */
+    ngx_keyval_t     dns_hook_add;     /* M16 dns-01 publish-TXT exec, "" */
+    ngx_keyval_t     dns_hook_remove;  /* M16 dns-01 remove-TXT exec, "" */
     time_t           dns_propagation_delay;  /* M16 seconds after publish */
     time_t           dns_hook_timeout; /* M16 seconds to wait for a hook exec */
     ngx_uint_t key_type; /* ngx_http_autocert_key_type_e; == cert_key_types[0],
@@ -852,10 +852,11 @@ ngx_autocert_win32_classify_root(const char *path, char *norm,
  * quotes; a run of backslashes only needs doubling when it is immediately
  * followed by a quote (either an embedded `"` or the closing quote this
  * function appends), otherwise backslashes pass through literally; an
- * embedded `"` becomes `\"`. Appends a single leading space before the
- * quoted argument so callers can concatenate several results directly into
- * one lpCommandLine (the first argument's leading space is harmless —
- * CreateProcessW/the CRT parser skip leading whitespace).
+ * embedded `"` becomes `\"`. Puts one space before the quoted argument, except
+ * at offset 0, so callers can concatenate several results directly into one
+ * lpCommandLine. No space may come first: the parser takes a command line with
+ * leading whitespace as one with an empty program name, which would make the
+ * hook path argv[1] and shift every argument.
  *
  * Writes into `out` (size `out_cap`) starting at offset `off`, returns the
  * new offset (== the string length so far) on success, or -1 with errno set
@@ -889,7 +890,7 @@ ngx_autocert_win32_quote_arg(const char *arg, char *out, size_t out_cap,
     len = ngx_strlen(arg);
 
     /* Worst case: every input byte becomes two ('\' doubling or '"' -> '\"')
-     * plus a leading space, two wrapping quotes and the NUL. Cheap upper
+     * plus a separating space, two wrapping quotes and the NUL. Cheap upper
      * bound checked once so the per-byte loop below never re-checks. */
     need = off + 1 /* space */ + 1 /* opening quote */
            + (len * 2) + 1 /* closing quote */ + 1 /* NUL */;
@@ -898,7 +899,9 @@ ngx_autocert_win32_quote_arg(const char *arg, char *out, size_t out_cap,
         return -1;
     }
 
-    NGX_AUTOCERT_QA_PUT(' ');
+    if (off != 0) {
+        NGX_AUTOCERT_QA_PUT(' ');
+    }
     NGX_AUTOCERT_QA_PUT('"');
 
     backslashes = 0;

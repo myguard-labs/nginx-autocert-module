@@ -92,6 +92,20 @@ expect_reject "autocert_dns_hook_timeout 0" "    autocert_dns_hook_timeout 0;" \
 expect_reject "autocert_dns_hook_timeout -1" "    autocert_dns_hook_timeout -1;" \
     "invalid value"
 
+for hook in autocert_dns_hook_add autocert_dns_hook_remove; do
+    for bad in "--" "END_OF_OPTIONS" "end_of_options=on" '""'; do
+        expect_reject "$hook parameter $bad" "    $hook /bin/true $bad;" \
+            "invalid parameter .* in \"$hook\" directive, expected \"end_of_options\""
+    done
+    expect_reject "$hook extra argument" \
+        "    $hook /bin/true end_of_options end_of_options;" \
+        "invalid number of arguments"
+    expect_reject "$hook duplicate" \
+        "    $hook /bin/true; $hook /bin/true end_of_options;" "is duplicate"
+    expect_reject "$hook relative path with end_of_options" \
+        "    $hook bin/true end_of_options;" "must be a non-empty absolute path"
+done
+
 # D5 (#16): autocert_wildcard must be a sole leading-label wildcard. A concrete
 # name (or any non "*." form) is rejected at parse by the directive setter.
 expect_reject "autocert_wildcard non-wildcard arg" \
@@ -134,6 +148,21 @@ http {  # ca-guard: -t only
 }
 EOF
 expect_accept "valid autocert_dns_hook_timeout"
+
+cat > "$PREFIX/conf/nginx.conf" <<EOF
+load_module $HTTP_SO;
+error_log $PREFIX/logs/error.log;
+events {}
+http {  # ca-guard: -t only
+    autocert on;
+    autocert_store_path $PREFIX/store;
+    autocert_challenge dns-01;
+    autocert_dns_hook_add /bin/true end_of_options;
+    autocert_dns_hook_remove /bin/true;
+    server { listen $PORT; server_name x.example.com; }
+}
+EOF
+expect_accept "autocert_dns_hook_add end_of_options"
 
 # Phase B dual-cert: autocert_key_type is a 1-4 element list. Two ECDSA types
 # collide on the flat privkey.pem/fullchain.pem name; two RSA types collide on

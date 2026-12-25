@@ -24,6 +24,10 @@ Changes unreleased
        autocert_pqc_account_rollover and autocert_pqc_mtc_ca directives are
        only in a module built with AUTOCERT_EXPERIMENTAL=1.
 
+    *) Feature: the "end_of_options" parameter of autocert_dns_hook_add and
+       autocert_dns_hook_remove passes "--" before the record name, for hooks
+       that parse options; without it the arguments are unchanged.
+
     *) Feature: "autocert_pqc hybrid" prefers the X25519MLKEM768 group for
        TLS 1.3 handshakes.
 
@@ -40,7 +44,8 @@ Changes unreleased
        see "Store permissions" in README for how to correct it.
 
     *) Bugfix: on Windows no dns-01 hook could be started: CreateProcessW()
-       failed with "The parameter is incorrect".
+       failed with "The parameter is incorrect". A hook that did start would
+       have got its own path as the first argument, before the record name.
 
     *) Change: error_log levels were adjusted, and lines that repeat on every
        handshake, once a second for a rejected stored certificate or a refused
