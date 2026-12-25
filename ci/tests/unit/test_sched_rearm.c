@@ -58,6 +58,8 @@ static ngx_uint_t  ari_on;         /* its attempts want renewalInfo */
      (ev)->timer.key = ngx_current_msec + delay)
 #undef ngx_destroy_pool
 #define ngx_destroy_pool(pool) ((void) (pool))
+#define NGX_AUTOCERT_PARKED_AGE 0
+#define ngx_autocert_parked_drop(age) ((void) (age))
 #define ngx_quit 0
 #define ngx_terminate 0
 #define ngx_exiting 0

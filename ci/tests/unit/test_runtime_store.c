@@ -357,6 +357,8 @@ test_fdopendir(int fd)
 #undef ngx_autocert_fsync_dir
 #define ngx_autocert_fsync_dir test_fsync_dir
 #define ngx_autocert_rt_fail_record(host, now) ((void)(host), (void)(now))
+/* An order that waits for its CA is in test_parked.c. */
+#define ngx_autocert_parked_add(order) ((void)(order), NGX_ERROR)
 #define ngx_autocert_backoff_record(state, name, ok) \
     ((void)(state), (void)(name), (void)(ok))
 #define ngx_autocert_backoff_hold(state, name, hold) \

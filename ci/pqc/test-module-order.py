@@ -31,6 +31,13 @@ DEAD = "dead.example.test"
 PQ = "test-mldsa65"
 DESCRIPTION = "data:text/plain,Fixture%20ML-DSA-65"
 CLASSIC = "test-classic"
+# A classical order leaves its slot on a CA wait over 10 s.
+CLASSIC_HOLD = 12
+CLASSIC_HOLDS = (
+    "classical-long-hold",
+    "classical-download-hold",
+    "classical-long-hold-reload",
+)
 ALT_STORE_CASES = {"pq-alt-store-default", "pq-alt-store-certbot"}
 CERTBOT_CASES = {"pq-store-certbot", "pq-alt-store-certbot"}
 STORE_CASES = {
@@ -660,6 +667,10 @@ class CA(HTTPServer):
         self.pq_retries = []
         self.pq_damaged = 0
         self.hold_started = None
+        # (order index, time) of each classical order GET.
+        self.classic_polls = []
+        # Set before a reload: the account registers once more.
+        self.account_again = False
         self.pq_started = None
         self.classic_attempts = 0
         self.reused_nonce = False
@@ -1342,7 +1353,7 @@ class Handler(BaseHTTPRequestHandler):
                 + point
             )
             if ca.pub.exists():
-                assert ca.scenario in {
+                assert ca.account_again or ca.scenario in {
                     *STORE_CASES,
                     "pq-renew",
                     "pq-renew-multiworker",
@@ -1703,9 +1714,15 @@ class Handler(BaseHTTPRequestHandler):
                     if ca.pq_first_poll_after_hold is None:
                         ca.pq_first_poll_after_hold = time.monotonic()
                         ca.pq_first_poll_after_hold_wall = time.time()
-            if ca.scenario == "classical-long-hold" and order["profile"] != PQ:
+            if order["profile"] != PQ:
+                ca.classic_polls.append((index, arrived_mono))
+            if (
+                ca.scenario in {"classical-long-hold", "classical-long-hold-reload"}
+                and order["profile"] != PQ
+                and ca.hold_started is None
+            ):
                 ca.hold_started = time.monotonic()
-                self.reply(429, {}, retry_after=3600)
+                self.reply(429, {}, retry_after=CLASSIC_HOLD)
                 return
             if (
                 ca.scenario
@@ -1797,9 +1814,9 @@ class Handler(BaseHTTPRequestHandler):
             ca.download_at = time.monotonic()
             if order["profile"] != PQ:
                 ca.classic_download_at = ca.download_at
-            if ca.scenario == "classical-download-hold":
+            if ca.scenario == "classical-download-hold" and ca.hold_started is None:
                 ca.hold_started = ca.download_at
-                self.reply(429, {}, retry_after=3600)
+                self.reply(429, {}, retry_after=CLASSIC_HOLD)
                 return
             body = order["leaf"]
             if order["profile"] == PQ and ca.scenario == "pq-truncated":
@@ -11138,6 +11155,97 @@ def wait_for(predicate, proc, ca, log, explanation, timeout=14):
     raise AssertionError(f"{explanation}: {events[-14:]}")
 
 
+def check_classical_hold(path, ca, other, proc, log):
+    """The CA has the CSR and asks for a wait. Another CA renews meanwhile; the
+    same order goes on afterwards, or a new one after a reload."""
+    scenario = ca.scenario
+    reload = scenario == "classical-long-hold-reload"
+    download = scenario == "classical-download-hold"
+    wait_for(
+        lambda: ca.hold_started is not None,
+        proc,
+        ca,
+        log,
+        "classical CA did not enter its hold",
+    )
+    wait_for(
+        lambda: other.downloads == [CLASSIC],
+        proc,
+        ca,
+        log,
+        "other CA renewal remained blocked by the hold",
+        timeout=8,
+    )
+    assert not other.failures, other.failures
+    assert other.download_at is not None
+    assert other.download_at > ca.hold_started
+    wait_for(
+        (path / "store" / OTHER / "fullchain.pem").is_file,
+        proc,
+        ca,
+        log,
+        "other CA downloaded but did not publish its certificate",
+    )
+    assert time.monotonic() < ca.hold_started + CLASSIC_HOLD - 1, (
+        "other CA did not finish during the wait"
+    )
+    assert ca.created == ca.finalized == [CLASSIC]
+    assert ca.downloads == ([CLASSIC] if download else [])
+    assert "deferring classical retry" in log.read_text()
+    waiting = f'order for "{NAME}" is waiting for the CA until '
+    orders = 1
+    if reload:
+        orders = 2
+        assert waiting in log.read_text()
+        ca.account_again = other.account_again = True
+        proc.send_signal(signal.SIGHUP)
+        wait_for(
+            lambda: len(ca.finalized) == orders,
+            proc,
+            ca,
+            log,
+            "no new order after the reload",
+            timeout=8,
+        )
+        assert time.monotonic() < ca.hold_started + CLASSIC_HOLD, (
+            "new order only after the old wait"
+        )
+    wait_for(
+        lambda: f'certificate provisioned for "{NAME}"' in log.read_text(),
+        proc,
+        ca,
+        log,
+        "no certificate after the wait",
+        timeout=CLASSIC_HOLD + 8,
+    )
+    assert ca.created == ca.finalized == [CLASSIC] * orders, (
+        "newOrder and finalize",
+        ca.created,
+        ca.finalized,
+    )
+    assert ca.downloads == [CLASSIC] * (2 if download else 1), ca.downloads
+    stored = path / "store" / NAME
+    assert (
+        openssl("x509", "-in", stored / "fullchain.pem", "-noout", "-pubkey")[0]
+        == openssl("pkey", "-in", stored / "privkey.pem", "-pubout")[0]
+    ), "stored certificate does not match the stored key"
+    text = log.read_text()
+    assert waiting in text
+    assert text.count(f'starting ACME order for "{NAME}"') == orders
+    assert text.count(f'continuing ACME order for "{NAME}"') == 2 - orders
+    assert f'ACME order failed for "{NAME}"' not in text
+    if reload:
+        polled = [index for index, _ in ca.classic_polls]
+        assert polled.count(0) == 1, ("dropped order was polled again", polled)
+    else:
+        resumed = min(at for _, at in ca.classic_polls if at > ca.hold_started)
+        # The deadline is in whole seconds: up to one is lost.
+        assert resumed - ca.hold_started >= CLASSIC_HOLD - 1, (
+            "order polled before Retry-After elapsed"
+        )
+    print(f"PASS {scenario}: other CA renewed during a {CLASSIC_HOLD}s hold")
+
+
 def run_case(nginx, root, cert, key, scenario):
     if scenario == "ari-bad-window-local":
         for variant in ARI_BAD_WINDOW:
@@ -11205,11 +11313,7 @@ def run_case(nginx, root, cert, key, scenario):
             other = cleanup.enter_context(
                 running_ca(other_path, "ari-dead-ca", cert, key, (DEAD,))
             )
-        elif scenario in {
-            "preallocation-hold",
-            "classical-long-hold",
-            "classical-download-hold",
-        }:
+        elif scenario in {"preallocation-hold", *CLASSIC_HOLDS}:
             other_path = path / "unmapped-ca"
             other_path.mkdir()
             other = cleanup.enter_context(
@@ -11240,11 +11344,7 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         if classic and scenario != "mtc-ca-without-profile"
         else ""
     )
-    mode = (
-        "autocert_pqc off;"
-        if scenario in {"off", "classical-long-hold", "classical-download-hold"}
-        else ""
-    )
+    mode = "autocert_pqc off;" if scenario in {"off", *CLASSIC_HOLDS} else ""
     # Hold regressions must wake on the PQ deadline, not the short test TTL.
     ttl = (
         "0"
@@ -11275,6 +11375,14 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
     )
     listener = f"unix:{path}/nginx.sock"
     config = path / "nginx.conf"
+    # A reload needs a new worker: with "master_process off" nginx has no
+    # connections left for the new cycle. "user root" keeps a root run's
+    # worker able to use the store.
+    master = (
+        "master_process on;\nuser root;"
+        if scenario == "classical-long-hold-reload"
+        else "master_process off;"
+    )
     other_server = (
         f"""
     server {{ listen {listener} ssl;
@@ -11300,7 +11408,7 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
     config.write_text(
         f"""
 daemon off;
-master_process off;
+{master}
 pid {path}/nginx.pid;
 error_log {log} debug;
 events {{ worker_connections 64; }}
@@ -11435,38 +11543,8 @@ http {{
         check_pq_backoff(ca, log)
         print("PASS pq-alt-publish-fail: no alternate poll without publication")
         return
-    if scenario in {"classical-long-hold", "classical-download-hold"}:
-        wait_for(
-            lambda: ca.hold_started is not None,
-            proc,
-            ca,
-            log,
-            "classical CA did not enter its long poll hold",
-        )
-        wait_for(
-            lambda: other.downloads == [CLASSIC],
-            proc,
-            ca,
-            log,
-            "other CA renewal remained blocked by the long poll hold",
-            timeout=8,
-        )
-        assert not other.failures, other.failures
-        assert other.download_at is not None
-        assert other.download_at > ca.hold_started
-        wait_for(
-            (path / "store" / OTHER / "fullchain.pem").is_file,
-            proc,
-            ca,
-            log,
-            "other CA downloaded but did not publish its certificate",
-        )
-        assert ca.created == ca.finalized == [CLASSIC]
-        assert ca.downloads == (
-            [CLASSIC] if scenario == "classical-download-hold" else []
-        )
-        assert "deferring classical retry" in log.read_text()
-        print(f"PASS {scenario}: other CA renewed during a 3600s hold")
+    if scenario in CLASSIC_HOLDS:
+        check_classical_hold(path, ca, other, proc, log)
         return
     if scenario == "pq-resume-ca-hold":
         wait_for(
@@ -11811,6 +11889,7 @@ DEFAULT_SCENARIOS = (
     "pq-resume-ca-hold",
     "classical-long-hold",
     "classical-download-hold",
+    "classical-long-hold-reload",
     "pq-poll-exhausted",
     "mixed-policy",
     "pq-store-default",
@@ -11861,6 +11940,7 @@ SCENARIO_WEIGHTS = {
             "pq-resume-ca-hold",
             "classical-long-hold",
             "classical-download-hold",
+            "classical-long-hold-reload",
             "pq-poll-exhausted",
         ),
         25,

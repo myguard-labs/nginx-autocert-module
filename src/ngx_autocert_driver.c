@@ -188,6 +188,26 @@ typedef struct {
 } ngx_autocert_ca_state_t;
 
 
+/* Orders the CA accepted and then asked to wait for. A ticket has all that
+ * ngx_autocert_order_resume() needs, and owns the key. */
+#define NGX_AUTOCERT_PARKED_MAX       32
+#define NGX_AUTOCERT_PARKED_AGAIN     (24 * 60 * 60) /* s: no new wait after */
+#define NGX_AUTOCERT_PARKED_AGE       (48 * 60 * 60) /* s: dropped after */
+#define NGX_AUTOCERT_PARKED_URL_MAX   2048
+#define NGX_AUTOCERT_PARKED_NAME_MAX  253
+
+typedef struct {
+    ngx_autocert_ca_state_t     *state;     /* with name, key_type: lookup */
+    ngx_uint_t                   key_type;
+    ngx_str_t                    name;
+    ngx_str_t                    kid;       /* the account of the order */
+    ngx_str_t                    url;
+    EVP_PKEY                    *key;
+    time_t                       parked_at; /* first wait */
+    time_t                       retry_after; /* the CA's wait ends */
+} ngx_autocert_parked_t;
+
+
 /* PQC-11c: the renewalInfo GET in flight. */
 typedef struct {
     ngx_cycle_t                 *cycle;
@@ -244,6 +264,7 @@ static ngx_pool_t                  *ngx_autocert_pqc_paused_pool;
  * CA state no longer has it; it lives until that order ends. */
 static ngx_autocert_account_t      *ngx_autocert_pqc_account;
 static ngx_pool_t                  *ngx_autocert_pqc_account_pool;
+static ngx_autocert_parked_t  *ngx_autocert_parked[NGX_AUTOCERT_PARKED_MAX];
 /*
  * PQC-11c: a renewalInfo GET shares the scheduler cursors with the order:
  * while this pool is set no order starts, and its completion pumps the
@@ -1342,6 +1363,10 @@ static ngx_int_t ngx_autocert_name_due(ngx_cycle_t *cycle,
 static ngx_int_t ngx_autocert_start_order_for(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_autocert_ca_state_t *state, ngx_str_t *name,
     ngx_uint_t key_type, ngx_uint_t runtime, ngx_uint_t pqc);
+static ngx_int_t ngx_autocert_parked_add(ngx_autocert_order_t *order);
+static ngx_autocert_parked_t **ngx_autocert_parked_find(
+    ngx_autocert_ca_state_t *state, ngx_str_t *name, ngx_uint_t key_type);
+static void ngx_autocert_parked_drop(time_t age);
 static ngx_uint_t ngx_autocert_ari_enabled(ngx_autocert_ca_state_t *state,
     ngx_autocert_pqc_attempt_t *attempt);
 static void ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle,
@@ -1450,6 +1475,7 @@ ngx_autocert_sched_handler(ngx_event_t *ev)
 
     ngx_log_debug0(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                    "autocert: scheduler sweep starting");
+    ngx_autocert_parked_drop(NGX_AUTOCERT_PARKED_AGE);
     ngx_autocert_sched_rescan();
     ngx_autocert_sched_window = 0;
     if (ngx_autocert_pqc_paused == NULL) {
@@ -2714,12 +2740,134 @@ ngx_autocert_pqc_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
+static void
+ngx_autocert_parked_free(ngx_autocert_parked_t **slot)
+{
+    ngx_http_autocert_key_free((*slot)->key);
+    ngx_free(*slot);
+    *slot = NULL;
+}
+
+
+/* Move the key and what identifies the order into a ticket. On NGX_ERROR the
+ * order still has its key. An order takes the ticket of its name when it
+ * starts, so there is never a second one for the same name. */
+static ngx_int_t
+ngx_autocert_parked_add(ngx_autocert_order_t *order)
+{
+    u_char                 *p;
+    time_t                  now = ngx_time();
+    ngx_str_t              *kid = &order->account->kid;
+    ngx_uint_t              i;
+    ngx_autocert_parked_t  *t;
+
+    if (order->cert_key == NULL || order->order_url.len == 0
+        || order->order_url.len > NGX_AUTOCERT_PARKED_URL_MAX
+        || kid->len > NGX_AUTOCERT_PARKED_URL_MAX
+        || order->domain.len > NGX_AUTOCERT_PARKED_NAME_MAX
+        || (order->parked_at != 0
+            && now - order->parked_at >= NGX_AUTOCERT_PARKED_AGAIN))
+    {
+        return NGX_ERROR;
+    }
+
+    for (i = 0; i < NGX_AUTOCERT_PARKED_MAX; i++) {
+        if (ngx_autocert_parked[i] == NULL) {
+            break;
+        }
+    }
+    if (i == NGX_AUTOCERT_PARKED_MAX) {
+        return NGX_ERROR;
+    }
+
+    t = ngx_alloc(sizeof(ngx_autocert_parked_t) + order->domain.len + kid->len
+                  + order->order_url.len, order->log);
+    if (t == NULL) {
+        return NGX_ERROR;
+    }
+
+    p = (u_char *) (t + 1);
+    t->name.len = order->domain.len;
+    t->name.data = p;
+    p = ngx_cpymem(p, order->domain.data, order->domain.len);
+    t->kid.len = kid->len;
+    t->kid.data = p;
+    p = ngx_cpymem(p, kid->data, kid->len);
+    t->url.len = order->order_url.len;
+    t->url.data = p;
+    ngx_memcpy(p, order->order_url.data, order->order_url.len);
+
+    t->state = order->account->data;
+    t->key_type = order->key_type;
+    t->parked_at = order->parked_at != 0 ? order->parked_at : now;
+    t->retry_after = order->retry_after;
+    t->key = order->cert_key;
+    order->cert_key = NULL;
+
+    ngx_autocert_parked[i] = t;
+    return NGX_OK;
+}
+
+
+/* The ticket an order for this name would continue, or NULL. One that is too
+ * old or belongs to another account is dropped here: a caller that skips the
+ * rate caps for a ticket must be sure that no new order follows. */
+static ngx_autocert_parked_t **
+ngx_autocert_parked_find(ngx_autocert_ca_state_t *state, ngx_str_t *name,
+    ngx_uint_t key_type)
+{
+    ngx_str_t              *kid = &state->account->kid;
+    ngx_uint_t              i;
+    ngx_autocert_parked_t  *t;
+
+    for (i = 0; i < NGX_AUTOCERT_PARKED_MAX; i++) {
+        t = ngx_autocert_parked[i];
+
+        if (t == NULL || t->state != state || t->key_type != key_type
+            || t->name.len != name->len
+            || ngx_memcmp(t->name.data, name->data, name->len) != 0)
+        {
+            continue;
+        }
+
+        if (ngx_time() - t->parked_at < NGX_AUTOCERT_PARKED_AGE
+            && t->kid.len == kid->len
+            && ngx_memcmp(t->kid.data, kid->data, kid->len) == 0)
+        {
+            return &ngx_autocert_parked[i];
+        }
+
+        ngx_autocert_parked_free(&ngx_autocert_parked[i]);
+    }
+
+    return NULL;
+}
+
+
+/* Drop the tickets of at least this age in seconds, or all of them for 0. */
+static void
+ngx_autocert_parked_drop(time_t age)
+{
+    ngx_uint_t  i;
+
+    for (i = 0; i < NGX_AUTOCERT_PARKED_MAX; i++) {
+        if (ngx_autocert_parked[i] != NULL
+            && (age == 0
+                || ngx_time() - ngx_autocert_parked[i]->parked_at >= age))
+        {
+            ngx_autocert_parked_free(&ngx_autocert_parked[i]);
+        }
+    }
+}
+
+
 /*
  * Launch the M6a/M6b order flow for one name under a given CA engine, reusing
  * that CA's live account as the ACME session and its directory URL. Returns
  * NGX_OK if the order started (ngx_autocert_order set), NGX_BUSY if its ALPN
  * name already has a live publication, or NGX_ERROR on startup failure. EAB
- * is on the account (set at register), so the order needs none.
+ * is on the account (set at register), so the order needs none. A name whose
+ * last order had to wait for the CA continues that order.
  */
 static ngx_int_t
 ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
@@ -2728,8 +2876,10 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 {
     ngx_pool_t            *pool;
     ngx_autocert_order_t  *order;
+    ngx_int_t              rc;
     ngx_str_t              alpn_name;
     u_char                 reverse[NGX_AUTOCERT_ALPN_REVERSE_MAX];
+    ngx_autocert_parked_t  *parked, **slot;
 
     if (ngx_autocert_order != NULL) {
         return NGX_ERROR;               /* already running */
@@ -2824,11 +2974,26 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_autocert_sched_runtime =
         runtime; /* A3.3: which ledger completion writes */
 
+    slot = pqc ? NULL : ngx_autocert_parked_find(state, name, key_type);
+
     ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
-                  "autocert: starting ACME order for \"%V\"%s", name,
+                  "autocert: %s ACME order for \"%V\"%s",
+                  slot != NULL ? "continuing" : "starting", name,
                   runtime ? " (runtime)" : pqc ? " (ML-DSA-65)" : "");
 
-    if (ngx_autocert_order_start(order) != NGX_OK) {
+    if (slot != NULL) {
+        /* Out of the table first: the order may end within this call. */
+        parked = *slot;
+        *slot = NULL;
+        rc = ngx_autocert_order_resume(order, &parked->url, parked->key,
+                                       parked->parked_at);
+        ngx_free(parked);
+
+    } else {
+        rc = ngx_autocert_order_start(order);
+    }
+
+    if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                       "autocert: could not start ACME order for \"%V\"", name);
         ngx_destroy_pool(pool);
@@ -3551,7 +3716,8 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t                *h;
     ngx_autocert_ca_state_t  *state;
     ngx_int_t                 n, start_rc;
-    ngx_uint_t                key_type;
+    ngx_uint_t                key_type, parked;
+    ngx_autocert_parked_t   **slot;
 
     if (acf->requests_zone == NULL || ngx_autocert_ca_states_n == 0) {
         return;                         /* no runtime surface / no CA engines */
@@ -3707,13 +3873,23 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
          * budget. Over the GLOBAL new-order window, or this host's FAILURE
          * window, release the host to REQUESTED with a hold until the window
          * frees so it retries later without being lost or hammering the CA. The
-         * config sweep is unaffected (it does not go through this cap).
+         * config sweep is unaffected (it does not go through this cap), and so
+         * is a waiting order: continuing it makes no new one.
          */
+        slot = ngx_autocert_parked_find(state, h, key_type);
+        if (slot != NULL && (*slot)->retry_after > ngx_time()) {
+            /* The node that held the CA's wait may have been removed since:
+             * the ticket still has the deadline. */
+            (void) ngx_autocert_requests_set_state(acf->requests_zone, h,
+                       NGX_AUTOCERT_REQ_REQUESTED, (*slot)->retry_after);
+            continue;
+        }
+        parked = slot != NULL;
         {
             time_t  now = ngx_time();
             time_t  oldest;
 
-            if (ngx_autocert_rt_order_at_cap(now)) {
+            if (!parked && ngx_autocert_rt_order_at_cap(now)) {
                 oldest = ngx_autocert_rt_window_oldest(
                              ngx_autocert_rt_order_ring,
                              NGX_AUTOCERT_RT_ORDER_MAX, now,
@@ -3733,7 +3909,7 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                 continue;
             }
 
-            if (ngx_autocert_rt_fail_at_cap(h, now)) {
+            if (!parked && ngx_autocert_rt_fail_at_cap(h, now)) {
                 ngx_autocert_rt_fail_t  *fe = ngx_autocert_rt_fail_find(h);
                 oldest = fe ? ngx_autocert_rt_window_oldest(fe->ring,
                                   NGX_AUTOCERT_RT_FAIL_MAX, now,
@@ -3855,10 +4031,20 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         state->pqc_retry_after = order->retry_after;
     }
 
+    /* From here NGX_AGAIN means parked: held back like a failed name, but not
+     * counted as a failure. */
+    if (rc == NGX_AGAIN && ngx_autocert_parked_add(order) != NGX_OK) {
+        rc = NGX_ERROR;
+    }
+
     if (rc == NGX_OK) {
         ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                       "autocert: certificate provisioned for \"%V\"",
                       &order->domain);
+    } else if (rc == NGX_AGAIN) {
+        ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                      "autocert: order for \"%V\" is waiting for the CA "
+                      "until %T", &order->domain, order->retry_after);
     } else {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: ACME order failed for \"%V\"", &order->domain);
@@ -3889,7 +4075,9 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
             } else {
                 /* A3.4: count a runtime failure against this host's fail
                  * window so repeated failures eventually defer the host. */
-                ngx_autocert_rt_fail_record(&order->domain, ngx_time());
+                if (rc != NGX_AGAIN) {
+                    ngx_autocert_rt_fail_record(&order->domain, ngx_time());
+                }
                 outcome = ngx_autocert_requests_set_state(acf.requests_zone,
                             &order->domain, NGX_AUTOCERT_REQ_FAILED, hold);
             }
@@ -3910,8 +4098,10 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         }
 
     } else {
-        ngx_autocert_metrics_order_done(cycle, &order->domain, order->key_type,
-                                        rc);
+        if (rc != NGX_AGAIN) {
+            ngx_autocert_metrics_order_done(cycle, &order->domain,
+                                            order->key_type, rc);
+        }
 
         /* The in-flight (CA, name) was recorded at launch. Record the outcome
          * into THAT CA's per-name backoff: success clears it, failure grows the
@@ -5308,7 +5498,8 @@ ngx_autocert_driver_cancel_timers(void)
     ngx_autocert_order_cancel_timers();
 }
 
-/* Free the in-flight order and its (cycle-independent) pool. */
+/* Free the in-flight order and its (cycle-independent) pool, and the orders
+ * that wait for their CA. */
 static void
 ngx_autocert_driver_drop_order(void)
 {
@@ -5342,6 +5533,8 @@ ngx_autocert_driver_drop_order(void)
         ngx_destroy_pool(ngx_autocert_order_pool);
         ngx_autocert_order_pool = NULL;
     }
+
+    ngx_autocert_parked_drop(0);
 
     if (ngx_autocert_pqc_paused != NULL) {
         ngx_autocert_order_free(ngx_autocert_pqc_paused);
