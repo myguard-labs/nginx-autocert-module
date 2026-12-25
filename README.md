@@ -274,8 +274,8 @@ Longer notes follow the table.
 | `autocert_pqc auto\|hybrid\|off` | http, server | `auto` | Post-quantum policy. [Details](#post-quantum-pqc). | You want the hybrid TLS group preferred. |
 | `autocert_resolver <addr> [addr…]` | http | see [resolver](#default-resolver) | DNS servers to reach the CA. Same `address[:port] valid= ipv6=` syntax as `resolver`. | The system resolver cannot see the CA, or you are on Windows. |
 | `autocert_resolver_timeout <time>` | http | `30s` | Timeout for that lookup, at most `3600s` (rejected at load). | Your DNS is slow. |
-| `autocert_dns_hook_add <path>` | http | (none) | Program that publishes the TXT record. Absolute path. | You use `dns-01`. |
-| `autocert_dns_hook_remove <path>` | http | (none) | Program that removes it. Absolute path. | You use `dns-01`. |
+| `autocert_dns_hook_add <path> [end_of_options]` | http | (none) | Program that publishes the TXT record. Absolute path. `end_of_options` passes `--` before the record name. [Notes](#dns-01-hook-contract). | You use `dns-01`. |
+| `autocert_dns_hook_remove <path> [end_of_options]` | http | (none) | Program that removes it. Absolute path. Same `end_of_options`. | You use `dns-01`. |
 | `autocert_dns_propagation_delay <time>` | http | `10s` | Wait after the add-hook. `0` = none. Longer than `3600s` is cut to `3600s`. | Your DNS provider is slow to publish. |
 | `autocert_dns_hook_timeout <time>` | http | `30s` | Time limit per hook. Above `0`. Longer than `3600s` is cut to `3600s`. | Your provider API is slow. |
 | `autocert_metrics` | location | (off) | Prometheus metrics at this location. No arguments. [Metrics](#metrics). | You monitor expiry. Restrict it with `allow`/`deny`: it lists every name. |
@@ -520,7 +520,7 @@ drive path (`C:/...` or `C:\\...`) or a UNC path (`//server/share/...` or
 
 The module runs a hook with `fork` + `execve`, with no shell and no `system()`.
 On Windows it uses `CreateProcessW` in a Job Object, and terminates that job on
-timeout. Both hooks get the same arguments:
+timeout. By default both hooks get the same arguments:
 
 ```
 argv[0] = <hook path>                 # the configured absolute path
@@ -529,23 +529,36 @@ argv[2] = "<txt-value>"               # 43-char base64url(SHA-256(keyauth))
 argv[3] = NULL
 ```
 
-There is no `--` separator. Adding one would change `argv[1]` for every existing
-hook. `argv[1]` always starts with `_`, so it is never taken for an option.
-**`argv[2]` is not safe.** It is base64url over `[A-Za-z0-9_-]` (RFC 8555 §8.4),
-so about **1 in 64** values start with `-`. A `getopt`-based hook can read that
-as a flag. Hook authors MUST NOT feed `argv[1]` or `argv[2]` to `getopt` or to
-any command that treats a leading `-` as an option:
+There is no `--` separator by default. `argv[1]` always starts with `_`, so it is
+never taken for an option. **`argv[2]` is not safe.** It is base64url over
+`[A-Za-z0-9_-]` (RFC 8555 §8.4), so about **1 in 64** values start with `-`. A
+`getopt`-based hook can read that as a flag. Hook authors MUST NOT feed the
+default `argv[1]` or `argv[2]` to `getopt` or to any command that treats a
+leading `-` as an option:
 
 - Read them directly (`name="$1"; value="$2"`), never with `getopt` or
-  `getopts`.
+  `getopts`. If the hook parses options, use `end_of_options` below.
 - Before you pass them to another command (`dig`, `curl`, a provider CLI), put
   `--` in front of them: `provider-cli set-txt -- "$name" "$value"`.
+
+If the hook program parses options itself, add `end_of_options`. The hook then
+gets `--` as `argv[1]`, the record name as `argv[2]` and the TXT value as
+`argv[3]`, on every platform. An option parser stops at `--` and takes the rest
+as plain values:
+
+```nginx
+autocert_dns_hook_add    /usr/local/bin/dns-add end_of_options;
+autocert_dns_hook_remove /usr/local/bin/dns-del end_of_options;
+```
+
+The parameter applies only to the directive it is on. Do not add it to a hook
+that reads `$1` and `$2` directly: that hook would take `--` for the name.
 
 **The module adds no environment variables.** The hook gets the worker's
 environment. On Unix, an nginx worker keeps only `TZ` and the variables named by
 the main-context `env` directive. So list every DNS-provider credential as
-`env NAME;`. The domain and value arrive as `argv[1]` and `argv[2]`, *not* as
-`CERTBOT_DOMAIN` / `CERTBOT_VALIDATION`.
+`env NAME;`. The record name and value arrive as the arguments shown above, *not*
+as `CERTBOT_DOMAIN` / `CERTBOT_VALIDATION`.
 
 What happens:
 
@@ -563,7 +576,7 @@ the whole process group and Windows terminates the job. Worker 0 starts hooks as
 child processes and keeps handling events while the order waits.
 
 For `*.example.org` the ACME identifier is `*.example.org`, but the hook gets the
-base name: `argv[1] = "_acme-challenge.example.org"`.
+base name: `_acme-challenge.example.org`.
 
 A small add-hook using RFC 2136 `nsupdate`:
 

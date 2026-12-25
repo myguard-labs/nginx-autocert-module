@@ -6,6 +6,9 @@ child; the cleanup remove hook then exits 0.  On win32 the hook result reads
 order->dns_hook_timed_out, so without the reset before the spawn the good
 remove hook is reported as "hook failed (exit 0)".
 
+The remove hook is configured with end_of_options, so the run also checks the
+arguments of both forms as CreateProcessW delivers them.
+
 Loopback Pebble only; the order dies before any validation.  --runner wine
 runs the same checks on a MinGW cross build.
 """
@@ -13,6 +16,7 @@ runs the same checks on a MinGW cross build.
 import argparse
 import glob
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -84,6 +88,14 @@ def check(log, events):
     )
 
 
+def check_args(log, add, remove):
+    published = re.search(r'publish TXT (\S+) = "([^"]+)"', log)
+    assert published, "no published TXT value in the log"
+    record = list(published.groups())
+    assert add == record, f"default hook arguments: {add}"
+    assert remove == ["--", *record], f"end_of_options arguments: {remove}"
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--nginx", required=True)
@@ -135,7 +147,7 @@ http {{
     autocert_store_path "{win}/store";
     autocert_challenge dns-01;
     autocert_dns_hook_add "{win}/hooks/add.exe";
-    autocert_dns_hook_remove "{win}/hooks/remove.exe";
+    autocert_dns_hook_remove "{win}/hooks/remove.exe" end_of_options;
     autocert_dns_propagation_delay 0;
     autocert_dns_hook_timeout {HOOK_TIMEOUT};
     server {{
@@ -184,6 +196,11 @@ http {{
             HOOK_TIMEOUT + 60,
         )
         check(read(error_log), read(events_log).splitlines())
+        check_args(
+            read(error_log),
+            read(os.path.join(work, "hooks", "add.exe.args")).splitlines(),
+            read(os.path.join(work, "hooks", "remove.exe.args")).splitlines(),
+        )
         ok = True
 
     finally:
