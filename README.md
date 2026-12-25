@@ -1177,10 +1177,11 @@ The module records the account URL in the pending PEM and saves it durably as
   well-formed (URI characters, valid percent escapes, no dot segment or
   fragment).
 - If the module cannot start the change locally (generate, encode or save the key,
-  send the request, or check the account URL), nothing reaches the CA. It removes
-  any pending key, keeps the classical account and starts orders. If it cannot
-  remove that key, or rule out another pending key, orders for that CA wait. The
-  next start or reload tries again.
+  send the request, or check the account URL), nothing reaches the CA and the
+  classical account key stays. Orders for that CA wait, and the module tries again
+  after 30 seconds, then with growing delays up to an hour; the error log names
+  the cause. Certificates already issued stay in use and other CAs go on. Without
+  a running thread pool it does not try again until nginx is restarted.
 - Everything else is **uncertain**: 408, other 409s, badNonce or ambiguous types
   of any status (a 400 badNonce is retried once first), 5xx, transport failures,
   and 4xx without that media type or type. An ambiguous type is empty, duplicate
