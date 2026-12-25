@@ -110,6 +110,38 @@ general_of(ngx_uint_t limit)
 }
 
 
+/*
+ * `ndef` gated names plus a victim arriving last, every window for 64 windows,
+ * each denial coming back as a retry. Returns 1 once the victim is admitted.
+ */
+static int
+victim_served(ngx_uint_t limit, ngx_uint_t n, ngx_uint_t ndef)
+{
+    ngx_autocert_loadcap_t  cap;
+    ngx_uint_t              deferred[TEST_MAX_DEFERRED] = { 0 };
+    ngx_uint_t              j, victim = 0;
+    time_t                  now;
+
+    assert(ndef <= TEST_MAX_DEFERRED);
+    ngx_memzero(&cap, sizeof(cap));
+
+    for (now = 50001; now <= 50064; now++) {
+        for (j = 0; j < ndef; j++) {
+            deferred[j] = !ngx_autocert_loadcap_admit_retry_n(&cap, now, limit,
+                                                              n, deferred[j]);
+        }
+
+        if (ngx_autocert_loadcap_admit_retry_n(&cap, now, limit, n, victim)) {
+            return 1;
+        }
+
+        victim = 1;
+    }
+
+    return 0;
+}
+
+
 int
 main(void)
 {
@@ -658,6 +690,21 @@ main(void)
               "window -- an immediate second call with the same args is "
               "denied");
     }
+
+    /*
+     * --- a reserve smaller than one batch buys nothing ---
+     *
+     * limit 6, two slots: general 5, reserve 1. A retry cannot draw the one
+     * reserved unit, so two other names fill every window and a last-arriving
+     * third is starved. At limit 8 (general 6, reserve 2) three other names
+     * fill the general pool, so only the reserve can serve the retry.
+     */
+    CHECK(victim_served(6, 2, 2) == 0,
+          "two slots, limit 6: reserve below a batch, last name starved");
+    CHECK(victim_served(6, 2, 1) == 1,
+          "two slots, limit 6: one competitor fits the general share");
+    CHECK(victim_served(8, 2, 3) == 1,
+          "two slots, limit 8: a whole-batch reserve serves the retry");
 
     if (failures) {
         fprintf(stderr, "\n%d FAILURE(S)\n", failures);

@@ -1,4 +1,4 @@
-# sync-sha: c0334213c6f9708c9e6729810d25a856193189d47dfaa9542c32ebcdfa8791cd
+# sync-sha: 502ec0641ed59b694a34e395a800303b9512a10a19bc374bc4afb522dffa9caa
 name: Notify scheduled job failure
 
 # Split out of build-test.yml (PR #285): a job inside a workflow_call member
@@ -96,8 +96,8 @@ jobs:
             --color ededed 2>/dev/null || true
 
           label_ok=false
-          if gh label list --json name --jq '.[].name' \
-              | grep -qxF "$ISSUE_LABEL"; then
+          if gh api "repos/${GH_REPO}/labels/${ISSUE_LABEL}" --silent \
+              2>/dev/null; then
             label_ok=true
           fi
 

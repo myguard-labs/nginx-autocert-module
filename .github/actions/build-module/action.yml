@@ -1,4 +1,4 @@
-# sync-sha: 1f557a635d24bcba46b6f46026edf4a804b47a2c202e56bea6c04489aa133f3e
+# sync-sha: dbb3812df9156687b3ba65302675ec66bd6a3ea4a43146c6d5bc92dc38678f3b
 name: Build module + load/serve tests
 description: >
   Fetch one flavor (nginx | angie), configure + build the autocert dynamic
@@ -66,28 +66,41 @@ runs:
       # report a hit while the path is empty, so always ensure the file is
       # actually present (idempotent — curl only when missing).
       shell: bash
+      env:
+        IN_FLAVOR: ${{ inputs.flavor }}
+        IN_VERSION: ${{ inputs.version }}
+        IN_URL: ${{ inputs.url }}
+        IN_SHA256: ${{ inputs.sha256 }}
       run: |
         set -euo pipefail
         mkdir -p ~/.cache/src-tarballs
-        tarball=~/.cache/src-tarballs/${{ inputs.flavor }}-${{ inputs.version }}.tar.gz
+        tarball=~/.cache/src-tarballs/$IN_FLAVOR-$IN_VERSION.tar.gz
         if [ ! -s "$tarball" ]; then
-          curl -fsSL -o "$tarball" "${{ inputs.url }}"
+          curl -fsSL -o "$tarball" "${IN_URL}"
         fi
         # Verify BEFORE extraction, and deliberately outside the `if` above:
         # the cache-hit path needs this more than the fresh download does.
         # ~/.cache/src-tarballs persists across runs on the self-hosted
         # runners, so a bad tarball written once would otherwise be reused by
         # every later build without anything re-checking it.
-        echo "${{ inputs.sha256 }}  $tarball" | sha256sum -c -
+        echo "${IN_SHA256}  $tarball" | sha256sum -c -
 
     - name: Extract ${{ inputs.flavor }} ${{ inputs.version }}
       shell: bash
+      env:
+        IN_FLAVOR: ${{ inputs.flavor }}
+        IN_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        tar -xzf ~/.cache/src-tarballs/${{ inputs.flavor }}-${{ inputs.version }}.tar.gz
+        tar -xzf ~/.cache/src-tarballs/"$IN_FLAVOR-$IN_VERSION".tar.gz
 
     - name: Configure + build module
       shell: bash
+      env:
+        IN_FLAVOR: ${{ inputs.flavor }}
+        IN_DIR: ${{ inputs.dir }}
+        IN_NGINX_VERSION: ${{ inputs.nginx_version }}
+        IN_NGINX_VERSION_SHA256: ${{ inputs.nginx_version_sha256 }}
       run: |
         set -euo pipefail
         # AUTOCERT_TEST=1 compiles in the test-only seed directives
@@ -99,17 +112,17 @@ runs:
         # scenario that SIGSEGV'd, memory issues.md 2026-06-22) is exercised.
         # Mainline nginx has no such flag.
         acme_module=0
-        [ "${{ inputs.flavor }}" = angie ] && acme_module=1
-        AC_BUILD_DIR="${{ inputs.dir }}" \
+        [ "${IN_FLAVOR}" = angie ] && acme_module=1
+        AC_BUILD_DIR="${IN_DIR}" \
           AC_BUILD_EXTRA_CC_OPT="-Wall -Wextra -Werror" \
           AC_BUILD_WITH_HTTP_ACME_MODULE="$acme_module" \
-          NGINX_VERSION="${{ inputs.nginx_version }}" \
-          NGINX_VERSION_SHA256="${{ inputs.nginx_version_sha256 }}" \
+          NGINX_VERSION="${IN_NGINX_VERSION}" \
+          NGINX_VERSION_SHA256="${IN_NGINX_VERSION_SHA256}" \
           bash ci/tools/ci-build.sh release
         # Full build (not `make modules`): the load test needs the server
         # binary too. angie names it objs/angie, nginx names it objs/nginx.
-        test -f "${{ inputs.dir }}/objs/ngx_http_autocert_module.so"
-        BIN="${{ inputs.dir }}/objs/nginx"; [ -x "${{ inputs.dir }}/objs/angie" ] && BIN="${{ inputs.dir }}/objs/angie"
+        test -f "${IN_DIR}/objs/ngx_http_autocert_module.so"
+        BIN="${IN_DIR}/objs/nginx"; [ -x "${IN_DIR}/objs/angie" ] && BIN="${IN_DIR}/objs/angie"
         test -x "$BIN"
         echo "SERVER_BIN=$GITHUB_WORKSPACE/$BIN" >> "$GITHUB_ENV"
         echo "✓ built autocert .so (http) + $BIN"
@@ -118,9 +131,13 @@ runs:
 
     - name: Load smoke test (parse + name collection)
       shell: bash
+      env:
+        IN_DIR: ${{ inputs.dir }}
+        IN_FLAVOR: ${{ inputs.flavor }}
+        IN_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        cd "${{ inputs.dir }}"
+        cd "${IN_DIR}"
         BIN="$SERVER_BIN"
         MOD="$PWD/objs/ngx_http_autocert_module.so"
         PREFIX=/tmp/ngx-test
@@ -178,13 +195,15 @@ runs:
         # b.* is off; regex + wildcard are skipped; dedup across vhosts.
         grep -q 'autocert: 2 name(s) enabled for issuance' "$PREFIX/logs/error.log"
         grep -q 'autocert: ACME driver armed on worker 0' "$PREFIX/logs/error.log"
-        echo "✓ ${{ inputs.flavor }} ${{ inputs.version }} parsed autocert_* + collected enabled names"
+        echo "✓ ${IN_FLAVOR} ${IN_VERSION} parsed autocert_* + collected enabled names"
 
     - name: Reject invalid config (negative tests)
       shell: bash
+      env:
+        IN_DIR: ${{ inputs.dir }}
       run: |
         set -euo pipefail
-        cd "${{ inputs.dir }}"
+        cd "${IN_DIR}"
         BIN="$SERVER_BIN"
         MOD="$PWD/objs/ngx_http_autocert_module.so"
         PREFIX=/tmp/ngx-bad
@@ -244,6 +263,8 @@ runs:
 
     - name: Worker-0 ACME driver lifecycle (P1)
       shell: bash
+      env:
+        IN_DIR: ${{ inputs.dir }}
       run: |
         set -euo pipefail
         # The ACME engine runs on worker 0 behind an flock singleton lock.
@@ -251,24 +272,29 @@ runs:
         # to a fresh worker 0 (<=1 live driver); a SIGKILL of worker 0 is
         # respawned + re-armed by the master; clean stop. Replaces the removed
         # helper-lifecycle.sh / helper-usr2.sh. No network/docker, high port.
-        NGX_BUILD_DIR="$GITHUB_WORKSPACE/${{ inputs.dir }}" \
+        NGX_BUILD_DIR="$GITHUB_WORKSPACE/${IN_DIR}" \
           AC_TEST_PORT=18185 \
           bash "$GITHUB_WORKSPACE/ci/tests/e2e/worker0-driver.sh"
 
     - name: HTTP-01 challenge serve (M5)
       shell: bash
+      env:
+        IN_DIR: ${{ inputs.dir }}
       run: |
         set -euo pipefail
         # Seed a token via autocert_test_challenge, fetch
         # /.well-known/acme-challenge/<token>, assert exact keyauth + 404s.
         SERVER_BIN="$SERVER_BIN" \
-          NGX_BUILD_DIR="$GITHUB_WORKSPACE/${{ inputs.dir }}" \
+          NGX_BUILD_DIR="$GITHUB_WORKSPACE/${IN_DIR}" \
           AC_TEST_PORT=18178 \
           AC_TEST_PORT2=18191 \
           bash "$GITHUB_WORKSPACE/ci/tests/e2e/http01-challenge.sh"
 
     - name: HTTP-01 authority parity (h1 Host / h2 :authority)
       shell: bash
+      env:
+        IN_DIR: ${{ inputs.dir }}
+        IN_FLAVOR: ${{ inputs.flavor }}
       run: |
         set -euo pipefail
         # A wrong authority must never receive another name's token: a vhost
@@ -278,13 +304,16 @@ runs:
         # A-label probes, over both h1 Host and h2c :authority. Exact cases:
         # script header.
         SERVER_BIN="$SERVER_BIN" \
-          NGX_BUILD_DIR="$GITHUB_WORKSPACE/${{ inputs.dir }}" \
+          NGX_BUILD_DIR="$GITHUB_WORKSPACE/${IN_DIR}" \
           AC_TEST_PORT=18396 \
-          PREFIX=/tmp/ac-http01-authority-${{ inputs.flavor }} \
+          PREFIX=/tmp/ac-http01-authority-"$IN_FLAVOR" \
           bash "$GITHUB_WORKSPACE/ci/tests/e2e/http01-authority.sh"
 
     - name: HTTP-01 authority parity negative control
       shell: bash
+      env:
+        IN_DIR: ${{ inputs.dir }}
+        IN_FLAVOR: ${{ inputs.flavor }}
       run: |
         set -euo pipefail
         # Run the same harness with autocert enabled on the comparison vhost.
@@ -293,33 +322,37 @@ runs:
         # assertions ever stop being wired to the enable gate, this step goes
         # red. A control that is never executed is a claim, not evidence.
         SERVER_BIN="$SERVER_BIN" \
-          NGX_BUILD_DIR="$GITHUB_WORKSPACE/${{ inputs.dir }}" \
+          NGX_BUILD_DIR="$GITHUB_WORKSPACE/${IN_DIR}" \
           AC_TEST_PORT=18397 \
-          PREFIX=/tmp/ac-http01-authority-control-${{ inputs.flavor }} \
+          PREFIX=/tmp/ac-http01-authority-control-"$IN_FLAVOR" \
           AC_AUTHORITY_AUTOCERT_ON=1 \
           bash "$GITHUB_WORKSPACE/ci/tests/e2e/http01-authority.sh"
 
     - name: Per-SNI certificate serving (M7)
       shell: bash
+      env:
+        IN_DIR: ${{ inputs.dir }}
       run: |
         set -euo pipefail
         # `listen ssl; autocert on;` with no ssl_certificate must start,
         # serve a bootstrap cert pre-issuance, serve the real store cert by
         # SNI, and hot-reload on mtime change. No network/docker.
         SERVER_BIN="$SERVER_BIN" \
-          NGX_BUILD_DIR="$GITHUB_WORKSPACE/${{ inputs.dir }}" \
+          NGX_BUILD_DIR="$GITHUB_WORKSPACE/${IN_DIR}" \
           AC_TEST_PORT=18179 \
           bash "$GITHUB_WORKSPACE/ci/tests/e2e/tls-serve.sh"
 
     - name: tls-alpn-01 ALPN serve path (M10b)
       shell: bash
+      env:
+        IN_DIR: ${{ inputs.dir }}
       run: |
         set -euo pipefail
         # A client negotiating ALPN "acme-tls/1" + SNI gets the seeded
         # challenge cert (SAN + critical acmeIdentifier); a normal client gets
         # the ordinary cert and negotiates http/1.1. No network/docker.
         SERVER_BIN="$SERVER_BIN" \
-          NGX_BUILD_DIR="$GITHUB_WORKSPACE/${{ inputs.dir }}" \
+          NGX_BUILD_DIR="$GITHUB_WORKSPACE/${IN_DIR}" \
           AC_TEST_PORT=18180 \
           bash "$GITHUB_WORKSPACE/ci/tests/e2e/tls-alpn-challenge.sh"
 

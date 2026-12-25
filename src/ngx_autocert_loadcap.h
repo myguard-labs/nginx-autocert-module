@@ -64,17 +64,19 @@
  * unlimited SNI entropy still cannot grow D by one name.
  *
  * The resulting property, with G = general, R = reserve and n units charged
- * per name (one per config-enabled key type):
+ * per name (one per config-enabled key type). A batch is all-or-nothing, so a
+ * window holds floor(G / n) general and floor(R / n) reserve batches, and D is
+ * compared with T = floor(G / n) + 2 * floor(R / n):
  *
  *   - Window 1 of a flood: the victim's competitors are first attempts only,
- *     so the reserve is free and a deferred name loads immediately.
- *   - D < (G + 2R) / n: the deferred set fits inside a window's capacity with
- *     a reserve's worth of slack, the set drains faster than it refills, and
- *     the victim is served within a small number of windows.
- *   - D >= (G + 2R) / n: the gated deferred set alone can refill both pools
- *     every window. A fixed window has no ordering fairness, so a victim that
- *     consistently arrives LAST can still be pushed back indefinitely. This
- *     is the honest worst case and it is NOT a ceil(D / R) bound.
+ *     so the reserve is free and a deferred name loads in the next window it
+ *     retries in (needs R >= n).
+ *   - D < T: the deferred set drains faster than it refills, and the victim is
+ *     served within a small number of windows.
+ *   - D >= T: the gated deferred set alone can refill both pools every window.
+ *     A fixed window has no ordering fairness, so a victim that consistently
+ *     arrives LAST can still be pushed back indefinitely. This is the honest
+ *     worst case and it is NOT a ceil(D / R) bound.
  *
  * That is still a real improvement over the plain fixed window, which is
  * starved by ANY sustained flood at any D, including D = 0 — an attacker with
@@ -83,9 +85,9 @@
  * set the attacker cannot grow, and it self-heals the moment the deferred set
  * drops below the threshold. Operators wanting the bounded-wait property
  * should size autocert_handshake_load_limit so that the configured name count
- * stays under (G + 2R) / n — with the default quarter split that is
- * limit * 5 / (4 * n) names, e.g. limit 64 with two key types covers up to 39
- * names. The README carries this as operator guidance.
+ * stays under T; when n divides both pools that is about limit * 5 / (4 * n)
+ * names, e.g. limit 64 with two key types has T = 40. The README carries this
+ * as operator guidance.
  *
  * Retries draw from `general` FIRST and only fall back to the reserve, so on
  * an idle or lightly loaded worker the split is invisible: the full `limit` is
@@ -169,15 +171,13 @@ ngx_autocert_loadcap_reserve(ngx_uint_t limit)
  * through exactly once per second rather than never.
  *
  * DOCUMENTED LIMIT of the reserve's fairness property: this fallback lets a
- * FIRST attempt reach the reserve, so even the weakened property described
- * above (a bounded wait while D < (G + 2R) / n) holds only while
- * `general >= n`, i.e. `limit >= n + reserve`. With the module's slot count of
- * 1 or 2 that means limit >= 2 for one slot and limit >= 3 for two (RSA + EC).
- * Below that threshold the window admits at most ONE batch in total, so there
- * is no budget left to allocate fairly and the pre-reserve first-come
- * behaviour is the only non-wedging option. Ordinary configurations
- * (limit >= n + reserve) are unaffected and keep whatever the FAIRNESS note
- * above promises for their D.
+ * FIRST attempt reach the reserve, so the property described above holds only
+ * while `general >= n` (limit >= 2 for one slot, >= 3 for two). Below that the
+ * window admits at most ONE batch in total, so there is no budget left to
+ * allocate fairly and first-come is the only non-wedging option. And a retry
+ * can only draw on a reserve that holds a whole batch, `reserve >= n`: limit
+ * >= 2 for one slot, >= 8 for two (RSA + EC). With two slots and limit 3..7 the
+ * reserve is never drawn and T is just floor(G / n).
  */
 static ngx_inline ngx_uint_t
 ngx_autocert_loadcap_admit_retry_n(ngx_autocert_loadcap_t *cap, time_t now,
