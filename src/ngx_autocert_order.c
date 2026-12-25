@@ -423,8 +423,18 @@ ngx_autocert_order_classic_hold_excessive(ngx_autocert_order_t *order)
 }
 
 
-ngx_int_t
-ngx_autocert_order_start(ngx_autocert_order_t *order)
+/* How an order ends on a long CA hold. Once the CA has the CSR, the order and
+ * its key are worth keeping: NGX_AGAIN lets the caller resume it later. */
+static ngx_int_t
+ngx_autocert_order_hold_rc(ngx_autocert_order_t *order)
+{
+    return order->finalized && !order->account->lost ? NGX_AGAIN : NGX_ERROR;
+}
+
+
+/* Reset the private fields, check the inputs and create the order pool. */
+static ngx_int_t
+ngx_autocert_order_open(ngx_autocert_order_t *order)
 {
     order->done = 0;
     order->challenge_set = 0;
@@ -437,6 +447,8 @@ ngx_autocert_order_start(ngx_autocert_order_t *order)
     order->poll_tries = 0;
     order->order_poll_tries = 0;
     order->finalize_retried = 0;
+    order->finalized = 0;
+    order->parked_at = 0;
     order->csr_key_type = order->key_type;
     order->key_step = 0;
     order->download_retried = 0;
@@ -450,10 +462,6 @@ ngx_autocert_order_start(ngx_autocert_order_t *order)
     ngx_str_null(&order->challenge_url);
     ngx_str_null(&order->token);
     ngx_str_null(&order->keyauth);
-
-    ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: order start for \"%V\", challenge %ui",
-                   &order->domain, (ngx_uint_t) order->challenge);
 
     if (order->account == NULL || order->account->kid.len == 0
         || order->domain.len == 0)
@@ -471,7 +479,19 @@ ngx_autocert_order_start(ngx_autocert_order_t *order)
     }
 
     order->pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, order->log);
-    if (order->pool == NULL) {
+
+    return order->pool != NULL ? NGX_OK : NGX_ERROR;
+}
+
+
+ngx_int_t
+ngx_autocert_order_start(ngx_autocert_order_t *order)
+{
+    ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
+                   "autocert: order start for \"%V\", challenge %ui",
+                   &order->domain, (ngx_uint_t) order->challenge);
+
+    if (ngx_autocert_order_open(order) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -482,6 +502,51 @@ ngx_autocert_order_start(ngx_autocert_order_t *order)
                                ngx_autocert_order_directory_done)
         != NGX_OK)
     {
+        ngx_destroy_pool(order->pool);
+        order->pool = NULL;
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_autocert_order_resume(ngx_autocert_order_t *order, ngx_str_t *order_url,
+    EVP_PKEY *key, time_t parked_at)
+{
+    ngx_str_t  empty = ngx_null_string;
+
+    ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
+                   "autocert: order resume for \"%V\", order URL \"%V\"",
+                   &order->domain, order_url);
+
+    if (ngx_autocert_order_open(order) != NGX_OK) {
+        ngx_http_autocert_key_free(key);
+        return NGX_ERROR;
+    }
+
+    order->cert_key = key;
+    order->finalized = 1;
+    order->parked_at = parked_at;
+
+    /* The reply's handler rearms this timer to poll again. */
+    ngx_memzero(&order->order_timer, sizeof(ngx_event_t));
+    order->order_timer.handler = ngx_autocert_order_poll_order_timer;
+    order->order_timer.data = order;
+    order->order_timer.log = order->log;
+    order->order_timer.cancelable = 1;   /* don't pin exiting worker 0 */
+
+    if (ngx_autocert_order_dup(order, &order->order_url, order_url) != NGX_OK
+        || ngx_http_autocert_key_to_pem(order->pool, key, &order->cert_key_pem)
+           != NGX_OK
+        || ngx_autocert_account_post(order->account, &order->order_url, &empty,
+                                     ngx_autocert_order_poll_order_done, order)
+           != NGX_OK)
+    {
+        ngx_http_autocert_key_free(order->cert_key);
+        order->cert_key = NULL;
+        ngx_http_autocert_cleanse(&order->cert_key_pem);
         ngx_destroy_pool(order->pool);
         order->pool = NULL;
         return NGX_ERROR;
@@ -3089,6 +3154,7 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         return;
 
     } else {
+        order->finalized = 1;
         ngx_destroy_pool(req->pool);
     }
 
@@ -3244,7 +3310,7 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
         ngx_log_error(NGX_LOG_WARN, order->log, 0,
                       "autocert: long order poll hold for \"%V\"; "
                       "deferring classical retry", &order->domain);
-        ngx_autocert_order_finish(order, NGX_ERROR);
+        ngx_autocert_order_finish(order, ngx_autocert_order_hold_rc(order));
         return;
     }
 
@@ -3278,6 +3344,7 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
         } else {
             order->finalize_retried = 1;
         }
+        order->finalized = 0;       /* the next CSR has a new key */
         ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                       "autocert: order \"%V\" now ready, re-finalizing",
                       &order->domain);
@@ -3315,6 +3382,14 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
             ngx_log_error(NGX_LOG_WARN, order->log, 0,
                           "autocert: order poll for \"%V\": the CA no longer "
                           "knows the account; giving up", &order->domain);
+            ngx_autocert_order_finish(order, NGX_ERROR);
+            return;
+        }
+        if (transient && order->parked_at != 0 && status_code == 404) {
+            /* The wait outlived the order: polling on only holds the slot. */
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: the CA no longer has the order for "
+                          "\"%V\"", &order->domain);
             ngx_autocert_order_finish(order, NGX_ERROR);
             return;
         }
@@ -4587,6 +4662,20 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                    "body:%uz", rc, req->status, req->body_out.len);
 
     if (rc != NGX_OK || req->status != 200 || req->body_out.len == 0) {
+        /* A long hold ends any attempt, the retry below included. */
+        if (!order->account->lost
+            && (rc != NGX_OK || (req->status >= 400 && req->status != 404))
+            && ngx_autocert_order_classic_hold_excessive(order))
+        {
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: long certificate download hold for "
+                          "\"%V\"; deferring classical retry",
+                          &order->domain);
+            ngx_destroy_pool(req->pool);
+            ngx_autocert_order_finish(order, ngx_autocert_order_hold_rc(order));
+            return;
+        }
+
         /*
          * A transient download failure is recoverable: the cert URL stays valid
          * (the order is already "valid"), so a single nonce hiccup -- e.g. a
@@ -4607,15 +4696,6 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                           "\"%V\"; re-polling order, then retrying once",
                           req->status, &order->domain);
             ngx_destroy_pool(req->pool);
-
-            if (ngx_autocert_order_classic_hold_excessive(order)) {
-                ngx_log_error(NGX_LOG_WARN, order->log, 0,
-                              "autocert: long certificate download hold for "
-                              "\"%V\"; deferring classical retry",
-                              &order->domain);
-                ngx_autocert_order_finish(order, NGX_ERROR);
-                return;
-            }
 
             /* The order poll counter is shared with the finalize->valid poll
              * that already ran; reset it so the recovery gets the full poll

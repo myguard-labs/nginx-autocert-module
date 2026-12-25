@@ -21,6 +21,8 @@ from pathlib import Path
 FIRST = "first.example.invalid"
 SECOND = "second.example.invalid"
 RETRY = "retry.example.invalid"
+PARKED = "parked.example.invalid"
+HOLD = 12  # Retry-After after finalize; over the 10s an order waits in its slot
 SWEEP_DONE = "scheduler sweep completed; next in "
 SWEEP = SWEEP_DONE + "43200000 ms"
 BOUND = 8  # 5s timer, plus scheduling and loopback request headroom.
@@ -64,6 +66,42 @@ def listening(sock_path):
         return True
 
 
+def decoded(part):
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def issue(root):
+    """Sign the CSR of the parked order with the fixture CA."""
+    (root / "san.ext").write_text(f"subjectAltName=DNS:{PARKED}\n")
+    return subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-inform",
+            "DER",
+            "-in",
+            root / "parked.csr",
+            "-CA",
+            root / "ca.pem",
+            "-CAkey",
+            root / "ca.key",
+            "-set_serial",
+            "2",
+            "-days",
+            "2",
+            "-extfile",
+            root / "san.ext",
+        ],
+        check=True,
+        capture_output=True,
+    ).stdout
+
+
+def public_key(*command):
+    return subprocess.run(["openssl", *command], check=True, capture_output=True).stdout
+
+
 @contextmanager
 def mock_ca(root):
     cert, key = root / "ca.pem", root / "ca.key"
@@ -104,7 +142,10 @@ def mock_ca(root):
             pass
 
         def reply(self, status, payload=None, **headers):
-            body = json.dumps(payload).encode() if payload is not None else b""
+            if isinstance(payload, bytes):
+                body = payload
+            else:
+                body = json.dumps(payload).encode() if payload is not None else b""
             self.send_response(status)
             self.send_header("Replay-Nonce", "local-nonce")
             self.send_header("Content-Type", "application/json")
@@ -141,11 +182,30 @@ def mock_ca(root):
                         201, {"status": "valid"}, Location=base + self.path + "/1"
                     )
                 return
+            if self.path == "/authz":
+                self.reply(200, {"status": "valid"})
+                return
+            if self.path == "/finalize":
+                request = json.loads(decoded(json.loads(body)["payload"]))
+                (root / "parked.csr").write_bytes(decoded(request["csr"]))
+                orders["finalize"] += 1  # Counter keys beside the host names.
+                self.reply(200, {"status": "processing"})
+                return
+            if self.path == "/order/parked":
+                retry_arrivals.append(arrived)
+                if len(retry_arrivals) == 1:
+                    limited = {"type": "urn:ietf:params:acme:error:rateLimited"}
+                    self.reply(429, limited, **{"Retry-After": str(HOLD)})
+                else:
+                    valid = {"status": "valid", "certificate": base + "/cert"}
+                    self.reply(200, valid)
+                return
+            if self.path == "/cert":
+                orders["cert"] += 1
+                self.reply(200, issue(root))
+                return
             assert self.path in ("/order", "/primary/order", "/secondary/order")
-            payload = json.loads(body)["payload"]
-            order = json.loads(
-                base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
-            )
+            order = json.loads(decoded(json.loads(body)["payload"]))
             host = order["identifiers"][0]["value"]
             with lock:
                 if host == RETRY:
@@ -157,6 +217,17 @@ def mock_ca(root):
                         429, **{"Retry-After": formatdate(retry_at[0], usegmt=True)}
                     )
                     return
+            if host == PARKED:
+                self.reply(
+                    201,
+                    {
+                        "status": "pending",
+                        "authorizations": [base + "/authz"],
+                        "finalize": base + "/finalize",
+                    },
+                    Location=base + "/order/parked",
+                )
+                return
             if host == FIRST and not release_first.wait(25):
                 return
             self.reply(400, {"type": "urn:ietf:params:acme:error:rejectedIdentifier"})
@@ -359,6 +430,38 @@ def late_issuer(sock, log, release, orders, _retry_at, _retry_arrivals, primary_
     say("PASS primary recovery armed runtime polling without restarting renewal")
 
 
+def parked(sock, log, _release, orders, _retry_at, polls, _primary_ready):
+    wait_for(lambda: SWEEP in log(), "initial sweep did not arm the 12h renewal timer")
+    assert enqueue(sock, PARKED) == b"204"
+    waiting = f'order for "{PARKED}" is waiting for the CA until '
+    wait_for(lambda: waiting in log(), "a wait after finalize did not park the order")
+    held = polls[0]
+    assert enqueue(sock, SECOND) == b"204"
+    wait_for(lambda: orders[SECOND] == 1, "another name did not get the slot")
+    assert time.time() < held + HOLD - 1, "the other name ran only after the wait"
+    assert orders[PARKED] == orders["finalize"] == 1, f"order repeated: {orders}"
+    wait_for(
+        lambda: f'certificate provisioned for "{PARKED}"' in log(),
+        "the waiting order did not finish",
+        timeout=HOLD + BOUND,
+    )
+    seen = (orders[PARKED], orders["finalize"], orders["cert"])
+    assert seen == (1, 1, 1), f"newOrder, finalize, download: {seen}"
+    # The deadline is in whole seconds: up to one is lost.
+    assert polls[1] - held >= HOLD - 1, "polled before Retry-After elapsed"
+    snapshot = log()
+    assert launches(log, PARKED) == 1
+    assert snapshot.count(f'continuing ACME order for "{PARKED}" (runtime)') == 1
+    assert f'ACME order failed for "{PARKED}"' not in snapshot
+    stored = sock.parent / "store" / PARKED
+    assert public_key(
+        "x509", "-in", stored / "fullchain.pem", "-noout", "-pubkey"
+    ) == public_key("pkey", "-in", stored / "privkey.pem", "-pubout"), (
+        "stored certificate does not match the stored key"
+    )
+    say(f"PASS runtime order finished after a {HOLD}s wait; one newOrder, one finalize")
+
+
 def run_check(check, consumer):
     # Keep the UNIX socket below sun_path even with a long inherited TMPDIR.
     with tempfile.TemporaryDirectory(prefix="ac-sched-", dir="/tmp") as directory:
@@ -386,7 +489,7 @@ def run_check(check, consumer):
 
 def main(consumer):
     # Each check has its own directory, server and CA port, so they run together.
-    checks = (post_idle, retry, due_sweep, disabled, late_issuer)
+    checks = (post_idle, retry, due_sweep, disabled, late_issuer, parked)
     with ThreadPoolExecutor(len(checks)) as pool:
         results = pool.map(lambda check: run_check(check, consumer), checks)
         failed = [result for result in results if result]

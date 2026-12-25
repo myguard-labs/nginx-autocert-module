@@ -20,7 +20,7 @@ src="$root/src/ngx_autocert_order.c"
 		ngx_autocert_order_{date_shape,http_date,retry_delay} \
 		ngx_autocert_order_{note_retry_after,poll_delay,pause,resume_timer} \
 		ngx_autocert_order_{classic_hold_excessive,domain_identifier_safe} \
-		ngx_autocert_order_{start,finalize,finalize_csr,key_refused} \
+		ngx_autocert_order_{hold_rc,open,start,finalize,finalize_csr,key_refused} \
 		ngx_autocert_order_{finalize_done,poll_order_timer,poll_status} \
 		ngx_autocert_order_{poll_order_done,free}; do
 		start=$(slice_find_start "$src" "$name")

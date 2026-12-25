@@ -28,7 +28,9 @@
  *
  * Single in-flight order per helper. The caller allocates the order struct,
  * fills the inputs, and is notified once via the handler with NGX_OK (cert
- * issued + stored) or NGX_ERROR.
+ * issued + stored), NGX_ERROR, or NGX_AGAIN: the CA accepted the CSR and then
+ * asked for a long wait. That order can go on after retry_after, see
+ * ngx_autocert_order_resume().
  */
 
 #ifndef _NGX_AUTOCERT_ORDER_H_INCLUDED_
@@ -167,6 +169,8 @@ struct ngx_autocert_order_s {
     ngx_uint_t                       poll_tries;       /* authz poll counter */
     ngx_uint_t                       order_poll_tries; /* order poll counter */
     ngx_uint_t finalize_retried; /* re-finalized after ready? */
+    ngx_uint_t                       finalized; /* CA has cert_key's CSR */
+    time_t                           parked_at; /* first long wait, 0: none */
     ngx_uint_t                       csr_key_type; /* key of the next CSR */
     ngx_uint_t                       key_step; /* P-256 CSR not sent yet */
     ngx_uint_t download_retried; /* re-downloaded after transient non-200? */
@@ -216,6 +220,16 @@ struct ngx_autocert_order_s {
  * ngx_autocert_order_free().
  */
 ngx_int_t ngx_autocert_order_start(ngx_autocert_order_t *order);
+
+
+/*
+ * As _start, but go on with an order that ended with NGX_AGAIN: poll order_url
+ * and download the certificate made for `key`. The key is the order's from
+ * this call on, also when it returns NGX_ERROR (the key is then freed).
+ * `parked_at` is when that order first had to wait.
+ */
+ngx_int_t ngx_autocert_order_resume(ngx_autocert_order_t *order,
+    ngx_str_t *order_url, EVP_PKEY *key, time_t parked_at);
 
 
 /* The longest snapshot header ngx_autocert_order_publish_pq() writes and the
