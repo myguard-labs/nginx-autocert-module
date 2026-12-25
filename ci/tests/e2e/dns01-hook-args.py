@@ -52,11 +52,13 @@ def dash_token(jwk):
     members = {k: jwk[k] for k in ("crv", "e", "kty", "n", "x", "y") if k in jwk}
     canon = json.dumps(members, sort_keys=True, separators=(",", ":"))
     thumb = b64(hashlib.sha256(canon.encode()).digest())
-    for n in itertools.count():
+    n = 0
+    while True:
         token = f"dash-token-{n}"
         txt = b64(hashlib.sha256(f"{token}.{thumb}".encode()).digest())
         if txt.startswith("-"):
             return token, txt
+        n += 1
 
 
 class CA(BaseHTTPRequestHandler):
