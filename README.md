@@ -1320,6 +1320,8 @@ Load it with `load_module modules/ngx_http_autocert_module.so;`.
 The experimental directives need `AUTOCERT_EXPERIMENTAL=1` in the environment of
 `./configure`.
 
+clang is supported too (`./configure --with-cc=clang`); GCC is the default.
+
 [.github/CI.md](.github/CI.md) describes the CI workflows and the test build.
 
 ### Windows

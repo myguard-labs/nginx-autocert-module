@@ -224,6 +224,39 @@ def report(name: str, errors: list[str], ok_msg: str) -> int:
 # runners
 
 
+# One `${{ ... }}` up to its real end: a `}` or `}}` inside a quoted string does
+# not close it. `''` is an escaped quote, which reads here as two strings.
+EXPRESSION_RE = re.compile(r"\$\{\{((?:'[^']*'|\}(?!\})|[^'}])*)\}\}")
+STRING_RE = re.compile(r"'[^']*'")
+# `github.event['inputs']` is `github.event.inputs`.
+INDEX_RE = re.compile(r"\s*\[\s*'([\w-]+)'\s*\]")
+# Context names are case-insensitive. A property that happens to be called
+# `inputs` is not the context, except `github.event.inputs`.
+INPUTS_RE = re.compile(r"(?<![\w.-])(?:github\.event\.)?inputs(?![\w-])", re.IGNORECASE)
+
+
+def _expands_inputs(run: str) -> bool:
+    return any(
+        INPUTS_RE.search(STRING_RE.sub("''", INDEX_RE.sub(r".\1", body)))
+        for body in EXPRESSION_RE.findall(run)
+    )
+
+
+def _inputs_in_run() -> list[str]:
+    """`${{ inputs.* }}` inside a composite action's `run:` is pasted into the
+    script before the shell parses it. It has to travel through `env:`."""
+    errors: list[str] = []
+    for path in actions():
+        runs = load(path).get("runs") or {}
+        for index, run in enumerate(_steps(runs), 1):
+            if _expands_inputs(run):
+                errors.append(
+                    f"{path.relative_to(ROOT)}: step {index} expands inputs "
+                    "inside run: -- pass the value through env:"
+                )
+    return errors
+
+
 def check_runners() -> int:
     errors: list[str] = []
     for path in workflows():
@@ -302,6 +335,7 @@ def check_runners() -> int:
                 "a job that never starts "
                 "(see TRUST_SPLITS in ci/linter/workflow_policy.py)"
             )
+    errors += _inputs_in_run()
     return report(
         "lint-ci-runners",
         errors,
