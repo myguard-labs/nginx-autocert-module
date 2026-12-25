@@ -6,6 +6,11 @@ Changes unreleased
        a PQ order profile cannot work with it, and "autocert_pqc hybrid" warns
        when the library lacks the group.
 
+    *) Change: when the CA has accepted the request and then asks to wait
+       for more than 10 seconds, the same order is finished after the wait
+       with the same key; before, a new certificate was ordered. A reload
+       or restart during the wait still starts a new order.
+
     *) Bugfix: after a worker died during an order and the system gave its
        process ID to another process, a runtime name stayed pending until its
        idle time ran out, and a tls-alpn-01 challenge name stayed busy.

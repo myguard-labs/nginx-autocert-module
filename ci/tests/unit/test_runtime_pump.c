@@ -5,7 +5,9 @@
  * Execute the shipped runtime pump against one modelled registry node: the
  * idle collection must not remove the node of an order that the same call
  * launches, and a name the configuration covers must be reported by what its
- * stored pair is. The registry itself is tested in test_requests.c.
+ * stored pair is. The rate caps hold a new order, not one that waited for its
+ * CA, and that one is not resumed before the CA's deadline. The registry itself
+ * is tested in test_requests.c.
  */
 #include <ngx_config.h>
 #include <ngx_core.h>
@@ -53,6 +55,10 @@ typedef struct {
 } ngx_autocert_rt_fail_t;
 
 static ngx_pool_t                test_pool;
+typedef struct {
+    time_t  retry_after;
+} ngx_autocert_parked_t;
+
 static ngx_autocert_ca_state_t   ca_state = { 1, &test_pool };
 static ngx_autocert_ca_state_t  *ngx_autocert_ca_states = &ca_state;
 static ngx_uint_t                ngx_autocert_ca_states_n = 1;
@@ -73,6 +79,10 @@ static ngx_uint_t   pair_available;
 static ngx_uint_t   pair_due;
 static ngx_uint_t   config_checks;
 static ngx_uint_t   launches;
+
+/* The rate caps, and an order for the host that waits for its CA. */
+static ngx_uint_t   order_cap, fail_cap;
+static ngx_autocert_parked_t   ticket, *waiting;
 
 ngx_array_t *
 ngx_array_create(ngx_pool_t *p, ngx_uint_t n, size_t size)
@@ -225,7 +235,7 @@ static ngx_uint_t
 ngx_autocert_rt_order_at_cap(time_t now)
 {
     (void) now;
-    return 0;
+    return order_cap;
 }
 
 static ngx_uint_t
@@ -233,7 +243,17 @@ ngx_autocert_rt_fail_at_cap(ngx_str_t *host, time_t now)
 {
     (void) host;
     (void) now;
-    return 0;
+    return fail_cap;
+}
+
+static ngx_autocert_parked_t **
+ngx_autocert_parked_find(ngx_autocert_ca_state_t *state, ngx_str_t *name,
+    ngx_uint_t key_type)
+{
+    CHECK(state == &ca_state && name->data == node_host.data
+          && key_type == NGX_HTTP_AUTOCERT_KEY_P256,
+          "the ticket of the claimed host");
+    return waiting != NULL ? &waiting : NULL;
 }
 
 static ngx_autocert_rt_fail_t *
@@ -341,6 +361,48 @@ covered(ngx_uint_t available, ngx_uint_t due, ngx_uint_t want,
     config_name = NULL;
 }
 
+/* One request at a rate cap, without and with a waiting order. */
+static void
+capped(ngx_uint_t orders, ngx_uint_t fails, const char *what)
+{
+    order_cap = orders;
+    fail_cap = fails;
+    launches = 0;
+    pump(NGX_AUTOCERT_REQ_REQUESTED, 0, TTL, 0, NGX_OK,
+         NGX_AUTOCERT_REQ_REQUESTED, what);
+    CHECK(launches == 0 && node_hold > ngx_time(), "a new order is held");
+
+    waiting = &ticket;
+    ticket.retry_after = ngx_time();
+    pump(NGX_AUTOCERT_REQ_REQUESTED, 0, TTL, 0, NGX_OK,
+         NGX_AUTOCERT_REQ_PENDING, what);
+    CHECK(launches == 1, "a waiting order goes on");
+    waiting = NULL;
+    order_cap = fail_cap = 0;
+}
+
+/* The idle collection removes the node, and with it the hold of the node; the
+ * new node of the same host gets the ticket's deadline. */
+static void
+evicted(void)
+{
+    waiting = &ticket;
+    ticket.retry_after = ngx_time() + 60;
+    launches = 0;
+    pump(NGX_AUTOCERT_REQ_REQUESTED, TTL + 1, TTL, 1, NGX_OK, 0,
+         "the node of a waiting order is removed");
+    pump(NGX_AUTOCERT_REQ_REQUESTED, 0, TTL, 1, NGX_OK,
+         NGX_AUTOCERT_REQ_REQUESTED, "the host comes back");
+    CHECK(launches == 0 && node_hold == ngx_time() + 60,
+          "not resumed before the CA's deadline");
+
+    ticket.retry_after = ngx_time();
+    pump(NGX_AUTOCERT_REQ_REQUESTED, 0, TTL, 1, NGX_OK,
+         NGX_AUTOCERT_REQ_PENDING, "the deadline is reached");
+    CHECK(launches == 1, "resumed at the deadline");
+    waiting = NULL;
+}
+
 int
 main(void)
 {
@@ -358,6 +420,11 @@ main(void)
          NGX_AUTOCERT_REQ_REQUESTED, "a due renewal is queued again");
     pump(NGX_AUTOCERT_REQ_ISSUED, TTL + 1, TTL, 1, NGX_OK, 0,
          "an expired host is not renewed");
+
+    capped(1, 0, "the cap on new orders");
+    capped(0, 1, "the cap on failures of the host");
+
+    evicted();
 
     covered(1, 0, NGX_AUTOCERT_REQ_ISSUED, "a fresh configured pair");
     covered(1, 1, NGX_AUTOCERT_REQ_ISSUED, "a valid pair due for renewal");
