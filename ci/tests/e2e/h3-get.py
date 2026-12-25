@@ -113,16 +113,8 @@ def parse(buf):
     return status, body
 
 
-def main():
-    port, authority, path = sys.argv[1], sys.argv[2].encode(), sys.argv[3].encode()
-    # :method GET and :scheme https (indexed), then :authority and :path.
-    fields = b"\x00\x00\xd1\xd7"
-    fields += b"\x50" + pint(len(authority), 7) + authority
-    fields += b"\x51" + pint(len(path), 7) + path
-    request = b"\x01" + varint(len(fields)) + fields
-
-    cmd = ["openssl", "s_client", "-quiet", "-quic", "-alpn", "h3"]
-    cmd += ["-noservername", "-connect", f"127.0.0.1:{port}"]
+def exchange(cmd, request):
+    """One connection: (parsed response or None, raw bytes, stderr)."""
     with subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     ) as proc:
@@ -143,9 +135,28 @@ def main():
                 result = parse(buf)
         finally:
             proc.kill()
-        if result is None:
-            errors = proc.stderr.read().decode(errors="replace")
-            sys.exit(f"h3-get: no complete response, got {buf!r}\n{errors}")
+        return result, buf, proc.stderr.read().decode(errors="replace")
+
+
+def main():
+    port, authority, path = sys.argv[1], sys.argv[2].encode(), sys.argv[3].encode()
+    # :method GET and :scheme https (indexed), then :authority and :path.
+    fields = b"\x00\x00\xd1\xd7"
+    fields += b"\x50" + pint(len(authority), 7) + authority
+    fields += b"\x51" + pint(len(path), 7) + path
+    request = b"\x01" + varint(len(fields)) + fields
+
+    cmd = ["openssl", "s_client", "-quiet", "-quic", "-alpn", "h3"]
+    cmd += ["-noservername", "-connect", f"127.0.0.1:{port}"]
+    # When the server's control stream arrives before s_client has written, it
+    # takes that receive-only stream as its default one and the write fails.
+    # The request was not sent then, so a new connection is safe.
+    for _ in range(10):
+        result, buf, errors = exchange(cmd, request)
+        if result is not None or "stream recv only" not in errors:
+            break
+    if result is None:
+        sys.exit(f"h3-get: no complete response, got {buf!r}\n{errors}")
     sys.stdout.buffer.write(result[1] + b"\n" + str(result[0]).encode())
 
 
