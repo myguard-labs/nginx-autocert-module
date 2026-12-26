@@ -737,7 +737,11 @@ def _technical_readme_errors(docs: pathlib.Path, names: set[str]) -> list[str]:
     relative links of every docs/*.md resolve.
     """
     src = ROOT / "src"
-    sources = {p.name for p in src.rglob("*") if p.is_file()} if src.is_dir() else set()
+    sources = (
+        {p.relative_to(src).as_posix() for p in src.rglob("*") if p.is_file()}
+        if src.is_dir()
+        else set()
+    )
     errors: list[str] = []
     for part, wanted in (("README.md", sources), ("ci.md", names)):
         doc = docs / part
@@ -755,21 +759,25 @@ def _technical_readme_errors(docs: pathlib.Path, names: set[str]) -> list[str]:
         if not doc.is_file():
             continue
         text = doc.read_text(encoding="utf-8")
-        # A link inside code or a comment is not a link. A fence may be indented
-        # or long; a code span may wrap, but not across a blank line.
-        fence = r"^[ \t]*(`{3,}|~{3,})(?![`~]).*?^[ \t]*\1[`~]*"
+        # A link inside code or a comment is not a link. A fence may be long,
+        # indented or follow a list marker; a code span may wrap, but not across
+        # a blank line. Indented blocks are not recognised: fence a sample link.
+        fence = (
+            r"^[ \t]*(?:(?:[-*+]|\d+[.)]|>)[ \t]+)*(`{3,}(?=[^`\n]*$)|~{3,}(?!~))"
+            r".*?^[ \t]*(?:>[ \t]*)*\1[`~]*[ \t]*$"
+        )
         prose = re.sub(fence, "", text, flags=re.M | re.S)
-        span = r"(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)"
-        prose = re.sub(span, "", prose, flags=re.S)
-        prose = re.sub(r"<!--.*?-->", "", prose, flags=re.S)
+        # One pass, so that the one which opens first wins.
+        skip = r"<!--.*?-->|(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)"
+        prose = re.sub(skip, "", prose, flags=re.S)
         # A destination in angle brackets may contain spaces. An inline one
         # may hold balanced parentheses, a reference definition any. A form
         # this cannot parse is taken whole, so that it is reported, not passed.
         angle = r"<[^<>\n]*>"
         inline = r"(?:[^()\s>]|\([^()\s>]*\))+"
-        targets = re.findall(rf"\]\(\s*({angle}|{inline}(?=[\s)])|[^\s>]+)", prose)
+        targets = re.findall(rf"\]\(\s*({angle}|{inline}(?=[\s)])|\S+)", prose)
         # "[^1]:" is a footnote. A label that was code is empty by now.
-        ref = rf"^[ \t]*\[(?!\^)[^\]]*\]:[ \t]*({angle}|[^\s>]+)"
+        ref = rf"^[ \t]*\[(?!\^)[^\]]*\]:[ \t]*\n?[ \t]*({angle}|\S+)"
         targets += re.findall(ref, prose, re.M)
         for target in targets:
             target = target.removeprefix("<").removesuffix(">")
@@ -778,7 +786,8 @@ def _technical_readme_errors(docs: pathlib.Path, names: set[str]) -> list[str]:
             path = urllib.parse.unquote(re.split(r"[?#]", target, maxsplit=1)[0])
             # A leading slash means the repository root, not that of the host.
             base = ROOT if path.startswith("/") else doc.parent
-            if not (base / path.lstrip("/")).exists():
+            found = (base / path.lstrip("/")).resolve()
+            if not (found.is_relative_to(ROOT.resolve()) and found.exists()):
                 errors.append(
                     f"docs/{doc.name} links to {target}, which does not exist"
                 )

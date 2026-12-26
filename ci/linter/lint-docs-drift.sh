@@ -39,7 +39,8 @@ lint_collect "$docs_re" "$@" || exit 2
 if [ "${#FILES[@]}" -eq 0 ] && [ "$#" -eq 0 ] && [ "${LINT_MODE:-all}" = staged ]; then
     deleted=$(git diff --cached --name-only --no-renames --diff-filter=D) \
         || die "git diff --cached failed"
-    mapfile -t FILES < <(grep -E "$docs_re" <<< "$deleted")
+    # Any of them: a page may link to any file.
+    mapfile -t FILES < <(grep . <<< "$deleted")
 fi
 [ "${#FILES[@]}" -gt 0 ] || { echo "lint-docs-drift: no workflow, source or documentation changes"; exit 0; }
 

@@ -113,7 +113,9 @@ it lives.
 
 **Consequence.** The kernel drops the lock when the process exits or crashes, so
 there is no stale lock to clean up. The new worker tries again every 5 seconds.
-A retiring worker starts no new order, so the lock comes free. An error other
+A retiring worker starts no new order and drops the lock when it exits. While it
+still serves long connections it keeps the lock and the new worker cannot issue;
+`worker_shutdown_timeout` bounds that wait. An error other
 than "somebody else has the lock" is retried every 30 seconds and logged at most
 once an hour.
 
@@ -365,8 +367,8 @@ does not matter, a missing autocert is not a link error, and a version
 difference turns the integration off instead of reading a foreign layout.
 
 **Consequence.** The other module, the *consumer*, only asks and reads. Issuing,
-storing and serving stay in autocert. The consumer never touches certificates,
-paths or PEM data.
+storing and serving stay in autocert. For the names that autocert manages, the
+consumer never touches certificates, paths or PEM data.
 
 A runtime name has one of five states: `REQUESTED`, `PENDING`, `ISSUED`,
 `FAILED` (tried again after a hold) or `DENIED`.
