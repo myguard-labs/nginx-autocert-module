@@ -801,7 +801,7 @@ bash "$WORKSPACE/ci/tests/unit/extract_win32_shim.sh"
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror \
 	-Ici/tests/unit \
 	-o "$BUILD_DIR/test_win32_shim" \
-	"$WORKSPACE/ci/tests/unit/test_win32_shim.c" $SANITIZE_LIBS
+	"$WORKSPACE/ci/tests/unit/test_win32_shim.c"
 "$BUILD_DIR/test_win32_shim"
 
 # Config-time name/contact validation (audit MINOR): server_name/
