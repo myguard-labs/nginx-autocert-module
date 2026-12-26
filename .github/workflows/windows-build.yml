@@ -1,4 +1,4 @@
-# sync-sha: 97afa7b7407cdc7b78fbdd556ca7d73a3c1fc9f09e310c6c989b5b8c3527901a
+# sync-sha: e7ec677bac2cdad017a456785fa2edb11cb60f2d207b85912a68fae7db37361e
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -20,9 +20,9 @@ name: Windows build
 #
 # Third-party actions pinned to commit SHAs for supply-chain safety.
 # Pin table (canonical for all workflow files — keep consistent):
-# actions/checkout@v5          -> 93cb6efe18208431cddfb8368fd83d5badbf9bfd
-# actions/cache@v4             -> 0057852bfaa89a56745cba8c7296529d2fc39830
-# actions/upload-artifact@v5   -> 330a01c490aca151604b8cf639adc76d48f6c5d4
+# actions/checkout@v7          -> 3d3c42e5aac5ba805825da76410c181273ba90b1 (v7.0.1)
+# actions/cache@v6             -> 55cc8345863c7cc4c66a329aec7e433d2d1c52a9 (v6.1.0)
+# actions/upload-artifact@v7   -> cf430e030ddbb5b0abf93d22962f4752f3646cd9 (v7.0.2)
 # msys2/setup-msys2@v2         -> 44f5200f40cc9c28b5d3fdc83540783f92d61f5e (v2.35.0)
 
 on:
@@ -83,8 +83,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tarball = "nginx-$env:NGINX_VERSION.tar.gz"
-          # Bounded: pwsh 7.4+ has no -TimeoutSec and both replacements default
-          # to indefinite. OperationTimeoutSeconds is a per-read stall limit,
+          # Bounded: since pwsh 7.4 -TimeoutSec is only an alias of
+          # -ConnectionTimeoutSeconds, so it no longer bounds a stalled
+          # transfer, and both timeouts default to indefinite.
+          # OperationTimeoutSeconds is a per-read stall limit,
           # not a total-transfer cap, so a slow-but-progressing download is
           # unaffected -- only a wedged one dies.
           Invoke-WebRequest -Uri "https://nginx.org/download/$tarball" `
@@ -93,8 +95,8 @@ jobs:
             -MaximumRetryCount 5 -RetryIntervalSec 5
 
           # Same rule as the Linux fetches: a changed upstream archive fails the
-          # build rather than getting compiled. -ne on the string compare is
-          # case-sensitive, so normalise both sides first.
+          # build rather than getting compiled. -ne ignores case; both sides
+          # are lower-cased anyway.
           $actual = (Get-FileHash $tarball -Algorithm SHA256).Hash.ToLower()
           $want = $env:NGINX_VERSION_SHA256.ToLower()
           if ($actual -ne $want) {
@@ -305,12 +307,6 @@ jobs:
           python ci/tests/unit/test_tls_caps_windows.py --toolchain msvc --cc cl ^
             --openssl-include "%OPENSSL_ROOT%\include" || exit /b 1
 
-      # nginx's makefile.msvc builds the bundled PCRE2/zlib as a single
-      # `cd <lib> && cl ... && link -lib ...` chain, which returns 0x1/0x2 under
-      # nmake even though each half succeeds standalone (W0c hit this by hand).
-      # Building the two .lib files first sidesteps it: nmake then finds them
-      # already present and proceeds. A failure here is a real failure, so the
-      # step is not tolerant of a bad exit.
       # auto/lib/openssl/make emits a rule making
       # <stage>/openssl/include/openssl/ssl.h depend on objs/Makefile, whose
       # recipe builds OpenSSL from source. configure writes that makefile after
@@ -332,7 +328,14 @@ jobs:
             (Get-Item $p).LastWriteTime = $now
           }
 
-      - name: Pre-build PCRE2 and zlib
+      # nginx's makefile.msvc builds the bundled PCRE2/zlib as a single
+      # `cd <lib> && cl ... && link -lib ...` chain, which returns 0x1/0x2 under
+      # nmake for zlib even though each half succeeds standalone (W0c hit this
+      # by hand). Building zlib.lib first sidesteps it: nmake then finds it
+      # present and proceeds. PCRE2 only gets its generated sources here; nmake
+      # builds src/pcre2-8.lib itself. A failure here is a real failure, so the
+      # step is not tolerant of a bad exit.
+      - name: Prepare PCRE2 sources and pre-build zlib
         # vcvars.bat plus cl/link continuation and exit syntax are native cmd.
         shell: cmd  # zizmor: ignore[misfeature]
         run: |
@@ -342,17 +345,6 @@ jobs:
           copy /y src\config.h.generic src\config.h || exit /b 1
           copy /y src\pcre2.h.generic src\pcre2.h || exit /b 1
           copy /y src\pcre2_chartables.c.dist src\pcre2_chartables.c || exit /b 1
-          cl -c -O2 -MT -DHAVE_CONFIG_H -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC -Isrc ^
-            src\pcre2_auto_possess.c src\pcre2_chartables.c src\pcre2_compile.c ^
-            src\pcre2_config.c src\pcre2_context.c src\pcre2_convert.c ^
-            src\pcre2_dfa_match.c src\pcre2_error.c src\pcre2_extuni.c ^
-            src\pcre2_find_bracket.c src\pcre2_maketables.c src\pcre2_match.c ^
-            src\pcre2_match_data.c src\pcre2_newline.c src\pcre2_ord2utf.c ^
-            src\pcre2_pattern_info.c src\pcre2_script_run.c src\pcre2_serialize.c ^
-            src\pcre2_string_utils.c src\pcre2_study.c src\pcre2_substitute.c ^
-            src\pcre2_substring.c src\pcre2_tables.c src\pcre2_ucd.c ^
-            src\pcre2_valid_utf.c src\pcre2_xclass.c || exit /b 1
-          link -lib -out:pcre2-8.lib *.obj || exit /b 1
           cd .. || exit /b 1
 
           cd zlib-1.3.1 || exit /b 1
@@ -407,9 +399,7 @@ jobs:
           # (ngx_http_autocert_module.c:205), so it goes directly in http{},
           # not in a server block.
           #
-          # Built by joining lines rather than with a PowerShell here-string:
-          # a here-string's terminator must sit at column 0, which would end
-          # this YAML block scalar early.
+          # Built by joining lines, one config line per array element.
           function Write-Conf([string]$directive) {
             $lines = @(
               'events { worker_connections 64; }',
@@ -425,20 +415,19 @@ jobs:
           }
 
           # nginx -t writes its verdict to stderr and exits non-zero on a bad
-          # config - both are EXPECTED here, and both fight the step's error
-          # handling. Under $ErrorActionPreference='Stop', merging native
-          # stderr into the pipeline ('2>&1') makes every [emerg] line a
-          # TERMINATING error; and pwsh fails a step whose final $LASTEXITCODE
-          # is non-zero, which the negative control deliberately leaves. So run
-          # nginx with error handling relaxed and hand the exit code back
-          # explicitly, then assert on the returned value.
+          # config, both expected here. pwsh fails a step whose final
+          # $LASTEXITCODE is non-zero, which the negative control leaves, so
+          # hand the exit code back and assert on it. Relaxing
+          # $ErrorActionPreference around '2>&1' matters only before pwsh 7.2,
+          # where native stderr under 'Stop' was terminating. The output is
+          # kept for assertions on the diagnostic.
           function Invoke-NginxTest {
             $prev = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             try {
-              & .\objs\nginx.exe -p . -c conf/nginx.conf -t 2>&1 |
-                Out-String |
-                Write-Host
+              $script:nginxOutput = & .\objs\nginx.exe -p . -c conf/nginx.conf -t 2>&1 |
+                Out-String
+              Write-Host $script:nginxOutput
               return $LASTEXITCODE
             } finally {
               $ErrorActionPreference = $prev
@@ -463,9 +452,13 @@ jobs:
             throw "nginx -t rejected fully-qualified UNC DNS hook paths"
           }
           foreach ($hook in @('/hooks/add.exe', '\\hooks\\add.exe', 'C:hooks\\add.exe', 'hooks\\add.exe')) {
-            Write-Conf "autocert_dns_hook_add $hook;"
+            Write-Conf "autocert_dns_hook_add $hook; autocert_dns_hook_remove C:/hooks/remove.exe;"
             if ((Invoke-NginxTest) -eq 0) {
               throw "nginx -t accepted a non-fully-qualified DNS hook path: $hook"
+            }
+            if (-not $script:nginxOutput.Contains(
+                  '"autocert_dns_hook_add" must be a non-empty absolute path')) {
+              throw "nginx -t failed for another reason than the DNS hook path: $hook"
             }
           }
 
@@ -473,11 +466,15 @@ jobs:
           # the check above proved nothing.
           Write-Conf 'autocert_NOT_A_DIRECTIVE on;'
           if ((Invoke-NginxTest) -eq 0) {
-            throw "negative control passed: nginx -t accepted a bogus directive"
+            throw "negative control failed: nginx -t accepted a bogus directive"
+          }
+          if (-not $script:nginxOutput.Contains(
+                'unknown directive "autocert_NOT_A_DIRECTIVE"')) {
+            throw "nginx -t failed for another reason than the bogus directive"
           }
           Write-Host "directive table verified (valid accepted, bogus rejected)"
 
-          # Both assertions held. Clear the negative control's deliberate
+          # All assertions held. Clear the negative control's deliberate
           # non-zero $LASTEXITCODE so the step's own verdict is what exits.
           exit 0
 
@@ -490,10 +487,10 @@ jobs:
       # challenge handler serves it. No ACME server is involved, so this is
       # independent of the Pebble work (W18b) and of any container support.
       #
-      # Pwsh rules earned in W28 apply to every nginx.exe invocation here:
-      # $ErrorActionPreference='Stop' plus '2>&1' turns nginx's own stderr
-      # into a TERMINATING error, and a non-zero $LASTEXITCODE at step end
-      # fails the step regardless of the assertions' verdict.
+      # Pwsh rules from W28 apply to every nginx.exe invocation here: a
+      # non-zero $LASTEXITCODE at step end fails the step regardless of the
+      # assertions' verdict, and before pwsh 7.2 $ErrorActionPreference='Stop'
+      # plus '2>&1' also made nginx's own stderr a terminating error.
       - name: Runtime HTTP-01 challenge-serve test
         shell: pwsh
         working-directory: nginx-${{ env.NGINX_VERSION }}
@@ -609,19 +606,20 @@ jobs:
             $base = "http://127.0.0.1:$port/.well-known/acme-challenge"
 
             Write-Host "== fetch valid token =="
-            # Bounded: pwsh 7.4+ dropped -TimeoutSec, and both replacement
-            # timeouts default to INDEFINITE. An unbounded request against a
+            # Bounded: since pwsh 7.4 -TimeoutSec is only an alias of
+            # -ConnectionTimeoutSeconds, and both timeouts default to
+            # INDEFINITE. An unbounded request against a
             # wedged worker would eat the whole job timeout instead of failing
             # here with a usable message.
             $r = Invoke-WebRequest -Uri "$base/$token" -UseBasicParsing `
                    -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10
-            if ($r.Content -ne $keyauth) {
+            if ($r.Content -cne $keyauth) {
               throw "wrong keyauth: got '$($r.Content)' want '$keyauth'"
             }
             Write-Host "OK served exact key authorization"
 
-            # Content-Length must match the keyauth exactly -- a truncated or
-            # padded body with a 200 would otherwise pass the check above.
+            # The Content-Length header must match the keyauth exactly too;
+            # the check above only looks at the body.
             #
             # The Headers indexer yields a String[] (HTTP headers are
             # multi-valued), so casting it straight to [int] throws
@@ -634,7 +632,7 @@ jobs:
             Write-Host "OK Content-Length correct"
 
             # Invoke-WebRequest throws on 4xx by default. -SkipHttpErrorCheck
-            # (pwsh 6+) returns the response instead, which is what we want:
+            # (pwsh 7+) returns the response instead, which is what we want:
             # a 404 IS the expected result here. Do NOT "fix" this into a
             # try/catch on [System.Net.WebException] -- pwsh 7 raises
             # HttpRequestException, so that catch never fires and the step
@@ -674,24 +672,36 @@ jobs:
             $client = New-Object System.Net.Sockets.TcpClient
             $client.Connect('127.0.0.1', $port)
             $stream = $client.GetStream()
-            $stream.ReadTimeout = 5000
             $bytes = [System.Text.Encoding]::ASCII.GetBytes($req1 + $req2)
             $stream.Write($bytes, 0, $bytes.Length)
             $stream.Flush()
 
+            # Request 2 says Connection: close, so read to EOF. The deadline
+            # is generous and running into it is reported as such, not as a
+            # framing error.
             $sb = New-Object System.Text.StringBuilder
             $buf = New-Object byte[] 4096
+            $deadline = (Get-Date).AddSeconds(30)
+            $timedOut = $false
             try {
               while ($true) {
+                $left = [int]($deadline - (Get-Date)).TotalMilliseconds
+                if ($left -le 0) { $timedOut = $true; break }
+                $stream.ReadTimeout = $left
                 $n = $stream.Read($buf, 0, $buf.Length)
                 if ($n -le 0) { break }
                 [void]$sb.Append(
                   [System.Text.Encoding]::ASCII.GetString($buf, 0, $n))
               }
             } catch [System.IO.IOException] {
-              # read timeout: server sent all it intends to
+              # A reset after the data is judged by the assertions below.
+              $timedOut = $_.Exception.GetBaseException().SocketErrorCode -eq 'TimedOut'
             } finally {
               $stream.Close(); $client.Close()
+            }
+            if ($timedOut) {
+              Write-Host $sb.ToString()
+              throw "keepalive test: no end of response within 30 seconds"
             }
             $resp = $sb.ToString()
 
@@ -740,7 +750,7 @@ jobs:
           # own result (W28).
           exit 0
 
-      # W11: the store-directory guard on real NTFS. Two runs. (a) With no
+      # W11: the store-directory guard on real NTFS. Three runs. (a) With no
       # store pre-created the module creates it, and its DACL must be the
       # owner-only, inheritable, protected one mkdirat(0700) hands the kernel:
       # no Users / Authenticated Users / Everyone grant, and the driver arms.
@@ -748,7 +758,8 @@ jobs:
       # grant (what a plain New-Item inherits from every stock volume root,
       # granted explicitly here so the run does not depend on the runner's
       # workspace ACL) must be refused with the guard's exact message, and
-      # the driver must NOT arm. The Linux unit oracle covers the decision
+      # the driver must NOT arm. (c) The same with the grant on the parent, so
+      # the store only has it as an inherited ACE. The Linux unit oracle covers the decision
       # core as pure logic; only this run sees a real ACE walk and a real
       # NtCreateFile security descriptor.
       - name: Runtime store-DACL test (owner-only create, inherited refuse)
@@ -758,15 +769,27 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $prev = $ErrorActionPreference
 
-          function Start-Store([string] $root, [bool] $preCreate) {
+          # $grant: 'none' (the module creates the store), 'store' (explicit
+          # ACE on a pre-created store) or 'parent' (the store inherits it).
+          function Start-Store([string] $root, [string] $grant) {
             Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
             New-Item -ItemType Directory -Force `
               -Path $root, "$root/conf", "$root/logs", "$root/temp" | Out-Null
             $store = ((Resolve-Path $root).Path -replace '\\', '/') + '/store'
-            if ($preCreate) {
+            # S-1-5-11 is Authenticated Users; M is Modify.
+            # Without the workspace's inherited ACEs, which the guard could
+            # refuse on their own.
+            $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            if ($grant -eq 'parent') {
+              icacls $root /inheritance:r /grant "*${me}:(OI)(CI)F" `
+                '*S-1-5-11:(OI)(CI)M' | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "icacls /grant failed on $root" }
               New-Item -ItemType Directory -Force -Path $store | Out-Null
-              # S-1-5-11 is Authenticated Users; M is Modify.
-              icacls $store /grant '*S-1-5-11:(OI)(CI)M' | Out-Null
+            } elseif ($grant -eq 'store') {
+              New-Item -ItemType Directory -Force -Path $store | Out-Null
+              icacls $store /inheritance:r /grant "*${me}:(OI)(CI)F" `
+                '*S-1-5-11:(OI)(CI)M' | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "icacls /grant failed on $store" }
             }
             $lines = @(
               'error_log logs/error.log notice;',
@@ -798,6 +821,9 @@ jobs:
               }
               Start-Sleep -Milliseconds 250
             }
+            # A guard that warns and arms all the same logs the arm line after
+            # the warning: give it time, past one 4 s retry, before reading.
+            Start-Sleep -Seconds 6
             return @{ proc = $proc; store = $store; log = $log }
           }
 
@@ -812,7 +838,7 @@ jobs:
           }
 
           # --- (a) module-created store ---
-          $t = Start-Store 'w11a' $false
+          $t = Start-Store 'w11a' 'none'
           try {
             $text = if (Test-Path $t.log) { Get-Content $t.log -Raw } else { '' }
             Write-Host "== (a) error.log =="; Write-Host $text
@@ -833,26 +859,56 @@ jobs:
                 throw "(a) module-created store DACL still grants '$bad'"
               }
             }
+            # Owner-only: protected from inheritance, and no ACE for anyone but
+            # the token user and the token's default owner.
+            $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+            $allowed = @($me.User.Value, $me.Owner.Value)
+            $sec = Get-Acl $t.store
+            if (-not $sec.AreAccessRulesProtected) {
+              throw "(a) module-created store DACL still inherits from its parent"
+            }
+            $rules = @($sec.GetAccessRules($true, $true,
+                         [System.Security.Principal.SecurityIdentifier]))
+            if ($rules.Count -eq 0) { throw "(a) module-created store DACL has no ACE" }
+            foreach ($r in $rules) {
+              if ($allowed -notcontains $r.IdentityReference.Value) {
+                throw "(a) module-created store DACL grants $($r.IdentityReference.Value)"
+              }
+            }
             if ($acl -notmatch '\(OI\)\(CI\)') {
               throw "(a) module-created store DACL is not inheritable"
             }
             Write-Host "OK (a) module-created store is owner-only and armed"
           } finally { Stop-Store $t }
 
-          # --- (b) pre-created store granting Authenticated Users Modify ---
-          $t = Start-Store 'w11b' $true
-          try {
-            $text = if (Test-Path $t.log) { Get-Content $t.log -Raw } else { '' }
-            Write-Host "== (b) error.log =="; Write-Host $text
-            Write-Host "== (b) icacls =="; icacls $t.store | Write-Host
-            if ($text -notmatch 'store directory is writable by group/other') {
-              throw "(b) guard did not refuse a store writable by Authenticated Users"
-            }
-            if ($text -match 'ACME driver armed') {
-              throw "(b) driver armed on a store writable by Authenticated Users"
-            }
-            Write-Host "OK (b) inherited-grant store refused, driver not armed"
-          } finally { Stop-Store $t }
+          # --- (b) explicit and (c) inherited Authenticated Users Modify ---
+          foreach ($case in @(
+              @{ id = 'b'; grant = 'store';  inherited = $false },
+              @{ id = 'c'; grant = 'parent'; inherited = $true })) {
+            $id = $case.id
+            $t = Start-Store "w11$id" $case.grant
+            try {
+              $text = if (Test-Path $t.log) { Get-Content $t.log -Raw } else { '' }
+              Write-Host "== ($id) error.log =="; Write-Host $text
+              Write-Host "== ($id) icacls =="; icacls $t.store | Write-Host
+              # The fixture must be what the case name says.
+              $au = @((Get-Acl $t.store).GetAccessRules($true, $true,
+                         [System.Security.Principal.SecurityIdentifier]) |
+                      Where-Object { $_.IdentityReference.Value -eq 'S-1-5-11' })
+              if (-not $au.Count -or @($au | Where-Object {
+                    $_.IsInherited -ne $case.inherited }).Count) {
+                throw "($id) store does not carry the intended Authenticated Users ACE"
+              }
+              if ($text -notmatch 'store directory is writable by group/other') {
+                throw "($id) guard did not refuse a store writable by Authenticated Users"
+              }
+              if ($text -match 'ACME driver armed') {
+                throw "($id) driver armed on a store writable by Authenticated Users"
+              }
+              $how = if ($case.inherited) { 'inherited' } else { 'explicit' }
+              Write-Host "OK ($id) $how-grant store refused, driver not armed"
+            } finally { Stop-Store $t }
+          }
 
           exit 0
 
@@ -937,34 +993,44 @@ jobs:
           $log = "$root/logs/error.log"
           try {
             # Wait for BOTH workers to get through init_process before
-            # counting. Sampling too early reads "one armed" simply because
-            # the second worker has not started yet -- which is exactly the
-            # false pass this test exists to avoid. "start worker processes"
-            # is logged by the master once; the per-worker evidence is the
-            # arm line plus the mutex-contention path, so wait on the process
-            # count instead.
+            # counting. Three processes only show that they exist, so the
+            # evidence is per worker in the log: the winner's arm line and the
+            # loser's "waiting to take over" line with another pid. Only this
+            # master's children count.
             $deadline = (Get-Date).AddSeconds(30)
             $workers = 0
             while ((Get-Date) -lt $deadline) {
-              $workers = @(Get-Process -Name nginx `
-                             -ErrorAction SilentlyContinue).Count
-              # master + 2 workers
-              if ($workers -ge 3) { break }
+              $workers = @(Get-CimInstance Win32_Process `
+                -Filter "Name='nginx.exe' AND ParentProcessId=$($proc.Id)").Count
+              if ($workers -ge 2) { break }
               Start-Sleep -Milliseconds 250
             }
-            if ($workers -lt 3) {
-              throw "expected master + 2 workers, saw $workers nginx processes"
+            if ($workers -lt 2) {
+              throw "expected 2 workers of the master, saw $workers"
             }
 
-            # Both workers are up; give the loser's trylock time to land in
-            # the log before counting.
-            Start-Sleep -Seconds 3
-
-            if (-not (Test-Path $log)) { throw "no error.log produced" }
-            $text = Get-Content $log -Raw
-
-            $armed = ([regex]::Matches(
-              $text, 'ACME driver armed on worker 0, pid \d+')).Count
+            # Poll for both lines, then for one retry of the loser, so that a
+            # late second arm line has had its chance.
+            function Get-Pids([string] $text, [string] $re) {
+              [regex]::Matches($text, $re) | ForEach-Object { $_.Groups[1].Value }
+            }
+            $armRe  = 'ACME driver armed on worker 0, pid (\d+)'
+            $waitRe = 'worker 0 \(pid (\d+)\) waiting to take over'
+            $deadline = (Get-Date).AddSeconds(60)
+            $text = ''
+            while ((Get-Date) -lt $deadline) {
+              # nginx has the log open for writing; a failed read is retried.
+              try {
+                if (Test-Path $log) { $text = "$(Get-Content $log -Raw -ErrorAction Stop)" }
+              } catch { Write-Host "log read: $($_.Exception.Message)" }
+              $armedPids = @(Get-Pids $text $armRe)
+              $loserPids = @(Get-Pids $text $waitRe |
+                             Where-Object { $armedPids -notcontains $_ })
+              if ($armedPids.Count -ge 2) { break }
+              if ($armedPids.Count -eq 1 -and $loserPids.Count -ge 1 -and
+                  $text.Contains('ACME driver relock still held')) { break }
+              Start-Sleep -Milliseconds 250
+            }
 
             Write-Host "== error.log =="
             Write-Host $text
@@ -973,20 +1039,26 @@ jobs:
             # own the singleton. 0 means nobody arms and issuance is dead; >1
             # means two ACME engines share a store, which is the bug the mutex
             # exists to prevent.
+            $armed = $armedPids.Count
             if ($armed -ne 1) {
               throw "expected exactly 1 armed driver across 2 workers, " +
                     "got $armed"
             }
+            if ($loserPids.Count -lt 1) {
+              throw "the second worker never reported waiting for the singleton"
+            }
+            if (-not $text.Contains('ACME driver relock still held')) {
+              throw "the waiting worker never logged a relock retry"
+            }
             Write-Host "OK exactly one worker armed the ACME driver"
 
-            # Negative control for the counter itself: if the regex could not
-            # match a second arm line, the check above would pass no matter
+            # Negative control for the counter itself: if it could not
+            # count a second arm line, the check above would pass no matter
             # how badly the mutex failed. Prove it counts 2 when 2 are present.
             $probe = $text + "`n" +
                      '2026/01/01 00:00:00 [notice] 999#0: autocert: ' +
                      'ACME driver armed on worker 0, pid 999'
-            $probeCount = ([regex]::Matches(
-              $probe, 'ACME driver armed on worker 0, pid \d+')).Count
+            $probeCount = @(Get-Pids $probe $armRe).Count
             if ($probeCount -ne 2) {
               throw "counter is broken: injected a 2nd arm line, " +
                     "counted $probeCount"
@@ -1128,6 +1200,18 @@ jobs:
 
           function Assert-Waiting([string] $name) {
             Wait-Line $name $held
+            # Keep the holder alive over more retries (5 s apart), then look
+            # again: an instance that arms on a later retry must not pass.
+            Start-Sleep -Seconds 13
+            foreach ($i in 1..60) {
+              $retries = @(Select-String -Path "$root/$name/logs/error.log" `
+                             -SimpleMatch -Pattern $held).Count
+              if ($retries -ge 2) { break }
+              Start-Sleep -Milliseconds 500
+            }
+            if ($retries -lt 2) {
+              throw "instance $name did not retry while the store was held"
+            }
             if (Select-String -Path "$root/$name/logs/error.log" -Quiet `
                   -SimpleMatch -Pattern $armed) {
               throw "instance $name armed while another instance held the store"
@@ -1240,8 +1324,8 @@ jobs:
           # generic-api-key rule keys off the IDENTIFIER looking credential-like
           # ("Key = <high-entropy string>"), so the shorter name makes a public
           # checksum read as a secret. Renaming removes the false positive at
-          # source -- do NOT "fix" this by allowlisting the hash in
-          # .gitleaks.toml, which would silence a real key added later.
+          # source -- do NOT "fix" this with a path-wide or rule-wide allowlist
+          # in .gitleaks.toml, which would silence a real key added later.
           $pebbleTlsKeyfileSha256 = '0977979255b0e0721c17335c056b627f66a43cf56e5a52f3cda81fb111ecf00e'
 
           Write-Host "== fetch Pebble v2.10.1 =="
@@ -1296,8 +1380,8 @@ jobs:
           # bash version's AC_PORT_5998).
           $pebbleConfig = @{
             pebble = @{
-              listenAddress               = "0.0.0.0:$pebblePort"
-              managementListenAddress     = '0.0.0.0:15000'
+              listenAddress               = "127.0.0.1:$pebblePort"
+              managementListenAddress     = '127.0.0.1:15000'
               certificate                 = $pebbleCert.FullName -replace '\\', '/'
               privateKey                  = $pebbleKey.FullName -replace '\\', '/'
               httpPort                    = $httpPort
@@ -1311,9 +1395,9 @@ jobs:
           Write-Host "== start Pebble (VA -> http-01 at ${hostIp}:${httpPort}) =="
           $pebbleOut = "$root/pebble-stdout.log"
           $pebbleErr = "$root/pebble-stderr.log"
-          # Start-Process has no -Environment parameter; set the two Pebble
-          # env vars in THIS process so the child inherits them, then restore
-          # afterwards so later steps see an unmodified environment.
+          # Set the two Pebble env vars in THIS process so the child inherits
+          # them, then restore afterwards so later steps see an unmodified
+          # environment.
           $prevNoSleep    = $env:PEBBLE_VA_NOSLEEP
           $prevNonceReject = $env:PEBBLE_WFE_NONCEREJECT
           $env:PEBBLE_VA_NOSLEEP = '1'
@@ -1399,13 +1483,16 @@ jobs:
               $log = "$root/logs/error.log"
 
               $ok = $false
-              foreach ($i in 1..60) {
+              # Wall clock: a slow runner is not a failure, and the error
+              # pattern below ends the poll at once on a real one.
+              $authSw = [System.Diagnostics.Stopwatch]::StartNew()
+              for ($i = 1; $authSw.Elapsed.TotalSeconds -lt 180; $i++) {
                 # Same rationale as the issuance-poll loop below: nginx has
                 # $log open for concurrent writes on win32, so a fresh
                 # Select-String -Path open here can hit a sharing violation.
                 # Don't let $ErrorActionPreference = 'Stop' turn that into a
                 # terminating exception that unwinds out of this loop --
-                # catch it, log it once, and keep polling instead.
+                # catch it, log it, and keep polling instead.
                 try {
                   if ((Test-Path $log) -and
                       (Select-String -Path $log -Pattern 'autocert: authorization for .* is valid' -Quiet)) {
@@ -1426,10 +1513,15 @@ jobs:
                 }
                 Start-Sleep -Milliseconds 500
               }
-              if (Test-Path $log) {
-                Write-Host "== helper log =="
-                Select-String -Path $log -Pattern 'autocert' |
-                  ForEach-Object { Write-Host $_.Line }
+              # Diagnostic only: a sharing violation must not decide the run.
+              try {
+                if (Test-Path $log) {
+                  Write-Host "== helper log =="
+                  Select-String -Path $log -Pattern 'autocert' |
+                    ForEach-Object { Write-Host $_.Line }
+                }
+              } catch {
+                Write-Host "helper log: $($_.Exception.Message)"
               }
               if (-not $ok) {
                 Get-Content $pebbleOut, $pebbleErr -ErrorAction SilentlyContinue |
@@ -1442,14 +1534,14 @@ jobs:
               $issuedSw = [System.Diagnostics.Stopwatch]::StartNew()
               $brokeOnError = $false
               $iterReached = 0
-              foreach ($i in 1..60) {
+              for ($i = 1; $issuedSw.Elapsed.TotalSeconds -lt 180; $i++) {
                 $iterReached = $i
                 # Select-String -Path opens the file fresh each call; on
                 # win32 nginx has $log open for concurrent writes, so a
                 # sharing-violation here is possible. Do not let
                 # $ErrorActionPreference = 'Stop' turn that into a
                 # terminating exception that unwinds straight out of this
-                # loop -- catch it, log it once, and keep polling instead.
+                # loop -- catch it, log it, and keep polling instead.
                 try {
                   if ((Test-Path $log) -and
                       (Select-String -Path $log -SimpleMatch `
@@ -1472,7 +1564,7 @@ jobs:
                 Start-Sleep -Milliseconds 500
               }
               $issuedSw.Stop()
-              Write-Host ("issuance-poll: stopped after iteration {0}/60, elapsed {1} ms, issued={2}, brokeOnError={3}" `
+              Write-Host ("issuance-poll: stopped after iteration {0}, elapsed {1} ms, issued={2}, brokeOnError={3}" `
                 -f $iterReached, $issuedSw.ElapsedMilliseconds, $issued, $brokeOnError)
               if (-not $issued) {
                 if (Test-Path $log) {
@@ -1485,15 +1577,20 @@ jobs:
               }
               Write-Host "OK certificate provisioned (finalize -> poll -> download -> store)"
 
-              # Pebble echoes the ordered identifier back into its own log.
-              # Seeing a "dns" identifier holding the dotted quad proves the
-              # module sent {"type":"dns"} instead of {"type":"ip"} -- an
-              # RFC 8738 violation that STILL issues a working cert, so no
-              # other assertion here catches it. Native Pebble has no `docker
-              # logs`; its stdout/stderr were redirected to files above.
-              $pebbleLog = Get-Content $pebbleOut, $pebbleErr -ErrorAction SilentlyContinue -Raw
-              if ($pebbleLog -match [regex]::Escape('"type":"dns","value":"' + $hostIp + '"')) {
+              # Pebble logs each validation task, identifier included, in Go
+              # syntax: Identifier:acme.Identifier{Type:"ip", Value:"..."}. A
+              # "dns" identifier holding the dotted quad proves the module sent
+              # {"type":"dns"} instead of {"type":"ip"} -- an RFC 8738 violation
+              # that STILL issues a working cert, so no other assertion here
+              # catches it. Native Pebble has no `docker logs`; its
+              # stdout/stderr were redirected to files above.
+              $pebbleLog = "$(Get-Content $pebbleOut, $pebbleErr -Raw -ErrorAction Stop)"
+              if ($pebbleLog -match [regex]::Escape('"type":"dns","value":"' + $hostIp + '"') -or
+                  $pebbleLog.Contains("acme.Identifier{Type:`"dns`", Value:`"$hostIp`"}")) {
                 throw "module ordered the IP as a dns identifier (RFC 8738 violation)"
+              }
+              if (-not $pebbleLog.Contains("acme.Identifier{Type:`"ip`", Value:`"$hostIp`"}")) {
+                throw "Pebble log shows no 'ip' identifier for $hostIp"
               }
               Write-Host "OK the IP was ordered as an 'ip' identifier, not 'dns'"
 
@@ -1515,12 +1612,13 @@ jobs:
               Write-Host "== openssl.exe candidate search =="
               $cmd = Get-Command openssl -ErrorAction SilentlyContinue
               Write-Host ("Get-Command openssl: {0}" -f ($(if ($cmd) { $cmd.Source } else { '<not found>' })))
-              foreach ($searchRoot in @("$env:OPENSSL_ROOT", "$env:OPENSSL_STAGE",
-                                   'C:\vcpkg\installed\x64-windows-static',
-                                   'C:\vcpkg\installed\x64-windows',
-                                   'C:\Program Files\OpenSSL-Win64',
-                                   'C:\Program Files\OpenSSL',
-                                   'C:\Strawberry\c\bin')) {
+              $searchRoots = @("$env:OPENSSL_ROOT", "$env:OPENSSL_STAGE",
+                               'C:\vcpkg\installed\x64-windows-static',
+                               'C:\vcpkg\installed\x64-windows',
+                               'C:\Program Files\OpenSSL-Win64',
+                               'C:\Program Files\OpenSSL',
+                               'C:\Strawberry\c\bin')
+              foreach ($searchRoot in $searchRoots) {
                 if ($searchRoot -and (Test-Path $searchRoot)) {
                   $hits = Get-ChildItem -Path $searchRoot -Recurse -Filter 'openssl.exe' `
                             -ErrorAction SilentlyContinue
@@ -1533,10 +1631,12 @@ jobs:
               #  2. This job's own OPENSSL_STAGE junction tree -- populated by
               #     the "Locate OpenSSL" step, points at the same vcpkg tree,
               #     kept as a candidate in case a future stage changes shape.
-              #  3. vcpkg's dynamic (non-static) triplet, which vcpkg installs
+              #  3. The tools directory under OPENSSL_ROOT, should the triplet
+              #     ever ship one.
+              #  4. vcpkg's dynamic (non-static) triplet, which vcpkg installs
               #     tools into even when the static triplet is selected for
               #     linking.
-              #  4. Chocolatey's default OpenSSL-Win64 install location, used
+              #  5. Chocolatey's default OpenSSL-Win64 install location, used
               #     by some windows-latest images.
               $candidates = @(
                 $(if ($cmd) { $cmd.Source }),
@@ -1553,10 +1653,7 @@ jobs:
               if (-not $openssl) {
                 # Last resort: recursive search under every root that exists,
                 # first hit wins.
-                foreach ($searchRoot in @("$env:OPENSSL_ROOT", "$env:OPENSSL_STAGE",
-                                     'C:\vcpkg\installed\x64-windows',
-                                     'C:\Program Files\OpenSSL-Win64',
-                                     'C:\Program Files\OpenSSL')) {
+                foreach ($searchRoot in $searchRoots) {
                   if ($searchRoot -and (Test-Path $searchRoot)) {
                     $hit = Get-ChildItem -Path $searchRoot -Recurse -Filter 'openssl.exe' `
                              -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -1565,21 +1662,22 @@ jobs:
                 }
               }
               if (-not $openssl -or -not (Test-Path $openssl)) {
-                throw ("openssl.exe not found. Tried: " + (($candidates + @(
-                  "$env:OPENSSL_ROOT (recursive)", "$env:OPENSSL_STAGE (recursive)",
-                  'C:\vcpkg\installed\x64-windows (recursive)',
-                  'C:\Program Files\OpenSSL-Win64 (recursive)',
-                  'C:\Program Files\OpenSSL (recursive)')) -join '; '))
+                throw ("openssl.exe not found. Tried: " + (($candidates +
+                  @($searchRoots | Where-Object { $_ } |
+                    ForEach-Object { "$_ (recursive)" })) -join '; '))
               }
               Write-Host "using openssl at $openssl"
 
-              # The SAN must be an iPAddress, NOT a DNS name -- X509_check_host
-              # never matches an iPAddress SAN, so a cert carrying
-              # "DNS:127.0.0.1" would fail to serve even though it looks right
-              # by eye. Assert the SAN *type* explicitly, both ways.
-              $san = & $openssl x509 -in $chain -noout -ext subjectAltName 2>$null
+              # The SAN must be an iPAddress, NOT a DNS name -- X509_check_ip
+              # ignores dNSName entries, so a cert carrying "DNS:127.0.0.1"
+              # would not match the address even though it looks right by
+              # eye. Assert the SAN *type* explicitly, both ways.
+              $san = & $openssl x509 -in $chain -noout -ext subjectAltName 2>&1
               $sanText = $san -join "`n"
-              if ($sanText -notmatch [regex]::Escape("IP Address:$hostIp")) {
+              if ($LASTEXITCODE -ne 0) {
+                throw "openssl could not read the leaf SAN (exit $LASTEXITCODE): $sanText"
+              }
+              if ($sanText -notmatch ([regex]::Escape("IP Address:$hostIp") + '(?![0-9.])')) {
                 throw "leaf SAN has no iPAddress:$hostIp (got: $sanText)"
               }
               if ($sanText -match 'DNS:') {
@@ -1592,7 +1690,7 @@ jobs:
               if (-not $certPub -or -not $keyPub) {
                 throw "could not extract the issued certificate or private key pubkey"
               }
-              if (($certPub -join "`n") -ne ($keyPub -join "`n")) {
+              if (($certPub -join "`n") -cne ($keyPub -join "`n")) {
                 throw "issued certificate pubkey != stored private key"
               }
               Write-Host "OK issued certificate public key matches the stored private key"
@@ -1686,8 +1784,8 @@ jobs:
           # 1h certs, so the renewal window is a third of that: 20 minutes.
           $pebbleConfig = @{
             pebble = @{
-              listenAddress               = "0.0.0.0:$pebblePort"
-              managementListenAddress     = '0.0.0.0:15010'
+              listenAddress               = "127.0.0.1:$pebblePort"
+              managementListenAddress     = '127.0.0.1:15010'
               certificate                 = $pebbleCert.FullName -replace '\\', '/'
               privateKey                  = $pebbleKey.FullName -replace '\\', '/'
               httpPort                    = $httpPort
@@ -1709,25 +1807,7 @@ jobs:
           } | ConvertTo-Json -Depth 5
           Set-Content -Encoding ascii -Path "$root/pebble-config.json" -Value $pebbleConfig
 
-          $prevNoSleep     = $env:PEBBLE_VA_NOSLEEP
-          $prevNonceReject = $env:PEBBLE_WFE_NONCEREJECT
-          $env:PEBBLE_VA_NOSLEEP = '1'
-          $env:PEBBLE_WFE_NONCEREJECT = '0'
-          $pebbleOut = "$root/pebble-stdout.log"
-          $pebbleErr = "$root/pebble-stderr.log"
-          $pebbleProc = Start-Process -FilePath $pebbleExe.FullName `
-            -ArgumentList '-config', (Resolve-Path "$root/pebble-config.json").Path, `
-                           '-strict' `
-            -RedirectStandardOutput $pebbleOut -RedirectStandardError $pebbleErr `
-            -PassThru -NoNewWindow
-          $env:PEBBLE_VA_NOSLEEP = $prevNoSleep
-          $env:PEBBLE_WFE_NONCEREJECT = $prevNonceReject
-          Start-Sleep -Seconds 2
-          if ($pebbleProc.HasExited) {
-            Get-Content $pebbleOut, $pebbleErr -ErrorAction SilentlyContinue | Write-Host
-            throw "pebble.exe exited immediately with $($pebbleProc.ExitCode)"
-          }
-
+          # Before Pebble starts, so that a throw here leaves no process behind.
           # Locate openssl.exe once, same candidate order as the issuance step.
           $cmd = Get-Command openssl -ErrorAction SilentlyContinue
           $candidates = @(
@@ -1742,7 +1822,9 @@ jobs:
           if (-not $openssl) {
             foreach ($searchRoot in @("$env:OPENSSL_ROOT", "$env:OPENSSL_STAGE",
                                  'C:\vcpkg\installed\x64-windows',
-                                 'C:\Program Files\OpenSSL-Win64')) {
+                                 'C:\Program Files\OpenSSL-Win64',
+                                 'C:\Program Files\OpenSSL',
+                                 'C:\Strawberry\c\bin')) {
               if ($searchRoot -and (Test-Path $searchRoot)) {
                 $hit = Get-ChildItem -Path $searchRoot -Recurse -Filter 'openssl.exe' `
                          -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -1767,6 +1849,25 @@ jobs:
           }
           Write-Host "using openssl at $openssl ($($vOut.Trim()))"
           "OPENSSL_EXE=$openssl" >> $env:GITHUB_ENV
+
+          $prevNoSleep     = $env:PEBBLE_VA_NOSLEEP
+          $prevNonceReject = $env:PEBBLE_WFE_NONCEREJECT
+          $env:PEBBLE_VA_NOSLEEP = '1'
+          $env:PEBBLE_WFE_NONCEREJECT = '0'
+          $pebbleOut = "$root/pebble-stdout.log"
+          $pebbleErr = "$root/pebble-stderr.log"
+          $pebbleProc = Start-Process -FilePath $pebbleExe.FullName `
+            -ArgumentList '-config', (Resolve-Path "$root/pebble-config.json").Path, `
+                           '-strict' `
+            -RedirectStandardOutput $pebbleOut -RedirectStandardError $pebbleErr `
+            -PassThru -NoNewWindow
+          $env:PEBBLE_VA_NOSLEEP = $prevNoSleep
+          $env:PEBBLE_WFE_NONCEREJECT = $prevNonceReject
+          Start-Sleep -Seconds 2
+          if ($pebbleProc.HasExited) {
+            Get-Content $pebbleOut, $pebbleErr -ErrorAction SilentlyContinue | Write-Host
+            throw "pebble.exe exited immediately with $($pebbleProc.ExitCode)"
+          }
 
           $chain    = "$root/store/$hostIp/fullchain.pem"
           $key      = "$root/store/$hostIp/privkey.pem"
@@ -1861,8 +1962,6 @@ jobs:
             $proc = Start-Process -FilePath (Resolve-Path .\objs\nginx.exe) `
                       -ArgumentList '-p', $root, '-c', 'conf/nginx.conf' `
                       -PassThru -NoNewWindow
-            $serial1Ec = $null
-            $serial1Rsa = $null
             try {
               Start-Sleep -Seconds 2
               if ($proc.HasExited) {
@@ -1886,6 +1985,10 @@ jobs:
                 throw "pass 1: no RSA certificate was issued"
               }
               Write-Host "OK pass 1 issued EC and RSA certificates (existence verified)"
+            }
+            catch {
+              Write-Host "pass 1 failed: $($_.Exception.Message)"
+              throw
             }
             finally {
               $ErrorActionPreference = 'Continue'
@@ -1974,8 +2077,8 @@ jobs:
             Write-Host "== pass 2: renewal (live cert already present) =="
             if (-not (Test-Path $chain)) { throw "pass 2: pass-1 chain vanished" }
             if (-not (Test-Path $chainRsa)) { throw "pass 2: pass-1 RSA chain vanished" }
-            Move-Item "$root/logs/error.log" "$root/logs/error.pass1.log" -Force `
-              -ErrorAction SilentlyContinue
+            # Must succeed: pass-1 lines would count for pass 2.
+            Move-Item "$root/logs/error.log" "$root/logs/error.pass1.log" -Force
 
             # Hold both live chains open while the renewal replaces them. The
             # share mode admits every access the module asks for and the
@@ -2019,8 +2122,12 @@ jobs:
               Write-Host "OK pass 2 renewed EC: $serial1Ec -> $serial2Ec RSA: $serial1Rsa -> $serial2Rsa"
 
               # A key or SAN mismatch would also reissue; require the age
-              # reason once per slot (the notice does not name the key type).
+              # reason once per slot, and no other reissue notice (the age
+              # notice does not name the key type).
               $passLog = Get-Content "$root/logs/error.log" -Raw
+              if ($passLog -match '; reissuing') {
+                throw "pass 2: a certificate was reissued for another reason than its age"
+              }
               $aged = [regex]::Matches($passLog,
                 [regex]::Escape("`"$hostIp`" within renew window")).Count
               if ($aged -lt 2) {
@@ -2058,48 +2165,20 @@ jobs:
               }
               Write-Host "OK replaced both live chains under open readers (old content held, new content live)"
 
-              # The renewed EC pair must be internally consistent: a torn commit
-              # that published a new chain beside the old key would show up
-              # here as a pubkey mismatch.
-              $certPubEc = & $openssl x509 -in $chain -noout -pubkey 2>$null
-              $keyPubEc  = & $openssl pkey -in $key -pubout 2>$null
-              if (-not $certPubEc -or -not $keyPubEc) {
-                throw "could not extract the renewed EC certificate or private key pubkey"
-              }
-              if (($certPubEc -join "`n") -ne ($keyPubEc -join "`n")) {
-                throw "renewed EC certificate pubkey != stored private key (torn commit)"
-              }
-              Write-Host "OK renewed EC key/chain pair is consistent"
-
-              # The renewed RSA pair must also be internally consistent.
-              $certPubRsa = & $openssl x509 -in $chainRsa -noout -pubkey 2>$null
-              $keyPubRsa  = & $openssl pkey -in $keyRsa -pubout 2>$null
-              if (-not $certPubRsa -or -not $keyPubRsa) {
-                throw "could not extract the renewed RSA certificate or private key pubkey"
-              }
-              if (($certPubRsa -join "`n") -ne ($keyPubRsa -join "`n")) {
-                throw "renewed RSA certificate pubkey != stored private key (torn commit)"
-              }
-              Write-Host "OK renewed RSA key/chain pair is consistent"
-
-              # The staging dir must not survive a successful commit.
-              if (Test-Path "$root/store/$hostIp.tmp") {
-                Get-ChildItem "$root/store/$hostIp.tmp" | Write-Host
-                throw "staging dir $hostIp.tmp left behind after the renewal commit"
-              }
-              Write-Host "OK no staging directory left behind"
-
               # Nothing may have logged the defer-renewal path.
-              $errLog = Get-Content "$root/logs/error.log" -Raw -ErrorAction SilentlyContinue
-              if ($errLog -and ($errLog -match 'lacks RENAME_EXCHANGE' -or
-                                $errLog -match 'deferring renewal')) {
+              $errLog = Get-Content "$root/logs/error.log" -Raw -ErrorAction Stop
+              if (-not $errLog) { throw "error.log is empty: the defer check saw nothing" }
+              if ($errLog -match 'lacks RENAME_EXCHANGE' -or
+                  $errLog -match 'deferring renewal') {
                 Write-Host "== nginx error.log (last 80 lines) =="
                 Get-Content "$root/logs/error.log" -Tail 80 | Write-Host
                 throw "the store commit took the defer-renewal path on win32"
               }
               Write-Host "OK the commit did not defer"
-
-              Write-Host "win32 renewal verified end-to-end (second issuance replaced the live generation)"
+            }
+            catch {
+              Write-Host "pass 2 failed: $($_.Exception.Message)"
+              throw
             }
             finally {
               $ErrorActionPreference = 'Continue'
@@ -2136,6 +2215,42 @@ jobs:
                 throw "nginx process(es) did not exit after 30-second force-stop timeout"
               }
             }
+
+            # Only with nginx stopped: win32 publishes file by file, so a
+            # renewal still running could be read half replaced.
+
+            # The renewed EC pair must be internally consistent: a torn commit
+            # that published a new chain beside the old key would show up
+            # here as a pubkey mismatch.
+            $certPubEc = & $openssl x509 -in $chain -noout -pubkey 2>$null
+            $keyPubEc  = & $openssl pkey -in $key -pubout 2>$null
+            if (-not $certPubEc -or -not $keyPubEc) {
+              throw "could not extract the renewed EC certificate or private key pubkey"
+            }
+            if (($certPubEc -join "`n") -cne ($keyPubEc -join "`n")) {
+              throw "renewed EC certificate pubkey != stored private key (torn commit)"
+            }
+            Write-Host "OK renewed EC key/chain pair is consistent"
+
+            # The renewed RSA pair must also be internally consistent.
+            $certPubRsa = & $openssl x509 -in $chainRsa -noout -pubkey 2>$null
+            $keyPubRsa  = & $openssl pkey -in $keyRsa -pubout 2>$null
+            if (-not $certPubRsa -or -not $keyPubRsa) {
+              throw "could not extract the renewed RSA certificate or private key pubkey"
+            }
+            if (($certPubRsa -join "`n") -cne ($keyPubRsa -join "`n")) {
+              throw "renewed RSA certificate pubkey != stored private key (torn commit)"
+            }
+            Write-Host "OK renewed RSA key/chain pair is consistent"
+
+            # The staging dir must not survive a successful commit.
+            if (Test-Path "$root/store/$hostIp.tmp") {
+              Get-ChildItem "$root/store/$hostIp.tmp" | Write-Host
+              throw "staging dir $hostIp.tmp left behind after the renewal commit"
+            }
+            Write-Host "OK no staging directory left behind"
+
+            Write-Host "win32 renewal verified end-to-end (second issuance replaced the live generation)"
           }
           finally {
             if ($heldEc) { $heldEc.Dispose() }
@@ -2198,28 +2313,50 @@ jobs:
 
           function Show-Log { Get-Content $log -Tail 80 -ErrorAction SilentlyContinue | Write-Host }
 
-          # Serial of the certificate served without SNI, '' if none.
-          function Get-ServedSerial {
+          # Serial of the certificate served without SNI, '' if none. $sigalgs
+          # narrows the handshake to one key type; then '' also means the server
+          # answered with a TLS alert, and any other failure throws.
+          function Get-ServedSerial([string] $sigalgs) {
             Set-Content -Encoding ascii -Path "$root/s_client.in" -Value 'Q'
-            $p = Start-Process -FilePath $env:OPENSSL_EXE -PassThru -NoNewWindow `
-              -ArgumentList 's_client', '-connect', "${hostIp}:${tlsPort}", '-noservername' `
-              -RedirectStandardInput "$root/s_client.in" `
-              -RedirectStandardOutput "$root/s_client.out" `
-              -RedirectStandardError "$root/s_client.err"
-            if (-not $p.WaitForExit(10000)) {
+            $opts = @('s_client', '-connect', "${hostIp}:${tlsPort}", '-noservername')
+            if ($sigalgs) { $opts += @('-sigalgs', $sigalgs) }
+            # A hung s_client is not "no certificate": retry, then say so.
+            $done = $false
+            foreach ($try in 1..3) {
+              $p = Start-Process -FilePath $env:OPENSSL_EXE -PassThru -NoNewWindow `
+                -ArgumentList $opts `
+                -RedirectStandardInput "$root/s_client.in" `
+                -RedirectStandardOutput "$root/s_client.out" `
+                -RedirectStandardError "$root/s_client.err"
+              if ($p.WaitForExit(10000)) { $done = $true; break }
               Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-              return ''
+              $p.WaitForExit(10000) | Out-Null
             }
+            if (-not $done) { throw "s_client hung 3 times (sigalgs '$sigalgs')" }
             $pem = [regex]::Match("$(Get-Content -Raw "$root/s_client.out")",
               '(?s)-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----').Value
-            if (-not $pem) { return '' }
+            if (-not $pem) {
+              # Without $sigalgs the listener may not be up yet.
+              if ($sigalgs) {
+                $out = "$(Get-Content -Raw "$root/s_client.out")"
+                $err = "$(Get-Content -Raw "$root/s_client.err")"
+                if ("$out`n$err" -notmatch 'alert number \d+') {
+                  Write-Host "== s_client.out ==`n$out`n== s_client.err ==`n$err"
+                  throw "s_client got no certificate and no TLS alert (sigalgs '$sigalgs')"
+                }
+              }
+              return ''
+            }
             Set-Content -Encoding ascii -Path "$root/served.pem" -Value $pem
-            return "$(& $env:OPENSSL_EXE x509 -in "$root/served.pem" -noout -serial)".Trim()
+            $s = & $env:OPENSSL_EXE x509 -in "$root/served.pem" -noout -serial
+            if ($LASTEXITCODE -ne 0) { throw "cannot read the served serial" }
+            return "$s".Trim()
           }
 
           # Start nginx, wait for the account key verdict, handshake, stop.
           function Invoke-Run([string] $verdict) {
-            Remove-Item $log -Force -ErrorAction SilentlyContinue
+            # A stale log would answer for this run.
+            if (Test-Path $log) { Remove-Item $log -Force }
             $proc = Start-Process -FilePath (Resolve-Path .\objs\nginx.exe) `
                       -ArgumentList '-p', $root, '-c', 'conf/owner.conf' `
                       -PassThru -NoNewWindow
@@ -2241,7 +2378,9 @@ jobs:
                 Start-Sleep -Milliseconds 500
               }
               if (-not $serial) { Show-Log; throw "no TLS handshake on port $tlsPort" }
-              return @{ serial = $serial; log = (Get-Content -Raw $log) }
+              $ec  = Get-ServedSerial 'ECDSA+SHA384'
+              $rsa = Get-ServedSerial 'rsa_pss_rsae_sha256:RSA+SHA256'
+              return @{ serial = $serial; ec = $ec; rsa = $rsa; log = (Get-Content -Raw $log) }
             }
             finally {
               $ErrorActionPreference = 'Continue'
@@ -2269,7 +2408,12 @@ jobs:
             Write-Host $own.log
             throw "own keys: served $($own.serial), not a stored certificate ($stored)"
           }
-          Write-Host "OK own keys: account key loaded, stored certificate served"
+          # Each key type on its own, so that one refused key is seen.
+          if ($own.ec -ne $stored[0] -or $own.rsa -ne $stored[1]) {
+            Write-Host $own.log
+            throw "own keys: served EC '$($own.ec)' RSA '$($own.rsa)', stored $stored"
+          }
+          Write-Host "OK own keys: account key loaded, both stored certificates served"
 
           # ---------- foreign owner (LocalService), same DACL: refused ----------
           $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -2296,17 +2440,25 @@ jobs:
 
           $bad = Invoke-Run 'could not start ACME account registration'
           Write-Host $bad.log
-          foreach ($want in @(
-              'is not owned by the helper user',
-              'serving key is not owned by the worker euid (refusing to adopt it)')) {
-            if (-not $bad.log.Contains($want)) { throw "foreign owner: no '$want' line" }
+          $want = 'is not owned by the helper user'
+          if (-not $bad.log.Contains($want)) { throw "foreign owner: no '$want' line" }
+          # The serving line names no key, but the one worker logs it once a
+          # minute per key slot (EC, RSA): a handshake that refuses both keys
+          # writes two.
+          $want = [regex]::Escape('serving key is not owned by the worker euid ' +
+                    '(refusing to adopt it) while SSL handshaking')
+          $refused = [regex]::Matches($bad.log, $want).Count
+          if ($refused -lt 2) {
+            throw "foreign owner: $refused serving key refusal lines, want one per key (2)"
           }
           foreach ($no in 'loaded account key', 'cannot read the owner',
                           'cannot read our own account') {
             if ($bad.log.Contains($no)) { throw "foreign owner: unexpected '$no' line" }
           }
-          if ($stored -contains $bad.serial) {
-            throw "foreign owner: the stored certificate $($bad.serial) was served"
+          foreach ($s in $bad.serial, $bad.ec, $bad.rsa) {
+            if ($s -and $stored -contains $s) {
+              throw "foreign owner: the stored certificate $s was served"
+            }
           }
           Write-Host "OK foreign-owned keys refused, stored certificate not served"
 
@@ -2346,10 +2498,10 @@ jobs:
   # for ANY compiler. A pacman-installed PCRE2 sitting in the MINGW64 prefix
   # still ends in "the HTTP rewrite module requires the PCRE library".
   #
-  # So this job feeds the same pinned source tarballs the MSVC job uses through
+  # So this job feeds pinned source tarballs through
   # --with-pcre/--with-zlib/--with-openssl and lets configure build them with
-  # gcc. Same sha256 pins, same versions, one fetch step shared in spirit with
-  # the MSVC half.
+  # gcc. PCRE2 and zlib are the MSVC job's tarballs, same sha256 pins; OpenSSL
+  # is a tarball here only, the MSVC job takes it from vcpkg.
   mingw:
     name: MinGW-w64 x64 build
     runs-on: windows-latest
@@ -2396,14 +2548,11 @@ jobs:
           echo "${NGINX_VERSION_SHA256}  ${tarball}" | sha256sum -c -
           tar -xzf "$tarball"
 
-      # Versions and digests match the MSVC job's Fetch step; OpenSSL is pinned
-      # to the series vcpkg resolves there. Every archive is checked before it
-      # is unpacked, same rule as the Linux fetches.
       # The compiled-OpenSSL cache key below must change when the toolchain
       # does: those are static archives, and linking them with a different gcc
-      # is an ABI gamble. update:false pins the package set but the runner
-      # IMAGE can still ship a newer gcc, so read the real version rather than
-      # assuming it is stable.
+      # is an ABI gamble. update:false keeps the packages of the MSYS2 release
+      # the action pin installs, but gcc itself comes from the current package
+      # mirror, so read the real version rather than assuming it is stable.
       - name: Record the MinGW gcc version
         shell: msys2 {0}
         run: |
@@ -2426,6 +2575,9 @@ jobs:
             openssl-3.5.4.tar.gz
           key: srctars-mingw-${{ env.DEPS_KEY }}
 
+      # Versions and digests match the MSVC job's Fetch step; OpenSSL is pinned
+      # to the series vcpkg resolves there. Every archive is checked before it
+      # is unpacked, same rule as the Linux fetches.
       - name: Fetch and verify PCRE2, zlib and OpenSSL
         shell: msys2 {0}
         run: |
@@ -2454,8 +2606,8 @@ jobs:
       # All three libraries come in as source paths because the win32 branch of
       # auto/lib/*/conf skips every probe (see the job comment). --with-pcre and
       # --with-zlib take the unpacked trees; --with-openssl builds OpenSSL with
-      # the same gcc, so no staged-tree junction or timestamp fixup is needed
-      # here the way it is on the MSVC side.
+      # the same gcc, so no staged-tree junction is needed here the way it is on
+      # the MSVC side. A cache hit does need the timestamp step below.
       #
       # The module's own config picks -lssl -lcrypto off NGX_CC_NAME=gcc, so
       # the link line is GNU-shaped end to end.
@@ -2588,21 +2740,32 @@ jobs:
           write_conf 'autocert_dns_hook_add \\\\server\\share\\add.exe; autocert_dns_hook_remove //server/share/remove.exe;'
           ./objs/nginx.exe -p . -c conf/nginx.conf -t
           for hook in '/hooks/add.exe' '\\hooks\\add.exe' 'C:hooks\\add.exe' 'hooks\\add.exe'; do
-            write_conf "autocert_dns_hook_add $hook;"
-            if ./objs/nginx.exe -p . -c conf/nginx.conf -t 2>&1; then
-              echo "negative control passed: accepted non-fully-qualified DNS hook: $hook"
+            write_conf "autocert_dns_hook_add $hook; autocert_dns_hook_remove C:/hooks/remove.exe;"
+            if out=$(./objs/nginx.exe -p . -c conf/nginx.conf -t 2>&1); then
+              echo "negative control failed: accepted non-fully-qualified DNS hook: $hook"
               exit 1
             fi
+            printf '%s\n' "$out"
+            case $out in
+              *'"autocert_dns_hook_add" must be a non-empty absolute path'*) ;;
+              *) echo "nginx -t failed for another reason than the DNS hook path: $hook"
+                 exit 1 ;;
+            esac
           done
 
           # Negative control: a bogus directive must be REJECTED, or the check
-          # above proved nothing. `!` rather than `|| true` so an unexpected
-          # zero exit fails the step.
+          # above proved nothing.
           write_conf 'autocert_NOT_A_DIRECTIVE on;'
-          if ./objs/nginx.exe -p . -c conf/nginx.conf -t 2>&1; then
-            echo "negative control passed: nginx -t accepted a bogus directive"
+          if out=$(./objs/nginx.exe -p . -c conf/nginx.conf -t 2>&1); then
+            echo "negative control failed: nginx -t accepted a bogus directive"
             exit 1
           fi
+          printf '%s\n' "$out"
+          case $out in
+            *'unknown directive "autocert_NOT_A_DIRECTIVE"'*) ;;
+            *) echo "nginx -t failed for another reason than the bogus directive"
+               exit 1 ;;
+          esac
           echo "directive table verified (valid accepted, bogus rejected)"
 
       - name: Upload nginx.exe
