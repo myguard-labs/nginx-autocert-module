@@ -1,9 +1,10 @@
 /*
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
- * Run the real directory, newOrder, authorization, finalize, order poll and
- * certificate download callbacks, the resume of a waiting order, JSON reader and pool copies; replace only the actions
- * that would publish, make an ACME request, arm a timer or finish an order.
+ * Run the real directory, newOrder, authorization, challenge, finalize, order
+ * poll and certificate download callbacks, the poll timers, the resume of a
+ * waiting order, JSON reader and pool copies; replace only the actions that
+ * would publish, make an ACME request, arm a timer or finish an order.
  */
 
 #include "ngx_autocert_alpn.h"
@@ -19,11 +20,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 
 enum { PUBLISHED_HTTP = 1, PUBLISHED_ALPN = 2, PUBLISHED_DNS = 4,
        RESPONDED = 8, FINALIZED = 16, FAILED = 32, PAUSED = 64,
-       SETTLED = 128, WAITING = 256 };
+       SETTLED = 128, WAITING = 256, UNPUBLISHED = 512 };
 
 static unsigned  actions, visits, rescans, copy_calls, fail_copy;
 static ngx_log_t test_log = { .log_level = NGX_LOG_INFO };
@@ -48,6 +50,9 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
 
     p = (u_char *) logged + strlen(logged);
     last = (u_char *) logged + sizeof(logged) - 2;
+    if (p >= last) {
+        return;                 /* full: keep what is there */
+    }
     p = ngx_slprintf(p, last, "%ui:", level);
     va_start(args, fmt);
     p = ngx_vslprintf(p, last, fmt, args);
@@ -163,8 +168,10 @@ static ngx_str_t       retry_after_header;
 ngx_str_t *
 ngx_autocert_acme_header(ngx_autocert_acme_request_t *req, const char *name)
 {
-    (void) req; (void) name;
-    return retry_after_header.len ? &retry_after_header : NULL;
+    (void) req;
+    return retry_after_header.len
+           && ngx_strcasecmp((u_char *) name, (u_char *) "Retry-After") == 0
+           ? &retry_after_header : NULL;
 }
 
 
@@ -188,25 +195,45 @@ ngx_autocert_order_download(ngx_autocert_order_t *order)
 }
 
 
-/* Reached only by a PQ order's 200 reply, which no case here sends. */
+/* Every PQ reply here is for the profile that was asked for. */
 static ngx_uint_t
 ngx_autocert_order_pqc_profile_matches(ngx_autocert_json_value_t *object,
     const ngx_str_t *profile)
 {
     (void) object; (void) profile;
+    return 1;
+}
+
+
+static void
+ngx_autocert_order_unpublish(ngx_autocert_order_t *order)
+{
+    (void) order;
+    actions |= UNPUBLISHED;
+}
+
+
+/* Reached only by a dns-01 order, which no poll here is for. */
+static ngx_int_t
+ngx_autocert_order_dns_hook(ngx_autocert_order_t *order, ngx_keyval_t *conf,
+    ngx_uint_t is_add)
+{
+    (void) order; (void) conf; (void) is_add;
     abort();
 }
 
 
+/* The real timers, sliced below: they post through the stub. */
+static void ngx_autocert_order_poll_timer(ngx_event_t *ev);
+static void ngx_autocert_order_poll_order_timer(ngx_event_t *ev);
+static void ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req,
+    ngx_int_t rc);
+static void ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
+    ngx_int_t rc);
+static ngx_msec_t ngx_autocert_order_poll_delay(ngx_autocert_order_t *order,
+    ngx_msec_t normal);
 static ngx_int_t ngx_autocert_order_dup(ngx_autocert_order_t *order,
     ngx_str_t *dst, ngx_str_t *src);
-
-
-static void
-ngx_autocert_order_poll_order_timer(ngx_event_t *ev)
-{
-    (void) ev;
-}
 
 
 /* The order never looks inside its key. */
@@ -556,6 +583,9 @@ check_lost_account(void)
 }
 
 
+static ngx_uint_t  reply_broken;  /* the status arrived, the body did not */
+
+
 /* Send one reply to the order through the real callback. */
 static void
 reply(ngx_autocert_order_t *order, ngx_autocert_acme_handler_pt callback,
@@ -576,7 +606,7 @@ reply(ngx_autocert_order_t *order, ngx_autocert_acme_handler_pt callback,
     actions = 0;
     timer = 0;
 
-    callback(&req, status ? NGX_OK : NGX_ERROR);
+    callback(&req, status && !reply_broken ? NGX_OK : NGX_ERROR);
 }
 
 
@@ -656,6 +686,299 @@ check_holds(void)
                          DOWNLOAD_AGAIN, 0, 503, 0, "10", FAILED, 0);
     failed |= check_hold("poll hold of 11 s keeps it", 200, POLL, 0, 429, 0,
                          "11", WAITING, 0);
+    return failed;
+}
+
+
+#define STATUS(status)  "{\"status\":\"" status "\"}"
+#define PLAIN_DELAY     1000            /* ms, both polls without a wait */
+
+static const ngx_autocert_acme_handler_pt  answers[] = {
+    ngx_autocert_order_respond_done, ngx_autocert_order_poll_done,
+    ngx_autocert_order_finalize_done, ngx_autocert_order_poll_order_done
+};
+
+enum { RESPOND, AUTHZ, FINALIZE, ORDER };
+
+
+/* The HTTP-date `secs` from now. */
+static const char *
+date_in(time_t secs)
+{
+    static char  text[64];
+    struct tm    tm;
+    time_t       when = ngx_time() + secs;
+
+    assert(gmtime_r(&when, &tm) != NULL);
+    assert(strftime(text, sizeof(text), "%a, %d %b %Y %H:%M:%S GMT", &tm) > 0);
+    return text;
+}
+
+
+/* One answer to an order. `hold` is how long the driver must leave its name
+ * alone afterwards, 0 for no hold. */
+static int
+check_wait(const char *name, int step, ngx_uint_t pqc, ngx_uint_t finalized,
+    ngx_uint_t status, const char *body, const char *header, unsigned want,
+    ngx_msec_t want_timer, time_t hold)
+{
+    int                     ok;
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.pqc = pqc;
+    order.finalized = finalized;
+    ngx_str_set(&order.domain, "a.example.com");
+    logged[0] = '\0';
+
+    reply(&order, answers[step], status, body, header, 0);
+
+    ok = actions == want && timer == want_timer
+         && order.retry_after == (hold ? ngx_time() + hold : 0);
+    printf("%s wait: %s (step=%d actions=%u timer=%lu hold=%ld)\n",
+           ok ? "PASS" : "FAIL", name, step, actions, (unsigned long) timer,
+           order.retry_after ? (long) (order.retry_after - ngx_time()) : 0);
+    return !ok;
+}
+
+
+/* Every step: an answer that is not final yet, with a wait up to 10 s, with
+ * a wait that only a PQ order sits out, and without a usable one. */
+static int
+check_step_waits(int step, const char *unfinished)
+{
+    int                 failed;
+    char                label[64];
+    size_t              i;
+    ngx_uint_t          fin = step == ORDER;
+    static const char  *none[] = { NULL, "0", "-5", "soon", "5 s", "" };
+
+    failed = check_wait("5 s", step, 0, fin, 200, unfinished, "5",
+                        PAUSED, 5000, 0);
+    failed |= check_wait("date in 5 s", step, 0, fin, 200, unfinished,
+                         date_in(5), PAUSED, 5000, 0);
+    failed |= check_wait("10 s", step, 0, fin, 200, unfinished, "10",
+                         PAUSED, 10000, 0);
+    failed |= check_wait("PQ 299 s", step, 1, 0, 200, unfinished, "299",
+                         PAUSED, 299000, 0);
+    failed |= check_wait("PQ 7200 s", step, 1, 0, 200, unfinished, "7200",
+                         PAUSED, 300000, 0);
+    failed |= check_wait("PQ, a count too large to parse", step, 1, 0, 200,
+                         unfinished, "99999999999999999999", PAUSED, 300000,
+                         0);
+    failed |= check_wait("date in the past", step, 0, fin, 200, unfinished,
+                         date_in(-5), PAUSED, PLAIN_DELAY, 0);
+    for (i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+        snprintf(label, sizeof(label), "unusable: %s",
+                 none[i] ? none[i] : "no header");
+        failed |= check_wait(label, step, 0, fin, 200, unfinished, none[i],
+                             PAUSED, PLAIN_DELAY, 0);
+    }
+    return failed;
+}
+
+
+/* A wait on a successful answer counts for at most 300 s. An accepted order
+ * parks for that long; a PQ order waits it outside the slot. */
+static int
+check_wait_cap(void)
+{
+    int     failed, step;
+    size_t  i;
+    static const struct {
+        const char  *delta;
+        time_t       secs, counted;
+    } waits[] = {
+        { "299", 299, 299 }, { "300", 300, 300 }, { "301", 301, 300 },
+        { "86400", 86400, 300 }
+    };
+
+    failed = 0;
+    for (i = 0; i < sizeof(waits) / sizeof(waits[0]); i++) {
+        for (step = FINALIZE; step <= ORDER; step++) {
+            failed |= check_wait(waits[i].delta, step, 0, 1, 200,
+                                 STATUS("processing"), waits[i].delta, WAITING,
+                                 0, waits[i].counted);
+            failed |= check_wait("the same as a date", step, 0, 1, 200,
+                                 STATUS("processing"), date_in(waits[i].secs),
+                                 WAITING, 0, waits[i].counted);
+        }
+        for (step = RESPOND; step <= AUTHZ; step++) {
+            failed |= check_wait(waits[i].delta, step, 1, 0, 200,
+                                 STATUS("pending"), waits[i].delta, PAUSED,
+                                 (ngx_msec_t) waits[i].counted * 1000, 0);
+            failed |= check_wait("the same as a date", step, 1, 0, 200,
+                                 STATUS("pending"), date_in(waits[i].secs),
+                                 PAUSED, (ngx_msec_t) waits[i].counted * 1000,
+                                 0);
+        }
+    }
+
+    /* A 429 or 503 is no hint: it keeps the limit of a day. */
+    failed |= check_wait("503 for an order, a day", ORDER, 0, 1, 503, "",
+                         "86400", WAITING, 0, 86400);
+    failed |= check_wait("429 for a challenge, a day", RESPOND, 0, 0, 429, "",
+                         "86400", FAILED, 0, 86400);
+    return failed;
+}
+
+
+static int
+check_waits(void)
+{
+    int  failed, step;
+
+    failed = check_step_waits(RESPOND, STATUS("processing"));
+    failed |= check_step_waits(AUTHZ, STATUS("pending"));
+    failed |= check_step_waits(FINALIZE, STATUS("processing"));
+    failed |= check_step_waits(ORDER, STATUS("processing"));
+
+    /* The challenge stays published and the order in its slot. */
+    for (step = RESPOND; step <= AUTHZ; step++) {
+        failed |= check_wait("11 s for an authorization", step, 0, 0, 200,
+                             STATUS("pending"), "11", PAUSED, 10000, 0);
+        failed |= check_wait("date in 7200 s for an authorization", step, 0, 0,
+                             200, STATUS("processing"), date_in(7200), PAUSED,
+                             10000, 0);
+    }
+
+    /* The CA has the CSR: the order leaves the slot and is continued. */
+    for (step = FINALIZE; step <= ORDER; step++) {
+        failed |= check_wait("11 s for an order", step, 0, 1, 200,
+                             STATUS("processing"), "11", WAITING, 0, 11);
+        failed |= check_wait("date in 7200 s for an order", step, 0, 1, 200,
+                             STATUS("processing"), date_in(7200), WAITING, 0,
+                             300);
+    }
+    failed |= check_wait("order without an accepted CSR", ORDER, 0, 0, 200,
+                         STATUS("processing"), "7200", PAUSED, 10000, 0);
+
+    /* Nothing is in progress: the header changes nothing. */
+    failed |= check_wait("202 for a decided challenge", RESPOND, 0, 0, 202,
+                         STATUS("valid"), "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("challenge without a status", RESPOND, 0, 0, 200,
+                         "{}", "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("challenge 400", RESPOND, 0, 0, 400, "", "7200",
+                         PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("valid authorization", AUTHZ, 0, 0, 200,
+                         STATUS("valid"), "7200", UNPUBLISHED | FINALIZED, 0,
+                         0);
+    failed |= check_wait("invalid authorization", AUTHZ, 0, 0, 200,
+                         STATUS("invalid"), "7200", FAILED, 0, 0);
+    failed |= check_wait("finalize answered valid", FINALIZE, 0, 0, 200,
+                         STATUS("valid"), "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("finalize answered without JSON", FINALIZE, 0, 0, 200,
+                         "", "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("pending order", ORDER, 0, 1, 200, STATUS("pending"),
+                         "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("ready order", ORDER, 0, 0, 200, STATUS("ready"),
+                         "7200", FINALIZED, 0, 0);
+    failed |= check_wait("invalid order", ORDER, 0, 1, 200, STATUS("invalid"),
+                         "7200", FAILED, 0, 0);
+
+    /* A 202 or a broken 200 is no usable poll answer: no wait is taken. */
+    failed |= check_wait("202 for an order", ORDER, 0, 1, 202,
+                         STATUS("processing"), "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("202 for an authorization", AUTHZ, 0, 0, 202,
+                         STATUS("pending"), "7200", FAILED, 0, 0);
+    reply_broken = 1;
+    failed |= check_wait("broken 200 for an order", ORDER, 0, 1, 200,
+                         STATUS("processing"), "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("broken 200 for an authorization", AUTHZ, 0, 0, 200,
+                         STATUS("pending"), "7200", FAILED, 0, 0);
+    failed |= check_wait("broken 200 for a challenge", RESPOND, 0, 0, 200,
+                         STATUS("pending"), "7200", FAILED, 0, 0);
+    failed |= check_wait("broken 200 for finalize", FINALIZE, 0, 0, 200,
+                         STATUS("processing"), "7200", FAILED, 0, 0);
+    reply_broken = 0;
+
+    /* A 429 or 503 still holds the name itself. */
+    failed |= check_wait("429 for a challenge", RESPOND, 0, 0, 429, "", "5",
+                         FAILED, 0, 5);
+    failed |= check_wait("503 for an authorization", AUTHZ, 0, 0, 503, "",
+                         "7200", FAILED, 0, 7200);
+    failed |= check_wait("429 for finalize", FINALIZE, 0, 0, 429, "", NULL,
+                         FAILED, 0, 60);
+    failed |= check_wait("429 for an order", ORDER, 0, 1, 429, "", "5",
+                         PAUSED, 5000, 5);
+    failed |= check_wait("503 for an order", ORDER, 0, 1, 503, "", "7200",
+                         WAITING, 0, 7200);
+    return failed;
+}
+
+
+/* An order that stays unfinished for ever: run its real timers and answer each
+ * poll with the same wait until it gives up. `seconds` is what it armed. */
+static int
+check_budget(const char *name, int step, ngx_uint_t pqc, ngx_uint_t status,
+    const char *body, const char *header, unsigned want_polls,
+    unsigned long want_seconds)
+{
+    int                     ok;
+    unsigned                sent, before;
+    unsigned long           seconds;
+    ngx_event_t            *ev;
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.pqc = pqc;
+    ngx_str_set(&order.domain, "a.example.com");
+    logged[0] = '\0';
+    ev = step <= AUTHZ ? &order.poll_timer : &order.order_timer;
+
+    reply(&order, answers[step], status, status == 200 ? body : "", header, 0);
+
+    for (sent = 0, seconds = 0; timer != 0 && sent < 1000; sent++) {
+        seconds += timer / 1000;
+        before = posts;
+        actions = 0;
+        timer = 0;
+        ev->handler(ev);
+        if (posts == before) {
+            break;
+        }
+        reply(&order, post_handler, 200, body, header, 0);
+    }
+
+    ok = actions == FAILED && sent == want_polls && seconds == want_seconds;
+    printf("%s budget: %s (polls=%u seconds=%lu actions=%u)\n",
+           ok ? "PASS" : "FAIL", name, sent, seconds, actions);
+    return !ok;
+}
+
+
+/* Waits spend the 180 polls, so a classical order leaves the slot after about
+ * three minutes either way. A PQ order waits outside it and spends one poll per
+ * 20 s begun: a poll phase of hinted waits ends after at most about an hour. */
+static int
+check_budgets(void)
+{
+    int  failed;
+
+    failed = check_budget("authorization, no wait", RESPOND, 0, 200,
+                          STATUS("pending"), NULL, 180, 181);
+    failed |= check_budget("authorization, 10 s", RESPOND, 0, 200,
+                           STATUS("pending"), "10", 18, 190);
+    failed |= check_budget("authorization, 3600 s", RESPOND, 0, 200,
+                           STATUS("pending"), "3600", 18, 190);
+    failed |= check_budget("accepted order, no wait", FINALIZE, 0, 200,
+                           STATUS("processing"), NULL, 180, 180);
+    failed |= check_budget("accepted order, 10 s", FINALIZE, 0, 200,
+                           STATUS("processing"), "10", 18, 180);
+    failed |= check_budget("order not yet accepted, 7200 s", FINALIZE, 0, 403,
+                           STATUS("processing"), "7200", 18, 181);
+    failed |= check_budget("PQ authorization, 300 s", RESPOND, 1, 200,
+                           STATUS("pending"), "300", 12, 13 * 300);
+    failed |= check_budget("PQ authorization, 10 s", RESPOND, 1, 200,
+                           STATUS("pending"), "10", 180, 181 * 10);
+    failed |= check_budget("PQ authorization, 30 s", RESPOND, 1, 200,
+                           STATUS("pending"), "30", 90, 91 * 30);
+    failed |= check_budget("PQ accepted order, 300 s", FINALIZE, 1, 200,
+                           STATUS("processing"), "300", 12, 12 * 300);
     return failed;
 }
 
@@ -756,6 +1079,11 @@ check_resumes(void)
     failed |= check_resume("resumed processing order polls again", 200,
                            "{\"status\":\"processing\"}", NULL, PAUSED, 0,
                            NGX_AUTOCERT_ORDER_FIN_DELAY);
+    failed |= check_resume("resumed processing order waits 5 s", 200,
+                           "{\"status\":\"processing\"}", "5", PAUSED, 0, 5000);
+    failed |= check_resume("resumed processing order waits again", 200,
+                           "{\"status\":\"processing\"}", "7200", WAITING, 0,
+                           0);
     failed |= check_resume("resumed order waits again", 503, "", "7200",
                            WAITING, 0, 0);
     failed |= check_resume("resumed order that is gone ends", 404, "", NULL,
@@ -1176,6 +1504,7 @@ main(void)
     failed |= check("valid authorization", "{\"status\":\"valid\",\"challenges\":[]}",
                     0, 0, FINALIZED, 0, NULL);
     return failed | check_offers() | check_poll_holds() | check_cert_urls()
-           | check_lost_account() | check_holds() | check_resumes()
+           | check_lost_account() | check_holds() | check_waits()
+           | check_wait_cap() | check_budgets() | check_resumes()
            | check_refinalize() | check_profiles();
 }
