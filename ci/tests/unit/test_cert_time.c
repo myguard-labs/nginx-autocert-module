@@ -1565,7 +1565,7 @@ test_cert_pair_check(void)
     char       cert_p[] = "/tmp/autocert_pair_cert_XXXXXX";
     char       key_p[]  = "/tmp/autocert_pair_key_XXXXXX";
     char       oth_p[]  = "/tmp/autocert_pair_oth_XXXXXX";
-    int        fd_c, fd_k, fd_o;
+    int        fd_c = -1, fd_k = -1, fd_o = -1;
     time_t     out = 0;
     ngx_int_t  rc;
     FILE      *f;
@@ -1581,6 +1581,7 @@ test_cert_pair_check(void)
         goto cleanup;
     }
     close(fd_c); close(fd_k); close(fd_o);
+    fd_c = fd_k = fd_o = -1;
 
     /* Self-signed leaf bound to `key`, valid far in the future so nothing
      * except the pair check can make it read as due. */
@@ -1730,6 +1731,9 @@ cleanup:
     /* Below the label so an early `goto cleanup` (failed keygen, failed leaf
      * build, failed PEM write) still removes whatever mkstemp() created. An
      * unexpanded XXXXXX template just yields ENOENT, which is harmless. */
+    if (fd_c != -1) { close(fd_c); }
+    if (fd_k != -1) { close(fd_k); }
+    if (fd_o != -1) { close(fd_o); }
     unlink(cert_p); unlink(key_p); unlink(oth_p);
     if (leaf != NULL)  { X509_free(leaf); }
     if (key != NULL)   { EVP_PKEY_free(key); }

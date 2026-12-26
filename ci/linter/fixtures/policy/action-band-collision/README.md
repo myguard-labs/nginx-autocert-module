@@ -10,4 +10,7 @@ collision and identifies neither offending action.
 them (e.g. `actions/first/action.yml` vs `actions/second/action.yml`), not by
 the bare, ambiguous "action.yml" repeated twice.
 
+As in `action-cross-step-declare-bind`, the first step writes the band to
+`$GITHUB_ENV` for the sibling step.
+
 Actions: `.github/actions/first/action.yml`, `.github/actions/second/action.yml`.

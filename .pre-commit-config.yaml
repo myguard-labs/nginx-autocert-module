@@ -200,7 +200,7 @@ repos:
         entry: cppcheck --enable=warning,performance,portability
                --error-exitcode=1 --suppress=missingIncludeSystem
                --suppress=normalCheckLevelMaxBranches --suppress=unusedFunction
-               --suppress=unusedStructMember -I src -DNGX_PTR_SIZE=8 -DOPENSSL_VERSION_NUMBER=0x30000000L --suppress=intToPointerCast
+               --suppress=unusedStructMember -I src -DNGX_PTR_SIZE=8 -DOPENSSL_VERSION_NUMBER=0x30000000L
         language: system
         files: '^src/.*\.[ch]$'
         pass_filenames: true

@@ -456,10 +456,26 @@ policy_ 1 prove-only-binder-exempt ports
 # job-level treatment above -- not per-step, which cannot see an action-level
 # `env:` or a declaration made in a sibling step, and cannot enforce the
 # verifier-precedes-binder order rule inside `runs.steps` at all.
-policy_ 0 action-level-env-declared ports
+policy_msg_ action-level-env-declared ports \
+    'actions/build/action\.yml binds a port .* without declaring TEST_BASE_PORT'
 policy_ 0 action-cross-step-declare-bind ports
 
-# The same action-level-env false positive one level up: a WORKFLOW-level
+# Every --port must pass the declared band, not only the last one.
+policy_msg_ port-earlier-literal ports \
+    'ci\.yml:build passes --port with something other than'
+policy_msg_ port-literal-then-mention ports \
+    'ci\.yml:build passes --port with something other than'
+policy_ 0 port-comment-and-longer-option ports
+policy_msg_ port-trailing-comment ports \
+    'ci\.yml:build declares TEST_BASE_PORT but never passes --port'
+policy_msg_ port-single-quoted ports \
+    'ci\.yml:build passes --port with something other than'
+for t in port-echoed-only port-heredoc-comment; do
+    policy_msg_ "$t" ports \
+        'ci\.yml:build declares TEST_BASE_PORT but never passes --port'
+done
+
+# The action-cross-step-declare-bind false positive one level up: a WORKFLOW-level
 # `env:` sits on `doc`, above every job node, so a job's own body dump alone
 # cannot see it either.
 policy_ 0 workflow-level-env-declared ports
@@ -947,6 +963,116 @@ printf 'void f(void) {\n    p = malloc(1);\n}\n' > "$calogroot/src/fixture.c"
 case_ 0 "lint-nginx: a finding names its file and line" \
     bash -c "cd '$calogroot' && bash '$ROOT/ci/linter/lint-nginx.sh' src/fixture.c \
         | grep -q '^  src/fixture.c:2:.*libc-alloc'"
+
+# A scratch repository for the controls below, with only what they copy in.
+gitless_() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR "$@"
+}
+tooldir="$(mktemp -d)" || exit 2
+trap 'rm -rf "$badroot" "$yamlroot" "$sarifroot" "$calogroot" "${tooldir:?}"' EXIT
+mkdir -p "$tooldir/repo/ci/linter" "$tooldir/bin" "$tooldir/tmp"
+cp ci/linter/lib.sh "$tooldir/repo/ci/linter/lib.sh"
+gitless_ git -C "$tooldir/repo" init -q
+printf 'x = 1\n' > "$tooldir/repo/a.py"
+
+# lint-python refuses a ruff other than the pinned one. The stub stands in for
+# ruff, so no linter is needed here.
+pin="$(sed -n 's/^ *"ruff:ruff==\([0-9][0-9.]*\)".*/\1/p' ci/linter/install-linters.sh)"
+ruff_case_() {
+    local want="$1" ver="$2" desc="$3"
+    # shellcheck disable=SC2016  # $1 belongs to the stub
+    printf '#!/bin/sh\n[ "$1" != --version ] || echo "ruff %s"\n' "$ver" > "$tooldir/bin/ruff"
+    chmod +x "$tooldir/bin/ruff"
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    case_ "$want" "lint-python: $desc" gitless_ env "PATH=$tooldir/bin:$PATH" \
+        bash -c 'cd "$1" && bash "$2" a.py' _ "$tooldir/repo" "$ROOT/ci/linter/lint-python.sh"
+}
+ruff_case_ 0 "$pin" "the pinned ruff passes"
+ruff_case_ 2 "0.0.1" "another ruff version is refused"
+
+# lint-yaml: a yamllint that cannot run is red. Needs yamllint, as the two
+# YAML controls above do.
+printf 'rules:\n  no-such-rule: enable\n' > "$tooldir/repo/.yamllint"
+printf 'a: 1\n' > "$tooldir/repo/a.yml"
+# shellcheck disable=SC2016  # expanded by the inner shell
+case_ 1 "lint-yaml: invalid .yamllint fails the gate" gitless_ \
+    bash -c 'cd "$1" && bash "$2" a.yml' _ "$tooldir/repo" "$ROOT/ci/linter/lint-yaml.sh"
+
+# Warnings alone pass, but a yamllint that printed one and then failed is red.
+yaml_case_() {
+    local want="$1" status="$2" desc="$3"
+    printf '#!/bin/sh\necho "a.yml:1:1: [warning] stub"\nexit %s\n' "$status" > "$tooldir/bin/yamllint"
+    chmod +x "$tooldir/bin/yamllint"
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    case_ "$want" "lint-yaml: $desc" gitless_ env "PATH=$tooldir/bin:$PATH" \
+        bash -c 'cd "$1" && bash "$2" a.yml' _ "$tooldir/repo" "$ROOT/ci/linter/lint-yaml.sh"
+}
+yaml_case_ 0 0 "warnings alone pass"
+yaml_case_ 1 1 "a crash after a warning fails the gate"
+rm "$tooldir/bin/yamllint"
+
+# sync-stamp: no symlink under .github, and a failed restore keeps the copy.
+mkdir -p "$tooldir/repo/.github/workflows" "$tooldir/repo/.github/actions/x"
+printf 'name: x\n' > "$tooldir/repo/.github/actions/x/action.yml"
+printf 'name: a\n' > "$tooldir/repo/.github/workflows/a.yml"
+stamp_() {
+    (cd "$tooldir/repo" && gitless_ env "TMPDIR=$tooldir/tmp" \
+        bash "$ROOT/ci/tools/sync-stamp.sh" "$@")
+}
+case_ 0 "sync-stamp: a plain tree is stamped" stamp_
+case_ 0 "sync-stamp: a plain tree checks clean" stamp_ --check
+
+printf 'name: outside\n' > "$tooldir/outside.yml"
+ln -s "$tooldir/outside.yml" "$tooldir/repo/.github/workflows/b.yml"
+case_ 2 "sync-stamp: a symlinked workflow file is refused" stamp_
+case_ 0 "sync-stamp: the symlink target is unchanged" \
+    test "$(cat "$tooldir/outside.yml")" = "name: outside"
+rm "$tooldir/repo/.github/workflows/b.yml"
+
+mv "$tooldir/repo/.github/workflows" "$tooldir/realwf"
+ln -s "$tooldir/realwf" "$tooldir/repo/.github/workflows"
+case_ 2 "sync-stamp: a symlinked workflows directory is refused" stamp_ --check
+rm "$tooldir/repo/.github/workflows"
+mv "$tooldir/realwf" "$tooldir/repo/.github/workflows"
+
+ln -s "$tooldir/bin" "$tooldir/repo/.github/actions/linked"
+case_ 2 "sync-stamp: a symlinked action directory is refused" stamp_ --check
+rm "$tooldir/repo/.github/actions/linked"
+
+mv "$tooldir/repo/.github" "$tooldir/realgh"
+ln -s "$tooldir/realgh" "$tooldir/repo/.github"
+case_ 2 "sync-stamp: a symlinked .github is refused" stamp_ --check
+rm "$tooldir/repo/.github"
+mv "$tooldir/realgh" "$tooldir/repo/.github"
+
+# A cat that always fails: the write and the restore both fail.
+printf '#!/bin/sh\nexit 1\n' > "$tooldir/bin/cat"
+chmod +x "$tooldir/bin/cat"
+printf 'name: kept\n' > "$tooldir/repo/.github/workflows/a.yml"
+out="$(PATH="$tooldir/bin:$PATH" stamp_ "" 2>&1)"; got=$?
+if [ "$got" -ne 0 ] && printf '%s\n' "$out" | grep -q 'restore failed' &&
+    grep -qx 'name: kept' "$tooldir"/tmp/* 2>/dev/null; then
+    echo "ok   sync-stamp: a failed restore says so and keeps the copy"
+else
+    echo "FAIL sync-stamp: failed restore (exit $got)" >&2
+    printf '%s\n' "$out" | sed 's/^/       | /' >&2
+    rc=1
+fi
+
+# A cat that fails once: the write fails and the restore works.
+printf '#!/bin/sh\n[ -e "%s" ] && exec /bin/cat "$@"\n: > "%s"\nexit 1\n' \
+    "$tooldir/failed-once" "$tooldir/failed-once" > "$tooldir/bin/cat"
+printf 'name: kept\n' > "$tooldir/repo/.github/workflows/a.yml"
+out="$(PATH="$tooldir/bin:$PATH" stamp_ "" 2>&1)"; got=$?
+if [ "$got" -ne 0 ] && printf '%s\n' "$out" | grep -q 'a\.yml -- retry succeeded' &&
+    grep -qx 'name: kept' "$tooldir/repo/.github/workflows/a.yml"; then
+    echo "ok   sync-stamp: a short write is restored and reported"
+else
+    echo "FAIL sync-stamp: restore after a short write (exit $got)" >&2
+    printf '%s\n' "$out" | sed 's/^/       | /' >&2
+    rc=1
+fi
+rm "$tooldir/bin/cat"
 
 # Needs ruff: one control runs lint-python.sh itself.
 case_ 0 "lint-python: duplicate module-level assignment controls" \

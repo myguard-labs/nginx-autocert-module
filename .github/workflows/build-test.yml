@@ -1,4 +1,4 @@
-# sync-sha: 86b1b9f50c240510f180c80b9a4948d80c46dd6bc541606deeb26e86238b050f
+# sync-sha: a5dd855f05a53d51a86bff85d9b699073378b66fe4ee66d26e5178a3bcc729b2
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -120,17 +120,6 @@ jobs:
           if LC_ALL=C grep -laP '\x00' src/*.c src/*.h; then
             echo "::error::NUL byte in tracked C source (listed above)"; exit 1
           fi
-          # intToPointerCast: `(void *) 1` in ngx_autocert_serve.c is a non-null
-          # sentinel for SSL_set_ex_data, which stores a void* and never
-          # dereferences it -- the value is only ever compared against NULL.
-          # The cast is idiomatic OpenSSL and portable in practice, so the
-          # portability warning is noise here. Suppressed rather than fixed
-          # because the alternative (a file-scope dummy object to take the
-          # address of) is more machinery than the warning is worth. The check
-          # arrived with a cppcheck upgrade on the self-hosted runners, not with
-          # a code change: cppcheck 2.17.1 does not report it, the runners'
-          # newer build does, and the line predates this workflow edit.
-          #
           # Tell cppcheck the OpenSSL version so it takes the satisfied branch
           # of the >= 3.0.0 floor guard instead of evaluating the intentional
           # `#error` with the macro undefined (cppcheck doesn't parse the system
@@ -142,7 +131,6 @@ jobs:
             --suppress=missingIncludeSystem \
             --suppress=normalCheckLevelMaxBranches \
             --suppress=unusedFunction \
-            --suppress=intToPointerCast \
             src/*.c
           git diff --check
 

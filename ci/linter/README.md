@@ -19,7 +19,7 @@ check on its own. The `.githooks/pre-commit` hook calls
 | `lint-ci-secrets.sh` | `.github/workflows/` | a `workflow_call` member declares the secrets it needs with `required: true`; callers wire them by name and never use `secrets: inherit` |
 | `lint-sync-stamp.sh` | `.github/workflows/`, `.github/scripts/`, `.github/actions/` | every skeleton-shared file carries a current `# sync-sha:` stamp, so an adopter can diff two repos' `--list` output and see exactly what drifted |
 | `lint-docs-drift.sh` | `.github/workflows/`, `.github/CI.md`, `README.md`, `docs/`, `src/` | every workflow documented in `.github/CI.md`, every documented workflow exists; README dead workflow links; `docs/README.md` names every file in `src/`, `docs/ci.md` names every workflow, and the relative links of every `docs/*.md` resolve |
-| `lint-python.sh` | `*.py` | ruff `check --select E,W,F,B,SIM,I,UP` plus `format --check`; rules are selected EXPLICITLY because ruff's default set omits F401/E402. `dup_module_names.py` also rejects a module-level name assigned twice by direct statements with no mention in between |
+| `lint-python.sh` | `*.py` | ruff `check --select E,W,F,B,SIM,I,UP,PLE,RET,RUF059` plus `format --check`; rules are selected EXPLICITLY because ruff's default set is only E4, E7, E9 and F. The ruff on `PATH` must be the version `install-linters.sh` pins. `dup_module_names.py` also rejects a module-level name assigned twice by direct statements with no mention in between |
 | `lint-spelling.sh` | all tracked files | codespell over prose, comments and log strings; vendored trees excluded via `lib.sh` |
 | `run-all.sh` | all of the above | runs every check, reports once |
 | `install-linters.sh` | — | apt-get → pipx → cpan → upstream binary |
@@ -78,7 +78,7 @@ externally-managed, so a bare `pip3 install` fails and
 `--break-system-packages` is a worse answer than a venv per tool.
 
 ```sh
-pipx install 'ruff==0.16.1'         # pinned to the CI version on purpose
+ci/linter/install-linters.sh        # installs ruff at the version it pins
 pipx install 'semgrep==1.169.0'     # pinned to the CI version on purpose
 ```
 
@@ -126,6 +126,8 @@ tar -xzf actionlint.tgz actionlint && sudo install -m0755 actionlint /usr/local/
 Do not pipe the tarball straight into `tar`: that installs whatever the network
 returned. The digest is from the release's `actionlint_${ver}_checksums.txt` and
 is pinned beside the version in `install-linters.sh` too — bump both together.
+The `Lint workflows` step of `.github/workflows/build-test.yml` pins the same
+actionlint version; bump it there as well.
 
 Make sure `~/.local/bin` is on `PATH` for the pipx-installed tools.
 
