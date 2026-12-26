@@ -1,4 +1,4 @@
-# sync-sha: ae8f0e530ae68c5aeab76c400d31c24b270cc18e4874d6b068dd9bc69ae9fed0
+# sync-sha: 6f7d0011c691deff9fe3ee8f326d7441c8930239bf717fbbc2252f737ebab54d
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -1010,10 +1010,16 @@ jobs:
 
           exit 0
 
-      # A service (LocalSystem) and an elevated console may use one store. The
+      # A service (LocalSystem) and an elevated console on one store: the
       # second must see the first one's mutex as "held" and take over when it
       # is gone; with the default DACL of a mutex that LocalSystem created it
       # got "access denied" instead. Both orders run on one store.
+      #
+      # The store is prepared here for both accounts. A store the module
+      # creates itself names only the creating account and its default owner,
+      # and so do the directories and keys it creates inside any store. This
+      # step checks the lock and the takeover, not that the second account can
+      # do ACME work.
       - name: Singleton across accounts test (LocalSystem and the runner)
         shell: pwsh
         working-directory: nginx-${{ env.NGINX_VERSION }}
@@ -1026,6 +1032,23 @@ jobs:
           # The LocalSystem instance writes its log and the store here.
           icacls $root /grant '*S-1-5-18:(OI)(CI)F' | Write-Host
           if ($LASTEXITCODE -ne 0) { throw "icacls /grant failed on $root" }
+
+          $me = [Security.Principal.WindowsPrincipal]::new(
+            [Security.Principal.WindowsIdentity]::GetCurrent())
+          if (-not $me.IsInRole(
+                [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw "the runner is not elevated"
+          }
+
+          # The store as an administrator who shares it would set it up:
+          # owned by Administrators, open to Administrators and LocalSystem.
+          # nginx adopts an existing store and leaves its ACL alone.
+          New-Item -ItemType Directory -Path "$root/store" | Out-Null
+          icacls "$root/store" /setowner '*S-1-5-32-544' | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on the store" }
+          icacls "$root/store" /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' `
+            '*S-1-5-32-544:(OI)(CI)F' | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "icacls /grant failed on the store" }
 
           $exe   = (Resolve-Path .\objs\nginx.exe).Path
           $base  = (Resolve-Path $root).Path -replace '\\', '/'
@@ -1143,6 +1166,8 @@ jobs:
               }
             }
             Show-Logs
+            # For the log only: who may open what the instances created.
+            icacls "$root/store" /t /c | Write-Host
           }
           catch {
             Show-Logs

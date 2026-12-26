@@ -62,7 +62,10 @@ Changes unreleased
        logged an error for the driver lock instead of waiting for it; the
        driver never started for a store with a full path of more than 255
        characters; and a plain file in place of a certificate directory kept
-       the new certificate from being stored.
+       the new certificate from being stored. The first fix covers the lock
+       only: the directories and keys the module creates still name only the
+       account that created them and its default owner, so the other account
+       may not be able to use them.
 
     *) Bugfix: on Windows no dns-01 hook could be started: CreateProcessW()
        failed with "The parameter is incorrect". A hook that did start would
