@@ -213,12 +213,17 @@ if [ -z "$issued" ]; then
 fi
 echo "✓ certificate provisioned (finalize -> poll -> download -> store)"
 
-# Pebble echoes the identifier back on the order. Seeing type "ip" in its log
-# proves the module sent {"type":"ip"}, not {"type":"dns"} — a "dns" identifier
-# holding a dotted quad would be a silent spec violation that still issues.
+# Pebble logs each validation task, identifier included, in Go syntax. A "dns"
+# identifier holding a dotted quad would be a silent spec violation that still
+# issues, so require the "ip" one: an empty or unrelated log must not pass.
 pebble_log=$(docker logs "$PEBBLE_NAME" 2>&1)
-if grep -q '"type":"dns","value":"'"${HOST_IP}"'"' <<< "$pebble_log"; then
+if grep -qF -e '"type":"dns","value":"'"${HOST_IP}"'"' \
+            -e 'acme.Identifier{Type:"dns", Value:"'"${HOST_IP}"'"}' <<< "$pebble_log"; then
     echo "::error::module ordered the IP as a dns identifier (RFC 8738 violation)"
+    exit 1
+fi
+if ! grep -qF 'acme.Identifier{Type:"ip", Value:"'"${HOST_IP}"'"}' <<< "$pebble_log"; then
+    echo "::error::Pebble log shows no 'ip' identifier for ${HOST_IP}"
     exit 1
 fi
 echo "✓ the IP was ordered as an 'ip' identifier, not 'dns'"
@@ -234,7 +239,7 @@ echo "✓ store segment is the verbatim IPv4 literal (${HOST_IP})"
 # iPAddress SAN, so a cert that carried "DNS:1.2.3.4" would fail to serve even
 # though it looks right by eye — assert the SAN *type* explicitly.
 SAN=$(openssl x509 -in "$CHAIN" -noout -ext subjectAltName 2>/dev/null)
-echo "$SAN" | grep -q "IP Address:${HOST_IP}" \
+echo "$SAN" | grep -Eq "IP Address:${HOST_IP//./\\.}([^0-9.]|\$)" \
     || { echo "::error::leaf SAN has no iPAddress:${HOST_IP} (got: $SAN)"; exit 1; }
 grep -q "DNS:" <<< "$SAN" \
     && { echo "::error::leaf SAN carries a DNS name for an IP identifier (got: $SAN)"; exit 1; }
