@@ -1083,7 +1083,34 @@ test_replies(void)
         { "409 {} other account", 409, "{}", PROBLEM,
           NULL, OTHER, 0, DISCARD },
         { "409 badNonce same account", 409, ERR("badNonce"), PROBLEM,
-          NULL, KID, 0, PROBE }
+          NULL, KID, 0, PROBE },
+        /* Only an ACME type (RFC 8555 s6.7) can be a refusal by the CA. */
+        { "403 generic type", 403, "{\"type\":\"about:blank\"}", PROBLEM,
+          NULL, NULL, 0, PROBE },
+        { "403 URL type", 403,
+          "{\"type\":\"https://proxy.test/malformed\"}", PROBLEM,
+          NULL, NULL, 0, PROBE },
+        { "403 cut prefix", 403,
+          "{\"type\":\"urn:ietf:params:acme:error\"}", PROBLEM,
+          NULL, NULL, 0, PROBE },
+        { "403 bare prefix", 403, ERR(""), PROBLEM, NULL, NULL, 0, PROBE },
+        { "403 one more byte", 403, ERR("x"), PROBLEM,
+          NULL, NULL, 0, DISCARD },
+        { "409 generic type other account", 409,
+          "{\"type\":\"about:blank\"}", PROBLEM, NULL, OTHER, 0, PROBE },
+        { "409 malformed other account", 409, ERR("malformed"), PROBLEM,
+          NULL, OTHER, 0, DISCARD },
+        /* An internal error can follow an applied change. */
+        { "400 serverInternal", 400, ERR("serverInternal"), PROBLEM,
+          NULL, NULL, 0, PROBE },
+        { "400 longer serverInternal", 400, ERR("serverInternalx"), PROBLEM,
+          NULL, NULL, 0, DISCARD },
+        { "409 serverInternal other account", 409, ERR("serverInternal"),
+          PROBLEM, NULL, OTHER, 0, PROBE },
+        { "500 serverInternal", 500, ERR("serverInternal"), PROBLEM,
+          NULL, NULL, 0, PROBE },
+        { "503 malformed", 503, ERR("malformed"), PROBLEM,
+          NULL, NULL, 0, PROBE }
     };
     /* Every allocation of the parse of these fails in turn. */
     static const reply_t  starved[] = {
@@ -1105,7 +1132,8 @@ test_replies(void)
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         refusals = 0;
         expect(&cases[i], cases[i].want);
-        n = cases[i].status != 409 && cases[i].status != 408
+        n = cases[i].status < 500 && cases[i].status != 409
+            && cases[i].status != 408
             && (cases[i].type == NULL || cases[i].type2 != NULL
                 || strncasecmp(cases[i].type, PROBLEM, strlen(PROBLEM)) != 0
                 || strcmp(cases[i].type, PROBLEM "x") == 0);
