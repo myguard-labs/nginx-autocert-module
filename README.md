@@ -1197,7 +1197,8 @@ The module records the account URL in the pending PEM and saves it durably as
 
 - A **definitive rejection** of the first request leaves the classical account in
   use. It is a 4xx other than 408 and 409, sent as `application/problem+json`
-  with one non-empty string `type` other than badNonce, or a 409 whose type is neither badNonce nor ambiguous and whose
+  with one ACME `type` (`urn:ietf:params:acme:error:...`) other than badNonce and
+  serverInternal, or a 409 that has no type or such an ACME type and whose
   `Location` is one safe, same-origin URL of another account, with both URLs
   well-formed (URI characters, valid percent escapes, no dot segment or
   fragment).
@@ -1207,11 +1208,11 @@ The module records the account URL in the pending PEM and saves it durably as
   after 30 seconds, then with growing delays up to an hour; the error log names
   the cause. Certificates already issued stay in use and other CAs go on. Without
   a running thread pool it does not try again until nginx is restarted.
-- Everything else is **uncertain**: 408, other 409s, badNonce or ambiguous types
-  of any status (a 400 badNonce is retried once first), 5xx, transport failures,
-  and 4xx without that media type or type. An ambiguous type is empty, duplicate
-  or not a string.
-- A 409 whose type is neither badNonce nor ambiguous and whose `Location` is
+- Everything else is **uncertain**: 408, other 409s, badNonce, serverInternal,
+  ambiguous types and types that are not from ACME, of any status (a 400 badNonce
+  is retried once first), 5xx, transport failures, and 4xx without that media type
+  or type. An ambiguous type is empty, duplicate or not a string.
+- A 409 that has no type or such an ACME type and whose `Location` is
   exactly the account URL means the CA already bound the new key, so the module
   promotes it. Another spelling of that URL stays uncertain.
 

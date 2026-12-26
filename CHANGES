@@ -36,6 +36,11 @@ Changes unreleased
        because of a local error, orders for that CA wait and the change is
        tried again; before, the CA went on with the old key until a reload.
 
+    *) Bugfix: with autocert_pqc_account_rollover, a 4xx answer from a proxy
+       in front of the CA, or an internal error of the CA, could delete the
+       new account key after the CA had switched to it. Both keys are now
+       kept until the CA confirms one.
+
     *) Change: "autocert_runtime_ttl" has no effect any more, idle runtime
        names are removed after 7 days. "autocert_store_layout secure" is the
        old name of "default". Both are accepted with a warning.
