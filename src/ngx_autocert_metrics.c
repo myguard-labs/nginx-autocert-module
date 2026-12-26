@@ -285,9 +285,7 @@ ngx_autocert_metrics_read_cert(ngx_http_autocert_main_conf_t *amcf,
 
     ngx_str_set(&chain, "/fullchain.pem");
     want_id = EVP_PKEY_EC;
-    if (key_type == NGX_HTTP_AUTOCERT_KEY_RSA2048
-        || key_type == NGX_HTTP_AUTOCERT_KEY_RSA3072
-        || key_type == NGX_HTTP_AUTOCERT_KEY_RSA4096)
+    if (ngx_http_autocert_keytype_is_rsa(key_type))
     {
         ngx_str_set(&chain, "/fullchain.rsa.pem");
         want_id = EVP_PKEY_RSA;

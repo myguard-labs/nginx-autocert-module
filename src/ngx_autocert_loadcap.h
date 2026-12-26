@@ -97,7 +97,7 @@
  * reserve only ever redistributes budget under contention; it must never make
  * an idle worker refuse work it has the budget for. See WEDGE CASE below for
  * the one path that enforces this when n does not fit in `general`, and for
- * the configurations where it costs even the D < (G + 2R) / n property.
+ * the configurations where it costs even the D < T property.
  * The reserve costs the flood nothing it was entitled to either — those units
  * were always going to be spent on somebody.
  */

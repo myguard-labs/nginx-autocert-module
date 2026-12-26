@@ -59,7 +59,7 @@ static mode_t race_type;
 
 /* Container flushes that fail (-1: all), and the order of the store's calls. */
 static int flush_errno, flush_faults;
-static unsigned unflushed_logs, refused_logs;
+static unsigned unflushed_logs, refused_logs, copy_logs;
 static char trace[256];
 
 #if NGX_AUTOCERT_TEST_NO_RENAMEAT2
@@ -92,6 +92,7 @@ test_log(int err, const char *fmt, ...)
     stuck_logs += strstr(fmt, "cannot be moved aside") != NULL;
     read_logs += strstr(fmt, "read staging") != NULL;
     left_logs += strstr(fmt, "cannot link or copy") != NULL;
+    copy_logs += strstr(fmt, "hard link refused") != NULL;
     left_out_kept_logs += strstr(fmt, "files left out of") != NULL;
     unflushed_logs += strstr(fmt, "published but not flushed") != NULL;
     refused_logs += strstr(fmt, "cannot flush the last update") != NULL;
@@ -1423,7 +1424,7 @@ test_other_owner(ngx_autocert_order_t *order, int cfd, int certbot)
             copied += t[c].expect[i < 2 ? i : 2] == COPIED;
         }
 
-        left_logs = left_out_kept_logs = file_syncs = 0;
+        left_logs = left_out_kept_logs = file_syncs = copy_logs = 0;
         no_links = t[c].own;
         store_pair(order, cfd, rsa, 1);
         no_links = 0;
@@ -1450,6 +1451,7 @@ test_other_owner(ngx_autocert_order_t *order, int cfd, int certbot)
                   "owner and mode of the carried file");
         }
         CHECK(file_syncs == (unsigned) files + copied, "every copy is flushed");
+        CHECK(copy_logs == copied, "every copy is logged");
         CHECK(left_logs == (left != 0) && left_out_kept_logs == (left != 0),
               "one reason and one place are logged");
         CHECK(exists(cfd, ASIDE) == (left != 0), "old dir kept only if needed");

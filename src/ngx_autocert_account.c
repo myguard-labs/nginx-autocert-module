@@ -637,6 +637,11 @@ ngx_autocert_account_write(int fd, ngx_str_t *data)
                 continue;
             }
 
+            if (n == 0) {
+                /* no progress sets no error code: do not log a stale one */
+                ngx_set_errno(0);
+            }
+
             return NGX_ERROR;
         }
 

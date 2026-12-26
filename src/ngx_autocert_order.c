@@ -1460,9 +1460,9 @@ done:
  *  - environ -> lpEnvironment = NULL: the child inherits the worker's
  *    environment, matching POSIX (operators pass DNS credentials via env).
  *    Never reference environ/__p__environ on win32.
- *  - close-every-fd -> bInheritHandles = FALSE: stronger than the POSIX
- *    close loop (the child never sees any inherited handle at all, not just
- *    the ones above stderr).
+ *  - close-every-fd -> bInheritHandles = TRUE with a
+ *    PROC_THREAD_ATTRIBUTE_HANDLE_LIST that names only the NUL handle used
+ *    for the standard streams: the child inherits no other handle.
  *  - status polling -> the timer callback uses WaitForSingleObject(proc, 0),
  *    never an in-worker wait.
  *  - SIGKILL -> TerminateJobObject() on the deadline, then the status timer
@@ -5832,10 +5832,7 @@ static ngx_int_t ngx_autocert_order_split_chain( ngx_str_t *full,
  * The EC names are kept flat (no .ecdsa. suffix) so an existing single-cert
  * store keeps serving without a reissue.
  */
-#define ngx_autocert_keytype_is_rsa(kt)                                       \
-    ((kt) == NGX_HTTP_AUTOCERT_KEY_RSA2048                                     \
-     || (kt) == NGX_HTTP_AUTOCERT_KEY_RSA3072                                  \
-     || (kt) == NGX_HTTP_AUTOCERT_KEY_RSA4096)
+#define ngx_autocert_keytype_is_rsa(kt)  ngx_http_autocert_keytype_is_rsa(kt)
 
 /*
  * PEM files either layout can leave in a <seg> dir, across BOTH keytypes.
@@ -6543,8 +6540,9 @@ static int
 ngx_autocert_order_open_container(ngx_autocert_order_t *order, u_char *cdir,
     ngx_uint_t certbot)
 {
-    int      bfd, cfd;
-    u_char  *base, *p;
+    int         bfd, cfd;
+    u_char     *base, *p;
+    ngx_err_t   err;
 
     if (!certbot) {
         cfd = ngx_autocert_open_dir_path((char *) cdir, 0, 0);
@@ -6579,9 +6577,10 @@ ngx_autocert_order_open_container(ngx_autocert_order_t *order, u_char *cdir,
     }
     cfd = ngx_autocert_openat(bfd, "live",
                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    err = (cfd == -1) ? ngx_errno : 0;
     (void) ngx_autocert_close(bfd);
     if (cfd == -1) {
-        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+        ngx_log_error(NGX_LOG_ERR, order->log, err,
                       "autocert: open store dir \"%s\" failed", cdir);
     }
     return cfd;
@@ -7587,6 +7586,11 @@ ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order, int cfd,
                 (void) ngx_autocert_unlinkat(sfd, names[i], 0);
             }
             *left_out = 1;
+
+        } else {
+            ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                          "autocert: hard link refused for \"%s\" of \"%s\", "
+                          "copied it", name, dir);
         }
     }
 

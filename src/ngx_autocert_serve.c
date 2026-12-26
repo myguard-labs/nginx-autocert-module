@@ -945,9 +945,7 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
             ktp = kts->elts;
             for (i = 0; i < kts->nelts; i++) {
                 kt = ktp[i];
-                if (kt == NGX_HTTP_AUTOCERT_KEY_RSA2048
-                    || kt == NGX_HTTP_AUTOCERT_KEY_RSA3072
-                    || kt == NGX_HTTP_AUTOCERT_KEY_RSA4096)
+                if (ngx_http_autocert_keytype_is_rsa(kt))
                 {
                     sctx->slot_mask |= (1u << NGX_AUTOCERT_SLOT_RSA);
                 } else {
@@ -1954,22 +1952,13 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
          * another name's certificate or fail the handshake.
          *
          * A deferral also sets cert->deferred, which is passed back to the cap
-         * from the next second on. A denied name then draws on the cap's retry
-         * reserve — a slice of each window that only previously-denied names
-         * may spend. In the window a flood starts, its names have never been
-         * denied, so they are all first attempts and cannot touch the reserve
-         * at all. Note this branch marks EVERY denial deferred, deliberately
-         * and without filtering (that is what keeps cache warm-up at full
-         * throughput after a reload), so from the next window the flood's own
-         * names are retries too and do compete for the reserve. What still
-         * bounds the damage is the `matched` gate above: a cache entry, and
-         * therefore a deferred bit, only ever exists for a configured,
-         * wildcard-covered or runtime-issued name, so the deferred set is
-         * capped by the OPERATOR's name set and cannot be inflated by
-         * attacker-chosen SNIs. The exact resulting property, including the
-         * threshold past which a last-arriving name can still be pushed back,
-         * is in ngx_autocert_loadcap.h (FAIRNESS) — it is NOT a ceil(D / R)
-         * bound.
+         * from the next second on, so that the name may draw on the retry
+         * reserve. EVERY denial is marked, unfiltered: that keeps cache
+         * warm-up at full throughput after a reload. The deferred set stays
+         * bounded because of the `matched` gate above: a cache entry exists
+         * only for a configured, wildcard-covered or runtime-issued name,
+         * never for an attacker-chosen SNI. The resulting fairness property
+         * and its threshold are in ngx_autocert_loadcap.h (FAIRNESS).
          */
         if (now != cert->checked
             && ngx_autocert_cache_admit(cert, vhost, sctx, now, &pq))

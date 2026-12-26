@@ -2311,9 +2311,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
      * the .rsa. variant — must match the store writer (order.c). */
     ngx_str_set(&chain, "/fullchain.pem");
     ngx_str_set(&priv, "/privkey.pem");
-    if (key_type == NGX_HTTP_AUTOCERT_KEY_RSA2048
-        || key_type == NGX_HTTP_AUTOCERT_KEY_RSA3072
-        || key_type == NGX_HTTP_AUTOCERT_KEY_RSA4096)
+    if (ngx_http_autocert_keytype_is_rsa(key_type))
     {
         ngx_str_set(&chain, "/fullchain.rsa.pem");
         ngx_str_set(&priv, "/privkey.rsa.pem");
@@ -2416,9 +2414,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
      * A wildcard needs its wildcard SAN.
      */
     {
-        int  want_id = (key_type == NGX_HTTP_AUTOCERT_KEY_RSA2048
-                        || key_type == NGX_HTTP_AUTOCERT_KEY_RSA3072
-                        || key_type == NGX_HTTP_AUTOCERT_KEY_RSA4096)
+        int  want_id = ngx_http_autocert_keytype_is_rsa(key_type)
                            ? EVP_PKEY_RSA : EVP_PKEY_EC;
 
 #if (NGX_AUTOCERT_NO_RENAMEAT2)
@@ -4354,6 +4350,8 @@ ngx_autocert_runtime_marker_write(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     u_char                dir[NGX_MAX_PATH];
     size_t                dlen;
     int                   dfd, fd;
+    ssize_t               n;
+    ngx_err_t             err;
     ngx_autocert_stat_t   st;
 
     dlen = ngx_autocert_runtime_dir(acf, host, dir, sizeof(dir));
@@ -4398,9 +4396,10 @@ ngx_autocert_runtime_marker_write(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
      */
     fd = ngx_autocert_openat_mode(dfd, NGX_AUTOCERT_RUNTIME_MARKER,
                 NGX_AUTOCERT_MARKER_OPEN_WRITE, 0644);
+    err = (fd == -1) ? ngx_errno : 0;
     (void) ngx_autocert_close(dfd);
     if (fd == -1) {
-        ngx_log_error(NGX_LOG_ERR, cycle->log, ngx_errno,
+        ngx_log_error(NGX_LOG_ERR, cycle->log, err,
                       "autocert: A6 failed to write runtime marker for \"%V\" "
                       "(restart will not remember this name)", host);
         return;
@@ -4421,15 +4420,18 @@ ngx_autocert_runtime_marker_write(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
     /* now that the fd is known to be a plain, single-linked regular file */
     if (ngx_autocert_ftruncate(fd, 0) == -1) {
+        err = ngx_errno;
         (void) ngx_autocert_close(fd);
         ngx_log_error(
-            NGX_LOG_ERR, cycle->log, ngx_errno,
+            NGX_LOG_ERR, cycle->log, err,
             "autocert: A6 failed to truncate runtime marker for \"%V\"", host );
         return;
     }
 
-    if (ngx_autocert_write(fd, host->data, host->len) != (ssize_t) host->len) {
-        ngx_log_error(NGX_LOG_ERR, cycle->log, ngx_errno,
+    n = ngx_autocert_write(fd, host->data, host->len);
+    if (n != (ssize_t) host->len) {
+        /* a short write sets no error code */
+        ngx_log_error(NGX_LOG_ERR, cycle->log, n == -1 ? ngx_errno : 0,
                       "autocert: A6 short/failed write of runtime marker "
                       "for \"%V\"", host);
     }
@@ -5003,27 +5005,33 @@ ngx_autocert_runtime_seed_step(ngx_event_t *ev)
 static ngx_int_t
 ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
 {
-    char        canon[NGX_MAX_PATH];
+    char       *canon;
     char        name[64];
     wchar_t     wname[64];
     ngx_int_t   verdict;
     DWORD       wait_rc;
     HANDLE      h;
-    int         n;
+    ngx_err_t   err;
+    int         n, rc;
 
     if (ngx_autocert_win32_mutex != NULL) {
         return NGX_OK;                      /* already held by this process */
     }
 
-    if (ngx_autocert_win32_canon_store_path(dfd, canon, sizeof(canon)) != 0) {
+    canon = ngx_autocert_win32_canon_store_path(dfd, log);
+    if (canon == NULL) {
         ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
                       "autocert: could not canonicalize store dir path "
                       "for singleton mutex name");
         return NGX_ERROR;
     }
 
-    if (ngx_autocert_win32_singleton_name(canon, name, sizeof(name)) != 0) {
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+    rc = ngx_autocert_win32_singleton_name(canon, name, sizeof(name));
+    err = ngx_errno;                        /* ngx_free() can change it */
+    ngx_free(canon);
+
+    if (rc != 0) {
+        ngx_log_error(NGX_LOG_ERR, log, err,
                       "autocert: could not build singleton mutex name");
         return NGX_ERROR;
     }
@@ -5055,8 +5063,8 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
     }
 
     if (verdict == NGX_ERROR) {
-        DWORD err = GetLastError(); /* save BEFORE CloseHandle, which can
-                                     * overwrite the thread's last-error */
+        err = GetLastError(); /* save BEFORE CloseHandle, which can
+                               * overwrite the thread's last-error */
 
         CloseHandle(h);
         ngx_log_error(NGX_LOG_ERR, log, 0,
@@ -5183,6 +5191,7 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
     ngx_autocert_conf_t  acf;
     u_char               path[NGX_MAX_PATH];
     int                  bfd;
+    ngx_err_t            err;
 
     if (ngx_autocert_lock_fd != -1) {
         return NGX_OK;                      /* already held */
@@ -5252,9 +5261,10 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
     ngx_autocert_lock_fd = ngx_autocert_openat_mode(bfd, ".driver.lock",
                                   O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
                                   0600);
+    err = (ngx_autocert_lock_fd == -1) ? ngx_errno : 0;
     (void) ngx_autocert_close(bfd);
     if (ngx_autocert_lock_fd == -1) {
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+        ngx_log_error(NGX_LOG_ERR, log, err,
                       "autocert: open lock file in store \"%s\" failed", path);
 #if (NGX_WIN32)
         /* The mutex gate above already succeeded (NGX_OK fell through to

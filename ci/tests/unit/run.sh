@@ -796,6 +796,16 @@ bash "$WORKSPACE/ci/tests/unit/extract_win32_owner.sh"
 	"$WORKSPACE/ci/tests/unit/test_win32_owner_sid.c" $SANITIZE_LIBS
 "$BUILD_DIR/test_win32_owner_sid"
 
+# win32 lock, flush, truncate, open, link, store path and mutex shims: the
+# errors they report and the access they ask for. Same host-slice approach.
+bash "$WORKSPACE/ci/tests/unit/extract_win32_shim.sh"
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror \
+	-Ici/tests/unit \
+	-o "$BUILD_DIR/test_win32_shim" \
+	"$WORKSPACE/ci/tests/unit/test_win32_shim.c" $SANITIZE_LIBS
+"$BUILD_DIR/test_win32_shim"
+
 # Config-time name/contact validation (audit MINOR): server_name/
 # autocert_wildcard values land verbatim, unescaped, in the ACME newOrder
 # JSON and as a filesystem path segment; autocert_contact's email is

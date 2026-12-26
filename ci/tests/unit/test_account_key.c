@@ -58,6 +58,8 @@ static char         trace[256];     /* one letter per operation */
 static int          refuse_native;  /* a file system without the rename */
 static int          native_declined;
 static int          stage_fd = -1;
+static ssize_t      write_rc = 1;   /* 0 or -1: every write returns it */
+static ngx_err_t    write_err;      /* the code logged for a failed write */
 static void       (*before_create)(void);
 static void       (*before_publish)(void);
 static const char  *foreign;        /* this name belongs to another user */
@@ -90,7 +92,10 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
     va_list  args;
     u_char  *p;
 
-    (void) level; (void) log; (void) err;
+    (void) level; (void) log;
+    if (strstr(fmt, "write account key") != NULL) {
+        write_err = err;
+    }
     refusals += strstr(fmt, "not application/problem+json") != NULL;
 
     va_start(args, fmt);
@@ -172,6 +177,11 @@ hook_fchmod(int fd, mode_t mode)
 static ssize_t
 hook_write(int fd, const void *buf, size_t n)
 {
+    if (write_rc <= 0) {
+        /* 0 bytes leaves the code of an earlier call in place */
+        errno = write_rc == 0 ? EACCES : ENOSPC;
+        return write_rc;
+    }
     return hook('W') ? -1 : write(fd, buf, n > 1 ? n / 2 : n);
 }
 
@@ -1263,6 +1273,31 @@ test_owner(void)
 }
 
 
+/* A failed write logs its code; a write of 0 bytes has none to log. */
+static void
+test_write_code(void)
+{
+    static const struct { ssize_t rc; ngx_err_t err; const char *name; }
+    cases[] = { { 0, 0, "write of 0 bytes" }, { -1, ENOSPC, "disk full" } };
+    unsigned  i;
+
+    path = BY_RENAME;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        what = cases[i].name;
+        reset();
+        test_log.log_level = NGX_LOG_WARN;
+        write_rc = cases[i].rc;
+        write_err = (ngx_err_t) -1;
+        CHECK(save() == NGX_ERROR, "save did not fail");
+        write_rc = 1;
+        test_log.log_level = 0;
+        CHECK(write_err == cases[i].err, "logged code %d, want %d",
+              (int) write_err, (int) cases[i].err);
+        CHECK(!exists(STAGE) && !exists(KEY), "a file is left");
+    }
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -1306,6 +1341,7 @@ main(int argc, char **argv)
     test_leftover();
     refuse_native = 0;
     test_owner();
+    test_write_code();
     reset();
     (void) close(dirfd_);
     test_replies();

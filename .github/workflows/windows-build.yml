@@ -1,4 +1,4 @@
-# sync-sha: 79ec279f67561bffadc0ebeb9f3f21e8431dbf131189510ac78c18b5f2c6f790
+# sync-sha: ae8f0e530ae68c5aeab76c400d31c24b270cc18e4874d6b068dd9bc69ae9fed0
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -1010,6 +1010,158 @@ jobs:
 
           exit 0
 
+      # A service (LocalSystem) and an elevated console may use one store. The
+      # second must see the first one's mutex as "held" and take over when it
+      # is gone; with the default DACL of a mutex that LocalSystem created it
+      # got "access denied" instead. Both orders run on one store.
+      - name: Singleton across accounts test (LocalSystem and the runner)
+        shell: pwsh
+        working-directory: nginx-${{ env.NGINX_VERSION }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $root = 'w19b'
+          Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          # The LocalSystem instance writes its log and the store here.
+          icacls $root /grant '*S-1-5-18:(OI)(CI)F' | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "icacls /grant failed on $root" }
+
+          $exe   = (Resolve-Path .\objs\nginx.exe).Path
+          $base  = (Resolve-Path $root).Path -replace '\\', '/'
+          $task  = 'autocert-singleton-test'
+          $armed = 'ACME driver armed on worker 0'
+          $held  = 'ACME driver relock still held'
+
+          function Show-Logs {
+            foreach ($f in Get-ChildItem "$root/*/logs/error.log" -ErrorAction SilentlyContinue) {
+              Write-Host "== $f =="
+              Get-Content $f | Write-Host
+            }
+          }
+
+          function Start-Instance([string] $name, [int] $port, [bool] $asSystem) {
+            New-Item -ItemType Directory -Force `
+              -Path "$root/$name/conf", "$root/$name/logs", "$root/$name/temp" | Out-Null
+            Set-Content -Encoding ascii -Path "$root/$name/conf/nginx.conf" -Value @(
+              'worker_processes 1;',
+              'error_log logs/error.log notice;',
+              'pid logs/nginx.pid;',
+              'events { worker_connections 64; }',
+              'http {',
+              "    autocert_store_path `"$base/store`";",
+              '    autocert_ca https://127.0.0.1:1/directory;',
+              '    server {',
+              "        listen $port;",
+              '        server_name a.example.com;',
+              '        autocert on;',
+              '    }',
+              '}'
+            )
+            $arg = "-p `"$base/$name`" -c conf/nginx.conf"
+            if ($asSystem) {
+              $action = New-ScheduledTaskAction -Execute $exe -Argument $arg `
+                          -WorkingDirectory (Get-Location).Path
+              $who = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' `
+                       -LogonType ServiceAccount -RunLevel Highest
+              Register-ScheduledTask -TaskName "$task-$name" -Action $action `
+                -Principal $who -Force | Out-Null
+              Start-ScheduledTask -TaskName "$task-$name"
+            } else {
+              Start-Process -FilePath $exe -ArgumentList $arg -NoNewWindow
+            }
+          }
+
+          function Wait-Line([string] $name, [string] $text) {
+            foreach ($i in 1..240) {
+              $log = "$root/$name/logs/error.log"
+              if ((Test-Path $log) -and
+                  (Select-String -Path $log -Quiet -SimpleMatch -Pattern $text)) {
+                return
+              }
+              Start-Sleep -Milliseconds 250
+            }
+            throw "instance ${name}: no '$text' line within 60 seconds"
+          }
+
+          function Get-MasterId([string] $name) {
+            return [int] "$(Get-Content "$root/$name/logs/nginx.pid")".Trim()
+          }
+
+          # By process ID: the stop event of the LocalSystem instance is not
+          # open to the runner.
+          function Stop-Instance([string] $name) {
+            $id = Get-MasterId $name
+            $ids = @($id) + @(Get-CimInstance Win32_Process `
+              -Filter "Name='nginx.exe' AND ParentProcessId=$id" |
+              ForEach-Object { [int] $_.ProcessId })
+            foreach ($p in $ids) { taskkill /F /PID $p | Write-Host }
+            foreach ($i in 1..40) {
+              if (-not (Get-Process -Id $ids -ErrorAction SilentlyContinue)) { return }
+              Start-Sleep -Milliseconds 250
+            }
+            throw "instance $name is still running"
+          }
+
+          function Assert-Waiting([string] $name) {
+            Wait-Line $name $held
+            if (Select-String -Path "$root/$name/logs/error.log" -Quiet `
+                  -SimpleMatch -Pattern $armed) {
+              throw "instance $name armed while another instance held the store"
+            }
+          }
+
+          try {
+            Start-Instance 'system1' 8110 $true
+            Wait-Line 'system1' $armed
+
+            # The test is void if the task did not run as LocalSystem.
+            $id = Get-MasterId 'system1'
+            $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$id" |
+              Invoke-CimMethod -MethodName GetOwnerSid
+            if ($owner.Sid -ne 'S-1-5-18') {
+              throw "instance system1 runs as '$($owner.Sid)', not LocalSystem"
+            }
+
+            Start-Instance 'runner' 8111 $false
+            Assert-Waiting 'runner'
+            Stop-Instance 'system1'
+            Wait-Line 'runner' $armed
+            Write-Host "OK the runner waited for LocalSystem and took over"
+
+            Start-Instance 'system2' 8112 $true
+            Assert-Waiting 'system2'
+            Stop-Instance 'runner'
+            Wait-Line 'system2' $armed
+            Write-Host "OK LocalSystem waited for the runner and took over"
+
+            foreach ($n in 'system1', 'runner', 'system2') {
+              $text = Get-Content -Raw "$root/$n/logs/error.log"
+              foreach ($no in 'CreateMutexW(', 'flock() lock file',
+                              'ACME driver not started') {
+                if ($text.Contains($no)) { throw "instance ${n}: unexpected '$no' line" }
+              }
+            }
+            Show-Logs
+          }
+          catch {
+            Show-Logs
+            throw
+          }
+          finally {
+            $ErrorActionPreference = 'Continue'
+            # Only the instances of this test: their command lines name $base.
+            Get-CimInstance Win32_Process -Filter "Name='nginx.exe'" |
+              Where-Object { "$($_.CommandLine)".Contains($base) } |
+              ForEach-Object {
+                taskkill /F /PID $_.ProcessId 2>&1 | Out-String | Write-Host
+              }
+            Get-ScheduledTask -TaskName "$task-*" -ErrorAction SilentlyContinue |
+              Unregister-ScheduledTask -Confirm:$false
+          }
+
+          exit 0
+
       # W18b: full ACME issuance (RFC 8738 IP-literal), ported from the POSIX
       # e2e script ci/tests/e2e/ipv4-issue.sh. That script runs Pebble and
       # pebble-challtestsrv as Linux Docker containers on a docker network,
@@ -1801,8 +1953,7 @@ jobs:
               -ErrorAction SilentlyContinue
 
             # Hold both live chains open while the renewal replaces them. The
-            # share mode admits every access the module asks for (the hardlink
-            # seeding opens the other keytype's chain with DELETE) and the
+            # share mode admits every access the module asks for and the
             # openssl reads below, so only the replacement itself is on test.
             # Absolute paths: .NET does not follow the PowerShell location.
             $heldEc  = [IO.File]::Open((Resolve-Path $chain).Path, 'Open', 'Read',
@@ -1849,6 +2000,12 @@ jobs:
                 [regex]::Escape("`"$hostIp`" within renew window")).Count
               if ($aged -lt 2) {
                 throw "pass 2: only $aged of 2 certificates were renewed for their age"
+              }
+
+              # A refused hard link is access denied, which the module answers
+              # with a copy: the renewal would pass all the same.
+              if ($passLog.Contains('hard link refused')) {
+                throw "pass 2: a live file was copied, not hard linked"
               }
 
               # The held handles must still read the replaced certificate and
