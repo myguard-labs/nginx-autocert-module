@@ -7068,7 +7068,6 @@ KEY_CHANGE_REJECTIONS = {
     "roll-malformed": (400, KEY_CHANGE_MALFORMED),
     "roll-rate-limited": (429, RATE_LIMITED),
     "roll-unauthorized": (403, UNAUTHORIZED),
-    "roll-short-type": (400, SHORT_TYPE),
 }
 KEY_CHANGE_REPLAY_REJECTIONS = {
     "roll-replay-bad-public-key": (400, BAD_PUBLIC_KEY),
@@ -7091,18 +7090,26 @@ KEY_CHANGE_UNCERTAIN_PROBLEMS = {
     "roll-problem-empty-type": (400, {"type": ""}),
     # A rejection in all but its media type, application/json.
     "roll-problem-json-media-type": (403, KEY_CHANGE_MALFORMED),
+    # Not an ACME type.
+    "roll-short-type": (400, SHORT_TYPE),
 }
-# Applied keyChanges answered with a badNonce problem the POST layer must
-# not retry: a status other than 400 (RFC 8555 s6.5), or a 400 whose
-# duplicate type members make the problem ambiguous.
+# Applied keyChanges answered with a problem that does not prove a refusal:
+# a badNonce the POST layer must not retry, with a status other than 400 (RFC
+# 8555 s6.5) or with duplicate type members; the generic problem of a proxy
+# (RFC 9457 s4.2.1); an internal error of the CA after the change.
 DUPLICATE_TYPE_BAD_NONCE = (
     b'{"type":"urn:ietf:params:acme:error:badNonce",'
     b'"type":"urn:ietf:params:acme:error:malformed"}'
 )
-KEY_CHANGE_APPLIED_BAD_NONCE = {
+KEY_CHANGE_APPLIED_UNCERTAIN = {
     "roll-bad-nonce-408": (408, BAD_NONCE),
     "roll-bad-nonce-500": (500, BAD_NONCE),
     "roll-bad-nonce-duplicate-type": (400, DUPLICATE_TYPE_BAD_NONCE),
+    "roll-proxy-problem": (403, {"type": "about:blank", "title": "Forbidden"}),
+    "roll-server-internal": (
+        400,
+        {"type": "urn:ietf:params:acme:error:serverInternal"},
+    ),
 }
 KEY_CHANGE_REJECTION_LOGS = {
     "roll-bad-public-key": (
@@ -7125,7 +7132,6 @@ KEY_CHANGE_REJECTION_LOGS = {
         'keyChange rejected, status 403, problem type "'
         'urn:ietf:params:acme:error:unauthorized"'
     ),
-    "roll-short-type": 'keyChange rejected, status 400, problem type "denied"',
 }
 EAB_KID = "kid-mldsa-fixture"
 # RFC 9964 Appendix A: the all-zero-seed ML-DSA-65 key and its thumbprint.
@@ -9339,6 +9345,8 @@ ROLLOVER_PQ = {
     "roll-bad-nonce-408",
     "roll-bad-nonce-500",
     "roll-bad-nonce-duplicate-type",
+    "roll-proxy-problem",
+    "roll-server-internal",
     "roll-no-location",
     "roll-same-conflict",
     "roll-same-conflict-type-single",
@@ -9363,6 +9371,7 @@ ROLLOVER_MARKERS = {
     "roll-marker-unsafe",
     "roll-unmarked-old-alg",
     "roll-marker-both-alg",
+    "roll-marker-both-mldsa",
     "roll-marker-old-bad-key",
     "roll-marker-both-bad-key",
 }
@@ -9466,7 +9475,7 @@ class RolloverHandler(MldsaHandler):
                 # both-bad-key it refuses the pending key too.
                 self.reply(400, BAD_PUBLIC_KEY)
                 return
-        if ca.scenario == "roll-marker-both-alg":
+        if ca.scenario in {"roll-marker-both-alg", "roll-marker-both-mldsa"}:
             # The CA now accepts neither the old nor the pending algorithm.
             self.reply(400, {**BAD_ALG, "algorithms": ["RS256"]})
             return
@@ -9692,8 +9701,8 @@ class RolloverHandler(MldsaHandler):
             return
 
         ca.account = candidate
-        if ca.scenario in KEY_CHANGE_APPLIED_BAD_NONCE:
-            self.reply(*KEY_CHANGE_APPLIED_BAD_NONCE[ca.scenario])
+        if ca.scenario in KEY_CHANGE_APPLIED_UNCERTAIN:
+            self.reply(*KEY_CHANGE_APPLIED_UNCERTAIN[ca.scenario])
             return
         if ca.scenario in {
             "roll-old-alg-dropped",
@@ -9963,7 +9972,10 @@ class RolloverRun:
         self.path = path
         self.scenario = scenario
         self.log = path / "error.log"
-        self.alg = "ES256" if scenario == "roll-p256" else "ES384"
+        self.alg = {
+            "roll-p256": "ES256",
+            "roll-marker-both-mldsa": "ML-DSA-65",
+        }.get(scenario, "ES384")
         self.cert = self.args = self.env = self.fault = None
         self.planted_pending = self.proc = self.first_proc = None
         self.pending = self.stage = self.trigger = self.other = None
@@ -10071,7 +10083,11 @@ def setup_rollover_env(case):
         env = (os.environ if env is None else env) | {
             "AUTOCERT_TEST_ROLLOVER": test_rollover
         }
-    if scenario in {"roll-marker-both-alg", "roll-pool-missing"}:
+    if scenario in {
+        "roll-marker-both-alg",
+        "roll-marker-both-mldsa",
+        "roll-pool-missing",
+    }:
         env = (os.environ if env is None else env) | {
             "AUTOCERT_TEST_BOOTSTRAP_COMPLETED": "1"
         }
@@ -10308,6 +10324,7 @@ def check_marker(case):
         in {
             "roll-unmarked-old-alg",
             "roll-marker-both-alg",
+            "roll-marker-both-mldsa",
             "roll-marker-both-bad-key",
         }
         else "marked pending key is not ML-DSA-65"
@@ -10326,16 +10343,18 @@ def check_marker(case):
             "roll-marker-both-alg",
             "roll-marker-both-bad-key",
         }
+        # A marked pending key is always ML-DSA-65, so a CA that refuses
+        # an old ML-DSA-65 key refuses the pending one too.
         else [(True, alg)]
-        if scenario == "roll-unmarked-old-alg"
+        if scenario in {"roll-unmarked-old-alg", "roll-marker-both-mldsa"}
         else []
     )
     assert ca.account_posts == expected_posts, ca.account_posts
     rebind = "the old account key names another ACME account URL"
     assert (rebind in log.read_text()) == (scenario == "roll-marker-other")
     assert "neither account key exists" not in log.read_text()
-    if scenario == "roll-marker-both-alg":
-        # The pending key's badSignatureAlgorithm ends the CA for
+    if scenario in {"roll-marker-both-alg", "roll-marker-both-mldsa"}:
+        # The refusal of ML-DSA-65 ends the CA for
         # this worker: the bootstrap pass ends without a retry.
         done = "autocert: test bootstrap pass completed"
         wait_for(lambda: done in log.read_text(), proc, ca, log, done)
@@ -10894,10 +10913,10 @@ def check_rollover_outcome_log(case, notes):
     }:
         assert "keyChange outcome is uncertain, status 409" in notes
         assert "keyChange conflict names another ACME account" not in notes
-    if scenario in KEY_CHANGE_APPLIED_BAD_NONCE:
+    if scenario in KEY_CHANGE_APPLIED_UNCERTAIN:
         # Retrying would replace the uncertain reply to the applied
         # change with the CA's answer to a stale old-key request.
-        status = KEY_CHANGE_APPLIED_BAD_NONCE[scenario][0]
+        status = KEY_CHANGE_APPLIED_UNCERTAIN[scenario][0]
         assert f"keyChange outcome is uncertain, status {status}" in notes
         assert "retrying POST" not in notes
         assert "keyChange rejected" not in notes
@@ -10955,7 +10974,7 @@ def check_rollover_posts(case):
         "roll-duplicate-location",
         "roll-old-alg-dropped",
         "roll-pending-equivalent",
-        *KEY_CHANGE_APPLIED_BAD_NONCE,
+        *KEY_CHANGE_APPLIED_UNCERTAIN,
     }:
         probes = [(True, alg), (True, "ML-DSA-65")]
     if scenario in {

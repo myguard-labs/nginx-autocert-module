@@ -2983,6 +2983,24 @@ ngx_autocert_account_is_problem(ngx_autocert_acme_request_t *req)
 }
 
 
+/* Whether this problem type can show that the CA refused a keyChange: an
+ * ACME type (RFC 8555 s6.7) other than badNonce, which is transient, and
+ * serverInternal, which may follow an applied change. Any other type can
+ * come from something in front of the CA. */
+static ngx_uint_t
+ngx_autocert_account_is_refusal(ngx_str_t *type)
+{
+    static const u_char  prefix[] = "urn:ietf:params:acme:error:";
+    const size_t         len = sizeof(prefix) - 1;
+
+    return type->len > len
+           && ngx_memcmp(type->data, prefix, len) == 0
+           && !ngx_autocert_account_bad_nonce_type(type)
+           && !ngx_autocert_account_str_eq(type,
+                   "urn:ietf:params:acme:error:serverInternal");
+}
+
+
 static void
 ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
@@ -3000,20 +3018,20 @@ ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
         if (req->status == 409 && req->body_out.len != 0) {
             /* RFC 8555 s6.5 sends badNonce with status 400, which the POST
              * layer retries. A 409 reporting badNonce is a nonce error,
-             * not an answer to the change, and a problem whose "type" is
-             * empty, duplicated or not a string is ambiguous, as in the
-             * 4xx branch. Either way its Location neither promotes nor
-             * rejects, and the probes decide. A 409 without a "type"
-             * member, or without a JSON object body, is left to its
-             * Location. A body that could not be parsed for lack of memory
-             * may hold any type, so it is uncertain too. */
+             * not an answer to the change, any other type that shows no
+             * refusal proves nothing, and one that is duplicated or not a
+             * string is ambiguous, as in the 4xx branch. In each case the
+             * Location neither promotes nor rejects, and the probes
+             * decide. A 409 without a "type" member, or without a JSON
+             * object body, is left to its Location. A body that could not
+             * be parsed for lack of memory may hold any type, so it is
+             * uncertain too. */
             uncertain = ngx_autocert_json_parse_status(req->pool,
                             req->body_out.data, req->body_out.len, &root)
                         == NGX_ERROR;
             type = ngx_autocert_account_recovery_type(root);
             if (type != NULL) {
-                uncertain = type->len == 0
-                            || ngx_autocert_account_bad_nonce_type(type);
+                uncertain = !ngx_autocert_account_is_refusal(type);
 
             } else if (ngx_autocert_json_object_get(root, "type") != NULL) {
                 uncertain = 1;
@@ -3061,8 +3079,10 @@ ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
          * apply the change. 408 may follow processing, and 409 is handled
          * above. A badNonce stays uncertain, both the exhausted retry of
          * a 400 and another status the POST layer did not retry: it is
-         * transient, and the replay settles it. JSON of another media type
-         * may come from something in front of the CA, so it proves nothing. */
+         * transient, and the replay settles it. JSON of another media type,
+         * or a type that is not from ACME, may come from something in front
+         * of the CA, and serverInternal may follow the change, so they
+         * prove nothing. */
         root = ngx_autocert_json_parse(req->pool, req->body_out.data,
                                        req->body_out.len);
         type = ngx_autocert_account_recovery_type(root);
@@ -3088,9 +3108,7 @@ ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
                           "the ML-DSA-65 account key");
             reject = 1;
 
-        } else if (type != NULL && type->len != 0
-                   && !ngx_autocert_account_bad_nonce_type(type))
-        {
+        } else if (type != NULL && ngx_autocert_account_is_refusal(type)) {
             safe = ngx_autocert_account_kid_log_safe(type, buf, sizeof(buf));
             ngx_log_error(NGX_LOG_WARN, acct->log, 0,
                           "autocert: keyChange rejected, status %ui, "
