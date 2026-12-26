@@ -152,8 +152,8 @@ decided yet. This is a hint about the next poll, not a failure.
   (`NGX_AUTOCERT_PROCESSING_WAIT_MAX`), because a CA can name far more than the
   certificate needs.
 - A wait of up to 10 seconds sets the time of the next poll.
-- A longer wait of an order in `processing`, whose certificate request the CA
-  has accepted, makes it a [kept order](#kept-orders-a-long-wait-at-the-ca).
+- A longer wait of a classical order in `processing`, whose certificate request
+  the CA has accepted, makes it a [kept order](#kept-orders-a-long-wait-at-the-ca).
 - A classical authorization is polled again after at most 10 seconds, because
   its challenge must stay published.
 - A PQC order sits out the whole wait outside the order slot.
@@ -163,15 +163,17 @@ decided yet. This is a hint about the next poll, not a failure.
   after about three minutes, as with one-second polls.
 - No other ML-DSA-65 order starts while a PQC order waits, so its waits count
   too: 20 seconds, begun or full, spend one of the 180 polls. Hinted waits thus
-  end a poll phase after about one hour. A hold from `429` or `503` spends one
-  poll, whatever its length.
+  end a poll phase after at most about one hour. A hold from `429` or `503`
+  spends one poll, whatever its length.
+- A wait that would leave no poll is skipped: the order ends a second later.
 - A missing or malformed value leaves the poll at one second.
 
 **Within one order.** Each HTTP request has a total deadline of 150 seconds. An
 order asks for the state of an authorization, and later of the finalized order,
 up to 180 times. The polls are one second apart, or further when the CA names a
-wait. An order that stays in `processing` with long waits is bounded by the rules
-for [kept orders](#kept-orders-a-long-wait-at-the-ca).
+wait. A classical order that stays in `processing` with long waits is bounded by
+the rules for [kept orders](#kept-orders-a-long-wait-at-the-ca), a PQC order by
+its polls.
 
 Which state survives:
 

@@ -436,7 +436,8 @@ ngx_autocert_order_authz_delay(ngx_autocert_order_t *order, ngx_int_t wait)
         wait = NGX_AUTOCERT_CLASSIC_HOLD_MAX;
     }
 
-    ngx_autocert_order_charge_wait(order->pqc, &order->poll_tries, wait);
+    wait = ngx_autocert_order_charge_wait(order->pqc, &order->poll_tries,
+                                          NGX_AUTOCERT_ORDER_POLL_MAX, wait);
 
     return ngx_autocert_order_poll_delay(order,
                ngx_max(NGX_AUTOCERT_ORDER_POLL_DELAY,
@@ -3244,7 +3245,9 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     order->order_timer.data = order;
     order->order_timer.log = order->log;
     order->order_timer.cancelable = 1;   /* don't pin exiting worker 0 */
-    ngx_autocert_order_charge_wait(order->pqc, &order->order_poll_tries, wait);
+    wait = ngx_autocert_order_charge_wait(order->pqc, &order->order_poll_tries,
+                                          NGX_AUTOCERT_ORDER_FIN_POLL_MAX,
+                                          wait);
     delay = ngx_autocert_order_poll_delay(order,
                 ngx_max(NGX_AUTOCERT_ORDER_FIN_DELAY,
                         (ngx_msec_t) wait * 1000));
@@ -3513,7 +3516,9 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
 
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: order still pending for \"%V\"", &order->domain);
-    ngx_autocert_order_charge_wait(order->pqc, &order->order_poll_tries, wait);
+    wait = ngx_autocert_order_charge_wait(order->pqc, &order->order_poll_tries,
+                                          NGX_AUTOCERT_ORDER_FIN_POLL_MAX,
+                                          wait);
     ngx_add_timer(&order->order_timer,
                   ngx_autocert_order_poll_delay(order,
                       ngx_max(NGX_AUTOCERT_ORDER_FIN_DELAY,

@@ -62,19 +62,25 @@ typedef struct ngx_autocert_pqc_validation_s  ngx_autocert_pqc_validation_t;
 /* A wait spends polls of *tries. A classical order spends one for each second,
  * so waits do not make it hold the slot longer than one-second polls would. A
  * PQ order waits outside the slot but holds back other PQ orders: it spends one
- * for each 20 seconds begun, so hinted waits end after about an hour. */
-static ngx_inline void
+ * for each 20 seconds begun, so hinted waits end after about an hour. Returns
+ * the wait, or 0 when no poll of `max` is left after it: the timer then ends
+ * the order without that wait. */
+static ngx_inline ngx_int_t
 ngx_autocert_order_charge_wait(ngx_uint_t pqc, ngx_uint_t *tries,
-    ngx_int_t wait)
+    ngx_uint_t max, ngx_int_t wait)
 {
+    ngx_int_t  polls = wait;
+
     if (pqc) {
-        wait = (wait + NGX_AUTOCERT_PQC_WAIT_PER_POLL - 1)
-               / NGX_AUTOCERT_PQC_WAIT_PER_POLL;
+        polls = (wait + NGX_AUTOCERT_PQC_WAIT_PER_POLL - 1)
+                / NGX_AUTOCERT_PQC_WAIT_PER_POLL;
     }
 
-    if (wait > 1) {
-        *tries += wait - 1;     /* the poll itself counts one */
+    if (polls > 1) {
+        *tries += polls - 1;    /* the poll itself counts one */
     }
+
+    return *tries < max ? wait : 0;
 }
 
 /* PQC-08b: at most this many `Link: <...>;rel="alternate"` certificate

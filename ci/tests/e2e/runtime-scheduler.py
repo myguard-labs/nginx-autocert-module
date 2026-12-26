@@ -23,6 +23,7 @@ SECOND = "second.example.invalid"
 RETRY = "retry.example.invalid"
 PARKED = "parked.example.invalid"
 HOLD = 12  # Retry-After after finalize; over the 10s an order waits in its slot
+LONG_HOLD = 30  # outlasts the HOLD + BOUND another name gets to start
 SWEEP_DONE = "scheduler sweep completed; next in "
 SWEEP = SWEEP_DONE + "43200000 ms"
 BOUND = 8  # 5s timer, plus scheduling and loopback request headroom.
@@ -503,7 +504,7 @@ def stored_certificate(sock, log, continued):
     )
 
 
-def finish_scripted(sock, log, orders, arrivals, expected, timeout=BOUND):
+def finish_scripted(log, orders, arrivals, expected, timeout=BOUND):
     """Wait for the certificate; return the arrival times per path."""
     try:
         wait_for(
@@ -527,7 +528,7 @@ def short_waits(sock, log, _release, orders, _retry_at, arrivals, _primary_ready
     wait_for(lambda: SWEEP in log(), "initial sweep did not arm the 12h renewal timer")
     assert enqueue(sock, PARKED) == b"204"
     expected = {"/challenge": 1, "/authz": 3, "/finalize": 1, "/order/parked": 3}
-    times = finish_scripted(sock, log, orders, arrivals, expected, 15 + BOUND)
+    times = finish_scripted(log, orders, arrivals, expected, 15 + BOUND)
     authz, polls = times["/authz"], times["/order/parked"]
     # A date in whole seconds loses up to one of the 3; without a wait it is 1s.
     for label, start, end in (
@@ -556,9 +557,9 @@ def long_waits(sock, log, _release, orders, _retry_at, arrivals, _primary_ready)
     )
     other = next(t for path, t in arrivals if path == SECOND)
     expected = {"/finalize": 1, "/order/parked": 2}
-    times = finish_scripted(sock, log, orders, arrivals, expected, 2 * (HOLD + BOUND))
+    times = finish_scripted(log, orders, arrivals, expected, 2 * (LONG_HOLD + BOUND))
     first, second = times["/order/parked"]
-    assert first - held >= HOLD - 1, "polled before the wait in seconds elapsed"
+    assert first - held >= LONG_HOLD - 1, "polled before the wait in seconds elapsed"
     assert other < first, "the other name ran only after the wait"
     # The date and the deadline are both in whole seconds.
     assert second - first >= HOLD - 2, "polled before the date"
@@ -570,7 +571,7 @@ def authz_wait(sock, log, _release, orders, _retry_at, arrivals, _primary_ready)
     wait_for(lambda: SWEEP in log(), "initial sweep did not arm the 12h renewal timer")
     assert enqueue(sock, PARKED) == b"204"
     expected = {"/challenge": 1, "/authz": 3, "/finalize": 1, "/order/parked": 1}
-    times = finish_scripted(sock, log, orders, arrivals, expected, 10 + 2 * BOUND)
+    times = finish_scripted(log, orders, arrivals, expected, 10 + 2 * BOUND)
     gap = times["/authz"][2] - times["/authz"][1]
     assert 9 <= gap < 10 + BOUND, f"authorization polled after {gap:.2f}s, not 10s"
     stored_certificate(sock, log, continued=0)
@@ -581,7 +582,7 @@ def no_wait(sock, log, _release, orders, _retry_at, arrivals, _primary_ready):
     wait_for(lambda: SWEEP in log(), "initial sweep did not arm the 12h renewal timer")
     assert enqueue(sock, PARKED) == b"204"
     expected = {"/finalize": 1, "/order/parked": 2}
-    times = finish_scripted(sock, log, orders, arrivals, expected)
+    times = finish_scripted(log, orders, arrivals, expected)
     first, second = times["/order/parked"]
     for label, gap in (
         ("missing", first - times["/finalize"][0]),
@@ -609,7 +610,7 @@ SCRIPTS = {
         ],
     },
     long_waits: {
-        "/finalize": [(200, "processing", str(HOLD))],
+        "/finalize": [(200, "processing", str(LONG_HOLD))],
         "/order/parked": [(200, "processing", date_in(HOLD)), (200, "valid", None)],
     },
     authz_wait: {

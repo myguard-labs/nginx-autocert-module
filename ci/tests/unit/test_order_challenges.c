@@ -962,23 +962,28 @@ check_budgets(void)
     failed = check_budget("authorization, no wait", RESPOND, 0, 200,
                           STATUS("pending"), NULL, 180, 181);
     failed |= check_budget("authorization, 10 s", RESPOND, 0, 200,
-                           STATUS("pending"), "10", 18, 190);
+                           STATUS("pending"), "10", 18, 181);
     failed |= check_budget("authorization, 3600 s", RESPOND, 0, 200,
-                           STATUS("pending"), "3600", 18, 190);
+                           STATUS("pending"), "3600", 18, 181);
     failed |= check_budget("accepted order, no wait", FINALIZE, 0, 200,
                            STATUS("processing"), NULL, 180, 180);
     failed |= check_budget("accepted order, 10 s", FINALIZE, 0, 200,
                            STATUS("processing"), "10", 18, 180);
     failed |= check_budget("order not yet accepted, 7200 s", FINALIZE, 0, 403,
-                           STATUS("processing"), "7200", 18, 181);
+                           STATUS("processing"), "7200", 18, 172);
     failed |= check_budget("PQ authorization, 300 s", RESPOND, 1, 200,
-                           STATUS("pending"), "300", 12, 13 * 300);
+                           STATUS("pending"), "300", 12, 12 * 300 + 1);
     failed |= check_budget("PQ authorization, 10 s", RESPOND, 1, 200,
-                           STATUS("pending"), "10", 180, 181 * 10);
+                           STATUS("pending"), "10", 180, 180 * 10 + 1);
     failed |= check_budget("PQ authorization, 30 s", RESPOND, 1, 200,
-                           STATUS("pending"), "30", 90, 91 * 30);
+                           STATUS("pending"), "30", 90, 90 * 30 + 1);
     failed |= check_budget("PQ accepted order, 300 s", FINALIZE, 1, 200,
                            STATUS("processing"), "300", 12, 12 * 300);
+    /* The last wait would leave no poll, so it is not sat out. */
+    failed |= check_budget("PQ accepted order, 130 s", FINALIZE, 1, 200,
+                           STATUS("processing"), "130", 25, 25 * 130 + 1);
+    failed |= check_budget("accepted order, 7 s", FINALIZE, 0, 200,
+                           STATUS("processing"), "7", 25, 25 * 7 + 1);
     return failed;
 }
 
