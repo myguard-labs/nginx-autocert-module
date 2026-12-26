@@ -396,13 +396,16 @@ else
             FAIL+=("${TASK_LABEL[$i]} (no result)")
             continue
         fi
-        IFS=$'\t' read -r verdict secs label < "$RESULT_DIR/$i"
+        extra=
+        IFS=$'\t' read -r verdict secs label extra < "$RESULT_DIR/$i"
         # A recognised verdict is not enough: a worker killed mid-write can
         # leave a file holding just "pass" with no duration and no label,
         # which would otherwise be folded in as a passing test under a blank
-        # name. Require the WHOLE record -- verdict, numeric duration, label
-        # -- before the verdict is trusted at all.
-        if [ -z "$secs" ] || [ -z "$label" ] || case "$secs" in
+        # name. Require the WHOLE record -- verdict, numeric duration, label,
+        # one line and no further field -- before the verdict is trusted.
+        if [ -n "$extra" ] || [ "$(wc -l < "$RESULT_DIR/$i")" -ne 1 ] ||
+           [ "$(grep -c '' "$RESULT_DIR/$i")" -ne 1 ] ||
+           [ -z "$secs" ] || [ -z "$label" ] || case "$secs" in
                                                     ''|*[!0-9]*) true ;;
                                                     *) false ;;
                                                 esac

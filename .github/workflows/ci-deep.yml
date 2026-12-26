@@ -1,4 +1,4 @@
-# sync-sha: d6654c8a914d17e5d2620944f2452d0934f8edaf1b6a43f9cc754dab25c8e058
+# sync-sha: 21d8149ec3e9d7f54a7c8fe54edb6c2ada495cdb10128b5bc0fdff699f8f96ef
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron, release, and on-demand only,
@@ -256,11 +256,10 @@ jobs:
           # site together; ci/linter/README.md lists them.
           if command -v pipx >/dev/null; then
             pipx install --quiet 'semgrep==1.169.0'
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           else
             pip3 install --quiet --user --break-system-packages 'semgrep==1.169.0'
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Configure nginx src tree (clang-tidy headers)
         run: |
           set -euo pipefail

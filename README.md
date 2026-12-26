@@ -1326,7 +1326,8 @@ make modules
 # -> objs/ngx_http_autocert_module.so
 ```
 
-Load it with `load_module modules/ngx_http_autocert_module.so;`.
+Copy `objs/ngx_http_autocert_module.so` into nginx's modules directory, then
+load it with `load_module modules/ngx_http_autocert_module.so;`.
 
 The experimental directives need `AUTOCERT_EXPERIMENTAL=1` in the environment of
 `./configure`.
@@ -1355,6 +1356,8 @@ renewed certificate in another way than on Linux (see
   — the walkthrough on deb.myguard.nl.
 - **[NGINX modules repository for Debian & Ubuntu](https://deb.myguard.nl/nginx-modules/)**
   — prebuilt packages.
+- **[Technical README](docs/README.md)** — how the module and its CI work,
+  and why.
 - **Source:** <https://github.com/myguard-labs/nginx-autocert-module>
 
 ---

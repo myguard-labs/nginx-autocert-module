@@ -2,7 +2,7 @@
 
 Per-job checking roots the body dump at the job node (`_body(node)`), which
 never contains a declaration made in the WORKFLOW's own top-level `env:`
-block -- same false-positive shape `action-level-env-declared` already covers
+block -- same false-positive shape `action-cross-step-declare-bind` already covers
 for a composite action, one level up: `jobs()` hands out job nodes, and a
 workflow-level `env:` sits on `doc`, above every one of them.
 

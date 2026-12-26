@@ -104,7 +104,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 BASE = "https://${CA_HOST}:${CA_PORT}"
 nonces = ("nonce-%d" % i for i in itertools.count())
-state = {"authz_hits": 0}
+state = {"orders": 0, "authz_hits": 0}
+
+def trap_hit(what):
+    with open("${PREFIX}/trap-hit", "a") as f:
+        f.write(what + "\\n")
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -141,6 +145,7 @@ class H(BaseHTTPRequestHandler):
         elif self.path == "/acct":
             self._send(201, b'{"status":"valid"}', extra={"Location": BASE + "/acct/1"})
         elif self.path == "/order":
+            state["orders"] += 1
             body = json.dumps({
                 "status": "pending",
                 "finalize": BASE + "/finalize",
@@ -156,6 +161,10 @@ class H(BaseHTTPRequestHandler):
             # order and it limped into a validation attempt instead.
             state["authz_hits"] += 1
             if state["authz_hits"] > 1:
+                # A later order is the driver's own retry, not this one
+                # going on; it gets the same 500 but is not a trap hit.
+                if state["orders"] == 1:
+                    trap_hit("authz")
                 self._send(500, b'{"type":"urn:ietf:params:acme:error:serverInternal",'
                                 b'"detail":"authz re-fetched: add-hook timeout did not abort the order"}',
                            ctype="application/problem+json")
@@ -171,6 +180,7 @@ class H(BaseHTTPRequestHandler):
             }).encode()
             self._send(200, body)
         elif self.path == "/chal":
+            trap_hit("chal")
             self._send(500, b'{"type":"urn:ietf:params:acme:error:serverInternal",'
                             b'"detail":"chal responded: add-hook timeout did not abort the order"}',
                        ctype="application/problem+json")
@@ -220,7 +230,12 @@ echo "add \$\$ start" >> "$PREFIX/hook-calls.log"
 yes x 2>/dev/null | head -c1 >/dev/null
 echo "sigpipe_exit=\${PIPESTATUS[0]}" > "$PREFIX/add-sigcheck.txt"
 ( echo "sigsys_attempted=1" >> "$PREFIX/add-sigcheck.txt"; kill -SYS \$BASHPID; echo "sigsys_survived=1" >> "$PREFIX/add-sigcheck.txt" )
-sleep 10
+# The child's pid is recorded so the test can tell that the whole group died,
+# not only this shell. It sleeps far longer than the test waits for it, so a
+# slow host cannot let a surviving child exit on its own and look killed.
+sleep 60 &
+echo \$! > "$PREFIX/add-child.pid"
+wait \$!
 echo "add \$\$ finished-without-being-killed" >> "$PREFIX/hook-calls.log"
 EOF
 cat >"$PREFIX/hooks/remove.sh" <<EOF
@@ -285,6 +300,16 @@ done
 	exit 1
 }
 echo "✓ dns-01 add-hook started (pid $ADD_PID)"
+CHILD_PID=""
+for i in $(seq 1 20); do
+	CHILD_PID="$(cat "$PREFIX/add-child.pid" 2>/dev/null || true)"
+	[ -n "$CHILD_PID" ] && break
+	sleep 0.25
+done
+[ -n "$CHILD_PID" ] || {
+	echo "::error::could not observe the add-hook's sleep child pid"
+	exit 1
+}
 
 echo "== verifying SIGPIPE/SIGSYS are NOT ignored in the hook child =="
 for i in $(seq 1 20); do
@@ -341,13 +366,24 @@ echo "✓ add-hook timeout fired (deadline timer killed the child group)"
 # Prove the process is actually gone (SIGKILL landed), not merely reported.
 for i in $(seq 1 20); do
 	if ! kill -0 "$ADD_PID" 2>/dev/null; then break; fi
-	sleep 0.25
 	[ "$i" = 20 ] && {
 		echo "::error::add-hook pid $ADD_PID still alive after the reported timeout (leaked child)"
 		exit 1
 	}
+	sleep 0.25
 done
-echo "✓ add-hook child process is gone (no leaked process)"
+for i in $(seq 1 20); do
+	if ! kill -0 "$CHILD_PID" 2>/dev/null; then break; fi
+	# A zombie has already died; its adopting parent has not reaped it yet.
+	if grep -q ') Z ' "/proc/$CHILD_PID/stat" 2>/dev/null; then break; fi
+	[ "$i" = 20 ] && {
+		echo "::error::add-hook's sleep child $CHILD_PID still alive after the reported timeout (only the hook shell was killed)"
+		kill "$CHILD_PID" 2>/dev/null || true
+		exit 1
+	}
+	sleep 0.25
+done
+echo "✓ add-hook process and its child are gone (no leaked process)"
 
 echo "== waiting for the order to abort from the timed-out add-hook =="
 for i in $(seq 1 40); do
@@ -402,10 +438,25 @@ echo "✓ exactly one hook-timeout was reported (the add-hook's, not leaked onto
 
 # Exactly-once finalization: the order must reach a single terminal outcome,
 # never both an error finish and a later success (or a double remove-hook).
-FINISH_COUNT=$(grep -cE 'autocert: (ACME order failed|order did not become valid|certificate provisioned for)' "$LOG" || true)
-[ "$FINISH_COUNT" -le 1 ] ||
+# Wait for it first: an order that stalls must not pass with zero outcomes.
+for i in $(seq 1 40); do
+	if grep -q 'autocert: ACME order failed for "'"${NAME}"'"' "$LOG"; then break; fi
+	sleep 0.25
+	[ "$i" = 40 ] && {
+		echo "::error::the order never reached its terminal failure"
+		grep autocert "$LOG" | tail -30
+		exit 1
+	}
+done
+# Settle: a second outcome would be logged after the first one. Count only up
+# to the next order: the driver's retry (5s later here) has its own outcome.
+sleep 3
+FINISH_COUNT=$(awk '/autocert: starting ACME order/ && ++orders == 2 { exit }
+	/autocert: (ACME order failed|order did not become valid|certificate provisioned for)/ { n++ }
+	END { print n + 0 }' "$LOG")
+[ "$FINISH_COUNT" -eq 1 ] ||
 	{
-		echo "::error::order reached more than one terminal outcome ($FINISH_COUNT) -- not exactly-once"
+		echo "::error::expected exactly one terminal outcome, got $FINISH_COUNT"
 		grep autocert "$LOG"
 		exit 1
 	}
@@ -424,11 +475,12 @@ echo "✓ exactly-once finalization: one add-hook invocation, one remove-hook in
 # The re-fetch/respond traps must never have been hit -- proves the order
 # aborted from the add-hook timeout rather than limping into a validation
 # attempt (a second authz poll or a /chal POST).
-grep -Eq 'add-hook timeout did not abort the order' "$LOG" 2>/dev/null &&
-	{
-		echo "::error::validation trap was hit -- order was not aborted by the hook timeout"
-		exit 1
-	}
+# The mock records the hit in a file: the module logs a problem document's
+# detail only for a failed finalize, so error.log cannot show it.
+[ ! -e "$PREFIX/trap-hit" ] || {
+	echo "::error::validation trap was hit ($(tr '\n' ' ' <"$PREFIX/trap-hit")) -- order was not aborted by the hook timeout"
+	exit 1
+}
 echo "✓ order aborted after learning the challenge, before any validation attempt (traps not hit)"
 
 echo "✓✓ dns-01 hook-timeout-reset verified behaviorally end-to-end"

@@ -1,5 +1,5 @@
 name: build
-description: fixture -- action-level env declares the band a step binds
+description: fixture -- action-level env, which GitHub ignores
 env:
   TEST_BASE_PORT: '19810'
 runs:

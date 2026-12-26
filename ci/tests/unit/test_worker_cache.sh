@@ -36,5 +36,5 @@ done
 	"$ROOT/ci/tests/unit/test_worker_cache.c" \
 	"$ROOT/src/ngx_autocert_requests.c" "$ROOT/src/ngx_autocert_alpn.c" \
 	"${OBJS[@]}" \
-	-Wl,--gc-sections -lssl -lcrypto ${SANITIZE_LIBS:-} -o "$OUT/test_worker_cache"
+	-Wl,--gc-sections -lssl -lcrypto -o "$OUT/test_worker_cache"
 "$OUT/test_worker_cache"

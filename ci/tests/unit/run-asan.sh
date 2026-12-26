@@ -1,10 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
-# Unit test runner for nginx-autocert-module with ASan+UBSan.
-# Builds all unit tests with -fsanitize=address,undefined to catch buffer
-# overflows, use-after-free, and undefined behavior that static compilation
-# with -Wall -Wextra might miss.
+# ASan+UBSan run of test_account_jsonsafe only, to catch buffer overflows,
+# use-after-free and undefined behavior that -Wall -Wextra might miss.
+# For the whole unit suite under the sanitizers: SANITIZE=1 run.sh.
 #
 # Required environment: NGX_BUILD_DIR must point to a built nginx tree
 # (with objs/src/core/*.o and other object files intact).

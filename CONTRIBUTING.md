@@ -12,10 +12,11 @@ requirement is unclear.
 
 - [ ] Pre-commit hook enabled (`git config core.hooksPath .githooks`) — see below.
 - [ ] One feature or fix per PR. Keep unrelated changes separate.
-  refactors.
 - [ ] Code follows nginx style and matches the code around it.
 - [ ] Every new feature or bugfix ships a test in the same PR.
 - [ ] README updated in the same PR if behaviour changed.
+- [ ] [docs/README.md](docs/README.md) and the files beside it updated in the
+      same PR if design, behaviour, limits or CI changed.
 - [ ] Required CI checks pass. Investigate advisory failures.
 - [ ] Commit messages: imperative subject, body explains *why*.
       No AI co-author trailers.
@@ -74,19 +75,19 @@ The CI members catch classes of bugs that C code in a web server cannot afford:
   (`cert-*`, `clang-analyzer-security.*`) and semgrep over the module
   sources. Static analysis: it reads the code without running it and
   flags dangerous patterns.
-- **Fuzzing** (`fuzzing.yml`) — a ~120-second libFuzzer regression run over
-  the module's input parsers. Fuzzing feeds a parser millions of mutated
+- **Fuzzing** (`fuzzing.yml`) — a libFuzzer regression run, 30 seconds for
+  each of the module's three input parsers. Fuzzing feeds a parser millions of mutated
   inputs and watches for crashes. Short on PRs so feedback stays fast.
-- **Valgrind** (`valgrind.yml`) — a short Memcheck soak. Valgrind executes
-  the code in an emulated CPU and reports every invalid read/write and
-  every leaked byte.
+- **CodeQL** (`codeql.yml`) — data flow queries (`security-extended`) over
+  the module sources.
 - **Lint** (`lint.yml`) — the `ci/linter/` checkers described above, the same
   ones your pre-commit hook ran. If you enabled the hook, this one should
   never surprise you.
 
-The expensive versions of these — hours-long fuzzing per target, full
-Memcheck **and** Helgrind (thread-race detection) soaks — run monthly and
-on manual dispatch in `ci-deep.yml`, not on your PR. Some modules also run
+The expensive checks — hours-long fuzzing per target, Memcheck **and**
+Helgrind (thread-race detection) soaks — run monthly, on release and on
+manual dispatch in `ci-deep.yml`, not on your PR. A short Memcheck soak,
+`valgrind.yml`, runs on manual dispatch only. Some modules also run
 an extra runtime test suite; check the repo's `.github/workflows/` and the
 badges at the top of the README for the exact set.
 
@@ -145,6 +146,10 @@ a test will not be merged, and yes, we check.
   PRs grow moss while we find an afternoon to do them justice.
 - **Update the README in the same PR** when behaviour, directives, or
   defaults change. The README must never lag the default branch.
+- **Update [docs/README.md](docs/README.md) and the files beside it in the same
+  PR** when design, behaviour, limits or CI change. A lint check makes sure that
+  every workflow and source file is named; whether the explanation is still
+  right is checked in review.
 - Changes to the default branch go through a PR. Pass the required checks
   and investigate advisory failures before merging.
 

@@ -156,10 +156,10 @@ if [ -z "${NGINX_VERSION:-}" ] || [ -z "${NGINX_VERSION_SHA256:-}" ]; then
     exit 1
   fi
   # Only adopt what the caller did not already pin, so an explicit
-  # NGINX_VERSION (ci-deep's stable matrix cell) still wins.
+  # NGINX_VERSION (build-nginx-stable in build-test.yml) still wins.
   _pin_ver=$(sed -n 's/^NGINX_VERSION=//p' "$versions_env" | head -1)
   _pin_sha=$(sed -n 's/^NGINX_VERSION_SHA256=//p' "$versions_env" | head -1)
-  # A caller that pinned only the version (ci-deep's "stable" matrix cell sets
+  # A caller that pinned only the version (for example
   # NGINX_VERSION=$NGINX_STABLE) must NOT inherit the mainline digest -- that
   # would check the wrong tarball against the wrong hash. Take the file's
   # digest only when its version is the one being built; otherwise look the

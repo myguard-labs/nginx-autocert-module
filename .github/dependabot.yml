@@ -34,7 +34,8 @@ updates:
         patterns:
           - "actions/upload-artifact"
 
-# Not covered here: ruff, semgrep, actionlint (pinned in
-# ci/linter/install-linters.sh) and gitleaks (pinned in
+# Not covered here: ruff, semgrep and actionlint (pinned in
+# ci/linter/install-linters.sh; ci/linter/README.md lists the other places the
+# semgrep and actionlint versions are repeated) and gitleaks (pinned in
 # .github/workflows/security-scanners.yml). Dependabot has no ecosystem for
 # pipx specs or SHA-verified binary downloads in shell scripts.
