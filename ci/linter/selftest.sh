@@ -296,12 +296,13 @@ policy_msg_ docs-readme-dead-badge docs 'README\.md references \.github/workflow
 # links of docs/*.md resolve. Each case is one change to a copy of the clean
 # fixture.
 techroot="$(mktemp -d)" || exit 2
+tech_abort() { rm -rf "$techroot"; exit 2; }
 tech_() {  # tech_ <expected-exit> <grep-ere> <what> <command run in the copy>
     local want="$1" want_re="$2" what="$3" out got=0
     rm -rf "$techroot/tree"
-    cp -r ci/linter/fixtures/policy/clean "$techroot/tree" || exit 2
+    cp -r ci/linter/fixtures/policy/clean "$techroot/tree" || tech_abort
     mkdir "$techroot/tree/src"
-    (cd "$techroot/tree" && eval "$4") || exit 2
+    (cd "$techroot/tree" && eval "$4") || tech_abort
     out="$(WORKFLOW_POLICY_ROOT="$techroot/tree" \
         python3 ci/linter/workflow_policy.py docs 2>&1)" || got=$?
     if [ "$got" = "$want" ] && printf '%s\n' "$out" | grep -qE "$want_re"; then
@@ -338,6 +339,27 @@ tech_ 1 'links to ci\.md\(a\(b\)\)' "nested parentheses are not cut to a prefix"
     'printf "[d](ci.md(a(b)))\n" >> docs/README.md'
 tech_ 1 'docs/ci\.md links to no\.md, which does not exist' "dead link in a part" \
     'printf "[d](no.md)\n" >> docs/ci.md'
+# shellcheck disable=SC2016
+tech_ 0 'all documented' "wrapped and double-backtick code spans pass" \
+    'printf "see \`a\nb\` and \`[x](no.md)\`, or \`\`[y](no.md)\`\`\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 0 'all documented' "indented and long fences pass" \
+    'printf "\n  \`\`\`\n  [x](no.md)\n  \`\`\`\n\n\`\`\`\`\n\`\`\`\n[y](no.md)\n\`\`\`\`\n" >> docs/README.md'
+tech_ 0 'all documented' "footnote and commented link pass" \
+    'printf "\n[^1]: nothing here\n<!-- [x](no.md) -->\n" >> docs/README.md'
+tech_ 0 'all documented' "encoded and root-relative links pass" \
+    ': > "docs/p q.txt"; printf "[x](p%%20q.txt) [r](/README.md)\n" >> docs/README.md'
+tech_ 1 'links to /etc/hostname, which does not exist' "link to a host path" \
+    'printf "[x](/etc/hostname)\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 1 'links to gone\.md, which does not exist' "dead reference link with a code label" \
+    'printf "\n[\`x\`]: gone.md\n" >> docs/README.md'
+tech_ 1 'ci\.yml is not mentioned' "longer dotted names do not count" \
+    'sed -i "s/ci\.yml/pre.ci.yml ci.yml.in/g" docs/ci.md'
+tech_ 1 'ci\.yml is not mentioned' "a name in a comment does not count" \
+    'sed -i "s/ci\.yml/<!-- ci.yml -->/g" docs/ci.md'
+tech_ 1 'deep\.c is not mentioned in docs/README\.md' "source file in a subdirectory" \
+    'mkdir src/sub && : > src/sub/deep.c'
 tech_ 1 'docs/README\.md is missing' "file removed" 'rm docs/README.md'
 tech_ 1 'docs/ci\.md is missing' "ci.md removed" 'rm docs/ci.md'
 rm -rf "$techroot"

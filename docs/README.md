@@ -127,8 +127,8 @@ The driver has two kinds of results, and each kind has its own path.
 flowchart LR
     CA[ACME CA]
     client[TLS client]
-    other[Consumer module]
     subgraph server [nginx or Angie]
+        other[Consumer module]
         w0[Worker 0: driver]
         wn[All workers, also worker 0]
         shm[(Shared memory)]

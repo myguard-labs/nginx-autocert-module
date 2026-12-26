@@ -28,8 +28,9 @@ certificates are stored and how they reach a TLS client. It is part of the
 | Other workers | Serve certificates during the handshake and answer challenges from shared memory. |
 
 The driver starts from the module's `init_process` hook, and only in worker 0.
-The files in the store, the account keys among them, are therefore written by
-the worker user, not by root.
+With a master process, the files in the store, the account keys among them, are
+therefore written by the worker user, not by root. With `master_process off`
+nothing drops privileges, so a start as root writes them as root.
 
 **Earlier design.** The same ACME code once ran in a separate process that the
 master started. It moved to worker 0 for two reasons: Angie's built-in ACME
@@ -287,7 +288,7 @@ open, stat, read and PEM parsing. Two limits keep that small.
 | Limit | Why |
 |---|---|
 | Each name is checked at most once per second | a busy name, or a name without a certificate, does not cause a `stat` per handshake |
-| Each worker loads at most a configured number per second, over all names | the limit per name does nothing against a client that varies the SNI, because every new name is a new cache entry |
+| Each worker loads at most a configured number per second, over all names | the limit per name does nothing against a client that goes through many configured or runtime names, each with its own entry |
 
 Over the limit, the handshake uses what the cache holds or the bootstrap
 certificate, and the load is tried again later. Part of the budget of each second
@@ -301,7 +302,8 @@ Runtime names are kept in a least-recently-used list of at most 64.
 
 Limits:
 
-- A change on disk can take about a second to be seen.
+- A change on disk can take about a second to be seen, and longer while the
+  load limit is reached.
 - A load blocks the worker while it runs.
 
 ## Metrics
@@ -312,7 +314,8 @@ slower.
 
 **Choice.** `autocert_metrics` is a location handler that serves Prometheus
 text. It is off until a location names it. It reads only state that every worker
-can read; no value comes from the memory of one worker.
+can read; the one value that depends on the answering worker is the validity of
+an ML-DSA-65 snapshot (see the limits below).
 
 **Consequence.** Any worker can answer a scrape, and the handshake path does no
 extra work. A scrape itself reads files.
@@ -340,7 +343,8 @@ Limits:
 - Only the worker that runs renewals checks the chain and key of a stored
   ML-DSA-65 certificate. Another worker can report a damaged snapshot as `valid`
   until it is replaced.
-- The output lists all managed names, so restrict access to the location.
+- The output lists the managed names, up to the cap, so restrict access to the
+  location.
 
 Metric names and alert examples are in [metrics.md](metrics.md).
 

@@ -32,6 +32,7 @@ import os
 import pathlib
 import re
 import sys
+import urllib.parse
 
 try:
     import yaml
@@ -736,40 +737,48 @@ def _technical_readme_errors(docs: pathlib.Path, names: set[str]) -> list[str]:
     relative links of every docs/*.md resolve.
     """
     src = ROOT / "src"
-    sources = {p.name for p in src.iterdir() if p.is_file()} if src.is_dir() else set()
+    sources = {p.name for p in src.rglob("*") if p.is_file()} if src.is_dir() else set()
     errors: list[str] = []
     for part, wanted in (("README.md", sources), ("ci.md", names)):
         doc = docs / part
         if not doc.is_file():
             errors.append(f"docs/{part} is missing")
             continue
-        text = doc.read_text(encoding="utf-8")
+        text = re.sub(r"<!--.*?-->", "", doc.read_text(encoding="utf-8"), flags=re.S)
         errors += [
             f"{name} is not mentioned in docs/{part}"
             for name in sorted(wanted)
-            if not re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text)
+            # A longer name, dotted or not, does not mention this one.
+            if not re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", text)
         ]
     for doc in sorted(docs.glob("*.md")):
         if not doc.is_file():
             continue
         text = doc.read_text(encoding="utf-8")
-        # A link inside code is an example, not a link.
-        prose = re.sub(r"^(```|~~~).*?^\1", "", text, flags=re.M | re.S)
-        prose = re.sub(r"`[^`\n]*`", "", prose)
+        # A link inside code or a comment is not a link. A fence may be indented
+        # or long; a code span may wrap, but not across a blank line.
+        fence = r"^[ \t]*(`{3,}|~{3,})(?![`~]).*?^[ \t]*\1[`~]*"
+        prose = re.sub(fence, "", text, flags=re.M | re.S)
+        span = r"(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)"
+        prose = re.sub(span, "", prose, flags=re.S)
+        prose = re.sub(r"<!--.*?-->", "", prose, flags=re.S)
         # A destination in angle brackets may contain spaces. An inline one
         # may hold balanced parentheses, a reference definition any. A form
         # this cannot parse is taken whole, so that it is reported, not passed.
         angle = r"<[^<>\n]*>"
         inline = r"(?:[^()\s>]|\([^()\s>]*\))+"
         targets = re.findall(rf"\]\(\s*({angle}|{inline}(?=[\s)])|[^\s>]+)", prose)
-        ref = rf"^[ \t]*\[[^\]]+\]:[ \t]*({angle}|[^\s>]+)"
+        # "[^1]:" is a footnote. A label that was code is empty by now.
+        ref = rf"^[ \t]*\[(?!\^)[^\]]*\]:[ \t]*({angle}|[^\s>]+)"
         targets += re.findall(ref, prose, re.M)
         for target in targets:
             target = target.removeprefix("<").removesuffix(">")
             if re.match(r"[A-Za-z][\w+.-]*:|#|//", target):
                 continue
-            path = re.split(r"[?#]", target, maxsplit=1)[0]
-            if not (doc.parent / path).exists():
+            path = urllib.parse.unquote(re.split(r"[?#]", target, maxsplit=1)[0])
+            # A leading slash means the repository root, not that of the host.
+            base = ROOT if path.startswith("/") else doc.parent
+            if not (base / path.lstrip("/")).exists():
                 errors.append(
                     f"docs/{doc.name} links to {target}, which does not exist"
                 )
