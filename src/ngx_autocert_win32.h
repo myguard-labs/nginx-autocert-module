@@ -2257,9 +2257,13 @@ ngx_autocert_readdir(ngx_autocert_dir_t *dh)
          * position inside the handle already advanced past whatever this
          * call returned regardless of how much of it we trust, so the next
          * re-query resumes cleanly; it does not re-read the entries we
-         * declined to walk into. */
+         * declined to walk into.
+         *
+         * The offset is compared with the bytes left in the batch, not added
+         * to the pointer first: in a 32-bit build that sum can wrap, pass the
+         * check and move the cursor back. */
         dh->pos = (info->NextEntryOffset != 0
-                   && dh->pos + info->NextEntryOffset < dh->end)
+                   && info->NextEntryOffset < (size_t) (dh->end - dh->pos))
                   ? dh->pos + info->NextEntryOffset : NULL;
 
         /* FileNameLength is untrusted exactly like NextEntryOffset above: a
