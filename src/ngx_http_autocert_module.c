@@ -4401,14 +4401,6 @@ ngx_http_autocert_map_key_type(ngx_str_t *s, ngx_uint_t *out)
     return NGX_ERROR;
 }
 
-static ngx_int_t
-ngx_http_autocert_key_is_rsa(ngx_uint_t kt)
-{
-    return kt == NGX_HTTP_AUTOCERT_KEY_RSA2048
-        || kt == NGX_HTTP_AUTOCERT_KEY_RSA3072
-        || kt == NGX_HTTP_AUTOCERT_KEY_RSA4096;
-}
-
 static char *
 ngx_http_autocert_key_type(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -4454,7 +4446,7 @@ ngx_http_autocert_key_type(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             }
         }
 
-        if (ngx_http_autocert_key_is_rsa(kv)) {
+        if (ngx_http_autocert_keytype_is_rsa(kv)) {
             if (have_rsa) {
                 return "lists more than one RSA key type "
                        "(at most one RSA + one ECDSA allowed)";

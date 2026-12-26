@@ -98,6 +98,12 @@ typedef enum {
     NGX_HTTP_AUTOCERT_KEY_RSA4096
 } ngx_http_autocert_key_type_e;
 
+/* The one list of the RSA key types; every other type is EC. */
+#define ngx_http_autocert_keytype_is_rsa(kt)                                  \
+    ((kt) == NGX_HTTP_AUTOCERT_KEY_RSA2048                                     \
+     || (kt) == NGX_HTTP_AUTOCERT_KEY_RSA3072                                  \
+     || (kt) == NGX_HTTP_AUTOCERT_KEY_RSA4096)
+
 typedef enum {
     NGX_HTTP_AUTOCERT_STORE_SECURE = 0,
     NGX_HTTP_AUTOCERT_STORE_CERTBOT

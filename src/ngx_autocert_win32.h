@@ -274,10 +274,32 @@ typedef int  ngx_autocert_dirfd_t;
 /*
  * ftruncate -> _chsize_s. Note the return convention differs: ftruncate()
  * returns -1 and sets errno, _chsize_s() RETURNS the errno value directly and
- * leaves errno alone. Normalised here so callers keep their -1 test.
+ * leaves errno alone. Normalised here so callers keep their -1 test. They
+ * log ngx_errno, so the last error carries the system code: the CRT keeps it
+ * in _doserrno, but not for a failure it finds itself.
  */
-#define ngx_autocert_ftruncate(fd, len)                                       \
-    (_chsize_s(fd, (__int64) (len)) == 0 ? 0 : -1)
+static ngx_inline int
+ngx_autocert_ftruncate(int fd, off_t len)
+{
+    int    err;
+    DWORD  sys_err;
+
+    _doserrno = 0;
+
+    err = _chsize_s(fd, (__int64) len);
+    if (err == 0) {
+        return 0;
+    }
+
+    sys_err = (DWORD) _doserrno;
+    if (sys_err == 0) {
+        sys_err = (err == EBADF) ? ERROR_INVALID_HANDLE : ERROR_GEN_FAILURE;
+    }
+
+    SetLastError(sys_err);
+    errno = err;
+    return -1;
+}
 
 /*
  * geteuid() has no win32 meaning. The POSIX callers use it only for a
@@ -368,15 +390,14 @@ static ngx_inline ngx_int_t ngx_autocert_win32_mask_is_write(uint32_t mask);
  *
  * Same return convention as flock(): 0 on success, -1 on failure with errno
  * set. Contention (another process already holds the lock) must surface as
- * EAGAIN — the sole caller (driver.c's singleton-gate trylock) branches on
- * exactly that to tell "another process holds it, retry later" apart from a
- * hard failure. LockFileEx failing immediately for that reason sets
- * ERROR_LOCK_VIOLATION or ERROR_SHARING_VIOLATION; ngx_autocert_win32_errno()
- * maps both to EAGAIN, so SetLastError() of the mapped value is what makes
- * the caller's `ngx_errno == EWOULDBLOCK` test (EAGAIN and EWOULDBLOCK are
- * the same CRT constant) succeed. errno is set explicitly too, per the W5h
- * pattern of failure paths setting both errno and SetLastError, since a
- * caller may read either.
+ * NGX_EAGAIN in the last error — the sole caller (driver.c's singleton-gate
+ * trylock) branches on ngx_errno to tell "another process holds it, retry
+ * later" apart from a hard failure. LockFileEx failing immediately for that
+ * reason sets ERROR_LOCK_VIOLATION or ERROR_SHARING_VIOLATION, which
+ * ngx_autocert_win32_errno() maps to EAGAIN. On win32 NGX_EAGAIN is
+ * WSAEWOULDBLOCK, a different number from both EAGAIN and EWOULDBLOCK of the
+ * CRT, so the last error must be NGX_EAGAIN itself. Any other failure keeps
+ * its raw code. errno gets the mapped value, since a caller may read either.
  *
  * ngx_autocert_win32_errno() is forward-declared just above rather than left to
  * its declaration further down: this body CALLS it, and a call that precedes
@@ -390,6 +411,7 @@ ngx_autocert_flock_ex_nb(int fd)
 {
     HANDLE      h;
     OVERLAPPED  ov;
+    DWORD       err;
     int         mapped;
 
     h = ngx_autocert_fd_handle(fd);
@@ -407,8 +429,9 @@ ngx_autocert_flock_ex_nb(int fd)
         return 0;
     }
 
-    mapped = ngx_autocert_win32_errno(GetLastError());
-    SetLastError(mapped);
+    err = GetLastError();
+    mapped = ngx_autocert_win32_errno(err);
+    SetLastError(mapped == EAGAIN ? NGX_EAGAIN : err);
     errno = mapped;
     return -1;
 }
@@ -418,9 +441,8 @@ ngx_autocert_flock_ex_nb(int fd)
  * W5i — fsync(fd) -> FlushFileBuffers.
  *
  * Same return convention as fsync(2): 0 on success, -1 on failure with errno
- * set. On failure both errno and SetLastError() are set explicitly, per the
- * W13 pattern above (not W5f/linkat's SetLastError-only shape, which is a
- * known inconsistency tracked separately as W5h) — a caller may read either.
+ * set. On failure the last error keeps the raw Win32 code, which the callers
+ * log as ngx_errno, and errno gets the mapped value.
  *
  * ngx_autocert_win32_errno() is forward-declared above this shim's first use,
  * same ordering requirement as ngx_autocert_flock_ex_nb(): MSVC does not
@@ -432,7 +454,7 @@ static ngx_inline int
 ngx_autocert_fsync(int fd)
 {
     HANDLE  h;
-    int     mapped;
+    DWORD   err;
 
     h = ngx_autocert_fd_handle(fd);
     if (h == INVALID_HANDLE_VALUE) {
@@ -445,9 +467,9 @@ ngx_autocert_fsync(int fd)
         return 0;
     }
 
-    mapped = ngx_autocert_win32_errno(GetLastError());
-    SetLastError(mapped);
-    errno = mapped;
+    err = GetLastError();
+    SetLastError(err);
+    errno = ngx_autocert_win32_errno(err);
     return -1;
 }
 
@@ -510,9 +532,9 @@ ngx_autocert_fsync_dir(int fd)
  * Return convention matches fchmod(2) and the rest of this shim family: 0 on
  * success, -1 on failure with SetLastError() carrying the raw Win32 error
  * code and errno carrying the mapped POSIX code. This deliberately does NOT
- * follow ngx_autocert_flock_ex_nb()'s mapped-value inversion above: that
- * shim exists to satisfy a caller with an EWOULDBLOCK-style contract, and
- * fchmod has no such caller.
+ * follow ngx_autocert_flock_ex_nb(), which reports contention as NGX_EAGAIN:
+ * that shim has a caller with an EWOULDBLOCK-style contract, and fchmod has
+ * no such caller.
  */
 /*
  * A SID off the process token: the token USER (win32's nearest analogue of
@@ -974,6 +996,8 @@ typedef struct {
 
 /* FILE_INFORMATION_CLASS values, fixed by the NT ABI. */
 #define NGX_AUTOCERT_FileRenameInformation    10
+#define NGX_AUTOCERT_FileLinkInformation      11
+#define NGX_AUTOCERT_FileDispositionInformation  13
 #define NGX_AUTOCERT_FileRenameInformationEx  65
 
 typedef NTSTATUS (NTAPI *ngx_autocert_pfn_NtCreateFile_t)(
@@ -1111,11 +1135,11 @@ ngx_autocert_win32_errno_from_ntstatus(NTSTATUS status)
     case STATUS_ACCESS_DENIED:
         return ERROR_ACCESS_DENIED;            /* -> NGX_EACCES */
     case STATUS_SHARING_VIOLATION:
-        return ERROR_SHARING_VIOLATION;        /* -> NGX_EAGAIN */
+        return ERROR_SHARING_VIOLATION;        /* -> EAGAIN (errno only) */
     case STATUS_DIRECTORY_NOT_EMPTY:
         return ERROR_DIR_NOT_EMPTY;            /* -> ENOTEMPTY (see above) */
     case STATUS_NOT_A_DIRECTORY:
-        return ERROR_DIRECTORY;                /* -> NGX_ENOTDIR */
+        return ERROR_PATH_NOT_FOUND;           /* -> NGX_ENOTDIR */
     case STATUS_FILE_IS_A_DIRECTORY:
         return ERROR_CANNOT_MAKE;              /* -> NGX_EISDIR */
     case STATUS_TOO_MANY_LINKS:
@@ -1142,8 +1166,9 @@ ngx_autocert_win32_errno(DWORD err)
 {
     switch (err) {
     case ERROR_FILE_NOT_FOUND:
-    case ERROR_PATH_NOT_FOUND:
         return ENOENT;
+    case ERROR_PATH_NOT_FOUND:                 /* NGX_ENOTDIR on win32 */
+        return ENOTDIR;
     case ERROR_FILE_EXISTS:
     case ERROR_ALREADY_EXISTS:
         return EEXIST;
@@ -1345,17 +1370,18 @@ ngx_autocert_openat(int dfd, const char *name, int flags)
 
     if (flags & O_DIRECTORY) {
         /* READ_CONTROL is required for GetSecurityInfo() to read the DACL.
-         * The file arm below gets it implicitly via GENERIC_READ; a directory
-         * handle does not, and ngx_autocert_fstat() now walks the DACL for
-         * directories too (the store-directory permission guard depends on
-         * it). Without this the walk fails with ERROR_ACCESS_DENIED and the
-         * fail-closed contract turns every store directory into a refusal. */
+         * The file arm below asks for it too; ngx_autocert_fstat() walks the
+         * DACL for directories as well (the store-directory permission guard
+         * depends on it). Without this the walk fails with
+         * ERROR_ACCESS_DENIED and the fail-closed contract turns every store
+         * directory into a refusal. */
         desired_access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE | READ_CONTROL;
         options |= NGX_AUTOCERT_FILE_DIRECTORY_FILE
                  | NGX_AUTOCERT_FILE_OPEN_FOR_BACKUP_INTENT;
     } else {
-        desired_access |= GENERIC_READ | (flags & O_WRONLY ? GENERIC_WRITE : 0)
-                | (flags & O_RDWR ? GENERIC_WRITE : 0);
+        desired_access |= READ_CONTROL
+                | (flags & O_WRONLY ? 0 : GENERIC_READ)
+                | (flags & (O_WRONLY | O_RDWR) ? GENERIC_WRITE : 0);
         options |= NGX_AUTOCERT_FILE_NON_DIRECTORY_FILE;
         crt_flags |= (flags & (O_WRONLY | O_RDWR)) ? _O_RDWR : _O_RDONLY;
     }
@@ -1413,13 +1439,15 @@ ngx_autocert_openat_mode(int dfd, const char *name, int flags,
      * inside ngx_autocert_fchmod() needs it on THIS handle, and without it
      * that call fails ERROR_ACCESS_DENIED at runtime with no compile-time
      * symptom — the key would be left with the parent's inherited DACL while
-     * the write path unlinks the file and reports failure. GENERIC_READ
-     * already implies READ_CONTROL, which is all GetSecurityInfo() needs, so
-     * only the write side has to be widened. Read-only opens do not ask for
-     * WRITE_DAC: they never chmod, and requesting DAC-write privilege they
-     * cannot use would fail on a key the worker is only allowed to read.
+     * the write path unlinks the file and reports failure. READ_CONTROL is
+     * what GetSecurityInfo() needs there and in ngx_autocert_fstat().
+     * Read-only opens do not ask for WRITE_DAC: they never chmod, and
+     * requesting DAC-write privilege they cannot use would fail on a key the
+     * worker is only allowed to read. A write-only open gets no read access
+     * to the data, as on POSIX.
      */
-    desired_access = FILE_READ_ATTRIBUTES | SYNCHRONIZE | GENERIC_READ
+    desired_access = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE
+           | (flags & O_WRONLY ? 0 : GENERIC_READ)
            | (flags & (O_WRONLY | O_RDWR) ? GENERIC_WRITE | WRITE_DAC : 0);
     options = NGX_AUTOCERT_FILE_NON_DIRECTORY_FILE;
     crt_flags = (flags & (O_WRONLY | O_RDWR)) ? _O_RDWR : _O_RDONLY;
@@ -1591,7 +1619,7 @@ ngx_autocert_unlinkat(int dfd, const char *name, int flags)
     ngx_memzero(&iosb, sizeof(iosb));
 
     status = ngx_autocert_pfn_NtSetInformationFile(h, &iosb, &disp,
-        sizeof(disp), 13 /* FileDispositionInformation */);
+        sizeof(disp), NGX_AUTOCERT_FileDispositionInformation);
 
     if (!NT_SUCCESS(status)) {
         DWORD  mapped = ngx_autocert_win32_errno_from_ntstatus(status);
@@ -2551,11 +2579,11 @@ ngx_autocert_linkat(int oldfd, const char *oldpath, int newfd,
         return -1;
     }
 
-    /* Open the source no-follow; FILE_LINK_INFORMATION needs a handle with
-     * access sufficient to create a hard link to it — the docs specify
-     * DELETE, matching the rename path's access mask. */
+    /* Open the source no-follow. A new link changes the file's attributes
+     * (its link count) and removes nothing, so unlike a rename it needs no
+     * DELETE access. */
     fd = ngx_autocert_win32_ntopen(oldfd, oldpath,
-        DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+        SYNCHRONIZE | FILE_WRITE_ATTRIBUTES,
         NGX_AUTOCERT_FILE_OPEN,
         NGX_AUTOCERT_FILE_OPEN_REPARSE_POINT
         | NGX_AUTOCERT_FILE_OPEN_FOR_BACKUP_INTENT,
@@ -2615,7 +2643,7 @@ ngx_autocert_linkat(int oldfd, const char *oldpath, int newfd,
 
         ngx_memzero(&iosb, sizeof(iosb));
         status = ngx_autocert_pfn_NtSetInformationFile(oldh, &iosb, buf,
-            (ULONG) struct_len, 11 /* FileLinkInformation */);
+            (ULONG) struct_len, NGX_AUTOCERT_FileLinkInformation);
     }
 
     _close(fd);
@@ -2666,57 +2694,95 @@ WINBASEAPI DWORD WINAPI GetFinalPathNameByHandleW(HANDLE hFile,
 
 /*
  * Canonicalize the already-open store dir handle's path via
- * GetFinalPathNameByHandleW, UTF-8-encode it into `out` (size `out_cap`).
+ * GetFinalPathNameByHandleW and return it as an allocated UTF-8 string, which
+ * the caller frees with ngx_free(). The path can be longer than NGX_MAX_PATH.
  * NOT the configured string: it differs in case / trailing slash / 8.3 form
  * for the same directory, which would make two nginx instances pointed at
  * "the same" store by different spellings each build a DIFFERENT mutex name
  * and both arm.
  *
- * Returns 0 on success, or -1 with errno set (ENAMETOOLONG for an oversized
- * result, or a mapped GetLastError() otherwise).
+ * Returns NULL with the last error and errno set on failure (ENAMETOOLONG when
+ * the directory was renamed to a longer path between the two calls; the
+ * caller's retry covers that).
  */
-static ngx_inline int
-ngx_autocert_win32_canon_store_path(int dfd, char *out, size_t out_cap)
+static ngx_inline char *
+ngx_autocert_win32_canon_store_path(int dfd, ngx_log_t *log)
 {
-    HANDLE   h;
-    wchar_t  wpath[NGX_MAX_PATH];
-    DWORD    wlen, mapped;
-    int      n;
+    HANDLE    h;
+    wchar_t  *wpath;
+    char     *out;
+    DWORD     need, wlen, err;
+    int       n;
 
     h = ngx_autocert_fd_handle(dfd);
     if (h == INVALID_HANDLE_VALUE) {
         SetLastError(ERROR_INVALID_HANDLE);
         errno = EBADF;
-        return -1;
+        return NULL;
     }
 
-    wlen = GetFinalPathNameByHandleW(
-        h, wpath, (DWORD) ( sizeof( wpath ) / sizeof( wpath[0] ) ),
-        FILE_NAME_NORMALIZED );
-    if (wlen == 0 || wlen >= sizeof(wpath) / sizeof(wpath[0])) {
-        mapped = (wlen == 0) ? GetLastError() : ERROR_BUFFER_OVERFLOW;
-        SetLastError(mapped);
-        errno = ngx_autocert_win32_errno(mapped);
-        return -1;
+    /* The size, with the terminating null. */
+    need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED);
+    if (need == 0) {
+        err = GetLastError();
+        SetLastError(err);
+        errno = ngx_autocert_win32_errno(err);
+        return NULL;
     }
 
-    n = WideCharToMultiByte(CP_UTF8, 0, wpath, (int) wlen, out,
-                             (out_cap > INT_MAX) ? INT_MAX : (int) out_cap,
-                             NULL, NULL);
+    wpath = ngx_alloc(need * sizeof(wchar_t), log);
+    if (wpath == NULL) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        errno = ENOMEM;
+        return NULL;
+    }
+
+    out = NULL;
+
+    wlen = GetFinalPathNameByHandleW(h, wpath, need, FILE_NAME_NORMALIZED);
+    if (wlen == 0) {
+        err = GetLastError();
+        goto failed;
+    }
+    if (wlen >= need) {
+        err = ERROR_BUFFER_OVERFLOW;
+        goto failed;
+    }
+
+    n = WideCharToMultiByte(CP_UTF8, 0, wpath, (int) wlen, NULL, 0, NULL, NULL);
     if (n <= 0) {
-        mapped = GetLastError();
-        SetLastError(mapped);
-        errno = (mapped == ERROR_INSUFFICIENT_BUFFER)
-                ? ENAMETOOLONG : ngx_autocert_win32_errno(mapped);
-        return -1;
+        err = GetLastError();
+        goto failed;
     }
-    if ((size_t) n >= out_cap) {
-        errno = ENAMETOOLONG;
-        return -1;
+
+    out = ngx_alloc((size_t) n + 1, log);
+    if (out == NULL) {
+        err = ERROR_NOT_ENOUGH_MEMORY;
+        goto failed;
+    }
+
+    n = WideCharToMultiByte(CP_UTF8, 0, wpath, (int) wlen, out, n, NULL, NULL);
+    if (n <= 0) {
+        err = GetLastError();
+        goto failed;
     }
     out[n] = '\0';
 
-    return 0;
+    ngx_free(wpath);
+    return out;
+
+failed:
+
+    if (out != NULL) {
+        ngx_free(out);
+    }
+    ngx_free(wpath);
+
+    SetLastError(err);
+    errno = (err == ERROR_BUFFER_OVERFLOW) ? ENAMETOOLONG
+            : (err == ERROR_NOT_ENOUGH_MEMORY) ? ENOMEM
+            : ngx_autocert_win32_errno(err);
+    return NULL;
 }
 
 /*
@@ -2730,20 +2796,62 @@ ngx_autocert_win32_canon_store_path(int dfd, char *out, size_t out_cap)
  * NOT made in this header (win32.h is included by shared.h before that
  * function's definition, so it cannot be called from here).
  *
+ * The default DACL of a new mutex depends on the token: two accounts that may
+ * both use the store, such as a service and an elevated console, could get
+ * "access denied" on each other's mutex. The DACL here is the store's own
+ * rule: Administrators (LocalSystem has that group) and the token user.
+ *
  * Returns the mutex HANDLE on success (caller owns it: on any outcome other
- * than "acquired", the caller must CloseHandle it), or NULL with errno set
- * if CreateMutexW itself fails (a hard failure distinct from any wait
- * outcome).
+ * than "acquired", the caller must CloseHandle it), or NULL with the last
+ * error and errno set if the DACL cannot be built or CreateMutexW itself fails
+ * (a hard failure distinct from any wait outcome; access denied is never
+ * reported as contention).
  */
 static ngx_inline HANDLE
 ngx_autocert_win32_mutex_open_and_wait(const wchar_t *wname, DWORD *wait_rc)
 {
-    HANDLE  h;
-    DWORD   err;
+    SECURITY_ATTRIBUTES  sa;
+    SECURITY_DESCRIPTOR  sd;
+    PACL                 dacl;
+    BYTE                 admins[SECURITY_MAX_SID_SIZE];
+    HANDLE               h;
+    DWORD                err, len;
 
-    h = CreateMutexW(NULL, FALSE, wname);
-    if (h == NULL) {
+    h = NULL;
+    dacl = NULL;
+    len = sizeof(admins);
+
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, (PSID) admins,
+                            &len))
+    {
         err = GetLastError();
+
+    } else {
+        err = ngx_autocert_win32_build_owner_dacl((PSID) admins,
+                  MUTEX_ALL_ACCESS, NO_INHERITANCE, &dacl);
+    }
+
+    if (err == ERROR_SUCCESS) {
+        if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION)
+            && SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE)
+            && SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED,
+                                            SE_DACL_PROTECTED))
+        {
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = &sd;
+            sa.bInheritHandle = FALSE;
+
+            h = CreateMutexW(&sa, FALSE, wname);
+        }
+
+        err = GetLastError();
+    }
+
+    if (dacl != NULL) {
+        LocalFree(dacl);
+    }
+
+    if (h == NULL) {
         SetLastError(err);
         errno = ngx_autocert_win32_errno(err);
         return NULL;

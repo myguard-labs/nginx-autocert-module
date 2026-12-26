@@ -307,6 +307,14 @@ main(void)
     run("no-replace, target present", "old", READER_NONE, 0, RENAME_NOREPLACE,
         ERROR_ALREADY_EXISTS, EEXIST, 0, 1);
 
+    /* NGX_ENOENT is 2 and NGX_ENOTDIR is 3 on win32. */
+    check(ngx_autocert_win32_errno_from_ntstatus((NTSTATUS) 0xC0000103) == 3
+          && ngx_autocert_win32_errno(3) == ENOTDIR,
+          "status", "a file used as a directory is not ENOTDIR");
+    check(ngx_autocert_win32_errno_from_ntstatus((NTSTATUS) 0xC000003A) == 2
+          && ngx_autocert_win32_errno(2) == ENOENT,
+          "status", "a missing parent is not ENOENT");
+
     calls_ex = calls_plain = 0;
     check(ngx_autocert_renameat2(DIR_FD, "a", DIR_FD, "b", RENAME_EXCHANGE)
           == NGX_DECLINED && calls_ex + calls_plain == 0,

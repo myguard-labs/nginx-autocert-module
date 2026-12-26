@@ -54,6 +54,19 @@ Changes unreleased
        must now be the account nginx runs as, Administrators or LocalSystem;
        see "Store permissions" in README for how to correct it.
 
+    *) Bugfix: a write of no bytes of an account key, a short write of a
+       runtime name, and a few failed calls followed by a close, could be
+       logged with the error code of another call.
+
+    *) Bugfix: on Windows a service and an elevated console on one store
+       logged an error for the driver lock instead of waiting for it; the
+       driver never started for a store with a full path of more than 255
+       characters; and a plain file in place of a certificate directory kept
+       the new certificate from being stored. The first fix covers the lock
+       only: the directories and keys the module creates still name only the
+       account that created them and its default owner, so the other account
+       may not be able to use them.
+
     *) Bugfix: on Windows no dns-01 hook could be started: CreateProcessW()
        failed with "The parameter is incorrect". A hook that did start would
        have got its own path as the first argument, before the record name.
