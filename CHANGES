@@ -6,6 +6,15 @@ Changes unreleased
        a PQ order profile cannot work with it, and "autocert_pqc hybrid" warns
        when the library lacks the group.
 
+    *) Bugfix: a "Retry-After" on a successful answer for an unfinished
+       order, challenge or authorization was ignored: the module asked again
+       after one second. Such a wait now counts for at most 300 seconds, and
+       a classical authorization is polled at least every 10 seconds. It
+       spends the polls that would have run in it, so a classical order that
+       stays unfinished holds the order slot no longer than before. A PQ
+       order spends one poll for each 20 seconds of such a wait, so the
+       waits of one poll phase end after about an hour.
+
     *) Change: when the CA has accepted the request and then asks to wait
        for more than 10 seconds, the same order is finished after the wait
        with the same key; before, a new certificate was ordered. A reload

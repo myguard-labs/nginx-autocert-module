@@ -942,7 +942,9 @@ entry opens to another account, so check them: `icacls C:\path\to\store /t`.
    [Store permissions](#store-permissions)). Sweeps run between 60 seconds and 12
    hours apart. After a failure the module backs off from 60 seconds, doubling up
    to one hour. It honours a CA's `Retry-After` on `429` and `503`, up to 24
-   hours. A `429` without a usable one holds the name for 60 seconds.
+   hours. A `429` without a usable one holds the name for 60 seconds. On a
+   successful answer for an unfinished order, `Retry-After` counts for at most
+   300 seconds ([details](docs/issuance.md#retries-holds-and-retry-after)).
 4. **Account registration.** A failed registration is retried per CA after 30
    seconds, then twice as long each time, up to one hour. A `Retry-After` in the
    CA's error can lengthen the delay, up to 24 hours. While the CA sends no HTTP

@@ -97,7 +97,6 @@
 #define NGX_AUTOCERT_MTC_CA_EXT_OID     "1.3.6.1.4.1.44363.47.4"
 #define NGX_AUTOCERT_MTC_CA_EXT_ID_PE   "1.3.6.1.5.5.7.1.38"
 #define NGX_AUTOCERT_ORDER_RESUME_DELAY 100     /* ms */
-#define NGX_AUTOCERT_CLASSIC_HOLD_MAX   10      /* seconds */
 #define NGX_AUTOCERT_ORDER_PROFILE_MEMBERS  64
 
 /* Challenge types listed in an error: bytes per type, and escaped in total. */
@@ -161,6 +160,8 @@ static void ngx_autocert_order_pause(ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_resume_timer(ngx_event_t *ev);
 static ngx_msec_t ngx_autocert_order_poll_delay(ngx_autocert_order_t *order,
     ngx_msec_t normal);
+static ngx_msec_t ngx_autocert_order_authz_delay(ngx_autocert_order_t *order,
+    ngx_int_t wait);
 static ngx_uint_t ngx_autocert_order_classic_hold_excessive(
     ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_finalize(ngx_autocert_order_t *order);
@@ -239,8 +240,8 @@ static void ngx_autocert_order_dns_delay_start(ngx_autocert_order_t *order);
 static void ngx_autocert_order_unpublish(ngx_autocert_order_t *order);
 static void ngx_autocert_order_finish(ngx_autocert_order_t *order,
     ngx_int_t rc);
-static void ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
-    ngx_autocert_acme_request_t *req);
+static ngx_int_t ngx_autocert_order_note_retry_after(
+    ngx_autocert_order_t *order, ngx_autocert_acme_request_t *req);
 static ngx_int_t ngx_autocert_order_dup(ngx_autocert_order_t *order,
     ngx_str_t *dst, ngx_str_t *src);
 static ngx_int_t ngx_autocert_order_get(ngx_autocert_order_t *order,
@@ -305,8 +306,12 @@ ngx_autocert_order_token_safe(ngx_str_t *token)
  * rate-limited CA is never hammered; a 503 without one keeps the caller's own
  * retry delay. Called at the top of every response handler (must run before
  * req->pool is destroyed: the header aliases it).
+ *
+ * Returns the seconds a 200 or 202 answer asks to wait, at most
+ * NGX_AUTOCERT_PROCESSING_WAIT_MAX, or 0. That is no hold: only the caller
+ * knows whether the order or authorization is in progress.
  */
-static void
+static ngx_int_t
 ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
     ngx_autocert_acme_request_t *req)
 {
@@ -316,7 +321,7 @@ ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
     const char  *why;
 
     if (req == NULL) {
-        return;
+        return 0;
     }
 
     now = ngx_time();
@@ -332,8 +337,15 @@ ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
         secs = ra != NULL ? ngx_autocert_order_retry_delay(ra, now)
                           : NGX_ERROR;
 
+    } else if (req->status == 200 || req->status == 202) {
+        ra = ngx_autocert_acme_header(req, "Retry-After");
+        secs = ra != NULL ? ngx_autocert_order_retry_delay(ra, now)
+                          : NGX_ERROR;
+        return secs == NGX_ERROR
+               ? 0 : ngx_min(secs, NGX_AUTOCERT_PROCESSING_WAIT_MAX);
+
     } else {
-        return;
+        return 0;
     }
 
     if (secs != NGX_ERROR) {
@@ -348,13 +360,15 @@ ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
                       "holding 60 s", why, &order->domain);
 
     } else {
-        return;
+        return 0;
     }
 
     when = now + secs;
     if (when > order->retry_after) {
         order->retry_after = when;
     }
+
+    return 0;
 }
 
 
@@ -408,6 +422,26 @@ ngx_autocert_order_poll_delay(ngx_autocert_order_t *order, ngx_msec_t normal)
 
     hold = (uint64_t) (order->retry_after - now) * 1000;
     return hold > (uint64_t) normal ? (ngx_msec_t) hold : normal;
+}
+
+
+/* The delay before the next authorization poll, when the last answer asked to
+ * wait. The challenge must stay published until the CA has looked at it, so a
+ * classical order is neither ended nor parked here: a longer wait is cut to
+ * what an order may spend in the one slot. A PQ order waits outside it. */
+static ngx_msec_t
+ngx_autocert_order_authz_delay(ngx_autocert_order_t *order, ngx_int_t wait)
+{
+    if (!order->pqc && wait > NGX_AUTOCERT_CLASSIC_HOLD_MAX) {
+        wait = NGX_AUTOCERT_CLASSIC_HOLD_MAX;
+    }
+
+    wait = ngx_autocert_order_charge_wait(order->pqc, &order->poll_tries,
+                                          NGX_AUTOCERT_ORDER_POLL_MAX, wait);
+
+    return ngx_autocert_order_poll_delay(order,
+               ngx_max(NGX_AUTOCERT_ORDER_POLL_DELAY,
+                       (ngx_msec_t) wait * 1000));
 }
 
 
@@ -1198,7 +1232,7 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                    "autocert: authz done rc:%i status:%ui", rc, req->status);
 
     if (rc == NGX_OK && req->status == 200) {
-        ngx_str_t  azstatus;
+        ngx_str_t  azstatus, want;
 
         root = ngx_autocert_json_parse(req->pool, req->body_out.data,
                                        req->body_out.len);
@@ -1239,8 +1273,6 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         }
 
         /* The challenge type to answer. */
-        ngx_str_t  want;
-
         if (order->challenge == NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01) {
             ngx_str_set(&want, "tls-alpn-01");
         } else if (order->challenge == NGX_AUTOCERT_CHALLENGE_DNS_01) {
@@ -2277,17 +2309,32 @@ ngx_autocert_order_respond(ngx_autocert_order_t *order)
 }
 
 
+/* Is a challenge or authorization with this status still undecided? */
+static ngx_uint_t
+ngx_autocert_order_authz_unfinished(ngx_str_t *status)
+{
+    return (status->len == sizeof("pending") - 1
+            && ngx_strncmp(status->data, "pending", status->len) == 0)
+           || (status->len == sizeof("processing") - 1
+               && ngx_strncmp(status->data, "processing", status->len) == 0);
+}
+
+
 static void
 ngx_autocert_order_respond_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 {
-    ngx_autocert_order_t  *order;
+    ngx_autocert_order_t       *order;
+    ngx_autocert_json_value_t  *root;
+    ngx_str_t                   status;
+    ngx_int_t                   wait;
+    ngx_msec_t                  delay;
 
     if (req == NULL) {
         return;
     }
 
     order = req->data;
-    ngx_autocert_order_note_retry_after(order, req);
+    wait = ngx_autocert_order_note_retry_after(order, req);
 
     ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: challenge response done rc:%i status:%ui", rc,
@@ -2322,6 +2369,18 @@ ngx_autocert_order_respond_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         }
     }
 
+    /* A challenge that is already decided has nothing to wait for. */
+    if (wait > 0) {
+        root = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                       req->body_out.len);
+        if (root == NULL
+            || ngx_autocert_json_object_str(root, "status", &status) != NGX_OK
+            || !ngx_autocert_order_authz_unfinished(&status))
+        {
+            wait = 0;
+        }
+    }
+
     ngx_destroy_pool(req->pool);
 
     /* Step 5: begin polling the authorization for "valid". */
@@ -2333,11 +2392,11 @@ ngx_autocert_order_respond_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
      * on reload — see audit MED). The bare re-arm in the handler reuses this
      * event, so the flag persists across re-arms. */
     order->poll_timer.cancelable = 1;
-    ngx_add_timer(&order->poll_timer, NGX_AUTOCERT_ORDER_POLL_DELAY);
+    delay = ngx_autocert_order_authz_delay(order, wait);
+    ngx_add_timer(&order->poll_timer, delay);
     ngx_autocert_order_pause(order);
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: authz poll armed in %M ms",
-                   (ngx_msec_t) NGX_AUTOCERT_ORDER_POLL_DELAY);
+                   "autocert: authz poll armed in %M ms", delay);
 }
 
 
@@ -2378,13 +2437,14 @@ ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     ngx_autocert_json_value_t  *root;
     ngx_str_t                   status;
     ngx_uint_t                  valid, pending;
+    ngx_int_t                   wait;
 
     if (req == NULL) {
         return;
     }
 
     order = req->data;
-    ngx_autocert_order_note_retry_after(order, req);
+    wait = ngx_autocert_order_note_retry_after(order, req);
     valid = 0;
     pending = 0;
 
@@ -2403,13 +2463,7 @@ ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             {
                 valid = 1;
 
-            } else if ((status.len == sizeof("pending") - 1
-                        && ngx_strncmp(status.data, "pending", status.len)
-                           == 0)
-                       || (status.len == sizeof("processing") - 1
-                           && ngx_strncmp(status.data, "processing",
-                                          status.len) == 0))
-            {
+            } else if (ngx_autocert_order_authz_unfinished(&status)) {
                 pending = 1;
             }
             /* anything else (invalid/deactivated/revoked/expired) -> fail */
@@ -2460,8 +2514,7 @@ ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: authz still pending for \"%V\"", &order->domain);
     ngx_add_timer(&order->poll_timer,
-                  ngx_autocert_order_poll_delay(
-                      order, NGX_AUTOCERT_ORDER_POLL_DELAY));
+                  ngx_autocert_order_authz_delay(order, wait));
     ngx_autocert_order_pause(order);
 }
 
@@ -3047,6 +3100,8 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     ngx_autocert_order_t  *order;
     ngx_str_t              reason = ngx_null_string;
     ngx_uint_t             refused, step;
+    ngx_int_t              wait;
+    ngx_msec_t             delay;
     u_char                 buf[sizeof(" (: )")
                                + 6 * (NGX_AUTOCERT_LOG_TYPE_MAX
                                       + NGX_AUTOCERT_LOG_DETAIL_MAX)];
@@ -3056,7 +3111,7 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     }
 
     order = req->data;
-    ngx_autocert_order_note_retry_after(order, req);
+    wait = ngx_autocert_order_note_retry_after(order, req);
 
     ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: finalize done rc:%i status:%ui", rc,
@@ -3106,6 +3161,23 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                           order, NGX_AUTOCERT_ORDER_FIN_DELAY));
         ngx_autocert_order_pause(order);
         return;
+    }
+
+    if (wait > 0) {
+        ngx_autocert_json_value_t  *object;
+        ngx_str_t                   state;
+
+        /* RFC 8555, 7.4: only an order in "processing" has a wait. */
+        object = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                         req->body_out.len);
+        if (object == NULL
+            || ngx_autocert_json_object_str(object, "status", &state)
+               != NGX_OK
+            || state.len != sizeof("processing") - 1
+            || ngx_strncmp(state.data, "processing", state.len) != 0)
+        {
+            wait = 0;
+        }
     }
 
     if (order->pqc) {
@@ -3158,19 +3230,31 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         ngx_destroy_pool(req->pool);
     }
 
+    if (!order->pqc && wait > NGX_AUTOCERT_CLASSIC_HOLD_MAX) {
+        order->retry_after = ngx_time() + wait;
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: long finalize hold for \"%V\"; "
+                      "deferring classical retry", &order->domain);
+        ngx_autocert_order_finish(order, ngx_autocert_order_hold_rc(order));
+        return;
+    }
+
     /* Begin polling the order resource for "valid" + certificate URL. */
     ngx_memzero(&order->order_timer, sizeof(ngx_event_t));
     order->order_timer.handler = ngx_autocert_order_poll_order_timer;
     order->order_timer.data = order;
     order->order_timer.log = order->log;
     order->order_timer.cancelable = 1;   /* don't pin exiting worker 0 */
-    ngx_add_timer(&order->order_timer,
-                  ngx_autocert_order_poll_delay(
-                      order, NGX_AUTOCERT_ORDER_FIN_DELAY));
+    wait = ngx_autocert_order_charge_wait(order->pqc, &order->order_poll_tries,
+                                          NGX_AUTOCERT_ORDER_FIN_POLL_MAX,
+                                          wait);
+    delay = ngx_autocert_order_poll_delay(order,
+                ngx_max(NGX_AUTOCERT_ORDER_FIN_DELAY,
+                        (ngx_msec_t) wait * 1000));
+    ngx_add_timer(&order->order_timer, delay);
     ngx_autocert_order_pause(order);
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: order poll armed in %M ms",
-                   (ngx_msec_t) NGX_AUTOCERT_ORDER_FIN_DELAY);
+                   "autocert: order poll armed in %M ms", delay);
 }
 
 /* M6b step 8: POST-as-GET the order URL, look for status=valid + certificate.
@@ -3206,11 +3290,12 @@ ngx_autocert_order_poll_order_timer(ngx_event_t *ev)
 
 
 /* Read the order object: set the flag of its status. A valid order needs a
- * usable certificate URL, which is copied into the order. */
+ * usable certificate URL, which is copied into the order. The wait that the
+ * answer asked for is kept only for an order in "processing". */
 static void
 ngx_autocert_order_poll_status(ngx_autocert_order_t *order,
     ngx_autocert_acme_request_t *req, ngx_uint_t *valid, ngx_uint_t *ready,
-    ngx_uint_t *pending)
+    ngx_uint_t *pending, ngx_int_t *wait)
 {
     static const ngx_str_t      status_key = ngx_string("status");
     static const ngx_str_t      certificate_key = ngx_string("certificate");
@@ -3258,12 +3343,14 @@ ngx_autocert_order_poll_status(ngx_autocert_order_t *order,
              * poll means our earlier finalize was too early.) */
             *ready = 1;
 
-        } else if ((status.len == sizeof("pending") - 1
-                    && ngx_strncmp(status.data, "pending", status.len)
-                       == 0)
-                   || (status.len == sizeof("processing") - 1
-                       && ngx_strncmp(status.data, "processing",
-                                      status.len) == 0))
+        } else if (status.len == sizeof("pending") - 1
+                   && ngx_strncmp(status.data, "pending", status.len) == 0)
+        {
+            *pending = 1;
+            *wait = 0;
+
+        } else if (status.len == sizeof("processing") - 1
+                   && ngx_strncmp(status.data, "processing", status.len) == 0)
         {
             *pending = 1;
         }
@@ -3279,13 +3366,14 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
     ngx_autocert_order_t  *order;
     ngx_uint_t             valid, pending, ready, transient, held;
     ngx_uint_t             status_code;
+    ngx_int_t              wait;
 
     if (req == NULL) {
         return;
     }
 
     order = req->data;
-    ngx_autocert_order_note_retry_after(order, req);
+    wait = ngx_autocert_order_note_retry_after(order, req);
     valid = 0;
     pending = 0;
     ready = 0;
@@ -3301,10 +3389,22 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
                    req->status);
 
     if (rc == NGX_OK && req->status == 200) {
-        ngx_autocert_order_poll_status(order, req, &valid, &ready, &pending);
+        ngx_autocert_order_poll_status(order, req, &valid, &ready, &pending,
+                                       &wait);
     }
 
     ngx_destroy_pool(req->pool);
+
+    if (pending && !order->pqc && wait > NGX_AUTOCERT_CLASSIC_HOLD_MAX) {
+        if (order->finalized) {
+            order->retry_after = ngx_time() + wait;
+            held = 1;
+
+        } else {
+            /* Nothing to park: this order goes on in its slot. */
+            wait = NGX_AUTOCERT_CLASSIC_HOLD_MAX;
+        }
+    }
 
     if (held && ngx_autocert_order_classic_hold_excessive(order)) {
         ngx_log_error(NGX_LOG_WARN, order->log, 0,
@@ -3416,9 +3516,13 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
 
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: order still pending for \"%V\"", &order->domain);
+    wait = ngx_autocert_order_charge_wait(order->pqc, &order->order_poll_tries,
+                                          NGX_AUTOCERT_ORDER_FIN_POLL_MAX,
+                                          wait);
     ngx_add_timer(&order->order_timer,
-                  ngx_autocert_order_poll_delay(
-                      order, NGX_AUTOCERT_ORDER_FIN_DELAY));
+                  ngx_autocert_order_poll_delay(order,
+                      ngx_max(NGX_AUTOCERT_ORDER_FIN_DELAY,
+                              (ngx_msec_t) wait * 1000)));
     ngx_autocert_order_pause(order);
 }
 

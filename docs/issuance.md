@@ -144,10 +144,36 @@ skipped and tried again later. A hold that a CA asks for on any order also holds
 the [PQC](#post-quantum-cryptography-pqc) orders of that CA. It does not hold its
 other classical names, because each of those has its own hold.
 
+**Waits on successful answers.** A CA can also send `Retry-After` on a
+successful answer, while a challenge, an authorization or an order is not
+decided yet. This is a hint about the next poll, not a failure.
+
+- Such a wait counts for at most 300 seconds
+  (`NGX_AUTOCERT_PROCESSING_WAIT_MAX`), because a CA can name far more than the
+  certificate needs.
+- A wait of up to 10 seconds sets the time of the next poll.
+- A longer wait of a classical order in `processing`, whose certificate request
+  the CA has accepted, makes it a [kept order](#kept-orders-a-long-wait-at-the-ca).
+- A classical authorization is polled again after at most 10 seconds, because
+  its challenge must stay published.
+- A PQC order sits out the whole wait outside the order slot.
+- A wait of a classical order counts against its
+  [polls](#retries-holds-and-retry-after): 10 seconds spend ten of the 180. So
+  an authorization, or an order the CA has not accepted yet, gives up the slot
+  after about three minutes, as with one-second polls.
+- No other ML-DSA-65 order starts while a PQC order waits, so its waits count
+  too: 20 seconds, begun or full, spend one of the 180 polls. Hinted waits thus
+  end a poll phase after at most about one hour. A hold from `429` or `503`
+  spends one poll, whatever its length.
+- A wait that would leave no poll is skipped: the order ends a second later.
+- A missing or malformed value leaves the poll at one second.
+
 **Within one order.** Each HTTP request has a total deadline of 150 seconds. An
 order asks for the state of an authorization, and later of the finalized order,
 up to 180 times. The polls are one second apart, or further when the CA names a
-wait.
+wait. A classical order that stays in `processing` with long waits is bounded by
+the rules for [kept orders](#kept-orders-a-long-wait-at-the-ca), a PQC order by
+its polls.
 
 Which state survives:
 
@@ -164,9 +190,9 @@ Which state survives:
 ask for a long wait. A new order would spend the limits of the CA and request a
 certificate that the CA may already be making.
 
-**Choice.** When that wait is longer than 10 seconds, at the order poll or at the
-certificate download, a classical order ends its attempt but is *kept*: worker 0
-keeps the order URL and the private key. After the wait, the next attempt for the
+**Choice.** When that wait is longer than 10 seconds, at the finalize request,
+the order poll or the certificate download, a classical order ends its attempt
+but is *kept*: worker 0 keeps the order URL and the private key. After the wait, the next attempt for the
 name continues the same order with the same key (`ngx_autocert_order_resume`).
 
 **Consequence.** The wait does not occupy the order slot, so other names go on,
