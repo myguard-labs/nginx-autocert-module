@@ -76,6 +76,10 @@ Changes unreleased
        failed with "The parameter is incorrect". A hook that did start would
        have got its own path as the first argument, before the record name.
 
+    *) Bugfix: on Windows a malformed directory entry from a file system
+       driver could move the store scan backwards in a 32-bit build; x64
+       builds, the supported ones, were not affected.
+
     *) Change: error_log levels were adjusted, and lines that repeat on every
        handshake, once a second for a rejected stored certificate or a refused
        private key, or on every refused runtime request are shown once a
