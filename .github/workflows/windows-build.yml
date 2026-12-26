@@ -1,4 +1,4 @@
-# sync-sha: 6f7d0011c691deff9fe3ee8f326d7441c8930239bf717fbbc2252f737ebab54d
+# sync-sha: 97afa7b7407cdc7b78fbdd556ca7d73a3c1fc9f09e310c6c989b5b8c3527901a
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -23,7 +23,7 @@ name: Windows build
 # actions/checkout@v5          -> 93cb6efe18208431cddfb8368fd83d5badbf9bfd
 # actions/cache@v4             -> 0057852bfaa89a56745cba8c7296529d2fc39830
 # actions/upload-artifact@v5   -> 330a01c490aca151604b8cf639adc76d48f6c5d4
-# msys2/setup-msys2@v2         -> 66cd2cce69caa17b53920067426061ca1de3a884 (v2.32.0)
+# msys2/setup-msys2@v2         -> 44f5200f40cc9c28b5d3fdc83540783f92d61f5e (v2.35.0)
 
 on:
   pull_request:
@@ -2371,7 +2371,7 @@ jobs:
       # defaults to true at this pin), so there is nothing to add here. update
       # is false, so the installed set stays pinned to this list.
       - name: Set up MSYS2
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
           msystem: MINGW64
           update: false
