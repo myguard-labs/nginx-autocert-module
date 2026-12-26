@@ -9,6 +9,7 @@ check on its own. The `.githooks/pre-commit` hook calls
 | Script | Covers | Gate |
 |---|---|---|
 | `lint-c.sh` | `src/*.[ch]` | flawfinder ≥4, cppcheck (warning/performance/portability), semgrep ≥WARNING (`p/c`, `p/security-audit`) |
+| `lint-ca-log-safety.sh` | `src/*.[ch]` | CA-controlled values are wrapped before they are logged (`ca_log_safety.py`; debug logging exempt) |
 | `lint-nginx.sh` | `src/*.[ch]` | nginx conventions: libc alloc/str/num/io instead of `ngx_*`, hard tabs, >80 columns, trailing whitespace, `ngx_config.h` include order, `NULL` passphrase callback in OpenSSL PEM reads (`pem_callback.py`) |
 | `lint-sh.sh` | `*.sh`, `*.bash`, `.githooks/*` | shellcheck `-x`, no severity floor (info and style fail too) |
 | `lint-yaml.sh` | `*.yml`, `*.yaml` | yamllint (errors block, warnings visible), actionlint + zizmor (`--persona=pedantic`) on `.github/workflows/` |
@@ -17,7 +18,7 @@ check on its own. The `.githooks/pre-commit` hook calls
 | `lint-ci-cadence.sh` | `.github/workflows/` | a `workflow_call` member carries no `push:`/`pull_request:` of its own, so it runs once per change rather than twice on two uncancellable concurrency keys (`schedule:` allowed) |
 | `lint-ci-secrets.sh` | `.github/workflows/` | a `workflow_call` member declares the secrets it needs with `required: true`; callers wire them by name and never use `secrets: inherit` |
 | `lint-sync-stamp.sh` | `.github/workflows/`, `.github/scripts/`, `.github/actions/` | every skeleton-shared file carries a current `# sync-sha:` stamp, so an adopter can diff two repos' `--list` output and see exactly what drifted |
-| `lint-docs-drift.sh` | `.github/workflows/`, `.github/CI.md`, `README.md` | every workflow documented in `.github/CI.md`, every documented workflow exists; README dead workflow links |
+| `lint-docs-drift.sh` | `.github/workflows/`, `.github/CI.md`, `README.md`, `docs/`, `src/` | every workflow documented in `.github/CI.md`, every documented workflow exists; README dead workflow links; `docs/README.md` names every file in `src/`, `docs/ci.md` names every workflow, and the relative links of every `docs/*.md` resolve |
 | `lint-python.sh` | `*.py` | ruff `check --select E,W,F,B,SIM,I,UP` plus `format --check`; rules are selected EXPLICITLY because ruff's default set omits F401/E402. `dup_module_names.py` also rejects a module-level name assigned twice by direct statements with no mention in between |
 | `lint-spelling.sh` | all tracked files | codespell over prose, comments and log strings; vendored trees excluded via `lib.sh` |
 | `run-all.sh` | all of the above | runs every check, reports once |
@@ -363,8 +364,8 @@ Never a blanket disable in a `zizmor.yml`.
 ## In CI
 
 `.github/workflows/lint.yml` runs `install-linters.sh` then
-`LINT_ONLY="ci-cadence ci-ports ci-runners ci-secrets docs-drift nginx sh
-spelling sync-stamp yaml" run-all.sh` — the same entry point as the hook, so a
+`LINT_ONLY="ca-log-safety ci-cadence ci-ports ci-runners ci-secrets docs-drift
+nginx python sh spelling sync-stamp yaml" run-all.sh` — the same entry point as the hook, so a
 clone that never enabled `core.hooksPath` still cannot land a regression.
 `c` is left out of that list: `security-scanners.yml` already runs the same
 flawfinder / clang-tidy / semgrep passes over `src/` on every PR and push, so

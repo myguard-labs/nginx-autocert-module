@@ -32,6 +32,7 @@ import os
 import pathlib
 import re
 import sys
+import urllib.parse
 
 try:
     import yaml
@@ -729,8 +730,76 @@ def check_ports() -> int:
 # docs
 
 
+def _technical_readme_errors(docs: pathlib.Path, names: set[str]) -> list[str]:
+    """The technical README set names the sources and workflows; links resolve.
+
+    docs/README.md names every source file, docs/ci.md every workflow, and the
+    relative links of every docs/*.md resolve.
+    """
+    src = ROOT / "src"
+    sources = (
+        {p.relative_to(src).as_posix() for p in src.rglob("*") if p.is_file()}
+        if src.is_dir()
+        else set()
+    )
+    errors: list[str] = []
+    for part, wanted in (("README.md", sources), ("ci.md", names)):
+        doc = docs / part
+        if not doc.is_file():
+            errors.append(f"docs/{part} is missing")
+            continue
+        text = re.sub(r"<!--.*?-->", "", doc.read_text(encoding="utf-8"), flags=re.S)
+        errors += [
+            f"{name} is not mentioned in docs/{part}"
+            for name in sorted(wanted)
+            # A longer name, dotted or not, does not mention this one.
+            if not re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", text)
+        ]
+    for doc in sorted(docs.glob("*.md")):
+        if not doc.is_file():
+            continue
+        text = doc.read_text(encoding="utf-8")
+        # A link inside code or a comment is not a link. A fence may be long,
+        # indented or follow a list marker; a code span may wrap, but not across
+        # a blank line. Indented blocks are not recognised: fence a sample link.
+        fence = (
+            r"^[ \t]*(?:(?:[-*+]|\d+[.)]|>)[ \t]+)*(`{3,}(?=[^`\n]*$)|~{3,}(?!~))"
+            r".*?^[ \t]*(?:>[ \t]*)*\1[`~]*[ \t]*$"
+        )
+        prose = re.sub(fence, "", text, flags=re.M | re.S)
+        # One pass, so that the one which opens first wins.
+        skip = r"<!--.*?-->|(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)"
+        prose = re.sub(skip, "", prose, flags=re.S)
+        # A destination in angle brackets may contain spaces. An inline one
+        # may hold balanced parentheses, a reference definition any. A form
+        # this cannot parse is taken whole, so that it is reported, not passed.
+        angle = r"<[^<>\n]*>"
+        inline = r"(?:[^()\s>]|\([^()\s>]*\))+"
+        targets = re.findall(rf"\]\(\s*({angle}|{inline}(?=[\s)])|\S+)", prose)
+        # "[^1]:" is a footnote. A label that was code is empty by now.
+        ref = rf"^[ \t]*\[(?!\^)[^\]]*\]:[ \t]*\n?[ \t]*({angle}|\S+)"
+        targets += re.findall(ref, prose, re.M)
+        for target in targets:
+            target = target.removeprefix("<").removesuffix(">")
+            if re.match(r"[A-Za-z][\w+.-]*:|#|//", target):
+                continue
+            path = urllib.parse.unquote(re.split(r"[?#]", target, maxsplit=1)[0])
+            # A leading slash means the repository root, not that of the host.
+            base = ROOT if path.startswith("/") else doc.parent
+            found = (base / path.lstrip("/")).resolve()
+            if not (found.is_relative_to(ROOT.resolve()) and found.exists()):
+                errors.append(
+                    f"docs/{doc.name} links to {target}, which does not exist"
+                )
+    return errors
+
+
 def check_docs() -> int:
     """Every workflow is documented in .github/CI.md, and every documented one exists.
+
+    docs/README.md also names every file in src/, docs/ci.md every workflow, and
+    the relative links of docs/*.md resolve. Whether the text is still right is
+    left to review.
 
     The drift this catches is silent in both directions and neither direction
     fails anything else: a workflow added without a CI.md row is a gate nobody
@@ -771,6 +840,7 @@ def check_docs() -> int:
                 f".github/CI.md references .github/workflows/{ref}, which does not "
                 "exist -- a dead link or a stale claim"
             )
+    errors += _technical_readme_errors(ROOT / "docs", names)
     for ref in sorted(
         set(re.findall(r"(?:\.github|actions)/workflows/([\w.-]+\.ya?ml)", readme_text))
     ):
@@ -782,7 +852,7 @@ def check_docs() -> int:
     return report(
         "lint-docs-drift",
         errors,
-        f"{len(names)} workflow(s), all documented in .github/CI.md",
+        f"{len(names)} workflow(s), all documented in .github/CI.md and docs/ci.md",
     )
 
 

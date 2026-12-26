@@ -15,8 +15,9 @@ before you merge.
 
 - A failed run shows as a red check and uploads its artifacts. Nothing else
   notifies on pull request failures.
-- `ci-deep.yml` posts to Discord when a scheduled run fails. Manual and
-  release runs do not post.
+- `ci-deep.yml` posts to Discord when a job of a scheduled run fails, except
+  the `scanners` job, which has no such step. Manual and release runs do not
+  post.
 - `notify-scheduled-failure.yml` opens or comments on a tracking issue labelled
   `ci-scheduled-failure` when a scheduled `build-test.yml` run fails (cancelled
   runs are skipped). It is a separate `workflow_run` workflow, so its
@@ -127,9 +128,10 @@ track whatever upstream happens to be serving: an upstream release used to turn
 a green PR red with no diff, and two jobs in one run could disagree about the
 version. Read the file for the current values; this page does not repeat them.
 
-The file holds three nginx keys: mainline (the default build and the ci-deep
-mainline cell), stable (the ci-deep stable cell only) and the single version
-used by every single-version job, which tracks mainline. Angie is pinned to the
+The file holds three nginx keys: the single version used by every
+single-version job, which tracks mainline; stable, which only the
+`build-nginx-stable` job of `build-test.yml` builds (weekly or on request); and
+mainline, which `compute-versions.sh` writes and no job reads. Angie is pinned to the
 tarball from download.angie.software, not the GitHub tag archive, so its digest
 is not interchangeable with a github.com one. `bump.yml` owns moving the pins,
 using `.github/scripts/compute-versions.sh`.

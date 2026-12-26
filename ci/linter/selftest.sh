@@ -256,7 +256,7 @@ policy_ 0 clean docs
 # A `.yaml` workflow was invisible to every check: unchecked runner, unchecked
 # ports, undocumented gate.
 policy_ 1 bypass-yaml-extension runners
-policy_ 1 bypass-yaml-extension docs
+policy_msg_ bypass-yaml-extension docs 'probe\.yaml exists under \.github/workflows/ but is not mentioned in \.github/CI\.md'
 
 # An input expanded inside a composite action's run: is shell source.
 # Step 1 is a `uses:` step and step 2 reads the value from env: neither counts.
@@ -292,6 +292,97 @@ policy_msg_ docs-ci-dead-table-row docs '\.github/CI\.md references \.github/wor
 policy_msg_ docs-ci-dead-table-row docs '\.github/CI\.md references \.github/workflows/nospace\.yml'
 policy_msg_ docs-readme-dead-badge docs 'README\.md references \.github/workflows/nosuch\.yml'
 
+# docs/README.md names every source file, docs/ci.md every workflow, and the
+# links of docs/*.md resolve. Each case is one change to a copy of the clean
+# fixture.
+techroot="$(mktemp -d)" || exit 2
+tech_abort() { rm -rf "$techroot"; exit 2; }
+tech_() {  # tech_ <expected-exit> <grep-ere> <what> <command run in the copy>
+    local want="$1" want_re="$2" what="$3" out got=0
+    rm -rf "$techroot/tree"
+    cp -r ci/linter/fixtures/policy/clean "$techroot/tree" || tech_abort
+    mkdir "$techroot/tree/src"
+    (cd "$techroot/tree" && eval "$4") || tech_abort
+    out="$(WORKFLOW_POLICY_ROOT="$techroot/tree" \
+        python3 ci/linter/workflow_policy.py docs 2>&1)" || got=$?
+    if [ "$got" = "$want" ] && printf '%s\n' "$out" | grep -qE "$want_re"; then
+        echo "ok   technical readme: $what (exit $got)"
+    else
+        echo "FAIL technical readme: $what: expected exit $want matching /$want_re/, got $got" >&2
+        printf '%s\n' "$out" | sed 's/^/       | /' >&2
+        rc=1
+    fi
+}
+tech_ 0 'all documented' "query string on a local link passes" \
+    'printf "[q](ci.md?plain=1) [r](ci.md?plain=1#x)\n" >> docs/README.md'
+tech_ 0 'all documented' "angle-bracket link with a space passes" \
+    ': > "docs/a b.txt"; printf "[s](<a b.txt>)\n[t]: <a b.txt>\n" >> docs/README.md'
+tech_ 0 'all documented' "reference link with parentheses passes" \
+    ': > "docs/n(2).txt"; printf "[p]: n(2).txt\n[i](n(2).txt)\n" >> docs/README.md'
+tech_ 0 'all documented' "directory named like a part is skipped" \
+    'mkdir docs/old.md'
+# The backticks are literal Markdown.
+# shellcheck disable=SC2016
+tech_ 0 'all documented' "anchor, URL and code links pass" \
+    'printf "[a](#x) [b](https://e.invalid/n) [c](../README.md#x) \`[d](no.md)\`\n" >> docs/README.md'
+tech_ 1 'ci\.yml is not mentioned in docs/ci\.md' "workflow name removed" \
+    'sed -i "s/ci\.yml/x/g" docs/ci.md'
+tech_ 1 'new\.c is not mentioned in docs/README\.md' "source file not named" \
+    ': > src/new.c'
+tech_ 1 'links to no\.md, which does not exist' "dead link" \
+    'printf "[d](no.md)\n" >> docs/README.md'
+tech_ 1 'links to gone\.md, which does not exist' "dead reference link" \
+    'printf "[d]: gone.md\n" >> docs/README.md'
+tech_ 1 'links to no file\.md, which does not exist' "dead angle-bracket link" \
+    'printf "[d](<no file.md>)\n" >> docs/README.md'
+tech_ 1 'links to ci\.md\(a\(b\)\)' "nested parentheses are not cut to a prefix" \
+    'printf "[d](ci.md(a(b)))\n" >> docs/README.md'
+tech_ 1 'docs/ci\.md links to no\.md, which does not exist' "dead link in a part" \
+    'printf "[d](no.md)\n" >> docs/ci.md'
+# shellcheck disable=SC2016
+tech_ 0 'all documented' "wrapped and double-backtick code spans pass" \
+    'printf "see \`a\nb\` and \`[x](no.md)\`, or \`\`[y](no.md)\`\`\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 0 'all documented' "indented and long fences pass" \
+    'printf "\n  \`\`\`\n  [x](no.md)\n  \`\`\`\n\n\`\`\`\`\n\`\`\`\n[y](no.md)\n\`\`\`\`\n" >> docs/README.md'
+tech_ 0 'all documented' "footnote and commented link pass" \
+    'printf "\n[^1]: nothing here\n<!-- [x](no.md) -->\n" >> docs/README.md'
+tech_ 0 'all documented' "encoded and root-relative links pass" \
+    ': > "docs/p q.txt"; printf "[x](p%%20q.txt) [r](/README.md)\n" >> docs/README.md'
+tech_ 1 'links to /etc/hostname, which does not exist' "link to a host path" \
+    'printf "[x](/etc/hostname)\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 1 'links to gone\.md, which does not exist' "dead reference link with a code label" \
+    'printf "\n[\`x\`]: gone.md\n" >> docs/README.md'
+tech_ 1 'ci\.yml is not mentioned' "longer dotted names do not count" \
+    'sed -i "s/ci\.yml/pre.ci.yml ci.yml.in/g" docs/ci.md'
+tech_ 1 'ci\.yml is not mentioned' "a name in a comment does not count" \
+    'sed -i "s/ci\.yml/<!-- ci.yml -->/g" docs/ci.md'
+tech_ 1 'sub/deep\.c is not mentioned in docs/README\.md' "source file in a subdirectory" \
+    'mkdir src/sub && : > src/sub/deep.c'
+# shellcheck disable=SC2016
+tech_ 0 'all documented' "fence after a list marker passes" \
+    'printf "\n- \`\`\`\n  [x](no.md)\n  \`\`\`\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 1 'links to no\.md' "a list-marker fence does not swallow prose" \
+    'printf "\n- \`\`\`\n  a\n  \`\`\`\n\n[x](no.md)\n\n\`\`\`\nb\n\`\`\`\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 1 'links to no\.md' "a line with text does not close a fence" \
+    'printf "\n\`\`\`\n\`\`\`sh\n\`\`\`\n\n[x](no.md)\n\n\`\`\`\n\`\`\`\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 1 'links to no\.md' "a backtick in a comment opens no code span" \
+    'printf "\n<!-- a \` -->\n[x](no.md) \`y\`\n" >> docs/README.md'
+tech_ 1 'links to gone\.md' "reference target on the next line" \
+    'printf "\n[x]:\n  gone.md\n" >> docs/README.md'
+tech_ 1 'links to ci\.md>' "an unparsed target is not cut at a bracket" \
+    'printf "[x](ci.md>)\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 1 'which does not exist' "link that leaves the repository" \
+    'printf "[x](%s/etc/hostname)\n" "$(printf "../%.0s" {1..20})" >> docs/README.md'
+tech_ 1 'docs/README\.md is missing' "file removed" 'rm docs/README.md'
+tech_ 1 'docs/ci\.md is missing' "ci.md removed" 'rm docs/ci.md'
+rm -rf "$techroot"
+
 # A commit that only deletes CI.md or a workflow must still run the check.
 docsroot="$(mktemp -d)" || exit 2
 docs_git_() {
@@ -315,9 +406,12 @@ mkdir -p "$docsroot/ci/linter" "$docsroot/.github/workflows"
 cp ci/linter/lib.sh ci/linter/lint-docs-drift.sh ci/linter/workflow_policy.py "$docsroot/ci/linter/"
 cp ci/linter/fixtures/policy/clean/README.md "$docsroot/"
 cp ci/linter/fixtures/policy/clean/.github/CI.md "$docsroot/.github/"
+cp -r ci/linter/fixtures/policy/clean/docs "$docsroot/"
 cp ci/linter/fixtures/policy/clean/.github/workflows/*.yml "$docsroot/.github/workflows/"
 cp "$docsroot/.github/workflows/ci.yml" "$docsroot/.github/workflows/extra.yml"
 printf "\n| \`extra.yml\` | removed below |\n" >> "$docsroot/.github/CI.md"
+mkdir -p "$docsroot/ci/pqc" && : > "$docsroot/ci/pqc/linked.txt"
+printf '[p](../ci/pqc/linked.txt)\n' >> "$docsroot/docs/ci.md"
 if docs_git_ init -q && docs_git_ add -A && docs_git_ commit -qm fixture; then
     docs_staged_ 0 "nothing staged"
     docs_git_ rm -q .github/CI.md
@@ -325,6 +419,12 @@ if docs_git_ init -q && docs_git_ add -A && docs_git_ commit -qm fixture; then
     docs_git_ reset -q --hard
     docs_git_ rm -q .github/workflows/extra.yml
     docs_staged_ 1 "workflow deleted"
+    docs_git_ reset -q --hard
+    docs_git_ rm -q docs/README.md
+    docs_staged_ 1 "technical readme deleted"
+    docs_git_ reset -q --hard
+    docs_git_ rm -q ci/pqc/linked.txt
+    docs_staged_ 1 "linked file outside docs deleted"
 else
     echo "FAIL docs-drift staged: cannot build the fixture repository" >&2
     rc=1
