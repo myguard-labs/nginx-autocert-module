@@ -1,34 +1,358 @@
 # Technical README
 
-This document is for engineers who are new to this code, and for maintainers
-who want to know why something is the way it is. It explains how the module
-works, why, and what it does not do.
+How nginx-autocert works inside, why it is built this way, and what it does not
+do. The [README](../README.md) in the root of the repository is the user manual:
+installation, directives and daily use.
 
-It is not the user manual. For that and for the reference material, see:
+## Summary
 
-- [README.md](../README.md): installation, directives and daily use.
-- [API.md](API.md): the runtime certificate API for other modules.
-- [metrics.md](metrics.md): the metrics the module exposes.
-- [.github/CI.md](../.github/CI.md): the list of CI jobs and check names.
-- [ci/linter/README.md](../ci/linter/README.md): the project's own linters.
+**The problem.** A server that speaks TLS needs a certificate signed by a CA, and
+that certificate expires. With a separate ACME client, several things have to
+fit together: the client and its schedule, the way the server answers the check
+of the CA, the files both sides use, and usually a reload after each
+renewal.
+
+**The approach.** nginx-autocert is one module for nginx and Angie that does the
+whole job inside the server. You write `autocert on;` in a `server` block. The
+module takes the names from `server_name`, proves to the CA that the server
+controls them, stores the certificates on disk, serves them, and renews them
+before they expire. One worker process talks to the CA. All workers serve the
+certificates.
+
+**What sets it apart.**
+
+- *Nothing beside the server.* There is no second program and no scheduled job.
+- *No reload after a renewal.* Workers notice the new files and use them on a
+  later handshake.
+- *A key and its chain stay together.* A crash during a renewal never leads to a
+  key being served with the wrong chain. On Linux both files change in one step.
+- *Restraint towards the CA.* A failed name waits longer after each failure. An
+  accepted order that the CA delays is normally finished later, not requested
+  again.
+- *Names can arrive while the server runs.* Another module can ask for a
+  certificate for a host that is not in the configuration.
+- *Post-quantum beside classical.* Hybrid key exchange can be preferred, and
+  experimental builds can add an ML-DSA-65 certificate. A client without support
+  keeps getting the classical certificate.
+
+**What it does not do.**
+
+- It works on one order at a time, over all names and CAs. A slow CA or DNS wait
+  delays the orders behind it.
+- It does not fetch or staple OCSP responses and does not revoke certificates.
+- It does not speak to DNS providers. Validation over DNS, which wildcards need,
+  runs a program that you supply.
+- It does not encrypt private keys on disk.
+- On FreeBSD and Windows the two files do not change in one step. A crash there
+  can cost a repair or a new certificate.
+
+All limits are in one [table](#limits).
+
+**How it is checked.** Each pull request builds the module for nginx and Angie
+and runs unit tests, the same tests with memory checks, and on nginx complete
+issuance against a local test CA. It also runs static analysis, short fuzzing and a build
+on FreeBSD. [ci.md](ci.md) says for each check what it proves and what it does
+not.
 
 ## Contents
 
-- [Overview](#overview)
+- [Summary](#summary)
+- [Reading guide](#reading-guide)
+- [Design](#design)
+- [Limits](#limits)
+- [If you change this, also check that](#if-you-change-this-also-check-that)
 - [Source map](#source-map)
-- [Runtime](#runtime)
-- [Security](#security)
-- [Platforms and compatibility](#platforms-and-compatibility)
-- [CI](#ci)
-- [Keeping this file current](#keeping-this-file-current)
+- [Glossary](#glossary)
+- [Keeping these files current](#keeping-these-files-current)
 
-## Overview
+The parts, each in its own file:
 
-<!-- part: Overview -->
+| File | Subject |
+|---|---|
+| [runtime.md](runtime.md) | Processes, scheduling, locks, shared memory, the store, serving, metrics, the API for other modules |
+| [issuance.md](issuance.md) | Challenges, DNS hooks, retries, renewal information, account keys, post-quantum certificates, OCSP and revocation |
+| [security.md](security.md) | Trust boundaries, and what is not protected |
+| [platforms.md](platforms.md) | Operating systems, nginx and Angie, compilers, TLS libraries |
+| [ci.md](ci.md) | Each workflow: what it proves, when it runs, whether it blocks a merge |
+
+Reference material: [API.md](API.md) for modules that ask for certificates,
+[metrics.md](metrics.md) for the metrics, [.github/CI.md](../.github/CI.md) for
+the CI jobs and their check names, and
+[ci/linter/README.md](../ci/linter/README.md) for the linters of the project.
+
+## Reading guide
+
+| You are | Read |
+|---|---|
+| deciding whether to use the module | [Summary](#summary), [Limits](#limits), [What is not protected](security.md#what-is-not-protected), [platforms.md](platforms.md) |
+| an engineer who is new to this code | [Design](#design), [Source map](#source-map), then the part you work on |
+| a maintainer who asks why something is so | the section of that part; rejected designs and their reasons are there |
+| a coding agent | [Glossary](#glossary), the change [table](#if-you-change-this-also-check-that), then the rules in the section you change |
+
+In the parts, a rule has the word *must* or *never*, with its reason where one is
+recorded. "Not recorded" means that no source
+gives the reason; it is not an invitation to guess one.
+
+## Design
+
+Each section starts with a problem and ends with what the choice costs. The
+details are in the parts.
+
+### One worker talks to the CA
+
+A certificate order takes many network round trips and can wait for minutes. All
+workers need the result, but only one of them should do the work.
+
+The module runs its ACME client, the *driver*, in the event loop of worker 0. It
+needs no extra process and no extra privileges. The other workers do not take
+part; they only read what the driver produces.
+
+A reload or a binary upgrade makes this harder, because for a while two workers
+have the number 0. A lock file in the store decides which one is the driver. The
+kernel drops that lock when its owner dies, so a crash leaves nothing to clean
+up.
+
+The cost: ACME work and traffic share one event loop, so nothing in the driver
+may block. That is why work that could block, such as RSA key generation, goes to
+a thread pool where there is one.
+
+Details: [Processes](runtime.md#processes) and
+[One driver per store](runtime.md#one-driver-per-store).
+
+### Two paths between the workers
+
+The driver has two kinds of results, and each kind has its own path.
+
+```mermaid
+flowchart LR
+    CA[ACME CA]
+    client[TLS client]
+    other[Consumer module]
+    subgraph server [nginx or Angie]
+        w0[Worker 0: driver]
+        wn[All workers, also worker 0]
+        shm[(Shared memory)]
+    end
+    store[(Store on disk)]
+    w0 <-->|orders over HTTPS| CA
+    w0 -->|challenge answers| shm
+    w0 -->|key and chain| store
+    shm --> wn
+    store --> wn
+    other -->|asks for a runtime name| shm
+    shm --> w0
+    CA -->|validation| wn
+    client -->|handshake| wn
+```
+
+The point of the diagram: the driver never sends a worker a message. Short-lived
+state goes through shared memory, and certificates go through files.
+
+Challenge answers are short-lived and must be visible to every worker at once,
+because the CA can reach any of them. They go into shared memory. Certificates
+live for days or months and must survive a restart. They go into the store.
+
+The cost: a worker has to find out by itself that a file changed.
+
+Details: [Shared memory zones](runtime.md#shared-memory-zones) and
+[Challenges](issuance.md#challenges).
+
+### From a name to a handshake
+
+```mermaid
+flowchart TD
+    conf[Configuration: autocert on, server_name] --> sweep[Sweep: is a certificate due?]
+    api[Consumer module: runtime name] --> sweep
+    sweep -->|no| later[Look again at the next sweep]
+    later --> sweep
+    sweep -->|yes| order[New order at the CA]
+    order --> chal[Publish the challenge answer, CA validates]
+    chal --> fin[Make key and CSR, finalize the order]
+    fin --> down[Download and check the chain]
+    down --> stage[Write key and chain to the staging directory]
+    stage --> live[Put the pair in the live directory]
+    live --> hs[A later handshake sees new files and loads them]
+    live --> later
+```
+
+The point of the diagram: the first certificate and every renewal take the same
+path, and a certificate goes live only after it was downloaded, checked and
+written completely.
+
+Until the first certificate of a name exists, the server still has to start. It
+uses a self-signed bootstrap certificate, or the certificate that you configured.
+
+Details: [Scheduling and ordering](runtime.md#scheduling-and-ordering).
+
+### A pair must never be split
+
+A certificate is useless without its key, and the two are separate files. An
+early version replaced them one after the other, and a crash in between left a
+pair that did not match.
+
+The module now prepares the complete pair in a staging directory and swaps the
+directories. Where the file system of a Linux server cannot swap, the renewal
+waits and the old certificate stays, because a late renewal was judged better
+than a pair that does not match.
+
+The cost: the guarantee depends on the platform. FreeBSD and Windows cannot swap
+two directories, so each has its own sequence. A crash there can leave something
+to repair or to issue again, but a pair that does not match is never served.
+
+Details: [Store layout and crash safety](runtime.md#store-layout-and-crash-safety).
+
+### The handshake decides nothing expensive
+
+The handshake is where strangers meet the module. A client chooses the name it
+asks for, and it can ask for a different one each time.
+
+So a handshake never starts an order. It looks a name up, uses what the cache of
+the worker holds, and reads files at most once per second per name and a limited
+number of times per second in each worker. When the limit is reached, the client
+gets what the cache holds or the bootstrap certificate, and the load follows later.
+
+The cost: a renewed certificate can appear about a second late, and a load blocks
+its worker for the time it takes.
+
+Details: [Serving on the handshake path](runtime.md#serving-on-the-handshake-path).
+
+### Failing without hurting the account
+
+A CA limits how often an account may order. A name with broken DNS that is tried
+without pause uses up that limit for the names that work.
+
+```mermaid
+flowchart TD
+    due[Certificate is due] --> order[Order: challenge, finalize, download]
+    order -->|success| clear[Clear the hold of this name and key type]
+    order -->|long wait at the CA after finalize| keep[Keep order and key]
+    keep --> cont[Wait, then continue the same order]
+    cont --> order
+    order -->|failure| grow[Hold: 60 s, doubled per failure, at most 1 h]
+    grow --> ra{Retry-After on 429 or 503?}
+    ra -->|yes| longer[Hold until the later of the two times]
+    ra -->|no| wait[Wait out the hold]
+    longer --> due
+    wait --> due
+```
+
+The point of the diagram, for a configured name: a failed order comes back only
+after the later of the module's own hold and the time the CA asked for, and an
+accepted order is continued, not replaced.
+
+The hold is kept per name and key type, so one broken name does not hold the
+others.
+
+The cost: after you repair a name, it can take a while before the module tries
+again: up to an hour for a configured name, up to a day for a runtime name, and
+up to 24 hours when the CA asked for that wait.
+
+Details: [Retries, holds and Retry-After](issuance.md#retries-holds-and-retry-after)
+and [Kept orders](issuance.md#kept-orders-a-long-wait-at-the-ca).
+
+### Names that are not in the configuration
+
+A gateway for containers learns its host names while it runs. Another module
+knows those names; this one knows how to get certificates.
+
+The two share a zone in memory with a fixed, versioned layout. The other module
+writes a name and reads its state. It never sees a key, a path or a certificate.
+A version difference turns the integration off, instead of letting one module
+misread the memory of the other.
+
+The cost: these names can come from input that nobody reviewed, so they have
+limits that configured names do not have, and DNS validation is not used for
+them.
+
+Details:
+[Runtime names and the API for other modules](runtime.md#runtime-names-and-the-api-for-other-modules).
+
+### New cryptography beside the old
+
+Most clients and CAs cannot use post-quantum certificates yet. A server that
+replaced its classical certificate would lock them out.
+
+So post-quantum support is always an addition. Its order is separate, has a lower
+priority, and may fail without effect on the classical certificate. The same care
+applies to the account key: when the module moves an account to a new type of key,
+it keeps both keys until the CA has confirmed which one it uses.
+
+The cost: a second order, and a feature that stays experimental while CAs do not
+issue such certificates.
+
+Details:
+[Post-quantum cryptography (PQC)](issuance.md#post-quantum-cryptography-pqc) and
+[Account key rollover](issuance.md#account-key-rollover-to-ml-dsa-65).
+
+### Checks that have to be able to fail
+
+A check that cannot go red proves nothing. Important checks in CI therefore have
+a negative control: the same check on something broken, which has to fail. The
+FreeBSD job, for example, also runs with a broken store.
+
+The cost is time, so the slow checks run on a schedule and not on each pull
+request.
+
+Details: [ci.md](ci.md).
+
+## Limits
+
+| Subject | Limit | Details |
+|---|---|---|
+| Orders | One at a time, over all names and CAs | [Scheduling](runtime.md#scheduling-and-ordering) |
+| Orders | A hook or DNS wait holds up every other order | [DNS hooks](issuance.md#dns-hooks) |
+| Retries | A repaired name can wait up to 1 hour, a runtime name up to 1 day, or up to 24 hours when the CA asks | [Retries](issuance.md#retries-holds-and-retry-after) |
+| Retries | A reload forgets the holds of configured names and all kept orders | [Retries](issuance.md#retries-holds-and-retry-after) |
+| Kept orders | At most 32, for at most 48 hours, classical only | [Kept orders](issuance.md#kept-orders-a-long-wait-at-the-ca) |
+| Challenges | One type for the whole instance; no other type after a failed validation | [Challenges](issuance.md#challenges) |
+| Challenges | Wildcards only with `dns-01`; `tls-alpn-01` not behind a proxy that ends TLS | [Challenges](issuance.md#challenges) |
+| DNS hooks | Fixed propagation delay; the record is not checked | [DNS hooks](issuance.md#dns-hooks) |
+| Renewal hints (ARI) | Not used for classical certificates | [ARI](issuance.md#renewal-information-ari) |
+| OCSP, revocation | Not supported | [OCSP and revocation](issuance.md#ocsp-and-revocation) |
+| PQC certificates | Experimental builds only, ML-DSA-65 only; no preset CA is known to issue them (December 2026) | [PQC](issuance.md#post-quantum-cryptography-pqc) |
+| Key exchange | Hybrid needs nginx 1.29.2 or Angie 1.12.0, and TLS 1.3 | [PQC](issuance.md#post-quantum-cryptography-pqc) |
+| Runtime names | At most 64; no wildcards or IP addresses; removed after 7 idle days; 300 orders per 3 hours; 5 failures per name per hour | [Runtime names](runtime.md#runtime-names-and-the-api-for-other-modules) |
+| Serving | A change on disk can take about a second; a load blocks its worker | [Serving](runtime.md#serving-on-the-handshake-path) |
+| Store | The one-driver lock needs a file system where `flock` works | [One driver per store](runtime.md#one-driver-per-store) |
+| Store | A Linux file system without directory exchange defers renewals | [Store](runtime.md#store-layout-and-crash-safety) |
+| Store | Weaker crash guarantees on FreeBSD and Windows | [Store](runtime.md#store-layout-and-crash-safety) |
+| Keys | Not encrypted on disk; readable by `root`, the worker user and every module in nginx | [Security](security.md#what-is-not-protected) |
+| Metrics | The number of entries is capped; counters start again after a restart | [Metrics](runtime.md#metrics) |
+| `master_process off` | No issuance after a reload until a restart | [Processes](runtime.md#processes) |
+| Platforms | FreeBSD on amd64 only; Windows x64 with static linking only | [Operating systems](platforms.md#operating-systems) |
+| TLS library | OpenSSL 3.0.0 or later; other libraries are not built in CI | [TLS libraries](platforms.md#tls-libraries) |
+
+## If you change this, also check that
+
+Unit tests are in `ci/tests/unit/` and run with `bash ci/tests/unit/run.sh`.
+End-to-end (e2e) tests are in `ci/tests/e2e/`. The CI jobs are described in
+[ci.md](ci.md). Read the rules in the linked section first.
+
+| If you change | Also check | Tests | CI |
+|---|---|---|---|
+| [Scheduling](runtime.md#scheduling-and-ordering) in `ngx_autocert_driver.c` | the order of work, and that a hold still wakes the next sweep | `test_sched_rearm.c`, `test_runtime_pump.c`, `test_cert_read_due.c`, `test_ratecap.c`; `backoff.sh`, `renewal.sh`, `multi-ca.sh`, `runtime-scheduler.sh` | unit tests, e2e suite |
+| [Driver start, lock or reload](runtime.md#one-driver-per-store) | reload, crash and binary upgrade, `master_process off`, the Windows mutex | `test_win32_mutex_verdict.c`, `test_win32_singleton_name.c`; `worker0-driver.sh`, `single-process-reload.sh`, `reload-inflight.sh`, `reload-inflight-overlap.sh` | build and load, e2e suite, `windows-build.yml` |
+| [Claims](runtime.md#who-owns-a-claim) | both users of claims: the registry and the TLS-ALPN-01 store | `test_requests.c`, `test_alpn.c`; `runtime-pending-recovery.sh` | unit tests, e2e suite |
+| The layout or functions in `ngx_autocert_requests.h` | `NGX_AUTOCERT_API_VERSION`, [API.md](API.md), and modules that hold a copy | `test_requests.c`; `callback-cycle.sh`, `runtime-reload-path.sh` | guard suite, e2e suite |
+| [Store](runtime.md#store-layout-and-crash-safety) writes or paths | the sequence without `renameat2`, Windows, [Store layout](../README.md#store-layout) in the user manual | `test_runtime_store.c`, `test_driver_recover.c`, `test_store_open.c`, `test_owner_mode.c`; `store-certbot.sh`, `store-symlink-swap.sh` | unit tests, FreeBSD jobs, `windows-build.yml` |
+| [Challenges](issuance.md#challenges) | the default choice, HTTP/2 and HTTP/3, the ALPN choice for ordinary clients | `test_challenge.c`, `test_alpn.c`; `http01-challenge.sh`, `http01-authority.sh`, `tls-alpn-challenge.sh`, `tls-alpn-issue.sh`, `challenge-fallback.sh` | build and load, guard suite, e2e suite |
+| [DNS hooks](issuance.md#dns-hooks) | the hook contract in the user manual, stuck hooks, the Windows command line | `test_dns_notice.c`, `test_orphan_reap.c`, `test_win32_quote_arg.c`; `dns01-exec-hook.sh`, `mock-dns-hook-timeout-reset.sh` | unit tests, e2e suite, `windows-build.yml` |
+| [Retries, `Retry-After` or kept orders](issuance.md#retries-holds-and-retry-after) | configured names, runtime names and registrations each have their own rule | `test_http_date.c`, `test_bootstrap_delay.c`, `test_order_challenges.c`, `test_parked.c`; `retry-after.sh`, `mock-account-backoff.sh` | unit tests, e2e suite |
+| [Account keys](issuance.md#account-keys) or rollover | a crash at each step, a lost answer, an account that the CA forgot | `test_account_key.c`; `account-migration.sh`, `mock-account-lost.sh`, `eab-account.sh`; `ci/pqc/test-module-order.py` | unit tests, e2e suite, PQC shards |
+| [Checks of a new certificate](security.md#the-issued-certificate) | classical and PQC orders both use them | `test_validate_cert.c`; `cert-validate-reject.sh` | unit tests, e2e suite |
+| The HTTP client or a parser | log lines with values from the CA, and the fuzz targets, which cut the parser code from the sources | `test_http.c`, `test_json.c`, `test_acme_urlcmp.c`, `test_acme_logsafe.c`; `mock-origin-pin.sh`, `slowloris-read.sh` | unit tests, guard suite, e2e suite, `fuzzing.yml`, `lint.yml` |
+| [Serving](runtime.md#serving-on-the-handshake-path) | references held over a reload, two key types, the load limit | `test_worker_cache.c`, `test_slot_fresh.c`, `test_loadcap.c`; `tls-serve.sh`, `dual-cert-serve.sh`, `worker-cache-reload.sh` | build and load, e2e suite, `valgrind.yml`, `asan.yml` |
+| [PQC](issuance.md#post-quantum-cryptography-pqc) | that the classical certificate and its hold do not change | `test_ari.c`, `test_pqdue.c`, `test_pq_sched.c`, `test_pq_publish.c`, `test_pq_hooks.c`; `pqc-policy.sh`; `ci/pqc/run.sh` | unit tests, e2e suite, PQC jobs |
+| [Metrics](runtime.md#metrics) | [metrics.md](metrics.md), [the dashboard](grafana-autocert-dashboard.json), the fixed size of the order table | `test_metrics.c`; `metrics-endpoint.sh` | unit tests, e2e suite |
+| A directive or a default | the [directive reference](../README.md#directive-reference) and `CHANGES` | `config-rejects.sh`, `zero-config.sh` | guard suite, e2e suite |
+| The name or shape of a function | unit tests and fuzz targets cut some functions from the sources by name (`extract_*.sh`) | `test_slicer_guards.sh` | unit tests, `fuzzing.yml` |
+| The list of files in `src/` | the lists in `config`, and the [source map](#source-map) | `ci/linter/lint-docs-drift.sh` | `lint.yml` |
+| A workflow | [.github/CI.md](../.github/CI.md), [ci.md](ci.md), and the sync stamp of a shared file | `ci/linter/run-all.sh`, `ci/linter/selftest.sh` | `lint.yml`, Validation |
+| Versions of nginx, Angie or a tool | [Version pins](ci.md#version-pins) | `ci/tools/bump-versions.sh --dry-run` | all build jobs |
 
 ## Source map
 
-All sources are in `src/`. `.c` files with a header have their contract in that header.
+All sources are in `src/`. A `.c` file with a header has its contract in that header.
 
 | File | Contents |
 |---|---|
@@ -40,7 +364,7 @@ All sources are in `src/`. `.c` files with a header have their contract in that 
 | `ngx_autocert_driver.h` | Entry points of the driver (start, exit, reload). |
 | `ngx_autocert_account.c` | ACME account bootstrap and registration. |
 | `ngx_autocert_account.h` | Account contract. |
-| `ngx_autocert_order.c` | Order, authorisation, finalise, download and storage. |
+| `ngx_autocert_order.c` | Order, authorization, finalize, download and storage. |
 | `ngx_autocert_order.h` | Order contract. |
 | `ngx_autocert_acme.c` | Outbound HTTP/1.1 over TLS client for the CA. |
 | `ngx_autocert_acme.h` | Client contract. |
@@ -71,246 +395,47 @@ All sources are in `src/`. `.c` files with a header have their contract in that 
 | `ngx_autocert_timeconv.h` | Overflow-safe seconds-to-milliseconds conversion. |
 | `ngx_autocert_win32.h` | Windows versions of the file operations the store relies on. |
 
-## Runtime
+## Glossary
 
-<!-- part: Runtime -->
-
-## Security
-
-<!-- part: Security -->
-
-## Platforms and compatibility
-
-<!-- part: Platforms and compatibility -->
-
-## CI
-
-### What runs when, and what blocks a merge
-
-`ci.yml` is the only entry point for pull requests. It calls `build-test.yml`,
-`security-scanners.yml`, `fuzzing.yml`, `lint.yml` and `codeql.yml` as reusable
-workflows, and adds its own PQC and FreeBSD jobs. A called workflow has no
-`pull_request:` trigger of its own, because it would then run twice for one
-change. `ci.yml` has no `push:` trigger: the branch has to be up to date before
-merging, so the merge commit holds the tree that was already tested.
-
-Only one check is required for a merge: `Build&Test / Validation`. Every other
-check is advisory to GitHub, but a failure is still expected to be
-investigated before merging (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
-Job names that contain an nginx or Angie version change with each version bump,
-so they cannot be required checks.
-
-| Workflow | Runs on | Why it is where it is |
-|---|---|---|
-| `ci.yml` | pull request, manual | the single pull request gate |
-| `build-test.yml` | via `ci.yml`, push to `master`, daily, weekly, manual | build and behaviour tests on every change |
-| `security-scanners.yml` | via `ci.yml`, push to `master`, manual | static analysis on every change |
-| `fuzzing.yml` | via `ci.yml`, manual | short parser fuzzing on every change |
-| `lint.yml` | via `ci.yml` | the same checks as the pre-commit hook |
-| `codeql.yml` | via `ci.yml`, push to `master`, monthly, manual | data flow analysis |
-| `magnolia-live.yml` | pull request, daily | separate, so an outside service cannot fail required validation |
-| `windows-build.yml` | pull request (path filter), push to `master`, manual | separate, so a red result reads as "the Windows port broke" |
-| `ci-deep.yml` | release, monthly, manual | the slow checks |
-| `valgrind.yml` | manual | kept off pull requests so it does not occupy the shared runners |
-| `asan.yml` | weekly, manual | weekly because it builds from scratch on a shared runner |
-| `bump.yml` | weekly, manual | not a gate: it proposes new version pins |
-| `notify-scheduled-failure.yml` | after a scheduled `build-test.yml` run fails | separate, so pull request jobs never get `issues: write` |
-| `dependabot-automerge.yml` | every 30 minutes, manual | verifies dependency updates; never merges |
-
-Pull requests from forks run on GitHub-hosted runners. The self-hosted runners
-keep their state between jobs and are shared with the Debian package builds, so
-untrusted code must not run on them.
-
-### `ci.yml`: PQC and FreeBSD jobs
-
-| Jobs | What they prove | Negative control |
-|---|---|---|
-| PQC shards 1 to 3, PQC fixture | the experimental post-quantum build works against a local test CA; the fixture job is one stable check name that is red unless every shard passed | shard 1 runs `ci/pqc/test-controls.sh`: a wrong checksum and invalid shard or job counts must be rejected |
-| PQC package | the shared package backend works with nginx | `ci/pqc/test-package-controls.sh` |
-| PQC distro policy | the acceptance policy holds against the OpenSSL of Ubuntu 26.04 | none separate |
-| FreeBSD 14.5 and 15.2 | the module builds, loads and issues and renews in a real FreeBSD VM; FreeBSD has no `renameat2`, so the store takes its other commit path | a broken store must make the run fail |
-
-The PQC jobs do not prove interoperability with other implementations, browser
-trust, or issuance from a real CA (see `ci/pqc/README.md`).
-
-Local equivalent: `bash ci/pqc/run.sh`, with `PQC_SHARD`, `PQC_JOBS` and
-`PQC_SOURCE_DIR` to narrow it. The other commit path of the store can be
-exercised on Linux with `AUTOCERT_TEST_NO_RENAMEAT2=1`.
-
-### `build-test.yml`
-
-On every change it runs:
-
-- **Validation**: `bash -n`, `shellcheck`, the sync stamp check, a NUL byte
-  check, cppcheck, `git diff --check` and actionlint.
-- **Build and load** for nginx and Angie: the module builds, loads and passes
-  serve, lifecycle and binary upgrade tests without network access.
-- **Guard suite**: a module built for a matching ABI is accepted and one with a
-  changed struct layout is refused (a production crash came from a patched
-  struct); a production build rejects the `autocert_test_*` directives, hides
-  its helper symbols from other modules and exports the certificate hook;
-  timeouts for slow clients, QUIC cases, and the HTTP-01 authority check.
-- **Unit tests**, once plain and once with ASan and UBSan, so that sanitizer
-  findings show on the pull request and not only in the weekly soak.
-- **End-to-end tests** of nginx against the Pebble test CA. The cases run one
-  after another because their port ranges overlap.
-
-The daily run does Validation only, to catch changes in the runner toolchain.
-The Monday run also builds against the stable nginx version, which moves once
-a week at most. A manual run can ask for that build with `build_stable`.
-
-What it does not prove: nothing is issued by a real CA. Angie gets a build and
-load test on pull requests; its end-to-end tests are in `ci-deep.yml`, because
-they took about 11.5 minutes and exercise the same module logic.
-
-Negative controls include the mismatched ABI, the refused test directives and
-a second run of the HTTP-01 authority test with `autocert on` also set on the
-comparison server (`AC_AUTHORITY_AUTOCERT_ON=1`). Its "must not leak"
-assertions then have to flip, which shows that they are wired to something.
-
-Local equivalent: `bash ci/tests/unit/run.sh` (add `SANITIZE=1` for ASan and
-UBSan), `bash ci/tests/e2e/run-all.sh` with `SERVER_BIN` set (needs Docker for Pebble).
-
-### `security-scanners.yml`
-
-flawfinder (fails at level 4 and above), Semgrep (`p/c` and
-`p/security-audit`, warnings and errors fail), clang-tidy (`cert-*` and the
-security analyzer checks) and gitleaks over the full history. gitleaks runs on
-a GitHub-hosted runner.
-
-These read the code and do not run it, so they prove nothing about behaviour at
-run time. clang-tidy exists only in CI because it needs a configured nginx
-tree.
-
-Local equivalent: `ci/linter/lint-c.sh` and the pre-commit hook for gitleaks.
-
-### `fuzzing.yml`
-
-Builds libFuzzer targets for the JSON, HTTP and base64url parsers with clang
-and runs each for 30 seconds. Inputs are limited to 32768 bytes so that the
-allocation budget checks can trigger. A short run finds regressions, not deep
-bugs; the long run is in `ci-deep.yml`. A reusable workflow that nothing calls
-never goes red, which is why `ci.yml` calls it on every pull request.
-
-Local equivalent: `bash ci/fuzz/build.sh`. It compiles every harness with
-`-Werror` and checks that the fuzzing dictionary is current.
-
-### `lint.yml`
-
-Installs the linters, runs `ci/linter/selftest.sh`, the unit tests of the
-Dependabot tool, and then `ci/linter/run-all.sh` for every checker except `c`,
-which `security-scanners.yml` covers. The self-test is the negative control: it
-checks that the checkers go red on known bad input. A missing tool is an error,
-not a skip, and so is a selection that runs nothing.
-
-It is the same entry point as the pre-commit hook
-(`git config core.hooksPath .githooks`). See
-[ci/linter/README.md](../ci/linter/README.md).
-
-### `codeql.yml`
-
-CodeQL with the `security-extended` queries over `src/`. It does not use
-ccache, because CodeQL has to see every compilation. The analyze step succeeds
-even when it finds something, so `ci/linter/codeql-sarif-verdict.sh` fails the
-job on error-level results; `selftest.sh` checks both directions of that
-script. There is no local equivalent of the analysis itself.
-
-### `magnolia-live.yml`
-
-Requests EC and RSA certificates from a public test CA. It is advisory: when
-the service cannot be reached it skips and succeeds, unless `MAGNOLIA_STRICT=1`
-is set. The test CA validates nothing, so this does not prove that validation
-works. Local equivalent: `bash ci/tests/e2e/magnolia-live.sh` with
-`SERVER_BIN` set.
-
-### `windows-build.yml`
-
-Builds on Windows with MSVC and with MinGW. It runs on GitHub-hosted runners
-and is not a required check. It runs on pull requests only when a file that can
-break the Windows build changes.
-
-The MSVC job builds the module statically into nginx and then runs it: HTTP-01,
-DNS hook paths and timeout, store permissions and owner, the single-worker
-guarantee, and issuance and renewal for an IPv4 address against a native
-Pebble. The MinGW job builds, checks the TLS API lookup and does a directive
-smoke test. Negative control: `nginx -t` must reject a bogus directive. No
-local equivalent is recorded.
-
-### `ci-deep.yml`
-
-Never runs on pull requests. It holds the slow checks:
-
-| Job | What it does |
+| Term | Meaning here |
 |---|---|
-| fuzz | long fuzzing, 3600 seconds per target by default (`fuzz_seconds`) |
-| memcheck, helgrind | Valgrind soak tests of 600 seconds; `ci/tools/helgrind-selftest.sh` first proves that the semaphore suppression does not hide real races |
-| scanners | the static analysis gate again |
-| coverage | measures test coverage; no threshold, and a failure does not fail the run |
-| e2e-angie | the Pebble end-to-end tests on Angie |
-| build-clang | clang builds of nginx and Angie, dynamic and static, a dynamic nginx build with `-flto` under GCC and clang (checking that the objects really hold LTO code), module load and unit tests |
-| e2e-clang | the Pebble tests on the clang build; it waits for `e2e-angie` only so their ports do not collide |
+| ARI | ACME Renewal Information (RFC 9773): the CA says when it wants a certificate replaced. |
+| Bootstrap certificate | A self-signed certificate that lets a server start before its first real certificate exists. |
+| CA group | A CA with the configured names that use it. |
+| Challenge | How the CA checks control of a name: `tls-alpn-01`, `http-01` or `dns-01`. |
+| Claim | An entry in shared memory that says which process works on a name. |
+| Configured name | A name from `server_name` in the configuration. |
+| Consumer module | Another nginx module that asks for certificates through the API. |
+| Driver | The ACME client of the module. It runs in worker 0. |
+| Hold | A time before which a failed name or registration is not tried again. |
+| Incarnation | A value from the start time of a process, used to tell apart two processes with the same ID. |
+| Kept order | An accepted order that is continued after a long wait at the CA. |
+| Key type | The kind of certificate key: P-384, P-256 or RSA. |
+| Live directory | The directory in the store that holds the pair in use. |
+| Order | One request for a certificate at the CA (RFC 8555). |
+| Order slot | The place for the one order that can run at a time. |
+| Order table | The shared zone with the results of orders, for the metrics. |
+| Pair | A private key and its certificate chain. |
+| PQC | Post-quantum cryptography: here `X25519MLKEM768` for key exchange and ML-DSA-65 for certificates and account keys. |
+| Registry | The shared zone with the runtime names and their states. |
+| Renewal window | The time before expiry in which a certificate is due for renewal. |
+| Rollover | Replacing the account key at the CA. |
+| Runtime name | A name that a consumer module asked for while nginx runs. |
+| Snapshot | The stored ML-DSA-65 certificate with its header. |
+| Staging directory | `<domain>.tmp`, where a new pair is written before it goes live. |
+| Store | The directory with keys, certificates and account keys (`autocert_store_path`). |
+| Sweep | One pass of the driver over the names, looking for certificates that are due. |
 
-Clang and LTO builds are supported and have to work. No performance promise is
-made for either. Why these builds are checked here and not on every pull
-request is not recorded.
+## Keeping these files current
 
-Local equivalent: `ci/tools/soak.sh`, `ci/tools/coverage.sh` and
-`ci/tools/ci-build.sh`.
+A pull request that changes design, behaviour, limits or CI updates these files in
+the same pull request (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
 
-### `valgrind.yml` and `asan.yml`
+`ci/linter/lint-docs-drift.sh` checks three things: this file names every file in
+`src/`, [ci.md](ci.md) names every workflow in `.github/workflows/`, and every
+relative link in the Markdown files of `docs/` points at a file that exists. It
+cannot tell whether an explanation is still right. That is for the reviewer.
 
-`valgrind.yml` runs a 30 second Memcheck soak of HTTP-01 serving and of the
-worker cache across disconnect and reload. `asan.yml` first runs
-`ci/tools/soak-selftest.sh`, the control for the test harness, and then a
-30 second ASan and UBSan soak. Leak detection and ODR checking are off there;
-Valgrind is the tool that looks for leaks (see `ci/tools/sanitizer-env.sh`).
-Neither run covers more than the paths it drives.
-
-### `bump.yml`, `notify-scheduled-failure.yml`, `dependabot-automerge.yml`
-
-- `bump.yml` rewrites `.github/versions.env` with
-  `ci/tools/bump-versions.sh` and opens a pull request, so a new upstream
-  release arrives as a reviewable commit. It uses an organization token because
-  `GITHUB_TOKEN` cannot open pull requests there. Preview locally with
-  `--dry-run`.
-- `notify-scheduled-failure.yml` opens or comments on an issue labelled
-  `ci-scheduled-failure` when a scheduled "Build & Test" run fails or times
-  out.
-- `dependabot-automerge.yml` verifies pending updates of pinned actions and,
-  when enabled, repairs their sync stamps. It never merges. The reason is in
-  [.github/CI.md](../.github/CI.md). Its tool is
-  `ci/tools/dependabot_automerge.py`, tested by
-  `test_dependabot_automerge.py` in `lint.yml`.
-
-### Own linters
-
-[ci/linter/README.md](../ci/linter/README.md) lists each checker. Besides
-general linters there are checks of rules that only this repository knows:
-runner labels, port ranges, triggers and secrets of reusable workflows,
-documentation drift and sync stamps. Shared files under `.github/` carry a
-content hash (`ci/tools/sync-stamp.sh`) so that drift from the common project
-skeleton is visible.
-
-### Version pins
-
-| What | Pinned in |
-|---|---|
-| nginx and Angie versions and tarball checksums | `.github/versions.env`, moved by `bump.yml`; before this, a new upstream release could turn a green pull request red without any change in it |
-| GitHub actions | by commit SHA; Dependabot checks weekly with a 7 day cooldown (`.github/dependabot.yml`) |
-| ruff, Semgrep, actionlint | `ci/linter/install-linters.sh`; Semgrep also in the scanner jobs, actionlint also in Validation |
-| zizmor, codespell | deliberately not pinned (`install-linters.sh`) |
-| gitleaks | `security-scanners.yml` |
-| Pebble images | by digest in `ci/tests/e2e/image-pins.sh` |
-| PCRE2, zlib, OpenSSL for Windows | `windows-build.yml`; change `DEPS_KEY` with them |
-| PQC source archives | by checksum in `ci/pqc` |
-
-## Keeping this file current
-
-A pull request that changes design, behaviour, limits or CI updates this file
-in the same pull request (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
-
-`ci/linter/lint-docs-drift.sh` checks that every file in `.github/workflows/`
-and in `src/` is named here, and that every relative link in this file points
-at something that exists. It cannot tell whether an explanation is still right:
-that is for the reviewer. Refer to code by file and function name, not by line
-number, because line numbers go stale.
+Refer to code by file and function name, not by line number, because line numbers
+go stale. Give a reason only when it has a source, such as a comment, a commit or
+`CHANGES`. Otherwise write that it is not recorded.

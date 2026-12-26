@@ -729,34 +729,59 @@ def check_ports() -> int:
 # docs
 
 
-def _technical_readme_errors(doc: pathlib.Path, names: set[str]) -> list[str]:
-    """docs/README.md names every workflow and source file; its links resolve."""
-    text = doc.read_text(encoding="utf-8")
+def _technical_readme_errors(docs: pathlib.Path, names: set[str]) -> list[str]:
+    """The technical README set names the sources and workflows; links resolve.
+
+    docs/README.md names every source file, docs/ci.md every workflow, and the
+    relative links of every docs/*.md resolve.
+    """
     src = ROOT / "src"
     sources = {p.name for p in src.iterdir() if p.is_file()} if src.is_dir() else set()
-    errors = [
-        f"{name} is not mentioned in docs/README.md"
-        for name in sorted(names | sources)
-        if not re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text)
-    ]
-    # A link inside code is an example, not a link.
-    prose = re.sub(r"^(```|~~~).*?^\1", "", text, flags=re.M | re.S)
-    prose = re.sub(r"`[^`\n]*`", "", prose)
-    targets = re.findall(r"\]\(\s*<?([^)\s>]+)", prose)
-    targets += re.findall(r"^[ \t]*\[[^\]]+\]:[ \t]*<?([^\s>]+)", prose, re.M)
-    for target in targets:
-        if re.match(r"[A-Za-z][\w+.-]*:|#|//", target):
+    errors: list[str] = []
+    for part, wanted in (("README.md", sources), ("ci.md", names)):
+        doc = docs / part
+        if not doc.is_file():
+            errors.append(f"docs/{part} is missing")
             continue
-        if not (doc.parent / target.split("#", 1)[0]).exists():
-            errors.append(f"docs/README.md links to {target}, which does not exist")
+        text = doc.read_text(encoding="utf-8")
+        errors += [
+            f"{name} is not mentioned in docs/{part}"
+            for name in sorted(wanted)
+            if not re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text)
+        ]
+    for doc in sorted(docs.glob("*.md")):
+        if not doc.is_file():
+            continue
+        text = doc.read_text(encoding="utf-8")
+        # A link inside code is an example, not a link.
+        prose = re.sub(r"^(```|~~~).*?^\1", "", text, flags=re.M | re.S)
+        prose = re.sub(r"`[^`\n]*`", "", prose)
+        # A destination in angle brackets may contain spaces. An inline one
+        # may hold balanced parentheses, a reference definition any. A form
+        # this cannot parse is taken whole, so that it is reported, not passed.
+        angle = r"<[^<>\n]*>"
+        inline = r"(?:[^()\s>]|\([^()\s>]*\))+"
+        targets = re.findall(rf"\]\(\s*({angle}|{inline}(?=[\s)])|[^\s>]+)", prose)
+        ref = rf"^[ \t]*\[[^\]]+\]:[ \t]*({angle}|[^\s>]+)"
+        targets += re.findall(ref, prose, re.M)
+        for target in targets:
+            target = target.removeprefix("<").removesuffix(">")
+            if re.match(r"[A-Za-z][\w+.-]*:|#|//", target):
+                continue
+            path = re.split(r"[?#]", target, maxsplit=1)[0]
+            if not (doc.parent / path).exists():
+                errors.append(
+                    f"docs/{doc.name} links to {target}, which does not exist"
+                )
     return errors
 
 
 def check_docs() -> int:
     """Every workflow is documented in .github/CI.md, and every documented one exists.
 
-    docs/README.md also names every workflow and every file in src/, and its
-    relative links resolve. Whether its text is still right is left to review.
+    docs/README.md also names every file in src/, docs/ci.md every workflow, and
+    the relative links of docs/*.md resolve. Whether the text is still right is
+    left to review.
 
     The drift this catches is silent in both directions and neither direction
     fails anything else: a workflow added without a CI.md row is a gate nobody
@@ -797,11 +822,7 @@ def check_docs() -> int:
                 f".github/CI.md references .github/workflows/{ref}, which does not "
                 "exist -- a dead link or a stale claim"
             )
-    technical = ROOT / "docs" / "README.md"
-    if technical.is_file():
-        errors += _technical_readme_errors(technical, names)
-    else:
-        errors.append("docs/README.md is missing")
+    errors += _technical_readme_errors(ROOT / "docs", names)
     for ref in sorted(
         set(re.findall(r"(?:\.github|actions)/workflows/([\w.-]+\.ya?ml)", readme_text))
     ):
@@ -813,7 +834,7 @@ def check_docs() -> int:
     return report(
         "lint-docs-drift",
         errors,
-        f"{len(names)} workflow(s), all documented in .github/CI.md and docs/README.md",
+        f"{len(names)} workflow(s), all documented in .github/CI.md and docs/ci.md",
     )
 
 

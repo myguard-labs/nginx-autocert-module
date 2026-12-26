@@ -16,8 +16,8 @@
 #     the repo does not actually have.
 # The README keeps only its path-qualified dead-link check: a README link to a
 # workflow that is gone is a badge that 404s.
-# docs/README.md (the technical README) must name every workflow and every file
-# in src/, and each of its relative links must resolve.
+# docs/README.md (the technical README) must name every file in src/, docs/ci.md
+# every workflow, and each relative link of every docs/*.md must resolve.
 # This is a TEMPLATE repo: its CI.md is the specification nine sibling modules
 # are rolled out against, so a stale claim there propagates.
 #
@@ -31,7 +31,7 @@
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
 
-# Besides the checked files: what docs/README.md names (src/) or links to.
+# Besides the checked files: what docs/ names (src/) or links to.
 docs_re='^(\.github/workflows/.*\.ya?ml|\.github/CI\.md|README\.md'
 docs_re+='|CONTRIBUTING\.md|ci/linter/README\.md|docs/.*|src/.*)$'
 lint_collect "$docs_re" "$@" || exit 2

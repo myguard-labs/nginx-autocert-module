@@ -1,3 +1,3 @@
 # Technical README (fixture)
 
-The workflow is ci.yml. See [the user manual](../README.md).
+See [the CI part](ci.md) and [the user manual](../README.md).

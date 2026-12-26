@@ -292,8 +292,9 @@ policy_msg_ docs-ci-dead-table-row docs '\.github/CI\.md references \.github/wor
 policy_msg_ docs-ci-dead-table-row docs '\.github/CI\.md references \.github/workflows/nospace\.yml'
 policy_msg_ docs-readme-dead-badge docs 'README\.md references \.github/workflows/nosuch\.yml'
 
-# docs/README.md names every workflow and source file, and its links resolve.
-# Each case is one change to a copy of the clean fixture.
+# docs/README.md names every source file, docs/ci.md every workflow, and the
+# links of docs/*.md resolve. Each case is one change to a copy of the clean
+# fixture.
 techroot="$(mktemp -d)" || exit 2
 tech_() {  # tech_ <expected-exit> <grep-ere> <what> <command run in the copy>
     local want="$1" want_re="$2" what="$3" out got=0
@@ -311,19 +312,34 @@ tech_() {  # tech_ <expected-exit> <grep-ere> <what> <command run in the copy>
         rc=1
     fi
 }
+tech_ 0 'all documented' "query string on a local link passes" \
+    'printf "[q](ci.md?plain=1) [r](ci.md?plain=1#x)\n" >> docs/README.md'
+tech_ 0 'all documented' "angle-bracket link with a space passes" \
+    ': > "docs/a b.txt"; printf "[s](<a b.txt>)\n[t]: <a b.txt>\n" >> docs/README.md'
+tech_ 0 'all documented' "reference link with parentheses passes" \
+    ': > "docs/n(2).txt"; printf "[p]: n(2).txt\n[i](n(2).txt)\n" >> docs/README.md'
+tech_ 0 'all documented' "directory named like a part is skipped" \
+    'mkdir docs/old.md'
 # The backticks are literal Markdown.
 # shellcheck disable=SC2016
 tech_ 0 'all documented' "anchor, URL and code links pass" \
     'printf "[a](#x) [b](https://e.invalid/n) [c](../README.md#x) \`[d](no.md)\`\n" >> docs/README.md'
-tech_ 1 'ci\.yml is not mentioned in docs/README\.md' "workflow name removed" \
-    'sed -i "s/ci\.yml/x/g" docs/README.md'
+tech_ 1 'ci\.yml is not mentioned in docs/ci\.md' "workflow name removed" \
+    'sed -i "s/ci\.yml/x/g" docs/ci.md'
 tech_ 1 'new\.c is not mentioned in docs/README\.md' "source file not named" \
     ': > src/new.c'
 tech_ 1 'links to no\.md, which does not exist' "dead link" \
     'printf "[d](no.md)\n" >> docs/README.md'
 tech_ 1 'links to gone\.md, which does not exist' "dead reference link" \
     'printf "[d]: gone.md\n" >> docs/README.md'
+tech_ 1 'links to no file\.md, which does not exist' "dead angle-bracket link" \
+    'printf "[d](<no file.md>)\n" >> docs/README.md'
+tech_ 1 'links to ci\.md\(a\(b\)\)' "nested parentheses are not cut to a prefix" \
+    'printf "[d](ci.md(a(b)))\n" >> docs/README.md'
+tech_ 1 'docs/ci\.md links to no\.md, which does not exist' "dead link in a part" \
+    'printf "[d](no.md)\n" >> docs/ci.md'
 tech_ 1 'docs/README\.md is missing' "file removed" 'rm docs/README.md'
+tech_ 1 'docs/ci\.md is missing' "ci.md removed" 'rm docs/ci.md'
 rm -rf "$techroot"
 
 # A commit that only deletes CI.md or a workflow must still run the check.

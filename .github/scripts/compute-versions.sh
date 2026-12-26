@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sync-sha: dec2234912aea677cbd8ccf84ac3229cac6315ba82c363054b30d5ada87c7dba
+# sync-sha: 55454323b70d3864163bf1cde5ede114f2c3e32bffecdcb676460dadd2ca34c0
 # compute-versions.sh -- resolve the latest upstream versions + their sha256 and
 # rewrite .github/versions.env in place. Used by bump.yml (weekly). Prints a
 # short summary of what it resolved to stdout, which bump.yml quotes into the
@@ -102,12 +102,13 @@ cat > "$VERSIONS_FILE" <<EOF
 # Keep KEY=value, no spaces, no quotes -- this file is both \`source\`d by
 # ci/tools/ci-build.sh and \`cat\`d into \$GITHUB_ENV.
 
-# nginx mainline (odd minor) -- the default build everywhere; also the
-# ci-deep "mainline" matrix cell.
+# nginx mainline (odd minor). No job reads this pin; jobs build
+# NGINX_VERSION below, which tracks it.
 NGINX_MAINLINE=${NGX_MAINLINE}
 NGINX_MAINLINE_SHA256=${NGX_MAINLINE_SHA}
 
-# nginx stable (even minor) -- ci-deep "stable" matrix cell only.
+# nginx stable (even minor) -- only build-nginx-stable in build-test.yml
+# (weekly or on request).
 NGINX_STABLE=${NGX_STABLE}
 NGINX_STABLE_SHA256=${NGX_STABLE_SHA}
 
@@ -116,8 +117,8 @@ NGINX_STABLE_SHA256=${NGX_STABLE_SHA}
 NGINX_VERSION=${NGX_MAINLINE}
 NGINX_VERSION_SHA256=${NGX_MAINLINE_SHA}
 
-# Angie (webserver-llc) -- ci-deep "angie" matrix cell. Pinned to the tarball
-# from download.angie.software, NOT the GitHub tag archive: different bytes,
+# Angie (webserver-llc) -- used by build-test.yml and ci-deep.yml. Pinned to the
+# tarball from download.angie.software, NOT the GitHub tag archive: different bytes,
 # so this digest is not interchangeable with a github.com/webserver-llc one.
 # ANGIE_VERSION is the bare version; the upstream release tag is "Angie-<ver>".
 ANGIE_VERSION=${ANGIE}

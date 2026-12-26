@@ -15,8 +15,8 @@ requirement is unclear.
 - [ ] Code follows nginx style and matches the code around it.
 - [ ] Every new feature or bugfix ships a test in the same PR.
 - [ ] README updated in the same PR if behaviour changed.
-- [ ] [docs/README.md](docs/README.md) updated in the same PR if design,
-      behaviour, limits or CI changed.
+- [ ] [docs/README.md](docs/README.md) and the files beside it updated in the
+      same PR if design, behaviour, limits or CI changed.
 - [ ] Required CI checks pass. Investigate advisory failures.
 - [ ] Commit messages: imperative subject, body explains *why*.
       No AI co-author trailers.
@@ -146,10 +146,10 @@ a test will not be merged, and yes, we check.
   PRs grow moss while we find an afternoon to do them justice.
 - **Update the README in the same PR** when behaviour, directives, or
   defaults change. The README must never lag the default branch.
-- **Update [docs/README.md](docs/README.md) in the same PR** when design,
-  behaviour, limits or CI change. A lint check makes sure that it names every
-  workflow and source file; whether the explanation is still right is checked
-  in review.
+- **Update [docs/README.md](docs/README.md) and the files beside it in the same
+  PR** when design, behaviour, limits or CI change. A lint check makes sure that
+  every workflow and source file is named; whether the explanation is still
+  right is checked in review.
 - Changes to the default branch go through a PR. Pass the required checks
   and investigate advisory failures before merging.
 

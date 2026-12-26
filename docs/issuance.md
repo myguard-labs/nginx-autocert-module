@@ -1,0 +1,380 @@
+# Issuance: challenges, retries, account keys and PQC
+
+This file explains how the module obtains a certificate from a CA: how it proves
+control of a name, what it does when something fails, how it keeps its account
+at the CA, and how post-quantum certificates are added. It is part of the
+[Technical README](README.md), which has the summary, the design story and the
+[glossary](README.md#glossary). Scheduling, storing and serving are in
+[runtime.md](runtime.md).
+
+## Contents
+
+- [Challenges](#challenges)
+- [DNS hooks](#dns-hooks)
+- [Retries, holds and Retry-After](#retries-holds-and-retry-after)
+- [Kept orders: a long wait at the CA](#kept-orders-a-long-wait-at-the-ca)
+- [Renewal information (ARI)](#renewal-information-ari)
+- [Certificate keys when a CA refuses one](#certificate-keys-when-a-ca-refuses-one)
+- [Account keys](#account-keys)
+- [Account key rollover to ML-DSA-65](#account-key-rollover-to-ml-dsa-65)
+- [Post-quantum cryptography (PQC)](#post-quantum-cryptography-pqc)
+- [OCSP and revocation](#ocsp-and-revocation)
+
+## Challenges
+
+A challenge is how the CA checks that the requester controls a name. What each
+type needs from your network, and how the default is picked, is in the user
+manual under [Challenges](../README.md#challenges).
+
+**Choice.** The driver learns the token from the CA, publishes the answer, and
+only then tells the CA to validate. The CA can reach any worker, so the answer
+goes into shared memory or, for DNS, outside the server.
+
+| Type | Where the answer is | Who answers |
+|---|---|---|
+| `tls-alpn-01` (RFC 8737) | a self-signed challenge certificate and key in the zone `autocert_tls_alpn` | any worker, during the handshake |
+| `http-01` | token and key authorization in the zone `autocert_challenges` | any worker, on port 80 |
+| `dns-01` | a TXT record | your DNS, set up by your hook |
+
+One challenge type applies to the whole instance. A failed validation is never
+tried again with another type. There is one fallback, and it comes before
+validation: when the directive is not set and the CA offers no `tls-alpn-01` for
+a name, the order answers `http-01`.
+
+**HTTP-01.** The handler runs in the post-read phase of nginx, the first phase
+of a request. It used to be a content handler, and the configuration of a server
+could hide it. `proxy_pass` or `fastcgi_pass` replaced the content handler, and a
+catch-all `return 301` ended the request even earlier. The CA then got a redirect
+or a wrong body, and the module logged nothing. In the first phase no separate
+`location` is needed. The price is that location settings do not apply to
+challenge answers; [HTTP-01 handling](../README.md#http-01-handling) lists which.
+
+**TLS-ALPN-01.** The module notes at ClientHello that the client offered
+`acme-tls/1`. The certificate callback then presents the challenge certificate.
+To select that protocol the module installs its own ALPN callback. For ordinary
+clients it passes the choice to a copy of nginx's HTTP/1.1 and HTTP/2
+negotiation.
+
+Rule: a validation connection must never see the bootstrap certificate. Without a
+name, or without a challenge certificate for it, the handshake fails.
+
+**Default.** When the directive is not set, the module picks `tls-alpn-01` if
+every name of a server with autocert on has a `443 ssl` listener and no such
+server uses the `magnolia` preset. Otherwise it picks `http-01`. The full rules
+are in the
+[user manual](../README.md#challenge-tls-alpn-01-by-default). Why TLS-ALPN-01 is
+preferred is not recorded.
+
+Limits:
+
+- TLS-ALPN-01 cannot work behind a load balancer or CDN that ends TLS. Set the
+  challenge explicitly there.
+- Only `dns-01` can issue wildcards.
+- The HTTP-01 handler answers only on servers with `autocert` on.
+
+## DNS hooks
+
+The arguments, environment, timeout and the meaning of a failure are in the user
+manual under [DNS-01 hook contract](../README.md#dns-01-hook-contract).
+
+**Choice.** The module does not speak to DNS providers. For `dns-01` it computes
+the TXT value and runs a program that you name: once to add the record and once
+to remove it. After the add hook succeeds, it waits for the configured
+propagation delay and then asks the CA to validate.
+
+Rules:
+
+- A hook must never go through a shell, so that the record name and value are
+  never read as shell text. It is started with `fork` and `execve`, on Windows
+  with `CreateProcessW` in a Job Object.
+- A hook must never block the worker. It is a child of worker 0, and timers check
+  its exit with a non-blocking `waitpid`. An earlier version waited, blocking,
+  after it killed a stuck hook. A child that hangs in uninterruptible I/O, for
+  example on a dead network file system, does not die from `SIGKILL`. That wait
+  stalled the worker and blocked reload and shutdown. A child that cannot be
+  reaped at once is now set aside and reaped later.
+- `SIGCHLD` must be blocked while a hook runs, so that nginx's own child reaper
+  cannot take the exit status first.
+- On Unix the hook must start clean. The signal settings that nginx changed are
+  restored, standard input and output go to `/dev/null`, and other file
+  descriptors are closed. The hook does not inherit the sockets of the server.
+
+Limits:
+
+- The propagation delay is a fixed wait. The module does not check that the
+  record is visible.
+- The order in flight holds up all other orders in the meantime.
+- When the remove hook fails, the record stays in the DNS zone.
+
+## Retries, holds and Retry-After
+
+**Problem.** A name can fail for a long time: wrong DNS, a closed port 80, a rate
+limit or an outage at the CA. Trying again at once would use up the limits of
+the CA and repair nothing.
+
+**Choice.** A failed order or registration gets a *hold*: a time before which it
+is not tried again. The hold grows with repeated failures, up to a cap.
+
+**Consequence.** A repaired name is not tried again at once. It can wait up to
+one hour, a runtime name up to one day, or as long as the CA asked, at most 24
+hours.
+
+| What failed | Hold | A wait that the CA names | Cleared by |
+|---|---|---|---|
+| Order for one configured name and key type | 60 seconds, doubling, at most 1 hour (`ngx_autocert_backoff_update`) | `Retry-After` on `429` or `503` can make it longer | a successful order |
+| Order for one runtime name | 5 minutes, doubling, at most 1 day (`ngx_autocert_requests_set_state`) | a wait named on `429` or `503` replaces it | a successful order |
+| Registration of an account at one CA | 30 seconds, doubling, at most 1 hour; at most 60 seconds while the CA sends no HTTP answer | `Retry-After` in the error of the CA can make it longer | an issued certificate |
+
+Rules:
+
+- For a configured name or a registration, a `Retry-After` must never make the
+  module's own hold shorter. `ngx_autocert_backoff_hold` keeps the later time.
+- A `Retry-After` must be capped at 24 hours (`ngx_autocert_order_retry_delay`).
+  A number too large to parse counts as 24 hours. A malformed date is ignored.
+- A `429` without a usable `Retry-After` must still hold the name for 60 seconds,
+  so that a CA that limits the rate is not hammered. A `503` without one keeps
+  the normal hold (`ngx_autocert_order_note_retry_after`).
+- The same applies when the answer to a `newNonce` request is `429` or `503`.
+- An outage must not push the hold of a registration to an hour, because a retry
+  that gets no answer costs the CA little.
+
+**One CA does not block another.** The driver keeps an account and an HTTPS
+client per CA and registers the accounts one after the other. A CA that fails is
+skipped and tried again later. A hold that a CA asks for on any order also holds
+the [PQC](#post-quantum-cryptography-pqc) orders of that CA. It does not hold its
+other classical names, because each of those has its own hold.
+
+**Within one order.** Each HTTP request has a total deadline of 150 seconds. An
+order asks for the state of an authorization, and later of the finalized order,
+up to 180 times. The polls are one second apart, or further when the CA names a
+wait.
+
+Which state survives:
+
+| State | Reload | Restart |
+|---|---|---|
+| Holds of configured names and registrations, in the memory of worker 0 | lost | lost |
+| Rolling limits of runtime names, in the memory of worker 0 | lost | lost |
+| [Kept orders](#kept-orders-a-long-wait-at-the-ca), in the memory of worker 0 | lost | lost |
+| Holds of runtime names, in the shared zone | kept | lost |
+
+## Kept orders: a long wait at the CA
+
+**Problem.** After the CA has accepted the certificate request (finalize), it can
+ask for a long wait. A new order would spend the limits of the CA and request a
+certificate that the CA may already be making.
+
+**Choice.** When that wait is longer than 10 seconds, at the order poll or at the
+certificate download, a classical order ends its attempt but is *kept*: worker 0
+keeps the order URL and the private key. After the wait, the next attempt for the
+name continues the same order with the same key (`ngx_autocert_order_resume`).
+
+**Consequence.** The wait does not occupy the order slot, so other names go on,
+and no second `newOrder` is needed. The name gets a hold, but the wait does not
+count as a failure, neither in the [metrics](runtime.md#metrics) nor for the
+limits of runtime names. Continuing does not count against those limits either.
+
+Rules:
+
+- A kept order must only be continued with the account that created it.
+- A kept order must not start another wait later than 24 hours after its first
+  one, and must be dropped after 48 hours.
+- At most 32 orders are kept at once. When there is no free place, the attempt
+  fails as usual.
+- A kept order that the CA no longer has (`404`) ends.
+
+Limits:
+
+- A reload or restart drops all kept orders, and a new order follows.
+- ML-DSA-65 orders are not kept this way.
+
+## Renewal information (ARI)
+
+**Problem.** A CA can want a certificate replaced before the
+[renewal window](../README.md#renewal-window) of the module opens. ACME Renewal
+Information (ARI, RFC 9773) is how it says so.
+
+**Choice.** ARI is used for one thing: the stored ML-DSA-65 certificate of the
+separate [PQC](#post-quantum-cryptography-pqc) order. Classical certificates
+renew by their local window and never ask for `renewalInfo`.
+
+**Consequence.** A hint can move the renewal of a PQC certificate earlier, never
+later. A hostile or broken `renewalInfo` answer cannot delay it past the local
+window.
+
+Rules:
+
+- The renewal time must be the earlier of the hint and the local time.
+- A hint must be used only for the certificate named in the request (the RFC 9773
+  certificate identifier), not for a later certificate with the same validity.
+- Any error must fall back to the local window.
+
+How it works (`ngx_autocert_ari_fetch` and `ngx_autocert_ari_done` in
+`src/ngx_autocert_driver.c`; parsing in `src/ngx_autocert_ari.h`):
+
+1. The fetch needs a `renewalInfo` URL in the directory of the CA.
+2. From an accepted `suggestedWindow` the module takes a time derived from the
+   name, so that names spread over the window.
+3. The `Retry-After` of the answer sets the next fetch, kept between 1 and 24
+   hours, or 6 hours without a usable one. The minimum of one hour keeps a long
+   list of names from polling the CA hard. The next fetch is never later than the
+   local renewal time.
+4. An answer that cannot be used and is not `429` or `5xx`, such as a `404` or an
+   invalid window, is tried again after 6 hours whatever its `Retry-After` says.
+   RFC 9773 treats it as a long-term error.
+5. A transport error, `429` or `5xx` concerns the CA as a whole and holds further
+   `renewalInfo` fetches to it.
+
+Limit: an early replacement request from the CA is not seen for classical
+certificates. The reason for that restriction is not recorded.
+
+## Certificate keys when a CA refuses one
+
+**Problem.** ACME has no way to ask a CA which types of certificate key it
+accepts. A client can only try and be refused.
+
+**Choice.** The default is P-384. When a CA refuses that default key, the order
+is finalized once more with a P-256 key. The log gives the reason of the CA.
+
+Rule: a key type that is set with `autocert_key_type` must never be replaced,
+because the operator chose it.
+
+## Account keys
+
+**Problem.** The account key is the identity of the module at a CA. Losing it,
+mixing it between CAs or leaving half a file behind stops issuance.
+
+**Choice.** There is one account key per CA, in its own directory under the
+store. It is created once and replaced only by a confirmed
+[rollover](#account-key-rollover-to-ml-dsa-65). New keys are ECDSA P-384.
+
+**Consequence.** CAs do not share a key, and the key survives reloads and
+restarts as long as the store does. Paths and permissions are in the user manual
+under [Account keys](../README.md#account-keys).
+
+Rules:
+
+- A crash must never leave a partial `account.key`. A new key is written and
+  flushed as `account.key.next.tmp` and only then renamed.
+- A key file must be a regular file, owned by the user of the worker, without
+  group or other permissions. Otherwise it is rejected. Windows has its own
+  [owner rule](security.md#the-store).
+- A key of an unsupported type is a load error and must never be overwritten.
+- An existing EC key on another supported curve keeps working. It is reported,
+  not replaced.
+
+When a CA answers `accountDoesNotExist`, the module registers again with the same
+key, after the [holds of a registration](#retries-holds-and-retry-after).
+External Account Binding is set with `autocert_eab_kid` and
+`autocert_eab_hmac_key`.
+
+An existing ML-DSA-65 `account.key` is used as such (RFC 9964). The module does
+not create one, except during a rollover.
+
+## Account key rollover to ML-DSA-65
+
+`autocert_pqc_account_rollover` is off by default and exists only in lab builds
+(`AUTOCERT_EXPERIMENTAL=1`). It uses ACME `keyChange` to move a P-256 or P-384
+account to ML-DSA-65. The account URL and any External Account Binding stay. The
+conditions and the recovery procedure are in the user manual under
+[Lab: account key rollover](../README.md#lab-account-key-rollover).
+
+**Problem.** The request can reach the CA while its answer is lost. The module
+then does not know which key the CA has.
+
+**Choice.**
+
+1. The new key is saved durably as `account.key.next`, with the account URL,
+   **before** `keyChange` is sent.
+2. A definitive rejection keeps the old key in use.
+3. Every answer that does not prove one outcome is *uncertain*. Both keys are
+   kept, and orders for that CA wait until the CA confirms which key it has.
+4. The new key replaces `account.key` only after the CA confirmed it.
+
+Rule: the module must never discard a key while the CA might have bound the
+account to it.
+
+**Consequence.** A rollover that cannot start for a local reason (making, saving
+or sending the key) also holds the orders of that CA. It is tried again after 30
+seconds, with growing holds up to one hour. Without a thread pool it waits for a
+restart. Certificates that are already issued stay in use.
+
+Limits:
+
+- A change that the CA never applied can stay pending until an operator follows
+  the manual recovery.
+- Turning the directive off does not release the waiting orders.
+- A changed contact address is not sent to an existing account.
+
+## Post-quantum cryptography (PQC)
+
+**Problem.** Support for post-quantum cryptography differs by TLS library, by
+client and by CA. Most clients and CAs still need classical keys.
+
+**Choice.** Classical ECDSA and RSA certificates stay the base. PQC is added
+beside them: hybrid key exchange, and in experimental builds a second, separate
+ML-DSA-65 order.
+
+**Consequence.** A client without PQC support keeps getting the classical
+certificate. A PQC order that fails does not replace the classical certificate
+and does not add to its hold.
+
+| `autocert_pqc` | Effect |
+|---|---|
+| `auto` (default) | The group selection of the library stays as it is. |
+| `off` | The PQC features of the module are disabled. Groups that the library or the operator enabled stay on. |
+| `hybrid` | Prefers `X25519MLKEM768` for TLS 1.3. Classical clients can still connect. |
+| `require` | `nginx -t` fails for managed servers, because strict PQC cannot be enforced in a normal build. |
+
+Rules:
+
+- `require` must never fall back to classical for a managed certificate. This is
+  why it is refused when it cannot be enforced.
+- An `ssl_ecdh_curve` other than `auto`, or `ssl_conf_command Groups` or
+  `Curves`, must win over `hybrid`.
+- A PQC order has a lower priority than an ordinary renewal. While it waits on a
+  timer it must release the order slot, and it must not send a second `newOrder`
+  when it goes on (`ngx_autocert_order_pause`).
+- A PQC certificate must only be served to a TLS 1.3 client that supports
+  ML-DSA-65 and signals trust in the path, and only while the certificate is
+  valid and covers the name. Every other case uses EC or RSA.
+
+**What the library offers.** `nginx -t` fails when the library lacks what a
+setting needs. `hybrid` without `X25519MLKEM768` only warns. When a server has
+`autocert on`, each load of the configuration logs what the library offers
+(`ngx_http_autocert_log_tls_report`; the probe is
+`src/ngx_autocert_tls_caps.c`).
+
+**PQC certificates (experimental).** The directives `autocert_pqc_profile`,
+`autocert_pqc_account_rollover` and `autocert_pqc_mtc_ca` exist only in a module
+configured with `AUTOCERT_EXPERIMENTAL=1`. `autocert_pqc_profile` names one ACME
+directory, one profile and `ML-DSA-65`.
+
+- The order needs a build with threads and a CA that advertises the profile.
+- The certificate itself is stored first. Up to two alternate chains, offered
+  with `Link: rel="alternate"`, are fetched afterwards. They have their own
+  request budget and come only from the host and port of the CA directory.
+- Renewal follows the lifetime of the stored certificate and
+  [ARI](#renewal-information-ari), not `autocert_renew_before`.
+- A CA that declines the profile is not asked again for that name for 12 hours.
+
+Limits:
+
+- The module orders ML-DSA-65 only, no other ML-DSA parameter set.
+- At the time of writing (December 2026), none of the preset CAs is known to
+  issue ML-DSA-65 certificates.
+- Runtime names stay classical.
+- Hybrid key exchange needs stock nginx 1.29.2 or later, or Angie 1.12.0 or
+  later. It does not change TLS 1.2.
+
+Details and the rules for choosing a certificate per client are in the user
+manual under [Post-quantum (PQC)](../README.md#post-quantum-pqc).
+
+## OCSP and revocation
+
+The module has no OCSP code: it does not fetch or staple OCSP responses for the
+certificates it issues. It does not revoke certificates either. The reason is not
+recorded.
+
+To revoke a certificate, use another ACME client (RFC 8555 section 7.6) or the
+tools of the CA.
