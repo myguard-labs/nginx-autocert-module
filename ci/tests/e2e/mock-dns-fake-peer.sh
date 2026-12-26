@@ -914,10 +914,19 @@ fi
 # ever report BOTH a failure and a success for the same attempt window. We
 # already assert a hard issuance count above; here we also make sure no
 # "order did not become valid" (order-level double-terminal bug) appeared.
-DOUBLE_TERMINAL=0
-[ -f "$LOG" ] && DOUBLE_TERMINAL=$(grep -c "autocert: order did not become valid" "$LOG" || true)
-DOUBLE_TERMINAL=${DOUBLE_TERMINAL:-0}
-echo "info: order-did-not-become-valid lines: $DOUBLE_TERMINAL (informational; retries surfaced as resolve failures here, not order-poll failures)"
+# grep exits 1 for no match; anything above means the log was not inspected.
+grep_rc=0
+DOUBLE_TERMINAL=$(grep -c "autocert: order did not become valid" "$LOG") || grep_rc=$?
+[ "$grep_rc" -le 1 ] || {
+	echo "::error::cannot read $LOG to check for order-poll failures"
+	exit 1
+}
+[ "$DOUBLE_TERMINAL" -eq 0 ] || {
+	echo "::error::$DOUBLE_TERMINAL 'order did not become valid' line(s); retries here must surface as resolve failures, not order-poll failures"
+	grep "autocert: order did not become valid" "$LOG"
+	exit 1
+}
+echo "✓ no 'order did not become valid' line"
 
 # ---- Resource neutrality --------------------------------------------------
 echo "== resource neutrality: fd count after the full failure/recovery cycle =="

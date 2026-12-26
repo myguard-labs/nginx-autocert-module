@@ -312,7 +312,8 @@ Changes unreleased
        cannot be copied, or if serving would refuse the key, the other key
        type is issued again. Files left out are kept in "<domain>.~N~"
        beside the certificate directory; the error log gives the reason and
-       the directory.
+       the directory. For a wildcard name longer than 242 characters a short
+       hashed name replaces <domain>.
 
     *) Change: with autocert_challenge unset, the module now uses
        tls-alpn-01 instead of http-01 when every name of a server with
@@ -373,8 +374,9 @@ Changes unreleased
        every later one until the certificate expired. Unknown files,
        subdirectories and symlinks now stay in the certificate directory
        across renewals. An entry that cannot be moved back is kept in
-       "<domain>.~1~" to "<domain>.~9~" next to it, with a warning. A
-       temporary directory that cannot be removed is now logged.
+       "<domain>.~1~" to "<domain>.~9~" next to it, with a warning; for a
+       wildcard name longer than 242 characters a short hashed name replaces
+       <domain>. A temporary directory that cannot be removed is now logged.
 
     *) Bugfix: a worker could crash on the first new runtime certificate
        request after a reload that unloaded, or loaded from another path, the

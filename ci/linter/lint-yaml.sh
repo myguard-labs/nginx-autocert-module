@@ -74,10 +74,15 @@ say "yamllint"
 # top of this script; error-level findings still block.
 #
 # The output is captured rather than streamed so it can be both counted and
-# printed; yamllint's own exit status is deliberately ignored.
-yaml_out="$(yamllint -f parsable "${FILES[@]}" 2>&1 || true)"
+# printed. Without --strict yamllint exits 0 on warnings, so a non-zero exit
+# with no [error] line means it failed and the files were not all checked.
+yaml_rc=0
+yaml_out="$(yamllint -f parsable "${FILES[@]}" 2>&1)" || yaml_rc=$?
 [ -n "$yaml_out" ] && printf '%s\n' "$yaml_out"
 if printf '%s\n' "$yaml_out" | grep -q '\[error\]'; then
+    rc=1
+elif [ "$yaml_rc" -ne 0 ]; then
+    echo "lint-yaml: yamllint failed (exit $yaml_rc)" >&2
     rc=1
 fi
 

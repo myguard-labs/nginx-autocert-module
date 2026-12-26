@@ -1,4 +1,4 @@
-# sync-sha: b3029d10dcd312a56570412f0a1d90c364fbd1d9eb1a93a7b93730d36c266732
+# sync-sha: d1b88b564b76aca2745ad93caec08f4d658d57ae9f5222b4ae8e25187235f633
 name: Security scanners
 
 # Static / security scanners gate on every PR/push — flawfinder, clang-tidy
@@ -57,11 +57,10 @@ jobs:
           # site together; ci/linter/README.md lists them.
           if command -v pipx >/dev/null; then
             pipx install --quiet 'semgrep==1.169.0'
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           else
             pip3 install --quiet --user --break-system-packages 'semgrep==1.169.0'
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Configure nginx src tree (clang-tidy headers)
         run: |
           set -euo pipefail

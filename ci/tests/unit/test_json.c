@@ -38,6 +38,21 @@ static ngx_log_t   test_log;
     } while (0)
 
 
+/* Linked with -Wl,--wrap=ngx_pnalloc: the parser takes its string buffers,
+ * and nothing else, from ngx_pnalloc. */
+static size_t  pnalloc_bytes;
+
+void *__real_ngx_pnalloc(ngx_pool_t *p, size_t size);
+void *__wrap_ngx_pnalloc(ngx_pool_t *p, size_t size);
+
+void *
+__wrap_ngx_pnalloc(ngx_pool_t *p, size_t size)
+{
+    pnalloc_bytes += size;
+    return __real_ngx_pnalloc(p, size);
+}
+
+
 static int
 streq(ngx_str_t *s, const char *lit)
 {
@@ -500,6 +515,35 @@ test_string_span_prescan(void)
 
 
 static void
+test_string_alloc_size(void)
+{
+    /*
+     * Each string buffer is sized to its own span. Sized to the rest of the
+     * document instead, the requests for many short strings add up to far
+     * more than the document.
+     */
+    char                        doc[1024];
+    size_t                      len = 0;
+    ngx_uint_t                  i;
+    ngx_autocert_json_value_t  *v;
+
+    doc[len++] = '[';
+    for (i = 0; i < 100; i++) {
+        memcpy(doc + len, i ? ",\"ab\"" : "\"ab\"", i ? 5 : 4);
+        len += i ? 5 : 4;
+    }
+    doc[len++] = ']';
+
+    pnalloc_bytes = 0;
+    v = ngx_autocert_json_parse(pool, (u_char *) doc, len);
+    CHECK(v != NULL && v->type == NGX_AUTOCERT_JSON_ARRAY,
+          "array of short strings parses");
+    CHECK(pnalloc_bytes >= 200 && pnalloc_bytes <= len,
+          "string buffers together are no larger than the document");
+}
+
+
+static void
 test_depth_limit(void)
 {
     /* Nesting beyond the bound must be rejected, not recurse unbounded. */
@@ -644,6 +688,7 @@ main(void)
     test_no_overread();
     test_unicode_edge_bounded();
     test_string_span_prescan();
+    test_string_alloc_size();
     test_depth_limit();
     test_parse_status();
 

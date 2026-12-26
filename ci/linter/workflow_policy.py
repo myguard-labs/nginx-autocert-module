@@ -352,8 +352,9 @@ def _body(node: dict) -> str:
     """A job node re-serialised, for the substring questions asked below.
 
     The job SPLIT is structural (see jobs()); only the "does this job mention
-    the driver / --port" questions are textual, and those are asked of this
-    normalised dump rather than of the file. Two consequences, both wanted: a
+    the driver" questions are textual, and those are asked of this
+    normalised dump rather than of the file (--port is read from the `run:`
+    text, see _steps). Two consequences, both wanted: a
     comment can no longer hide a job from the split -- `runtime: # note` used
     to yield ZERO jobs and a cheerful "no runtime-bearing jobs" -- and a port
     mentioned only in a comment no longer counts as a declaration.
@@ -442,6 +443,34 @@ def _order_finding(where: str, node: dict) -> str | None:
 _PREFIX_WORD_RE = re.compile(r"(?:export|env|sudo|time|command|nice)[ \t]+")
 _ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(\S*)[ \t]*")
 _PORT_NAME_RE = re.compile(r"AC_TEST_PORT[0-9]*")
+# The --port option itself, and the only argument allowed to follow it.
+_PORT_OPT_RE = re.compile(r"(?<![\w-])--port(?![\w-])")
+# Single quotes are left out: the shell would not expand the name.
+_BAND_ARG_RE = re.compile(r"(?:[ \t=]|\\\n)+\"?\$\{?TEST_BASE_PORT(?!\w)")
+# A heredoc body; group 3 keeps the rest of the line that opened it.
+_HEREDOC_RE = re.compile(
+    r"""(?<!<)<<-?[ \t]*\\?(["']?)([A-Za-z_]\w*)\1([^\n]*)\n.*?^[ \t]*\2$""",
+    re.S | re.M,
+)
+# A quoted or escaped span (group 1, kept), else a shell comment (dropped).
+_SHELL_COMMENT_RE = re.compile(
+    r"""(\\.|'[^']*'|"(?:\\.|[^"\\])*")|(?<![^\s;&|()])#[^\n]*""", re.S
+)
+
+
+def _passes_port(run: str) -> bool:
+    """True if `run` has a --port that is shell code: not in a comment, a
+    heredoc body or a quoted string of several words (message text)."""
+    code = _SHELL_COMMENT_RE.sub(r"\1", _HEREDOC_RE.sub(r"\3", run))
+    text = [
+        m.span()
+        for m in _SHELL_COMMENT_RE.finditer(code)
+        if m[1] and m[1][0] in "'\"" and len(m[1].split()) > 1
+    ]
+    return any(
+        not any(start < opt.start() < end for start, end in text)
+        for opt in _PORT_OPT_RE.finditer(code)
+    )
 
 
 def _inline_ports(run: str) -> list[tuple[str, str]]:
@@ -599,13 +628,19 @@ def _check_port_node(
         bands[port] = (where, "TEST_BASE_PORT")
 
     # A declared band that is not passed through is decoration: the
-    # driver still binds its default.
-    if starts_runtime and "--port" not in body:
+    # driver still binds its default. Read the raw step text without shell
+    # comments: `body` cannot tell a comment or a longer option from a --port.
+    if not starts_runtime:
+        return
+    code = "\n".join(_SHELL_COMMENT_RE.sub(r"\1", run) for run in _steps(node))
+    if not any(_passes_port(run) for run in _steps(node)):
         errors.append(
             f"{where} declares TEST_BASE_PORT but never passes --port; "
             "the driver would bind its default anyway"
         )
-    if starts_runtime and "TEST_BASE_PORT" not in body.split("--port")[-1][:40]:
+    if any(
+        not _BAND_ARG_RE.match(code, opt.end()) for opt in _PORT_OPT_RE.finditer(code)
+    ):
         errors.append(
             f"{where} passes --port with something other than "
             "$TEST_BASE_PORT -- the declaration and the bind must be "
@@ -623,10 +658,10 @@ def _register_workflow_env_band(
 
     A workflow-level `env:` sits on `doc`, one level above every job node
     `jobs()` hands out, so a job's own `_body(node)` dump never contains it --
-    the same false-positive shape an action-level `env:` has one level up
-    over `runs.steps`. Registering it here, once per FILE rather than once
-    per JOB, is what keeps N jobs sharing one declaration from colliding with
-    each other; `_check_port_node` recognizes a job's own match on an
+    a false positive on a shared declaration. Registering it here, once per
+    FILE rather than once per JOB, is what keeps N jobs sharing one declaration
+    from colliding with each other; `_check_port_node` recognizes a job's own
+    match on an
     already-file-registered port as its inherited declaration (see its
     docstring) and neither re-registers nor collides on it.
     """
@@ -695,17 +730,14 @@ def check_ports() -> int:
         if not isinstance(steps, list):
             continue
 
-        # Action-granularity, mirroring the job-level treatment above: an
-        # action-level `env:` sits on `doc`, not on any one step, and a
+        # Action-granularity, mirroring the job-level treatment above: a
         # declare-then-bind split across two sibling steps is invisible if
-        # each step's body is checked in isolation. Rooting the body dump
-        # at `doc` (which contains `runs`, which contains every step) puts
-        # the whole action's declarations and every step's binder calls in
-        # ONE substring search, closing both the action-level-env false
-        # positive and the cross-step-declaration false negative. The order
-        # check gets the same treatment: `runs` carries exactly the `steps`
-        # list `_order_finding` wants, so the verifier-precedes-binder rule
-        # applies to the action as a whole instead of going unchecked.
+        # each step's body is checked in isolation, so the body dump covers
+        # all of `runs.steps` at once. Action metadata has no top-level
+        # `env:`, so one there declares nothing: GitHub would never set
+        # TEST_BASE_PORT from it. The order check gets the same treatment:
+        # `runs` carries exactly the `steps` list `_order_finding` wants, so
+        # the verifier-precedes-binder rule applies to the action as a whole.
         rel = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
         where = str(rel)
 
@@ -714,7 +746,7 @@ def check_ports() -> int:
             errors.append(order)
 
         _check_port_node(
-            where, runs, _body(doc), bands, errors, "ALL workflows and actions"
+            where, runs, _body(runs), bands, errors, "ALL workflows and actions"
         )
 
     return report(

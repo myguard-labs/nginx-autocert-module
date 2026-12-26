@@ -9,27 +9,14 @@
 # workflows comes out of that file, and until this checker existed, the linter
 # tree linted everything except the code doing the linting.
 #
-# ruff, not flake8/pylint: install-linters.sh already provisions
-# `ruff==0.16.1` via pipx, and has since before this checker existed -- the
-# tool was pinned for a gate that was never wired up. Nothing else needed to be
-# added to the toolchain to close this gap.
+# ruff, not flake8/pylint: install-linters.sh already provisions it via pipx.
 #
-# PINNED on purpose (0.16.1, in install-linters.sh): an unpinned ruff changes
-# its findings under you and local green stops predicting remote green. Same
-# reasoning as the semgrep and actionlint pins.
+# PINNED on purpose, in install-linters.sh (the only place the version is
+# written): an unpinned ruff changes its findings under you and local green
+# stops predicting remote green. A ruff of another version on PATH is refused.
 #
-# --select is EXPLICIT, and that is the whole difference between this being a
-# gate and being decoration. `ruff check` with no configuration enables only a
-# small default subset -- it does NOT include F401 (unused import) or E402
-# (import not at top of file). Verified while writing this checker: appending a
-# stray `import os` to workflow_policy.py left a bare `ruff check` reporting
-# "All checks passed!", including under --isolated, while
-# `--select F401,E402` on the same file exited 1.
-#
-# Do not read the 415-entry `linter.rules.enabled` list in
-# `ruff check --show-settings` as the selected set -- that is the rules ruff
-# KNOWS, not the rules it RUNS. Reading it as coverage is exactly how a linter
-# gets adopted, reported clean, and never fails.
+# --select is EXPLICIT. ruff's default set is only E4, E7, E9 and F; the list
+# below also gates the rest of E, plus W, B, SIM, I, UP, PLE, RET and RUF059.
 #
 #   E,W  pycodestyle       F   pyflakes (unused imports/names, real bugs)
 #   B    bugbear           SIM flake8-simplify
@@ -64,7 +51,13 @@ lint_collect '\.py$' "$@" || exit 2
 echo "lint-python: ${#FILES[@]} file(s)"
 rc=0
 
-need ruff "pipx install ruff==0.16.1  (see install-linters.sh)"
+pin="$(sed -n 's/^ *"ruff:ruff==\([0-9][0-9.]*\)".*/\1/p' \
+    "$(dirname "${BASH_SOURCE[0]}")/install-linters.sh")"
+[ -n "$pin" ] || die "no ruff pin found in install-linters.sh"
+need ruff "pipx install ruff==$pin  (see install-linters.sh)"
+have_ver="$(ruff --version)" || die "ruff --version failed"
+[ "$have_ver" = "ruff $pin" ] ||
+    die "found $have_ver, need ruff $pin. Install it: pipx install --force ruff==$pin"
 
 say "ruff check (E,W,F,B,SIM,I,UP,PLE,RET,RUF059)"
 ruff check --no-cache --select E,W,F,B,SIM,I,UP,PLE,RET,RUF059 "${FILES[@]}" || rc=1

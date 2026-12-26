@@ -45,6 +45,7 @@
 #       prove nothing about name matching.
 #   (e) HTTP/2 h2c :authority reproduces (a) and (b) exactly -- the gate is on
 #       server selection, not on the h1-specific Host header parsing.
+#       Skipped when the binary lacks http_v2 or curl lacks HTTP/2.
 #   (f) HTTP/3 :authority, the same two probes over a quic listener on the
 #       same port number, sent by h3-get.py without SNI so that only
 #       :authority selects the vhost. Skipped when the binary lacks http_v3
@@ -75,8 +76,15 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 HAS_HTTP2=0
+H2_SKIP="binary was not built with --with-http_v2_module"
 build_info=$("$SERVER_BIN" -V 2>&1)
-grep -q -- '--with-http_v2_module' <<< "$build_info" && HAS_HTTP2=1
+if grep -q -- '--with-http_v2_module' <<< "$build_info"; then
+    if [[ $(curl -V) =~ (^|[[:space:]])HTTP2([[:space:]]|$) ]]; then
+        HAS_HTTP2=1
+    else
+        H2_SKIP="curl has no HTTP/2 support"
+    fi
+fi
 HAS_HTTP3=0
 H3_SKIP="binary was not built with --with-http_v3_module"
 if grep -q -- '--with-http_v3_module' <<< "$build_info"; then
@@ -118,6 +126,11 @@ ac_rm_rf "${PREFIX:?PREFIX must not be empty}"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 chmod 0700 "$PREFIX/store"
 
+http2_on=
+if [ "$HAS_HTTP2" = 1 ]; then
+    http2_on="http2 on;"
+fi
+
 # quic listeners need a certificate, so only then add a throwaway one and a
 # UDP listener on the same port number to each server.
 h3_cert=
@@ -145,7 +158,7 @@ http {
     server {
         listen $PORT;
         $h3_listen
-        http2 on;
+        $http2_on
         server_name a.example.com;
         autocert on;
     }
@@ -156,14 +169,14 @@ http {
     server {
         listen $PORT;
         $h3_listen
-        http2 on;
+        $http2_on
         server_name xn--fsq.example.com;
         autocert on;
     }
     server {
         listen $PORT default_server;
         $h3_default
-        http2 on;
+        $http2_on
         server_name b.example.com;
         $B_AUTOCERT_LINE
         # deliberately no location block: any content-handler directive here
@@ -362,7 +375,7 @@ if [ "$HAS_HTTP2" = 1 ]; then
         echo "✓ (e) h2c :authority parity: disabled authority never leaks the keyauth"
     fi
 else
-    echo "-- (e) SKIPPED: binary was not built with --with-http_v2_module (scoped gap, h1 fully covered) --"
+    echo "-- (e) SKIPPED: $H2_SKIP (scoped gap, h1 fully covered) --"
 fi
 
 if [ "$HAS_HTTP3" = 1 ]; then
