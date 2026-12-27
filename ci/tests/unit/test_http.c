@@ -1167,6 +1167,15 @@ parity_case(const char *label, const char *resp)
     snapshot_result(rc, &r, &ref);
     ngx_http_fuzz_pool_reset(&pool);
 
+    /* Empty input still needs one incremental parse and comparison. */
+    if (len == 0) {
+        size_t  feed = 0;
+
+        rc = parse_resp_incremental(resp, &feed, 1, &r);
+        assert_parity(&ref, rc, &r, label, 0);
+        ngx_http_fuzz_pool_reset(&pool);
+    }
+
     /* (b) every two-feed split point */
     for (i = 1; i < len; i++) {
         size_t  feeds[2];
