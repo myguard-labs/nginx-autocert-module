@@ -208,7 +208,15 @@ parse_resp(const char *resp, size_t len, ngx_autocert_acme_request_t *r)
 
     req_init(r);
     b = ngx_pnalloc(&pool, sizeof(ngx_buf_t));
+    if (b == NULL) {
+        fprintf(stderr, "FATAL: parse_resp buffer allocation failed\n");
+        abort();
+    }
     b->start = ngx_pnalloc(&pool, len ? len : 1);
+    if (b->start == NULL) {
+        fprintf(stderr, "FATAL: parse_resp data allocation failed\n");
+        abort();
+    }
     memcpy(b->start, resp, len);
     b->pos = b->start;
     b->last = b->start + len;
@@ -602,7 +610,15 @@ parse_resp_incremental(const char *resp, const size_t *feed_sizes,
 
     req_init(r);
     b = ngx_pnalloc(&pool, sizeof(ngx_buf_t));
+    if (b == NULL) {
+        fprintf(stderr, "FATAL: parse_resp_incremental buffer allocation failed\n");
+        abort();
+    }
     b->start = ngx_pnalloc(&pool, total ? total : 1);
+    if (b->start == NULL) {
+        fprintf(stderr, "FATAL: parse_resp_incremental data allocation failed\n");
+        abort();
+    }
     b->pos = b->start;
     b->last = b->start;
     b->end = b->start + total;
@@ -767,6 +783,10 @@ test_chunked_trailer_cursor(void)
 
     req_init(&r);
     b = ngx_pnalloc(&pool, sizeof(ngx_buf_t));
+    if (b == NULL) {
+        fprintf(stderr, "FATAL: trailer cursor buffer allocation failed\n");
+        abort();
+    }
     memcpy(resp, prefix, sizeof(prefix) - 1);
     visible = sizeof(prefix) - 1;
     b->start = resp;
@@ -1000,7 +1020,15 @@ parse_resp_grow(const char *resp, size_t len, const size_t *feeds,
 
     req_init(r);
     b = ngx_pnalloc(&pool, sizeof(ngx_buf_t));
+    if (b == NULL) {
+        fprintf(stderr, "FATAL: parse_resp_grow buffer allocation failed\n");
+        abort();
+    }
     b->start = ngx_pnalloc(&pool, cap ? cap : 1);
+    if (b->start == NULL) {
+        fprintf(stderr, "FATAL: parse_resp_grow data allocation failed\n");
+        abort();
+    }
     b->pos = b->start;
     b->last = b->start;
     b->end = b->start + cap;
@@ -1022,6 +1050,10 @@ parse_resp_grow(const char *resp, size_t len, const size_t *feeds,
 
             cap = len > cap * 2 ? len : cap * 2;
             nb = ngx_pnalloc(&pool, cap);
+            if (nb == NULL) {
+                fprintf(stderr, "FATAL: parse_resp_grow growth allocation failed\n");
+                abort();
+            }
             memcpy(nb, b->start, used);
             b->start = nb;
             b->pos = nb;
@@ -1135,6 +1167,15 @@ parity_case(const char *label, const char *resp)
     snapshot_result(rc, &r, &ref);
     ngx_http_fuzz_pool_reset(&pool);
 
+    /* Empty input still needs one incremental parse and comparison. */
+    if (len == 0) {
+        size_t  feed = 0;
+
+        rc = parse_resp_incremental(resp, &feed, 1, &r);
+        assert_parity(&ref, rc, &r, label, 0);
+        ngx_http_fuzz_pool_reset(&pool);
+    }
+
     /* (b) every two-feed split point */
     for (i = 1; i < len; i++) {
         size_t  feeds[2];
@@ -1146,8 +1187,8 @@ parity_case(const char *label, const char *resp)
         ngx_http_fuzz_pool_reset(&pool);
     }
 
-    /* (c) byte-at-a-time (worst-case fragmentation) */
-    {
+    /* (c) byte-at-a-time: no feeds exist for an empty response. */
+    if (len != 0) {
         size_t  *feeds = malloc(len * sizeof(size_t));
 
         if (feeds == NULL) {
@@ -1183,7 +1224,7 @@ parity_case(const char *label, const char *resp)
      * across the growth boundary rather than on the final feed. Adding one is
      * TODO; do not read this case as already covering that hazard.
      */
-    {
+    if (len >= 2) {
         size_t  buf_init;
         size_t  feeds[2];
 
@@ -1195,7 +1236,7 @@ parity_case(const char *label, const char *resp)
          * len/2 would return NGX_AGAIN in the header scan for most cases and
          * the growth would invalidate nothing.
          */
-        feeds[0] = len > 1 ? len - 1 : 1;
+        feeds[0] = len - 1;
         feeds[1] = len;
 
         buf_init = feeds[0];
@@ -1211,6 +1252,10 @@ parity_case(const char *label, const char *resp)
 static void
 test_hdr_split_parity(void)
 {
+    parity_case("empty response", "");
+    parity_case("one-byte response", "H");
+    parity_case("two-byte response", "HT");
+
     /* status line variants (both accepted and rejected whole-parse) */
     parity_case("status HTTP/1.1 200",
                 "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
