@@ -208,7 +208,15 @@ parse_resp(const char *resp, size_t len, ngx_autocert_acme_request_t *r)
 
     req_init(r);
     b = ngx_pnalloc(&pool, sizeof(ngx_buf_t));
+    if (b == NULL) {
+        fprintf(stderr, "FATAL: parse_resp buffer allocation failed\n");
+        abort();
+    }
     b->start = ngx_pnalloc(&pool, len ? len : 1);
+    if (b->start == NULL) {
+        fprintf(stderr, "FATAL: parse_resp data allocation failed\n");
+        abort();
+    }
     memcpy(b->start, resp, len);
     b->pos = b->start;
     b->last = b->start + len;
@@ -602,7 +610,15 @@ parse_resp_incremental(const char *resp, const size_t *feed_sizes,
 
     req_init(r);
     b = ngx_pnalloc(&pool, sizeof(ngx_buf_t));
+    if (b == NULL) {
+        fprintf(stderr, "FATAL: parse_resp_incremental buffer allocation failed\n");
+        abort();
+    }
     b->start = ngx_pnalloc(&pool, total ? total : 1);
+    if (b->start == NULL) {
+        fprintf(stderr, "FATAL: parse_resp_incremental data allocation failed\n");
+        abort();
+    }
     b->pos = b->start;
     b->last = b->start;
     b->end = b->start + total;
@@ -767,6 +783,10 @@ test_chunked_trailer_cursor(void)
 
     req_init(&r);
     b = ngx_pnalloc(&pool, sizeof(ngx_buf_t));
+    if (b == NULL) {
+        fprintf(stderr, "FATAL: trailer cursor buffer allocation failed\n");
+        abort();
+    }
     memcpy(resp, prefix, sizeof(prefix) - 1);
     visible = sizeof(prefix) - 1;
     b->start = resp;
@@ -1000,7 +1020,15 @@ parse_resp_grow(const char *resp, size_t len, const size_t *feeds,
 
     req_init(r);
     b = ngx_pnalloc(&pool, sizeof(ngx_buf_t));
+    if (b == NULL) {
+        fprintf(stderr, "FATAL: parse_resp_grow buffer allocation failed\n");
+        abort();
+    }
     b->start = ngx_pnalloc(&pool, cap ? cap : 1);
+    if (b->start == NULL) {
+        fprintf(stderr, "FATAL: parse_resp_grow data allocation failed\n");
+        abort();
+    }
     b->pos = b->start;
     b->last = b->start;
     b->end = b->start + cap;
@@ -1022,6 +1050,10 @@ parse_resp_grow(const char *resp, size_t len, const size_t *feeds,
 
             cap = len > cap * 2 ? len : cap * 2;
             nb = ngx_pnalloc(&pool, cap);
+            if (nb == NULL) {
+                fprintf(stderr, "FATAL: parse_resp_grow growth allocation failed\n");
+                abort();
+            }
             memcpy(nb, b->start, used);
             b->start = nb;
             b->pos = nb;
