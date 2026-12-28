@@ -51,8 +51,8 @@ ngx_autocert_ssl_filter_commands(ngx_conf_t *cf,
         }
 
         if (k != sizeof(identity) / sizeof(identity[0])) {
-            if ((seen & (1U << k)) == 0) {
-                seen |= 1U << k;
+            if ((seen & ((ngx_uint_t) 1 << k)) == 0) {
+                seen |= (ngx_uint_t) 1 << k;
                 ngx_autocert_ssl_override(cf, server, "ssl_conf_command",
                                           identity[k], inherited);
             }
