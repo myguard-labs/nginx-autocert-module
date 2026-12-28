@@ -1066,7 +1066,7 @@ ngx_autocert_account_save_key(ngx_autocert_account_t *acct, int dfd,
 
         if (ngx_autocert_fstat(fd, &st) == -1) {
             ngx_log_error(NGX_LOG_ERR, acct->log, ngx_errno,
-                          "autocert: stat pending account key \"%V\" failed",
+                          "autocert: stat pending account key failed: \"%V\"",
                           &acct->key_path);
             (void) ngx_autocert_close(fd);
             (void) ngx_autocert_unlinkat(dfd, write_leaf, 0);

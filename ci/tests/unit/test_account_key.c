@@ -574,6 +574,7 @@ static enum { FORK_OK, FORK_FAILS, CHILD_KILLED, CHILD_EXITS } fork_does;
 static unsigned   forks;
 static unsigned   interrupts;           /* waitpid() calls to interrupt */
 static int        lost_child;           /* another waitpid() took the result */
+static int        waited_child;         /* caller consumed its child status */
 static unsigned   parses;               /* keys parsed in this process */
 static int        alloc_fails;
 static u_char    *key_mem;
@@ -606,6 +607,7 @@ static pid_t
 hook_waitpid(pid_t pid, int *status, int options)
 {
     siginfo_t  info;
+    pid_t      result;
 
     if (interrupts != 0) {
         interrupts--;
@@ -617,7 +619,9 @@ hook_waitpid(pid_t pid, int *status, int options)
     if (lost_child) {
         (void) waitpid(pid, NULL, 0);
     }
-    return waitpid(pid, status, options);
+    result = waitpid(pid, status, options);
+    waited_child = (result == pid);
+    return result;
 }
 
 
@@ -1683,8 +1687,8 @@ test_write_code(void)
     CHECK(save_pending() == NGX_ERROR, "save did not fail");
     fstat_fails = 0;
     test_log.log_level = 0;
-    CHECK(strstr(said, "stat pending account key \"") != NULL
-          && strstr(said, "/" KEY "\" failed") != NULL, "said \"%s\"", said);
+    CHECK(strstr(said, "stat pending account key failed: \"") != NULL
+          && strstr(said, "/" KEY "\"") != NULL, "said \"%s\"", said);
     CHECK(!exists(STAGE) && !exists(NEXT), "a file is left");
 }
 
@@ -1918,8 +1922,10 @@ test_check_process(void)
         must(sigprocmask(fork_does == FORK_FAILS ? SIG_BLOCK : SIG_UNBLOCK,
                          &blocked, &previous_mask));
         must(sigaction(SIGCHLD, &sa, &old));
+        waited_child = 0;
+        reaped = 0;
         key = read_file(VICTIM);
-        must(sigaction(SIGCHLD, &old, &now));
+        must(sigaction(SIGCHLD, NULL, &now));
         if (fork_does == FORK_FAILS) {
             CHECK(key == NULL && read_rc == NGX_ERROR, "accepted without child");
             CHECK(strstr((char *) logged, "fork() failed") != NULL,
@@ -1927,6 +1933,7 @@ test_check_process(void)
 
         } else {
             CHECK(key != NULL, "refused: %s", logged);
+            CHECK(waited_child, "caller did not consume child status");
         }
         CHECK(now.sa_handler == sa.sa_handler, "handler not restored");
 #ifdef SA_NOCLDWAIT
@@ -1936,12 +1943,21 @@ test_check_process(void)
         must(sigprocmask(SIG_BLOCK, NULL, &mask));
         CHECK(sigismember(&mask, SIGCHLD) == (fork_does == FORK_FAILS),
               "SIGCHLD mask not restored");
+        CHECK(reaped == 0, "handler reaped %d children", (int) reaped);
+        if (sa.sa_handler == reap_all) {
+            /* Delivery after waitpid is platform dependent; signal explicitly. */
+            must(sigprocmask(SIG_UNBLOCK, &blocked, NULL));
+            chld_calls = 0;
+            must(raise(SIGCHLD));
+            CHECK(chld_calls == 1 && reaped == 0,
+                  "handler: %d calls, %d reaped", (int) chld_calls,
+                  (int) reaped);
+        }
+        must(sigaction(SIGCHLD, &old, NULL));
         must(sigprocmask(SIG_SETMASK, &previous_mask, NULL));
         EVP_PKEY_free(key);
     }
     fork_does = FORK_OK;
-    CHECK(chld_calls != 0 && reaped == 0, "handler: %d calls, %d reaped",
-          (int) chld_calls, (int) reaped);
 }
 
 
