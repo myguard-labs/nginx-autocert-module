@@ -945,27 +945,6 @@ ngx_http_autocert_create_main_conf(ngx_conf_t *cf)
 }
 
 
-/* Safe profile token: [A-Za-z0-9._-] only.  An empty string passes. */
-static ngx_uint_t
-ngx_http_autocert_token_valid(ngx_str_t *s)
-{
-    size_t  i;
-    u_char  ch;
-
-    for (i = 0; i < s->len; i++) {
-        ch = s->data[i];
-        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
-              || (ch >= '0' && ch <= '9')
-              || ch == '.' || ch == '_' || ch == '-'))
-        {
-            return 0;
-        }
-    }
-
-    return 1;
-}
-
-
 #if (NGX_AUTOCERT_EXPERIMENTAL)
 
 /* The experimental PQC directives must agree with each other. */
@@ -1220,7 +1199,7 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
      * "" is fine: the field is then omitted entirely. Unset (data NULL) also
      * lets the order flow choose "shortlived" for an IP name.
      */
-    if (!ngx_http_autocert_token_valid(&amcf->profile)) {
+    if (!ngx_autocert_profile_token_valid(&amcf->profile)) {
         ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
                       "autocert_profile \"%V\" contains an invalid "
                       "character (allowed: A-Z a-z 0-9 . _ -)",
@@ -1851,7 +1830,7 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return "requires a nonempty profile token of at most 64 bytes";
     }
 
-    if (!ngx_http_autocert_token_valid(&value[2])) {
+    if (!ngx_autocert_profile_token_valid(&value[2])) {
         return "contains an invalid profile character";
     }
 

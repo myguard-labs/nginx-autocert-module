@@ -262,6 +262,8 @@ ngx_autocert_account_register(ngx_autocert_account_t *acct)
     acct->rollover_attempted = 0;
     acct->retry_after = 0;
     acct->answered = 0;
+    acct->lookup_only = 0;
+    acct->profile_warned = 0;
     acct->key = NULL;
     acct->recovery = NULL;
     ngx_str_null(&acct->kid);
@@ -1222,7 +1224,7 @@ ngx_autocert_account_directory_done(ngx_autocert_acme_request_t *req,
 {
     ngx_uint_t                  status;
     ngx_autocert_account_t     *acct = req->data;
-    ngx_autocert_json_value_t  *root;
+    ngx_autocert_json_value_t  *root, *meta, *required;
     ngx_str_t                   nn, na, kc, ri;
     ngx_str_t                   scheme = ngx_string("https://");
     ngx_int_t                   ok = NGX_ERROR;
@@ -1245,6 +1247,24 @@ ngx_autocert_account_directory_done(ngx_autocert_acme_request_t *req,
                == NGX_OK)
         {
             ok = NGX_OK;
+            meta = ngx_autocert_json_object_get(root, "meta");
+            required = ngx_autocert_json_object_get(meta,
+                                                   "externalAccountRequired");
+            if (acct->recovery == NULL && acct->eab_kid.len == 0
+                && required != NULL && required->type == NGX_AUTOCERT_JSON_BOOL
+                && required->u.boolean)
+            {
+                ngx_str_t  ca = ngx_autocert_acme_log_url(req->pool,
+                                                        &acct->directory_url);
+
+                acct->lookup_only = 1;
+                ngx_log_error(NGX_LOG_NOTICE, acct->log, 0,
+                              "autocert: CA \"%V\" requires External Account "
+                              "Binding (EAB) to register an account; "
+                              "autocert_eab_kid and autocert_eab_hmac_key are "
+                              "unset, checking for an existing account", &ca);
+            }
+
             if (acct->rollover
                 && ngx_autocert_json_object_str(root, "keyChange", &kc)
                    == NGX_OK
@@ -1531,8 +1551,9 @@ ngx_autocert_account_post_account(ngx_autocert_account_t *acct)
     }
 
     /*
-     * The newAccount payload is onlyReturnExisting in recovery and in the
-     * lookup, else ToS agreement plus two optional members:
+     * The newAccount payload is onlyReturnExisting for recovery, a fixed-key
+     * lookup before registration, or a CA requiring EAB when none is set.
+     * Registration sends ToS agreement plus two optional members:
      *  - contact:["mailto:<email>"] (audit LOW) when an account email is set;
      *  - externalAccountBinding:<JWS> (M15, RFC 8555 §7.3.4) when EAB is set.
      * EAB is sent ONLY on newAccount — kid-signed POSTs never carry it. Both
@@ -1542,7 +1563,7 @@ ngx_autocert_account_post_account(ngx_autocert_account_t *acct)
      *   {"termsOfServiceAgreed":true[,"contact":[...]]
      *   [,"externalAccountBinding":...]}
      */
-    if (acct->recovery != NULL || acct->lookup) {
+    if (acct->recovery != NULL || acct->lookup || acct->lookup_only) {
         ngx_str_set(&payload, "{\"onlyReturnExisting\":true}");
 
     } else if (acct->email.len != 0 || acct->eab_kid.len != 0) {
@@ -2111,9 +2132,11 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
         return;
     }
 
-    /* 201 Created (new) or 200 OK (existing account, returnExisting). The kid
-     * is the account URL in the Location header. */
-    if (rc == NGX_OK && (req->status == 201 || req->status == 200)) {
+    /* The kid is the account URL in the Location header. If EAB is required
+     * and none is configured, accept only an existing account (200). */
+    if (rc == NGX_OK
+        && (req->status == 200 || (req->status == 201 && !acct->lookup_only)))
+    {
         loc = ngx_autocert_acme_header(req, "Location");
         if (loc != NULL && loc->len > 0
             && ngx_autocert_account_dup(acct, &acct->kid, loc) == NGX_OK)

@@ -98,6 +98,7 @@
 #define NGX_AUTOCERT_MTC_CA_EXT_ID_PE   "1.3.6.1.5.5.7.1.38"
 #define NGX_AUTOCERT_ORDER_RESUME_DELAY 100     /* ms */
 #define NGX_AUTOCERT_ORDER_PROFILE_MEMBERS  64
+#define NGX_AUTOCERT_LOG_PROFILE_MAX    64
 
 /* Challenge types listed in an error: bytes per type, and escaped in total. */
 #define NGX_AUTOCERT_LOG_TYPE_MAX       32
@@ -675,20 +676,28 @@ ngx_autocert_order_unique_string(ngx_autocert_json_value_t *obj,
 }
 
 
+static ngx_autocert_json_value_t *
+ngx_autocert_order_profiles(ngx_autocert_json_value_t *root)
+{
+    static const ngx_str_t      meta = ngx_string("meta");
+    static const ngx_str_t      profiles = ngx_string("profiles");
+
+    root = ngx_autocert_order_unique_member(root, &meta);
+    return ngx_autocert_order_unique_member(root, &profiles);
+}
+
+
 static ngx_int_t
 ngx_autocert_order_profile_advertised(ngx_autocert_json_value_t *root,
     const ngx_str_t *profile)
 {
-    static const ngx_str_t      meta = ngx_string("meta");
-    static const ngx_str_t      profiles = ngx_string("profiles");
     static const ngx_str_t      new_order = ngx_string("newOrder");
     ngx_autocert_json_value_t  *description;
 
     if (ngx_autocert_order_unique_member(root, &new_order) == NULL) {
         return NGX_DECLINED;
     }
-    root = ngx_autocert_order_unique_member(root, &meta);
-    root = ngx_autocert_order_unique_member(root, &profiles);
+    root = ngx_autocert_order_profiles(root);
     description = ngx_autocert_order_unique_member(root, profile);
     if (description == NULL || description->type != NGX_AUTOCERT_JSON_STRING
         || description->u.string.len == 0)
@@ -699,6 +708,92 @@ ngx_autocert_order_profile_advertised(ngx_autocert_json_value_t *root,
     /* Draft -01 permits human-readable prose here; later drafts use a URL.
      * The value is descriptive only and is never fetched or trusted. */
     return NGX_OK;
+}
+
+
+static void
+ngx_autocert_order_warn_profile(ngx_autocert_order_t *order, ngx_pool_t *pool,
+    ngx_autocert_json_value_t *root)
+{
+    ngx_autocert_json_value_t   *profiles;
+    ngx_autocert_json_member_t  *member;
+    ngx_str_t                   ca, name, advertised = ngx_string("none");
+    ngx_uint_t                  n = 0;
+    u_char                     *p, buf[NGX_AUTOCERT_LOG_OFFERED_MAX];
+
+    if (order->account->profile_warned
+        || ngx_autocert_order_profile_advertised(root, &order->profile)
+           == NGX_OK)
+    {
+        return;
+    }
+
+    /* A private profile can still work. Warn once per live account, even
+     * when multiple domains or key types use that CA. */
+    order->account->profile_warned = 1;
+    profiles = ngx_autocert_order_profiles(root);
+    member = profiles != NULL && profiles->type == NGX_AUTOCERT_JSON_OBJECT
+             ? profiles->u.members : NULL;
+    /* The uniqueness check refuses an oversized list, so absence cannot be
+     * inferred from its result. Do not describe that list as empty. */
+    for (n = 0; member != NULL && n < NGX_AUTOCERT_ORDER_PROFILE_MEMBERS;
+         member = member->next, n++)
+    {
+        /* void */
+    }
+    if (member != NULL) {
+        ca = ngx_autocert_acme_log_url(pool, &order->directory_url);
+        name = order->profile;
+        name.len = ngx_min(name.len, NGX_AUTOCERT_LOG_PROFILE_MAX);
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: could not verify configured profile "
+                      "\"%V%s\"; profile list exceeds %ui members; "
+                      "sending it as requested (CA \"%V\")", &name,
+                      name.len < order->profile.len ? "..." : "",
+                      (ngx_uint_t) NGX_AUTOCERT_ORDER_PROFILE_MEMBERS, &ca);
+        return;
+    }
+
+    member = profiles != NULL && profiles->type == NGX_AUTOCERT_JSON_OBJECT
+             ? profiles->u.members : NULL;
+    n = 0;
+    p = buf;
+
+    for ( /* void */ ; member != NULL && n < NGX_AUTOCERT_ORDER_PROFILE_MEMBERS;
+         member = member->next, n++)
+    {
+        name = member->name;
+        if (name.len == 0 || name.len > NGX_AUTOCERT_LOG_PROFILE_MAX
+            || member->value->type != NGX_AUTOCERT_JSON_STRING
+            || member->value->u.string.len == 0
+            || ngx_autocert_order_unique_member(profiles, &name)
+               != member->value
+            || !ngx_autocert_profile_token_valid(&name))
+        {
+            continue;
+        }
+        if ((size_t) (buf + sizeof(buf) - p) < 2 + name.len) {
+            break;
+        }
+        if (p != buf) {
+            p = ngx_cpymem(p, ", ", 2);
+        }
+        p = ngx_cpymem(p, name.data, name.len);
+    }
+
+    if (p != buf) {
+        advertised.data = buf;
+        advertised.len = p - buf;
+    }
+
+    ca = ngx_autocert_acme_log_url(pool, &order->directory_url);
+    name = order->profile;
+    name.len = ngx_min(name.len, NGX_AUTOCERT_LOG_PROFILE_MAX);
+    ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                  "autocert: CA \"%V\" does not advertise configured profile "
+                  "\"%V%s\"; sending it as requested; advertised profiles "
+                  "(safe names): %V", &ca, &name,
+                  name.len < order->profile.len ? "..." : "", &advertised);
 }
 
 
@@ -744,6 +839,10 @@ ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
             ok = order->pqc
                  ? ngx_autocert_order_profile_advertised(root, &order->profile)
                  : NGX_OK;
+
+            if (!order->pqc && order->profile.len != 0) {
+                ngx_autocert_order_warn_profile(order, req->pool, root);
+            }
 
             /* Let's Encrypt issues IP certificates under this profile only.
              * An explicit autocert_profile wins, also an empty one. */

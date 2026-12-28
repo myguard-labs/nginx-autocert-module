@@ -410,6 +410,11 @@ When unset, an IP-address name asks for `shortlived` if the CA's directory lists
 it. Other names ask for no profile. `""` never asks for one. Only
 `A-Z a-z 0-9 . _ -` are allowed. This is the ACME Profiles draft.
 
+If the directory does not advertise an explicitly configured profile,
+autocert warns once per live CA account and lists safe, unambiguous advertised
+names that fit the bounded log. It still sends the configured profile, so privately
+arranged profiles continue to work.
+
 ### Deprecated directives
 
 - `autocert_staging on` means `autocert_ca letsencrypt-staging;`. `off` without
@@ -713,6 +718,10 @@ inherit the EAB, `autocert_account_key`, `autocert_ca_trusted_certificate` or
 `autocert_ca_issuance_certificate` lines from `http` either. A name and its URL
 share one CA group and account, except `magnolia` (see
 [below](#magnolia-test-ca)).
+
+When the CA directory requires EAB and neither directive is set, autocert
+logs the missing credentials and looks up the account for the stored key.
+If the CA has no account for that key, orders wait until you configure EAB.
 
 Google Trust Services needs an EAB key. Enable the Public CA API in your Google
 Cloud project, get the role `roles/publicca.externalAccountKeyCreator`, and run

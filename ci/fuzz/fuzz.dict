@@ -31,6 +31,7 @@
 "newAuthz"
 "revokeCert"
 "keyChange"
+"meta"
 "identifier"
 "identifiers"
 "authorizations"

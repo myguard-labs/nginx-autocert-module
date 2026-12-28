@@ -17,6 +17,11 @@ ACCOUNT="$ROOT/src/ngx_autocert_account.c"
 
 {
 	ACME="$ROOT/src/ngx_autocert_acme.c"
+	grep -E '^#define NGX_AUTOCERT_LOG_MAX ' "$ACME"
+	for name in log_safe log_url; do
+		start=$(slice_find_start "$ACME" "ngx_autocert_acme_$name")
+		slice_function "$ACME" "$start" "ngx_autocert_acme_$name"
+	done
 	start=$(slice_find_start "$ACME" ngx_autocert_acme_header)
 	slice_function "$ACME" "$start" ngx_autocert_acme_header
 	sed -n '/^#ifndef RENAME_NOREPLACE/,/^#endif/p' "$ACCOUNT"
