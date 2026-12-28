@@ -83,6 +83,11 @@ arguments are in the
 
 - Buffers that hold the text of a private key are wiped with `OPENSSL_cleanse`
   after their last use, because nginx reuses pool memory without clearing it.
+- The master keeps the bytes of an
+  [`autocert_account_key`](issuance.md#a-key-of-the-operator) file, but checks the
+  key in a short-lived child process. Only the process that runs the driver keeps
+  a parsed key; other workers wipe the bytes when they start. On Windows there is
+  no such child, and every worker keeps the bytes.
 - A [kept order](issuance.md#kept-orders-a-long-wait-at-the-ca) keeps its key in
   the memory of worker 0 until it is continued or dropped.
 - For `tls-alpn-01`, the challenge certificate and its private key go from

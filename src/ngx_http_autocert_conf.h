@@ -163,6 +163,7 @@ typedef struct {
                                      * certificates under another. */
     ngx_str_t    eab_kid;           /* EAB key id (RFC 8555 §7.3.4), "" */
     ngx_str_t    eab_hmac_key;      /* base64url EAB HMAC key, "" */
+    ngx_str_t    account_key;       /* operator's account key file, "" */
 } ngx_autocert_ca_conf_t;
 
 /*
@@ -178,6 +179,11 @@ typedef struct {
     u_char                  account_dir[NGX_AUTOCERT_CA_HASH_HEX
                                 + sizeof(NGX_AUTOCERT_CA_MAGNOLIA_PREFIX)];
     ngx_str_t               account_key_path;  /* M3 fills; "" in M2 */
+    /* Validated bytes of ca_conf.account_key, or "" without the directive.
+     * In master-worker mode the master retains them for future workers. POSIX
+     * non-signing workers wipe their copies at startup; on Windows every
+     * worker retains its copy. */
+    ngx_str_t               account_pem;
     /*
      * Per-CA account contact. Each CA has its own ACME account, so each gets
      * its own newAccount contact: the FIRST enabled vhost in this CA group with

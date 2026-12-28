@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build and run the production code that saves and loads an account key, and
 # stop or break it at every step; then the reading of a keyChange reply, with
-# every allocation of its parse failed. No CA, no server.
+# every allocation of its parse failed; then newAccount with the operator's
+# key, its requests captured and its replies made up. No CA, no server.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,13 +16,19 @@ BUILD="$(cd "$BUILD" && pwd)"
 ACCOUNT="$ROOT/src/ngx_autocert_account.c"
 
 {
+	ACME="$ROOT/src/ngx_autocert_acme.c"
+	start=$(slice_find_start "$ACME" ngx_autocert_acme_header)
+	slice_function "$ACME" "$start" ngx_autocert_acme_header
 	sed -n '/^#ifndef RENAME_NOREPLACE/,/^#endif/p' "$ACCOUNT"
 	grep -E '^#define NGX_AUTOCERT_(ROLLOVER_(TAG|VERSION)|ACCOUNT_KEY_(LIMIT|STAGE))[[:space:]]' "$ACCOUNT"
 	sed -n '/^struct ngx_autocert_account_recovery_s {/,/^};/p' "$ACCOUNT"
-	for name in open_keydir dup json_safe read_marker read_key write \
+	for name in open_keydir dup json_safe read_marker read_pem free_pem \
+		parse_key read_key key_contents_unchanged check_pem_inline check_pem read_file write \
 		publish_key save_key load_key single_header location url_comparable \
 		recovery_type bad_nonce_type str_eq kid_log_safe rollover_algorithms \
-		is_problem is_refusal rollover_done submit key_unchanged; do
+		is_problem is_refusal rollover_done submit key_unchanged log_safe set_nonce \
+		problem_type log_problem_type is_bad_nonce build_eab post_account \
+		register_done directory_done renonce_done free_recovery finish free register; do
 		start=$(slice_find_start "$ACCOUNT" "ngx_autocert_account_$name")
 		slice_function "$ACCOUNT" "$start" "ngx_autocert_account_$name"
 	done
@@ -33,7 +40,8 @@ for path in src/core src/event src/event/modules src/os/unix src/http \
 	INC+=(-I"$NGX/$path")
 done
 OBJS=()
-for name in core/ngx_palloc core/ngx_string core/ngx_times core/ngx_inet \
+for name in core/ngx_palloc core/ngx_array core/ngx_string core/ngx_times \
+	core/ngx_inet \
 	os/unix/ngx_time os/unix/ngx_alloc; do
 	OBJS+=("$NGX/objs/src/$name.o")
 done

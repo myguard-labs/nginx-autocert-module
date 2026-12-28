@@ -78,7 +78,11 @@ expect_accept() {
     out=$("$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" 2>&1) || rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "::error::$label was rejected"
-        printf '%s\n' "$out" | sed 's/^/    /'
+        if [ "${account_diagnostics:-0}" != 1 ]; then
+            printf '%s\n' "$out" | sed 's/^/    /'
+        else
+            echo "    server exit status: $rc"
+        fi
         return 1
     fi
     echo "✓ $label accepted"
@@ -370,8 +374,12 @@ run_catchall() {
 
 catchall_fail() {
     echo "::error::$1"
-    printf '%s\n' "$CATCHALL_LOG" | sed 's/^/    /'
-    sed 's/^/    out: /' "$PREFIX/logs/t.out"
+    if [ "${account_diagnostics:-0}" != 1 ]; then
+        printf '%s\n' "$CATCHALL_LOG" | sed 's/^/    /'
+        sed 's/^/    out: /' "$PREFIX/logs/t.out"
+    else
+        echo "    server exit status: $CATCHALL_RC"
+    fi
     return 1
 }
 
@@ -397,6 +405,13 @@ catchall_notice() {
         ' address to server_name to issue an IP certificate for direct-IP' \
         ' clients without SNI, or a hostname for clients that send it in' \
         " $PREFIX/conf/nginx.conf:$2"
+}
+
+# The same for a server that has other names to issue.
+catchall_notice_issued() {
+    printf '%s' '[notice] autocert: catch-all server_name "_" or "" gets no' \
+        " certificate (listen $1); the other names of this server are" \
+        " issued as usual in $PREFIX/conf/nginx.conf:$2"
 }
 
 # Accepted, no emerg, $2 notices in total, $3 names collected.
@@ -431,8 +446,9 @@ write_catchall "autocert on;" \
 run_catchall
 expect_catchall_ok "catch-all (b) mixed" 2 2
 expect_line_count "catch-all (b) notice 1" 1 \
-    "$(catchall_notice "$V4A default_server" 8)"
-expect_line_count "catch-all (b) notice 2" 1 "$(catchall_notice "$V4A" 9)"
+    "$(catchall_notice_issued "$V4A default_server" 8)"
+expect_line_count "catch-all (b) notice 2" 1 \
+    "$(catchall_notice_issued "$V4A" 9)"
 echo "✓ catch-all (b): real names kept next to _ and \"\""
 
 # (c) `server_name "";` and a server with no server_name (nginx's default "")
@@ -502,6 +518,8 @@ write_catchall "" \
 "    server { listen $V4A; server_name _ 192.0.2.1; autocert on; }"
 run_catchall
 expect_catchall_ok "catch-all (d) local + _ IP literal" 1 1
+expect_line_count "catch-all (d) IP literal notice" 1 \
+    "$(catchall_notice_issued "$V4A default_server" 8)"
 write_catchall "autocert_challenge dns-01; autocert_dns_hook_add /bin/true;
     autocert_dns_hook_remove /bin/true;" \
 "    server { listen $V4A; server_name _; autocert on;
@@ -561,11 +579,64 @@ expect_ca() {
     write_ca_pair "$1" "$2" "$3" "$4"
     expect_accept "$1"
 }
+account_scalar_hex() {
+    openssl pkey -in "$1" -noout -text 2>/dev/null \
+        | LC_ALL=C awk -v bytes="$2" '
+            /^priv:$/ { private = 1; next }
+            /^pub:$/  { private = 0; public = 1; next }
+            private  { gsub(/[[:space:]:]/, ""); hex = hex $0 }
+            END {
+                if (!public || length(hex) != bytes * 2 || hex !~ /^[[:xdigit:]]+$/) {
+                    exit 1
+                }
+                print hex
+            }'
+}
+expect_no_key_data() {
+    local label="$1" key_file="$2" body='' rc=0
+
+    if [ -f "$key_file" ]; then
+        body=$(grep -xE '[A-Za-z0-9+/=]{16,}' "$key_file") || rc=$?
+        if [ "$rc" -gt 1 ]; then
+            echo "::error::$label: could not read key fixture (grep exit $rc)"
+            return 1
+        fi
+    fi
+
+    rc=0
+    grep -qF -f <(printf '%s\n' 'PRIVATE KEY-' 'Private-Key:' 'priv:' ${body:+"$body"}) -- \
+        "$PREFIX/logs/error.log" "$PREFIX/logs/t.out" || rc=$?
+    if [ "$rc" = 1 ]; then
+        rc=0
+        LC_ALL=C grep -qiFw -f "$PREFIX/account-scalars" -- \
+            "$PREFIX/logs/error.log" "$PREFIX/logs/t.out" || rc=$?
+    fi
+    if [ "$rc" != 1 ]; then
+        echo "::error::$label: key data in config output, or scan failed" \
+            "(grep exit $rc)"
+        return 1
+    fi
+}
+# $1 label, $2 fixture path (a missing file adds no PEM body patterns).
+expect_account_accept() {
+    local label="$1" key_file="$2"
+    run_catchall
+    expect_no_key_data "$label" "$key_file" || return 1
+    if [ "$CATCHALL_RC" -ne 0 ]; then
+        catchall_fail "$label: rejected"
+        return 1
+    fi
+    echo "✓ $label accepted"
+}
 expect_ca_reject() {
-    local label="$1" want="$4"
+    local label="$1" want="$4" key_file="${5:-}"
     write_catchall "autocert on; $2" \
 "    server { listen $PORT; server_name n.example.com; $3 }"
     run_catchall
+    if [ -n "$key_file" ]; then
+        # Both captured streams must pass before any failure can print them.
+        expect_no_key_data "$label" "$key_file" || return 1
+    fi
     [ "$CATCHALL_RC" -ne 0 ] || catchall_fail "$label: accepted"
     grep -qF -- "$want" <<<"$CATCHALL_LOG" \
         || catchall_fail "$label: not rejected for: $want"
@@ -782,8 +853,196 @@ for dir in autocert_ca_trusted_certificate autocert_ca_issuance_certificate; do
     expect_accept "$dir of a server that issues nothing is not checked"
 done
 
-# Deprecated spellings load with a warning; the lab directives need their switch.
 vhost="    server { listen $PORT; server_name n.example.com; }"
+
+# autocert_account_key is read while the config loads, by the user who starts
+# nginx. No reason in the log may show key data.
+account_diagnostics=1
+mkdir "$PREFIX/keys"
+chmod 0700 "$PREFIX/keys"
+new_key() {  # $1 file, $2... openssl genpkey arguments
+    local file="$PREFIX/keys/$1"
+    shift
+    (umask 077; openssl genpkey "$@" -out "$file" 2>/dev/null)
+}
+new_key p256.pem -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1
+new_key p384.pem -algorithm EC -pkeyopt ec_paramgen_curve:secp384r1
+# SEC1 and the relative account fixture reuse P-256. Read only the original
+# generated keys and keep the scan patterns in the private test prefix.
+if ! (
+    umask 077
+    {
+        account_scalar_hex "$PREFIX/keys/p256.pem" 32 &&
+        account_scalar_hex "$PREFIX/keys/p384.pem" 48
+    } > "$PREFIX/account-scalars"
+); then
+    echo "::error::could not read EC account key fixture scalars"
+    exit 1
+fi
+new_key p521.pem -algorithm EC -pkeyopt ec_paramgen_curve:secp521r1
+new_key rsa.pem -algorithm RSA -pkeyopt rsa_keygen_bits:2048
+new_key locked.pem -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 \
+    -aes-256-cbc -pass pass:test
+(
+    umask 077
+    cd "$PREFIX/keys"
+    openssl ec -in p256.pem -out sec1.pem 2>/dev/null
+    openssl pkey -in p256.pem -pubout -out public.pem
+    : > empty.pem
+    echo "not a key" > text.pem
+    cp p256.pem group.pem
+    cp p256.pem world.pem
+    cp p256.pem foreign.pem
+    cp p256.pem ../conf/account.pem
+    mkdir dir
+    cp p256.pem dir
+    mkfifo fifo.pem
+    ln -s p256.pem link.pem
+    ln -s . linkdir
+)
+grep -q 'BEGIN EC PRIVATE KEY' "$PREFIX/keys/sec1.pem"
+grep -q 'ENCRYPTED' "$PREFIX/keys/locked.pem"
+chmod 0640 "$PREFIX/keys/group.pem"
+chmod 0604 "$PREFIX/keys/world.pem"
+chmod 0400 "$PREFIX/keys/text.pem"
+key_reasons=("absent.pem|open account key"
+    "dir|is not a regular file"
+    "fifo.pem|is not a regular file"
+    "empty.pem|bad size"
+    "text.pem|parse account key"
+    "group.pem|has group/other permissions (use 0600 or 0400)"
+    "world.pem|has group/other permissions (use 0600 or 0400)"
+    "link.pem|open account key"
+    "linkdir/p256.pem|open account key"
+    "public.pem|parse account key"
+    "locked.pem|parse account key"
+    "rsa.pem|parse account key"
+    "p521.pem|parse account key")
+if [ "$(id -u)" = 0 ]; then
+    chown 65534 "$PREFIX/keys/foreign.pem"
+    key_reasons+=("foreign.pem|is not owned by the helper user")
+else
+    echo "- autocert_account_key of another owner: not run, needs root"
+fi
+for spec in "${key_reasons[@]}"; do
+    IFS='|' read -r file reason <<<"$spec"
+    line="autocert_account_key $PREFIX/keys/$file;"
+    want="cannot use \"$PREFIX/keys/$file\" from \"autocert_account_key\""
+    for level in http server; do
+        if [ "$level" = http ]; then
+            expect_ca_reject "http account key $file" "$line" "" "$want" \
+                "$PREFIX/keys/$file"
+        else
+            expect_ca_reject "server account key $file" "" "$line" "$want" \
+                "$PREFIX/keys/$file"
+        fi
+        grep -qF -- 'with no group or other permissions' <<<"$CATCHALL_LOG" \
+            || catchall_fail "$level account key $file: wrong permission guidance"
+        grep -qF -- "$reason" <<<"$CATCHALL_LOG" \
+            || catchall_fail "$level account key $file: reason not logged"
+    done
+done
+want="\"autocert_account_key\" must not be empty"
+expect_ca_reject "http account key empty argument" \
+    "autocert_account_key \"\";" "" "$want"
+expect_ca_reject "server account key empty argument" "" \
+    "autocert_account_key \"\";" "$want"
+p256="autocert_account_key $PREFIX/keys/p256.pem;"
+p384="autocert_account_key $PREFIX/keys/p384.pem;"
+want="\"autocert_account_key\" directive is duplicate"
+expect_ca_reject "http account key twice" "$p256 $p256" "" "$want" "$PREFIX/keys/p256.pem"
+expect_ca_reject "server account key twice" "" "$p256 $p256" "$want" "$PREFIX/keys/p256.pem"
+
+# One CA group has one account key. A server with its own autocert_ca does not
+# take the http{} key, like the EAB values.
+for spec in "two account keys|$p256|$p384|p384.pem" \
+    "account key on one server|$p256||" "account key on the other server||$p256|"; do
+    IFS='|' read -r label first second other_key <<<"$spec"
+    write_ca_pair "$label" "" "$first" "$second" m.example.com
+    run_catchall
+    expect_no_key_data "$label" "$PREFIX/keys/p256.pem"
+    if [ -n "$other_key" ]; then
+        expect_no_key_data "$label" "$PREFIX/keys/$other_key"
+    fi
+    [ "$CATCHALL_RC" -ne 0 ] || catchall_fail "$label: accepted"
+    grep -qF 'is configured with conflicting' <<<"$CATCHALL_LOG" \
+        || catchall_fail "$label: no conflict"
+    grep -qF '"autocert_account_key" across servers' <<<"$CATCHALL_LOG" \
+        || catchall_fail "$label: directive not named"
+    echo "✓ $label in one CA group rejected at config time"
+done
+write_ca_pair "" "$p256" "autocert_ca letsencrypt;" "" m.example.com
+run_catchall
+expect_no_key_data "http account key past autocert_ca" "$PREFIX/keys/p256.pem"
+[ "$CATCHALL_RC" -ne 0 ] || catchall_fail "http account key inherited past autocert_ca"
+grep -qF 'is configured with conflicting' <<<"$CATCHALL_LOG" \
+    || catchall_fail "http account key past autocert_ca: no conflict"
+grep -qF '"autocert_account_key" across servers' <<<"$CATCHALL_LOG" \
+    || catchall_fail "http account key past autocert_ca: directive not named"
+echo "✓ http account key not inherited by a server with its own autocert_ca"
+
+if [ "${AC_EXPERIMENTAL:-0}" = 1 ]; then
+    profile="autocert_ca https://127.0.0.1:1/d;
+    autocert_pqc_profile https://127.0.0.1:1/d p ML-DSA-65;
+    autocert_pqc_account_rollover on;"
+    expect_ca_reject "account key with rollover" "$profile $p256" "" \
+        "cannot be used with \"autocert_pqc_account_rollover\"" "$PREFIX/keys/p256.pem"
+
+    account_diagnostics=0
+    # What the ACME client cannot use as a directory URL.
+    for url in unix:/tmp/acme.sock:/d UNIX:sock unix:1.sock:/d unix:443:/d \
+        unix:1.sock/d unix:0/d unix:65536/d unix:443x/d \
+        user@127.0.0.1:1/d 127.0.0.1:1/d#top; do
+        expect_ca_reject "pqc directory https://$url" \
+            "autocert_pqc_profile https://$url p ML-DSA-65;" "" \
+            "without \"unix:\" socket, user name or fragment"
+    done
+    # nginx's URL parser can reject these colons as invalid ports before
+    # the module checks for user information or a unix socket.
+    for url in user:dummy@127.0.0.1:1/d https@unix:/d unix: unix::/d \
+        unix:1.sock:bad 127.0.0.1:0/d 127.0.0.1:65536/d \
+        '[::1]:65536/d'; do
+        expect_ca_reject "pqc directory https://$url" \
+            "autocert_pqc_profile https://$url p ML-DSA-65;" "" \
+            "requires an exact HTTPS directory URL"
+    done
+    # A host named unix, and "@" behind the host.
+    for url in unix/d unix:443/d unix:1/d unix:65535/d UNIX:443/d \
+        unix:443 'unix:443/d@x?to=a@b' example.com:443/d \
+        '127.0.0.1:1/d@x?to=a@b' '[::1]:1/d' '[::1]/d'; do
+        write_catchall "autocert on;
+    autocert_pqc_profile https://$url p ML-DSA-65;" "$vhost"
+        expect_accept "pqc directory https://$url"
+    done
+fi
+
+account_diagnostics=1
+for file in "$PREFIX/keys/p256.pem" "$PREFIX/keys/p384.pem" \
+    "$PREFIX/keys/sec1.pem" account.pem; do
+    fixture="$file"
+    [ "$file" != account.pem ] || fixture="$PREFIX/conf/account.pem"
+    write_catchall "autocert on; autocert_account_key $file;" "$vhost"
+    expect_account_accept "http autocert_account_key $file" "$fixture"
+    write_catchall "autocert on;" \
+"    server { listen $PORT; server_name n.example.com;
+        autocert_account_key $file; }"
+    expect_account_accept "server autocert_account_key $file" "$fixture"
+done
+write_ca_pair "" "" "autocert_ca letsencrypt; $p256" \
+    "autocert_ca letsencrypt-staging; $p256" m.example.com
+expect_account_accept "one account key for two CAs" "$PREFIX/keys/p256.pem"
+write_ca_pair "" "" "$p256" "$p256" m.example.com
+expect_account_accept "one account key on two servers of one CA" "$PREFIX/keys/p256.pem"
+write_catchall "autocert on;" \
+"$vhost
+    server { listen $PORT; server_name \"\";
+        autocert_account_key $PREFIX/keys/absent.pem; }"
+expect_account_accept "account key of a server that issues nothing is not checked" \
+    "$PREFIX/keys/absent.pem"
+
+account_diagnostics=0
+
+# Deprecated spellings load with a warning; the lab directives need their switch.
 secure='^\[warn\] "autocert_store_layout secure" is deprecated, use "default" in '
 for spec in "secure 1" "default 0"; do
     read -r layout count <<<"$spec"

@@ -272,11 +272,14 @@ mixing it between CAs or leaving half a file behind stops issuance.
 
 **Choice.** There is one account key per CA, in its own directory under the
 store. It is created once and replaced only by a confirmed
-[rollover](#account-key-rollover-to-ml-dsa-65). New keys are ECDSA P-384.
+[rollover](#account-key-rollover-to-ml-dsa-65). New keys are ECDSA P-384. The
+operator can [bring a key](#a-key-of-the-operator) instead.
 
-**Consequence.** CAs do not share a key, and the key survives reloads and
-restarts as long as the store does. Paths and permissions are in the user manual
-under [Account keys](../README.md#account-keys).
+**Consequence.** Autocert generates a separate stored key for each CA. The key
+survives reloads and restarts as long as the store does. An operator can name
+the same file for several CAs with `autocert_account_key`. Each CA still has
+its own account record. Paths and permissions are in the user manual under
+[Account keys](../README.md#account-keys).
 
 Rules:
 
@@ -296,6 +299,33 @@ External Account Binding is set with `autocert_eab_kid` and
 
 An existing ML-DSA-65 `account.key` is used as such (RFC 9964). The module does
 not create one, except during a rollover.
+
+### A key of the operator
+
+**Problem.** Each host makes its own key, so several hosts have several accounts
+at one CA. A CAA record with `accounturi` then needs an entry per host, and an
+External Account Binding that is good for one account is not enough.
+
+**Choice.** `autocert_account_key` names a key file that is used instead of the
+`account.key` in the store. The master reads and checks it while the
+configuration loads, because the worker user may not be able to read it.
+
+Rules:
+
+- The module must never write to that file, and does not touch an `account.key`
+  in the store while the directive is set. That is why the directive cannot be
+  combined with the rollover, which replaces the key.
+- With External Account Binding, the module must first ask the CA for the account
+  of the key (`onlyReturnExisting`). It sends the binding only after a `4xx`
+  reply with `accountDoesNotExist` or `externalAccountRequired`, because the
+  credential may be good for one use.
+- The account URL is logged after registration, for the CAA record.
+
+**Consequence.** Hosts with a copy of the key share one account, and with it the
+limits that the CA sets per account. Each host still has its own store and orders
+its own certificates. A new key in the file is used after a reload. The user
+manual has the steps under
+[Your own account key](../README.md#your-own-account-key).
 
 ## Account key rollover to ML-DSA-65
 
