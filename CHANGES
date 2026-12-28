@@ -1,5 +1,12 @@
 Changes unreleased
 
+    *) Change: Autocert owns the TLS identity on enabled virtual servers.
+       Native server certificate and key loading settings are ignored before
+       native validation, including inherited settings. A self-signed
+       bootstrap certificate serves until a managed certificate is available.
+       Use "autocert off" to serve a native certificate. Configuration loads
+       log overrides and warn about weak TLS policy.
+
     *) Feature: "autocert_account_key" names an ACME account key that you
        manage, so that several hosts use one account. The file is only read.
        With External Account Binding the module first looks for the account

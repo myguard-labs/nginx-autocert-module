@@ -42,6 +42,7 @@
 #include "ngx_autocert_account.h" /* ngx_autocert_account_json_safe */
 #include "ngx_autocert_acme.h"    /* ngx_autocert_acme_log_url */
 #include "ngx_autocert_tls_caps.h"
+#include "ngx_autocert_tls_policy.h"
 #include "ngx_autocert_timeconv.h" /* NGX_AUTOCERT_TIMECONV_CAP_SEC */
 #include "ngx_autocert_metrics.h"
 #include "ngx_autocert_resolvconf.h"
@@ -225,6 +226,13 @@ static ngx_command_t ngx_http_autocert_commands[] = {
     { ngx_string( "autocert" ),
       NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
       ngx_http_autocert, NGX_HTTP_SRV_CONF_OFFSET, 0, NULL },
+
+    /* Native SSL opens this file during parsing. Wait until all server and
+     * http directives are known, using the same scope and duplicate check. */
+    { ngx_string( "ssl_password_file" ),
+      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
+      ngx_conf_set_str_slot, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof( ngx_http_autocert_srv_conf_t, ssl_password_file ), NULL },
 
     { ngx_string( "autocert_pqc" ),
       NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
@@ -816,10 +824,34 @@ ngx_module_t ngx_http_autocert_module = {
 static ngx_int_t
 ngx_http_autocert_preconfig(ngx_conf_t *cf)
 {
+    static const struct {
+        ngx_str_t  name;
+        size_t     offset;
+    } ssl_fields[] = {
+        { ngx_string("ssl_certificate"),
+          offsetof(ngx_http_ssl_srv_conf_t, certificates) },
+        { ngx_string("ssl_certificate_key"),
+          offsetof(ngx_http_ssl_srv_conf_t, certificate_keys) },
+        { ngx_string("ssl_ecdh_curve"),
+          offsetof(ngx_http_ssl_srv_conf_t, ecdh_curve) },
+        { ngx_string("ssl_conf_command"),
+          offsetof(ngx_http_ssl_srv_conf_t, conf_commands) },
+        { ngx_string("ssl_protocols"),
+          offsetof(ngx_http_ssl_srv_conf_t, protocols) },
+        { ngx_string("ssl_ciphers"),
+          offsetof(ngx_http_ssl_srv_conf_t, ciphers) },
+        { ngx_string("ssl_stapling"),
+          offsetof(ngx_http_ssl_srv_conf_t, stapling) },
+        { ngx_string("ssl_stapling_verify"),
+          offsetof(ngx_http_ssl_srv_conf_t, stapling_verify) },
+        { ngx_string("ssl_stapling_file"),
+          offsetof(ngx_http_ssl_srv_conf_t, stapling_file) },
+        { ngx_string("ssl_stapling_responder"),
+          offsetof(ngx_http_ssl_srv_conf_t, stapling_responder) }
+    };
+
     ngx_command_t  *cmd;
-    ngx_uint_t      found = 0;
-    size_t          offset;
-    ngx_uint_t      field;
+    ngx_uint_t      found = 0, field;
 #if (NGX_AUTOCERT_TEST)
     ngx_str_t             name = ngx_string("autocert_test_runtime_ensure");
     ngx_http_variable_t  *var;
@@ -841,48 +873,28 @@ ngx_http_autocert_preconfig(ngx_conf_t *cf)
     }
 
     for ( ; cmd->name.len; cmd++) {
-        if (cmd->name.len == sizeof("ssl_certificate") - 1
-            && ngx_strncmp(cmd->name.data, "ssl_certificate",
-                           sizeof("ssl_certificate") - 1) == 0)
+        for (field = 0; field < sizeof(ssl_fields) / sizeof(ssl_fields[0]);
+             field++)
         {
-            offset = offsetof(ngx_http_ssl_srv_conf_t, certificates);
-            field = 1;
+            if (cmd->name.len != ssl_fields[field].name.len
+                || ngx_strncmp(cmd->name.data, ssl_fields[field].name.data,
+                               cmd->name.len) != 0)
+            {
+                continue;
+            }
 
-        } else if (cmd->name.len == sizeof("ssl_certificate_key") - 1
-                   && ngx_strncmp(cmd->name.data, "ssl_certificate_key",
-                                  sizeof("ssl_certificate_key") - 1) == 0)
-        {
-            offset = offsetof(ngx_http_ssl_srv_conf_t, certificate_keys);
-            field = 2;
-
-        } else if (cmd->name.len == sizeof("ssl_ecdh_curve") - 1
-                   && ngx_strncmp(cmd->name.data, "ssl_ecdh_curve",
-                                  sizeof("ssl_ecdh_curve") - 1) == 0)
-        {
-            offset = offsetof(ngx_http_ssl_srv_conf_t, ecdh_curve);
-            field = 4;
-
-        } else if (cmd->name.len == sizeof("ssl_conf_command") - 1
-                   && ngx_strncmp(cmd->name.data, "ssl_conf_command",
-                                  sizeof("ssl_conf_command") - 1) == 0)
-        {
-            offset = offsetof(ngx_http_ssl_srv_conf_t, conf_commands);
-            field = 8;
-
-        } else {
-            continue;
+            if (cmd->conf != NGX_HTTP_SRV_CONF_OFFSET
+                || !(cmd->type & NGX_HTTP_SRV_CONF)
+                || cmd->offset != ssl_fields[field].offset)
+            {
+                goto mismatch;
+            }
+            found |= 1U << field;
+            break;
         }
-
-        if (cmd->conf != NGX_HTTP_SRV_CONF_OFFSET
-            || !(cmd->type & NGX_HTTP_SRV_CONF)
-            || cmd->offset != offset)
-        {
-            goto mismatch;
-        }
-        found |= field;
     }
 
-    if (found == 15) {
+    if (found == (1U << (sizeof(ssl_fields) / sizeof(ssl_fields[0]))) - 1) {
         return NGX_OK;
     }
 
@@ -1285,14 +1297,10 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
 
 
 /*
- * config orders us before ngx_http_ssl_module. All directives have been parsed,
- * but SSL has not merged yet: leave operator arrays unset for native
- * inheritance
- * (including http{} certificates declared after server{}). Only a server with
- * autocert on and no effective certificate gets an empty array, making SSL
- * build its fully wired SSL_CTX for our postconfig bootstrap cert. When "on"
- * is inherited from http{}, only servers on an ssl or quic listener are seeded.
- * Never seed the http{} template or replace independently configured keys.
+ * config orders us before ngx_http_ssl_module. Parsing has finished but native
+ * server configs have not merged. Seed both arrays together to create a TLS
+ * context without loading native identities, including inherited identities.
+ * The http template is still available to native TLS servers.
  */
 static char *
 ngx_http_autocert_seed_ssl(ngx_conf_t *cf)
@@ -1301,6 +1309,9 @@ ngx_http_autocert_seed_ssl(ngx_conf_t *cf)
     ngx_http_core_srv_conf_t    **cscfp;
     ngx_http_ssl_srv_conf_t      *parent, *sscf;
     ngx_http_autocert_srv_conf_t *ascf, *amain;
+    ngx_array_t                  *empty = NULL;
+    ngx_flag_t                    load_parent_password = 0;
+    ngx_flag_t                    enabled;
     ngx_uint_t                   s;
 
     amain = ngx_http_conf_get_module_srv_conf(cf, ngx_http_autocert_module);
@@ -1312,39 +1323,44 @@ ngx_http_autocert_seed_ssl(ngx_conf_t *cf)
         ascf = cscfp[s]->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
         sscf = cscfp[s]->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
 
-        /* Server blocks are not merged yet: inherit "autocert on" by hand. */
-        if (ascf->enable == NGX_CONF_UNSET) {
-            if (amain->enable != 1
-                || !ngx_http_autocert_tls_listens(cmcf, cscfp[s]))
-            {
-                continue;
+        enabled = ascf->enable == NGX_CONF_UNSET ? amain->enable : ascf->enable;
+        ascf->tls_managed = enabled == 1
+                           && ngx_http_autocert_tls_listens(cmcf, cscfp[s]);
+
+        if (!ascf->tls_managed) {
+            /* Native configuration validates the parent even if shadowed. */
+            load_parent_password = 1;
+            if (ascf->ssl_password_file.data != NULL) {
+                sscf->passwords = ngx_ssl_read_password_file(
+                    cf, &ascf->ssl_password_file);
+                if (sscf->passwords == NULL) {
+                    return NGX_CONF_ERROR;
+                }
             }
-
-        } else if (ascf->enable != 1) {
             continue;
         }
 
-        if (sscf->certificates != NGX_CONF_UNSET_PTR
-            || (parent->certificates != NGX_CONF_UNSET_PTR
-                && parent->certificates != NULL))
-        {
-            continue;
-        }
-
-        sscf->certificates = ngx_array_create(cf->pool, 1, sizeof(ngx_str_t));
-        if (sscf->certificates == NULL) {
-            return NGX_CONF_ERROR;
-        }
-
-        if (sscf->certificate_keys == NGX_CONF_UNSET_PTR
-            && (parent->certificate_keys == NGX_CONF_UNSET_PTR
-                || parent->certificate_keys == NULL))
-        {
-            sscf->certificate_keys = ngx_array_create(cf->pool, 1,
-                                                     sizeof(ngx_str_t));
-            if (sscf->certificate_keys == NULL) {
+        if (empty == NULL) {
+            empty = ngx_array_create(cf->pool, 1, sizeof(ngx_str_t));
+            if (empty == NULL) {
                 return NGX_CONF_ERROR;
             }
+        }
+
+        if (ngx_autocert_ssl_precedence(cf, cscfp[s], sscf, parent,
+                                      ascf, amain, empty) != NGX_OK)
+        {
+            return NGX_CONF_ERROR;
+        }
+    }
+
+    if ((load_parent_password || empty == NULL)
+        && amain->ssl_password_file.data != NULL)
+    {
+        parent->passwords = ngx_ssl_read_password_file(cf,
+                                                    &amain->ssl_password_file);
+        if (parent->passwords == NULL) {
+            return NGX_CONF_ERROR;
         }
     }
 
@@ -4443,12 +4459,10 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         return NGX_ERROR;
     }
 
-    /*
-     * M7: install per-SNI cert serving on every enabled ssl server (builds a
-     * bootstrap SSL_CTX where the operator gave no ssl_certificate). Runs after
-     * ssl merge has created the ctxs. Independent of whether any concrete name
-     * was collected (a wildcard-only vhost still needs a working listener).
-     */
+    ngx_autocert_ssl_warn(cf, cmcf);
+
+    /* Install the bootstrap and per-SNI certificate callback on the native
+     * SSL contexts, including listeners without a concrete issuance name. */
     if (ngx_http_autocert_serve_init(cf, amcf) != NGX_OK) {
         return NGX_ERROR;
     }

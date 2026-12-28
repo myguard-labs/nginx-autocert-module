@@ -65,12 +65,16 @@ mkdir -p "$PREFIX/logs" "$PREFIX/conf"
 mkdir -m 700 "$PREFIX/store"
 
 # An unmanaged listener default proves the handshake can start on another
-# context. The managed vhost keeps a known ordinary fallback certificate.
+# context. The managed vhost serves a known certificate from the store.
 for name in "$DEFAULT_DOMAIN" "$DOMAIN"; do
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
         -nodes -days 1 -subj "/CN=$name" -addext "subjectAltName=DNS:$name" \
         -keyout "$PREFIX/$name.key" -out "$PREFIX/$name.pem" 2>/dev/null
 done
+mkdir "$PREFIX/store/$DOMAIN"
+cp "$PREFIX/$DOMAIN.pem" "$PREFIX/store/$DOMAIN/fullchain.pem"
+cp "$PREFIX/$DOMAIN.key" "$PREFIX/store/$DOMAIN/privkey.pem"
+chmod 600 "$PREFIX/store/$DOMAIN/privkey.pem"
 
 start_server() {
     local challenge_config=${1:-} default_protocols=${2:-TLSv1.2 TLSv1.3}
@@ -98,8 +102,8 @@ http {
     server {
         listen 127.0.0.1:$PORT ssl;
         server_name $DOMAIN;
-        ssl_certificate $PREFIX/$DOMAIN.pem;
-        ssl_certificate_key $PREFIX/$DOMAIN.key;
+        ssl_certificate $PREFIX/ignored.pem;
+        ssl_certificate_key $PREFIX/ignored.key;
         autocert on;
     }
 }

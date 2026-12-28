@@ -208,6 +208,9 @@ typedef struct {
     /* "autocert on" appeared in this very block. Never merged, so on a
      * server{} it tells a local enable from one inherited from http{}. */
     unsigned     enable_local:1;
+    unsigned     tls_managed:1; /* enabled on an SSL or QUIC listener */
+    unsigned     tls_policy_reported:1; /* deduplicate shared defaults */
+    ngx_str_t    ssl_password_file; /* deferred native password-file argument */
     ngx_str_t    email;    /* optional ACME account contact, "" if absent */
     ngx_uint_t   pqc_mode;  /* ngx_autocert_pqc_mode_e */
     ngx_autocert_pqc_status_e pqc_tls;
