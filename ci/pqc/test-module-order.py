@@ -1167,6 +1167,8 @@ class Handler(BaseHTTPRequestHandler):
         }
         if ca.scenario != "absent":
             value["meta"] = {"profiles": profiles}
+        if ca.scenario in EAB_DIRECTORY:
+            value["meta"]["externalAccountRequired"] = EAB_DIRECTORY[ca.scenario]
         if (
             ca.scenario in ARI_CASES
             and ca.scenario != "ari-absent-no-get"
@@ -6928,6 +6930,17 @@ def check_refused_nonce_dropped(ca):
 
 # PQC-17b: an existing account.key drives the account. Every JWS is verified
 # with the pinned OpenSSL CLI against the key the jwk names.
+EAB_DIRECTORY = {
+    "mldsa-eab": True,
+    "p384-eab-created": True,
+    "p384-eab-existing": True,
+    "p384-eab-missing": True,
+    "p384-eab-false": False,
+    "p384-eab-string": "true",
+    "recovery-old-quiet": True,
+}
+EAB_NOTICE = "requires External Account Binding (EAB) to register an account"
+EAB_LOOKUP_CASES = {"p384-eab-created", "p384-eab-existing", "p384-eab-missing"}
 MLDSA = {
     "mldsa-fixture-selftest": None,
     "mldsa-order": "ML-DSA-65",
@@ -6939,6 +6952,11 @@ MLDSA = {
     "mldsa-bad-alg": "ML-DSA-65",
     "mldsa-44": "ML-DSA-44",
     "p384-account": "ES384",
+    "p384-eab-created": "ES384",
+    "p384-eab-existing": "ES384",
+    "p384-eab-missing": "ES384",
+    "p384-eab-false": "ES384",
+    "p384-eab-string": "ES384",
     "p256-account": "ES256",
 }
 RECOVERY = (
@@ -7406,6 +7424,22 @@ class MldsaHandler(Handler):
         if self.path == "/account":
             ca.account_posts.append((payload, nonce))
             data = json.loads(payload)
+            if ca.scenario in EAB_LOOKUP_CASES:
+                assert data == {"onlyReturnExisting": True}, data
+                if ca.scenario == "p384-eab-created":
+                    self.reply(201, {"status": "valid"}, location="/account-id")
+                elif self.account_key[2] == ca.existing_account_spki:
+                    if len(ca.account_posts) == 1:
+                        self.reject_nonce()
+                        return
+                    check_nonce_retry(
+                        ca.account_posts[0], ca.account_posts[-1], ca.fresh
+                    )
+                    self.reply(200, {"status": "valid"}, location="/account-id")
+                else:
+                    self.reply(400, ACCOUNT_NOT_FOUND)
+                return
+
             members = {"termsOfServiceAgreed"}
             if ca.scenario == "mldsa-eab":
                 members.add("externalAccountBinding")
@@ -7459,6 +7493,7 @@ class MldsaCA(CA):
         self.eab_key = os.urandom(32)
         self.eab_checked = 0
         self.account_path = "/account-id"
+        self.existing_account_spki = None
         self.jws_limit = 65536
 
 
@@ -9157,6 +9192,8 @@ def run_mldsa_case(nginx, root, cert, key, scenario):
         )
         account_key = plant_account_key(path, ca, MLDSA[scenario])
         planted = account_key.read_bytes()
+        if scenario == "p384-eab-existing":
+            ca.existing_account_spki = public_spki(account_key)
         peers = []
         if scenario == "mldsa-bad-alg":
             # Two ordinary failures must arm a kick that revisits every CA.
@@ -9225,6 +9262,7 @@ http {{
         )
         cleanup.callback(stop_nginx, proc)
         check_mldsa_case(scenario, path, log, proc, ca, account_key, peers)
+        assert log.read_text().count(EAB_NOTICE) == int(scenario in EAB_LOOKUP_CASES)
         assert account_key.read_bytes() == planted, "account.key was rewritten"
         assert "generating account key" not in log.read_text()
         assert not ca.failures, ca.failures
@@ -9234,6 +9272,17 @@ http {{
 
 
 def check_mldsa_case(scenario, path, log, proc, ca, account_key, peers):
+    if scenario in {"p384-eab-created", "p384-eab-missing"}:
+        wait_for(
+            lambda: "ACME account registration failed" in log.read_text(),
+            proc,
+            ca,
+            log,
+            f"{scenario}: existing-account lookup unexpectedly succeeded",
+        )
+        assert len(ca.account_posts) == 1, ca.account_posts
+        assert not ca.created and not ca.finalized, ca.created
+        return
     if scenario in {"mldsa-bad-alg", "mldsa-bad-nonce-twice", "mldsa-44"}:
         marker = (
             "autocert: parse account key"
@@ -9280,7 +9329,9 @@ def check_mldsa_case(scenario, path, log, proc, ca, account_key, peers):
     text, _ = openssl("x509", "-in", chain, "-text", "-noout")
     assert b"ASN1 OID: secp384r1" in text
     assert ca.account[2] == public_spki(account_key)
-    assert len(ca.account_posts) == (2 if scenario in MLDSA_NONCE_RETRY else 1)
+    assert len(ca.account_posts) == (
+        2 if scenario in MLDSA_NONCE_RETRY or scenario == "p384-eab-existing" else 1
+    )
     assert len(ca.order_posts) == (2 if scenario in MLDSA_NONCE_RETRY else 0)
     assert ca.created == [CLASSIC] and ca.finalized == [CLASSIC], ca.created
     assert len(ca.key_authorizations) == 1, ca.key_authorizations

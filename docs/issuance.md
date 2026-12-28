@@ -295,7 +295,11 @@ Rules:
 When a CA answers `accountDoesNotExist`, the module registers again with the same
 key, after the [holds of a registration](#retries-holds-and-retry-after).
 External Account Binding is set with `autocert_eab_kid` and
-`autocert_eab_hmac_key`.
+`autocert_eab_hmac_key`. If the directory advertises
+`meta.externalAccountRequired: true` and those directives are unset, the
+bootstrap logs the missing configuration and sends an existing-account lookup
+with `onlyReturnExisting`. A successful lookup supplies the account URL for
+orders. Pending key rollover uses its own recovery checks.
 
 An existing ML-DSA-65 `account.key` is used as such (RFC 9964). The module does
 not create one, except during a rollover.

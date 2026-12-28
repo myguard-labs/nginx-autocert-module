@@ -60,6 +60,27 @@
 #define NGX_AUTOCERT_DOMAIN_SEG_MAX  288
 
 
+/* Safe profile token: [A-Za-z0-9._-] only. An empty string passes. */
+static ngx_inline ngx_uint_t
+ngx_autocert_profile_token_valid(const ngx_str_t *s)
+{
+    size_t  i;
+    u_char  ch;
+
+    for (i = 0; i < s->len; i++) {
+        ch = s->data[i];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+              || (ch >= '0' && ch <= '9')
+              || ch == '.' || ch == '_' || ch == '-'))
+        {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
 /* Classify an identifier as IPv4, IPv6, or a dns name. Returns the address
  * family (AF_INET / AF_INET6) for an IP literal, or 0 for a dns name. Mirrors
  * angie's ngx_acme_str_is_ip: ngx_inet_addr for v4, ngx_inet6_addr for v6. The

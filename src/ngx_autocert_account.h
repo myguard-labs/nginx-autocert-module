@@ -88,6 +88,7 @@ struct ngx_autocert_account_s {
                                                       * HTTP response */
     ngx_uint_t                       lost;           /* the CA does not know
                                                       * the account any more */
+    ngx_uint_t                       profile_warned; /* classical directory */
 
     /* internals */
     ngx_pool_t                      *pool;           /* whole-bootstrap pool */
@@ -101,6 +102,8 @@ struct ngx_autocert_account_s {
                                                        * nonces don't accumulate
                                                        * in the session pool */
     ngx_uint_t                       done;
+    /* Required EAB absent, outside recovery. */
+    ngx_uint_t                       lookup_only;
 
     /* in-flight kid-signed POST state (M6a). One signed POST per account at a
      * time; the order state machine chains them. */

@@ -1382,13 +1382,14 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t kind)
 
 /* The profile an order asks for; configured NULL: autocert_profile not set. */
 static int
-check_profile(const char *name, const char *domain, const char *configured,
-    const char *json, const char *want)
+check_profile_log(const char *name, const char *domain, const char *configured,
+    const char *json, const char *want, const char *warning)
 {
     char                         body[256];
+    const char                  *message;
     int                          ok;
     ngx_uint_t                   chosen;
-    ngx_autocert_order_t         order = {0};
+    ngx_autocert_order_t         order = {0}, second;
     ngx_autocert_account_t       account = {0};
     ngx_autocert_acme_request_t  req = {0};
 
@@ -1397,6 +1398,7 @@ check_profile(const char *name, const char *domain, const char *configured,
     order.pool = ngx_create_pool(4096, &test_log);
     order.domain.data = (u_char *) domain;
     order.domain.len = strlen(domain);
+    ngx_str_set(&order.directory_url, "https://ca.example/directory?hidden");
     order.profile.data = (u_char *) configured;
     order.profile.len = configured ? strlen(configured) : 0;
     req.pool = ngx_create_pool(4096, &test_log);
@@ -1409,6 +1411,7 @@ check_profile(const char *name, const char *domain, const char *configured,
     actions = 0;
     logged[0] = posted[0] = '\0';
 
+    second = order;
     ngx_autocert_order_directory_done(&req, NGX_OK);
 
     snprintf(body, sizeof(body),
@@ -1418,11 +1421,45 @@ check_profile(const char *name, const char *domain, const char *configured,
              strspn(domain, "0123456789abcdef.:") == strlen(domain)
              ? "ip" : "dns", domain);
     chosen = want != NULL && configured == NULL;
+    message = strstr(logged, "does not advertise configured profile ");
     ok = actions == 0 && strcmp(posted, body) == 0
-         && (strstr(logged, "offers profile \"shortlived\"") != NULL) == chosen;
+         && (strstr(logged, "offers profile \"shortlived\"") != NULL) == chosen
+         && (message != NULL) == (warning != NULL);
+
+    if (warning != NULL) {
+        ok = ok && strstr(message + 1,
+                          "does not advertise configured profile ") == NULL
+             && strstr(message, warning) != NULL
+             && strstr(logged, "hidden") == NULL
+             && strstr(logged, "unsafe") == NULL;
+
+        /* A second name with the same account still sends the private
+         * profile and shares the warning suppression. */
+        ngx_str_set(&second.domain, "second.example.com");
+        req.data = &second;
+        req.pool = ngx_create_pool(4096, &test_log);
+        assert(req.pool != NULL);
+        logged[0] = posted[0] = '\0';
+        ngx_autocert_order_directory_done(&req, NGX_OK);
+        snprintf(body, sizeof(body),
+                 "{\"profile\":\"%s\",\"identifiers\":["
+                 "{\"type\":\"dns\",\"value\":\"second.example.com\"}]}",
+                 want);
+        ok = ok && actions == 0 && strcmp(posted, body) == 0
+             && strstr(logged, "does not advertise configured profile") == NULL;
+    }
+
     printf("%s %s (%s)\n", ok ? "PASS" : "FAIL", name, posted);
     ngx_destroy_pool(order.pool);
     return !ok;
+}
+
+
+static int
+check_profile(const char *name, const char *domain, const char *configured,
+    const char *json, const char *want)
+{
+    return check_profile_log(name, domain, configured, json, want, NULL);
 }
 
 
@@ -1447,6 +1484,30 @@ check_profiles(void)
                             LISTED, "classic");
     failed |= check_profile("explicit empty profile wins", "192.0.2.1", "",
                             LISTED, NULL);
+    failed |= check_profile_log("private profile still sent, warning shared",
+                                "a.example.com", "private", LISTED, "private",
+                                "advertised profiles (safe names): classic, "
+                                "shortlived\n");
+    failed |= check_profile_log("duplicate configured profile omitted",
+                                "a.example.com", "private",
+                                PROFILES("{\"private\":\"a\",\"private\":\"b\","
+                                         "\"classic\":\"c\"}"),
+                                "private",
+                                "advertised profiles (safe names): classic\n");
+    failed |= check_profile_log("unsafe and malformed names omitted",
+                                "a.example.com", "private",
+                                PROFILES("{\"unsafe\\nname\":\"c\","
+                                         "\"invalid\":null,\"valid.1\":\"c\"}"),
+                                "private",
+                                "advertised profiles (safe names): valid.1\n");
+    failed |= check_profile_log("private profile with malformed advertisement",
+                                "a.example.com", "private", PROFILES("[]"),
+                                "private",
+                                "advertised profiles (safe names): none\n");
+    failed |= check_profile_log("private profile with absent metadata",
+                                "a.example.com", "private", DIRECTORY(""),
+                                "private",
+                                "advertised profiles (safe names): none\n");
 
     /* Malformed lists choose nothing, and the order still goes out. */
     failed |= check_profile("profiles is an array", "192.0.2.1", NULL,
