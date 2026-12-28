@@ -734,6 +734,29 @@ ngx_autocert_order_warn_profile(ngx_autocert_order_t *order, ngx_pool_t *pool,
     profiles = ngx_autocert_order_profiles(root);
     member = profiles != NULL && profiles->type == NGX_AUTOCERT_JSON_OBJECT
              ? profiles->u.members : NULL;
+    /* The uniqueness check refuses an oversized list, so absence cannot be
+     * inferred from its result. Do not describe that list as empty. */
+    for (n = 0; member != NULL && n < NGX_AUTOCERT_ORDER_PROFILE_MEMBERS;
+         member = member->next, n++)
+    {
+        /* void */
+    }
+    if (member != NULL) {
+        ca = ngx_autocert_acme_log_url(pool, &order->directory_url);
+        name = order->profile;
+        name.len = ngx_min(name.len, NGX_AUTOCERT_LOG_PROFILE_MAX);
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: could not verify configured profile "
+                      "\"%V%s\"; profile list exceeds %ui members; "
+                      "sending it as requested (CA \"%V\")", &name,
+                      name.len < order->profile.len ? "..." : "",
+                      (ngx_uint_t) NGX_AUTOCERT_ORDER_PROFILE_MEMBERS, &ca);
+        return;
+    }
+
+    member = profiles != NULL && profiles->type == NGX_AUTOCERT_JSON_OBJECT
+             ? profiles->u.members : NULL;
+    n = 0;
     p = buf;
 
     for ( /* void */ ; member != NULL && n < NGX_AUTOCERT_ORDER_PROFILE_MEMBERS;
