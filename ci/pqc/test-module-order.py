@@ -3371,16 +3371,19 @@ def check_pq_select(path, ca, nginx_args, proc):
     off_sock = path / "select-off.sock"
     if os.environ.get("PQC_TEST_TAI") == "1":
         fallback = path / "store" / NAME
-        config = config.replace(
-            f"server_name {NAME} {OTHER};",
-            f"server_name {NAME} {OTHER}; ssl_certificate {fallback}/fullchain.pem;"
-            f" ssl_certificate_key {fallback}/privkey.pem;",
+        # Keep the no-SNI certificate on the native default. Both names still
+        # use the same managed context for SNI and PQ selection.
+        native_default = (
+            f"    server {{ listen unix:{sock} ssl default_server;"
+            '        server_name ""; autocert off;'
+            f"        ssl_certificate {fallback}/fullchain.pem;"
+            f"        ssl_certificate_key {fallback}/privkey.pem; }}\n"
         )
         off = (
             f"    server {{ listen unix:{off_sock} ssl;"
             f"        server_name {NAME}; autocert on; autocert_pqc off; }}\n"
         )
-        config = config.rstrip().removesuffix("}") + off + "}\n"
+        config = config.rstrip().removesuffix("}") + native_default + off + "}\n"
     conf.write_text(
         config.replace(str(path / "nginx.pid"), str(path / "select.pid"))
         .replace(str(path / "nginx.sock"), str(sock))
@@ -3924,6 +3927,16 @@ http {{
         stop_nginx(child)
 
 
+def plant_classical_certificate(path, names, certificate, key):
+    for name in names:
+        store = path / "store" / name
+        store.mkdir(mode=0o700)
+        (store / "fullchain.pem").write_bytes(certificate.read_bytes())
+        private_key = store / "privkey.pem"
+        private_key.write_bytes(key.read_bytes())
+        private_key.chmod(0o600)
+
+
 def check_pq_strict_separate_listeners(nginx, path):
     """Verify isolated strict and auto TCP listener contracts offline."""
     path.mkdir(mode=0o700)
@@ -3956,6 +3969,7 @@ def check_pq_strict_separate_listeners(nginx, path):
         "-addext",
         f"subjectAltName=DNS:{classical_name}",
     )
+    plant_classical_certificate(path, (classical_name,), ordinary, ordinary_key)
 
     loopback = "127.0.0.1"
     conf, log = path / "listeners.conf", path / "listeners.log"
@@ -4110,6 +4124,7 @@ def check_pq_strict_routing(nginx, path):
     (path / "logs").mkdir()
     (path / "store").mkdir(mode=0o700)
     ip, wrong_ip, undeclared_ip = "127.0.0.1", "127.0.0.2", "127.0.0.3"
+    auto_ip = "127.0.0.4"
     dns_credential = pq_select_chain(path, "Routing DNS Root", "routing-dns")
     ip_credential = pq_select_chain(
         path, "Routing IP Root", "routing-ip", san=f"IP:{ip}"
@@ -4127,8 +4142,9 @@ def check_pq_strict_routing(nginx, path):
         "-nodes", "-keyout", ordinary_key, "-out", ordinary, "-days", 1,
         "-subj", f"/CN={THIRD}",
         "-addext",
-        f"subjectAltName=DNS:{THIRD},IP:{ip},IP:{wrong_ip},IP:{undeclared_ip}",
+        f"subjectAltName=DNS:{THIRD},IP:{ip},IP:{wrong_ip},IP:{undeclared_ip},IP:{auto_ip}",
     )  # fmt: skip
+    plant_classical_certificate(path, (THIRD, auto_ip), ordinary, ordinary_key)
 
     with socket.socket() as primary, socket.socket() as secondary:
         primary.bind((ip, 0))
@@ -4166,7 +4182,8 @@ http {{
     server {{
         listen {ip}:{strict_port} ssl;
         listen {ip}:{auto_port} ssl default_server;
-        server_name {THIRD};
+        listen {auto_ip}:{auto_port} ssl default_server;
+        server_name {THIRD} {auto_ip};
         autocert on;
         autocert_pqc auto;
         return 200 "ordinary sibling";
@@ -4305,8 +4322,9 @@ http {{
             classical_line, "ecdsa_secp256r1_sha256", b"ordinary sibling",
         )  # fmt: skip
         result = pq_strict_client(
-            auto_port, THIRD, ordinary, groups="P-256", **ip_route
-        )
+            auto_port, auto_ip, ordinary, address=auto_ip, groups="P-256",
+            send_sni=False, verify_ip=auto_ip,
+        )  # fmt: skip
         pq_strict_verify(
             result, f"{label} auto-default-no-sni", ordinary,
             classical_line, "ecdsa_secp256r1_sha256", b"ordinary sibling",
@@ -4373,6 +4391,7 @@ def check_pq_strict_lifecycle(nginx, path):
         "-nodes", "-keyout", ordinary_key, "-out", ordinary, "-days", 1,
         "-subj", f"/CN={THIRD}", "-addext", f"subjectAltName=DNS:{THIRD}",
     )  # fmt: skip
+    plant_classical_certificate(path, (THIRD,), ordinary, ordinary_key)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -4513,6 +4532,7 @@ def check_pq_strict_credentials(nginx, path, source, client_ca, client_ca_key):
             "-nodes", "-keyout", fallback_key, "-out", fallback, "-days", 1,
             "-subj", f"/CN={OTHER}", "-addext", f"subjectAltName=DNS:{OTHER}",
         )  # fmt: skip
+        plant_classical_certificate(path, (OTHER,), fallback, fallback_key)
         cert_config = f"ssl_certificate {fallback}; ssl_certificate_key {fallback_key};"
 
     client = untrusted_client = None
@@ -4630,8 +4650,8 @@ http {{
             result, label, pq_leaf, hybrid_line, "mldsa65", expected.encode()
         )
 
-        # OTHER has no managed snapshot. The generated bootstrap leaf is
-        # self-signed and has a localhost common name, with no DNS SAN.
+        # OTHER has no PQ snapshot. In the bootstrap variant it also has no
+        # classical certificate, so the self-signed leaf has CN=localhost.
         if source == "bootstrap":
             _, peer = pq_fixture_peer(auto_port, OTHER, "P-256")
             fallback.write_bytes(peer)

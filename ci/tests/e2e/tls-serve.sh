@@ -129,23 +129,7 @@ echo "== config test (listen ssl + autocert on, no ssl_certificate) =="
 "$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
 echo "✓ config accepted with no ssl_certificate"
 
-# --- negative config cases (must be rejected at -t) ---
-expect_reject() {
-    # $1 = conf file, $2 = grep pattern that must appear in the emerg.
-    # nginx -t exits non-zero on rejection; capture output so pipefail/-e on the
-    # nginx exit code doesn't mask a successful grep match.
-    local out
-    out="$("$SERVER_BIN" -t -p "$PREFIX" -c "$1" 2>&1 || true)"
-    if grep -q "$2" <<< "$out"; then
-        echo "✓ rejected: $2"
-    else
-        echo "::error::config not rejected as expected ($2)"
-        printf '%s\n' "$out" | sed 's/^/    /'
-        exit 1
-    fi
-}
-
-cat > "$PREFIX/conf/neg-var-cert.conf" <<EOF
+cat > "$PREFIX/conf/managed-var-cert.conf" <<EOF
 load_module $HTTP_SO;
 error_log $PREFIX/logs/neg.log notice;
 events {}
@@ -159,8 +143,8 @@ http {
     }
 }
 EOF
-echo "== reject: variable ssl_certificate + autocert on =="
-expect_reject "$PREFIX/conf/neg-var-cert.conf" 'variable .*ssl_certificate'
+echo "== accept: managed server overrides variable ssl_certificate =="
+"$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/managed-var-cert.conf"
 
 # Read an attribute of the peer leaf (empty SNI means no SNI).
 #
@@ -383,9 +367,11 @@ expect_peer 'disabled address-specific default keeps its certificate' \
     "$DISABLED_IP:$PORT" "" "$(fingerprint "$FALLBACK")"
 
 [ ! -e "$PREFIX/store/$EXPLICIT_IP/fullchain.pem" ] || {
-    echo "::error::explicit fallback test unexpectedly has a managed IP leaf"; exit 1; }
-expect_peer 'enabled IP default without managed leaf keeps explicit certificate' \
-    "$EXPLICIT_IP:$PORT" "" "$(fingerprint "$FALLBACK")"
+    echo "::error::bootstrap test unexpectedly has a managed IP leaf"; exit 1; }
+explicit_subject=$(peer_cert "$EXPLICIT_IP:$PORT" "" -subject -nameopt RFC2253)
+[ "$explicit_subject" = "subject=CN=localhost" ] || {
+    echo "::error::enabled IP default served $explicit_subject, want bootstrap"; exit 1; }
+echo 'PASS enabled IP default without managed leaf uses bootstrap'
 
 # Start IPv6 only after all IPv4 and SNI checks have run. Failure is fatal.
 stop_server

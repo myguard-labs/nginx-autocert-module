@@ -2,8 +2,8 @@
 # Copyright (C) 2026 Thijs Eilander
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# With "autocert on" at http level and no ssl_certificate, a quic-only server
-# and a mixed ssl + quic server are seeded: nginx starts and a QUIC client
+# With "autocert on" at http level, a quic-only server and a mixed ssl + quic
+# server override native identities: nginx starts and a QUIC client
 # completes an h3 handshake with the bootstrap certificate (CN=localhost).
 # Loopback only.
 #
@@ -50,6 +50,78 @@ trap stop_server EXIT
 ac_rm_rf "${PREFIX:?}"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 chmod 0700 "$PREFIX/store"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+	-keyout "$PREFIX/native.key" -out "$PREFIX/native.pem" -days 2 \
+	-subj /CN=native.example.com >/dev/null 2>&1
+
+# These weak settings are used only by the configuration test. The running
+# QUIC/TCP servers below use their regular secure fixture settings.
+weak_list=ECDHE-ECDSA-AES128-GCM-SHA256:eNULL
+cipher_log="$PREFIX/logs/error.log"
+cat >"$PREFIX/conf/cipher-policy.conf" <<CONF
+load_module $HTTP_SO;
+error_log $cipher_log notice;
+events {}
+http {
+    autocert on;
+    autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:9/directory;
+    server {
+        listen 127.0.0.1:$QUIC_PORT quic;
+        server_name quic-list.example.com;
+        ssl_ciphers $weak_list:@SECLEVEL=2;
+    }
+    server {
+        listen 127.0.0.1:$QUIC_PORT quic;
+        server_name quic-command.example.com;
+        ssl_conf_command CipherString $weak_list:@SECLEVEL=1;
+    }
+    server {
+        listen 127.0.0.1:$MIXED_PORT ssl default_server;
+        server_name tls13-default.example.com;
+        ssl_conf_command MinProtocol TLSv1.3;
+    }
+    server {
+        listen 127.0.0.1:$MIXED_PORT ssl;
+        server_name tls13-named.example.com;
+        ssl_ciphers $weak_list:@SECLEVEL=2;
+    }
+    server {
+        listen 127.0.0.2:$MIXED_PORT ssl default_server;
+        server_name mixed-default.example.com;
+        ssl_protocols TLSv1.3;
+        ssl_conf_command MinProtocol TLSv1.1;
+    }
+    server {
+        listen 127.0.0.2:$MIXED_PORT ssl;
+        listen 127.0.0.2:$MIXED_PORT quic;
+        server_name mixed-named.example.com;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_conf_command MinProtocol TLSv1.3;
+        ssl_conf_command CipherString $weak_list:@SECLEVEL=2;
+    }
+}
+CONF
+"$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/cipher-policy.conf"
+
+expect_policy() {
+	local name="$1" setting="$2" reason="$3" expected="$4" matches
+	matches=$(grep -F "weak TLS policy for server \"$name.example.com\"" "$cipher_log" \
+		| grep -F ": $setting ($reason); status=" || true)
+	if [[ $matches != *"status=$expected" || $matches == *$'\n'* ]]; then
+		echo "FAIL $name $setting ($reason): expected one $expected warning" >&2
+		printf '%s\n' "$matches" >&2
+		exit 1
+	fi
+	echo "PASS $name $setting ($reason) is $expected"
+}
+
+expect_policy quic-list ssl_ciphers 'legacy or weak cipher suite' overridden
+expect_policy quic-command 'ssl_conf_command CipherString' 'legacy or weak cipher suite' overridden
+expect_policy quic-command 'ssl_conf_command CipherString' 'security level below 2' effective
+expect_policy tls13-named ssl_ciphers 'legacy or weak cipher suite' overridden
+expect_policy mixed-named 'ssl_conf_command CipherString' 'legacy or weak cipher suite' effective
+expect_policy mixed-default 'ssl_conf_command MinProtocol' 'protocol below TLS 1.2' overridden
 
 cat >"$PREFIX/conf/nginx.conf" <<CONF
 load_module $HTTP_SO;
@@ -62,14 +134,24 @@ http {
     autocert on;
     autocert_store_path $PREFIX/store;
     autocert_ca https://127.0.0.1:9/directory;
+    ssl_certificate $PREFIX/ignored.pem;
+    ssl_certificate_key $PREFIX/ignored.key;
     server {
         listen 127.0.0.1:$QUIC_PORT quic;
         server_name a.example.com;
     }
     server {
+        listen 127.0.0.1:$QUIC_PORT quic;
+        server_name native.example.com;
+        autocert off;
+        ssl_certificate $PREFIX/native.pem;
+        ssl_certificate_key $PREFIX/native.key;
+    }
+    server {
         listen 127.0.0.1:$MIXED_PORT ssl;
         listen 127.0.0.1:$MIXED_PORT quic;
         server_name b.example.com;
+        ssl_certificate $PREFIX/mixed-ignored.pem;
     }
 }
 CONF
@@ -84,10 +166,10 @@ fail() {
 	exit 1
 }
 
-# handshake <label> <port> <name> <-quic -alpn h3 | -alpn http/1.1>
+# handshake <label> <port> <name> <CN> <-quic -alpn h3 | -alpn http/1.1>
 handshake() {
-	local label="$1" port="$2" name="$3" i alpn subject
-	shift 3
+	local label="$1" port="$2" name="$3" cn="$4" i alpn subject
+	shift 4
 	alpn="${!#}"
 	for ((i = 0; i < 50; i++)); do
 		kill -0 "$pid" 2>/dev/null || break
@@ -96,8 +178,8 @@ handshake() {
 			grep -qF "ALPN protocol: $alpn" "$PREFIX/out"; then
 			subject=$(openssl x509 -noout -subject -nameopt RFC2253 \
 				<"$PREFIX/out") || fail "$label: no certificate"
-			[ "$subject" = "subject=CN=localhost" ] ||
-				fail "$label: got $subject, want the bootstrap certificate"
+			[ "$subject" = "subject=CN=$cn" ] ||
+				fail "$label: got $subject, expected CN=$cn"
 			echo "PASS $label: $alpn handshake, $subject"
 			return
 		fi
@@ -107,7 +189,8 @@ handshake() {
 }
 
 : >"$PREFIX/out"
-handshake "quic-only listener" "$QUIC_PORT" a.example.com -quic -alpn h3
-handshake "mixed listener, quic" "$MIXED_PORT" b.example.com -quic -alpn h3
-handshake "mixed listener, tcp" "$MIXED_PORT" b.example.com -alpn http/1.1
+handshake "quic-only listener" "$QUIC_PORT" a.example.com localhost -quic -alpn h3
+handshake "quic-only opted-out SNI" "$QUIC_PORT" native.example.com native.example.com -quic -alpn h3
+handshake "mixed listener, quic" "$MIXED_PORT" b.example.com localhost -quic -alpn h3
+handshake "mixed listener, tcp" "$MIXED_PORT" b.example.com localhost -alpn http/1.1
 echo "PASS quic-seed"

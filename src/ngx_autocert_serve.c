@@ -1059,51 +1059,29 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
             continue;
         }
 
-        /*
-         * Enabled. A plain `autocert on;` server had empty cert arrays seeded
-         * at parse time so ssl built a ctx with no certs; a server with a real
-         * ssl_certificate has its own. No ctx => autocert-enabled without an
-         * ssl listener, a no-op for serving.
-         */
-        if (sscf->ssl.ctx == NULL) {
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, cf->log, 0,
-                           "autocert: server \"%V\" has no SSL_CTX, "
-                           "skipping cert_cb install", &cscf->server_name);
+        if (!ascf->tls_managed) {
             continue;
         }
 
-        /*
-         * Variable ssl_certificate (ssl_certificate with a $var) installs
-         * nginx's own dynamic cert_cb. We'd clobber it below, and our store
-         * lookup can't honour the operator's per-request cert logic. Reject the
-         * combination rather than silently break it.
-         */
-        if (sscf->certificate_values != NULL) {
+        /* Fail closed if a certificate source outside the native directive
+         * merge has already populated the managed context. */
+        if (sscf->ssl.ctx == NULL || sscf->certificate_values != NULL
+            || SSL_CTX_get0_certificate(sscf->ssl.ctx) != NULL)
+        {
             ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                          "autocert: \"autocert on\" is incompatible with a "
-                          "variable \"ssl_certificate\"");
+                          "autocert: unexpected SSL identity context for "
+                          "server \"%V\"", &cscf->server_name);
             return NGX_ERROR;
         }
 
-        /*
-         * No real cert configured (empty certificates array, nothing on the
-         * ctx): seed a self-signed bootstrap cert so the handshake completes
-         * before the first issuance. A server with a real ssl_certificate keeps
-         * it as the fallback for connections without an available managed leaf.
-         */
-        if (sscf->certificates != NULL
-            && sscf->certificates->nelts == 0
-            && SSL_CTX_get0_certificate(sscf->ssl.ctx) == NULL)
+        if (ngx_http_autocert_install_dummy(sscf->ssl.ctx, cf->log)
+            != NGX_OK)
         {
-            if (ngx_http_autocert_install_dummy(sscf->ssl.ctx, cf->log)
-                != NGX_OK)
-            {
-                return NGX_ERROR;
-            }
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, cf->log, 0,
-                           "autocert: installed bootstrap cert for \"%V\"",
-                           &cscf->server_name);
+            return NGX_ERROR;
         }
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, cf->log, 0,
+                       "autocert: installed bootstrap cert for \"%V\"",
+                       &cscf->server_name);
 
         policy = ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF
                  ? NGX_AUTOCERT_PQ_SERVE_OFF : NGX_AUTOCERT_PQ_SERVE_AUTO;

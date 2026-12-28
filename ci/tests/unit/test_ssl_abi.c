@@ -58,6 +58,24 @@ static ngx_command_t commands[] = {
       |NGX_CONF_TAKE2, NULL, NGX_HTTP_SRV_CONF_OFFSET,
       offsetof(ngx_http_ssl_srv_conf_t, conf_commands), NULL },
     { ngx_string("unrelated"), 0, NULL, 0, 0, NULL },
+    { ngx_string("ssl_protocols"), NGX_HTTP_SRV_CONF|NGX_CONF_1MORE,
+      NULL, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_ssl_srv_conf_t, protocols), NULL },
+    { ngx_string("ssl_ciphers"), NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      NULL, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_ssl_srv_conf_t, ciphers), NULL },
+    { ngx_string("ssl_stapling"), NGX_HTTP_SRV_CONF|NGX_CONF_FLAG,
+      NULL, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_ssl_srv_conf_t, stapling), NULL },
+    { ngx_string("ssl_stapling_verify"), NGX_HTTP_SRV_CONF|NGX_CONF_FLAG,
+      NULL, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_ssl_srv_conf_t, stapling_verify), NULL },
+    { ngx_string("ssl_stapling_file"), NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      NULL, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_ssl_srv_conf_t, stapling_file), NULL },
+    { ngx_string("ssl_stapling_responder"), NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      NULL, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_ssl_srv_conf_t, stapling_responder), NULL },
     ngx_null_command
 };
 
@@ -89,6 +107,7 @@ int
 main(void)
 {
     ngx_command_t saved[sizeof(commands) / sizeof(commands[0])], tmp;
+    unsigned i;
 
     memcpy(saved, commands, sizeof(commands));
     ngx_http_ssl_module.commands = commands;
@@ -114,6 +133,11 @@ main(void)
     memcpy(commands, saved, sizeof(commands));
     commands[3].offset++;
     check("ssl_conf_command-only one-byte drift", NGX_ERROR);
+    for (i = 5; i < sizeof(commands) / sizeof(commands[0]) - 1; i++) {
+        memcpy(commands, saved, sizeof(commands));
+        commands[i].offset++;
+        check((char *) commands[i].name.data, NGX_ERROR);
+    }
     memcpy(commands, saved, sizeof(commands));
     commands[0].conf = 0;
     check("wrong configuration offset", NGX_ERROR);

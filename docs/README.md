@@ -390,6 +390,8 @@ All sources are in `src/`. A `.c` file with a header has its contract in that he
 | `ngx_autocert_pqdue.h` | Renewal-window arithmetic for ML-DSA-65 snapshots. |
 | `ngx_autocert_tls_caps.c` | Detects which post-quantum features the TLS library offers. |
 | `ngx_autocert_tls_caps.h` | Feature flags and the report of the above. |
+| `ngx_autocert_tls_policy.c` | Managed host native cert order; TLS reports. |
+| `ngx_autocert_tls_policy.h` | Cert order and TLS diagnostic config hooks. |
 | `ngx_autocert_strict_session.h` | Session settings that force a full handshake on strict connections. |
 | `ngx_autocert_resolvconf.h` | Parses `nameserver` lines for the default resolver. |
 | `ngx_autocert_timeconv.h` | Overflow-safe seconds-to-milliseconds conversion. |

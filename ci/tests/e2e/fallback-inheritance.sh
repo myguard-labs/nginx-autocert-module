@@ -73,7 +73,7 @@ reject() {
 peer_cert() {
 	local out args=(-noservername)
 	[ -z "$1" ] || args=(-servername "$1")
-	out=$(timeout 3 openssl s_client -connect "127.0.0.1:$PORT" \
+	out=$(timeout 3 openssl s_client -connect "${2:-127.0.0.1}:$PORT" \
 		"${args[@]}" </dev/null 2>/dev/null || true)
 	printf '%s\n' "$out" | openssl x509 -noout -fingerprint -sha256 2>/dev/null
 }
@@ -98,12 +98,9 @@ serve() {
 		return 1
 	fi
 	if [ "$cert" = bootstrap ]; then
-		# No disk fallback: the module's real bootstrap leaf must be served.
-		local out
-		out=$(timeout 3 openssl s_client -connect "127.0.0.1:$PORT" \
-			-noservername </dev/null 2>/dev/null || true)
-		printf '%s\n' "$out" | openssl x509 -noout -subject >"$PREFIX/subject"
-		grep -Eq 'CN *= *localhost([,/]|$)' "$PREFIX/subject"
+		for host in '' unknown.example.com served.example.com; do
+			expect_bootstrap "$host" 127.0.0.1
+		done
 	else
 		expected=$(openssl x509 -in "$PREFIX/$cert.pem" -noout -fingerprint -sha256)
 		for host in '' unknown.example.com served.example.com; do
@@ -117,6 +114,17 @@ serve() {
 	fi
 	stop_server
 	echo "PASS $label"
+}
+expect_bootstrap() {
+	local out args=(-noservername)
+	[ -z "$1" ] || args=(-servername "$1")
+	out=$(timeout 3 openssl s_client -connect "$2:$PORT" \
+		"${args[@]}" </dev/null 2>/dev/null || true)
+	if [ "$(openssl x509 -subject -nameopt RFC2253 -noout <<<"$out")" \
+		!= 'subject=CN=localhost' ]; then
+		echo "FAIL expected bootstrap for ${1:-no SNI} on $2"
+		return 1
+	fi
 }
 serve_store() {
 	local label="$1" expected got="" i
@@ -173,24 +181,28 @@ serve_reject() {
 }
 server="listen $PORT ssl; server_name served.example.com;"
 write_config "$inherited server { $server autocert on; }"
-serve http-before inherited
+serve http-before bootstrap
 write_config "server { $server autocert on; } $inherited"
-serve http-after inherited
+serve http-after bootstrap
 write_config "server { $server $explicit autocert on; }"
-serve server-before explicit
+serve server-before bootstrap
 write_config "server { $server autocert on; $explicit }"
-serve server-after explicit
+serve server-after bootstrap
 write_config "$inherited server { $server autocert on; $explicit }"
-serve server-overrides-http explicit
+serve server-overrides-http bootstrap
 write_config "server { $server autocert on; }"
 serve bootstrap bootstrap
 # autocert on at http scope alone seeds a cert-less ssl server.
 write_config "autocert on; server { $server }"
 serve global-bootstrap bootstrap
 write_config "autocert on; $inherited server { $server }"
-serve global-http-certificate inherited
+serve global-http-certificate bootstrap
 write_config "autocert on; server { $server $explicit }"
-serve global-server-certificate explicit
+serve global-server-certificate bootstrap
+write_config "$inherited server { $server autocert off; }"
+serve opted-out-http-certificate inherited
+write_config "$inherited server { $server autocert off; $explicit }"
+serve opted-out-server-certificate explicit
 # Store certificate in the secure layout, served only through the SNI cert_cb.
 mkdir -p "$PREFIX/store/served.example.com"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
@@ -199,6 +211,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
 	-subj "/CN=served.example.com" \
 	-addext "subjectAltName=DNS:served.example.com" >/dev/null 2>&1
 chmod 600 "$PREFIX/store/served.example.com/privkey.pem"
+write_config "autocert on; server { $server $explicit }"
 serve_store global-store
 write_config "server { $server } autocert on;"
 serve_store global-after-server
@@ -206,7 +219,7 @@ write_config "autocert on; server { $server autocert on; }"
 serve_store both-levels
 # A cert-less vhost behind a certificate-bearing default server gets its own.
 write_config "autocert on;
-server { listen $PORT ssl default_server; server_name other.example.com; $explicit }
+server { listen $PORT ssl default_server; server_name other.example.com; autocert off; $explicit }
 server { $server }"
 serve_store global-non-default
 # Catch-all names get no certificate, but an inherited enable still has to
@@ -226,17 +239,65 @@ echo 'PASS global-enable plain server'
 write_config "autocert on; server { $server autocert off; }"
 reject disabled-no-certificate 'no "ssl_certificate"'
 write_config "ssl_certificate $PREFIX/inherited.pem; server { $server autocert on; }"
-reject inherited-missing-key 'no "ssl_certificate_key"'
+accept
+echo 'PASS managed inherited missing key'
 write_config "ssl_certificate $PREFIX/inherited.pem; ssl_certificate_key $PREFIX/explicit.key;
 server { $server autocert on; }"
-reject inherited-key-mismatch 'key values mismatch'
+accept
+echo 'PASS managed inherited key mismatch'
+write_config "server { $server autocert on; ssl_certificate $PREFIX/inherited.pem;
+ssl_certificate_key $PREFIX/explicit.key; }"
+accept
+echo 'PASS managed local key mismatch'
 write_config "server { $server autocert on; ssl_certificate $PREFIX/missing.pem;
 ssl_certificate_key $PREFIX/explicit.key; }"
-reject missing-explicit-certificate 'cannot load certificate'
+accept
+echo 'PASS managed missing local certificate'
 # nginx variables below must remain literal.
 # shellcheck disable=SC2016
 write_config 'map $ssl_server_name $cert_path { default /missing.pem; }
 ssl_certificate $cert_path; ssl_certificate_key $cert_path;
 server { '"$server"' autocert on; }'
-reject inherited-variable-certificate 'variable "ssl_certificate"'
-echo 'PASS fallback inheritance: 22 cases'
+accept
+echo 'PASS managed inherited variable certificate'
+write_config "ssl_password_file $PREFIX/missing-passwords;
+ssl_conf_command Certificate $PREFIX/missing-command.pem;
+ssl_conf_command PrivateKey $PREFIX/missing-command.key;
+ssl_conf_command MinProtocol TLSv1.2;
+server { $server autocert on; }"
+accept
+echo 'PASS managed inherited password file and SSL_CONF identities'
+write_config "ssl_certificate $PREFIX/inherited.pem; server { $server autocert off; }"
+reject opted-out-inherited-missing-key 'no "ssl_certificate_key"'
+write_config "ssl_certificate $PREFIX/inherited.pem; ssl_certificate_key $PREFIX/explicit.key;
+server { $server autocert off; }"
+reject opted-out-inherited-key-mismatch 'key values mismatch'
+write_config "server { $server autocert off; ssl_certificate $PREFIX/missing.pem;
+ssl_certificate_key $PREFIX/explicit.key; }"
+reject opted-out-missing-local-certificate 'cannot load certificate'
+write_config "ssl_password_file $PREFIX/missing-passwords;
+server { $server autocert off; $explicit }"
+reject opted-out-missing-password-file 'missing-passwords'
+
+# The encrypted test key uses the native child's password. The readable
+# parent file deliberately holds a different password.
+(
+	umask 077
+	{ printf 'http-'; openssl rand -hex 16; } >"$PREFIX/http-passwords"
+	{ printf 'native-'; openssl rand -hex 16; } >"$PREFIX/native-passwords"
+	openssl pkey -in "$PREFIX/explicit.key" -aes256 \
+		-passout "file:$PREFIX/native-passwords" -out "$PREFIX/encrypted.key"
+)
+native_password_server="server { listen $PORT ssl; server_name native.example.com;
+    autocert off; ssl_certificate $PREFIX/explicit.pem;
+    ssl_certificate_key $PREFIX/encrypted.key;
+    ssl_password_file $PREFIX/native-passwords; }"
+write_config "ssl_password_file $PREFIX/missing-parent-passwords;
+server { $server autocert on; } $native_password_server"
+reject mixed-local-unreadable-parent-password-file 'missing-parent-passwords'
+write_config "ssl_password_file $PREFIX/http-passwords;
+server { $server autocert on; } $native_password_server"
+accept
+echo 'PASS mixed native local password decrypts its key'
+
+bash "$(dirname "${BASH_SOURCE[0]}")/tls-precedence-policy.sh"

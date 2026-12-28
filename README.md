@@ -255,7 +255,7 @@ Longer notes follow the table.
 
 | Directive | Context | Default | What it does | Change it when |
 |---|---|---|---|---|
-| `autocert on\|off` | http, server | `off` | Master switch. A `listen ... ssl` server without `ssl_certificate` then loads. | You want certificates. |
+| `autocert on\|off` | http, server | `off` | Manages the certificate on TLS listeners. [TLS precedence](#tls-certificate-precedence). | You want certificates. |
 | `autocert_contact <email>` | http, server | (none) | Account email, a **bare** address. [Notes](#contact-email). | The CA should be able to reach you. |
 | `autocert_wildcard *.rest [*.rest …]` | http, server | (none) | Wildcard SANs without `*.` in `server_name`. **dns-01 only.** [Notes](#wildcards). | Many subdomains should share one certificate. |
 | `autocert_ca <url\|name>` | http, server | `letsencrypt` | ACME directory URL or a [CA name](#ca-names). | You use another CA or staging. |
@@ -284,6 +284,42 @@ Longer notes follow the table.
 | `autocert_pqc_profile <url> <profile> ML-DSA-65` | http | (none) | Lab only, needs `AUTOCERT_EXPERIMENTAL=1`. [Details](#post-quantum-pqc). | You test ML-DSA-65 certificates. |
 | `autocert_pqc_account_rollover on\|off` | http | `off` | Lab only, needs `AUTOCERT_EXPERIMENTAL=1`. | You test an ML-DSA-65 account key. |
 | `autocert_pqc_mtc_ca <file> [landmarks=<file> subtrees=<file>]` | http | (none) | Lab only, needs `AUTOCERT_EXPERIMENTAL=1` and `autocert_pqc_profile`. | You test Merkle Tree Certificates. |
+
+### TLS certificate precedence
+
+`autocert on` makes Autocert the server identity provider for each enabled
+vhost on an `ssl` or QUIC listener. It serves a certificate from the Autocert
+store when one is usable and a self-signed bootstrap certificate during
+initial issuance. ACME TLS-ALPN-01 handshakes use the challenge certificate.
+
+Autocert ignores local and inherited `ssl_certificate`, `ssl_certificate_key`,
+`ssl_certificate_cache`, and `ssl_password_file` on these vhosts. This applies
+to static and variable paths, even when a file is absent or the pair fails
+native validation. Autocert also ignores native `ssl_stapling` settings for the
+replaced identity and filters `ssl_conf_command Certificate`, `PrivateKey`,
+`ChainCAFile`, `ChainCAPath`, `ChainCAStore`, and `ServerInfoFile`. Other SSL
+commands retain their order and native inheritance. Client verification, its
+trust files, `ssl_reject_handshake`, and unrelated TLS settings keep their
+native behavior.
+
+Use `autocert off` to serve a native identity, including one inherited from
+`http`. On a shared listener the default vhost owns the initial TLS context
+and connections without matching SNI. A named vhost serves its own identity
+when native SNI routing selects it. Native listener-wide TLS settings retain
+their normal scope.
+
+Configuration loading logs each overridden setting once per affected vhost
+at `notice`, with the directive, its origin and the reason. Warnings cover
+managed TLS contexts and defaults on listeners shared with a managed vhost.
+The OpenSSL baseline flags configured protocols below TLS 1.2, cipher lists
+with anonymous, export, NULL, RC4, 3DES, MD5 or sub-128-bit suites, and explicit
+`@SECLEVEL` below 2. This includes inherited `ssl_protocols`, `ssl_ciphers`,
+and the applicable `ssl_conf_command` settings. `status=overridden` indicates
+a setting superseded or masked by the resulting TLS configuration.
+`status=effective` means the setting still contributes to that configuration.
+The TLS library may independently reject a cipher at negotiation time. The
+diagnostics omit values and key paths and leave protocol and cipher policy
+under operator control.
 
 ### Contact email
 
