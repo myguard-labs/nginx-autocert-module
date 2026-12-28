@@ -1,5 +1,10 @@
 Changes unreleased
 
+    *) Feature: "autocert_account_key" names an ACME account key that you
+       manage, so that several hosts use one account. The file is only read.
+       With External Account Binding the module first looks for the account
+       of the key and spends the credential only when there is none.
+
     *) Feature: one start-up line at "notice" shows the OpenSSL version and
        whether it offers X25519MLKEM768, ML-DSA-65 and P-384; "nginx -t" now
        names the directive and the library when an explicit P-384 key type or

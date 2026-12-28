@@ -67,6 +67,7 @@ PORT_BASES=(
     14092 15592 18092
     14093 14094 18093
     14095
+    14096 18094
 )
 
 set_port() {
@@ -112,6 +113,7 @@ SCRIPTS=(
   coexist-native-acme.sh:sudo     # angie-only; self-detects + skips on nginx; binds :80
   acme-directory.sh
   eab-account.sh
+  mock-account-key.sh
   ipv4-directory.sh
   ipv4-issue.sh
   ipv6-directory.sh

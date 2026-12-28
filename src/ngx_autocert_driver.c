@@ -940,14 +940,22 @@ ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
         acct->handler = ngx_autocert_account_done;
         acct->data = state;             /* chain key: which CA engine this is */
 
-        acct->key_path.data = ngx_autocert_prepare_account_key(cycle, &acf,
-                                  state->entry, state->migrate_flat_key, pool);
-        if (acct->key_path.data == NULL) {
-            ngx_destroy_pool(pool);
-            ca_idx++;
-            continue;
+        if (state->entry->account_pem.len != 0) {
+            /* The operator's key. An older account.key stays as it is. */
+            acct->fixed_pem = state->entry->account_pem;
+            acct->key_path = state->entry->ca_conf.account_key;
+
+        } else {
+            acct->key_path.data = ngx_autocert_prepare_account_key(cycle, &acf,
+                                      state->entry, state->migrate_flat_key,
+                                      pool);
+            if (acct->key_path.data == NULL) {
+                ngx_destroy_pool(pool);
+                ca_idx++;
+                continue;
+            }
+            acct->key_path.len = ngx_strlen(acct->key_path.data);
         }
-        acct->key_path.len = ngx_strlen(acct->key_path.data);
 
         state->account = acct;
         state->account_pool = pool;

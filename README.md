@@ -85,10 +85,11 @@ A challenge is how the CA checks that you control a name. If you do not set
   `443 ssl` block. That counts.
 - A port-80 listener does not change the choice. `443 quic` alone does not
   count. A server with autocert off does not count.
-- An IP address counts only if the default server that answers it on port 443
-  has `443 ssl`, autocert on and no `ssl_reject_handshake on`. The CA sends the
-  reverse name as SNI, and that matches no `server_name`. If no listener
-  matches the address (NAT), every `443 ssl` default server must qualify. Set
+- An IP address counts only if the server that answers it on port 443 has
+  `443 ssl`, autocert on and no `ssl_reject_handshake on`. The CA sends the
+  reverse name as SNI, so that is the default server, unless a `server_name` on
+  the listener (a wildcard or a regex, say) matches that name. If no listener
+  matches the address (NAT), every `443 ssl` listener must qualify this way. Set
   `autocert_challenge` yourself if that does not fit.
 - If any name does not count, the module uses `http-01` for the whole instance.
   It logs a notice that names it. If nothing listens on port 80 either, nginx
@@ -263,6 +264,7 @@ Longer notes follow the table.
 | `autocert_ca_issuance_certificate <file>` | http, server | (none) | PEM anchor the issued chain must verify against. [Notes](#ca-certificates). | You want to reject a chain from a buggy or compromised CA. |
 | `autocert_eab_kid <key-id>` | http, server | (none) | EAB key ID. Both EAB lines or neither. | The CA requires EAB. |
 | `autocert_eab_hmac_key <b64url>` | http, server | (none) | EAB HMAC key, base64url. | The CA requires EAB. |
+| `autocert_account_key <file>` | http, server | (none) | ACME account key that you manage, read only. [Notes](#your-own-account-key). | Several hosts should use one account. |
 | `autocert_store_path <path>` | http | `autocert` beside `nginx.conf` | Certificate and account-key store. [Notes](#store-path). | The config directory is read-only or small. |
 | `autocert_store_layout default\|certbot` | http | `default` | On-disk layout. | Other tools expect certbot's `live/` tree. |
 | `autocert_key_type <type> [type …]` | http | `p384` | Leaf key type, or one EC plus one RSA. [Notes](#key-types). | Old clients need RSA, or you want P-256. |
@@ -404,7 +406,12 @@ And these:
 - `autocert_key_type` with more than 4 arguments, a duplicate type, two ECDSA
   types or two RSA types.
 - Two servers that name the **same CA URL** with a different trust bundle,
-  issuance certificate, EAB or account email. One CA URL has one of each.
+  issuance certificate, EAB, account key or account email. One CA URL has one of
+  each.
+- An `autocert_account_key` that is empty, or a file that fails the
+  [checks](#your-own-account-key), for a CA that an autocert-enabled server
+  uses.
+- `autocert_account_key` with `autocert_pqc_account_rollover on`.
 - One `server_name` claimed by two servers pinned to different CAs. One name is
   one certificate from one CA.
 - A `server_name` that is neither an IP address nor a valid host name
@@ -666,7 +673,7 @@ autocert_eab_hmac_key REPLACE_WITH_YOUR_HMAC_KEY;  # b64MacKey
 ```
 
 A server's `autocert_ca` replaces the one from `http`. Such a server does not
-inherit the EAB, `autocert_ca_trusted_certificate` or
+inherit the EAB, `autocert_account_key`, `autocert_ca_trusted_certificate` or
 `autocert_ca_issuance_certificate` lines from `http` either. A name and its URL
 share one CA group and account, except `magnolia` (see
 [below](#magnolia-test-ca)).
@@ -836,7 +843,8 @@ uncertain. Windows uses file flush and atomic NTFS replacement.
 
 ### Account keys
 
-One per CA, in both layouts:
+One per CA, in both layouts, unless you bring
+[your own](#your-own-account-key):
 
 ```
 <path>/accounts/<account_dir>/account.key  # 0600, unencrypted PKCS#8 PEM
@@ -864,6 +872,87 @@ scoped account key. Only then enable Magnolia. In a mixed start without that
 scoped key, a new account key is created, and a CA that needs the old account may
 reject registration or renewal. Keep the ordinary CA configuration during this
 upgrade.
+
+### Your own account key
+
+`autocert_account_key <file>` names the ACME account key to use for a CA instead
+of the `account.key` in the store. autocert only reads the file. Hosts with a
+copy of the same key use the same account at a CA, so one CAA `accounturi` value
+covers all of them. Whoever has the key can act as that account: keep every copy
+secret.
+
+As root, make a key at an unused path in a root-owned configuration directory
+with no default ACL and writable only by root. The command creates a file with
+mode `0600` and refuses to overwrite an existing regular file.
+
+```sh
+(
+    umask 077
+    set -C
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp384r1 \
+        > /etc/nginx/acme-account.pem
+)
+```
+
+Or keep the account that a running host already has. As root, copy its
+[`account.key`](#account-keys) to an unused path in the root-owned configuration
+directory described above. Set `store_dir` to the configured store and
+`account_dir` to the existing account subdirectory.
+
+```sh
+store_dir=/path/to/autocert-store
+account_dir=existing-account-directory
+(
+    umask 077
+    set -C
+    cat < "$store_dir/accounts/$account_dir/account.key" > /etc/nginx/acme-account.pem
+)
+```
+
+Then name the file, in `http{}` or in a `server{}`:
+
+```nginx
+autocert_account_key /etc/nginx/acme-account.pem;
+```
+
+- The file holds an unencrypted P-256, P-384 or ML-DSA-65 private key in PEM. Use
+  a regular file readable by and owned by the user that starts nginx, with no
+  group or other permissions. Mode `0600` or `0400` works. The path must contain
+  no symlinks. On Unix the worker user does not need to read the file. A relative
+  path starts at the directory of `nginx.conf`.
+- It is read when the configuration loads. Reload after you change it.
+- An older `account.key` in the store is left as it is, and the account that was
+  registered with it stays at the CA.
+- A `server{}` with its own `autocert_ca` does not inherit the line from `http{}`.
+  Its CA group uses the stored key when every issuing server in that group omits
+  the directive. If any issuing server in the group sets a key file, set the
+  same file on every issuing server in that group. nginx rejects mixed or
+  different settings in the same CA group. One file may serve several CAs.
+- It cannot be combined with `autocert_pqc_account_rollover`, which replaces the
+  account key.
+
+**External Account Binding.** With the EAB lines set, the module first asks the
+CA for the account of the key. It uses the EAB credential only after a `4xx`
+reply with `accountDoesNotExist` or `externalAccountRequired`. So a
+credential that is good for one account is enough for all hosts: let the first
+host register before you start the others.
+
+**CAA.** After registration the error log has the account URL, at level `notice`:
+
+```
+autocert: ACME account registered, kid "https://acme-v02.api.letsencrypt.org/acme/acct/123456789"; use this URL for "accounturi" in a CAA record
+```
+
+```
+example.com. CAA 0 issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/123456789"
+```
+
+**Memory.** With a Unix master, a short-lived child checks the key as the
+configuration loads. The master keeps the PEM bytes, the ACME worker parses the
+key, and the other workers wipe the bytes when they start. A live Unix single
+process validates the key in place when it reloads. On Windows the master and
+each worker read and validate the file as they load the configuration. Each
+keeps its own copy of the bytes.
 
 ### Default store directory
 
@@ -1188,7 +1277,9 @@ ML-DSA-65 before any order starts. It applies to the exact HTTPS directory of
 group uses `auto` or `hybrid`, nginx has `--with-threads`, the library supports
 ML-DSA-65 and the directory advertises `keyChange` on its own origin. A
 `keyChange` URL on another origin, or one that is not a plain request target
-(fragment, bad `%` escape, dot segment, non-URI byte), counts as missing. Enable it only for a CA
+(fragment, bad `%` escape, dot segment, non-URI byte), counts as missing. Without
+a usable URL the account keeps its old key, orders go on, and the error log says
+so. Enable it only for a CA
 that accepts ML-DSA-65 ACME signatures. A fresh store registers with P-384 first.
 Rollover keeps the account URL and any EAB.
 

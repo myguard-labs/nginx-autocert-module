@@ -1,4 +1,4 @@
-# sync-sha: 21d8149ec3e9d7f54a7c8fe54edb6c2ada495cdb10128b5bc0fdff699f8f96ef
+# sync-sha: a361197a064df6cbd9f8480838f39699c47c568c710a280e0c84971e37f9f637
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron, release, and on-demand only,
@@ -469,10 +469,10 @@ jobs:
           # host port MUST stay below the ephemeral range, or docker races the
           # kernel's own outbound allocations and fails a RANDOM test with
           # "port is already allocated" (exit 125). Keep run_offset small enough
-          # that max(PORT_BASES) + run_offset + 795 + max_slot*100 < 32768.
-          run_offset=$(( (GITHUB_RUN_ID % 6) * 1500 ))
-          port_offset=$(( run_offset + 795 ))
-          echo "e2e port offset: run_offset=${run_offset} flavor_offset=795 port_offset=${port_offset}"
+          # that max(PORT_BASES) + run_offset + 775 + max_slot*100 < 32768.
+          run_offset=$(( (GITHUB_RUN_ID % 6) * 1477 ))
+          port_offset=$(( run_offset + 775 ))
+          echo "e2e port offset: run_offset=${run_offset} flavor_offset=775 port_offset=${port_offset}"
 
           ephemeral_lo=$(cut -f1 < /proc/sys/net/ipv4/ip_local_port_range)
           max_port=$(AC_PORT_OFFSET="$port_offset" bash ci/tests/e2e/max-port.sh)

@@ -816,10 +816,20 @@ bash "$WORKSPACE/ci/tests/unit/extract_win32_shim.sh"
 # ("*.example.com") and a punycode label ("xn--...") MUST still be accepted
 # -- an over-strict gate here breaks a working config, which is worse than
 # the bug this closes.
+(
+	# shellcheck source=ci/tests/unit/lib/slice.sh
+	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
+	src="$WORKSPACE/src/ngx_http_autocert_module.c"
+	for fn in ngx_http_autocert_sni_server ngx_http_autocert_listener_answers \
+		ngx_http_autocert_ip_tls443; do
+		start=$(slice_find_start "$src" "$fn")
+		slice_function "$src" "$start" "$fn"
+	done
+) >"$BUILD_DIR/generated_reverse_sni.inc"
 # shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -Ici/tests/unit -I"$WORKSPACE" $HTTP_INC \
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -Ici/tests/unit -I"$WORKSPACE" -I"$BUILD_DIR" $HTTP_INC \
 	-o "$BUILD_DIR/test_name_valid" \
-	"$WORKSPACE/ci/tests/unit/test_name_valid.c" -lssl -lcrypto
+	"$WORKSPACE/ci/tests/unit/test_name_valid.c" $INET_OBJS -lssl -lcrypto
 "$BUILD_DIR/test_name_valid"
 
 # Off-event-loop RSA certificate-key generation (ledger MINOR):

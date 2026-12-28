@@ -96,7 +96,7 @@ ZONE_CLASH='"autocert_tls_alpn" is already'
 # challenge <label> <http-01|tls-alpn-01> <messages> <http-level lines>
 # messages: none, or fallback, magnolia, only80 and no80 joined with "+". The
 # fallback notice names no server; fallback=<name> wants it to name that server
-# name, and ip=<address> wants the notice about the default server for that
+# name, and ip=<address> wants the notice about the server that answers for that
 # address.
 challenge() {
 	local label="$1" want="$2" message="$3" body="$4" got=http-01
@@ -131,7 +131,7 @@ challenge() {
 			;;
 		ip=*)
 			fallback=1
-			named="using http-01 because the default server on port 443 for IP address \"${part#*=}\" is not known to have \"listen 443 ssl\" and autocert on without \"ssl_reject_handshake on\"; set \"autocert_challenge\" to choose another challenge (server in "
+			named="using http-01 because the server that answers on port 443 for IP address \"${part#*=}\" is not known to have \"listen 443 ssl\" and autocert on without \"ssl_reject_handshake on\"; set \"autocert_challenge\" to choose another challenge (server in "
 			;;
 		esac
 	done
@@ -224,8 +224,9 @@ else
 	echo "SKIP 443 quic: built without --with-http_v3_module"
 fi
 
-# The CA sends the reverse name of an IP address as SNI, so the default server
-# that answers on port 443 decides, not the server that has the address as name.
+# The CA sends the reverse name of an IP address as SNI, so the server on port
+# 443 that nginx picks for that name decides (the default server unless a
+# server_name matches it), not the server that has the address as name.
 # Addresses that this host lacks are only used beside a wildcard listener of the
 # same family: nginx then binds the wildcard alone.
 v4=192.0.2.10
@@ -267,6 +268,235 @@ challenge "unset, IP on no listener, one 443 default off" http-01 ip=$v4+no80 \
 	"$(ipsrv on $v4 "127.0.0.1:443 ssl") $(ipsrv off $other "127.0.0.2:443 ssl")"
 challenge "unset, DNS name, 443 default off" tls-alpn-01 none \
 	"$(ipsrv on a.example.com "8443 ssl default_server" "443 ssl") $(ipsrv off $other "443 ssl default_server")"
+# A server_name that matches the reverse name (10.2.0.192.in-addr.arpa) takes
+# the handshake from the default server, in nginx's order of precedence.
+def_on=$(ipsrv on $v4 "443 ssl default_server")
+def_off="$(ipsrv off $other "443 ssl default_server") $(ipsrv on $v4 "443 ssl")"
+for sn in '~.' '~arpa$' '*.in-addr.arpa' '.192.in-addr.arpa' '10.2.*' \
+	.10.2.0.192.in-addr.arpa 10.2.0.192.in-addr.arpa; do
+	challenge "unset, IP, server_name $sn off takes the reverse name" \
+		http-01 ip=$v4+no80 "$def_on $(ipsrv off "$sn" "443 ssl")"
+	challenge "unset, IP, server_name $sn on takes the reverse name" \
+		tls-alpn-01 none "$def_off $(ipsrv on "$sn" "443 ssl")"
+done
+challenge "unset, IP, server_name matching no reverse name" tls-alpn-01 none \
+	"$def_on $(ipsrv off '*.ip6.arpa 11.2.* ~^x' "443 ssl")"
+challenge "unset, IP, exact reverse name beats a wildcard" tls-alpn-01 none \
+	"$def_off $(ipsrv off '*.in-addr.arpa' "443 ssl")
+	$(ipsrv on 10.2.0.192.in-addr.arpa "443 ssl")"
+challenge "unset, IP, longer leading wildcard wins" tls-alpn-01 none \
+	"$def_off $(ipsrv off '*.in-addr.arpa' "443 ssl")
+	$(ipsrv on '*.192.in-addr.arpa' "443 ssl")"
+challenge "unset, IP, longer leading wildcard listed first wins" tls-alpn-01 none \
+	"$def_off $(ipsrv on '*.192.in-addr.arpa' "443 ssl")
+	$(ipsrv off '*.in-addr.arpa' "443 ssl")"
+# ".name" also takes the bare name, as a leading wildcard; "*.name" does not.
+challenge "unset, IP, *.reverse name is not the reverse name" tls-alpn-01 none \
+	"$def_on $(ipsrv off '*.10.2.0.192.in-addr.arpa' "443 ssl")"
+challenge "unset, IP, .reverse name beats wildcards and a regex" tls-alpn-01 none \
+	"$def_on $(ipsrv off '~. 10.2.* *.in-addr.arpa' "443 ssl")
+	$(ipsrv on .10.2.0.192.in-addr.arpa "443 ssl")"
+challenge "unset, IP, .reverse name off beats wildcards and a regex" http-01 \
+	ip=$v4+no80 "$def_on $(ipsrv off .10.2.0.192.in-addr.arpa "443 ssl")
+	$(ipsrv on '~. 10.2.* *.in-addr.arpa' "443 ssl")"
+# The later of ".name" and the exact name is ignored as conflicting.
+challenge "unset, IP, exact reverse name before .reverse name" tls-alpn-01 none \
+	"$def_on $(ipsrv on 10.2.0.192.in-addr.arpa "443 ssl")
+	$(ipsrv off .10.2.0.192.in-addr.arpa "443 ssl")"
+challenge "unset, IP, .reverse name before the exact one" http-01 ip=$v4+no80 \
+	"$def_on $(ipsrv off .10.2.0.192.in-addr.arpa "443 ssl")
+	$(ipsrv on 10.2.0.192.in-addr.arpa "443 ssl")"
+# Registration conflicts discard the whole .suffix, including its subtree.
+# Keep both order controls and fall through to the default, a broader wildcard,
+# and a regex; the ignored disabled server must never take the handshake.
+conflict_exact=$(ipsrv on 192.in-addr.arpa "443 ssl")
+conflict_dot=$(ipsrv off .192.in-addr.arpa "443 ssl")
+conflict_base="$def_on $conflict_exact $conflict_dot"
+# An enabled default could hide a missed wildcard or regex match.
+conflict_broad="$def_off $conflict_exact $conflict_dot $(ipsrv on '*.in-addr.arpa' "443 ssl")"
+conflict_regex="$def_off $conflict_exact $conflict_dot $(ipsrv on '~arpa$' "443 ssl")"
+for spec in default broad regex; do
+	case $spec in
+	default) body=$conflict_base ;;
+	broad) body=$conflict_broad ;;
+	regex) body=$conflict_regex ;;
+	esac
+	challenge "IP ignored dot suffix, $spec" tls-alpn-01 none "$body"
+	[ "$(count 'conflicting server name ".192.in-addr.arpa"')" -eq 1 ] ||
+		fail "IP ignored dot suffix, $spec: no core conflict diagnostic"
+done
+challenge "IP dot suffix without conflict" http-01 ip=$v4+no80 \
+	"$def_on $conflict_dot"
+challenge "IP dot suffix registered first" http-01 ip=$v4+no80 \
+	"$def_on $conflict_dot $conflict_exact"
+
+# Read OpenSSL's ASN.1 listing. With a digest, require the critical extension
+# to contain exactly its DER OCTET STRING. Without one, detect any such OID.
+has_acme_identifier() {
+	awk -v digest="${1-}" '
+		/:d=[0-2][[:space:]]/ {
+			extensions = /:d=2 .*cons: *cont *\[ *3 *\][[:space:]]*$/
+		}
+		extensions && /:d=5 .*prim: *OBJECT/ && $NF == ":1.3.6.1.5.5.7.1.31" {
+			seen++
+			if (digest != "" && (getline > 0) && /:d=5 .*prim: *BOOLEAN *:255$/ &&
+			    (getline > 0) && /:d=5 .*prim: *OCTET STRING/ &&
+			    $NF == "DUMP]:0420" toupper(digest)) {
+				matched = 1
+			}
+		}
+		END { exit (digest == "" ? !seen : seen != 1 || !matched) }
+	'
+}
+
+# A disabled ALPN endpoint may reject a handshake with the TLS alert.
+# Timeouts, execution failures and unrelated TLS errors are not that result.
+alpn_handshake_ok() {
+	local status=$1 want=$2 output=$3
+	[ "$status" -eq 0 ] && return 0
+	[ "$status" -eq 1 ] && [ "$want" = http-01 ] &&
+		grep -Eiq 'alert no application protocol' <<<"$output"
+}
+
+# Normal master/worker handshakes prove core routing and opt-out isolation.
+# Reload the first control into the repaired ordering to rebuild registration.
+ip_conflict_handshake() {
+	local label="$1" want="$2" body="$3" next="${4-}" pid step version reply leaf parsed rc
+	local ready previous_worker='' ok=1 sni=10.2.0.192.in-addr.arpa
+	local keyauth=conflict-token.0123456789abcdef0123456789abcdef0123456789ab digest
+	digest=$(printf '%s' "$keyauth" | openssl dgst -sha256 -r | cut -d' ' -f1)
+	for step in start reload; do
+		[ "$step" = start ] || [ -n "$next" ] || break
+		if [ "$step" = reload ]; then body=$next; want=tls-alpn-01; fi
+		write_config "autocert_ca_trusted_certificate $PREFIX/own.pem;
+		autocert_test_alpn $sni $keyauth; $body"
+		sed -i '1i user root;\nworker_processes 1;' "$PREFIX/nginx.conf"
+		if [ "$step" = reload ]; then
+			previous_worker=$(sed -nE 's/.*start worker process ([0-9]+)$/\1/p' "$PREFIX/logs/error.log")
+			if [[ ! $previous_worker =~ ^[0-9]+$ ]]; then
+				cp "$PREFIX/logs/error.log" "$PREFIX/out"
+				fail "$label $step: expected one previous worker"
+				ok=0; break
+			fi
+		fi
+		: >"$PREFIX/logs/error.log"
+		if [ "$step" = start ]; then
+			"$SERVER_BIN" -p "$PREFIX" -e "$PREFIX/out" -c "$PREFIX/nginx.conf" \
+				>/dev/null 2>&1 &
+			pid=$!
+			PIDS+=("$pid")
+		else
+			kill -HUP "$pid"
+		fi
+		ready=0
+		# The old worker can still accept connections after its replacement starts.
+		for _ in $(seq 1 300); do
+			if grep -qF 'start worker process ' "$PREFIX/logs/error.log" &&
+				{ [ "$want" = http-01 ] ||
+				grep -qF "seeded test tls-alpn-01 cert for \"$sni\"" "$PREFIX/logs/error.log"; } &&
+				{ [ -z "$previous_worker" ] ||
+				grep -qE "worker process $previous_worker exited with code 0$" "$PREFIX/logs/error.log"; }; then
+				ready=1; break
+			fi
+			sleep 0.05
+		done
+		if [ "$ready" -ne 1 ]; then
+			cp "$PREFIX/logs/error.log" "$PREFIX/out"
+			fail "$label $step: worker/challenge not ready"
+			ok=0; break
+		fi
+		for version in 1_2 1_3; do
+			rc=0
+			reply=$(timeout 10 openssl s_client -connect 127.0.0.1:443 \
+				-servername "$sni" "-tls$version" -alpn acme-tls/1 \
+				</dev/null 2>&1) || rc=$?
+			if ! alpn_handshake_ok "$rc" "$want" "$reply"; then
+				cp "$PREFIX/logs/error.log" "$PREFIX/out"
+				fail "$label $step: ALPN handshake failed over TLS $version (exit $rc)"
+				ok=0; continue
+			fi
+			leaf=$(openssl x509 <<<"$reply" 2>/dev/null) || leaf=
+			if [ "$rc" -eq 0 ] && [ -z "$leaf" ]; then
+				cp "$PREFIX/logs/error.log" "$PREFIX/out"
+				fail "$label $step: successful ALPN handshake had no certificate over TLS $version"
+				ok=0; continue
+			fi
+			parsed=
+			if [ -n "$leaf" ] && ! parsed=$(openssl asn1parse <<<"$leaf" 2>/dev/null); then
+				cp "$PREFIX/logs/error.log" "$PREFIX/out"
+				fail "$label $step: could not inspect the certificate over TLS $version"
+				ok=0; continue
+			fi
+			if [ "$want" = tls-alpn-01 ]; then
+				if ! grep -qx 'ALPN protocol: acme-tls/1' <<<"$reply" ||
+					! openssl x509 -noout -ext subjectAltName <<<"$leaf" 2>/dev/null |
+						sed 's/^[[:space:]]*//' | grep -qFx -- "DNS:$sni" ||
+					! has_acme_identifier "$digest" <<<"$parsed"; then
+					cp "$PREFIX/logs/error.log" "$PREFIX/out"
+					fail "$label $step: no challenge certificate over TLS $version"
+					ok=0
+				fi
+			else
+				if grep -qx 'ALPN protocol: acme-tls/1' <<<"$reply"; then
+					fail "$label $step: disabled server negotiated the challenge ALPN"
+					ok=0
+				elif has_acme_identifier <<<"$parsed"; then
+					fail "$label $step: disabled server served a challenge certificate"
+					ok=0
+				fi
+				# With no common ALPN the handshake may fail before the cert.
+				# An ordinary handshake must still serve this vhost's own cert.
+				rc=0
+				reply=$(timeout 10 openssl s_client -connect 127.0.0.1:443 \
+					-servername "$sni" "-tls$version" </dev/null 2>&1) || rc=$?
+				if [ "$rc" -ne 0 ]; then
+					cp "$PREFIX/logs/error.log" "$PREFIX/out"
+					fail "$label $step: ordinary handshake failed over TLS $version (exit $rc)"
+					ok=0; continue
+				fi
+				leaf=$(openssl x509 <<<"$reply" 2>/dev/null) || leaf=
+				if ! openssl x509 -noout -subject -nameopt compat <<<"$leaf" 2>/dev/null |
+					grep -qF 'CN=b.example.com'; then
+					cp "$PREFIX/logs/error.log" "$PREFIX/out"
+					fail "$label $step: disabled server did not keep its own certificate"
+					ok=0
+				fi
+			fi
+		done
+	done
+	kill "$pid"
+	wait "$pid" || true
+	PIDS=()
+	[ "$ok" -eq 0 ] || echo "PASS $label: TLS 1.2/1.3 routing and certificate isolation"
+}
+ip_conflict_handshake "IP ignored dot suffix, default" tls-alpn-01 "$conflict_base"
+ip_conflict_handshake "IP ignored dot suffix, broad" tls-alpn-01 "$conflict_broad"
+ip_conflict_handshake "IP ignored dot suffix, regex" tls-alpn-01 "$conflict_regex"
+ip_conflict_handshake "IP dot suffix registered first" http-01 \
+	"$def_on $conflict_dot $conflict_exact"
+ip_conflict_handshake "IP dot suffix without conflict then reload" http-01 \
+	"$def_on $conflict_dot" "$conflict_base"
+bare_exact=$(ipsrv on 10.2.0.192.in-addr.arpa "443 ssl")
+bare_dot=$(ipsrv off .10.2.0.192.in-addr.arpa "443 ssl")
+ip_conflict_handshake "IP exact reverse name registered first" tls-alpn-01 \
+	"$def_off $bare_exact $bare_dot"
+ip_conflict_handshake "IP dot reverse name registered first" http-01 \
+	"$def_on $bare_dot $bare_exact"
+ip_conflict_handshake "IP leading wildcard beats trailing wildcard" tls-alpn-01 \
+	"$def_off $(ipsrv off '10.2.*' "443 ssl") $(ipsrv on '*.in-addr.arpa' "443 ssl")"
+# End IP registration conflict regressions.
+
+challenge "unset, IP, leading wildcard beats trailing and regex" tls-alpn-01 none \
+	"$def_off $(ipsrv off '~. 10.2.*' "443 ssl")
+	$(ipsrv on '*.in-addr.arpa' "443 ssl")"
+challenge "unset, IP, trailing wildcard beats a regex" tls-alpn-01 none \
+	"$def_off $(ipsrv off '~.' "443 ssl") $(ipsrv on '10.*' "443 ssl")"
+challenge "unset, IP, longer trailing wildcard wins" tls-alpn-01 none \
+	"$def_off $(ipsrv off '10.*' "443 ssl") $(ipsrv on '10.2.*' "443 ssl")"
+challenge "unset, IP, longer trailing wildcard listed first wins" tls-alpn-01 none \
+	"$def_off $(ipsrv on '10.2.*' "443 ssl") $(ipsrv off '10.*' "443 ssl")"
+challenge "unset, IP, the first matching regex wins" http-01 ip=$v4+no80 \
+	"$def_on $(ipsrv off '~arpa$' "443 ssl") $(ipsrv on '~.' "443 ssl")"
 challenge "explicit tls-alpn-01, IP, 443 default off" tls-alpn-01 none \
 	"autocert_challenge tls-alpn-01; $owner $(ipsrv off $other "443 ssl default_server")"
 if [ -e /proc/net/if_inet6 ]; then
@@ -410,6 +640,7 @@ WORKER_GID=$(id -g "$WORKER")
 CREATED='autocert: created store directory '
 NOT_CREATED='autocert: cannot create store directory '
 NOT_GIVEN='to the worker user, removing it'
+NOT_REMOVED='autocert: cannot remove store directory '
 NO_STORE='autocert: cannot open/create store dir '
 REFUSED='(refusing to adopt it)'
 RUN=()
@@ -550,6 +781,18 @@ wait_lock || fail "the worker did not adopt the store created on reload"
 store_check "created on reload" "$OWNED" 1
 store_stop
 
+# A running master stays one when the new config says "master_process off".
+store_dir store-reload-master-off
+store_config "" "" off
+store_start
+wait_log 1 'start worker process ' || fail "no start"
+store_check "autocert not enabled under a master" absent 0
+store_config "master_process off;" ""
+kill -HUP "${PIDS[-1]}"
+wait_lock || fail "no store after a reload that sets master_process off"
+store_check "created by a running master with master_process off" "$OWNED" 1
+store_stop
+
 store_dir store-foreign
 store_config "" ""
 mkdir -m 0755 "$D/autocert"
@@ -613,6 +856,35 @@ mkdir -m 0700 "$D"/logs/t{1..5} # or nginx itself fails to chown them
 chown -R "$WORKER_UID" "$D/logs"
 RUN=(setpriv --bounding-set=-chown)
 store_run "failed chown is undone" no_store absent 0 1
+RUN=()
+
+# The removal fails as well: the directory stays and a warning says so.
+cat >"$PREFIX/keep.c" <<'C'
+#include <errno.h>
+
+int
+unlinkat(int dfd, const char *name, int flags)
+{
+    (void) dfd;
+    (void) name;
+    (void) flags;
+    errno = EPERM;
+    return -1;
+}
+C
+"${CC:-cc}" -shared -fPIC -Wall -Werror -o "$PREFIX/bin/keep.so" "$PREFIX/keep.c"
+
+store_dir store-no-unlink
+store_config "" ""
+mkdir -m 0700 "$D"/logs/t{1..5}
+chown -R "$WORKER_UID" "$D/logs"
+RUN=(setpriv --bounding-set=-chown env "LD_PRELOAD=$PREFIX/bin/keep.so"
+	"ASAN_OPTIONS=${ASAN_OPTIONS:-}:verify_asan_link_order=0")
+store_run "failed removal is reported" no_store "directory 700 0" 0 1
+[ "$(grep -cF -- "$NOT_REMOVED" "$D/logs/error.log")" -eq 1 ] || {
+	cp "$D/logs/error.log" "$PREFIX/out"
+	fail "no warning about the store directory that could not be removed"
+}
 RUN=()
 
 echo "== default resolver =="

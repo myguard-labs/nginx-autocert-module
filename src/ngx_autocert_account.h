@@ -13,7 +13,9 @@
  *   3. POST <newAccount> (JWS)     — register; the account URL ("kid") comes
  * back in the Location response header
  *
- * Load the account key from its account.key file. Existing P-256, P-384, and
+ * Use the operator's autocert_account_key if there is one; no key file is then
+ * read or written here. Otherwise load the key from its account.key file.
+ * Existing P-256, P-384, and
  * ML-DSA-65 keys select their own JWS algorithm. Generate and persist a P-384
  * key with mode 0600 when both key files are absent. When account.key.next
  * exists, recover via existing-account lookups before serving orders. An
@@ -63,6 +65,9 @@ struct ngx_autocert_account_s {
     ngx_log_t                       *log;
     ngx_str_t                        directory_url;  /* ACME directory */
     ngx_str_t                        key_path;       /* <path>/account.key */
+    ngx_str_t                        fixed_pem;      /* autocert_account_key
+                                                      * (borrowed), or "":
+                                                      * use account.key */
     ngx_uint_t                       key_type;       /* crypto curve enum */
     ngx_uint_t                       rollover;       /* qualified CA opt-in */
     ngx_uint_t                       rollover_new;   /* may make a new key */
@@ -107,6 +112,7 @@ struct ngx_autocert_account_s {
     void                            *post_data;      /* caller context */
     ngx_uint_t                       post_retried;   /* badNonce retry guard */
     ngx_uint_t register_retried; /* newAccount badNonce guard */
+    ngx_uint_t lookup; /* newAccount asks for an existing account only */
 
     /* Last-resort failure request, reserved up front at submit so the terminal
      * failure path can ALWAYS hand the caller a non-NULL req even under OOM.
@@ -133,6 +139,25 @@ struct ngx_autocert_account_s {
 ngx_int_t ngx_autocert_account_register(ngx_autocert_account_t *acct);
 
 void ngx_autocert_account_free(ngx_autocert_account_t *acct);
+
+
+/*
+ * Read an account key that the operator manages. The file must pass the checks
+ * of account.key: a regular file of this process's user, no access for group
+ * and others, no symlink in its path, and an unencrypted key of a supported
+ * type. The path must be NUL-terminated.
+ *
+ * *pem gets the bytes of the file, not a parsed key: only the process that
+ * signs may parse it, because OpenSSL leaves traces of a key in freed memory.
+ * On NGX_OK the caller releases *pem with ngx_autocert_account_free_pem().
+ * NGX_DECLINED: the file or its key cannot be used. NGX_ERROR: the key could
+ * not be checked. The reason is logged.
+ */
+ngx_int_t ngx_autocert_account_read_file(ngx_str_t *path, ngx_str_t *pem,
+    ngx_log_t *log);
+
+/* Wipe and free what ngx_autocert_account_read_file() returned, if anything. */
+void ngx_autocert_account_free_pem(ngx_str_t *pem);
 
 
 /*
