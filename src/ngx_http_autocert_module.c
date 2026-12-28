@@ -889,12 +889,14 @@ ngx_http_autocert_preconfig(ngx_conf_t *cf)
             {
                 goto mismatch;
             }
-            found |= 1U << field;
+            found |= (ngx_uint_t) 1 << field;
             break;
         }
     }
 
-    if (found == (1U << (sizeof(ssl_fields) / sizeof(ssl_fields[0]))) - 1) {
+    if (found == ((ngx_uint_t) 1
+                  << (sizeof(ssl_fields) / sizeof(ssl_fields[0]))) - 1)
+    {
         return NGX_OK;
     }
 

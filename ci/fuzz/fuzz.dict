@@ -111,6 +111,11 @@
 "ssl_ecdh_curve"
 "auto"
 
+# --- TLS policy cipher prefixes matched by the drift gate ---
+"ADH-"
+"AECDH-"
+"EXP-"
+
 # --- test-seam literal (not parser input) ---
 # "gate:" is matched by the drift extractor from the ngx_strncmp rollover
 # fault parser in src/ngx_autocert_account.c; it is kept so the gate stays exact.
