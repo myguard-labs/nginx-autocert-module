@@ -4532,6 +4532,7 @@ def check_pq_strict_credentials(nginx, path, source, client_ca, client_ca_key):
             "-nodes", "-keyout", fallback_key, "-out", fallback, "-days", 1,
             "-subj", f"/CN={OTHER}", "-addext", f"subjectAltName=DNS:{OTHER}",
         )  # fmt: skip
+        plant_classical_certificate(path, (OTHER,), fallback, fallback_key)
         cert_config = f"ssl_certificate {fallback}; ssl_certificate_key {fallback_key};"
 
     client = untrusted_client = None
@@ -4649,8 +4650,8 @@ http {{
             result, label, pq_leaf, hybrid_line, "mldsa65", expected.encode()
         )
 
-        # OTHER has no managed snapshot. The generated bootstrap leaf is
-        # self-signed and has a localhost common name, with no DNS SAN.
+        # OTHER has no PQ snapshot. In the bootstrap variant it also has no
+        # classical certificate, so the self-signed leaf has CN=localhost.
         if source == "bootstrap":
             _, peer = pq_fixture_peer(auto_port, OTHER, "P-256")
             fallback.write_bytes(peer)
