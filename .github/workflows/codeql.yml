@@ -50,7 +50,7 @@ jobs:
             build-essential curl libpcre2-dev libssl-dev zlib1g-dev
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: c-cpp
           queries: security-extended
@@ -67,7 +67,7 @@ jobs:
         run: test -f "$GITHUB_WORKSPACE/nginx-${NGINX_VERSION}/objs/ngx_http_autocert_module.so"
 
       - name: Analyze
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: /language:c-cpp
           output: sarif-results
