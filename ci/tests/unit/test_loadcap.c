@@ -110,6 +110,71 @@ general_of(ngx_uint_t limit)
 }
 
 
+/*
+ * `ndef` gated names plus a victim arriving last, every window for 64 windows,
+ * each denial coming back as a retry. Returns 1 once the victim is admitted.
+ */
+static int
+victim_served(ngx_uint_t limit, ngx_uint_t n, ngx_uint_t ndef)
+{
+    ngx_autocert_loadcap_t  cap;
+    ngx_uint_t              deferred[TEST_MAX_DEFERRED] = { 0 };
+    ngx_uint_t              j, victim = 0;
+    time_t                  now;
+
+    assert(ndef <= TEST_MAX_DEFERRED);
+    ngx_memzero(&cap, sizeof(cap));
+
+    for (now = 50001; now <= 50064; now++) {
+        for (j = 0; j < ndef; j++) {
+            deferred[j] = !ngx_autocert_loadcap_admit_retry_n(&cap, now, limit,
+                                                              n, deferred[j]);
+        }
+
+        if (ngx_autocert_loadcap_admit_retry_n(&cap, now, limit, n, victim)) {
+            return 1;
+        }
+
+        victim = 1;
+    }
+
+    return 0;
+}
+
+
+/*
+ * The first window in which a victim arriving last, behind <ndef> gated names
+ * that re-present every window, is served; 0 if it never is.
+ */
+static ngx_uint_t
+victim_window(ngx_uint_t limit, ngx_uint_t slots, ngx_uint_t ndef)
+{
+    ngx_autocert_loadcap_t  cap;
+    ngx_uint_t              deferred[TEST_MAX_DEFERRED] = { 0 };
+    ngx_uint_t              victim = 0, w, j;
+
+    assert(ndef <= TEST_MAX_DEFERRED);
+    ngx_memzero(&cap, sizeof(cap));
+
+    for (w = 1; w <= 512; w++) {
+        time_t  now = 50000 + (time_t) w;
+
+        for (j = 0; j < ndef; j++) {
+            deferred[j] = !ngx_autocert_loadcap_admit_retry_n(&cap, now, limit,
+                                                           slots, deferred[j]);
+        }
+
+        if (ngx_autocert_loadcap_admit_retry_n(&cap, now, limit, slots, victim))
+        {
+            return w;
+        }
+        victim = 1;
+    }
+
+    return 0;
+}
+
+
 int
 main(void)
 {
@@ -348,9 +413,11 @@ main(void)
      * The measured property, derived from the code rather than picked to make
      * a test pass (G = general share, R = reserve, n = units per name):
      *
-     *   D <  (G + 2R) / n : the deferred set drains faster than it refills and
+     *   T = floor(G/n) + 2 * floor(R/n)
+     *
+     *   D <  T : the deferred set drains faster than it refills and
      *                       the victim is served within a few windows.
-     *   D >= (G + 2R) / n : the gated deferred set alone can refill both pools
+     *   D >= T : the gated deferred set alone can refill both pools
      *                       every window, and since a fixed window has no
      *                       ordering fairness, a victim that consistently
      *                       arrives LAST can be pushed back indefinitely.
@@ -375,10 +442,10 @@ main(void)
         general = limit - reserve;
 
         /* The exact point past which the property gives out, in NAMES. */
-        threshold = (general + 2 * reserve) / slots;
+        threshold = general / slots + 2 * (reserve / slots);
 
         CHECK(threshold == 40,
-              "fairness case 2: threshold (G + 2R)/n is 40 names for "
+              "fairness case 2: threshold T is 40 names for "
               "limit 64, 2 key types -- the arithmetic the cases below use");
 
         /*
@@ -392,7 +459,7 @@ main(void)
          * it exists to catch. 39 sits in the gap that only the reserve opens:
          * without a reserve the deferred set alone refills the window from
          * D = G/n = 32 upward and 39 starves; with it the threshold moves out
-         * to (G + 2R)/n = 40 and 39 is still served. That gap IS the reserve's
+         * to T = 40 and 39 is still served. That gap IS the reserve's
          * measurable benefit against the real adversary.
          */
         ndef = 39;
@@ -477,6 +544,19 @@ main(void)
               "pushed back indefinitely -- the documented limit of the "
               "reserve, asserted so nobody re-derives the false strong claim");
     }
+
+    /*
+     * --- T is counted in whole batches per pool ---
+     *
+     * limit 20, 2 units a name: G 15 holds 7 batches, R 5 holds 2, so T is
+     * 7 + 2 * 2 = 11 names, not (G + 2R) / n = 12. D literals again.
+     */
+    CHECK(ngx_autocert_loadcap_reserve(20) == 5,
+          "fairness case 3: limit 20 keeps 5 units for retries");
+    CHECK(victim_window(20, 2, 10) != 0,
+          "fairness case 3a: 10 gated names still let the victim in");
+    CHECK(victim_window(20, 2, 11) == 0,
+          "fairness case 3b: 11 gated names starve the victim");
 
     /*
      * --- the reserve is retry-ONLY: a flood cannot spend it by pretending
@@ -658,6 +738,21 @@ main(void)
               "window -- an immediate second call with the same args is "
               "denied");
     }
+
+    /*
+     * --- a reserve smaller than one batch buys nothing ---
+     *
+     * limit 6, two slots: general 5, reserve 1. A retry cannot draw the one
+     * reserved unit, so two other names fill every window and a last-arriving
+     * third is starved. At limit 8 (general 6, reserve 2) three other names
+     * fill the general pool, so only the reserve can serve the retry.
+     */
+    CHECK(victim_served(6, 2, 2) == 0,
+          "two slots, limit 6: reserve below a batch, last name starved");
+    CHECK(victim_served(6, 2, 1) == 1,
+          "two slots, limit 6: one competitor fits the general share");
+    CHECK(victim_served(8, 2, 3) == 1,
+          "two slots, limit 8: a whole-batch reserve serves the retry");
 
     if (failures) {
         fprintf(stderr, "\n%d FAILURE(S)\n", failures);

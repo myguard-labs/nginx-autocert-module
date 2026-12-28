@@ -57,13 +57,17 @@ PORT_BASES=(
     14000 14001 14011 14013 14014 14021 14031 14037 14041 14042
     14066 14071 14072 14081 14443 14444
     15000 15001 15353 15354 15355 15356 15357 15358
-    15453 15455 15463 15465 15466 15473 15475 15483 15487 15489
+    15453 15455 15456 15463 15465 15466 15473 15475 15483 15487 15489
     15493 15571 15581 18089 18090 18185 18190 18191
-    # http01-authority.sh runs from action.yml, not from SCRIPTS below; its
-    # ports are listed here only so max-port.sh's budget ceiling covers them.
-    18396 18397
+    # http01-authority.sh runs from action.yml and build-test.yml, not from
+    # SCRIPTS below; its ports are listed here only so max-port.sh's budget
+    # ceiling covers them.
+    18396 18397 18398 18399
     14090 15590
     14092 15592 18092
+    14093 14094 18093
+    14095
+    14096 18094
 )
 
 set_port() {
@@ -102,10 +106,14 @@ echo "e2e ${FLAVOR}: AC_PORT_OFFSET=${AC_PORT_OFFSET} AC_PORT_14000=${AC_PORT_14
 # that don't need it ignore it.
 SCRIPTS=(
   config-rejects.sh
+  zero-config.sh:sudo
+  challenge-fallback.sh:sudo
+  quic-seed.sh                    # http_v3 builds only; else skips
   pqc-policy.sh
   coexist-native-acme.sh:sudo     # angie-only; self-detects + skips on nginx; binds :80
   acme-directory.sh
   eab-account.sh
+  mock-account-key.sh
   ipv4-directory.sh
   ipv4-issue.sh
   ipv6-directory.sh
@@ -120,6 +128,7 @@ SCRIPTS=(
   runtime-pending-recovery.sh
   runtime-renewal-serving.sh
   runtime-scheduler.sh
+  runtime-reload-path.sh
   callback-cycle.sh
   runtime-zero-static-names.sh
   runtime-ttl-gc.sh
@@ -130,6 +139,7 @@ SCRIPTS=(
   single-process-reload.sh
   worker-cache-reload.sh
   reload-inflight.sh
+  reload-inflight-overlap.sh
   tls-alpn-issue.sh
   rsa-issue.sh
   dual-cert-serve.sh
@@ -140,13 +150,17 @@ SCRIPTS=(
   retry-after.sh:sudo
   mock-400-repoll.sh:sudo
   mock-finalize-ready.sh:sudo
+  key-type-fallback.sh
   mock-download-400-retry.sh:sudo
   mock-order-poll-retry.sh:sudo
   mock-dns-fake-peer.sh:sudo
   mock-freshness-wrong-domain.sh:sudo
   mock-origin-pin.sh:sudo
+  mock-account-backoff.sh
+  mock-account-lost.sh
   store-certbot.sh:sudo
   store-symlink-swap.sh:sudo
+  metrics-endpoint.sh
 )
 
 # cert-validate-reject.sh exercises one rejection fixture per CERT_CASE; run all
@@ -159,6 +173,22 @@ CERT_CASES=(key-mismatch expired future wrong-san untrusted-chain intermediate-a
 if [ -n "${AC_E2E_MAX_PORT_ONLY:-}" ]; then
     return 0
 fi
+
+# The rm -rf guard every script relies on must itself work before any script
+# runs; a broken guard is a suite failure, not a skipped check.
+bash "$HERE/prefix-guard-selftest.sh" >/dev/null || {
+    echo "prefix-guard-selftest.sh failed; refusing to run the suite" >&2
+    exit 1
+}
+
+# Likewise the static guard and the Docker cleanup's ownership rules.
+for check in e2e-guard.sh e2e-reap-selftest.sh; do
+    out="$(bash "$HERE/$check" 2>&1)" || {
+        printf '%s\n' "$out" >&2
+        echo "$check failed; refusing to run the suite" >&2
+        exit 1
+    }
+done
 
 PASS=(); FAIL=(); SKIP=()
 
@@ -206,6 +236,7 @@ invoke() {   # invoke <use_sudo> <script-abs> [extra env KEY=VAL ...]
                   "AC_PORT_OFFSET=$AC_PORT_OFFSET" \
                   "AC_EFFECTIVE_PORT_OFFSET=$AC_EFFECTIVE_PORT_OFFSET" \
                   "AC_E2E_RUN_TAG=$AC_E2E_RUN_TAG" \
+                  "AC_E2E_OWNER=${AC_E2E_OWNER:-}" \
                   "PREFIX=$AC_E2E_PREFIX" "$@")
     local name
     while IFS='=' read -r name _; do
@@ -220,31 +251,15 @@ invoke() {   # invoke <use_sudo> <script-abs> [extra env KEY=VAL ...]
     fi
 }
 
-# Self-hosted runners persist Docker state across job runs. A prior job
-# killed mid-e2e (runner OOM, workflow cancel) can leave an ac-* container
-# holding a UDP port binding; docker-proxy for that stale container then
-# collides with the next run's `-p ...:53/udp` and fails the whole script
-# with "address already in use" on an unrelated ephemeral port. Reap any
-# leftovers from a previous run before starting ours.
-#
-# This runs ONCE, before the first task starts, so intra-job concurrency
-# (AC_E2E_JOBS>1) is unaffected - no task of ours is alive yet.
-#
-# Container names are scoped by AC_E2E_RUN_TAG to distinguish concurrent e2e
-# jobs on the same self-hosted runner. We reap only containers that DON'T match
-# our tag, preserving live sibling jobs' resources while cleaning up stale
-# containers from previous runs.
-for pat in 'ac-dns-' 'ac-pebble-'; do
-    # Find all ac-* containers with this pattern, filter those that don't match our tag.
-    # Name format: ac-dns-${AC_E2E_RUN_TAG}-$$, ac-pebble-${AC_E2E_RUN_TAG}-$$, etc.
-    docker ps -a --filter "name=${pat}" --format "{{.Names}}" | \
-        grep -v -- "-${AC_E2E_RUN_TAG}-" | \
-        xargs -r docker rm -f >/dev/null 2>&1 || true
-done
-# Reap networks that don't match our tag (format: ac-net-${AC_E2E_RUN_TAG}-$$).
-docker network ls --filter 'name=ac-net-' --format "{{.Name}}" | \
-    grep -v -- "-${AC_E2E_RUN_TAG}-" | \
-    xargs -r docker network rm >/dev/null 2>&1 || true
+# Self-hosted runners persist Docker state across job runs, and several jobs
+# share one daemon. Label everything this run creates, clear leftovers only of
+# runs that are provably dead (e2e-reap.sh), and report the rest.
+# shellcheck source=ci/tests/e2e/e2e-reap.sh
+. "$HERE/e2e-reap.sh"
+AC_E2E_OWNER="$(e2e_owner $$)" || AC_E2E_OWNER=""
+export AC_E2E_OWNER
+e2e_reap_dead
+trap e2e_reap_own EXIT
 
 chmod +x "$SERVER_BIN" 2>/dev/null || true
 
@@ -295,8 +310,6 @@ fi
 #   - set_ports strides 100 per slot, but PORT_BASES spans 5001..18191 = 13190
 #     ports, so slot N's high bases land on slot N+1's low bases. AC_PORT_15353
 #     at slot 1 IS AC_PORT_15453 at slot 0.
-#   - AC_PORT_15456 (ipv4-issue.sh) is not in PORT_BASES at all, so it is never
-#     offset and every concurrent task publishes the same literal 15456.
 #   - Bases are shared across scripts by design (21 scripts use AC_PORT_5002,
 #     17 use AC_PORT_14000). Harmless sequentially, a collision when they
 #     overlap: tls-alpn-issue.sh and retry-after.sh both take AC_PORT_15453.
@@ -324,7 +337,7 @@ case "$JOBS" in ''|*[!0-9]*|0) JOBS=1 ;; esac
 # suite green. Each task therefore writes its own result file and the parent
 # folds them in after wait.
 RESULT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ac-e2e-results-XXXXXX")"
-trap 'rm -rf "$RESULT_DIR"' EXIT
+trap 'rm -rf "$RESULT_DIR"; e2e_reap_own' EXIT
 
 echo "e2e ${FLAVOR}: ${#TASK_LABEL[@]} tasks, AC_E2E_JOBS=${JOBS}"
 
@@ -385,13 +398,16 @@ else
             FAIL+=("${TASK_LABEL[$i]} (no result)")
             continue
         fi
-        IFS=$'\t' read -r verdict secs label < "$RESULT_DIR/$i"
+        extra=
+        IFS=$'\t' read -r verdict secs label extra < "$RESULT_DIR/$i"
         # A recognised verdict is not enough: a worker killed mid-write can
         # leave a file holding just "pass" with no duration and no label,
         # which would otherwise be folded in as a passing test under a blank
-        # name. Require the WHOLE record -- verdict, numeric duration, label
-        # -- before the verdict is trusted at all.
-        if [ -z "$secs" ] || [ -z "$label" ] || case "$secs" in
+        # name. Require the WHOLE record -- verdict, numeric duration, label,
+        # one line and no further field -- before the verdict is trusted.
+        if [ -n "$extra" ] || [ "$(wc -l < "$RESULT_DIR/$i")" -ne 1 ] ||
+           [ "$(grep -c '' "$RESULT_DIR/$i")" -ne 1 ] ||
+           [ -z "$secs" ] || [ -z "$label" ] || case "$secs" in
                                                     ''|*[!0-9]*) true ;;
                                                     *) false ;;
                                                 esac

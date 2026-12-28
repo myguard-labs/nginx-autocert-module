@@ -3,6 +3,9 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Native SSL inheritance, explicit ownership and bootstrap, before issuance.
 set -euo pipefail
+
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
@@ -18,7 +21,7 @@ stop_server() {
 }
 cleanup() {
 	stop_server
-	rm -rf -- "${PREFIX:?}"
+	ac_rm_rf "${PREFIX:?}"
 }
 trap cleanup EXIT
 mkdir -p "$PREFIX/logs" "$PREFIX/store"
@@ -115,6 +118,59 @@ serve() {
 	stop_server
 	echo "PASS $label"
 }
+serve_store() {
+	local label="$1" expected got="" i
+	accept
+	"$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/nginx.conf" \
+		>"$PREFIX/start.out" 2>&1 &
+	pid=$!
+	expected=$(openssl x509 -noout -fingerprint -sha256 \
+		-in "$PREFIX/store/served.example.com/fullchain.pem")
+	for ((i = 0; i < 100; i++)); do
+		got=$(peer_cert served.example.com || true)
+		[ "$got" != "$expected" ] || break
+		kill -0 "$pid" 2>/dev/null || break
+		sleep 0.05
+	done
+	if [ "$got" != "$expected" ]; then
+		cat "$PREFIX/start.out" "$PREFIX/logs/error.log"
+		echo "FAIL $label: store certificate not served; got '$got'"
+		return 1
+	fi
+	stop_server
+	echo "PASS $label"
+}
+# The handshake must end in the alert ssl_reject_handshake sends, with no
+# certificate, both with and without SNI.
+serve_reject() {
+	local label="$1" out="" i host
+	local -a sni
+	accept
+	"$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/nginx.conf" \
+		>"$PREFIX/start.out" 2>&1 &
+	pid=$!
+	for host in '' served.example.com; do
+		sni=(-noservername)
+		[ -z "$host" ] || sni=(-servername "$host")
+		for ((i = 0; i < 100; i++)); do
+			out=$(timeout 3 openssl s_client -connect "127.0.0.1:$PORT" \
+				"${sni[@]}" </dev/null 2>&1 || true)
+			# Retry only while the listener is not up yet.
+			grep -q 'Connection refused' <<<"$out" || break
+			kill -0 "$pid" 2>/dev/null || break
+			sleep 0.05
+		done
+		if ! grep -q 'unrecognized name' <<<"$out" ||
+			grep -q 'BEGIN CERTIFICATE' <<<"$out"; then
+			cat "$PREFIX/start.out" "$PREFIX/logs/error.log"
+			printf '%s\n' "$out"
+			echo "FAIL $label: handshake for SNI '${host:-none}' was not rejected"
+			return 1
+		fi
+	done
+	stop_server
+	echo "PASS $label"
+}
 server="listen $PORT ssl; server_name served.example.com;"
 write_config "$inherited server { $server autocert on; }"
 serve http-before inherited
@@ -128,8 +184,43 @@ write_config "$inherited server { $server autocert on; $explicit }"
 serve server-overrides-http explicit
 write_config "server { $server autocert on; }"
 serve bootstrap bootstrap
-# Enabling only at http scope must not seed the shared template or plain server.
-write_config "autocert on; server { listen $PORT; server_name served.example.com; }"
+# autocert on at http scope alone seeds a cert-less ssl server.
+write_config "autocert on; server { $server }"
+serve global-bootstrap bootstrap
+write_config "autocert on; $inherited server { $server }"
+serve global-http-certificate inherited
+write_config "autocert on; server { $server $explicit }"
+serve global-server-certificate explicit
+# Store certificate in the secure layout, served only through the SNI cert_cb.
+mkdir -p "$PREFIX/store/served.example.com"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+	-keyout "$PREFIX/store/served.example.com/privkey.pem" \
+	-out "$PREFIX/store/served.example.com/fullchain.pem" -days 2 \
+	-subj "/CN=served.example.com" \
+	-addext "subjectAltName=DNS:served.example.com" >/dev/null 2>&1
+chmod 600 "$PREFIX/store/served.example.com/privkey.pem"
+serve_store global-store
+write_config "server { $server } autocert on;"
+serve_store global-after-server
+write_config "autocert on; server { $server autocert on; }"
+serve_store both-levels
+# A cert-less vhost behind a certificate-bearing default server gets its own.
+write_config "autocert on;
+server { listen $PORT ssl default_server; server_name other.example.com; $explicit }
+server { $server }"
+serve_store global-non-default
+# Catch-all names get no certificate, but an inherited enable still has to
+# leave their TLS listener loadable and serving the bootstrap leaf.
+write_config "autocert on; server { listen $PORT ssl; server_name _; }"
+serve global-catchall-underscore bootstrap
+write_config "autocert on; server { listen $PORT ssl; server_name \"\"; }"
+serve global-catchall-empty bootstrap
+write_config "autocert on; server { listen $PORT ssl; ssl_reject_handshake on; }"
+serve_reject global-reject-handshake
+# It must not seed the shared template or a plain server: a seeded one would
+# build an SSL_CTX and trip over this http-level client verification.
+write_config "autocert on; ssl_verify_client on;
+server { listen $PORT; server_name served.example.com; }"
 accept
 echo 'PASS global-enable plain server'
 write_config "autocert on; server { $server autocert off; }"
@@ -148,4 +239,4 @@ write_config 'map $ssl_server_name $cert_path { default /missing.pem; }
 ssl_certificate $cert_path; ssl_certificate_key $cert_path;
 server { '"$server"' autocert on; }'
 reject inherited-variable-certificate 'variable "ssl_certificate"'
-echo 'PASS fallback inheritance: 12 cases'
+echo 'PASS fallback inheritance: 22 cases'

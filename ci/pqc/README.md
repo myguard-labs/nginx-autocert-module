@@ -18,6 +18,15 @@ the pinned archives, set `PQC_SOURCE_DIR` to a directory containing
 `openssl.tar.gz`, `ietf.tar.gz`, and `nginx.tar.gz`; all three are reverified
 before use and a missing or incorrect archive fails without a network fallback.
 
+CI splits the run into parallel shards: `PQC_SHARD=K/N` runs part K of N of the
+module-order scenarios, and part 1 also runs every other fixture and build.
+Without it `run.sh` runs everything. `DEFAULT_SCENARIOS` in
+`test-module-order.py` is the only scenario list; the parts are computed from it,
+balanced by `SCENARIO_WEIGHTS`, and `test-shards.py` checks that they cover it.
+The `TIME` lines in a CI log give the figures for rebalancing. To change the
+shard count, edit the workflow matrix and the job names in
+`ci/tools/dependabot_automerge.py`.
+
 The OpenSSL feature branch's own MTC fixtures use `plants-06` with experimental
 OIDs. The pinned IETF demo configuration specifies `plants-07`; this lane
 checks those identities, but does not verify their interoperability. The
@@ -64,7 +73,8 @@ alternate poll and that `202` polls honour `Retry-After`. Links outside the CA
 origin, other relations, anchored links and a malformed field are never
 fetched, and alternates past the limit of two are ignored. Targets with a
 fragment, a dot segment or an invalid percent escape are refused, and other
-spellings of a URL already seen take no slot. A query-only alternate URL is
+spellings of a URL already seen take no slot. The unit tests cover targets
+with other characters that a URI cannot hold. A query-only alternate URL is
 fetched as `/?query` and signed as the CA wrote it; a `..` in its query is not
 a dot segment, and a certificate URL with a query still resolves `/path` links
 against its origin. A `rel` value with quoted-pair escapes is unescaped before
@@ -103,6 +113,18 @@ version 40.0.0 or later. It creates one classical order and checks the CSR key,
 DNS name and issuer signature. The control bypasses challenge validation and
 runs independently of the module. Its
 HTTPS certificate check is disabled solely for that loopback test server.
+
+Run it from the repository root:
+
+```bash
+. ci/tests/e2e/image-pins.sh
+docker run --rm -d --name pebble-control -p 127.0.0.1:14000:14000 \
+  -e PEBBLE_VA_ALWAYS_VALID=1 -e PEBBLE_WFE_NONCEREJECT=0 "$PEBBLE_IMAGE"
+curl -sk --retry 20 --retry-delay 1 --retry-all-errors -o /dev/null \
+  https://localhost:14000/dir
+python3 ci/pqc/pebble-control.py https://localhost:14000
+docker stop pebble-control
+```
 
 ## MTC proof verification
 
@@ -199,9 +221,8 @@ an account request can start. Its server-only OpenSSL config starts from
 P-256 without an nginx TLS group directive on either auto vhost. The exact
 hybrid assertion must fail against baseline with a verified leaf and an
 observed P-256 group, then pass against the candidate with `X25519MLKEM768`
-and `autocert_pqc_prefer_hybrid on`. The candidate keeps P-256 for implicit
-and explicit `auto` without that flag and for a server that overrides an
-inherited opt-in with `autocert_pqc_prefer_hybrid off`. A separate
+and `autocert_pqc hybrid`. The candidate keeps P-256 for implicit and
+explicit `auto`, including a server that overrides an inherited `hybrid`. A separate
 hybrid-only baseline check must fail at TLS key-share selection. The
 unsupported-backend simulation rejects hybrid group configuration on the
 candidate without changing its code or disabling classical TLS. Optionally
@@ -235,7 +256,7 @@ selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
 For `pq-select-strict`, `pq-strict-routing`, `pq-strict-credentials`,
 `pq-strict-lifecycle`, and `pq-strict-separate-listeners`,
 configure the pinned nginx build
-with `AUTOCERT_TEST=1`,
+with `AUTOCERT_TEST=1`, `AUTOCERT_EXPERIMENTAL=1`,
 `AUTOCERT_TEST_PQC_REQUIRE=1` and `AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1`.
 The experimental CI job runs these scenarios against its separate standalone
 test build. For a focused local run, use the matching OpenSSL CLI in an offline
@@ -275,8 +296,8 @@ or untrusted client certificates, and the seeded `acme-tls/1` handshake
 including the challenge SAN and critical `acmeIdentifier` extension.
 The routing and credentials fixtures plant local snapshots without an ACME server.
 Issuance provenance and production config acceptance remain with PQC-18.
-The key-exchange and ACME transport fixtures use the build with only the first
-two flags.
+The key-exchange and ACME transport fixtures use the same build with
+`AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=0`.
 
 ## ACME transport under `autocert_pqc require`
 
@@ -322,7 +343,7 @@ driver skips a CA group that requires PQ transport and never contacts it.
 
 ## Experimental package fixture
 
-`bash ci/pqc/run-package.sh` tests the published Jammy amd64 MyGuard runtime
+`bash ci/pqc/run-package.sh` tests the published Resolute amd64 MyGuard runtime
 and development packages identified by their SHA-256 pins. It extracts them
 into a private directory and checks that nginx and each client oracle resolve
 both shared libraries there. A separately pinned source build supplies the CLI
@@ -340,6 +361,10 @@ trust signals, and EC fallback for unmatched or absent TAI and classical-only
 signature offers. It also checks a neighboring name on the same SSL context,
 a connection without SNI, policy off, a proof that fails verification against
 the client's local landmark, and an alternate that expires after being served.
+Every `pq-select` run also covers the legacy selection path: a chain whose
+intermediate is signed with `rsa_pkcs1_sha512` is served to a client that
+offers that scheme and names the root, and rejected for EC/RSA when the offer
+lacks it.
 For a client without `signature_algorithms_cert`, it verifies that an
 X.509 leaf's issuer signature must be in `signature_algorithms` even when
 the client can verify the leaf's ML-DSA-65 CertificateVerify.
@@ -349,6 +374,7 @@ The same checks cover intermediate certificates, with controls for an exact
 ECDSA signature, a curve mismatch, an omitted issuer and Ed25519 offers.
 
 The package runner separately builds with `AUTOCERT_TEST=1`,
+`AUTOCERT_EXPERIMENTAL=1`,
 `AUTOCERT_TEST_PQC_REQUIRE=1` and `AUTOCERT_TEST_PQC_REQUIRE_LANDMARK=1`.
 Its strict profile requires the shared per-connection credential API.
 The `pq-strict-landmark` scenario exercises full managed HTTP TLS 1.3 over TCP

@@ -5,8 +5,10 @@
  * PQC-11a: pure renewal-window arithmetic for a stored ML-DSA-65 snapshot.
  * The driver reads not_before/not_after from the snapshot header (through
  * the cache's strict header parser) and asks these helpers whether the
- * credential is due. Header-only static-inline so the math is unit-tested
- * without the driver's event-loop TU (ci/tests/unit/test_pqdue.c).
+ * credential is due; not_after is there the earliest expiry of the leaf and
+ * the stored intermediates (version 2 headers). Header-only static-inline so
+ * the math is unit-tested without the driver's event-loop TU
+ * (ci/tests/unit/test_pqdue.c).
  *
  * Window on the real lifetime L = not_after - not_before:
  *   W        = clamp(L / 3, WINDOW_MIN, WINDOW_MAX)
@@ -43,20 +45,19 @@
 
 
 /*
- * The header's "YYYY-MM-DDTHH:MM:SSZ" (UTC, exactly 20 bytes, as written by
- * ngx_autocert_order_pq_header()). Calendar fields are range checked, the
- * day against its month; NGX_ERROR for anything else or a time that does not
- * fit time_t.
+ * "YYYY-MM-DDTHH:MM:SSZ" (exactly 20 bytes) as seconds since 1970, negative
+ * for 1969. Calendar fields are range checked, the day against its month.
+ * No time_t range check: the caller may still apply a UTC offset.
  */
 static ngx_inline ngx_int_t
-ngx_autocert_pq_time_parse(const u_char *p, size_t len, time_t *out)
+ngx_autocert_pq_civil_parse(const u_char *p, size_t len, int64_t *out)
 {
     static const u_char  shape[] = "dddd-dd-ddTdd:dd:ddZ";
     static const int     mdays[] = { 31, 28, 31, 30, 31, 30,
                                      31, 31, 30, 31, 30, 31 };
     size_t     i;
     int        year, mon, day, hour, min, sec, leap;
-    int64_t    y, era, yoe, doy, doe, days, t;
+    int64_t    y, era, yoe, doy, doe, days;
 
     if (len != sizeof(shape) - 1) {
         return NGX_ERROR;
@@ -77,7 +78,7 @@ ngx_autocert_pq_time_parse(const u_char *p, size_t len, time_t *out)
     sec = ngx_autocert_pq_d2(17);
 #undef ngx_autocert_pq_d2
 
-    if (year < 1970 || mon < 1 || mon > 12 || hour > 23 || min > 59
+    if (year < 1969 || mon < 1 || mon > 12 || hour > 23 || min > 59
         || sec > 59)
     {
         return NGX_ERROR;
@@ -96,8 +97,24 @@ ngx_autocert_pq_time_parse(const u_char *p, size_t len, time_t *out)
     doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     days = era * 146097 + doe - 719468;
 
-    t = days * 86400 + hour * 3600 + min * 60 + sec;
-    if (t > (int64_t) NGX_MAX_TIME_T_VALUE) {
+    *out = days * 86400 + hour * 3600 + min * 60 + sec;
+    return NGX_OK;
+}
+
+
+/*
+ * The header's "YYYY-MM-DDTHH:MM:SSZ" (UTC, as written by
+ * ngx_autocert_order_pq_header()). NGX_ERROR for anything else, a time
+ * before 1970 or one that does not fit time_t.
+ */
+static ngx_inline ngx_int_t
+ngx_autocert_pq_time_parse(const u_char *p, size_t len, time_t *out)
+{
+    int64_t  t;
+
+    if (ngx_autocert_pq_civil_parse(p, len, &t) != NGX_OK
+        || t < 0 || t > (int64_t) NGX_MAX_TIME_T_VALUE)
+    {
         return NGX_ERROR;
     }
 
@@ -223,6 +240,32 @@ ngx_autocert_pq_due(time_t now, time_t not_before, time_t not_after,
 
     *next = at;
     return NGX_AUTOCERT_PQ_NOT_DUE;
+}
+
+
+/*
+ * How long before notAfter one certificate is renewed: renew_before, but no
+ * more than a third of its own lifetime, so a short-lived certificate is not
+ * due from the moment it is issued. Unusable dates keep renew_before.
+ * Classical certificates only; the scheduler and autocert_metrics share it.
+ */
+static ngx_inline time_t
+ngx_autocert_renew_window(time_t renew_before, time_t not_before,
+    time_t not_after)
+{
+    time_t  third;
+
+    if (not_before <= 0 || not_after <= not_before) {
+        return renew_before;
+    }
+
+    third = (not_after - not_before) / 3;
+
+    if (third == 0 || third > renew_before) {
+        return renew_before;
+    }
+
+    return third;
 }
 
 

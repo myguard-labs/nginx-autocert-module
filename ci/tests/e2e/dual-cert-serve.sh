@@ -19,13 +19,22 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
+# A root master drops its workers to nobody, which cannot read the 0700 store.
+[ "$(id -u)" -ne 0 ] || {
+    echo "::error::dual-cert-serve.sh must not run as root; rerun it as an unprivileged user" >&2
+    exit 1
+}
 
 PREFIX="${PREFIX:-/tmp/ac-dual-serve}"
+ac_prefix_require "$PREFIX"
 PORT="${AC_TEST_PORT:-${AC_PORT_8463:-8463}}"
 DOMAIN="dual-serve.example.com"
 
@@ -34,7 +43,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$PREFIX"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store/$DOMAIN"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
@@ -63,6 +72,7 @@ error_log $PREFIX/logs/error.log info;
 events {}
 http {
     autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:1/directory;
     # Both keytypes enabled so serving installs both slots. The serve path only
     # installs config-enabled slots, so this http-scope list must name both.
     autocert_key_type p384 rsa2048;
@@ -128,7 +138,8 @@ echo "== single-slot: remove EC pair, only RSA remains =="
 # Wait for the old worker to release the port before restarting, else the new
 # process can't bind and the stale (EC-cached) old process answers the probe.
 for _ in $(seq 1 50); do
-    echo | openssl s_client -connect "127.0.0.1:$PORT" 2>/dev/null | grep -q CONNECTED || break
+    probe=$(echo | openssl s_client -connect "127.0.0.1:$PORT" 2>/dev/null || true)
+    grep -q CONNECTED <<< "$probe" || break
     sleep 0.2
 done
 rm -f "$PREFIX/store/$DOMAIN/privkey.pem" "$PREFIX/store/$DOMAIN/fullchain.pem"
@@ -151,7 +162,8 @@ echo "✓ with only the RSA pair on disk, the RSA cert serves (empty EC slot ok)
 echo "== wrong-family flat fullchain.pem (RSA in the EC slot) is ignored =="
 cleanup
 for _ in $(seq 1 50); do
-    echo | openssl s_client -connect "127.0.0.1:$PORT" 2>/dev/null | grep -q CONNECTED || break
+    probe=$(echo | openssl s_client -connect "127.0.0.1:$PORT" 2>/dev/null || true)
+    grep -q CONNECTED <<< "$probe" || break
     sleep 0.2
 done
 # Put an RSA pair under the FLAT (EC) names, plus the real RSA pair under .rsa.
@@ -177,10 +189,10 @@ sleep 1.2
 # installed into the EC slot and served to this EC-only probe).
 ec_wrong=$(served_algo "$DOMAIN" -sigalgs "ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256")
 echo "EC-only client (flat file is RSA) saw algo: ${ec_wrong:-<none>}"
-if echo "$ec_wrong" | grep -qi 'rsaEncryption'; then
+if grep -qi 'rsaEncryption' <<< "$ec_wrong"; then
     echo "::error::EC-only client was served the flat RSA file (wrong-family not rejected)"; exit 1
 fi
-if echo "$ec_wrong" | grep -qi 'id-ecPublicKey\|EC Public Key'; then
+if grep -qi 'id-ecPublicKey\|EC Public Key' <<< "$ec_wrong"; then
     echo "::error::EC-only client was served an EC leaf, but no valid EC cert exists"; exit 1
 fi
 echo "✓ flat RSA fullchain ignored by the EC slot (EC-only client gets no leaf)"

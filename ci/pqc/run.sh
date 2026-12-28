@@ -12,6 +12,14 @@ case "$jobs" in
   exit 2
   ;;
 esac
+# PQC_SHARD=K/N runs one part of the module-order scenarios; CI runs all N parts.
+# The other fixtures and builds run in part 1 only.
+shard=${PQC_SHARD:-}
+if [[ -n $shard ]] && ! { [[ $shard =~ ^([1-9])/([1-9])$ ]] &&
+  ((BASH_REMATCH[1] <= BASH_REMATCH[2])); }; then
+  echo "PQC_SHARD must be K/N with 1 <= K <= N <= 9" >&2
+  exit 2
+fi
 root=$(cd "$(dirname "$0")/../.." && pwd)
 # shellcheck source=.github/versions.env
 source "$root/.github/versions.env"
@@ -49,7 +57,7 @@ with open(sys.argv[1], encoding="utf-8") as source:
 PY
 rg -q 'plants-06' "$scratch/openssl/test/mtc/README.md"
 cd "$scratch/nginx"
-./configure --with-debug --with-http_ssl_module --with-threads \
+AUTOCERT_EXPERIMENTAL=1 ./configure --with-debug --with-http_ssl_module --with-threads \
   --with-cc-opt=-DNGX_AUTOCERT_TEST=1 --add-module="$scratch/addon" \
   --with-ld-opt="-L$scratch/openssl/.openssl/lib" \
   --with-openssl="$scratch/openssl" --with-openssl-opt=no-tests
@@ -65,9 +73,17 @@ sha256sum "$openssl" ./objs/nginx
 providers=$("$openssl" list -providers -provider default)
 grep -F default <<<"$providers" >/dev/null
 sha256sum "$root/ci/pqc/acme-fixture.py"
+module_order() {
+  # The pinned backend can verify MTC proofs, so an unanchored proof fails closed.
+  PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" PYTHONUNBUFFERED=1 \
+    python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs/nginx" "$@"
+}
+if [[ -n $shard && $shard != 1/* ]]; then
+  module_order --shard "$shard"
+  exit 0
+fi
 PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/acme-fixture.py"
-# The pinned backend can verify MTC proofs, so an unanchored proof fails closed.
-PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs/nginx"
+module_order ${shard:+--shard "$shard"}
 if "$openssl" list -providers -provider pqc-provider-does-not-exist >"$scratch/provider.log" 2>&1; then
   echo 'unavailable provider unexpectedly loaded' >&2
   exit 1
@@ -131,7 +147,8 @@ CONFIG
 build_require() {
   local builddir=$1 standalone=$2 dependencies
   shift 2
-  AUTOCERT_TEST=1 AUTOCERT_TEST_PQC_REQUIRE=1 AUTOCERT_TEST_PQC_REQUIRE_STANDALONE="$standalone" \
+  AUTOCERT_EXPERIMENTAL=1 AUTOCERT_TEST=1 AUTOCERT_TEST_PQC_REQUIRE=1 \
+    AUTOCERT_TEST_PQC_REQUIRE_STANDALONE="$standalone" \
     ./configure --builddir="$builddir" \
     --with-debug --with-http_ssl_module --with-threads --add-module="$scratch/addon" \
     --with-ld-opt="-L$scratch/openssl/.openssl/lib" \

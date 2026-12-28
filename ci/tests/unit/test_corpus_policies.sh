@@ -3,7 +3,7 @@
 #
 # Each corpus directory has a policy: named seeds are tracked, libFuzzer-
 # discovered (40-hex) units are ignored and transient. This test verifies:
-# 1. All named seeds are tracked in git.
+# 1. All named seeds are tracked in git and not matched by an ignore rule.
 # 2. All patterns allow hex-named generated units to be untracked.
 
 set -e
@@ -65,6 +65,18 @@ for seed in "${NAMED_SEEDS[@]}"; do
 	fi
 	if [ ! -f "$seed" ]; then
 		echo "FAIL: named seed $seed does not exist" >&2
+		exit 1
+	fi
+	# A tracked file stays tracked without its `!` exception; --no-index asks
+	# the ignore rules alone.
+	# 0 = ignored, 1 = not ignored, anything else = git could not tell.
+	irc=0
+	git check-ignore --no-index -q "$seed" || irc=$?
+	if [ "$irc" -eq 0 ]; then
+		echo "FAIL: named seed $seed is ignored by .gitignore" >&2
+		exit 1
+	elif [ "$irc" -ne 1 ]; then
+		echo "FAIL: git check-ignore failed on $seed (exit $irc)" >&2
 		exit 1
 	fi
 done

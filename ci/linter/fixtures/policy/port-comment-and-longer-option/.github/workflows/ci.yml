@@ -1,0 +1,15 @@
+name: ci
+on:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: '19870'
+    steps:
+      - run: bash ci/tools/max-port.sh "$TEST_BASE_PORT"
+      - run: |
+          # was: --port 19999
+          python3 ci/tools/test_runtime.py --portable --tag 'a # b' \
+            --port \
+            "${TEST_BASE_PORT}"

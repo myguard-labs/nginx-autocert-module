@@ -130,7 +130,16 @@ optional_find() {
     return 0
 }
 
+# No symlink anywhere in .github, the directory itself included: find would
+# skip a linked directory (nothing gated) or hand over a linked file, whose
+# target stamping would rewrite.
 targets() {
+    local links
+    links="$(find .github -type l)" || return 1
+    if [ -n "$links" ]; then
+        printf 'sync-stamp: symlink not allowed: %s\n' "$links" >&2
+        return 1
+    fi
     find .github/workflows -maxdepth 1 \( -name '*.yml' -o -name '*.yaml' \) -print0 &&
         optional_find .github/scripts -maxdepth 1 -name '*.sh' &&
         optional_find .github/actions \( -name 'action.yml' -o -name 'action.yaml' \)
@@ -218,8 +227,14 @@ insert_stamp() {
     # restored from it if not. In-place rewriting is the requirement here; this
     # bounds its cost rather than trading the inode away for atomicity.
     if ! cat "$tmp" >"$f" || [ "$(wc -c <"$f")" -ne "$(wc -c <"$tmp")" ]; then
-        cat "$tmp" >"$f" || true
-        echo "sync-stamp: short write to $f -- restored from $tmp" >&2
+        if cat "$tmp" >"$f" && cmp -s "$tmp" "$f"; then
+            echo "sync-stamp: short write to $f -- retry succeeded" >&2
+        else
+            # Drop the trap: $tmp is now the only full copy.
+            trap - RETURN
+            echo "sync-stamp: short write to $f and the restore failed --" \
+                "the full content is kept in $tmp" >&2
+        fi
         return 1
     fi
 }

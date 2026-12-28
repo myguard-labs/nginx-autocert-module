@@ -94,13 +94,13 @@ main(void)
      * CreateProcessW convention of always wrapping, which is always safe
      * to parse back). */
     r = quote_one("hook.sh", buf, sizeof(buf));
-    CHECK(r != NULL && strcmp(r, " \"hook.sh\"") == 0,
-          "plain arg wrapped in quotes with leading space");
+    CHECK(r != NULL && strcmp(r, "\"hook.sh\"") == 0,
+          "plain arg wrapped in quotes, no leading space");
 
     /* 2. Argument containing a space: quoting is what keeps it one arg. */
     r = quote_one("C:\\Program Files\\hook.exe", buf, sizeof(buf));
     CHECK(r != NULL
-          && strcmp(r, " \"C:\\Program Files\\hook.exe\"") == 0,
+          && strcmp(r, "\"C:\\Program Files\\hook.exe\"") == 0,
           "arg with a space: backslashes not before a quote pass through "
           "literally");
 
@@ -108,20 +108,20 @@ main(void)
      * an attacker-controlled TXT/domain value containing '"' must not be
      * able to close the argument early. */
     r = quote_one("a\"b", buf, sizeof(buf));
-    CHECK(r != NULL && strcmp(r, " \"a\\\"b\"") == 0,
+    CHECK(r != NULL && strcmp(r, "\"a\\\"b\"") == 0,
           "embedded \\\" escaped so it cannot close the argument early");
 
     /* 4. Trailing backslash: doubles because it sits immediately before the
      * closing quote this function appends (else the closing quote would be
      * read as escaped, unterminating the argument). */
     r = quote_one("C:\\certs\\", buf, sizeof(buf));
-    CHECK(r != NULL && strcmp(r, " \"C:\\certs\\\\\"") == 0,
+    CHECK(r != NULL && strcmp(r, "\"C:\\certs\\\\\"") == 0,
           "trailing backslash doubled before the closing quote");
 
     /* 5. Backslash immediately before an embedded quote: doubles, then the
      * quote is escaped -- two independent rules compounding on one byte. */
     r = quote_one("a\\\"b", buf, sizeof(buf));
-    CHECK(r != NULL && strcmp(r, " \"a\\\\\\\"b\"") == 0,
+    CHECK(r != NULL && strcmp(r, "\"a\\\\\\\"b\"") == 0,
           "backslash-before-quote: backslash doubles, quote escapes");
 
     /* 6. Run of backslashes with no following quote or end-of-string quote
@@ -129,24 +129,25 @@ main(void)
      * they are (transitively) immediately before the appended closing
      * quote. */
     r = quote_one("\\\\\\", buf, sizeof(buf));
-    CHECK(r != NULL && strcmp(r, " \"\\\\\\\\\\\\\"") == 0,
+    CHECK(r != NULL && strcmp(r, "\"\\\\\\\\\\\\\"") == 0,
           "run of backslashes at end-of-arg all double before closing quote");
 
     /* 7. Empty argument: still produces a quoted empty string, not a
      * zero-length token the child would see as no argument at all. */
     r = quote_one("", buf, sizeof(buf));
-    CHECK(r != NULL && strcmp(r, " \"\"") == 0,
+    CHECK(r != NULL && strcmp(r, "\"\"") == 0,
           "empty argument becomes a quoted empty string \"\"");
 
     /* 8. Concatenation: two calls appending into the same buffer at
-     * successive offsets build one lpCommandLine, each argument separated
-     * by exactly one leading space. */
+     * successive offsets build one lpCommandLine, one space between the
+     * arguments and none before the first: a leading space would give the
+     * child an empty argv[0] and the hook path as argv[1]. */
     off = ngx_autocert_win32_quote_arg("hook.exe", buf, sizeof(buf), 0);
     CHECK(off > 0, "first quote_arg call succeeds");
     off = ngx_autocert_win32_quote_arg("_acme-challenge.example.com", buf,
                                         sizeof(buf), (size_t) off);
     CHECK(off > 0, "second quote_arg call appends at the returned offset");
-    CHECK(strcmp(buf, " \"hook.exe\" \"_acme-challenge.example.com\"") == 0,
+    CHECK(strcmp(buf, "\"hook.exe\" \"_acme-challenge.example.com\"") == 0,
           "two args concatenate into one space-separated command line");
 
     /* 9. Overflow: a buffer too small for the worst-case bound is rejected

@@ -9,16 +9,17 @@ check on its own. The `.githooks/pre-commit` hook calls
 | Script | Covers | Gate |
 |---|---|---|
 | `lint-c.sh` | `src/*.[ch]` | flawfinder ≥4, cppcheck (warning/performance/portability), semgrep ≥WARNING (`p/c`, `p/security-audit`) |
-| `lint-nginx.sh` | `src/*.[ch]` | nginx conventions: libc alloc/str/num/io instead of `ngx_*`, hard tabs, >80 columns, trailing whitespace, `ngx_config.h` include order |
-| `lint-sh.sh` | `*.sh`, `*.bash`, `.githooks/*` | shellcheck `-S warning` |
+| `lint-ca-log-safety.sh` | `src/*.[ch]` | CA-controlled values are wrapped before they are logged (`ca_log_safety.py`; debug logging exempt) |
+| `lint-nginx.sh` | `src/*.[ch]` | nginx conventions: libc alloc/str/num/io instead of `ngx_*`, hard tabs, >80 columns, trailing whitespace, `ngx_config.h` include order, `NULL` passphrase callback in OpenSSL PEM reads (`pem_callback.py`) |
+| `lint-sh.sh` | `*.sh`, `*.bash`, `.githooks/*` | shellcheck `-x`, no severity floor (info and style fail too) |
 | `lint-yaml.sh` | `*.yml`, `*.yaml` | yamllint (errors block, warnings visible), actionlint + zizmor (`--persona=pedantic`) on `.github/workflows/` |
 | `lint-ci-runners.sh` | `.github/workflows/` | fork PRs never select the self-hosted pool; `pull_request_target` forbidden; every `runs-on` names labels that exist, including on workflows no pull request can reach |
 | `lint-ci-ports.sh` | `.github/workflows/`, `.github/actions/` | every port-binding job or composite action declares a distinct `TEST_BASE_PORT` band (or inline `AC_TEST_PORT*`), binds it, and verifies it above the FIRST binding step |
 | `lint-ci-cadence.sh` | `.github/workflows/` | a `workflow_call` member carries no `push:`/`pull_request:` of its own, so it runs once per change rather than twice on two uncancellable concurrency keys (`schedule:` allowed) |
 | `lint-ci-secrets.sh` | `.github/workflows/` | a `workflow_call` member declares the secrets it needs with `required: true`; callers wire them by name and never use `secrets: inherit` |
 | `lint-sync-stamp.sh` | `.github/workflows/`, `.github/scripts/`, `.github/actions/` | every skeleton-shared file carries a current `# sync-sha:` stamp, so an adopter can diff two repos' `--list` output and see exactly what drifted |
-| `lint-docs-drift.sh` | `.github/workflows/`, `README.md` | every workflow documented, every documented workflow exists |
-| `lint-python.sh` | `*.py` | ruff `check --select E,W,F,B,SIM,I,UP` plus `format --check`; rules are selected EXPLICITLY because ruff's default set omits F401/E402 |
+| `lint-docs-drift.sh` | `.github/workflows/`, `.github/CI.md`, `README.md`, `docs/`, `src/` | every workflow documented in `.github/CI.md`, every documented workflow exists; README dead workflow links; `docs/README.md` names every file in `src/`, `docs/ci.md` names every workflow, and the relative links of every `docs/*.md` resolve |
+| `lint-python.sh` | `*.py` | ruff `check --select E,W,F,B,SIM,I,UP,PLE,RET,RUF059` plus `format --check`; rules are selected EXPLICITLY because ruff's default set is only E4, E7, E9 and F. The ruff on `PATH` must be the version `install-linters.sh` pins. `dup_module_names.py` also rejects a module-level name assigned twice by direct statements with no mention in between |
 | `lint-spelling.sh` | all tracked files | codespell over prose, comments and log strings; vendored trees excluded via `lib.sh` |
 | `run-all.sh` | all of the above | runs every check, reports once |
 | `install-linters.sh` | — | apt-get → pipx → cpan → upstream binary |
@@ -77,7 +78,7 @@ externally-managed, so a bare `pip3 install` fails and
 `--break-system-packages` is a worse answer than a venv per tool.
 
 ```sh
-pipx install 'ruff==0.16.1'         # pinned to the CI version on purpose
+ci/linter/install-linters.sh        # installs ruff at the version it pins
 pipx install 'semgrep==1.169.0'     # pinned to the CI version on purpose
 ```
 
@@ -125,6 +126,8 @@ tar -xzf actionlint.tgz actionlint && sudo install -m0755 actionlint /usr/local/
 Do not pipe the tarball straight into `tar`: that installs whatever the network
 returned. The digest is from the release's `actionlint_${ver}_checksums.txt` and
 is pinned beside the version in `install-linters.sh` too — bump both together.
+The `Lint workflows` step of `.github/workflows/build-test.yml` pins the same
+actionlint version; bump it there as well.
 
 Make sure `~/.local/bin` is on `PATH` for the pipx-installed tools.
 
@@ -268,7 +271,7 @@ jobs:
 EOF
 LINT_ONLY=ci-runners  ci/linter/run-all.sh    # -> runs-on is not a trust split
 LINT_ONLY=ci-ports    ci/linter/run-all.sh    # -> starts the driver, no band
-LINT_ONLY=docs-drift  ci/linter/run-all.sh    # -> workflow not in README.md
+LINT_ONLY=docs-drift  ci/linter/run-all.sh    # -> workflow not in .github/CI.md
 rm .github/workflows/_probe.yml
 
 # Runner LABELS, on a workflow no pull request can reach. Nothing else reads
@@ -336,8 +339,9 @@ git commit -m probe        # -> blocked
 git reset -q HEAD _bad.sh && rm _bad.sh
 ```
 
-Note SC2086 is INFO and correctly does **not** trip `lint-sh.sh`; probe with a
-warning-severity finding or you will misread the gate.
+Note SC2086 is INFO and **does** trip `lint-sh.sh`, as it does in CI; the gate
+has no severity floor. A probe for a dirty file can use any finding, but a
+style-only file (SC2006 backticks) is the case to check for a floor regression.
 
 ### Workflow security (zizmor)
 
@@ -362,8 +366,8 @@ Never a blanket disable in a `zizmor.yml`.
 ## In CI
 
 `.github/workflows/lint.yml` runs `install-linters.sh` then
-`LINT_ONLY="ci-cadence ci-ports ci-runners ci-secrets docs-drift nginx sh
-spelling sync-stamp yaml" run-all.sh` — the same entry point as the hook, so a
+`LINT_ONLY="ca-log-safety ci-cadence ci-ports ci-runners ci-secrets docs-drift
+nginx python sh spelling sync-stamp yaml" run-all.sh` — the same entry point as the hook, so a
 clone that never enabled `core.hooksPath` still cannot land a regression.
 `c` is left out of that list: `security-scanners.yml` already runs the same
 flawfinder / clang-tidy / semgrep passes over `src/` on every PR and push, so

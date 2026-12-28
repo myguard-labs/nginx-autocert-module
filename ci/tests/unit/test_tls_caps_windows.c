@@ -48,6 +48,37 @@ EVP_SIGNATURE_fetch(OSSL_LIB_CTX *ctx, const char *name, const char *propq)
 void EVP_KEM_free(EVP_KEM *kem) { (void) kem; }
 void EVP_SIGNATURE_free(EVP_SIGNATURE *sig) { (void) sig; }
 
+EVP_PKEY_CTX *
+EVP_PKEY_CTX_new_from_name(OSSL_LIB_CTX *ctx, const char *name,
+    const char *propq)
+{
+    (void) ctx;
+    (void) name;
+    (void) propq;
+    return NULL;
+}
+
+int EVP_PKEY_paramgen_init(EVP_PKEY_CTX *ctx) { (void) ctx; return 0; }
+
+int
+EVP_PKEY_CTX_set_group_name(EVP_PKEY_CTX *ctx, const char *name)
+{
+    (void) ctx;
+    (void) name;
+    return 0;
+}
+
+int
+EVP_PKEY_paramgen(EVP_PKEY_CTX *ctx, EVP_PKEY **pkey)
+{
+    (void) ctx;
+    (void) pkey;
+    return 0;
+}
+
+void EVP_PKEY_free(EVP_PKEY *pkey) { (void) pkey; }
+void EVP_PKEY_CTX_free(EVP_PKEY_CTX *ctx) { (void) ctx; }
+
 #elif !defined(FIXTURE_OTHER)
 
 #include <stdio.h>

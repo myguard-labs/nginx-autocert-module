@@ -1,0 +1,13 @@
+name: ci
+on:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: '19890'
+    steps:
+      - run: bash ci/tools/max-port.sh "$TEST_BASE_PORT"
+      - run: |
+          echo "the driver takes --port $TEST_BASE_PORT"
+          python3 ci/tools/test_runtime.py

@@ -148,6 +148,36 @@ typedef struct stat  ngx_autocert_stat_t;
 #endif
 
 
+/*
+ * Whether an order may answer http-01 when the CA offers no tls-alpn-01: only
+ * when the default picked tls-alpn-01. A value other than 0 also tells which
+ * servers have a plain listener on port 80.
+ */
+#define NGX_AUTOCERT_HTTP01_FALLBACK_OFF  0
+#define NGX_AUTOCERT_HTTP01_PORT80        1    /* a server with autocert on */
+#define NGX_AUTOCERT_HTTP01_PORT80_OTHER  2    /* only servers without it */
+#define NGX_AUTOCERT_HTTP01_PORT80_NONE   3
+
+
+/* Report http-01 being in use without a port-80 listener that answers it. */
+static ngx_inline void
+ngx_autocert_http01_port80_log(ngx_log_t *log, ngx_uint_t port80)
+{
+    if (port80 == NGX_AUTOCERT_HTTP01_PORT80_OTHER) {
+        ngx_log_error(NGX_LOG_NOTICE, log, 0,
+            "autocert: http-01 is in use but only servers without autocert "
+            "listen on port 80; they must redirect or proxy "
+            "/.well-known/acme-challenge/ to a server with autocert on");
+
+    } else if (port80 == NGX_AUTOCERT_HTTP01_PORT80_NONE) {
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+            "autocert: http-01 is in use but no server listens on port 80; "
+            "validation fails unless port 80 is forwarded to a server with "
+            "autocert on");
+    }
+}
+
+
 typedef struct {
     ngx_uint_t       configured;     /* 0 => autocert not present in http{} */
     ngx_str_t        email;          /* account contact email, "" if none */
@@ -160,8 +190,8 @@ typedef struct {
      * The flat `ca`/`ca_certificate`/`eab_*` fields the M4 bridge populated
      * from ca_list[0] are gone.
      */
-    ngx_str_t        dns_hook_add;     /* M16 dns-01 publish-TXT exec, "" */
-    ngx_str_t        dns_hook_remove;  /* M16 dns-01 remove-TXT exec, "" */
+    ngx_keyval_t     dns_hook_add;     /* M16 dns-01 publish-TXT exec, "" */
+    ngx_keyval_t     dns_hook_remove;  /* M16 dns-01 remove-TXT exec, "" */
     time_t           dns_propagation_delay;  /* M16 seconds after publish */
     time_t           dns_hook_timeout; /* M16 seconds to wait for a hook exec */
     ngx_uint_t key_type; /* ngx_http_autocert_key_type_e; == cert_key_types[0],
@@ -172,10 +202,12 @@ typedef struct {
                                at most one EC and at most one RSA (the parser
                                rejects a duplicate family). The ACME
                                account/challenge keys stay EC regardless. */
+    ngx_uint_t       key_type_default; /* autocert_key_type is not set */
     ngx_uint_t       store; /* ngx_http_autocert_store_e (disk layout) */
     ngx_str_t        path;  /* cert store dir (holds the account key) */
     time_t           renew_before;   /* M8: seconds before notAfter to renew */
     ngx_uint_t       challenge;      /* M10c: ngx_http_autocert_challenge_e */
+    ngx_uint_t       http01_fallback; /* NGX_AUTOCERT_HTTP01_* */
     ngx_str_t        profile; /* ACME Profiles: newOrder profile, "" = omit
                                  ("shortlived" for LE IP certs) */
 
@@ -322,6 +354,29 @@ ngx_int_t ngx_autocert_get_conf(ngx_cycle_t *cycle, ngx_autocert_conf_t *out);
 #ifndef RENAME_EXCHANGE
 #define RENAME_EXCHANGE (1 << 1)
 #endif
+#elif !(NGX_WIN32)
+/* No renameat2() here: these only let the callers compile. The wrapper below
+ * returns NGX_DECLINED without looking at them. */
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1 << 1)
+#endif
+#endif
+
+/*
+ * 1 on a POSIX system without renameat2(): the store then renames directories
+ * one at a time and repairs an interrupted update, see
+ * ngx_autocert_order_swap_by_rename(). Decided when compiling: Linux on a
+ * filesystem without RENAME_EXCHANGE still defers. The test macro selects it
+ * on Linux.
+ */
+#if !(NGX_WIN32)                                                              \
+    && (!defined(__linux__) || (NGX_AUTOCERT_TEST_NO_RENAMEAT2))
+#define NGX_AUTOCERT_NO_RENAMEAT2  1
+#else
+#define NGX_AUTOCERT_NO_RENAMEAT2  0
 #endif
 
 
@@ -343,10 +398,26 @@ ngx_int_t ngx_autocert_get_conf(ngx_cycle_t *cycle, ngx_autocert_conf_t *out);
 
 #if !(NGX_WIN32)
 
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+/* FreeBSD reports a symlink refused by O_NOFOLLOW as EMLINK. The callers test
+ * for what Linux reports. */
+static ngx_inline int
+ngx_autocert_open_result(int fd, int flags)
+{
+    if (fd == -1 && errno == EMLINK && (flags & O_NOFOLLOW)) {
+        errno = (flags & O_DIRECTORY) ? ENOTDIR : ELOOP;
+    }
+    return fd;
+}
+#else
+#define ngx_autocert_open_result(fd, flags)  fd
+#endif
+
+
 static ngx_inline int
 ngx_autocert_openat(int dfd, const char *name, int flags)
 {
-    return openat(dfd, name, flags);
+    return ngx_autocert_open_result(openat(dfd, name, flags), flags);
 }
 
 
@@ -360,7 +431,7 @@ static ngx_inline int
 ngx_autocert_openat_mode(int dfd, const char *name, int flags,
     ngx_autocert_mode_t mode)
 {
-    return openat(dfd, name, flags, mode);
+    return ngx_autocert_open_result(openat(dfd, name, flags, mode), flags);
 }
 
 
@@ -416,7 +487,8 @@ static ngx_inline ngx_int_t
 ngx_autocert_renameat2(int oldfd, const char *oldp, int newfd,
     const char *newp, unsigned int flags)
 {
-#if defined(__linux__) && defined(SYS_renameat2)
+#if defined(__linux__) && defined(SYS_renameat2)                              \
+    && !(NGX_AUTOCERT_NO_RENAMEAT2)
     if (syscall(SYS_renameat2, oldfd, oldp, newfd, newp, flags) == 0) {
         return NGX_OK;
     }
@@ -431,6 +503,33 @@ ngx_autocert_renameat2(int oldfd, const char *oldp, int newfd,
     return NGX_DECLINED;
 #endif
 }
+
+
+/*
+ * Rename without replacing an existing entry. NGX_ERROR with NGX_EEXIST when
+ * the new name is taken.
+ *
+ * Without renameat2() the check and the rename are two steps. The store lock
+ * keeps other drivers out between them. For a directory not even an outsider
+ * can lose data: rename(2) replaces at most an empty directory.
+ */
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+static ngx_inline ngx_int_t
+ngx_autocert_rename_noreplace(int oldfd, const char *oldp, int newfd,
+    const char *newp)
+{
+    ngx_autocert_stat_t  st;
+
+    if (ngx_autocert_fstatat(newfd, newp, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        ngx_set_errno(NGX_EEXIST);
+        return NGX_ERROR;
+    }
+    if (ngx_errno != NGX_ENOENT) {
+        return NGX_ERROR;
+    }
+    return renameat(oldfd, oldp, newfd, newp) == 0 ? NGX_OK : NGX_ERROR;
+}
+#endif
 
 /*
  * Store-scan directory enumeration (W12). Every call site takes the fd from
@@ -510,6 +609,12 @@ ngx_autocert_closedir(ngx_autocert_dir_t *dh)
 }
 
 #endif /* !(NGX_WIN32) */
+
+#if !(NGX_AUTOCERT_NO_RENAMEAT2)
+/* Linux and Windows; the other form is above. */
+#define ngx_autocert_rename_noreplace(oldfd, oldp, newfd, newp)              \
+    ngx_autocert_renameat2(oldfd, oldp, newfd, newp, RENAME_NOREPLACE)
+#endif
 
 
 /*
@@ -747,10 +852,11 @@ ngx_autocert_win32_classify_root(const char *path, char *norm,
  * quotes; a run of backslashes only needs doubling when it is immediately
  * followed by a quote (either an embedded `"` or the closing quote this
  * function appends), otherwise backslashes pass through literally; an
- * embedded `"` becomes `\"`. Appends a single leading space before the
- * quoted argument so callers can concatenate several results directly into
- * one lpCommandLine (the first argument's leading space is harmless —
- * CreateProcessW/the CRT parser skip leading whitespace).
+ * embedded `"` becomes `\"`. Puts one space before the quoted argument, except
+ * at offset 0, so callers can concatenate several results directly into one
+ * lpCommandLine. No space may come first: the parser takes a command line with
+ * leading whitespace as one with an empty program name, which would make the
+ * hook path argv[1] and shift every argument.
  *
  * Writes into `out` (size `out_cap`) starting at offset `off`, returns the
  * new offset (== the string length so far) on success, or -1 with errno set
@@ -784,7 +890,7 @@ ngx_autocert_win32_quote_arg(const char *arg, char *out, size_t out_cap,
     len = ngx_strlen(arg);
 
     /* Worst case: every input byte becomes two ('\' doubling or '"' -> '\"')
-     * plus a leading space, two wrapping quotes and the NUL. Cheap upper
+     * plus a separating space, two wrapping quotes and the NUL. Cheap upper
      * bound checked once so the per-byte loop below never re-checks. */
     need = off + 1 /* space */ + 1 /* opening quote */
            + (len * 2) + 1 /* closing quote */ + 1 /* NUL */;
@@ -793,7 +899,9 @@ ngx_autocert_win32_quote_arg(const char *arg, char *out, size_t out_cap,
         return -1;
     }
 
-    NGX_AUTOCERT_QA_PUT(' ');
+    if (off != 0) {
+        NGX_AUTOCERT_QA_PUT(' ');
+    }
     NGX_AUTOCERT_QA_PUT('"');
 
     backslashes = 0;
@@ -1330,11 +1438,244 @@ ngx_autocert_win32_dacl_mode(const ngx_int_t *is_owner,
 
 
 /*
+ * Whether a win32 owner SID may own the store, a key or a snapshot. SIDs are
+ * passed as their binary form; an empty one means "could not be read" and is
+ * always refused. Accepted:
+ *
+ *   - the token user and the token's default owner: what we create ourselves
+ *     gets one of the two;
+ *   - BUILTIN\Administrators and LocalSystem: a store prepared from an
+ *     elevated shell or by a deployment tool. Neither can be set as owner
+ *     without already having those rights, and the DACL walk tolerates both.
+ *
+ * Any other account is refused, other service accounts included.
+ *
+ * Compiled on every platform so the Linux unit tests run it.
+ */
+static ngx_inline ngx_uint_t
+ngx_autocert_win32_owner_trusted(const ngx_str_t *owner,
+    const ngx_str_t *user, const ngx_str_t *default_owner)
+{
+    /* S-1-5-32-544 and S-1-5-18 */
+    static const u_char  admins[] = { 1, 2, 0, 0, 0, 0, 0, 5,
+                                      32, 0, 0, 0, 32, 2, 0, 0 };
+    static const u_char  local_system[] = { 1, 1, 0, 0, 0, 0, 0, 5,
+                                            18, 0, 0, 0 };
+
+    if (owner->len == 0 || user->len == 0 || default_owner->len == 0) {
+        return 0;
+    }
+
+    return (owner->len == user->len
+            && memcmp(owner->data, user->data, user->len) == 0)
+           || (owner->len == default_owner->len
+               && memcmp(owner->data, default_owner->data,
+                         default_owner->len) == 0)
+           || (owner->len == sizeof(admins)
+               && memcmp(owner->data, admins, sizeof(admins)) == 0)
+           || (owner->len == sizeof(local_system)
+               && memcmp(owner->data, local_system, sizeof(local_system))
+                  == 0);
+}
+
+
+/* The level of the win32 "cannot read" lines of the next owner check: the
+ * serving path lowers it for a repeat and puts NGX_LOG_ERR back. */
+static ngx_inline ngx_uint_t *
+ngx_autocert_owner_log_level(void)
+{
+    static ngx_uint_t  level = NGX_LOG_ERR;
+
+    return &level;
+}
+
+
+/*
+ * ngx_autocert_owner_check(fd, st, log): is the open object ours? `st` is its
+ * fstat. NGX_OK: yes. NGX_DECLINED: a foreign owner. NGX_ERROR: unknown, as
+ * the owner or our token could not be read (win32 only); refuse, but do not
+ * replace anything because of it. ngx_autocert_owner_check_at(dfd, name, st,
+ * log): the same for a name whose no-follow fstatat gave `st`; a name that no
+ * longer opens as that file is NGX_ERROR.
+ *
+ * On win32 st_uid is a constant, so the owner SID is read from the handle.
+ * Use these, never st_uid itself, in code that is built there.
+ */
+#if (NGX_WIN32)
+
+/* The token that new objects are created with: the thread's when it
+ * impersonates, else the process's. Returns ERROR_SUCCESS or the error. */
+static ngx_inline DWORD
+ngx_autocert_win32_effective_token(HANDLE *token)
+{
+    DWORD  err;
+
+    *token = NULL;
+
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, token)) {
+        err = GetLastError();
+        if (err != ERROR_NO_TOKEN) {
+            return err != ERROR_SUCCESS ? err : ERROR_INVALID_HANDLE;
+        }
+
+        *token = NULL;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) {
+            err = GetLastError();
+            return err != ERROR_SUCCESS ? err : ERROR_INVALID_HANDLE;
+        }
+    }
+
+    return *token != NULL ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
+
+
+/* NGX_OK: trusted owner. NGX_DECLINED: foreign owner, not logged here.
+ * NGX_ERROR: the owner or our token could not be read (logged). */
+static ngx_inline ngx_int_t
+ngx_autocert_win32_check_owner(HANDLE h, ngx_log_t *log)
+{
+    PSID                  sid, user_sid, default_sid;
+    DWORD                 err, len;
+    HANDLE                token;
+    ngx_int_t             rc;
+    ngx_str_t             owner, user, default_owner;
+    PSECURITY_DESCRIPTOR  sd;
+    /* The struct is followed by the SID it points to. */
+    union {
+        TOKEN_USER   info;
+        BYTE         bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } ubuf;
+    union {
+        TOKEN_OWNER  info;
+        BYTE         bytes[sizeof(TOKEN_OWNER) + SECURITY_MAX_SID_SIZE];
+    } obuf;
+
+    /* INVALID_HANDLE_VALUE is also the pseudo handle of this process, whose
+     * owner is us. */
+    if (h == NULL || h == INVALID_HANDLE_VALUE) {
+        ngx_log_error(*ngx_autocert_owner_log_level(), log,
+                      ERROR_INVALID_HANDLE,
+                      "autocert: cannot read the owner of a store object");
+        return NGX_ERROR;
+    }
+
+    sid = NULL;
+    sd = NULL;
+    err = GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                          &sid, NULL, NULL, NULL, &sd);
+    if (err == ERROR_SUCCESS && (sid == NULL || !IsValidSid(sid))) {
+        err = ERROR_INVALID_OWNER;
+    }
+    if (err != ERROR_SUCCESS) {
+        ngx_log_error(*ngx_autocert_owner_log_level(), log, err,
+                      "autocert: cannot read the owner of a store object");
+        if (sd != NULL) {
+            LocalFree(sd);
+        }
+        return NGX_ERROR;
+    }
+
+    ngx_memzero(&ubuf, sizeof(ubuf));
+    ngx_memzero(&obuf, sizeof(obuf));
+    user_sid = NULL;
+    default_sid = NULL;
+
+    err = ngx_autocert_win32_effective_token(&token);
+    if (err == ERROR_SUCCESS) {
+        if (GetTokenInformation(token, TokenUser, &ubuf, sizeof(ubuf), &len)
+            && GetTokenInformation(token, TokenOwner, &obuf, sizeof(obuf),
+                                   &len))
+        {
+            user_sid = ubuf.info.User.Sid;
+            default_sid = obuf.info.Owner;
+        } else {
+            err = GetLastError();
+        }
+        CloseHandle(token);
+    }
+
+    if (user_sid == NULL || !IsValidSid(user_sid)
+        || default_sid == NULL || !IsValidSid(default_sid))
+    {
+        ngx_log_error(*ngx_autocert_owner_log_level(), log,
+                      err != ERROR_SUCCESS ? err : ERROR_INVALID_SID,
+                      "autocert: cannot read our own account to check the "
+                      "owner of a store object");
+        rc = NGX_ERROR;
+
+    } else {
+        owner.len = GetLengthSid(sid);
+        owner.data = (u_char *) sid;
+        user.len = GetLengthSid(user_sid);
+        user.data = (u_char *) user_sid;
+        default_owner.len = GetLengthSid(default_sid);
+        default_owner.data = (u_char *) default_sid;
+
+        rc = ngx_autocert_win32_owner_trusted(&owner, &user, &default_owner)
+             ? NGX_OK : NGX_DECLINED;
+    }
+
+    if (sd != NULL) {
+        LocalFree(sd);
+    }
+
+    return rc;
+}
+
+
+static ngx_inline ngx_int_t
+ngx_autocert_owner_check(int fd, const ngx_autocert_stat_t *st, ngx_log_t *log)
+{
+    (void) st;
+
+    return ngx_autocert_win32_check_owner(ngx_autocert_fd_handle(fd), log);
+}
+
+
+static ngx_inline ngx_int_t
+ngx_autocert_owner_check_at(int dfd, const char *name,
+    const ngx_autocert_stat_t *st, ngx_log_t *log)
+{
+    int                  fd;
+    ngx_int_t            rc;
+    ngx_autocert_stat_t  now;
+
+    fd = ngx_autocert_openat(dfd, name,
+                             O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd == -1) {
+        return NGX_ERROR;
+    }
+
+    /* The name may have moved on since the caller's fstatat. */
+    rc = NGX_ERROR;
+    if (ngx_autocert_fstat(fd, &now) == 0 && now.st_ino == st->st_ino) {
+        rc = ngx_autocert_owner_check(fd, &now, log);
+    }
+
+    (void) ngx_autocert_close(fd);
+
+    return rc;
+}
+
+#else
+
+/* Macros, like ngx_autocert_geteuid(): a test can redefine the euid. */
+#define ngx_autocert_owner_check(fd, st, log)                                 \
+    ((void) (fd), (void) (log),                                               \
+     (st)->st_uid == ngx_autocert_geteuid() ? NGX_OK : NGX_DECLINED)
+
+#define ngx_autocert_owner_check_at(dfd, name, st, log)                       \
+    ((void) (name), ngx_autocert_owner_check(dfd, st, log))
+
+#endif
+
+
+/*
  * Refuse an already-open directory or file fd unless it is owned by our own
  * euid and cannot be modified by anyone else. ngx_autocert_fstat()
- * fabricates a POSIX-shaped st_mode/st_uid on both platforms (win32's side
- * walks the real DACL via ngx_autocert_win32_dacl_mode() above), so this one
- * check is portable without an #ifdef.
+ * gives a POSIX-shaped st_mode on both platforms (win32's side walks the real
+ * DACL via ngx_autocert_win32_dacl_mode() above) and ngx_autocert_owner_check()
+ * reads the owner, so this one check is portable without an #ifdef.
  *
  * Both the store directory (adopted, not created, whenever it already
  * exists — driver.c's trylock) and the stored serving key (serve.c's cache
@@ -1371,6 +1712,7 @@ static ngx_inline ngx_int_t
 ngx_autocert_check_owner_mode(int fd, ngx_log_t *log, const char *what,
     ngx_uint_t secret)
 {
+    ngx_int_t            rc;
     ngx_autocert_stat_t  st;
     ngx_autocert_mode_t  bad;
 
@@ -1390,14 +1732,15 @@ ngx_autocert_check_owner_mode(int fd, ngx_log_t *log, const char *what,
         return NGX_ERROR;
     }
 
-    if (st.st_uid != ngx_autocert_geteuid()) {
+    rc = ngx_autocert_owner_check(fd, &st, log);
+    if (rc == NGX_DECLINED) {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "autocert: %s is not owned by the worker euid "
                       "(refusing to adopt it)", what);
-        return NGX_ERROR;
     }
 
-    return NGX_OK;
+    /* NGX_ERROR: the owner could not be read, logged by the check. */
+    return rc == NGX_OK ? NGX_OK : NGX_ERROR;
 }
 
 

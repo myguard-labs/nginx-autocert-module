@@ -20,6 +20,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 
@@ -27,6 +30,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 if [ -n "${PREFIX:-}" ]; then
+    ac_prefix_require "$PREFIX"
     mkdir -m 700 "$PREFIX"
 else
     PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/ac-tls-alpn.XXXXXX")
@@ -52,7 +56,7 @@ stop_server() {
 
 cleanup() {
     if stop_server; then
-        rm -rf -- "$PREFIX"
+        ac_rm_rf "$PREFIX"
     fi
 }
 trap cleanup EXIT
@@ -80,8 +84,9 @@ events {}
 http {
     ssl_protocols TLSv1.2 TLSv1.3;
     autocert_store_path $PREFIX/store;
-    # Stop ACME client setup before any provider connection from this fixture.
-    autocert_ca_trusted_certificate $PREFIX/absent-ca.pem;
+    autocert_ca https://127.0.0.1:1/directory;
+    # Nothing listens on the CA port, and the trust file is unrelated to any CA.
+    autocert_ca_trusted_certificate $PREFIX/$DEFAULT_DOMAIN.pem;
     $challenge_config
     server {
         listen 127.0.0.1:$PORT ssl default_server;

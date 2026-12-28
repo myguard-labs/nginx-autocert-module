@@ -25,11 +25,15 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 A_BIN="${A_BIN:?set A_BIN}"; B_BIN="${B_BIN:?set B_BIN}"
 A_BUILD="${A_BUILD:-$(cd "$(dirname "$A_BIN")/.." && pwd)}"
 B_BUILD="${B_BUILD:-$(cd "$(dirname "$B_BIN")/.." && pwd)}"
 
 PREFIX="${PREFIX:-/tmp/ac-abimatrix}"
+ac_prefix_require "$PREFIX"
 LDPATH="${LDPATH:-}"     # optional LD_LIBRARY_PATH for a relocated binary
 
 fails=0
@@ -57,6 +61,7 @@ http {
     uwsgi_temp_path $dir/uwsgi;
     scgi_temp_path $dir/scgi;
     autocert_store_path $dir/store;
+    autocert_ca https://127.0.0.1:1/directory;
     autocert_contact a@b.com;
     server {
         listen 127.0.0.1:${AC_PORT_8444:-8444} ssl;
@@ -72,7 +77,7 @@ EOF
 # run <label> <bin> <so> <expect: ok|guard>
 run_case() {
     local label="$1" bin="$2" so="$3" expect="$4"
-    local dir="$PREFIX/$label"; rm -rf "$dir"; make_conf "$so" "$dir"
+    local dir="$PREFIX/$label"; ac_rm_rf "$dir"; make_conf "$so" "$dir"
     local out rc=0
     if [ -n "$LDPATH" ]; then
         out=$(LD_LIBRARY_PATH="$LDPATH" "$bin" -t -p "$dir" -c "$dir/nginx.conf" 2>&1) || rc=$?
@@ -91,7 +96,7 @@ run_case() {
                 printf '%s\n' "$out" | sed 's/^/    /'; fails=$((fails+1))
             else echo "✓ [$label] matched -t OK"; fi ;;
         guard)
-            if printf '%s' "$out" | grep -q 'autocert: ngx_http_ssl_srv_conf_t ABI mismatch'; then
+            if grep -q 'autocert: ngx_http_ssl_srv_conf_t ABI mismatch' <<< "$out"; then
                 echo "✓ [$label] mismatch refused by ABI guard (exit $rc, no crash)"
             else
                 echo "::error::[$label] mismatch NOT caught by guard (exit $rc)"

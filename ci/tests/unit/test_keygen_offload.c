@@ -84,6 +84,7 @@
 /* The slice needs the order type for its `order` back-pointer and for the two
  * state-machine calls the completion handler makes. */
 #include "src/ngx_autocert_order.h"
+#include "src/ngx_autocert_account.h"
 
 
 static int failures;
@@ -237,6 +238,8 @@ static ngx_thread_pool_t  *pool_get_result;      /* NULL models "no pool" */
 static ngx_int_t           task_post_result = NGX_OK;
 static int                 task_post_calls;
 static ngx_thread_task_t  *task_posted;
+/* 0 models a cycle whose pools nginx never started. */
+static ngx_uint_t          pool_started = 1;
 /* When post fails, set event.active? (models cond_signal vs overflow) */
 static int                 task_post_fail_sets_active = 1;
 
@@ -245,6 +248,12 @@ ngx_thread_pool_get(ngx_cycle_t *cycle, ngx_str_t *name)
 {
     (void) cycle; (void) name;
     return pool_get_result;
+}
+
+ngx_uint_t
+ngx_autocert_account_pool_started(ngx_cycle_t *cycle)
+{
+    return cycle == &test_cycle && pool_started;
 }
 
 ngx_int_t
@@ -578,6 +587,24 @@ main(void)
     ngx_http_autocert_key_free(order.cert_key);
     order.cert_key = NULL;
 
+    /* (a2) a declared pool that nginx never started -> inline, no post */
+    reset_state();
+    ngx_memzero(&order, sizeof(order));
+    order.log = &test_log;
+    pool_get_result = &fake_pool;
+    pool_started = 0;
+
+    OK(ngx_autocert_keygen_post(&order, NGX_HTTP_AUTOCERT_CRYPTO_RSA2048)
+       == NGX_OK,
+       "unstarted pool: _post() reports the key was made inline");
+    OK(task_post_calls == 0, "unstarted pool: nothing was posted");
+    OK(csr_calls == 1 && order.cert_key != NULL
+       && ngx_autocert_keygen.busy == 0,
+       "unstarted pool: the order reached the CSR and the slot is free");
+    ngx_http_autocert_key_free(order.cert_key);
+    order.cert_key = NULL;
+    pool_started = 1;
+
     /* (b) the post fails -> inline, AND the poisoned task must be discarded.
      * This is the wedge: nginx leaves event.active = 1 on the cond_signal
      * failure path, and this slot reuses ONE task forever, so keeping it would
@@ -821,6 +848,12 @@ main(void)
        "PQ crypto never falls back to the event loop");
 
     pool_get_result = &fake_pool;
+    pool_started = 0;
+    task_post_calls = 0;
+    OK(ngx_autocert_keygen_post(&order, 0) == NGX_ERROR && csr_calls == 0
+       && task_post_calls == 0,
+       "PQ crypto is refused when the pool was never started");
+    pool_started = 1;
     OK(ngx_autocert_keygen_post(&order, 0) == NGX_AGAIN,
        "PQ crypto posts to the thread pool");
     ngx_memset(identifier, 'x', sizeof(identifier) - 1);

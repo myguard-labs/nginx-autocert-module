@@ -10,6 +10,11 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 
+/* Test the range edges of a 32-bit time_t: a 64-bit one is out of reach of
+ * a four-digit year. */
+#undef NGX_MAX_TIME_T_VALUE
+#define NGX_MAX_TIME_T_VALUE  2147483647
+
 #include "../../../src/ngx_autocert_ari.h"
 
 #include <stdio.h>
@@ -163,18 +168,20 @@ test_same_certid(void)
 static int
 time_is(const char *s, time_t want)
 {
-    time_t  t = -1;
+    time_t    t = -1;
+    uint64_t  f;
 
-    return ngx_autocert_ari_time_parse((const u_char *) s, strlen(s), &t)
+    return ngx_autocert_ari_time_parse((const u_char *) s, strlen(s), &t, &f)
                == NGX_OK && t == want;
 }
 
 static int
 time_bad(const char *s)
 {
-    time_t  t = 12345;
+    time_t    t = 12345;
+    uint64_t  f;
 
-    return ngx_autocert_ari_time_parse((const u_char *) s, strlen(s), &t)
+    return ngx_autocert_ari_time_parse((const u_char *) s, strlen(s), &t, &f)
                == NGX_ERROR && t == 12345;
 }
 
@@ -222,6 +229,21 @@ test_time(void)
     CHECK(time_bad("1970-01-01T00:30:00+01:00"),
           "time: before 1970 after offset refused");
     CHECK(time_bad("1969-12-31T23:59:59Z"), "time: 1969 refused");
+
+    /* The range applies to the UTC result, not to the wall clock. */
+    CHECK(time_is("1969-12-31T23:00:00-01:00", 0),
+          "time: 1969 wall clock that is the epoch in UTC");
+    CHECK(time_is("1969-12-31T00:01:00-23:59", 0),
+          "time: largest offset back to the epoch");
+    CHECK(time_bad("1969-12-31T22:59:59-01:00"),
+          "time: one second before the epoch in UTC refused");
+    CHECK(time_bad("1968-12-31T23:59:59-23:59"), "time: 1968 refused");
+    CHECK(time_is("2038-01-19T03:14:07Z", 2147483647), "time: time_t max");
+    CHECK(time_is("2038-01-19T04:14:07+01:00", 2147483647),
+          "time: wall clock past time_t max, UTC at it");
+    CHECK(time_bad("2038-01-19T03:14:08Z"), "time: past time_t max refused");
+    CHECK(time_bad("2038-01-19T02:14:08-01:00"),
+          "time: offset takes UTC past time_t max, refused");
 }
 
 
@@ -281,6 +303,33 @@ test_window(void)
                   "empty or inverted window"), "window: start == end");
     CHECK(win_err(W("2027-01-01T02:00:00Z", "2027-01-01T01:00:00Z"), nb, na,
                   "empty or inverted window"), "window: inverted");
+    /* Fractions order the two ends; the stored seconds are truncated. */
+    CHECK(win_ok(W("2027-01-01T01:00:00.1Z", "2027-01-01T01:00:00.9Z"), nb, na,
+                 T0 + 3600, T0 + 3600), "window: inside one second");
+    CHECK(win_ok(W("2027-01-01T01:00:00Z",
+                   "2027-01-01T01:00:00.00000000000001Z"), nb, na, T0 + 3600, T0 + 3600),
+          "window: no fraction before a 14-digit fraction");
+    CHECK(win_ok(W("2027-01-01T01:00:00.09Z", "2027-01-01T02:00:00.1+01:00"),
+                 nb, na, T0 + 3600, T0 + 3600),
+          "window: inside one second across offsets");
+    CHECK(win_err(W("2027-01-01T01:00:00.9Z", "2027-01-01T01:00:00.1Z"), nb, na,
+                  "empty or inverted window"),
+          "window: inverted inside one second");
+    CHECK(win_err(W("2027-01-01T01:00:00.1Z", "2027-01-01T01:00:00Z"), nb, na,
+                  "empty or inverted window"),
+          "window: fraction on start only, same second");
+    CHECK(win_err(W("2027-01-01T01:00:00.5Z", "2027-01-01T01:00:00.50Z"),
+                  nb, na, "empty or inverted window"),
+          "window: equal fractions of different width");
+    CHECK(win_ok(W("2027-01-01T00:00:00.5Z", "2027-01-03T00:00:00.000Z"),
+                 nb, na, T0, T0 + 2 * DAY),
+          "window: fraction past not_before, zero fraction at not_after");
+    CHECK(win_err(W("2027-01-01T01:00:00Z", "2027-01-03T00:00:00.001Z"),
+                  nb, na, "window outside the certificate lifetime"),
+          "window: end a fraction after not_after");
+    CHECK(win_err(W("2026-12-31T23:59:59.999Z", "2027-01-01T02:00:00Z"),
+                  nb, na, "window outside the certificate lifetime"),
+          "window: start a fraction before not_before");
     CHECK(win_err(W("2027-01-01T01:00:00Z", "2027-01-03T00:00:01Z"), nb, na,
                   "window outside the certificate lifetime"),
           "window: end after not_after");

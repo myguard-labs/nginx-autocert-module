@@ -1,4 +1,4 @@
-# sync-sha: 4d7579313625e10d4d4654844a74ae3556611803df892cb8c8a4a0cb247e3cb7
+# sync-sha: 50431f0adb0a2777c02ca6d8e36af582be334abf20d139570eb759e7914e30c5
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
@@ -40,8 +40,11 @@ name: CI
 #   gh run view 31325771926 -R myguard-labs/nginx-autocert-module --json jobs \
 #     -q '.jobs[] | [.name, .conclusion, (((.completedAt|fromdate)-(.startedAt|fromdate))|tostring)+"s", .startedAt, .completedAt] | @tsv'
 #
-# The experimental fixture adds a separate hosted job without changing the
-# dependencies or runner allocation of those members.
+# The FreeBSD job is hosted too and needs no other job.
+#
+# The experimental fixture adds separate hosted jobs (matrix shards and one job
+# that gates on them) without changing the dependencies or runner allocation of
+# those members.
 #
 # ci.yml itself takes no `push:` trigger: the merge commit is identical to the
 # tested PR head, so a second run would prove nothing.
@@ -96,10 +99,14 @@ jobs:
       actions: read  # the CodeQL action reads run metadata to attribute results
     uses: ./.github/workflows/codeql.yml  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
 
-  pqc-fixture:
-    name: Experimental PQC fixture
+  pqc-shard:
+    name: Experimental PQC shard
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -110,9 +117,30 @@ jobs:
         with:
           packages: build-essential libpcre2-dev zlib1g-dev perl python3 curl ripgrep
       - name: Test pin and input controls
+        if: ${{ matrix.shard == 1 }}
         run: bash ci/pqc/test-controls.sh
       - name: Build and verify local fixture
+        env:
+          PQC_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: bash ci/pqc/run.sh
+
+  # Keeps the check name stable: red unless every shard succeeded.
+  pqc-fixture:
+    name: Experimental PQC fixture
+    needs: pqc-shard
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Not used by the check below; the log then names the tested commit.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require every shard
+        env:
+          SHARDS: ${{ needs.pqc-shard.result }}
+        run: test "$SHARDS" = success
 
   pqc-package:
     name: Experimental PQC package fixture
@@ -149,3 +177,32 @@ jobs:
           persist-credentials: false
       - name: Check distro MTC policy
         run: bash ci/pqc/run-distro.sh
+
+  # FreeBSD has no renameat2(), so the store takes another path there.
+  # ci/tests/freebsd/run.sh does the work; "prepare" runs on the runner first and
+  # ci/tests/freebsd/vm.sh boots the VM for the rest.
+  freebsd:
+    name: FreeBSD (${{ matrix.release }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['14.5', '15.2']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install QEMU
+        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+        with:
+          packages: qemu-system-x86 qemu-utils xorriso
+      - name: Fetch nginx and build Pebble for FreeBSD
+        run: bash ci/tests/freebsd/run.sh prepare
+      - name: Build, unit tests, issue and renew in a FreeBSD VM
+        env:
+          RELEASE: ${{ matrix.release }}
+        run: bash ci/tests/freebsd/vm.sh "$RELEASE"

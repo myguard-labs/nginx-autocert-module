@@ -34,6 +34,12 @@ REQUIRED = {
         "EVP_SIGNATURE_fetch",
         "EVP_KEM_free",
         "EVP_SIGNATURE_free",
+        "EVP_PKEY_CTX_new_from_name",
+        "EVP_PKEY_paramgen_init",
+        "EVP_PKEY_CTX_set_group_name",
+        "EVP_PKEY_paramgen",
+        "EVP_PKEY_free",
+        "EVP_PKEY_CTX_free",
     ),
 }
 

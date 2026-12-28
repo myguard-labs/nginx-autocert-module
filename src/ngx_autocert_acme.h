@@ -51,8 +51,9 @@ typedef struct {
      * the pinned HTTPS origin. The Magnolia preset also permits its fixed
      * resource origin. This keeps account-signed requests away from arbitrary
      * HTTPS origins that happen to be in the trust store. host is a
-     * NUL-terminated pool copy. Host matching is case-insensitive and port
-     * matching is exact. host_is_ipv6 identifies a bracketed authority.
+     * NUL-terminated pool copy. Host matching is case-insensitive, or by
+     * address for an IPv6 literal, and port matching is exact. host_is_ipv6
+     * identifies a bracketed authority.
      * Set with ngx_autocert_acme_client_set_origin().
      */
     ngx_str_t        origin_host;
@@ -79,6 +80,9 @@ typedef struct {
 
 struct ngx_autocert_acme_request_s;
 typedef struct ngx_autocert_acme_request_s  ngx_autocert_acme_request_t;
+
+/* One resolved peer address (port set); private to ngx_autocert_acme.c. */
+struct ngx_autocert_acme_addr_s;
 
 /*
  * One captured response header, copied into the request pool (NOT aliased into
@@ -111,6 +115,7 @@ struct ngx_autocert_acme_request_s {
     ngx_str_t                     url;      /* absolute https:// URL */
     ngx_str_t                     body;     /* POST body, "" for GET */
     ngx_str_t                     content_type;
+    ngx_str_t                     accept;   /* "": application/json */
 
     /* parsed from url */
     ngx_str_t                     host;     /* bare DNS name or IP literal */
@@ -121,10 +126,13 @@ struct ngx_autocert_acme_request_s {
 
     /* response outputs (valid when handler rc == NGX_OK) */
     ngx_uint_t                    status;   /* HTTP status code */
-    /* The account layer could not send the one-shot badNonce retry (for
-     * example, its nonce refresh failed), so the original POST was explicitly
-     * rejected and the caller may safely try a new order later. */
+    /* The account layer could not get a nonce or send the one-shot badNonce
+     * retry, so the POST was not sent or was explicitly rejected, and the
+     * caller may safely try a new order later. */
     ngx_uint_t                    bad_nonce_retry_not_sent;
+    /* Then also the seconds that a 429 or 503 answer to newNonce asked to
+     * wait; not positive if it did not. */
+    ngx_int_t                     nonce_retry_after;
     ngx_str_t                     body_out; /* response body (pool-allocated) */
     ngx_array_t                  *headers;  /* ngx_autocert_acme_header_t,
                                              * response headers in order; query
@@ -137,15 +145,37 @@ struct ngx_autocert_acme_request_s {
     /* internals */
     ngx_peer_connection_t         peer;
     ngx_resolver_ctx_t           *resolve;
+
+    /* Resolved addresses (pool-owned, DNS path only; NULL/0 for a literal
+     * IP). Each is tried at most once, starting at addr_start and wrapping;
+     * addr_tried counts the attempts made so far. A synchronous connect
+     * failure and an in-progress connect that later fails or times out both
+     * move on to the next untried address. */
+    struct ngx_autocert_acme_addr_s  *addrs;
+    ngx_uint_t                    naddrs;
+    ngx_uint_t                    addr_start;
+    ngx_uint_t                    addr_tried;
+    /* Time limit (ngx_current_msec scale) for the whole address walk, set at
+     * its first attempt: no attempt starts or waits past it. */
+    ngx_msec_t                    connect_deadline;
+
     ngx_buf_t                    *send;
     ngx_buf_t                    *recv;
     ngx_uint_t                    done;     /* handler already fired */
+    ngx_queue_t                   inflight; /* linked while armed; next is NULL
+                                             * otherwise, so zero the request */
+    ngx_event_t                   total;    /* limits the whole request, from
+                                             * DNS to the last byte; armed
+                                             * exactly while linked */
 
     /* response parse state */
+    unsigned                      close_notify:1; /* peer closed TLS properly */
     ngx_uint_t                    headers_done;
     ngx_uint_t                    chunked; /* Transfer-Encoding: chunked */
     off_t                         content_length;  /* -1 if unknown */
-    size_t                        body_offset;     /* start of body in recv */
+    size_t                        body_offset;     /* start of body in recv;
+                                                    * before headers_done, of
+                                                    * the header block */
 
     /* Header-boundary scan cursor: offset into recv (from b->start) already
      * searched for CRLFCRLF, so each read event resumes the scan instead of
@@ -205,8 +235,9 @@ ngx_uint_t ngx_autocert_acme_url_allowed(ngx_autocert_acme_client_t *client,
 
 /*
  * Return 1 when both URLs are absolute https:// URLs with the same host
- * (case-insensitive), port and IPv6-literal form, else 0. Parsing copies the
- * hosts into pool.
+ * and port, else 0. Names compare case-insensitively and IPv6 literals by
+ * address; a literal never equals a name or an IPv4 address. Parsing copies
+ * the hosts into pool.
  */
 ngx_uint_t ngx_autocert_acme_same_origin(ngx_pool_t *pool, ngx_str_t *a,
     ngx_str_t *b);
@@ -227,12 +258,19 @@ ngx_int_t ngx_autocert_acme_compare_resource(ngx_pool_t *pool, ngx_str_t *a,
     ngx_str_t *b);
 
 /*
- * Cancel the single in-flight request (if any) WITHOUT calling its handler:
- * detach its pending resolver/socket event so it can't fire on memory the
- * caller is about to free. For the `master_process off` reload teardown. No-op
- * if idle.
+ * Cancel every in-flight request WITHOUT calling its handler: detach its
+ * pending resolver/socket event so it can't fire on memory the caller is about
+ * to free, and destroy its pool. For the driver teardown on a `master_process
+ * off` reload and at exit. No-op if idle.
  */
 void ngx_autocert_acme_cancel_inflight(void);
+
+/*
+ * A copy of url for a log line above debug level: query and fragment dropped,
+ * escaped and cut short. Empty if the pool allocation fails.
+ */
+ngx_str_t ngx_autocert_acme_log_url(ngx_pool_t *pool, ngx_str_t *url);
+
 
 /*
  * Start an async request. r must have client, pool, log, method (or "" => GET),

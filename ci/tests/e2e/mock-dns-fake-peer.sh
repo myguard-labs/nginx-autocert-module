@@ -40,6 +40,11 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+# shellcheck source=ci/tests/e2e/pid-alive.sh
+. "$(dirname "${BASH_SOURCE[0]}")/pid-alive.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
@@ -49,6 +54,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 }
 
 PREFIX="${PREFIX:-/tmp/ac-dns-fake-peer}"
+ac_prefix_require "$PREFIX"
 CA_HOST="mockca-dnsfake.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14090:-14090}}"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15590:-15590}}"
@@ -60,17 +66,15 @@ NAME="dnsfakepeer.example.com"
 # still keeping the dropped-reply stage 1 (which times out on purpose) fast.
 RESOLVER_TIMEOUT=8
 
-# Bootstrap-retry cadence: the driver's own account-bootstrap re-kick timer
-# (NGX_AUTOCERT_KICK_RETRY in src/ngx_autocert_driver.c) is a fixed 30s and is
-# NOT shortened by NGX_AUTOCERT_TEST -- it only gates the post-account sweep
-# floor. Every stage that needs a *fresh* resolve attempt while the account is
+# Bootstrap-retry cadence: the driver retries a failed account bootstrap after
+# NGX_AUTOCERT_KICK_RETRY (30s, src/ngx_autocert_driver.c), then every 60s
+# while the CA sends no HTTP answer at all. NGX_AUTOCERT_TEST does not shorten
+# either. Every stage that needs a *fresh* resolve attempt while the account is
 # still failing to bootstrap (stages 2-5 below all run before the account ever
-# comes up) therefore pays up to ~30s of kick-timer wait plus one full
-# RESOLVER_TIMEOUT before the next resolve outcome lands. A 40s poll window
-# (80 * 0.5s) leaves ~2s of slack over that ~38s worst case, which is not a
-# reliable margin under any host/scheduler jitter -- this is what made stage 5
-# flake red. WAIT_TRIES sizes every such poll loop to a bit over 2x that
-# worst-case single cycle, so one full extra retry fits inside the budget.
+# comes up) therefore pays up to ~60s of kick-timer wait plus one full
+# RESOLVER_TIMEOUT before the next resolve outcome lands. WAIT_TRIES sizes
+# every such poll loop (0.5s ticks) to twice 30s plus the resolver timeout,
+# which leaves ~8s of slack over that ~68s worst case.
 BOOTSTRAP_KICK_RETRY_S=30
 WAIT_TRIES=$(((BOOTSTRAP_KICK_RETRY_S + RESOLVER_TIMEOUT) * 2 * 2))
 
@@ -93,7 +97,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "${PREFIX:?PREFIX must not be empty}"
+ac_rm_rf "${PREFIX:?PREFIX must not be empty}"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 chmod 0700 "$PREFIX/store"
 
@@ -683,7 +687,7 @@ snapshot_fds() {
 alive() {
 	local pid
 	pid="$(cat "$PREFIX/logs/nginx.pid" 2>/dev/null || true)"
-	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+	[ -n "$pid" ] && pid_alive "$pid"
 }
 
 echo "== start (master_process off): nginx with the fake DNS peer dropping every query =="
@@ -910,10 +914,19 @@ fi
 # ever report BOTH a failure and a success for the same attempt window. We
 # already assert a hard issuance count above; here we also make sure no
 # "order did not become valid" (order-level double-terminal bug) appeared.
-DOUBLE_TERMINAL=0
-[ -f "$LOG" ] && DOUBLE_TERMINAL=$(grep -c "autocert: order did not become valid" "$LOG" || true)
-DOUBLE_TERMINAL=${DOUBLE_TERMINAL:-0}
-echo "info: order-did-not-become-valid lines: $DOUBLE_TERMINAL (informational; retries surfaced as resolve failures here, not order-poll failures)"
+# grep exits 1 for no match; anything above means the log was not inspected.
+grep_rc=0
+DOUBLE_TERMINAL=$(grep -c "autocert: order did not become valid" "$LOG") || grep_rc=$?
+[ "$grep_rc" -le 1 ] || {
+	echo "::error::cannot read $LOG to check for order-poll failures"
+	exit 1
+}
+[ "$DOUBLE_TERMINAL" -eq 0 ] || {
+	echo "::error::$DOUBLE_TERMINAL 'order did not become valid' line(s); retries here must surface as resolve failures, not order-poll failures"
+	grep "autocert: order did not become valid" "$LOG"
+	exit 1
+}
+echo "✓ no 'order did not become valid' line"
 
 # ---- Resource neutrality --------------------------------------------------
 echo "== resource neutrality: fd count after the full failure/recovery cycle =="

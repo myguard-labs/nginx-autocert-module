@@ -40,6 +40,13 @@
 #define NGX_AUTOCERT_READ_TOTAL  (60 * 1000)   /* ms */
 #endif
 
+/* Limit for one whole request: DNS, connect, TLS handshake, send and read. The
+ * phases have their own, shorter timers; this bounds their sum, and a peer that
+ * takes the request body a few bytes at a time. A test build can shrink it. */
+#ifndef NGX_AUTOCERT_REQUEST_TOTAL
+#define NGX_AUTOCERT_REQUEST_TOTAL  (150 * 1000)   /* ms */
+#endif
+
 /* "autocert_pqc require" needs the OpenSSL 3.5 peer signature getter (an
  * SSL_ctrl macro) plus the 3.0 group and verified-chain getters. A CA group
  * that requires PQ transport refuses to start on any other backend. */
@@ -49,20 +56,25 @@
 #endif
 
 
-typedef struct {
+typedef struct ngx_autocert_acme_addr_s {
     ngx_sockaddr_t  sockaddr;
     socklen_t       socklen;
 } ngx_autocert_acme_addr_t;
 
 
 static ngx_int_t ngx_autocert_acme_parse_url(ngx_autocert_acme_request_t *r);
+static ngx_int_t ngx_autocert_acme_read_url(ngx_autocert_acme_request_t *r);
 static ngx_int_t ngx_autocert_acme_check_origin(ngx_autocert_acme_request_t *r);
 static ngx_str_t ngx_autocert_acme_log_safe(ngx_pool_t *pool, ngx_str_t *src);
 static ngx_int_t ngx_autocert_acme_url_part_safe(ngx_str_t *s);
+static void ngx_autocert_acme_total_handler(ngx_event_t *ev);
 static void ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx);
 static ngx_int_t ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
     struct sockaddr *sockaddr, socklen_t socklen);
+static void ngx_autocert_acme_connect_next(ngx_autocert_acme_request_t *r);
 static void ngx_autocert_acme_connect_handler(ngx_event_t *ev);
+static void ngx_autocert_acme_connect_failed(ngx_autocert_acme_request_t *r,
+    ngx_err_t err, ngx_uint_t timedout);
 static ngx_int_t ngx_autocert_acme_ssl_init(ngx_autocert_acme_request_t *r);
 static void ngx_autocert_acme_ssl_handshake_handler(ngx_connection_t *c);
 #if (NGX_AUTOCERT_ACME_PQC_VERIFY)
@@ -80,18 +92,67 @@ static void ngx_autocert_acme_finalize(ngx_autocert_acme_request_t *r,
     ngx_int_t rc);
 
 /*
- * The single in-flight ACME request, if any. The driver runs exactly one ACME
- * flow at a time (one order, sequential account bootstrap), so at most one
- * request is ever pending — once ngx_autocert_acme_request() returns NGX_OK an
- * async resolver/connect/read/write event is armed and owns *r, which lives in
- * a pool the driver will destroy. On a `master_process off` reload the driver
- * tears that pool down while the process keeps running, so a pending event
- * would fire on freed memory. We track the pending request here so reload can
- * cancel it (close its connection / stop its resolve) BEFORE the pool dies. Set
- * on each NGX_OK (event-armed) return, cleared in finalize (the one completion
- * choke point every request passes through exactly once).
+ * Every in-flight ACME request. There can be more than one: the retry kick
+ * registers a dead CA's account while an order of a live CA is running. Once
+ * ngx_autocert_acme_request() returns NGX_OK an async resolver/connect/read/
+ * write event is armed and owns *r, whose handler uses an account or order the
+ * driver will destroy. On a `master_process off` reload the driver tears those
+ * down while the process keeps running, so a pending event would fire on freed
+ * memory. Reload therefore cancels every request on this queue (close its
+ * connection / stop its resolve) BEFORE the pools die. A request is linked just
+ * before it can be armed and unlinked in finalize (the one completion choke
+ * point every request passes through exactly once), on a synchronous start
+ * failure, or by the cancel itself.
  */
-static ngx_autocert_acme_request_t  *ngx_autocert_acme_inflight;
+static ngx_queue_t  ngx_autocert_acme_inflight = {
+    &ngx_autocert_acme_inflight, &ngx_autocert_acme_inflight
+};
+
+
+/* The request structure is zeroed by its owner, so inflight.next is NULL
+ * exactly when the request is not linked. Both calls may be repeated. The timer
+ * for the whole request runs while it is linked; it is cancelable, so it does
+ * not delay a worker that is shutting down. */
+static void
+ngx_autocert_acme_track(ngx_autocert_acme_request_t *r)
+{
+    if (r->inflight.next == NULL) {
+        ngx_queue_insert_tail(&ngx_autocert_acme_inflight, &r->inflight);
+
+        r->total.handler = ngx_autocert_acme_total_handler;
+        r->total.data = r;
+        r->total.log = r->log;
+        r->total.cancelable = 1;
+        ngx_add_timer(&r->total, NGX_AUTOCERT_REQUEST_TOTAL);
+    }
+}
+
+
+static void
+ngx_autocert_acme_untrack(ngx_autocert_acme_request_t *r)
+{
+    if (r->inflight.next != NULL) {
+        ngx_queue_remove(&r->inflight);
+        r->inflight.prev = NULL;
+        r->inflight.next = NULL;
+
+        if (r->total.timer_set) {
+            ngx_del_timer(&r->total);
+        }
+    }
+}
+
+
+static void
+ngx_autocert_acme_total_handler(ngx_event_t *ev)
+{
+    ngx_autocert_acme_request_t  *r = ev->data;
+
+    ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                  "autocert: request to \"%V\" exceeded its total time limit",
+                  &r->host);
+    ngx_autocert_acme_finalize(r, NGX_ERROR);
+}
 
 
 ngx_int_t
@@ -167,6 +228,24 @@ ngx_autocert_acme_client_create(ngx_autocert_acme_client_t *client,
     client->resolver_timeout = 30000;
     client->connect_timeout = timeout;
     client->timeout = timeout;
+
+#if (NGX_AUTOCERT_TEST)
+    /* Test builds only: AUTOCERT_TEST_CONNECT_TIMEOUT_MS shortens the TCP
+     * connect timeout so e2e scenarios can walk several blackholed addresses
+     * well inside the driver's kick-retry window. */
+    {
+        const char  *value = getenv("AUTOCERT_TEST_CONNECT_TIMEOUT_MS");
+        ngx_int_t    ms;
+
+        if (value != NULL) {
+            ms = ngx_atoi((u_char *) value, ngx_strlen(value));
+            if (ms > 0) {
+                client->connect_timeout = (ngx_msec_t) ms;
+            }
+        }
+    }
+#endif
+
     client->log = cycle->log;
     ngx_str_null(&client->origin_host);
     client->origin_port = 0;
@@ -196,7 +275,7 @@ ngx_autocert_acme_client_set_origin(ngx_autocert_acme_client_t *client,
     probe.pool = pool;
     probe.url = *dir_url;
 
-    if (ngx_autocert_acme_parse_url(&probe) != NGX_OK) {
+    if (ngx_autocert_acme_read_url(&probe) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -209,10 +288,12 @@ ngx_autocert_acme_client_set_origin(ngx_autocert_acme_client_t *client,
 
 #if !(NGX_AUTOCERT_ACME_PQC_VERIFY)
     if (client->pqc_require) {
+        ngx_str_t  safe_url = ngx_autocert_acme_log_url(pool, dir_url);
+
         ngx_log_error(NGX_LOG_EMERG, client->log, 0,
                       "autocert: CA \"%V\" requires PQ transport, but this "
                       "TLS backend cannot report the negotiated group and "
-                      "peer signature", dir_url);
+                      "peer signature", &safe_url);
         return NGX_ERROR;
     }
 #endif
@@ -278,6 +359,79 @@ ngx_autocert_acme_uri_equal(ngx_str_t *a, ngx_str_t *b)
 
 
 /*
+ * Read the address of an IPv6 literal (without its brackets). NGX_ERROR when
+ * the text is not one, a zone id included. ngx_inet6_addr() also takes a lone
+ * ':' at either end and empty or zero-padded IPv4 octets, so those are refused
+ * here first: only a valid literal may compare equal to another.
+ */
+static ngx_int_t
+ngx_autocert_acme_ipv6_addr(ngx_str_t *host, u_char addr[16])
+{
+#if (NGX_HAVE_INET6)
+    u_char  *p, *last;
+
+    p = host->data;
+    last = p + host->len;
+
+    if (host->len < 2 || (p[0] == ':' && p[1] != ':')
+        || (last[-1] == ':' && last[-2] != ':'))
+    {
+        return NGX_ERROR;
+    }
+
+    if (ngx_strlchr(p, last, '.') != NULL) {
+        /* the IPv4 tail follows the last ':' */
+        for (p = last; p > host->data && p[-1] != ':'; p--) { /* void */ }
+
+        while (p != NULL) {
+            if (p == last || *p == '.'
+                || (*p == '0' && last - p > 1 && p[1] != '.'))
+            {
+                return NGX_ERROR;
+            }
+            p = ngx_strlchr(p, last, '.');
+            if (p != NULL) {
+                p++;
+            }
+        }
+    }
+
+    return ngx_inet6_addr(host->data, host->len, addr);
+#else
+    (void) host;
+    (void) addr;
+
+    return NGX_ERROR;
+#endif
+}
+
+
+/*
+ * Whether two parsed URL hosts are the same. IPv6 literals compare by address,
+ * names and IPv4 addresses by text without case. A literal never equals a name
+ * or an IPv4 address.
+ */
+static ngx_uint_t
+ngx_autocert_acme_same_host(ngx_str_t *a, ngx_uint_t a_ipv6, ngx_str_t *b,
+    ngx_uint_t b_ipv6)
+{
+    u_char  addr_a[16], addr_b[16];
+
+    if (a_ipv6 != b_ipv6) {
+        return 0;
+    }
+
+    if (a_ipv6) {
+        return ngx_autocert_acme_ipv6_addr(a, addr_a) == NGX_OK
+               && ngx_autocert_acme_ipv6_addr(b, addr_b) == NGX_OK
+               && ngx_memcmp(addr_a, addr_b, 16) == 0;
+    }
+
+    return a->len == b->len && ngx_strncasecmp(a->data, b->data, a->len) == 0;
+}
+
+
+/*
  * NGX_OK when the URLs match, NGX_DECLINED when two parsed URLs differ, and
  * NGX_ERROR when either URL cannot be parsed or a host copy cannot be
  * allocated: the URLs may still name the same resource.
@@ -289,7 +443,7 @@ ngx_autocert_acme_compare_url(ngx_pool_t *pool, ngx_str_t *a, ngx_str_t *b,
     ngx_autocert_acme_request_t  pa, pb;
 
     /* parse_url accepts only https://, so the scheme matches by construction.
-     * Host is compared case-insensitively, like the client origin pin. */
+     * Hosts are compared like the client origin pin. */
     ngx_memzero(&pa, sizeof(ngx_autocert_acme_request_t));
     ngx_memzero(&pb, sizeof(ngx_autocert_acme_request_t));
     pa.pool = pool;
@@ -297,15 +451,15 @@ ngx_autocert_acme_compare_url(ngx_pool_t *pool, ngx_str_t *a, ngx_str_t *b,
     pb.pool = pool;
     pb.url = *b;
 
-    if (ngx_autocert_acme_parse_url(&pa) != NGX_OK
-        || ngx_autocert_acme_parse_url(&pb) != NGX_OK)
+    if (ngx_autocert_acme_read_url(&pa) != NGX_OK
+        || ngx_autocert_acme_read_url(&pb) != NGX_OK)
     {
         return NGX_ERROR;
     }
 
-    if (pa.port != pb.port || pa.host_is_ipv6 != pb.host_is_ipv6
-        || pa.host.len != pb.host.len
-        || ngx_strncasecmp(pa.host.data, pb.host.data, pa.host.len) != 0)
+    if (pa.port != pb.port
+        || !ngx_autocert_acme_same_host(&pa.host, pa.host_is_ipv6,
+                                        &pb.host, pb.host_is_ipv6))
     {
         return NGX_DECLINED;
     }
@@ -361,52 +515,56 @@ ngx_autocert_acme_client_destroy(ngx_autocert_acme_client_t *client)
 
 
 /*
- * Cancel the single in-flight request (if any) WITHOUT invoking its completion
- * handler. Used by the `master_process off` reload path: the driver is about to
- * destroy the pools the request and its handler closure live in, so any pending
- * resolver/socket event must be detached first, and the handler (which would
- * touch the dead-cycle driver state) must NOT run. Mirrors the teardown half of
+ * Cancel every in-flight request WITHOUT invoking its completion handler. Used
+ * by the `master_process off` reload path: the driver is about to destroy the
+ * pools the handler closures live in, so any pending resolver/socket event must
+ * be detached first, and the handlers (which would touch the dead-cycle driver
+ * state) must NOT run. Mirrors the teardown half of
  * ngx_autocert_acme_finalize() but skips the r->handler call. Safe to call when
- * nothing is in flight (no-op).
+ * nothing is in flight (no-op). The queue head is read again for every request,
+ * so a teardown step may start or finish another one.
  */
 void
 ngx_autocert_acme_cancel_inflight(void)
 {
-    ngx_autocert_acme_request_t  *r = ngx_autocert_acme_inflight;
+    ngx_queue_t                  *q;
     ngx_connection_t             *c;
+    ngx_autocert_acme_request_t  *r;
 
-    if (r == NULL) {
-        return;
-    }
+    while (!ngx_queue_empty(&ngx_autocert_acme_inflight)) {
+        q = ngx_queue_head(&ngx_autocert_acme_inflight);
+        r = ngx_queue_data(q, ngx_autocert_acme_request_t, inflight);
 
-    ngx_autocert_acme_inflight = NULL;
-    r->done = 1;                       /* a late finalize must become a no-op */
+        ngx_autocert_acme_untrack(r);
+        r->done = 1;                   /* a late finalize must become a no-op */
 
-    if (r->resolve) {
-        ngx_resolve_name_done(r->resolve);
-        r->resolve = NULL;
-    }
-
-    c = r->peer.connection;
-    if (c) {
-        if (c->ssl) {
-            c->ssl->no_wait_shutdown = 1;
-            c->ssl->no_send_shutdown = 1;
-            (void) ngx_ssl_shutdown(c);
+        if (r->resolve) {
+            ngx_resolve_name_done(r->resolve);
+            r->resolve = NULL;
         }
-        ngx_close_connection(c);
-        r->peer.connection = NULL;
-    }
 
-    /*
-     * The request pool is normally destroyed by the step's *_done handler, but
-     * we suppress that handler here (done=1, no r->handler call). Nothing else
-     * aliases this pool once the connection is closed: c->pool == r->pool but
-     * ngx_close_connection() does not destroy c->pool. `r` itself lives in this
-     * pool, so this must be the last statement. Without it the pool leaks on
-     * every master_process-off reload that lands with a request in flight.
-     */
-    ngx_destroy_pool(r->pool);
+        c = r->peer.connection;
+        if (c) {
+            if (c->ssl) {
+                c->ssl->no_wait_shutdown = 1;
+                c->ssl->no_send_shutdown = 1;
+                (void) ngx_ssl_shutdown(c);
+            }
+            ngx_close_connection(c);
+            r->peer.connection = NULL;
+        }
+
+        /*
+         * The request pool is normally destroyed by the step's *_done handler,
+         * but we suppress that handler here (done=1, no r->handler call).
+         * Nothing else aliases this pool once the connection is closed:
+         * c->pool == r->pool but ngx_close_connection() does not destroy
+         * c->pool. `r` itself lives in this pool, so nothing may touch it after
+         * this. Without it the pool leaks on every master_process-off reload
+         * that lands with a request in flight.
+         */
+        ngx_destroy_pool(r->pool);
+    }
 }
 
 
@@ -426,8 +584,8 @@ ngx_autocert_acme_request(ngx_autocert_acme_request_t *r)
     ngx_log_debug2(NGX_LOG_DEBUG_CORE, r->log, 0,
                    "autocert: request %V \"%V\"", &r->method, &r->url);
 
-    if (ngx_autocert_acme_parse_url(r) != NGX_OK) {
-        ngx_str_t  safe_url = ngx_autocert_acme_log_safe(r->pool, &r->url);
+    if (ngx_autocert_acme_read_url(r) != NGX_OK) {
+        ngx_str_t  safe_url = ngx_autocert_acme_log_url(r->pool, &r->url);
 
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
                       "autocert: invalid CA URL \"%V\"", &safe_url);
@@ -443,6 +601,10 @@ ngx_autocert_acme_request(ngx_autocert_acme_request_t *r)
     }
 
     r->content_length = -1;
+    r->addrs = NULL;
+    r->naddrs = 0;
+    r->addr_start = 0;
+    r->addr_tried = 0;
 
     /*
      * A literal IP host needs no DNS; ngx_parse_addr fast-paths it. Otherwise
@@ -511,25 +673,22 @@ ngx_autocert_acme_request(ngx_autocert_acme_request_t *r)
     r->resolve = ctx;
 
     /*
-     * Publish the inflight pointer NOW, before ngx_resolve_name(), for the same
-     * reason the connect path publishes before ssl_init (see the long comment
-     * at the ngx_autocert_acme_inflight assignment in
-     * ngx_autocert_acme_connect): nginx's resolver can invoke ctx->handler
-     * SYNCHRONOUSLY (cached/quick name) and still return NGX_OK, so
-     * resolve_handler -> connect -> ssl_init -> finalize can run inline on this
-     * stack and the *_done handler may destroy r->pool before
-     * ngx_resolve_name() returns. Writing `r` into the global AFTER the call
-     * (the old code did this below the call) was therefore a use-after-free: it
-     * republished a pointer into an already-freed pool. finalize clears the
-     * pointer on completion; the sync-start-failure path just below clears it
-     * explicitly before the caller frees the pool.
+     * Track the request NOW, before ngx_resolve_name(), for the same reason the
+     * connect path tracks it before ssl_init (see the long comment at the
+     * ngx_autocert_acme_track() call in ngx_autocert_acme_connect): nginx's
+     * resolver can invoke ctx->handler SYNCHRONOUSLY (cached/quick name) and
+     * still return NGX_OK, so resolve_handler -> connect -> ssl_init ->
+     * finalize can run inline on this stack and the *_done handler may destroy
+     * r->pool before ngx_resolve_name() returns. Tracking `r` AFTER the call
+     * would therefore be a use-after-free: it would link a request in an
+     * already-freed pool. finalize unlinks it on completion; the
+     * sync-start-failure path just below unlinks it explicitly before the
+     * caller frees the pool.
      */
-    ngx_autocert_acme_inflight = r;     /* armed; cancelable on reload */
+    ngx_autocert_acme_track(r);         /* armed; cancelable on reload */
 
     if (ngx_resolve_name(ctx) != NGX_OK) {
-        if (r == ngx_autocert_acme_inflight) {
-            ngx_autocert_acme_inflight = NULL;
-        }
+        ngx_autocert_acme_untrack(r);
         r->resolve = NULL;
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
                       "autocert: ngx_resolve_name() failed for \"%V\"",
@@ -632,14 +791,14 @@ ngx_autocert_acme_parse_url(ngx_autocert_acme_request_t *r)
         while (pe < last && *pe != '/' && *pe != '?') {
             pe++;
         }
-        if (pe == colon + 1) {
-            return NGX_ERROR;
+        /* "https://h:/" has an empty port: the default (RFC 3986 6.2.3). */
+        if (pe != colon + 1) {
+            n = ngx_atoi(colon + 1, pe - (colon + 1));
+            if (n == NGX_ERROR || n < 1 || n > 65535) {
+                return NGX_ERROR;
+            }
+            r->port = (in_port_t) n;
         }
-        n = ngx_atoi(colon + 1, pe - (colon + 1));
-        if (n == NGX_ERROR || n < 1 || n > 65535) {
-            return NGX_ERROR;
-        }
-        r->port = (in_port_t) n;
         p = pe;
     }
 
@@ -686,6 +845,30 @@ ngx_autocert_acme_parse_url(ngx_autocert_acme_request_t *r)
     return NGX_OK;
 }
 
+
+/*
+ * parse_url for every caller: also refuse text in brackets that is not an
+ * IPv6 address.
+ */
+static ngx_int_t
+ngx_autocert_acme_read_url(ngx_autocert_acme_request_t *r)
+{
+    u_char  addr[16];
+
+    if (ngx_autocert_acme_parse_url(r) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (r->host_is_ipv6
+        && ngx_autocert_acme_ipv6_addr(&r->host, addr) != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
 /* Cap logged length so a hostile/misbehaving CA cannot flood the error log,
  * and JSON-escape control bytes (CR/LF included) so it cannot forge log
  * lines. ngx_escape_json's growth factor is bounded (worst case "\uXXXX",
@@ -712,6 +895,48 @@ ngx_autocert_acme_log_safe(ngx_pool_t *pool, ngx_str_t *src)
     return out;
 }
 
+/*
+ * log_safe for a URL or request URI above debug level: the query and fragment
+ * are dropped, they can hold a CA token.
+ */
+ngx_str_t
+ngx_autocert_acme_log_url(ngx_pool_t *pool, ngx_str_t *url)
+{
+    size_t     i;
+    ngx_str_t  path = *url;
+
+    for (i = 0; i < path.len; i++) {
+        if (path.data[i] == '?' || path.data[i] == '#') {
+            path.len = i;
+            break;
+        }
+    }
+
+    return ngx_autocert_acme_log_safe(pool, &path);
+}
+
+/*
+ * A GET (directory, newNonce, renewalInfo) whose reply is not a success: the
+ * caller only sees that something it needed is missing, so say which status
+ * the CA sent. POST errors are reported with their problem document instead.
+ */
+static void
+ngx_autocert_acme_log_get_status(ngx_autocert_acme_request_t *r)
+{
+    ngx_str_t  uri;
+
+    if (r->status < 300 || ngx_strcasecmp(r->method.data, (u_char *) "GET")) {
+        return;
+    }
+
+    uri = ngx_autocert_acme_log_url(r->pool, &r->uri);
+
+    ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                  "autocert: GET \"%V\" from \"%V\" returned HTTP status %ui",
+                  &uri, &r->host, r->status);
+}
+
+
 /* parse_url has already verified the HTTPS scheme and split the authority.
  * The Magnolia preset uses a second host for certificates and renewalInfo. */
 static ngx_uint_t
@@ -722,10 +947,9 @@ ngx_autocert_acme_origin_matches(ngx_autocert_acme_request_t *r)
         ngx_string("insecure.exp.magnolia-ca.dev");
 
     if (r->port == c->origin_port
-        && (r->host_is_ipv6 ? 1 : 0) == (c->origin_is_ipv6 ? 1 : 0)
-        && r->host.len == c->origin_host.len
-        && ngx_strncasecmp(r->host.data, c->origin_host.data,
-                           r->host.len) == 0)
+        && ngx_autocert_acme_same_host(&r->host, r->host_is_ipv6 ? 1 : 0,
+                                       &c->origin_host,
+                                       c->origin_is_ipv6 ? 1 : 0))
     {
         return 1;
     }
@@ -752,7 +976,7 @@ ngx_autocert_acme_url_allowed(ngx_autocert_acme_client_t *client,
     probe.pool = pool;
     probe.url = *url;
 
-    return ngx_autocert_acme_parse_url(&probe) == NGX_OK
+    return ngx_autocert_acme_read_url(&probe) == NGX_OK
            && ngx_autocert_acme_origin_matches(&probe);
 }
 
@@ -767,7 +991,7 @@ ngx_autocert_acme_check_origin(ngx_autocert_acme_request_t *r)
     }
 
     if (!ngx_autocert_acme_origin_matches(r)) {
-        ngx_str_t  safe_url = ngx_autocert_acme_log_safe(r->pool, &r->url);
+        ngx_str_t  safe_url = ngx_autocert_acme_log_url(r->pool, &r->url);
 
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
                       "autocert: ACME URL \"%V\" leaves the configured CA "
@@ -785,11 +1009,8 @@ static void
 ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx)
 {
     ngx_autocert_acme_request_t  *r = ctx->data;
-    ngx_int_t                     rc;
-    ngx_uint_t                    i, k, n, start;
-    ngx_str_t                     text;
+    ngx_uint_t                    i, n;
     ngx_autocert_acme_addr_t     *addrs;
-    u_char                        buf[NGX_SOCKADDR_STRLEN];
 
     if (ctx->state) {
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
@@ -819,11 +1040,12 @@ ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx)
 
     /*
      * Copy EVERY resolved address out (one pool array, port set) before
-     * releasing the resolver ctx, so a synchronous connect failure on one
-     * address can fall through to the next: on an IPv4-only host a dual-stack
-     * CA's AAAA fails connect() at once (ENETUNREACH -> NGX_DECLINED) while
-     * its A record works. Oversized sockaddrs (a resolver contract violation)
-     * are dropped rather than truncated.
+     * releasing the resolver ctx, so a failed connect on one address can fall
+     * through to the next: on an IPv4-only host a dual-stack CA's AAAA fails
+     * connect() at once (ENETUNREACH -> NGX_DECLINED) while its A record
+     * works, and a dead PoP behind a blackholed route only fails later, from
+     * the connect handler. Oversized sockaddrs (a resolver contract
+     * violation) are dropped rather than truncated.
      */
     if (ctx->naddrs > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_autocert_acme_addr_t)) {
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
@@ -871,18 +1093,55 @@ ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx)
     /*
      * Start at a random address (like nginx upstream does) rather than always
      * addrs[0]: a multi-homed ACME CA whose first record points at a dead/stale
-     * PoP would otherwise fail every order on the same address. On a
-     * synchronous connect failure walk the rest once, wrapping. An address
-     * whose connect is merely in progress (NGX_AGAIN) is committed to; its
-     * later failure takes the ordinary finalize/retry path.
+     * PoP would otherwise fail every order on the same address.
      */
-    start = (ngx_uint_t) ngx_random() % n;
+    r->addrs = addrs;
+    r->naddrs = n;
+    r->addr_start = (ngx_uint_t) ngx_random() % n;
+    r->addr_tried = 0;
 
-    for (i = 0; i < n; i++) {
-        k = (start + i) % n;
+    ngx_autocert_acme_connect_next(r);
+}
 
-        rc = ngx_autocert_acme_connect(r, &addrs[k].sockaddr.sockaddr,
-                                       addrs[k].socklen);
+
+/*
+ * Connect to the next untried resolved address, walking the rest once
+ * (wrapping) while connects fail synchronously. Finalizes the request when no
+ * address is left or post-connect setup fails. On return the request may
+ * already have finalized (and its pool been destroyed), so callers must not
+ * touch r afterwards.
+ */
+static void
+ngx_autocert_acme_connect_next(ngx_autocert_acme_request_t *r)
+{
+    ngx_int_t                  rc;
+    ngx_uint_t                 k;
+    ngx_str_t                  text;
+    ngx_autocert_acme_addr_t  *a;
+    u_char                     buf[NGX_SOCKADDR_STRLEN];
+
+    /* Without a limit for the whole walk, N blackholed addresses would take
+     * N connect timeouts. */
+    if (r->addr_tried == 0) {
+        r->connect_deadline = ngx_current_msec
+                              + 2 * r->client->connect_timeout;
+    }
+
+    while (r->addr_tried < r->naddrs) {
+        if ((ngx_msec_int_t) (r->connect_deadline - ngx_current_msec) <= 0) {
+            ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                          "autocert: connect to \"%V\" failed: time limit "
+                          "reached after %ui of %ui addresses",
+                          &r->host, r->addr_tried, r->naddrs);
+            ngx_autocert_acme_finalize(r, NGX_ERROR);
+            return;
+        }
+
+        k = (r->addr_start + r->addr_tried) % r->naddrs;
+        a = &r->addrs[k];
+        r->addr_tried++;
+
+        rc = ngx_autocert_acme_connect(r, &a->sockaddr.sockaddr, a->socklen);
 
         if (rc != NGX_DECLINED) {
             /* NGX_OK: the request now belongs to its event handlers and may
@@ -895,23 +1154,25 @@ ngx_autocert_acme_resolve_handler(ngx_resolver_ctx_t *ctx)
             return;
         }
 
-        if (n > 1) {
-            text.len = ngx_sock_ntop(&addrs[k].sockaddr.sockaddr,
-                                     addrs[k].socklen, buf,
+        if (r->naddrs > 1) {
+            text.len = ngx_sock_ntop(&a->sockaddr.sockaddr, a->socklen, buf,
                                      NGX_SOCKADDR_STRLEN, 0);
             text.data = buf;
 
             ngx_log_error(NGX_LOG_ERR, r->log, 0,
                           "autocert: connect to \"%V\" address %V failed%s",
                           &r->host, &text,
-                          i + 1 < n ? ", trying next address" : "");
+                          r->addr_tried < r->naddrs
+                          && (ngx_msec_int_t)
+                             (r->connect_deadline - ngx_current_msec) > 0
+                          ? ", trying next address" : "");
         }
     }
 
-    if (n > 1) {
+    if (r->naddrs > 1) {
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
                       "autocert: connect to \"%V\" failed on all %ui "
-                      "addresses", &r->host, n);
+                      "addresses", &r->host, r->naddrs);
 
     } else {
         ngx_log_error(NGX_LOG_ERR, r->log, 0,
@@ -927,6 +1188,7 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
     struct sockaddr *sockaddr, socklen_t socklen)
 {
     ngx_int_t              rc;
+    ngx_msec_t             timer, left, share, least;
     ngx_connection_t      *c;
     ngx_peer_connection_t *peer = &r->peer;
 
@@ -940,9 +1202,9 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
     rc = ngx_event_connect_peer(peer);
 
     if (rc == NGX_ERROR || rc == NGX_BUSY || rc == NGX_DECLINED) {
-        /* Synchronous connect failure for THIS address: no connection, no
-         * event and no inflight publication exist yet, so the caller may try
-         * another address or report the failure (it logs). */
+        /* Synchronous connect failure for THIS address: no connection and no
+         * event exist yet, so the caller may try another address or report the
+         * failure (it logs). */
         return NGX_DECLINED;
     }
 
@@ -957,23 +1219,44 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
     c->read->handler = ngx_autocert_acme_connect_handler;
 
     /*
-     * Publish the inflight pointer NOW, before any call chain that can complete
-     * the request. On the fully-synchronous connect+handshake path
-     * ngx_autocert_acme_ssl_init() may drive the handshake (and, on a loopback
-     * / same-host CA, even the write + first read) inline, reaching
-     * ngx_autocert_acme_finalize() on this very stack; finalize clears the
-     * inflight pointer and the caller's handler may then destroy r->pool. So we
-     * must NOT write `r` into the global pointer AFTER such a chain returns
-     * (that was a use-after-free: the old code set it at the bottom of this
-     * function). Set it once here; finalize clears it; the sync-fail path below
-     * clears it explicitly before the caller frees the pool.
+     * Track the request NOW, before any call chain that can complete it. On the
+     * fully-synchronous connect+handshake path ngx_autocert_acme_ssl_init() may
+     * drive the handshake (and, on a loopback / same-host CA, even the write +
+     * first read) inline, reaching ngx_autocert_acme_finalize() on this very
+     * stack; finalize unlinks the request and the caller's handler may then
+     * destroy r->pool. So we must NOT track `r` AFTER such a chain returns
+     * (that would be a use-after-free). Track it once here (a no-op after a
+     * resolve, which already did); finalize unlinks it; the sync-fail path
+     * below unlinks it explicitly before the caller frees the pool.
      */
-    ngx_autocert_acme_inflight = r;       /* armed; cancelable on reload */
+    ngx_autocert_acme_track(r);           /* armed; cancelable on reload */
 
     if (rc == NGX_AGAIN) {
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, r->log, 0,
                        "autocert: connect to \"%V\" in progress", &r->host);
-        ngx_add_timer(c->write, r->client->connect_timeout);
+        timer = r->client->connect_timeout;
+
+        /* A resolved address gets an equal share of the time left among the
+         * addresses still to try (this one included), at least 5s (a sixth of
+         * a shorter connect timeout), but never more than the connect timeout
+         * or the time left. A literal IP (naddrs 0) keeps the full timeout. */
+        if (r->naddrs > 1) {
+            left = r->connect_deadline - ngx_current_msec;
+            share = left / (r->naddrs - r->addr_tried + 1);
+            least = timer / 6 < 5000 ? timer / 6 : 5000;
+
+            if (share < least) {
+                share = least;
+            }
+            if (share < timer) {
+                timer = share;
+            }
+            if (left < timer) {
+                timer = left;
+            }
+        }
+
+        ngx_add_timer(c->write, timer);
         return NGX_OK;
     }
 
@@ -985,13 +1268,11 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
      * here (before any event is pending), tear the connection down ourselves
      * and report start-failure: the caller (request/resolve path) destroys the
      * request pool on NGX_ERROR, so no live event handler may reference r after
-     * we return — clear the inflight pointer first so it never dangles.
-     * (The async + sync-finalize paths clear it via finalize instead.)
+     * we return — unlink it first so the queue never dangles.
+     * (The async + sync-finalize paths unlink it via finalize instead.)
      */
     if (ngx_autocert_acme_ssl_init(r) != NGX_OK) {
-        if (r == ngx_autocert_acme_inflight) {
-            ngx_autocert_acme_inflight = NULL;
-        }
+        ngx_autocert_acme_untrack(r);
         c = r->peer.connection;
         if (c) {
             if (c->ssl) {
@@ -1006,9 +1287,9 @@ ngx_autocert_acme_connect(ngx_autocert_acme_request_t *r,
         return NGX_ERROR;
     }
 
-    /* ssl_init returned NGX_OK: either the handshake is pending (inflight stays
-     * set, handler fires later) or it finalized inline (finalize already
-     * cleared inflight). Either way do NOT touch the pointer here. */
+    /* ssl_init returned NGX_OK: either the handshake is pending (r stays
+     * tracked, handler fires later) or it finalized inline (finalize already
+     * unlinked r, and its pool may be gone). Either way do NOT touch r here. */
     return NGX_OK;
 }
 
@@ -1020,9 +1301,7 @@ ngx_autocert_acme_connect_handler(ngx_event_t *ev)
     ngx_autocert_acme_request_t  *r = c->data;
 
     if (ev->timedout) {
-        ngx_log_error(NGX_LOG_ERR, r->log, 0,
-                      "autocert: connect to \"%V\" timed out", &r->host);
-        ngx_autocert_acme_finalize(r, NGX_ERROR);
+        ngx_autocert_acme_connect_failed(r, 0, 1);
         return;
     }
 
@@ -1041,9 +1320,31 @@ ngx_autocert_acme_connect_handler(ngx_event_t *ev)
             err = ngx_socket_errno;
         }
         if (err) {
-            ngx_log_error(NGX_LOG_ERR, r->log, err,
-                          "autocert: connect to \"%V\" failed", &r->host);
-            ngx_autocert_acme_finalize(r, NGX_ERROR);
+            ngx_autocert_acme_connect_failed(r, err, 0);
+            return;
+        }
+    }
+
+    /*
+     * SO_ERROR is also 0 while the connect is still in progress. That happens
+     * when a stale event reaches this connection: after an async failure the
+     * read side reconnects, and a synchronous failure in between frees and
+     * reuses the same connection slot again, so its instance bit is back to
+     * the failed socket's value and that socket's pending write event passes
+     * the stale check. Start TLS only once the socket has a peer; until then
+     * keep waiting, with the connect timer still armed.
+     */
+    {
+        ngx_sockaddr_t  sa;
+        socklen_t       len = sizeof(ngx_sockaddr_t);
+
+        if (getpeername(c->fd, &sa.sockaddr, &len) == -1) {
+            ngx_err_t  err = ngx_socket_errno;
+
+            if (err == NGX_ENOTCONN) {
+                return;
+            }
+            ngx_autocert_acme_connect_failed(r, err, 0);
             return;
         }
     }
@@ -1063,6 +1364,78 @@ ngx_autocert_acme_connect_handler(ngx_event_t *ev)
 }
 
 
+/*
+ * An in-progress connect failed (err) or timed out. No TLS exists yet. With
+ * one address (or a literal IP) report it and finalize as before. Otherwise
+ * log this address, drop its connection (ngx_close_connection() also removes
+ * its timers and posted events) and connect to the next untried address. The
+ * request stays tracked throughout: nothing returns to the event loop between
+ * the close and the next connect, so a reload cancel always sees the live
+ * connection. Callers must not touch r afterwards.
+ */
+static void
+ngx_autocert_acme_connect_failed(ngx_autocert_acme_request_t *r,
+    ngx_err_t err, ngx_uint_t timedout)
+{
+    ngx_str_t  text;
+    u_char     buf[NGX_SOCKADDR_STRLEN];
+
+    if (r->naddrs <= 1) {
+        if (timedout) {
+            ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                          "autocert: connect to \"%V\" timed out", &r->host);
+        } else {
+            ngx_log_error(NGX_LOG_ERR, r->log, err,
+                          "autocert: connect to \"%V\" failed", &r->host);
+        }
+        ngx_autocert_acme_finalize(r, NGX_ERROR);
+        return;
+    }
+
+    text.len = ngx_sock_ntop(r->peer.sockaddr, r->peer.socklen, buf,
+                             NGX_SOCKADDR_STRLEN, 0);
+    text.data = buf;
+
+    ngx_log_error(NGX_LOG_ERR, r->log, err,
+                  "autocert: connect to \"%V\" address %V %s%s",
+                  &r->host, &text, timedout ? "timed out" : "failed",
+                  r->addr_tried < r->naddrs
+                  && (ngx_msec_int_t)
+                     (r->connect_deadline - ngx_current_msec) > 0
+                  ? ", trying next address" : "");
+
+    if (r->peer.connection) {
+        ngx_close_connection(r->peer.connection);
+        r->peer.connection = NULL;
+    }
+
+    ngx_autocert_acme_connect_next(r);
+}
+
+
+/*
+ * Note the peer's closure alert. Neither the ngx_ssl_recv() result nor
+ * SSL_get_shutdown() tells it from a bare TCP close: nginx sets
+ * SSL_OP_IGNORE_UNEXPECTED_EOF, which makes OpenSSL report both the same way.
+ */
+static void
+ngx_autocert_acme_ssl_msg(int write_p, int version, int content_type,
+    const void *buf, size_t len, SSL *ssl, void *arg)
+{
+    ngx_autocert_acme_request_t  *r = arg;
+    const u_char                 *alert = buf;
+
+    (void) version;
+    (void) ssl;
+
+    if (!write_p && content_type == SSL3_RT_ALERT && len == 2
+        && alert[1] == SSL_AD_CLOSE_NOTIFY)
+    {
+        r->close_notify = 1;
+    }
+}
+
+
 static ngx_int_t
 ngx_autocert_acme_ssl_init(ngx_autocert_acme_request_t *r)
 {
@@ -1077,6 +1450,9 @@ ngx_autocert_acme_ssl_init(ngx_autocert_acme_request_t *r)
                       "autocert: ngx_ssl_create_connection() failed");
         return NGX_ERROR;
     }
+
+    SSL_set_msg_callback(c->ssl->connection, ngx_autocert_acme_ssl_msg);
+    SSL_set_msg_callback_arg(c->ssl->connection, r);
 
     /* SNI is for DNS hostnames, never a literal IP address. host is a
      * NUL-terminated pool copy (see parse_url). */
@@ -1105,10 +1481,10 @@ ngx_autocert_acme_ssl_init(ngx_autocert_acme_request_t *r)
      * first NGX_AGAIN and finalize fires later from the event loop. But on a
      * loopback / same-host CA the response CAN already be buffered, in which
      * case read_handler reads it to completion and ngx_autocert_acme_finalize()
-     * runs on THIS stack. That is why ngx_autocert_acme_connect() publishes the
-     * inflight pointer BEFORE calling ssl_init and never writes it afterward
-     * (finalize clears it) — otherwise the inline-finalize path would leave a
-     * dangling global. Callers must therefore treat completion as signalled by
+     * runs on THIS stack. That is why ngx_autocert_acme_connect() tracks the
+     * request BEFORE calling ssl_init and never afterward (finalize unlinks
+     * it) — otherwise the inline-finalize path would leave a dangling queue
+     * link. Callers must therefore treat completion as signalled by
      * the handler, not by the return value of ngx_autocert_acme_request().
      */
     ngx_autocert_acme_ssl_handshake_handler(c);
@@ -1311,9 +1687,13 @@ ngx_autocert_acme_build_request(ngx_autocert_acme_request_t *r)
     u_char  *p;
     size_t   len;
     ngx_str_t  ct = r->content_type;
+    ngx_str_t  accept = r->accept;
 
     if (ct.len == 0) {
         ngx_str_set(&ct, "application/jose+json");
+    }
+    if (accept.len == 0) {
+        ngx_str_set(&accept, "application/json");
     }
 
     /*
@@ -1331,7 +1711,7 @@ ngx_autocert_acme_build_request(ngx_autocert_acme_request_t *r)
         + (r->port != 443 ? sizeof(":65535") - 1 : 0)
         + sizeof(CRLF) - 1
         + sizeof("User-Agent: ngx-autocert" CRLF) - 1
-        + sizeof("Accept: application/json" CRLF) - 1
+        + sizeof("Accept: ") - 1 + accept.len + sizeof(CRLF) - 1
         + sizeof("Connection: close" CRLF) - 1
         + sizeof(CRLF) - 1;
 
@@ -1365,8 +1745,9 @@ ngx_autocert_acme_build_request(ngx_autocert_acme_request_t *r)
     p = ngx_cpymem(p, CRLF, sizeof(CRLF) - 1);
     p = ngx_cpymem(p, "User-Agent: ngx-autocert" CRLF,
                    sizeof("User-Agent: ngx-autocert" CRLF) - 1);
-    p = ngx_cpymem(p, "Accept: application/json" CRLF,
-                   sizeof("Accept: application/json" CRLF) - 1);
+    p = ngx_cpymem(p, "Accept: ", sizeof("Accept: ") - 1);
+    p = ngx_cpymem(p, accept.data, accept.len);
+    p = ngx_cpymem(p, CRLF, sizeof(CRLF) - 1);
     p = ngx_cpymem(p, "Connection: close" CRLF,
                    sizeof("Connection: close" CRLF) - 1);
 
@@ -1488,6 +1869,16 @@ ngx_autocert_acme_read_handler(ngx_event_t *ev)
         return;
     }
 
+    if (b == NULL) {
+        /* The request is still being sent, and the peer already sent something
+         * (TLS 1.3 session tickets, for one). The write handler reads it once
+         * the request is out; keep a level-triggered event off until then. */
+        if (ngx_handle_read_event(ev, 0) != NGX_OK) {
+            ngx_autocert_acme_finalize(r, NGX_ERROR);
+        }
+        return;
+    }
+
     for ( ;; ) {
 
         avail = b->end - b->last;
@@ -1595,9 +1986,22 @@ ngx_autocert_acme_read_handler(ngx_event_t *ev)
                 return;
             }
 
+            /* With no length the end of the connection is the end of the body,
+             * so only the TLS closure alert proves that nothing was cut off
+             * (RFC 9112 s9.8). */
+            if (r->content_length < 0 && !r->close_notify) {
+                ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                              "autocert: reply from \"%V\" may be cut off: it "
+                              "has no length and the connection closed without "
+                              "a TLS closure alert", &r->host);
+                ngx_autocert_acme_finalize(r, NGX_ERROR);
+                return;
+            }
+
             /* Connection: close framing — EOF marks end of body */
             r->body_out.data = b->start + r->body_offset;
             r->body_out.len = (b->last - b->start) - r->body_offset;
+            ngx_autocert_acme_log_get_status(r);
             ngx_autocert_acme_finalize(r, NGX_OK);
             return;
         }
@@ -1606,6 +2010,7 @@ ngx_autocert_acme_read_handler(ngx_event_t *ev)
 
         switch (ngx_autocert_acme_parse_response(r)) {
         case NGX_DONE:
+            ngx_autocert_acme_log_get_status(r);
             ngx_autocert_acme_finalize(r, NGX_OK);
             return;
         case NGX_ERROR:
@@ -1644,14 +2049,7 @@ ngx_autocert_memmem(u_char *hay, size_t n, const char *needle, size_t m)
 
 
 /*
- * Incremental response parse. Returns NGX_DONE when a complete response is
- * available (Content-Length satisfied), NGX_AGAIN to read more, or NGX_ERROR on
- * a malformed response (the caller finalizes; this never finalizes itself, so
- * the read loop never touches freed memory after an error). Minimal: status
- * line (HTTP/1.0|1.1 + 3-digit code), headers (Content-Length interpreted,
- * Transfer-Encoding: chunked decoded), then body by length or de-chunked.
- * Bodies with neither are framed by Connection: close and end at EOF (handled
- * in the read handler).
+ * Return the first value of a response header; see ngx_autocert_acme.h.
  */
 ngx_str_t *
 ngx_autocert_acme_header(ngx_autocert_acme_request_t *r, const char *name)
@@ -1679,66 +2077,104 @@ ngx_autocert_acme_header(ngx_autocert_acme_request_t *r, const char *name)
 }
 
 
+/*
+ * Incremental response parse. Returns NGX_DONE when a complete response is
+ * available (Content-Length satisfied), NGX_AGAIN to read more, or NGX_ERROR on
+ * a malformed response (the caller finalizes; this never finalizes itself, so
+ * the read loop never touches freed memory after an error). Minimal: status
+ * line (HTTP/1.0|1.1 + 3-digit code), headers (Content-Length interpreted,
+ * Transfer-Encoding: chunked decoded), then body by length or de-chunked.
+ * Bodies with neither are framed by Connection: close and end at EOF (handled
+ * in the read handler). Interim (1xx) replies before the final one are skipped.
+ */
 static ngx_int_t
 ngx_autocert_acme_parse_response(ngx_autocert_acme_request_t *r)
 {
     ngx_buf_t  *b = r->recv;
-    u_char     *line, *eol, *hdr_end, *limit;
+    u_char     *start, *line, *eol, *hdr_end, *limit;
     size_t      total;
 
     if (!r->headers_done) {
-        size_t  scan_from;
-        size_t  back;
+        size_t     scan_from;
+        size_t     back;
+        ngx_int_t  code;
+
+        /* cap on interim (1xx) header blocks skipped before the final one */
+        const size_t  interim_max = 16 * 1024;
 
         total = b->last - b->start;
 
-        /* Resume the CRLFCRLF search where the last read event left off
-         * instead of re-scanning from b->start every time (O(N^2) across
-         * incremental reads). Back off by up to (marker length - 1) bytes so
-         * a boundary split across two reads (e.g. "...CRLF" in one read,
-         * "CRLF..." in the next) is never skipped over. */
-        back = sizeof(CRLF CRLF) - 2;
-        scan_from = r->hdr_scan_pos > back ? r->hdr_scan_pos - back : 0;
+        /* Until the final header block is found, body_offset is the start of
+         * the block being read: 0, then the end of each skipped 1xx block. */
+        for ( ;; ) {
+            start = b->start + r->body_offset;
 
-        /* end of headers (CRLFCRLF) */
-        hdr_end = ngx_autocert_memmem(b->start + scan_from, total - scan_from,
-                                      CRLF CRLF, sizeof(CRLF CRLF) - 1);
-        if (hdr_end == NULL) {
-            /* Nothing to re-examine next time except the last (marker
-             * length - 1) bytes, which the backoff above re-includes. */
-            r->hdr_scan_pos = total;
-            return NGX_AGAIN;
-        }
-        hdr_end += sizeof(CRLF CRLF) - 1;
-        r->body_offset = hdr_end - b->start;
-        limit = hdr_end - (sizeof(CRLF) - 1);   /* last byte before CRLFCRLF */
+            /* Resume the CRLFCRLF search where the last read event left off
+             * instead of re-scanning from the block start every time (O(N^2)
+             * across incremental reads). Back off by up to (marker length - 1)
+             * bytes so a boundary split across two reads (e.g. "...CRLF" in
+             * one read, "CRLF..." in the next) is never skipped over, but not
+             * into a skipped block. */
+            back = sizeof(CRLF CRLF) - 2;
+            scan_from = r->hdr_scan_pos > back ? r->hdr_scan_pos - back : 0;
+            if (scan_from < r->body_offset) {
+                scan_from = r->body_offset;
+            }
 
-        /* status line: "HTTP/1.x SSS ..." */
-        eol = ngx_autocert_memmem(b->start, hdr_end - b->start, CRLF,
-                                  sizeof(CRLF) - 1);
-        if (eol == NULL
-            || eol - b->start < (ssize_t) (sizeof("HTTP/1.0 000") - 1)
-            || ngx_strncmp(b->start, "HTTP/1.", sizeof("HTTP/1.") - 1) != 0
-            || (b->start[7] != '0' && b->start[7] != '1')
-            || b->start[8] != ' ')
-        {
-            ngx_log_error(NGX_LOG_ERR, r->log, 0,
-                          "autocert: malformed status line from \"%V\"",
-                          &r->host);
-            return NGX_ERROR;
-        }
+            /* end of headers (CRLFCRLF) */
+            hdr_end = ngx_autocert_memmem(b->start + scan_from,
+                                          total - scan_from,
+                                          CRLF CRLF, sizeof(CRLF CRLF) - 1);
+            if (hdr_end == NULL) {
+                /* Nothing to re-examine next time except the last (marker
+                 * length - 1) bytes, which the backoff above re-includes. */
+                r->hdr_scan_pos = total;
+                return NGX_AGAIN;
+            }
+            hdr_end += sizeof(CRLF CRLF) - 1;
 
-        {
-            ngx_int_t  code = ngx_atoi(b->start + 9, 3);
+            /* status line: "HTTP/1.x SSS ..." */
+            eol = ngx_autocert_memmem(start, hdr_end - start, CRLF,
+                                      sizeof(CRLF) - 1);
+            if (eol == NULL
+                || eol - start < (ssize_t) (sizeof("HTTP/1.0 000") - 1)
+                || ngx_strncmp(start, "HTTP/1.", sizeof("HTTP/1.") - 1) != 0
+                || (start[7] != '0' && start[7] != '1')
+                || start[8] != ' ')
+            {
+                ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                              "autocert: malformed status line from \"%V\"",
+                              &r->host);
+                return NGX_ERROR;
+            }
 
-            if (code == NGX_ERROR || code < 100 || code > 599) {
+            code = ngx_atoi(start + 9, 3);
+
+            /* 101 is never valid here: the request does not send Upgrade. */
+            if (code == NGX_ERROR || code < 100 || code > 599 || code == 101) {
                 ngx_log_error( NGX_LOG_ERR, r->log, 0,
                                "autocert: bad status code from \"%V\"",
                                &r->host );
                 return NGX_ERROR;
             }
-            r->status = (ngx_uint_t) code;
+
+            r->body_offset = hdr_end - b->start;
+
+            if (code >= 200) {
+                break;
+            }
+
+            /* interim reply (RFC 9110 s15.2): drop it with its headers */
+            if (r->body_offset > interim_max) {
+                ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                              "autocert: too many interim replies from \"%V\"",
+                              &r->host);
+                return NGX_ERROR;
+            }
         }
+
+        r->status = (ngx_uint_t) code;
+        limit = hdr_end - (sizeof(CRLF) - 1);   /* last byte before CRLFCRLF */
 
         /* scan header lines */
         r->headers = ngx_array_create(r->pool, 8,
@@ -1749,7 +2185,7 @@ ngx_autocert_acme_parse_response(ngx_autocert_acme_request_t *r)
 
         line = eol + sizeof(CRLF) - 1;
         while (line < limit) {
-            u_char  *colon;
+            u_char  *colon, *vend;
 
             eol = ngx_autocert_memmem(line, limit - line, CRLF,
                                       sizeof(CRLF) - 1);
@@ -1757,16 +2193,20 @@ ngx_autocert_acme_parse_response(ngx_autocert_acme_request_t *r)
                 eol = limit;
             }
 
+            /* end of the value, without trailing blanks */
+            vend = eol;
+            while (vend > line && (vend[-1] == ' ' || vend[-1] == '\t')) {
+                vend--;
+            }
+
             /* capture "Name: value" generically (value LWS-trimmed). A line
              * without a colon is malformed; skip it rather than abort. */
             colon = ngx_autocert_memmem(line, eol - line, ":", 1);
             if (colon != NULL && colon > line) {
                 ngx_autocert_acme_header_t  *h;
-                u_char                      *v = colon + 1, *vend = eol;
+                u_char                      *v = colon + 1;
 
                 while (v < vend && (*v == ' ' || *v == '\t')) v++;
-                while ( vend > v && ( vend[-1] == ' ' || vend[-1] == '\t' ) )
-                    vend--;
 
                 h = ngx_array_push(r->headers);
                 if (h == NULL) {
@@ -1796,8 +2236,8 @@ ngx_autocert_acme_parse_response(ngx_autocert_acme_request_t *r)
                 u_char  *v = line + sizeof("Content-Length:") - 1;
                 off_t    cl;
 
-                while (v < eol && (*v == ' ' || *v == '\t')) v++;
-                cl = ngx_atoof(v, eol - v);
+                while (v < vend && (*v == ' ' || *v == '\t')) v++;
+                cl = ngx_atoof(v, vend - v);
                 if (cl == NGX_ERROR || cl < 0
                     || (r->content_length >= 0 && r->content_length != cl))
                 {
@@ -1817,12 +2257,12 @@ ngx_autocert_acme_parse_response(ngx_autocert_acme_request_t *r)
                             0 ) {
                 u_char  *v = line + sizeof("Transfer-Encoding:") - 1;
 
-                while (v < eol && (*v == ' ' || *v == '\t')) v++;
+                while (v < vend && (*v == ' ' || *v == '\t')) v++;
 
                 /* Only "chunked" is supported (some ACME servers — Pebble — use
                  * it for the certificate download). Any other coding is
                  * rejected rather than mis-framed. */
-                if ((size_t) (eol - v) == sizeof("chunked") - 1
+                if ((size_t) (vend - v) == sizeof("chunked") - 1
                     && ngx_strncasecmp(v, (u_char *) "chunked",
                                        sizeof("chunked") - 1) == 0)
                 {
@@ -1853,7 +2293,14 @@ ngx_autocert_acme_parse_response(ngx_autocert_acme_request_t *r)
 
     /* chunked transfer-coding (RFC 7230 §4.1): decode the accumulated body. */
     if (r->chunked) {
-        return ngx_autocert_acme_dechunk(r);
+        ngx_int_t  rc = ngx_autocert_acme_dechunk(r);
+
+        if (rc == NGX_ERROR) {
+            ngx_log_error(NGX_LOG_ERR, r->log, 0,
+                          "autocert: cannot decode the chunked body from "
+                          "\"%V\"", &r->host);
+        }
+        return rc;
     }
 
     /* body by Content-Length */
@@ -1866,6 +2313,13 @@ ngx_autocert_acme_parse_response(ngx_autocert_acme_request_t *r)
             return NGX_DONE;
         }
         return NGX_AGAIN;
+    }
+
+    /* a 204 never has a body, so there is nothing to wait for */
+    if (r->status == 204) {
+        r->body_out.data = b->start + r->body_offset;
+        r->body_out.len = 0;
+        return NGX_DONE;
     }
 
     /* no Content-Length: wait for EOF (handled in read handler) */
@@ -2026,7 +2480,6 @@ trailers:
                     && eol == p)
                 {
                     /* genuine empty line: end of trailers, end of message */
-                    p = eol + sizeof(CRLF) - 1;
                     break;
                 }
                 /* a trailer field line; skip it and look for the next one */
@@ -2095,9 +2548,7 @@ ngx_autocert_acme_finalize(ngx_autocert_acme_request_t *r, ngx_int_t rc)
     }
     r->done = 1;
 
-    if (r == ngx_autocert_acme_inflight) {
-        ngx_autocert_acme_inflight = NULL;
-    }
+    ngx_autocert_acme_untrack(r);
 
     if (r->resolve) {
         ngx_resolve_name_done(r->resolve);

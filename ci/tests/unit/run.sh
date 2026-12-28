@@ -22,12 +22,14 @@ fi
 
 # Compiler + optional sanitizer instrumentation. Default (CC unset, SANITIZE
 # unset) uses the historical `gcc` default: CC resolves once to that executable
-# and both flag/lib additions are empty strings.
+# and the sanitizer flags are an empty string.
 #
 # SANITIZE=1 (or any non-empty value) turns on ASan+UBSan for the WHOLE suite
 # (same flags ci/tests/unit/run-asan.sh already uses for its one test), so the
 # same 12-binary suite this script runs by default can also run instrumented,
 # rather than maintaining a second parallel script per binary.
+# The flags are on every link command too, so the compiler picks its own
+# runtime; naming gcc's -lasan breaks a clang build.
 CC="${CC:-gcc}"
 if ! SELECTED_CC="$(command -v -- "$CC")"; then
 	echo "✗ selected compiler is not executable: $CC" >&2
@@ -35,10 +37,8 @@ if ! SELECTED_CC="$(command -v -- "$CC")"; then
 fi
 CC="$SELECTED_CC"
 SANITIZE_CFLAGS=""
-SANITIZE_LIBS=""
 if [ -n "${SANITIZE:-}" ]; then
 	SANITIZE_CFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
-	SANITIZE_LIBS="-lasan -lubsan"
 fi
 # EXTRA_CFLAGS: free-form additional compiler flags (e.g. -O1 -g3), applied to
 # every compile/link invocation alongside SANITIZE_CFLAGS. Empty by default.
@@ -55,8 +55,13 @@ run_acme_ssl_cleanup() (
 	# shellcheck source=ci/tests/unit/lib/slice.sh
 	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
 	src="$WORKSPACE/src/ngx_autocert_acme.c"
-	for fn in ngx_autocert_acme_connect ngx_autocert_acme_connect_handler \
-		ngx_autocert_acme_ssl_init ngx_autocert_acme_finalize; do
+	for fn in ngx_autocert_acme_track ngx_autocert_acme_untrack \
+		ngx_autocert_acme_total_handler ngx_autocert_acme_ssl_msg \
+		ngx_autocert_acme_cancel_inflight \
+		ngx_autocert_acme_connect_next ngx_autocert_acme_connect \
+		ngx_autocert_acme_connect_handler ngx_autocert_acme_connect_failed \
+		ngx_autocert_acme_ssl_init ngx_autocert_acme_finalize \
+		ngx_autocert_acme_request ngx_autocert_acme_resolve_handler; do
 		if ! start="$(slice_find_start "$src" "$fn")" ||
 			! slice_function "$src" "$start" "$fn"; then
 			echo "Could not slice $fn from $src" >&2
@@ -68,7 +73,7 @@ run_acme_ssl_cleanup() (
 	# shellcheck disable=SC2086
 	"$CC" -std=c11 -O2 -pedantic -Wall -Wextra -Werror $SANITIZE_CFLAGS $EXTRA_CFLAGS \
 		-I"$build" -o "$build/test_acme_ssl_cleanup" \
-		"$WORKSPACE/ci/tests/unit/test_acme_ssl_cleanup.c" -lssl -lcrypto $SANITIZE_LIBS
+		"$WORKSPACE/ci/tests/unit/test_acme_ssl_cleanup.c" -lssl -lcrypto
 	"$build/test_acme_ssl_cleanup"
 )
 
@@ -137,7 +142,7 @@ STORE_OBJS="$BASE_OBJS $NGX/objs/src/core/ngx_slab.o \
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -DNGX_AUTOCERT_TEST_FAULTS $CORE_INC -o test_crypto \
 	"$WORKSPACE/ci/tests/unit/test_crypto.c" \
 	"$WORKSPACE/src/ngx_http_autocert_crypto.c" \
-	$INET_OBJS -lssl -lcrypto $SANITIZE_LIBS
+	$INET_OBJS -lssl -lcrypto
 rm -f mldsa65-jws.spki.der mldsa65-jws.tbs mldsa65-jws.sig mldsa65-jws.bad
 ./test_crypto
 
@@ -175,7 +180,7 @@ fi
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -o test_json \
 	"$WORKSPACE/ci/tests/unit/test_json.c" \
 	"$WORKSPACE/src/ngx_autocert_json.c" \
-	$BASE_OBJS $SANITIZE_LIBS
+	$BASE_OBJS -Wl,--wrap=ngx_pnalloc
 ./test_json
 
 HTTP_INC="-I$NGX/src/core -I$NGX/src/event -I$NGX/src/event/modules \
@@ -186,8 +191,25 @@ IPIDENT_OBJS="$NGX/objs/src/core/ngx_string.o $NGX/objs/src/core/ngx_inet.o \
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $HTTP_INC -o test_ipident \
 	"$WORKSPACE/ci/tests/unit/test_ipident.c" \
-	$IPIDENT_OBJS -lssl -lcrypto $SANITIZE_LIBS
+	$IPIDENT_OBJS -lssl -lcrypto
 ./test_ipident
+
+# The same name check where the order calls it: ngx_autocert_order_validate_cert()
+# is sliced from the shipped order source, so dropping the call fails here.
+bash "$WORKSPACE/ci/tests/unit/extract_validate_cert.sh"
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $HTTP_INC \
+	-I"$WORKSPACE/ci/tests/unit" -o test_validate_cert \
+	"$WORKSPACE/ci/tests/unit/test_validate_cert.c" \
+	$IPIDENT_OBJS -lssl -lcrypto
+./test_validate_cert
+
+# resolv.conf parsing for the default resolver (ngx_autocert_resolvconf.h).
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -o test_resolvconf \
+	"$WORKSPACE/ci/tests/unit/test_resolvconf.c" \
+	$IPIDENT_OBJS
+./test_resolvconf
 
 # Self-contained: the parser bodies are sliced from the shipped
 # ngx_autocert_acme.c by extract_http.sh and compiled against the
@@ -196,7 +218,7 @@ IPIDENT_OBJS="$NGX/objs/src/core/ngx_string.o $NGX/objs/src/core/ngx_inet.o \
 bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -I"$WORKSPACE" \
-	-o test_http "$WORKSPACE/ci/tests/unit/test_http.c" $SANITIZE_LIBS
+	-o test_http "$WORKSPACE/ci/tests/unit/test_http.c"
 ./test_http
 
 # The store source carries an (intentional) unused init-zone `data`
@@ -210,24 +232,29 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 	"$WORKSPACE/ci/tests/unit/test_challenge.c" \
 	-o test_challenge_tu.o
 # shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_challenge test_challenge_tu.o challenge.o $STORE_OBJS $SANITIZE_LIBS
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_challenge test_challenge_tu.o challenge.o $STORE_OBJS
 ./test_challenge
 
 # autolabel A1: runtime cert-request registry. Owner/consumer is
 # selected by which init callback runs; the `data` param carries the
 # OLD cycle's shm header on nginx's zone-reuse (reload) path and is
 # adopted, which the reload tests here exercise.
+# The test includes the production TU; requests.o is for test_alpn below. The
+# second build selects the claim format of a 32-bit time_t.
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -c \
 	"$WORKSPACE/src/ngx_autocert_requests.c" -o requests.o
-# shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -c \
-	"$WORKSPACE/ci/tests/unit/test_requests.c" \
-	-o test_requests_tu.o
-# shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_requests test_requests_tu.o requests.o \
-	$STORE_OBJS $SANITIZE_LIBS -Wl,--wrap=ngx_log_error_core,--wrap=ngx_pnalloc
-./test_requests
+for time_t_size in 8 4; do
+	# shellcheck disable=SC2086
+	"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -DNGX_TIME_T_SIZE=$time_t_size \
+		-Wall -Wextra -Werror $CORE_INC -c \
+		"$WORKSPACE/ci/tests/unit/test_requests.c" \
+		-o test_requests_tu.o
+	# shellcheck disable=SC2086
+	"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_requests test_requests_tu.o \
+		$STORE_OBJS -Wl,--wrap=ngx_pnalloc
+	./test_requests
+done
 
 # autolabel A3.4: pure rate-cap + wildcard-cover primitives
 # (ngx_autocert_ratecap.h). Header-only; the test provides link stubs
@@ -237,7 +264,7 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_ratecap.c" \
-	"$NGX/objs/src/core/ngx_string.o" -o test_ratecap $SANITIZE_LIBS
+	"$NGX/objs/src/core/ngx_string.o" -o test_ratecap
 ./test_ratecap
 
 # Per-worker per-second cap on synchronous cert loads on the TLS handshake path
@@ -246,7 +273,7 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_loadcap.c" \
-	"$NGX/objs/src/core/ngx_string.o" -o test_loadcap $SANITIZE_LIBS
+	"$NGX/objs/src/core/ngx_string.o" -o test_loadcap
 ./test_loadcap
 
 # F4: pure seconds->ms clamp used for resolver_timeout (and matching the
@@ -257,7 +284,7 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_timeconv.c" \
-	"$NGX/objs/src/core/ngx_string.o" -o test_timeconv $SANITIZE_LIBS
+	"$NGX/objs/src/core/ngx_string.o" -o test_timeconv
 ./test_timeconv
 
 # PQC-11a: pure ML-DSA-65 snapshot renewal-window arithmetic
@@ -266,8 +293,28 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_pqdue.c" \
-	"$NGX/objs/src/core/ngx_string.o" -o test_pqdue $SANITIZE_LIBS
+	"$NGX/objs/src/core/ngx_string.o" -o test_pqdue
 ./test_pqdue
+
+# autocert_metrics Prometheus text writer and label escaping
+# (ngx_autocert_metrics_fmt.h), checked by a strict 0.0.4 reader in the test.
+# Header-only; links ONLY ngx_string.o, same idiom as test_pqdue.c above.
+# The sync pass is static in ngx_autocert_metrics.c: slice it, do not copy it.
+(
+	# shellcheck source=ci/tests/unit/lib/slice.sh
+	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
+	src="$WORKSPACE/src/ngx_autocert_metrics.c"
+	for fn in ngx_autocert_metrics_key_types ngx_autocert_metrics_sync_pass \
+		ngx_autocert_metrics_pq_certid; do
+		start=$(slice_find_start "$src" "$fn") &&
+			slice_function "$src" "$start" "$fn" || exit 1
+	done
+) >"$WORKSPACE/ci/tests/unit/generated_metrics_sync.inc"
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
+	"$WORKSPACE/ci/tests/unit/test_metrics.c" \
+	"$NGX/objs/src/core/ngx_string.o" -o test_metrics
+./test_metrics
 
 # PQC-11c: RFC 9773 ARI CertID encoder, RFC 3339 parser, suggestedWindow
 # validator and Retry-After clamp (ngx_autocert_ari.h). Header-only; needs the
@@ -276,7 +323,7 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC -o test_ari \
 	"$WORKSPACE/ci/tests/unit/test_ari.c" \
 	"$WORKSPACE/src/ngx_autocert_json.c" \
-	$BASE_OBJS "$NGX/objs/src/core/ngx_parse_time.o" $SANITIZE_LIBS
+	$BASE_OBJS "$NGX/objs/src/core/ngx_parse_time.o"
 ./test_ari
 
 # A6 runtime-marker open semantics. Pure syscall-contract test (no nginx
@@ -288,13 +335,42 @@ bash "$WORKSPACE/ci/fuzz/extract_http.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_marker_open.c" \
-	-o test_marker_open $SANITIZE_LIBS
+	-o test_marker_open
 ./test_marker_open
 
 # Runtime store/swap/cleanup and completion-marker helpers, including
 # consecutive secure/certbot renewals and failed-transaction/trust controls.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_runtime_store.sh"
+
+# ML-DSA-65 failure history and the next renewalInfo fetch.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_pq_sched.sh"
+
+# When the next sweep is armed: passed renewal deadlines and failure backoff.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_sched_rearm.sh"
+
+# The ML-DSA-65 metric hooks, driven by the driver code that calls them.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_pq_hooks.sh"
+
+# PQ snapshot publication on real files: stages left by a crash.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_pq_publish.sh"
+
+# When a CA is asked for an account again: doubling, Retry-After, outages.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_bootstrap_delay.sh"
+
+# Stop or break the save of an account key at every step, then start again.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_account_key.sh"
+
+# The same for the driver's part without renameat2(): an interrupted store
+# update at start, and the move of the legacy account key.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_driver_recover.sh"
 
 # Compare the publisher's diagnostic with the add-hook owner without spawning it.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
@@ -303,6 +379,15 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 # Exercise authorization challenge selection without a server or a CA.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_order_challenges.sh"
+
+# An order that waits for its CA: who has the key, and when it goes on.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_parked.sh"
+
+# A CA that refuses the CSR: one P-256 step for the default key, at most three
+# finalize requests, and every key freed and wiped.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_key_fallback.sh"
 
 # Store cert retrieval: ngx_autocert_open_file_path (ngx_autocert_shared.h)
 # is the fd-pinned open the serve path uses to read a leaf out of the
@@ -317,7 +402,7 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_store_open.c" \
-	"$NGX/objs/src/core/ngx_string.o" -o test_store_open $SANITIZE_LIBS
+	"$NGX/objs/src/core/ngx_string.o" -o test_store_open
 ./test_store_open
 
 # Store-directory / serving-key ownership guard (ngx_autocert_check_owner_mode,
@@ -328,10 +413,19 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 # who owns the inode or what it is writable by -- this guard closes that gap.
 # Exercises real owner-only / group-writable / world-readable dirs and files
 # in a temp tree.
+# The test compiles the guard a second time, sliced, over an injected owner.
+(
+	# shellcheck source=ci/tests/unit/lib/slice.sh
+	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
+	src="$WORKSPACE/src/ngx_autocert_shared.h"
+	start=$(slice_find_start "$src" ngx_autocert_check_owner_mode)
+	echo "static ngx_int_t"
+	slice_function "$src" "$((start + 1))" ngx_autocert_check_owner_mode
+) >owner_mode.inc
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC \
-	"$WORKSPACE/ci/tests/unit/test_owner_mode.c" \
-	"$NGX/objs/src/core/ngx_string.o" -o test_owner_mode $SANITIZE_LIBS
+	-I. "$WORKSPACE/ci/tests/unit/test_owner_mode.c" \
+	"$NGX/objs/src/core/ngx_string.o" -o test_owner_mode
 ./test_owner_mode
 
 # win32 root-splitting classifier (ngx_autocert_win32_classify_root, W5g):
@@ -344,7 +438,7 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_win32_split_root.c" \
-	"$NGX/objs/src/core/ngx_string.o" -o test_win32_split_root $SANITIZE_LIBS
+	"$NGX/objs/src/core/ngx_string.o" -o test_win32_split_root
 ./test_win32_split_root
 
 # win32 command-line quoting (ngx_autocert_win32_quote_arg, W8): the
@@ -356,7 +450,7 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_win32_quote_arg.c" \
-	"$NGX/objs/src/core/ngx_string.o" -o test_win32_quote_arg $SANITIZE_LIBS
+	"$NGX/objs/src/core/ngx_string.o" -o test_win32_quote_arg
 ./test_win32_quote_arg
 
 # dns-01 hooks share one order across add/remove invocations.  The timeout
@@ -374,7 +468,7 @@ bash "$WORKSPACE/ci/tests/unit/assert_dns_hook_timeout_reset.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_win32_singleton_name.c" \
-	"$NGX/objs/src/core/ngx_string.o" -o test_win32_singleton_name $SANITIZE_LIBS
+	"$NGX/objs/src/core/ngx_string.o" -o test_win32_singleton_name
 ./test_win32_singleton_name
 
 # win32 WaitForSingleObject() result -> singleton-acquisition VERDICT mapping
@@ -388,7 +482,7 @@ bash "$WORKSPACE/ci/tests/unit/assert_dns_hook_timeout_reset.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_win32_mutex_verdict.c" \
-	-o test_win32_mutex_verdict $SANITIZE_LIBS
+	-o test_win32_mutex_verdict
 ./test_win32_mutex_verdict
 
 # win32 DACL-ACE-tuple -> POSIX group/other permission-bit decision core
@@ -405,7 +499,7 @@ bash "$WORKSPACE/ci/tests/unit/assert_dns_hook_timeout_reset.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_win32_dacl_mode.c" \
-	-o test_win32_dacl_mode $SANITIZE_LIBS
+	-o test_win32_dacl_mode
 ./test_win32_dacl_mode
 
 # FILE_RENAME_INFORMATION / FILE_LINK_INFORMATION variable-length-buffer
@@ -423,7 +517,7 @@ bash "$WORKSPACE/ci/tests/unit/assert_dns_hook_timeout_reset.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_win32_rename_info_layout.c" \
-	"$NGX/objs/src/core/ngx_string.o" -o test_win32_rename_info_layout $SANITIZE_LIBS
+	"$NGX/objs/src/core/ngx_string.o" -o test_win32_rename_info_layout
 ./test_win32_rename_info_layout
 
 # shellcheck disable=SC2086
@@ -440,8 +534,8 @@ bash "$WORKSPACE/ci/tests/unit/assert_dns_hook_timeout_reset.sh"
 	"$WORKSPACE/src/ngx_http_autocert_crypto.c" -o alpn_crypto.o
 # Wrap only the ALPN test binary for allocation and owner-liveness controls.
 # shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_alpn test_alpn_tu.o alpn.o alpn_crypto.o \
-	$STORE_OBJS "$NGX/objs/src/core/ngx_inet.o" -lssl -lcrypto $SANITIZE_LIBS \
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_alpn test_alpn_tu.o alpn.o requests.o alpn_crypto.o \
+	$STORE_OBJS "$NGX/objs/src/core/ngx_inet.o" -lssl -lcrypto \
 	-Wl,--wrap=ngx_pnalloc -Wl,--wrap=ngx_shmtx_lock -Wl,--wrap=kill
 ./test_alpn
 
@@ -455,7 +549,7 @@ cd "$WORKSPACE"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC -o "$BUILD_DIR/test_cert_time" \
 	"$WORKSPACE/ci/tests/unit/test_cert_time.c" \
-	$INET_OBJS -lssl -lcrypto $SANITIZE_LIBS
+	$INET_OBJS -lssl -lcrypto
 "$BUILD_DIR/test_cert_time"
 
 # Renewal read verdict: slice the driver's pure four-way certificate-read
@@ -485,7 +579,7 @@ trap - EXIT
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
 	-I"$WORKSPACE/ci/tests/unit" -o "$BUILD_DIR/test_cert_read_due" \
-	"$WORKSPACE/ci/tests/unit/test_cert_read_due.c" $SANITIZE_LIBS
+	"$WORKSPACE/ci/tests/unit/test_cert_read_due.c"
 "$BUILD_DIR/test_cert_read_due"
 
 # Slice ngx_autocert_account_json_safe + ngx_autocert_account_log_safe from
@@ -501,7 +595,7 @@ bash ci/tests/unit/extract_jsonsafe.sh
 	"$WORKSPACE/ci/tests/unit/test_account_jsonsafe.c" \
 	"$NGX/objs/src/core/ngx_string.o" \
 	"$NGX/objs/src/core/ngx_palloc.o" \
-	"$NGX/objs/src/os/unix/ngx_alloc.o" $SANITIZE_LIBS
+	"$NGX/objs/src/os/unix/ngx_alloc.o"
 "$BUILD_DIR/test_account_jsonsafe"
 
 # Slice ngx_autocert_acme_log_safe from the shipped acme source. This helper
@@ -522,22 +616,24 @@ bash ci/tests/unit/extract_acme_logsafe.sh
 	"$WORKSPACE/ci/tests/unit/test_acme_logsafe.c" \
 	"$NGX/objs/src/core/ngx_string.o" \
 	"$NGX/objs/src/core/ngx_palloc.o" \
-	"$NGX/objs/src/os/unix/ngx_alloc.o" $SANITIZE_LIBS
+	"$NGX/objs/src/os/unix/ngx_alloc.o"
 "$BUILD_DIR/test_acme_logsafe"
 
-# Slice the URL comparison helpers from the shipped acme and account sources.
-# A 409 keyChange reply discards the pending account key only when its
+# Slice the URL comparison helpers from the shipped acme, account and order
+# sources. A 409 keyChange reply discards the pending account key only when its
 # Location is shown to name another account; a failed comparison or a URL
-# outside the RFC 3986 grammar stays unknown. The test wraps ngx_pnalloc to
-# fail one allocation. Same stub-link idiom as test_acme_logsafe.c.
+# outside the RFC 3986 grammar stays unknown. An alternate certificate link
+# outside that grammar takes no slot. The test wraps ngx_pnalloc to fail one
+# allocation. Same stub-link idiom as test_acme_logsafe.c.
 bash ci/tests/unit/extract_acme_urlcmp.sh
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -Ici/tests/unit $CORE_INC \
 	-o "$BUILD_DIR/test_acme_urlcmp" \
 	"$WORKSPACE/ci/tests/unit/test_acme_urlcmp.c" \
 	"$NGX/objs/src/core/ngx_string.o" \
+	"$NGX/objs/src/core/ngx_inet.o" \
 	"$NGX/objs/src/core/ngx_palloc.o" \
-	"$NGX/objs/src/os/unix/ngx_alloc.o" $SANITIZE_LIBS
+	"$NGX/objs/src/os/unix/ngx_alloc.o"
 "$BUILD_DIR/test_acme_urlcmp"
 
 # Cert-cache freshness key (audit MINOR): mtime alone is whole-second
@@ -553,27 +649,28 @@ bash "$WORKSPACE/ci/tests/unit/extract_slotfresh.sh"
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror -Ici/tests/unit -I"$WORKSPACE" \
 	$CORE_INC \
 	-o "$BUILD_DIR/test_slot_fresh" \
-	"$WORKSPACE/ci/tests/unit/test_slot_fresh.c" -lssl -lcrypto $SANITIZE_LIBS
+	"$WORKSPACE/ci/tests/unit/test_slot_fresh.c" -lssl -lcrypto
 "$BUILD_DIR/test_slot_fresh"
 
 # Retry-After HTTP-date shape (PQ alternates): ngx_parse_http_time ignores the
 # zone and trailing text, so the order checks the exact RFC 9110 forms first.
-# Slices the two pure checks from the shipped ngx_autocert_order.c.
+# Slices the two pure checks and the delay taken from a Retry-After value from
+# the shipped ngx_autocert_order.c.
 bash "$WORKSPACE/ci/tests/unit/extract_http_date.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -Ici/tests/unit \
 	$CORE_INC \
 	-o "$BUILD_DIR/test_http_date" \
-	"$WORKSPACE/ci/tests/unit/test_http_date.c" $SANITIZE_LIBS
+	"$WORKSPACE/ci/tests/unit/test_http_date.c" \
+	"$NGX/objs/src/core/ngx_string.o" "$NGX/objs/src/core/ngx_parse_time.o"
 "$BUILD_DIR/test_http_date"
 
 # Actual cert callback + runtime TTL/GC churn, allocation faults and SSL refs.
 env NGX_BUILD_DIR="$NGX" CC="$CC" SANITIZE_CFLAGS="$SANITIZE_CFLAGS" \
-    SANITIZE_LIBS="$SANITIZE_LIBS" EXTRA_CFLAGS="$EXTRA_CFLAGS" \
+    EXTRA_CFLAGS="$EXTRA_CFLAGS" \
     bash "$WORKSPACE/ci/tests/unit/test_worker_cache.sh"
 if [ "${WORKER_CACHE_STRICT:-0}" = 1 ]; then
     env NGX_BUILD_DIR="$NGX" CC="$CC" SANITIZE_CFLAGS="$SANITIZE_CFLAGS" \
-        SANITIZE_LIBS="$SANITIZE_LIBS" \
         EXTRA_CFLAGS="$EXTRA_CFLAGS -DCACHE_TEST_EXPECT_STRICT=1 -DNGX_AUTOCERT_TEST=1 -DNGX_AUTOCERT_TEST_PQC_REQUIRE=1 -DNGX_AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1" \
         bash "$WORKSPACE/ci/tests/unit/test_worker_cache.sh"
 fi
@@ -585,7 +682,7 @@ fi
 # The pid is now handed to a module-scoped table reaped by a standalone
 # WNOHANG timer. The table is static inside ngx_autocert_order.c -- the ACME
 # order state machine, far too heavy to include-shim -- so extract_orphan.sh
-# slices just the table, add() and reap() out of the shipped source. waitpid is
+# slices the table, add(), reap() and its timer out of the shipped source. waitpid is
 # injected, so "child that never exits" is modelled exactly, and the fake
 # waitpid FAILS the run if the reaper ever asks for a blocking wait. No nginx
 # objects: the slice touches only ngx_str/ngx_log declarations, and this TU
@@ -595,7 +692,7 @@ bash "$WORKSPACE/ci/tests/unit/extract_orphan.sh"
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror -Ici/tests/unit -I"$WORKSPACE" \
 	$CORE_INC \
 	-o "$BUILD_DIR/test_orphan_reap" \
-	"$WORKSPACE/ci/tests/unit/test_orphan_reap.c" $SANITIZE_LIBS
+	"$WORKSPACE/ci/tests/unit/test_orphan_reap.c"
 "$BUILD_DIR/test_orphan_reap"
 
 # A6 chunked runtime-marker store walk (audit MINOR/Performance):
@@ -642,7 +739,7 @@ bash "$WORKSPACE/ci/tests/unit/extract_seedchunk.sh"
 	$CORE_INC \
 	-o "$BUILD_DIR/test_seed_chunk" \
 	"$WORKSPACE/ci/tests/unit/test_seed_chunk.c" \
-	"$NGX/objs/src/core/ngx_string.o" $SANITIZE_LIBS -Wl,--wrap=readdir64
+	"$NGX/objs/src/core/ngx_string.o" -Wl,--wrap=readdir64
 WORKSPACE="$WORKSPACE" "$BUILD_DIR/test_seed_chunk"
 
 # win32 store-scan enumeration: the EOF-vs-error channel
@@ -670,8 +767,42 @@ bash "$WORKSPACE/ci/tests/unit/extract_win32_readdir.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror -Ici/tests/unit \
 	-o "$BUILD_DIR/test_win32_readdir_err" \
-	"$WORKSPACE/ci/tests/unit/test_win32_readdir_err.c" $SANITIZE_LIBS
+	"$WORKSPACE/ci/tests/unit/test_win32_readdir_err.c"
 "$BUILD_DIR/test_win32_readdir_err"
+
+# win32 file replacement while a reader has the live file open
+# (ngx_autocert_renameat2). Same host-slice approach as the test above: the
+# production function, its status tables and the wire-offset macro run against
+# a small in-memory model of NtSetInformationFile.
+bash "$WORKSPACE/ci/tests/unit/extract_win32_rename.sh"
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror \
+	-Ici/tests/unit \
+	-o "$BUILD_DIR/test_win32_rename_replace" \
+	"$WORKSPACE/ci/tests/unit/test_win32_rename_replace.c"
+"$BUILD_DIR/test_win32_rename_replace"
+
+# win32 owner of the store, the keys and the snapshots: the stat shim has no
+# uid, so ngx_autocert_owner_check() compares SIDs. Same host-slice approach, with
+# stand-ins for the security and token calls. The extract script also refuses
+# a new comparison with the placeholder uid anywhere in src/*.c.
+bash "$WORKSPACE/ci/tests/unit/extract_win32_owner.sh"
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC \
+	-Ici/tests/unit \
+	-o "$BUILD_DIR/test_win32_owner_sid" \
+	"$WORKSPACE/ci/tests/unit/test_win32_owner_sid.c"
+"$BUILD_DIR/test_win32_owner_sid"
+
+# win32 lock, flush, truncate, open, link, store path and mutex shims: the
+# errors they report and the access they ask for. Same host-slice approach.
+bash "$WORKSPACE/ci/tests/unit/extract_win32_shim.sh"
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror \
+	-Ici/tests/unit \
+	-o "$BUILD_DIR/test_win32_shim" \
+	"$WORKSPACE/ci/tests/unit/test_win32_shim.c"
+"$BUILD_DIR/test_win32_shim"
 
 # Config-time name/contact validation (audit MINOR): server_name/
 # autocert_wildcard values land verbatim, unescaped, in the ACME newOrder
@@ -685,10 +816,20 @@ bash "$WORKSPACE/ci/tests/unit/extract_win32_readdir.sh"
 # ("*.example.com") and a punycode label ("xn--...") MUST still be accepted
 # -- an over-strict gate here breaks a working config, which is worse than
 # the bug this closes.
+(
+	# shellcheck source=ci/tests/unit/lib/slice.sh
+	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
+	src="$WORKSPACE/src/ngx_http_autocert_module.c"
+	for fn in ngx_http_autocert_sni_server ngx_http_autocert_listener_answers \
+		ngx_http_autocert_ip_tls443; do
+		start=$(slice_find_start "$src" "$fn")
+		slice_function "$src" "$start" "$fn"
+	done
+) >"$BUILD_DIR/generated_reverse_sni.inc"
 # shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -Ici/tests/unit -I"$WORKSPACE" $HTTP_INC \
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -Ici/tests/unit -I"$WORKSPACE" -I"$BUILD_DIR" $HTTP_INC \
 	-o "$BUILD_DIR/test_name_valid" \
-	"$WORKSPACE/ci/tests/unit/test_name_valid.c" -lssl -lcrypto $SANITIZE_LIBS
+	"$WORKSPACE/ci/tests/unit/test_name_valid.c" $INET_OBJS -lssl -lcrypto
 "$BUILD_DIR/test_name_valid"
 
 # Off-event-loop RSA certificate-key generation (ledger MINOR):
@@ -715,7 +856,7 @@ bash "$WORKSPACE/ci/tests/unit/extract_keygen.sh"
 	$HTTP_INC \
 	-o "$BUILD_DIR/test_keygen_offload" \
 	"$WORKSPACE/ci/tests/unit/test_keygen_offload.c" \
-	$INET_OBJS -lssl -lcrypto $SANITIZE_LIBS
+	$INET_OBJS -lssl -lcrypto
 "$BUILD_DIR/test_keygen_offload"
 
 # Negative-control coverage for ci/tests/unit/lib/slice.sh, the shared

@@ -1,4 +1,4 @@
-# sync-sha: d5f231e9ca0f0d401376b63b9c3d7464291257a77465e16ce2c24acdccc86975
+# sync-sha: 588e9360b74a7c7d26461b1562931675cca147809ebfbeb43558131c54d12a58
 name: Run a Pebble e2e test
 description: >
   Shared setup for the Pebble end-to-end jobs: checkout is done by the caller,
@@ -52,23 +52,29 @@ runs:
 
     - name: Run ${{ inputs.script }} against ${{ inputs.flavor }}
       shell: bash
+      env:
+        IN_DIR: ${{ inputs.dir }}
+        IN_FLAVOR: ${{ inputs.flavor }}
+        IN_SCRIPT: ${{ inputs.script }}
+        IN_SUDO: ${{ inputs.sudo }}
+        IN_CERT_CASE: ${{ inputs.cert_case }}
       run: |
         set -euo pipefail
-        NGX="$GITHUB_WORKSPACE/${{ inputs.dir }}"
+        NGX="$GITHUB_WORKSPACE/${IN_DIR}"
         # nginx ships objs/nginx; angie ships objs/angie. The test scripts pick
         # the right binary from NGX_BUILD_DIR too, but run-e2e needs the path to
         # chmod + to pass SERVER_BIN explicitly.
         # Artifacts don't preserve the exec bit, so test EXISTENCE (-f) not -x,
         # then chmod. (-x would always miss and wrongly fall back to objs/nginx,
         # which the angie artifact doesn't contain.)
-        BIN="$NGX/objs/${{ inputs.flavor }}"
+        BIN="$NGX/objs/${IN_FLAVOR}"
         [ -f "$BIN" ] || BIN="$NGX/objs/nginx"
         chmod +x "$BIN"
-        script="$GITHUB_WORKSPACE/ci/tests/e2e/${{ inputs.script }}"
-        if [ "${{ inputs.sudo }}" = "true" ]; then
+        script="$GITHUB_WORKSPACE/ci/tests/e2e/${IN_SCRIPT}"
+        if [ "${IN_SUDO}" = "true" ]; then
           sudo env SERVER_BIN="$BIN" NGX_BUILD_DIR="$NGX" \
-            CERT_CASE="${{ inputs.cert_case }}" bash "$script"
+            CERT_CASE="${IN_CERT_CASE}" bash "$script"
         else
           SERVER_BIN="$BIN" NGX_BUILD_DIR="$NGX" \
-            CERT_CASE="${{ inputs.cert_case }}" bash "$script"
+            CERT_CASE="${IN_CERT_CASE}" bash "$script"
         fi

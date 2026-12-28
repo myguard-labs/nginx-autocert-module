@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Unit test for the win32 store-scan enumeration's EXPLICIT error channel:
- * ngx_autocert_readdir_err() in src/ngx_autocert_win32.h (W12).
+ * ngx_autocert_readdir_err() in src/ngx_autocert_win32.h (W12). It also checks
+ * the bound on NextEntryOffset, the untrusted link to the next record.
  *
  * THE DEFECT THIS PINS. ngx_autocert_readdir() returns NULL for both clean
  * end-of-directory and a genuine failure. Telling them apart by reading the
@@ -68,6 +69,7 @@
  * sliced struct's layout arithmetic -- the offsetof(FileName) bounds check
  * and the FileNameLength/sizeof(WCHAR) division in particular -- is the same
  * arithmetic the shipped code performs. Only the FUNCTIONS are simulated.
+ * One width differs on purpose: NextEntryOffset, see the record below.
  * ------------------------------------------------------------------ */
 
 typedef unsigned int    ULONG;
@@ -103,9 +105,15 @@ typedef union { LONGLONG QuadPart; } LARGE_INTEGER;
 #define STATUS_NO_MORE_FILES  ((NTSTATUS) 0x80000006L)
 #define NGX_AUTOCERT_FileDirectoryInformation  1
 
+/*
+ * NextEntryOffset is a ULONG in Windows, as wide as a pointer in a 32-bit
+ * build, where a large offset can wrap the cursor. It is pointer-wide here so
+ * that a 64-bit host can reach the same case. On that host it also takes the
+ * place of FileIndex, which the shim does not read, so FileName keeps its
+ * offset.
+ */
 typedef struct {
-    ULONG          NextEntryOffset;
-    ULONG          FileIndex;
+    size_t         NextEntryOffset;
     LARGE_INTEGER  CreationTime;
     LARGE_INTEGER  LastAccessTime;
     LARGE_INTEGER  LastWriteTime;
@@ -253,22 +261,21 @@ ok(int cond, const char *what)
 }
 
 /*
- * Build a one-entry FILE_DIRECTORY_INFORMATION batch into script_batch.
- * `name` is ASCII; when `wide_hi` is nonzero the first wide char is forced
- * above 0x7f so the stand-in WideCharToMultiByte fails on it, reproducing the
- * unrepresentable-name skip.
+ * Write one FILE_DIRECTORY_INFORMATION record at offset `at` of script_batch
+ * and end the batch after it. `name` is ASCII; when `wide_hi` is nonzero the
+ * first wide char is forced above 0x7f so the stand-in WideCharToMultiByte
+ * fails on it, reproducing the unrepresentable-name skip.
  */
 static void
-script_one_entry(const char *name, int wide_hi)
+script_entry_at(size_t at, const char *name, int wide_hi, size_t next)
 {
     NGX_AUTOCERT_FILE_DIRECTORY_INFORMATION  *info;
     size_t  n = strlen(name);
     size_t  i;
 
-    memset(script_batch, 0, sizeof(script_batch));
-    info = (NGX_AUTOCERT_FILE_DIRECTORY_INFORMATION *) script_batch;
+    info = (NGX_AUTOCERT_FILE_DIRECTORY_INFORMATION *) (script_batch + at);
 
-    info->NextEntryOffset = 0;                 /* last entry in this batch */
+    info->NextEntryOffset = next;              /* 0: last entry in the batch */
     info->FileNameLength  = (ULONG) (n * sizeof(WCHAR));
 
     for (i = 0; i < n; i++) {
@@ -278,10 +285,17 @@ script_one_entry(const char *name, int wide_hi)
         info->FileName[0] = 0x00e9;            /* not representable here */
     }
 
-    script_batch_len = offsetof(NGX_AUTOCERT_FILE_DIRECTORY_INFORMATION,
-                                FileName)
+    script_batch_len = at + offsetof(NGX_AUTOCERT_FILE_DIRECTORY_INFORMATION,
+                                     FileName)
                        + n * sizeof(WCHAR);
     script_information = 0;
+}
+
+static void
+script_one_entry(const char *name, int wide_hi)
+{
+    memset(script_batch, 0, sizeof(script_batch));
+    script_entry_at(0, name, wide_hi, 0);
 }
 
 static void
@@ -473,6 +487,70 @@ test_good_entry_round_trips(void)
 }
 
 
+/*
+ * Walk a batch of two records, "first" and "second" at offset 128. `next` is
+ * the second record's link and `information` the reported batch length (0: the
+ * real one). Returns the number of names read, at most 4; the walk must end
+ * clean and only the expected names may come back, in order.
+ */
+static int
+walk_two(size_t next, unsigned long information)
+{
+    int                     n;
+    ngx_autocert_dir_t     *dh;
+    ngx_autocert_dirent_t  *de;
+
+    reset_script();
+
+    memset(script_batch, 0, sizeof(script_batch));
+    script_entry_at(0, "first", 0, 128);
+    script_entry_at(128, "second", 0, next);
+    script_information = information;
+
+    dh = ngx_autocert_fdopendir(14);
+    if (dh == NULL) {
+        return -1;
+    }
+
+    for (n = 0; n < 4; n++) {
+        de = ngx_autocert_readdir(dh);
+        if (de == NULL) {
+            break;
+        }
+
+        if (strcmp(de->d_name, n == 0 ? "first" : "second") != 0) {
+            printf("      entry %d is \"%s\"\n", n, de->d_name);
+            n = -1;
+            break;
+        }
+    }
+
+    if (n >= 0 && ngx_autocert_readdir_err(dh) != 0) {
+        n = -1;
+    }
+
+    (void) ngx_autocert_closedir(dh);
+
+    return n;
+}
+
+
+/* The cursor follows NextEntryOffset forward and inside the batch only. */
+static void
+test_next_entry_offset_is_bounded(void)
+{
+    ok(walk_two(0, 0) == 2, "a link inside the batch is followed");
+
+    /* The second record is in the buffer, but not in the reported length. */
+    ok(walk_two(0, 128) == 1, "a link to the end of the batch ends it");
+    ok(walk_two(0, 100) == 1, "a link past the end of the batch ends it");
+
+    /* Added to the cursor, this link wraps around to the first record. */
+    ok(walk_two((size_t) 0 - 128, 0) == 2,
+       "a link that wraps the cursor back ends the batch");
+}
+
+
 int
 main(void)
 {
@@ -482,6 +560,7 @@ main(void)
     test_eof_after_unrepresentable_name_is_clean();
     test_genuine_failure_reports_nonzero();
     test_every_failure_path_sets_err();
+    test_next_entry_offset_is_bounded();
 
     if (failures) {
         printf("%d assertion(s) FAILED\n", failures);

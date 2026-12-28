@@ -60,7 +60,7 @@ bash "$root/.github/scripts/fetch-verify.sh" \
 mkdir "$scratch/nginx"
 tar -xzf "$scratch/nginx.tar.gz" -C "$scratch/nginx" --strip-components=1
 cd "$scratch/nginx"
-./configure --with-debug --with-http_ssl_module --with-threads \
+AUTOCERT_EXPERIMENTAL=1 ./configure --with-debug --with-http_ssl_module --with-threads \
   --with-cc-opt=-DNGX_AUTOCERT_TEST=1 --add-module="$scratch/addon"
 make -j "$jobs"
 nginx_crypto=$(crypto_path ./objs/nginx)

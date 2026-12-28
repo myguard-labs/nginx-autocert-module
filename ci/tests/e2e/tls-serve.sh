@@ -8,7 +8,8 @@
 #      yet on disk for the requested SNI,
 #   3. serve the real <store>/<sni>/fullchain.pem once it exists, picked by SNI,
 #   4. hot-reload a renewed cert (changed mtime) with NO config reload.
-#   5. select a local IP leaf for no-SNI clients of the owning default server.
+#   5. select a local IP leaf for no-SNI clients of the owning default server,
+#   6. complete every HTTPS request while the stored pair is unloadable.
 #
 # Real issuance against Pebble is covered by order-authz.sh; this test exercises
 # the serve path in isolation by dropping certs into the store directly.
@@ -19,16 +20,25 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
+# A root master drops its workers to nobody, which cannot read the 0700 store.
+[ "$(id -u)" -ne 0 ] || {
+    echo "::error::tls-serve.sh must not run as root; rerun it as an unprivileged user" >&2
+    exit 1
+}
 
 # Exercise fallback ownership before this driver starts its listener.
 bash "$(dirname "${BASH_SOURCE[0]}")/fallback-inheritance.sh"
 
 PREFIX="${PREFIX:-/tmp/ac-tls-serve}"
+ac_prefix_require "$PREFIX"
 PORT="${AC_TEST_PORT:-${AC_PORT_8443:-8443}}"
 DOMAIN="a.example.com"
 IP4=127.0.0.1
@@ -41,6 +51,8 @@ DISABLED_IP=127.0.0.3
 UNKNOWN_IP=127.0.0.4
 EXPLICIT_IP=127.0.0.5
 FALLBACK=fallback.example.com
+# Names whose stored pair is bad before the first handshake.
+COLD_BAD="cold-mismatch.example.com cold-garbage.example.com cold-badkey.example.com"
 pid=
 
 stop_server() {
@@ -52,7 +64,7 @@ stop_server() {
 }
 trap stop_server EXIT
 
-rm -rf -- "${PREFIX:?}"
+ac_rm_rf "${PREFIX:?}"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store/$DOMAIN"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
@@ -69,6 +81,15 @@ gen_cert() {
 }
 
 gen_cert "$FALLBACK"
+for name in $COLD_BAD; do
+    gen_cert "$name"
+done
+openssl ecparam -name prime256v1 -genkey -noout \
+    -out "$PREFIX/store/cold-mismatch.example.com/privkey.pem" 2>/dev/null
+printf -- '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n' \
+    > "$PREFIX/store/cold-garbage.example.com/fullchain.pem"
+printf -- '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n' \
+    > "$PREFIX/store/cold-badkey.example.com/privkey.pem"
 cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 error_log $PREFIX/logs/error.log notice;
@@ -78,8 +99,9 @@ http {
     autocert_ca https://127.0.0.1:9/directory;
     server {
         listen 0.0.0.0:$PORT ssl default_server;
-        server_name $DOMAIN $IP4 $IP6_NAME $DISABLED_IP;
+        server_name $DOMAIN $IP4 $IP6_NAME $DISABLED_IP $COLD_BAD;
         autocert on;
+        location / { return 204; }
     }
     server {
         listen 0.0.0.0:$PORT ssl;
@@ -129,6 +151,7 @@ error_log $PREFIX/logs/neg.log notice;
 events {}
 http {
     autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:1/directory;
     map \$ssl_server_name \$cf { default /x.pem; }
     server {
         listen $PORT ssl; server_name $DOMAIN; autocert on;
@@ -162,6 +185,24 @@ served_subject() {
 }
 served_serial() {
     peer_cert "$IP4:$PORT" "$1" -serial
+}
+# A full request, not s_client: s_client prints the leaf even when the server
+# then fails the handshake. Sleeping first makes each request the one that
+# re-reads the store (once per second per name).
+https_ok() {
+    local label="$1" name="$2" code i
+    for i in 1 2; do
+        sleep 1.2
+        code=$(curl -sk --noproxy '*' --max-time 5 -o /dev/null \
+                   -w '%{http_code}' --resolve "$name:$PORT:$IP4" \
+                   "https://$name:$PORT/") || true
+        if [ "$code" != 204 ]; then
+            echo "::error::$label: HTTPS request $i for $name failed ($code)"
+            tail -n 5 "$PREFIX/logs/error.log" >&2
+            exit 1
+        fi
+    done
+    echo "✓ $label: HTTPS requests completed for $name"
 }
 start_server() {
     "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" \
@@ -207,6 +248,8 @@ case "$nosni" in
 esac
 bootstrap_fp=$(peer_cert "$IP4:$PORT" "" -sha256 -fingerprint)
 
+https_ok 'good pair' "$DOMAIN"
+
 echo "== hot-reload on mtime change (no config reload) =="
 before=$(served_serial "$DOMAIN")
 sleep 1.2
@@ -235,7 +278,7 @@ good_serial=$(served_serial "$DOMAIN")
 cp "$PREFIX/store/$DOMAIN/fullchain.pem" "$PREFIX/store/$DOMAIN/fullchain.pem.bak"
 cp "$PREFIX/store/$DOMAIN/privkey.pem"   "$PREFIX/store/$DOMAIN/privkey.pem.bak"
 printf 'not a certificate\n' > "$PREFIX/store/$DOMAIN/fullchain.pem"
-sleep 1.2
+https_ok 'garbage fullchain after a good load' "$DOMAIN"
 garbage_subject=$(served_subject "$DOMAIN")
 garbage_serial=$(served_serial "$DOMAIN")
 case "$garbage_subject" in
@@ -266,7 +309,7 @@ openssl ecparam -name prime256v1 -genkey -noout \
     -out "$PREFIX/store/$DOMAIN/privkey.pem" 2>/dev/null          # ... unrelated key
 chmod 600 "$PREFIX/store/$DOMAIN/privkey.pem"
 touch "$PREFIX/store/$DOMAIN/fullchain.pem"
-sleep 1.2
+https_ok 'mismatched pair after a good load' "$DOMAIN"
 mismatch_serial=$(served_serial "$DOMAIN")
 if [ "$mismatch_serial" = "$good_serial" ]; then
     echo "✓ cert/key mismatch rejected, prior cert still served ($good_serial, not $new_serial)"
@@ -292,6 +335,21 @@ if [ "$wrong_san_served" = "$good_serial" ]; then
 else
     echo "::error::wrong-SAN cert was loaded ($good_serial -> $wrong_san_served)"; exit 1
 fi
+
+echo "== reload failure with nothing cached: bootstrap cert, request completes =="
+for name in $COLD_BAD; do
+    https_ok 'bad pair, cold' "$name"
+    case "$(served_subject "$name")" in
+        *CN*=*localhost) echo "✓ $name kept the bootstrap cert";;
+        *) echo "::error::$name: expected the bootstrap cert"; exit 1;;
+    esac
+done
+for line in 'key/cert mismatch for "cold-mismatch.example.com"' \
+    'no leaf cert in' 'bad private key in'
+do
+    grep -q "$line" "$PREFIX/logs/error.log" || {
+        echo "::error::missing rejection log line: $line"; exit 1; }
+done
 
 echo "✓ M7 per-SNI certificate serving verified"
 

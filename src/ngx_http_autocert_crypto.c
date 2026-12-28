@@ -392,8 +392,8 @@ ngx_http_autocert_cert_to_pem(ngx_pool_t *pool, X509 *cert, ngx_str_t *out)
 
 
 /*
- * PEM passphrase callback shared by every unattended PEM_read_bio_PrivateKey()
- * call site. See the declaration in ngx_http_autocert_crypto.h: a NULL
+ * PEM passphrase callback shared by every unattended PEM key and certificate
+ * read. See the declaration in ngx_http_autocert_crypto.h: a NULL
  * callback would otherwise make OpenSSL block on a console prompt an nginx
  * worker can never answer, so this always fails the passphrase request.
  */
@@ -430,6 +430,7 @@ ngx_http_autocert_key_from_pem(ngx_str_t *pem, EVP_PKEY **out)
     BIO_free(bio);
 
     if (pkey == NULL) {
+        ERR_clear_error();
         return NGX_ERROR;
     }
 
@@ -438,11 +439,13 @@ ngx_http_autocert_key_from_pem(ngx_str_t *pem, EVP_PKEY **out)
 
         if (ngx_http_autocert_mldsa65_pub(pkey, pub) != NGX_OK) {
             EVP_PKEY_free(pkey);
+            ERR_clear_error();
             return NGX_ERROR;
         }
 
     } else if (ngx_http_autocert_curve_of(pkey) == NULL) {
         EVP_PKEY_free(pkey);
+        ERR_clear_error();
         return NGX_ERROR;
     }
 
@@ -1504,47 +1507,111 @@ ngx_http_autocert_read_pem(ngx_pool_t *pool, int fd, off_t fsize,
 }
 
 
+/*
+ * Open a stored private key under the policy serving applies to it: a regular
+ * file, no group/other access, owned by our euid. NGX_OK returns the open fd
+ * and its stat. NGX_ABORT is a persistent refusal the caller answers by
+ * replacing the key. NGX_ERROR (errno set) is an open, fstat or owner-query
+ * failure that a retry may cure. O_NONBLOCK keeps a planted FIFO from
+ * stalling the worker. A refusal is logged at `level`, and *said is set when
+ * one is, so that a caller can limit the repeats.
+ */
+static ngx_int_t
+ngx_http_autocert_open_key(const char *path, int *fd, ngx_autocert_stat_t *st,
+    ngx_log_t *log, ngx_uint_t level, ngx_uint_t *said)
+{
+    ngx_err_t  err;
+    ngx_int_t  owner;
+
+    *said = 0;
+
+    *fd = ngx_autocert_open_file_path(path, O_RDONLY | O_NONBLOCK);
+    if (*fd == -1) {
+        err = errno;
+        if (err == EACCES || err == EPERM) {
+            ngx_log_error(level, log, err,
+                          "autocert: serving key \"%s\" is not readable "
+                          "(refusing to adopt it)", path);
+            *said = 1;
+            return NGX_ABORT;
+        }
+
+        /* ENXIO: a UNIX socket, so not a regular file. */
+        if (err == ENOENT || err == ENOTDIR || err == ELOOP || err == ENXIO) {
+            return NGX_ABORT;           /* absent, symlinked or a socket */
+        }
+
+        errno = err;
+        return NGX_ERROR;
+    }
+
+    if (ngx_autocert_fstat(*fd, st) == -1) {
+        err = errno;
+        (void) ngx_autocert_close(*fd);
+        errno = err;
+        return NGX_ERROR;
+    }
+
+    if (!S_ISREG(st->st_mode)) {
+        ngx_log_error(level, log, 0,
+                      "autocert: serving key is not a regular file "
+                      "(refusing to adopt it)");
+    } else if (st->st_mode & (S_IRWXG | S_IRWXO)) {
+        ngx_log_error(level, log, 0,
+                      "autocert: serving key is accessible by group/other "
+                      "(refusing to adopt it)");
+    } else {
+        /* win32 logs an unreadable owner itself */
+        *ngx_autocert_owner_log_level() = level;
+        owner = ngx_autocert_owner_check(*fd, st, log);
+        *ngx_autocert_owner_log_level() = NGX_LOG_ERR;
+        if (owner == NGX_OK) {
+            return NGX_OK;
+        }
+        if (owner == NGX_ERROR) {
+            *said = 1;
+            (void) ngx_autocert_close(*fd);
+            errno = EIO;
+            return NGX_ERROR;
+        }
+        ngx_log_error(level, log, 0,
+                      "autocert: serving key is not owned by the worker "
+                      "euid (refusing to adopt it)");
+    }
+
+    *said = 1;
+    (void) ngx_autocert_close(*fd);
+
+    return NGX_ABORT;
+}
+
+
 ngx_int_t
 ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path, ngx_str_t *out,
     ngx_log_t *log)
 {
+    ngx_uint_t  said;
+
+    return ngx_http_autocert_read_key_at(pool, path, out, log, NGX_LOG_ERR,
+                                         &said);
+}
+
+
+ngx_int_t
+ngx_http_autocert_read_key_at(ngx_pool_t *pool, const char *path,
+    ngx_str_t *out, ngx_log_t *log, ngx_uint_t level, ngx_uint_t *said)
+{
     int                  fd;
+    ngx_int_t            rc;
     ngx_autocert_stat_t  st;
-    ngx_int_t            rc = NGX_ERROR;
 
-    fd = ngx_autocert_open_file_path(path, O_RDONLY | O_NONBLOCK);
-    if (fd == -1) {
-        /* Missing and persistently inaccessible retained keys are invalid
-         * store entries; let the caller replace them. Other open failures
-         * may be transient and must remain retryable. */
-        return (errno == ENOENT || errno == ENOTDIR || errno == ELOOP
-                || errno == EACCES || errno == EPERM)
-               ? NGX_ABORT : NGX_ERROR;
+    rc = ngx_http_autocert_open_key(path, &fd, &st, log, level, said);
+    if (rc != NGX_OK) {
+        return rc;
     }
 
-    if (ngx_autocert_fstat(fd, &st) == 0) {
-        /* Match the serving-key policy without a second fstat. A bad owner
-         * or mode is persistent input; fstat/read failures are transient. */
-        if (!S_ISREG(st.st_mode)) {
-            ngx_log_error(NGX_LOG_ERR, log, 0,
-                          "autocert: serving key is not a regular file "
-                          "(refusing to adopt it)");
-            rc = NGX_ABORT;
-        } else if (st.st_mode & (S_IRWXG | S_IRWXO)) {
-            ngx_log_error(NGX_LOG_ERR, log, 0,
-                          "autocert: serving key is accessible by group/other "
-                          "(refusing to adopt it)");
-            rc = NGX_ABORT;
-        } else if (st.st_uid != ngx_autocert_geteuid()) {
-            ngx_log_error(NGX_LOG_ERR, log, 0,
-                          "autocert: serving key is not owned by the worker "
-                          "euid (refusing to adopt it)");
-            rc = NGX_ABORT;
-        } else {
-            rc = ngx_http_autocert_read_pem(pool, fd, st.st_size, out);
-        }
-    }
-    ngx_autocert_close(fd);
+    rc = ngx_http_autocert_read_pem(pool, fd, st.st_size, out);
+    (void) ngx_autocert_close(fd);
 
     return rc;
 }
@@ -1557,7 +1624,10 @@ ngx_http_autocert_read_intermediates(BIO *bio, STACK_OF(X509) *chain)
     unsigned long  err;
 
     ERR_clear_error();
-    while ((x = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+    while ((x = PEM_read_bio_X509(bio, NULL,
+                                  ngx_http_autocert_no_passphrase_cb, NULL))
+           != NULL)
+    {
         if (chain == NULL) {
             X509_free(x);
         } else if (sk_X509_push(chain, x) == 0) {
@@ -1583,11 +1653,11 @@ ngx_http_autocert_read_intermediates(BIO *bio, STACK_OF(X509) *chain)
 
 /*
  * Does the private key at `key_path` match `leaf`? Returns NGX_OK on a
- * verified match, NGX_ABORT when the key is genuinely absent, unparsable or
- * does not pair with the leaf, and NGX_ERROR when opening or decoding failed
- * transiently (e.g. a concurrent publish holding the file busy or decoder
- * allocation failure) -- the caller treats NGX_ERROR as "skip this check for
- * now", not as "reissue".
+ * verified match, NGX_ABORT when the key is absent, refused by the serving key
+ * policy (ngx_http_autocert_read_key), unparsable or does not pair with the
+ * leaf, and NGX_ERROR when opening or decoding failed transiently (e.g. a
+ * concurrent publish holding the file busy or decoder allocation failure) --
+ * the caller treats NGX_ERROR as "skip this check for now", not as "reissue".
  *
  * Why the freshness path needs this at all: the store publishes privkey and
  * fullchain as two separate files, so a crash or a partially restored backup
@@ -1599,60 +1669,40 @@ ngx_http_autocert_read_intermediates(BIO *bio, STACK_OF(X509) *chain)
  * until the OLD chain's own notAfter finally drifted into the renew window.
  * Checking the pair here is what turns that silent outage into a reissue.
  *
- * A genuinely absent key (ENOENT/ENOTDIR) or rejected symlink (ELOOP) means
- * torn. Other errno values (e.g. win32's sharing-violation errno when the
- * freshness sweep races the publish path's per-file rename over this file)
- * are transient I/O conditions, not evidence the pair is torn -- forcing
- * NGX_ABORT on one would
- * trigger a real ACME reissue against the CA's rate limits on every such
- * race. Log at WARN and let the caller skip the pair check for this sweep.
+ * A key serving refuses for its mode, owner or permissions leaves the vhost
+ * just as dark, so it is replaced too. Other errno values (e.g. win32's
+ * sharing-violation errno when the freshness sweep races the publish path's
+ * per-file rename over this file) are transient I/O conditions, not evidence
+ * the pair is torn -- forcing NGX_ABORT on one would trigger a real ACME
+ * reissue against the CA's rate limits on every such race. Log at WARN and let
+ * the caller skip the pair check for this sweep.
  */
 static ngx_int_t
 ngx_http_autocert_key_pairs_with(const char *key_path, X509 *leaf,
     ngx_pool_t *pool, ngx_log_t *log)
 {
-    int         fd, ok;
     BIO        *bio;
+    int         ok;
     EVP_PKEY   *key;
-    ngx_int_t   transient;
+    ngx_int_t   rc, transient;
     ngx_str_t   pem;
 
-    if (pool != NULL) {
-        ngx_int_t  rc;
+    rc = ngx_http_autocert_read_key(pool, key_path, &pem, log);
+    if (rc == NGX_ABORT) {
+        return NGX_ABORT;               /* absent or refused -> reissue */
+    }
+    if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_WARN, log, errno,
+                      "autocert: read key \"%s\" failed transiently; "
+                      "skipping key-pair freshness check for this sweep",
+                      key_path);
+        return NGX_ERROR;               /* transient -> back off, no reissue */
+    }
 
-        rc = ngx_http_autocert_read_key(pool, key_path, &pem, log);
-        if (rc != NGX_OK) {
-            return rc;
-        }
-        bio = BIO_new_mem_buf(pem.data, (int) pem.len);
-        if (bio == NULL) {
-            ngx_http_autocert_cleanse(&pem);
-            return NGX_ERROR;
-        }
-
-    } else {
-        fd = ngx_autocert_open_file_path(key_path, O_RDONLY);
-        if (fd == -1) {
-            if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP) {
-                return NGX_ABORT;        /* absent or symlinked -> reissue */
-            }
-            ngx_log_error(NGX_LOG_WARN, log, errno,
-                          "autocert: open key \"%s\" failed transiently; "
-                          "skipping key-pair freshness check for this sweep",
-                          key_path);
-            return NGX_ERROR;           /* transient -> back off, no reissue */
-        }
-
-        bio = BIO_new_fd(fd, BIO_CLOSE);    /* BIO owns + closes fd */
-        if (bio == NULL) {
-            /* Allocation failure is transient, not evidence of a torn pair. */
-            (void) ngx_autocert_close(fd);
-            ngx_log_error(NGX_LOG_WARN, log, 0,
-                          "autocert: BIO_new_fd for key \"%s\" failed; "
-                          "skipping key-pair freshness check for this sweep",
-                          key_path);
-            return NGX_ERROR;
-        }
+    bio = BIO_new_mem_buf(pem.data, (int) pem.len);
+    if (bio == NULL) {
+        ngx_http_autocert_cleanse(&pem);
+        return NGX_ERROR;
     }
 
     ERR_clear_error();
@@ -1662,9 +1712,7 @@ ngx_http_autocert_key_pairs_with(const char *key_path, X509 *leaf,
     /* A late decoder failure can accompany a partial key. */
     transient = ngx_http_autocert_openssl_error_transient(errno);
     BIO_free(bio);
-    if (pool != NULL) {
-        ngx_http_autocert_cleanse(&pem);
-    }
+    ngx_http_autocert_cleanse(&pem);
     if (key == NULL) {
         return transient ? NGX_ERROR : NGX_ABORT;
     }
@@ -1742,12 +1790,12 @@ ngx_http_autocert_verify_reuse_chain(BIO *bio, X509 *leaf,
                               "autocert: cannot check retained "
                               "TLS server purpose");
             } else {
-                ngx_log_error(NGX_LOG_NOTICE, log, 0,
+                ngx_log_error(NGX_LOG_WARN, log, 0,
                               "autocert: retained leaf has invalid extensions");
             }
             return rc;
         }
-        ngx_log_error(NGX_LOG_NOTICE, log, 0,
+        ngx_log_error(NGX_LOG_WARN, log, 0,
                       "autocert: retained leaf is not valid "
                       "for TLS server use");
         ERR_clear_error();
@@ -1800,7 +1848,7 @@ ngx_http_autocert_verify_reuse_chain(BIO *bio, X509 *leaf,
                           err, X509_verify_cert_error_string(err));
             rc = NGX_ERROR;
         } else {
-            ngx_log_error(NGX_LOG_NOTICE, log, 0,
+            ngx_log_error(NGX_LOG_WARN, log, 0,
                           "autocert: retained chain does not verify against "
                           "the issuance anchor (%d: %s)",
                           err, X509_verify_cert_error_string(err));
@@ -1822,18 +1870,64 @@ done:
 }
 
 
+/*
+ * After EACCES on the chain at `path`: is it the file itself that is refused?
+ * A new certificate replaces such a file. It cannot be stored while the
+ * directory is not readable to us either, so that must not cost a CA order.
+ */
+static ngx_uint_t
+ngx_http_autocert_chain_refused(const char *path)
+{
+    int                  fd;
+    char                 dir[NGX_MAX_PATH];
+    size_t               len;
+    ngx_uint_t           refused;
+    const char          *leaf;
+    ngx_autocert_stat_t  st;
+
+    leaf = strrchr(path, '/');
+    if (leaf == NULL || leaf == path) {
+        return 0;
+    }
+
+    len = leaf - path;
+    if (len >= sizeof(dir)) {
+        return 0;
+    }
+    ngx_memcpy(dir, path, len);
+    dir[len] = '\0';
+
+    fd = ngx_autocert_open_dir_path(dir, 0, 0);
+    if (fd == -1) {
+        return 0;
+    }
+
+    refused = (ngx_autocert_fstatat(fd, leaf + 1, &st, AT_SYMLINK_NOFOLLOW)
+               == 0);
+    (void) ngx_autocert_close(fd);
+
+    return refused;
+}
+
+
+/*
+ * With a pool, the whole chain is read at once and every certificate in it must
+ * parse, as serving requires. `reuse` adds the checks for a retained cert.
+ */
 static ngx_int_t
-ngx_http_autocert_cert_check(ngx_pool_t *pool, const char *path, time_t *out,
+ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
+    const char *path, time_t *out,
     ngx_http_autocert_leaf_info_t *info, const ngx_str_t *verify_name,
     const char *key_path, const ngx_str_t *anchor, ngx_log_t *log)
 {
-    int         fd;
-    BIO        *bio;
-    X509       *leaf;
-    EVP_PKEY   *pk;
-    struct tm   tm;
-    time_t      t;
-    ngx_int_t   rc;
+    int                  fd;
+    BIO                 *bio;
+    X509                *leaf;
+    EVP_PKEY            *pk;
+    struct tm            tm;
+    time_t               t;
+    ngx_int_t            rc;
+    ngx_autocert_stat_t  st;
 
     /* Pin every ancestor and the final leaf; O_NOFOLLOW on open(path) alone
      * would still traverse a symlink in the store's parent chain. */
@@ -1842,22 +1936,35 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, const char *path, time_t *out,
         if (errno == ENOENT || errno == ENOTDIR) {
             return NGX_DECLINED;            /* no cert stored yet */
         }
-        if (errno == ELOOP) {
-            return NGX_ABORT;               /* symlinked store entry */
+        if (errno == ELOOP || errno == ENXIO) {
+            return NGX_ABORT;               /* symlinked or a socket */
         }
-        return NGX_ERROR;           /* EACCES, descriptor pressure, ... */
+        if (!reuse && (errno == EACCES || errno == EPERM)
+            && ngx_http_autocert_chain_refused(path))
+        {
+            if (key_path != NULL) {     /* not on every metrics scrape */
+                ngx_log_error(NGX_LOG_ERR, log, 0,
+                              "autocert: stored fullchain \"%s\" is not "
+                              "readable", path);
+            }
+            return NGX_ABORT;
+        }
+        return NGX_ERROR;           /* descriptor pressure, ... */
+    }
+
+    if (ngx_autocert_fstat(fd, &st) == -1) {
+        (void) ngx_autocert_close(fd);
+        return NGX_ERROR;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        (void) ngx_autocert_close(fd);
+        return NGX_ABORT;           /* serving refuses it too */
     }
 
     if (pool != NULL) {
-        ngx_str_t            pem = ngx_null_string;
-        ngx_autocert_stat_t  st;
+        ngx_str_t  pem = ngx_null_string;
 
-        rc = NGX_ERROR;
-        if (ngx_autocert_fstat(fd, &st) == 0) {
-            rc = S_ISREG(st.st_mode)
-                 ? ngx_http_autocert_read_pem(pool, fd, st.st_size, &pem)
-                 : NGX_ABORT;
-        }
+        rc = ngx_http_autocert_read_pem(pool, fd, st.st_size, &pem);
         (void) ngx_autocert_close(fd);
         if (rc != NGX_OK) {
             return rc;
@@ -1876,7 +1983,8 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, const char *path, time_t *out,
 
     ERR_clear_error();
     errno = 0;
-    leaf = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
+                             NULL);
     if (leaf == NULL) {
         rc = ngx_http_autocert_openssl_error_transient(errno)
                  ? NGX_ERROR : NGX_ABORT;
@@ -1885,7 +1993,9 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, const char *path, time_t *out,
         return rc;
     }
     if (pool != NULL) {
-        rc = ngx_http_autocert_verify_reuse_chain(bio, leaf, anchor, log);
+        rc = reuse ? ngx_http_autocert_verify_reuse_chain(bio, leaf, anchor,
+                                                          log)
+                   : ngx_http_autocert_read_intermediates(bio, NULL);
         if (rc != NGX_OK) {
             BIO_free(bio);
             X509_free(leaf);
@@ -1901,17 +2011,25 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, const char *path, time_t *out,
      * rejects it — wedging the vhost with no working cert until expiry. When
      * the caller passes a verify_name, require the stored leaf to actually
      * cover it; a mismatch is reported as NGX_ABORT so the caller reissues
-     * (distinct from "no cert" so it can be logged accurately). For a wildcard
-     * name the caller passes a concrete probe label under the wildcard, so
-     * default X509_check_host wildcard matching answers "does this leaf cover
-     * the wildcard". An IP verify_name is checked against the leaf's iPAddress
-     * SAN via ngx_autocert_cert_covers.
+     * (distinct from "no cert" so it can be logged accurately). A wildcard
+     * verify_name needs the wildcard SAN itself, as at publication: a concrete
+     * probe label would also accept a leaf for that one host. An IP
+     * verify_name is checked against the leaf's iPAddress SAN. All three go
+     * through ngx_autocert_cert_check. An allocation failure in there is no
+     * verdict on the leaf: NGX_ERROR, so the caller retries the read instead
+     * of ordering a replacement.
      */
-    if (verify_name != NULL && verify_name->len != 0
-        && !ngx_autocert_cert_covers(leaf, verify_name))
-    {
-        X509_free(leaf);
-        return NGX_ABORT;
+    if (verify_name != NULL && verify_name->len != 0) {
+        int        cmp;
+        ngx_int_t  transient;
+
+        ERR_clear_error();
+        cmp = ngx_autocert_cert_check(leaf, verify_name);
+        transient = ngx_http_autocert_openssl_error_transient(0);
+        if (transient || cmp != 1) {
+            X509_free(leaf);
+            return transient ? NGX_ERROR : NGX_ABORT;
+        }
     }
 
     /*
@@ -1951,6 +2069,15 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, const char *path, time_t *out,
                     (pk != NULL) ? EVP_PKEY_base_id(pk) : EVP_PKEY_NONE;
                 info->started =
                     X509_cmp_current_time(X509_get0_notBefore(leaf)) < 0;
+
+                info->not_before = 0;
+                ngx_memzero(&tm, sizeof(struct tm));
+                if (ASN1_TIME_to_tm(X509_get0_notBefore(leaf), &tm) == 1) {
+                    t = ngx_autocert_timegm(&tm);
+                    if (t != (time_t) -1) {
+                        info->not_before = t;
+                    }
+                }
             }
         }
     }
@@ -1965,8 +2092,24 @@ ngx_http_autocert_cert_not_after(const char *path, time_t *out,
     ngx_http_autocert_leaf_info_t *info, const ngx_str_t *verify_name,
     const char *key_path, ngx_log_t *log)
 {
-    return ngx_http_autocert_cert_check(NULL, path, out, info, verify_name,
-                                       key_path, NULL, log);
+    ngx_int_t    rc;
+    ngx_pool_t  *pool;
+
+    if (key_path == NULL) {
+        return ngx_http_autocert_cert_check(NULL, 0, path, out, info,
+                                            verify_name, NULL, NULL, log);
+    }
+
+    pool = ngx_create_pool(NGX_MIN_POOL_SIZE, log);
+    if (pool == NULL) {
+        return NGX_ERROR;
+    }
+
+    rc = ngx_http_autocert_cert_check(pool, 0, path, out, info, verify_name,
+                                      key_path, NULL, log);
+    ngx_destroy_pool(pool);
+
+    return rc;
 }
 
 
@@ -1976,6 +2119,6 @@ ngx_http_autocert_reuse_cert_not_after(ngx_pool_t *pool, const char *path,
     const ngx_str_t *verify_name, const char *key_path,
     const ngx_str_t *anchor, ngx_log_t *log)
 {
-    return ngx_http_autocert_cert_check(pool, path, out, info, verify_name,
-                                       key_path, anchor, log);
+    return ngx_http_autocert_cert_check(pool, 1, path, out, info, verify_name,
+                                        key_path, anchor, log);
 }

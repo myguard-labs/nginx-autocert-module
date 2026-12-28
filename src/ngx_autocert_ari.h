@@ -98,18 +98,20 @@ ngx_autocert_ari_same_certid(const u_char *id, size_t len,
 /*
  * Strict RFC 3339 date-time (section 5.6) as UTC seconds:
  * "YYYY-MM-DD" ("T"|"t") "HH:MM:SS" ["." 1*DIGIT] ("Z"|"z"|("+"|"-")"HH:MM").
- * Fractions are truncated and only bounded by
- * NGX_AUTOCERT_ARI_TIME_MAX. A leap second (60) is refused, as is any time
- * before 1970 or outside time_t. NGX_ERROR for anything else.
+ * *out is truncated to whole seconds; *frac is the dropped fraction in units
+ * of 10^-14 s (NGX_AUTOCERT_ARI_TIME_MAX allows no more digits). A leap
+ * second (60) is refused, as is a UTC time before 1970 or outside time_t.
+ * NGX_ERROR for anything else.
  */
 static ngx_inline ngx_int_t
-ngx_autocert_ari_time_parse(const u_char *p, size_t len, time_t *out)
+ngx_autocert_ari_time_parse(const u_char *p, size_t len, time_t *out,
+    uint64_t *frac)
 {
-    size_t   i, frac;
-    int      oh, om;
-    int64_t  off, t;
-    time_t   local;
-    u_char   buf[20];
+    size_t    i, n;
+    int       oh, om;
+    int64_t   off, t, local;
+    uint64_t  f;
+    u_char    buf[20];
 
     if (len < 20 || len > NGX_AUTOCERT_ARI_TIME_MAX
         || (p[10] != 'T' && p[10] != 't'))
@@ -117,19 +119,23 @@ ngx_autocert_ari_time_parse(const u_char *p, size_t len, time_t *out)
         return NGX_ERROR;
     }
 
-    /* The 11a parser checks the shape and the calendar of the UTC form. */
+    /* The 11a calendar parser checks the shape and date of the UTC form. */
     ngx_memcpy(buf, p, 19);
     buf[10] = 'T';
     buf[19] = 'Z';
 
     i = 19;
+    f = 0;
 
     if (p[i] == '.') {
-        for (frac = 0, i++; i < len && p[i] >= '0' && p[i] <= '9'; i++) {
-            frac++;
+        for (n = 0, i++; i < len && p[i] >= '0' && p[i] <= '9'; i++, n++) {
+            f = f * 10 + (p[i] - '0');
         }
-        if (frac == 0 || i == len) {
+        if (n == 0 || i == len) {
             return NGX_ERROR;
+        }
+        for ( /* void */ ; n < 14; n++) {
+            f *= 10;
         }
     }
 
@@ -162,17 +168,18 @@ ngx_autocert_ari_time_parse(const u_char *p, size_t len, time_t *out)
         return NGX_ERROR;
     }
 
-    if (ngx_autocert_pq_time_parse(buf, sizeof(buf), &local) != NGX_OK) {
+    if (ngx_autocert_pq_civil_parse(buf, sizeof(buf), &local) != NGX_OK) {
         return NGX_ERROR;
     }
 
     /* local = utc + offset */
-    t = (int64_t) local - off;
+    t = local - off;
     if (t < 0 || t > (int64_t) NGX_MAX_TIME_T_VALUE) {
         return NGX_ERROR;
     }
 
     *out = (time_t) t;
+    *frac = f;
     return NGX_OK;
 }
 
@@ -180,14 +187,16 @@ ngx_autocert_ari_time_parse(const u_char *p, size_t len, time_t *out)
 /*
  * A renewalInfo response body: a JSON object whose "suggestedWindow" object
  * holds RFC 3339 strings "start" and "end". The window is accepted only when
- * start < end and it lies inside [not_before, not_after]. Other members,
- * including "explanationURL", are ignored. Returns NULL and fills *start and
- * *end, or a static reason (never CA bytes) when the body is discarded.
+ * start < end and it lies inside [not_before, not_after], fractions counted.
+ * Other members, including "explanationURL", are ignored. Returns NULL and
+ * fills *start and *end (whole seconds, so they may be equal), or a static
+ * reason (never CA bytes) when the body is discarded.
  */
 static ngx_inline const char *
 ngx_autocert_ari_window(ngx_pool_t *pool, u_char *body, size_t len,
     time_t not_before, time_t not_after, time_t *start, time_t *end)
 {
+    uint64_t                    sf, ef;
     ngx_str_t                   s, e;
     ngx_autocert_json_value_t  *root, *win;
 
@@ -214,17 +223,19 @@ ngx_autocert_ari_window(ngx_pool_t *pool, u_char *body, size_t len,
         return "missing window start or end";
     }
 
-    if (ngx_autocert_ari_time_parse(s.data, s.len, start) != NGX_OK
-        || ngx_autocert_ari_time_parse(e.data, e.len, end) != NGX_OK)
+    if (ngx_autocert_ari_time_parse(s.data, s.len, start, &sf) != NGX_OK
+        || ngx_autocert_ari_time_parse(e.data, e.len, end, &ef) != NGX_OK)
     {
         return "malformed window timestamp";
     }
 
-    if (*start >= *end) {
+    if (*start > *end || (*start == *end && sf >= ef)) {
         return "empty or inverted window";
     }
 
-    if (*start < not_before || *end > not_after) {
+    if (*start < not_before || *end > not_after
+        || (*end == not_after && ef != 0))
+    {
         return "window outside the certificate lifetime";
     }
 
@@ -235,7 +246,7 @@ ngx_autocert_ari_window(ngx_pool_t *pool, u_char *body, size_t len,
 /*
  * Deterministic per-name time inside an accepted window (the 11a jitter seed
  * spreads names), never later than the 11a margin before not_after. The
- * caller guarantees start < end <= not_after.
+ * caller guarantees start <= end <= not_after.
  */
 static ngx_inline time_t
 ngx_autocert_ari_pick(time_t start, time_t end, time_t not_after,

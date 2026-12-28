@@ -1,5 +1,455 @@
 Changes unreleased
 
+    *) Feature: "autocert_account_key" names an ACME account key that you
+       manage, so that several hosts use one account. The file is only read.
+       With External Account Binding the module first looks for the account
+       of the key and spends the credential only when there is none.
+
+    *) Feature: one start-up line at "notice" shows the OpenSSL version and
+       whether it offers X25519MLKEM768, ML-DSA-65 and P-384; "nginx -t" now
+       names the directive and the library when an explicit P-384 key type or
+       a PQ order profile cannot work with it, and "autocert_pqc hybrid" warns
+       when the library lacks the group.
+
+    *) Bugfix: a "Retry-After" on a successful answer for an unfinished
+       order, challenge or authorization was ignored: the module asked again
+       after one second. Such a wait now counts for at most 300 seconds, and
+       a classical authorization is polled at least every 10 seconds. It
+       spends the polls that would have run in it, so a classical order that
+       stays unfinished holds the order slot no longer than before. A PQ
+       order spends one poll for each 20 seconds of such a wait, so the
+       waits of one poll phase end after about an hour.
+
+    *) Change: when the CA has accepted the request and then asks to wait
+       for more than 10 seconds, the same order is finished after the wait
+       with the same key; before, a new certificate was ordered. A reload
+       or restart during the wait still starts a new order.
+
+    *) Bugfix: after a worker died during an order and the system gave its
+       process ID to another process, a runtime name stayed pending until its
+       idle time ran out, and a tls-alpn-01 challenge name stayed busy.
+
+    *) Change: when the CA refuses the default P-384 key, the order is
+       finalized once more with a P-256 key; an explicit autocert_key_type
+       is never replaced.
+
+    *) Change: an order for an IP address asks for the "shortlived" profile
+       when autocert_profile is not set and the CA lists that profile, as
+       Let's Encrypt requires; 'autocert_profile "";' turns this off.
+
+    *) Change: when autocert_pqc_account_rollover cannot start the key change
+       because of a local error, orders for that CA wait and the change is
+       tried again; before, the CA went on with the old key until a reload.
+
+    *) Bugfix: with autocert_pqc_account_rollover, a 4xx answer from a proxy
+       in front of the CA, or an internal error of the CA, could delete the
+       new account key after the CA had switched to it. Both keys are now
+       kept until the CA confirms one.
+
+    *) Change: "autocert_runtime_ttl" has no effect any more, idle runtime
+       names are removed after 7 days. "autocert_store_layout secure" is the
+       old name of "default". Both are accepted with a warning.
+
+    *) Change: the experimental autocert_pqc_profile,
+       autocert_pqc_account_rollover and autocert_pqc_mtc_ca directives are
+       only in a module built with AUTOCERT_EXPERIMENTAL=1.
+
+    *) Feature: the "end_of_options" parameter of autocert_dns_hook_add and
+       autocert_dns_hook_remove passes "--" before the record name, for hooks
+       that parse options; without it the arguments are unchanged.
+
+    *) Feature: "autocert_pqc hybrid" prefers the X25519MLKEM768 group for
+       TLS 1.3 handshakes.
+
+    *) Feature: the module builds on FreeBSD, and stores and renews
+       certificates without renameat2(). It is tested on
+       FreeBSD 14.5 and 15.2.
+
+    *) Feature: the module builds with clang. GCC stays the default
+       compiler.
+
+    *) Security: on Windows the owner check of the store, the keys and the
+       snapshots always passed, so files of any owner were used. The owner
+       must now be the account nginx runs as, Administrators or LocalSystem;
+       see "Store permissions" in README for how to correct it.
+
+    *) Bugfix: a write of no bytes of an account key, a short write of a
+       runtime name, and a few failed calls followed by a close, could be
+       logged with the error code of another call.
+
+    *) Bugfix: on Windows a service and an elevated console on one store
+       logged an error for the driver lock instead of waiting for it; the
+       driver never started for a store with a full path of more than 255
+       characters; and a plain file in place of a certificate directory kept
+       the new certificate from being stored. The first fix covers the lock
+       only: the directories and keys the module creates still name only the
+       account that created them and its default owner, so the other account
+       may not be able to use them.
+
+    *) Bugfix: on Windows no dns-01 hook could be started: CreateProcessW()
+       failed with "The parameter is incorrect". A hook that did start would
+       have got its own path as the first argument, before the record name.
+
+    *) Bugfix: on Windows a malformed directory entry from a file system
+       driver could move the store scan backwards in a 32-bit build; x64
+       builds, the supported ones, were not affected.
+
+    *) Change: error_log levels were adjusted, and lines that repeat on every
+       handshake, once a second for a rejected stored certificate or a refused
+       private key, or on every refused runtime request are shown once a
+       minute, the repeats at debug.
+
+    *) Change: the validity period of a loaded certificate is read once, when
+       the certificate is loaded, instead of at every TLS handshake.
+
+    *) Bugfix: the certificate URL of a finished order was not checked for
+       fragments, dot segments and bytes outside the URI grammar as the
+       alternate certificate URLs are; such an order now fails.
+
+    *) Docs: the IP certificate guide names the managed default server that
+       tls-alpn-01 needs, the callback guide names the challenge exception, the
+       store layout says what a crash can leave behind, and the renewal metric
+       texts mention the retry backoff.
+
+    *) Bugfix: an ML-DSA-65 certificate whose identifier could not be read
+       got no renewalInfo request until its local renewal time, also after
+       another certificate with the same validity replaced it.
+
+    *) Bugfix: an ML-DSA-65 renewal time that passed during the last
+       renewalInfo request of a sweep, or that lay closer than the scheduler
+       floor, was acted on up to one floor late.
+
+    *) Bugfix: the autocert_metrics renewal window of an ML-DSA-65 name was
+       still shown after another certificate with the same validity had
+       replaced the stored one.
+
+    *) Bugfix: an ML-DSA-65 name kept its earlier failure count after its
+       certificate was read as fresh again, so the next renewal's first
+       failure waited longer than the first backoff step.
+
+    *) Bugfix: after a first ML-DSA-65 issuance the ACME renewalInfo request
+       waited for the next periodic sweep, up to 12 hours; it now follows
+       the issuance shortly.
+
+    *) Change: a renewalInfo answer other than 429 or 5xx that cannot be
+       used, such as a 404 or an invalid window, is now retried after six
+       hours regardless of its Retry-After.
+
+    *) Bugfix: a client got the stored ML-DSA certificate although it did
+       not offer the signature algorithm its CA signed it with, or although
+       the certificate's Key Usage did not allow signing. Such a client now
+       gets the EC or RSA certificate.
+
+    *) Bugfix: a stored ML-DSA certificate whose content was damaged was not
+       renewed until its normal date; it is now ordered again.
+
+    *) Bugfix: a stored or downloaded certificate with a PEM encryption
+       header made OpenSSL prompt for a passphrase on the console; it now
+       fails to load without a prompt.
+
+    *) Bugfix: a renewal deleted the old certificate files before the switch
+       to the new ones was flushed to disk, so on some filesystems a power
+       loss could lose both. A failed flush also reported a certificate that
+       was already in use as a failed order. The switch is now flushed first;
+       if that fails, the order succeeds, the error is logged and the old
+       files are kept until a later renewal can flush.
+
+    *) Bugfix: an ACME renewalInfo suggestedWindow time was range checked
+       before its UTC offset was applied, and its fraction of a second was
+       ignored, so a window inside one second was discarded and one ending
+       a fraction after the certificate expires was accepted.
+
+    *) Bugfix: a failed order counted as activity for the runtime idle time,
+       so a runtime name that no module asked for any more and that kept
+       failing was never removed and held one of the 64 places. Only a
+       request for the name or a certificate in place counts now.
+
+    *) Bugfix: a reload that added or removed autocert and then failed
+       switched runtime names on or off in the workers that kept running.
+       A module that uses runtime names must be rebuilt with the new
+       ngx_autocert_requests.c and .h for the full fix.
+
+    *) Bugfix: a runtime request for a configured name was reported as
+       issued when its stored certificate could not be read, and as not
+       issued while a valid certificate was due for renewal.
+
+    *) Feature: autocert_ca accepts the names letsencrypt,
+       letsencrypt-staging, google, google-staging and magnolia besides a
+       URL. The google names require autocert_eab_kid and
+       autocert_eab_hmac_key. With autocert_challenge unset, a server using
+       magnolia selects http-01, as that CA offers no tls-alpn-01.
+
+    *) Change: the autocert_staging directive is deprecated and logs a
+       warning. Use "autocert_ca letsencrypt-staging;" instead of
+       "autocert_staging on;".
+
+    *) Change: an autocert_ca value that is neither a URL nor a CA name now
+       fails the configuration test.
+
+    *) Change: an autocert_ca URL that is not https and an
+       autocert_eab_hmac_key that is not unpadded base64url now fail the
+       configuration test. Before, they only failed when the module contacted
+       the CA.
+
+    *) Change: an autocert_ca_trusted_certificate or
+       autocert_ca_issuance_certificate file that is missing, unreadable or
+       holds no PEM certificate or CRL now stops start and reload, as
+       ssl_trusted_certificate does. Old workers keep running after a
+       refused reload. A file that arrives only after start must now exist
+       before it.
+
+    *) Bugfix: a crash while the first ACME account key was being written
+       could leave a partial account.key, and every later start failed. The
+       key is now written to account.key.next.tmp and gets its final name
+       only when it is complete.
+
+    *) Bugfix: a failed ACME account registration was retried every 30
+       seconds, whatever the CA answered. The delay now doubles from 30
+       seconds up to one hour, separately for each CA, and a Retry-After in
+       the error response (at most 24 hours) can make it longer. While the
+       CA sends no HTTP answer at all, the delay stays at 60 seconds or less.
+
+    *) Bugfix: when a CA no longer knew the ACME account, every order failed
+       until the worker was restarted. The module now registers again with
+       the same account key, after the same delays as above, and goes on
+       issuing without a reload.
+
+    *) Bugfix: an order now honours the Retry-After of a 503 answer as it
+       does for 429, and that of a 429 or 503 answer to a request for a new
+       nonce. A Retry-After number too large to parse holds the name
+       for 24 hours instead of 60 seconds, and a malformed date is no longer
+       honoured as a wait. Optional PQ alternate certificates are given up
+       instead when the CA's hold is longer than one hour.
+
+    *) Bugfix: after a failed request for a new nonce, the next request to
+       the CA was sent with the nonce it had already refused. A new one is
+       now requested first.
+
+    *) Bugfix: the account key recovery after a restart gave up when a
+       badNonce error had no usable nonce. It now requests one and retries
+       once.
+
+    *) Change: when a directory, newNonce or renewalInfo request fails, the
+       HTTP status sent by the CA is now logged, as is a chunked reply that
+       cannot be decoded.
+
+    *) Security: a query or fragment in a CA URL can hold a token. It is now
+       left out of the errors, warnings and notices that name the URL,
+       including those for the URL set with "autocert_ca".
+
+    *) Bugfix: an interim reply from the CA, such as 103, was taken for the
+       final one, so the request failed. Interim replies are now skipped, up
+       to 16 KB of them. 101 is refused.
+
+    *) Bugfix: a CA reply without a length was accepted when the connection
+       was cut, so a certificate chain could be stored incomplete. Such a
+       reply now needs a proper TLS close; one with a length or chunked
+       coding does not.
+
+    *) Bugfix: a worker process could crash when the CA sent something, such
+       as a TLS 1.3 session ticket, while a long request to it was still
+       being sent.
+
+    *) Change: one request to the CA, from the name lookup to the end of the
+       reply, may take at most 150 seconds.
+
+    *) Bugfix: a certificate download asked the CA for "application/json".
+       It now sends "Accept: application/pem-certificate-chain", as RFC
+       8555 s7.4.2 describes.
+
+    *) Bugfix: a CA reply with a space or tab after the value of
+       Content-Length or "Transfer-Encoding: chunked" was refused.
+
+    *) Bugfix: after a badNonce error, the retry now uses the nonce sent with
+       the error (RFC 8555 s6.5) instead of always requesting another one.
+       A new nonce is requested only if the error has none that is usable.
+       The request is still retried at most once.
+
+    *) Bugfix: an ACME URL with an empty port, such as "https://host:/path",
+       was refused. It now means port 443.
+
+    *) Bugfix: two spellings of one IPv6 address in ACME URLs were taken for
+       different hosts, so valid CA URLs could be refused. IPv6 literals are
+       now compared by address. An ACME URL with anything else in brackets,
+       such as a name or a zone id, is refused.
+
+    *) Bugfix: an alternate certificate link with a character that a URI
+       cannot hold could take one of the two alternate slots and push out a
+       valid link. Such a link is now ignored.
+
+    *) Bugfix: a stored certificate rewritten within one second, with the
+       same size and inode, could be missed and the old one served until the
+       next change.
+
+    *) Bugfix: a stored certificate whose public key failed to decode was
+       logged as a key/cert mismatch.
+
+    *) Bugfix: a failed allocation while the certificate callback checked a
+       certificate could leave an OpenSSL error queued and fail the
+       handshake.
+
+    *) Bugfix: a PQ certificate chain with a damaged BEGIN line was stored
+       and served without that certificate. Such a chain is now refused, and
+       the previous PQ certificate stays in use.
+
+    *) Bugfix: a failed allocation while a new PQ certificate was matched with
+       its key counted as a mismatch, so the file was not read again until it
+       changed. It is now retried.
+
+    *) Bugfix: expired PQ certificates of names without traffic kept their
+       share of the 32 MB each worker may hold, so a new PQ certificate could
+       be refused. A worker now releases them while it serves other names.
+
+    *) Bugfix: when autocert_handshake_load_limit held back several PQ
+       certificates of one name, one held back later could be read first.
+       The one that has waited longest is now read first.
+
+    *) Bugfix: a name denied by autocert_handshake_load_limit could use the
+       share reserved for retries within the same second, so names in a flood
+       could take it from names deferred earlier. It can now do so only from
+       the next second on.
+
+    *) Bugfix: a FIFO in place of a stored fullchain.pem blocked a worker in
+       the TLS handshake, and one in place of the key blocked the renewal
+       sweep. The certificate and key must now be regular files; anything
+       else is refused at once and replaced by the next renewal sweep.
+
+    *) Bugfix: a certificate for one host, such as x.example.com, was accepted
+       for the wildcard name *.example.com. The wildcard name itself must now
+       be in the certificate's subjectAltName. The next renewal sweep
+       replaces a stored certificate that lacks it.
+
+    *) Bugfix: the first request for a subdomain with an underscore could keep
+       a valid wildcard certificate from all other subdomains for up to a
+       second.
+
+    *) Change: a certificate name with a partial wildcard label, such as
+       w*.example.com, no longer covers any host.
+
+    *) Bugfix: a memory allocation failure while the name in a stored
+       certificate was checked could start a needless renewal.
+
+    *) Bugfix: a stored private key that serving refuses was left in place
+       until its certificate came up for renewal, while workers could not
+       load the pair. This covers a key the worker cannot read, one that group
+       or others can access (such as mode 0644), and one with another owner.
+       The next renewal sweep now replaces the key and the certificate.
+
+    *) Bugfix: the renewal sweep now also replaces a stored pair whose key
+       or full chain is over 1 MiB, whose full chain cannot be read, or
+       whose full chain holds a malformed certificate after the first one.
+       Workers could not load such a pair, but it stayed in place until its
+       certificate came up for renewal.
+
+    *) Bugfix: with an ECDSA and an RSA certificate for one name, a new
+       certificate could not be stored if the files of the other key type
+       belonged to another user, so every attempt threw away an issued
+       certificate. Those files are now copied. If a key or full chain
+       cannot be copied, or if serving would refuse the key, the other key
+       type is issued again. Files left out are kept in "<domain>.~N~"
+       beside the certificate directory; the error log gives the reason and
+       the directory. For a wildcard name longer than 242 characters a short
+       hashed name replaces <domain>.
+
+    *) Change: with autocert_challenge unset, the module now uses
+       tls-alpn-01 instead of http-01 when every name of a server with
+       autocert on has a "443 ssl" listener, with or without a port-80
+       listener. If any name has none, it keeps http-01 for the instance
+       and logs a notice that names it; a name that listens only on "443
+       ssl" then needs a port-80 listener or an explicit
+       autocert_challenge. An IP address needs autocert on in the default
+       server that answers it on port 443. The choice is made from the
+       listeners at start and reload; a failed validation does not switch
+       challenge. If the default is tls-alpn-01 and the CA offers http-01 but
+       no tls-alpn-01, the order uses http-01 and logs a notice; an explicit
+       autocert_challenge is never replaced. Setups behind a load balancer,
+       CDN or reverse proxy that terminates TLS, with the directive unset and
+       "443 ssl" on every name, must set "autocert_challenge http-01" (or
+       dns-01) before upgrading, or renewals fail. http-01 without a port-80
+       listener now logs a warning or notice.
+
+    *) Feature: without autocert_resolver and an http-level resolver, the
+       name servers in /etc/resolv.conf are used to reach the CA. The file
+       is read at start and reload only. Angie 1.12 and later reads it
+       itself; "resolver off" is respected with a warning.
+
+    *) Feature: without autocert_store_path, a master running as root creates
+       the default store directory at start or reload, with mode 0700 and
+       owned by the worker user. This needs a parent directory that is owned
+       by root and not writable by group or others. An existing directory
+       and an explicit autocert_store_path are left alone.
+
+    *) Feature: autocert_metrics exports
+       autocert_certificate_renewal_timestamp_seconds, the time from which
+       each stored certificate's renewal is due. The next renewal sweep, up to
+       12 hours later, starts the order. The example overdue alert and the
+       dashboard use it, so they no longer need 90 days of Prometheus history.
+
+    *) Bugfix: a certificate that fell due while a long renewal sweep was
+       running was not rechecked until the next regular sweep. It is now
+       normally renewed before the sweep starts its next order; certificates
+       that keep falling due take turns with the other names.
+
+    *) Feature: autocert_metrics now exports order results per configured
+       name: autocert_orders_total (success, failure),
+       autocert_pq_orders_total (also declined, when the CA does not offer
+       the ML-DSA-65 profile), the time of the last order of each kind, and
+       the renewal window the CA suggests for an ML-DSA-65 certificate. The
+       counters survive a reload. They use a 512 KB shared memory zone that
+       exists only when a location uses autocert_metrics.
+
+    *) Bugfix: a certificate whose lifetime was at or below
+       autocert_renew_before (for example a 6-day certificate with the
+       default 7d) was renewed again as soon as it was issued. The renewal
+       window is now at most one third of the certificate's own lifetime.
+       The renewal sweep runs often enough to meet it, but never more often
+       than every 60s, so lifetimes under about 6 minutes are not covered.
+
+    *) Bugfix: a file the module does not know in a certificate directory,
+       such as a README, blocked the second renewal after it was added and
+       every later one until the certificate expired. Unknown files,
+       subdirectories and symlinks now stay in the certificate directory
+       across renewals. An entry that cannot be moved back is kept in
+       "<domain>.~1~" to "<domain>.~9~" next to it, with a warning; for a
+       wildcard name longer than 242 characters a short hashed name replaces
+       <domain>. A temporary directory that cannot be removed is now logged.
+
+    *) Bugfix: a worker could crash on the first new runtime certificate
+       request after a reload that unloaded, or loaded from another path, the
+       module that had created the shared "autocert_requests" zone. New names
+       were added through a function address stored in that zone. Modules that
+       request certificates through the zone carry their own copy of
+       ngx_autocert_requests.c and need this update too.
+
+    *) Bugfix: one error while taking the driver lock at worker start, such as
+       "Too many open files", stopped all issuance and renewal until the next
+       reload or restart. The worker now tries again every 30 seconds; a
+       lasting error, including a refused store directory, is logged once an
+       hour.
+
+    *) Bugfix: a stored certificate or key that could not be loaded (for
+       example a mismatched pair or an unparsable fullchain.pem) left an
+       OpenSSL error queued, and the TLS handshake that read it failed, even
+       when a good certificate was cached. The handshake now completes with
+       the cached or bootstrap certificate.
+
+    *) Bugfix: connecting to an ACME server whose name resolves to several
+       unreachable addresses took one connect timeout (30s) per address, with
+       no overall limit. All attempts of a request now share a limit of two
+       connect timeouts: each address gets an equal share of the time left, but
+       no more than the connect timeout and, while the limit allows it, no
+       less than 5s (a sixth of a connect timeout below 30s). The request
+       fails once the limit is reached. With one or two addresses the timing
+       is unchanged.
+
+    *) Bugfix: "autocert on" set only at http{} level did not apply to a
+       "listen ... ssl" server without ssl_certificate: "nginx -t" failed
+       with 'no "ssl_certificate" is defined', or, behind a default server
+       with a certificate, the server never got its own. Such a server now
+       works as with a server-level "autocert on". "autocert off" still
+       takes precedence, and a configured certificate is still used until
+       a managed one is available.
+
     *) Change: the catch-all server names "_" and "" no longer stop an
        http-level "autocert on". Such a server, which previously failed
        "nginx -t" with '"_" is not a valid DNS name', now loads; autocert
@@ -28,12 +478,13 @@ Changes unreleased
        pending key, keeps the classical account and starts orders; if
        that removal fails or another pending key may exist, orders wait.
        The next start or reload tries again.
-       A 4xx problem response to the first
-       change whose single type member is a non-empty string keeps the
-       classical account, except 408, 409 and badNonce problems.
+       A 4xx application/problem+json
+       response to the first change whose single type member is a non-empty
+       string keeps the classical account, except 408, 409 and badNonce
+       problems.
        So does a 409 whose problem type is neither badNonce nor ambiguous
-       (a duplicate or non-string type member) and whose Location is one
-       safe, same-origin URL of another account, when both it and the
+       (an empty, duplicate or non-string type member) and whose Location is
+       one safe, same-origin URL of another account, when both it and the
        account URL are well-formed (only URI characters, valid percent
        escapes, no dot segment or fragment). Such a 409 whose Location is
        exactly the account URL promotes the replacement key, as a 200
@@ -66,6 +517,16 @@ Changes unreleased
        ML-DSA-65 key, the worker stops registering with that CA until reload
        and leaves the account file as it is.
 
+    *) Bugfix: with "master_process off", a reload cancelled only one ACME
+       request. If a failed CA was being retried while another CA's order was
+       running, the reply to the other request was handled after its account
+       and order had been freed. Every request in flight is now cancelled.
+
+    *) Bugfix: with "master_process off", nginx crashed on exit after a reload
+       if the new configuration used an RSA autocert_key_type or
+       autocert_pqc_profile. Such a reload now logs a warning and leaves
+       background key generation off until nginx is restarted.
+
     *) Bugfix: the handshake certificate-load budget no longer lets a flood of
        distinct SNI names starve a deferred one. autocert_handshake_load_limit
        bounded the synchronous loads a worker performs per second, but the
@@ -90,6 +551,14 @@ Changes unreleased
        README. The total admitted per second is unchanged, and a worker below
        its budget never reaches the reserve, so the split is invisible outside
        an actual flood.
+
+    *) Bugfix: on Windows, replacing a stored certificate, account key or PQ
+       snapshot no longer fails because another process or worker has the old
+       file open for reading. The reader keeps the old contents and later
+       opens get the new file. This needs a Windows version and filesystem
+       with POSIX rename semantics (a current Windows 10 or later, on NTFS);
+       elsewhere the replacement behaves as before. A program that opens the file
+       without FILE_SHARE_DELETE can still block it, and the old file is kept.
 
     *) Bugfix: an HTTP-01 challenge is no longer shadowed by the vhost's own
        configuration. Any :80 vhost with a catch-all -- `location / { return
@@ -136,18 +605,19 @@ Changes unreleased
        never documented and no directive sized or named it, so no configuration
        needs to change.
 
-    *) Change: the store directory and the stored private key are refused if
-       they carry any group or other permission bits, or are not owned by the
-       worker's effective uid. A store that previously worked while group-
-       readable (0750, e.g. for a backup or monitoring group) will now fail to
-       be adopted, and issuance stops with
-       "autocert: store directory has group/other permissions (refusing to
-       adopt it)" in the error log. Fix the store rather than the module:
-       chown -R <nginx user> <autocert_path> && chmod 0700 <autocert_path>.
-       The reason is that neither path is created by us when it already
-       exists, so a directory or key pre-created or substituted by another
-       local user was previously adopted silently. The public fullchain is
-       deliberately exempt.
+    *) Change: the store directory is refused if group or others can write to
+       it, a stored private key if they have any access to it, and both if
+       the worker's effective uid does not own them. Issuance then stops with
+       "autocert: store directory is writable by group/other (refusing to
+       adopt it)" or a similar line in the error log. Fix the store rather
+       than the module:
+       chown -R <nginx user> <autocert_path> &&
+       chmod u+rwx,go-w <autocert_path>.
+       A directory that group or others can only read (0750 or 0755) is still
+       accepted. The reason is that neither path is created by us when it
+       already exists, so a directory or key pre-created or substituted by
+       another local user was previously adopted silently. The public
+       fullchain is deliberately exempt.
 
     *) Bugfix: a staging certificate file is verified to be a single-linked
        regular file before it is truncated, instead of being truncated by
@@ -167,6 +637,24 @@ Changes unreleased
     *) Bugfix: an encrypted private key in the store now fails to load cleanly
        instead of blocking the worker on a console passphrase prompt it can
        never answer.
+
+    *) Bugfix: a crash while an alternate ML-DSA certificate was being
+       stored could leave its temporary file, which holds a private key, on
+       disk for good. The next stored ML-DSA certificate of that name now
+       removes it.
+
+    *) Bugfix: an ML-DSA certificate whose intermediate expires before it
+       was renewed too late; the renewal now follows the earliest expiry in
+       the chain, and a chain that already expired, or has an intermediate
+       that is not valid yet, is not stored.
+
+    *) Bugfix: a worker could miss a new ML-DSA certificate file whose
+       inode, size and times equalled those of the file it replaced. Each
+       file now carries a random id.
+
+    *) Change: stored ML-DSA certificates use a new file version. Existing
+       files are still read, but an older module version refuses new ones,
+       serves the classical certificate and orders again.
 
 
 Changes with the nginx-autocert-module 1.3.0                     10 Aug 2026

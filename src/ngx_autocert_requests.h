@@ -38,10 +38,9 @@
  * and must not be overwritten. (`zone->data` is NOT the claim test: nginx
  * leaves it NULL at config time, so the old docs' `zone->data == NULL` check
  * matched even when autocert HAD claimed the zone, and the consumer then
- * silently disabled it.) A consumer reads the stamped `api_version`: the exact
- * current version means autocert is active; NGX_AUTOCERT_API_INACTIVE_VERSION
- * records the same layout with no active owner, so the feature is off without
- * forgetting which layout is already stored in the arena.
+ * silently disabled it.) A consumer calls ngx_autocert_requests_active() to see
+ * whether autocert is active in its own cycle. The `api_version` stamp alone
+ * does not tell: it stays active after a reload that disables autocert.
  *   - RELOAD: nginx reuses the old mapping — it copies the old shm.addr onto
  * the new cycle's zone and calls init() WITHOUT setting shm.exists
  * (ngx_cycle.c; that flag only covers the platform/named-shm case and is always
@@ -50,9 +49,14 @@
  * signal and every REQUESTED/PENDING/ISSUED/FAILED node survives a reconfigure.
  * Keying off `shm.exists` instead re-allocated a fresh header on every reload
  * and orphaned the whole tree. The init callback's `data` argument is unused.
- *   - ACTIVITY AND LAYOUT ARE BOTH STAMPED. The owner uses the exact current
- * API version; a consumer-only cycle uses NGX_AUTOCERT_API_INACTIVE_VERSION.
- * They can toggle safely because both stamps identify the SAME layout. An
+ *   - LAYOUT IS STAMPED IN THE ARENA, ACTIVITY IS PER CYCLE. Old and new
+ * workers share the arena, and a reload can still fail after init() ran, so
+ * init() must not switch the old workers on or off. The consumer callback
+ * therefore marks only its own cycle's zone (`zone->data == zone`) and leaves
+ * an inherited active stamp alone; the owner callback raises the stamp to the
+ * exact current API version. NGX_AUTOCERT_API_INACTIVE_VERSION is the stamp of
+ * a zone that a consumer created and no owner has used yet. Both stamps
+ * identify the SAME layout. After init(), `zone->data` belongs to this file. An
  * inherited arena with any other nonzero stamp is never relabelled: the owner
  * rejects the reload, because old workers may still populate or traverse that
  * foreign layout. A true stop/start supplies a fresh arena for an incompatible
@@ -104,15 +108,15 @@
 #endif
 
 /* Bump on ANY change to the on-shm layout below or the state enum. Consumer
- * compares the zone-header `api_version` against its compiled value and
- * disables the feature on mismatch (fail safe, never mis-parse a foreign
+ * helpers compare the zone-header `api_version` against their compiled value
+ * and disable the feature on mismatch (fail safe, never mis-parse a foreign
  * layout). */
 #define NGX_AUTOCERT_API_VERSION   3
 
-/* Reserve the high bit as the inactive marker. The low bits still identify the
- * immutable on-shm layout, while an exact unflagged version means an autocert
- * owner is active in this cycle. Existing consumers already require exact
- * equality with NGX_AUTOCERT_API_VERSION, so the inactive form fails safe. */
+/* Reserve the high bit as the inactive marker: no autocert owner has used this
+ * zone yet. The low bits still identify the immutable on-shm layout. Consumers
+ * require exact equality with NGX_AUTOCERT_API_VERSION, so the inactive form
+ * fails safe. */
 #define NGX_AUTOCERT_API_INACTIVE_FLAG                              \
     ((ngx_uint_t) 1 << (sizeof(ngx_uint_t) * 8 - 1))
 #define NGX_AUTOCERT_API_INACTIVE_VERSION                           \
@@ -150,7 +154,8 @@ typedef enum {
     NGX_AUTOCERT_REQ_ISSUED = 3,  /* cert obtained + on disk */
     NGX_AUTOCERT_REQ_FAILED =
         4,                      /* order failed; retry gated by next_eligible */
-    NGX_AUTOCERT_REQ_DENIED = 5 /* rejected (cap/charset/policy); terminal */
+    NGX_AUTOCERT_REQ_DENIED = 5 /* bad name: final; over the cap: not stored,
+                                 * a later ensure() may succeed */
 } ngx_autocert_request_state_e;
 
 /* One runtime request. host bytes follow the node inline (str-rbtree
@@ -166,14 +171,14 @@ typedef struct {
      * identity, time and key before binding it. ABI: added in version 3. */
     ngx_uint_t          available;
     time_t              first_seen;
-    time_t              last_attempt; /* negative owner PID for a driver claim,
-                                        otherwise a driver activity timestamp */
+    time_t              last_attempt; /* negative for a driver claim, see
+                                        ngx_autocert_requests_drain(), else
+                                        a driver activity timestamp */
     time_t              last_seen; /* idle-TTL marker: stamped on insert, on
                                       every ensure() hit (the consumer re-
                                       asserting the host is still wanted) and
-                                      on set_state() (driver activity:
-                                      issuance outcome, renewal re-queue).
-                                      A failed reuse retry preserves this age.
+                                      when the driver records ISSUED. Failed,
+                                      held and re-queued work keeps this age.
                                       gc() evicts nodes idle past the TTL.
                                       Independent of the pending owner tag.
                                       ABI: added in version 2. */
@@ -183,11 +188,11 @@ typedef struct {
     u_char              host[1]; /* host_len bytes, inline (lowercased) */
 } ngx_autocert_request_t;
 
-/* Zone-wide shared header (lives at shpool->data). `api_version` carries both
- * the immutable layout identity and whether an owner is active; `count` bounds
- * insertion. */
+/* Zone-wide shared header (lives at shpool->data). `api_version` carries the
+ * immutable layout identity and whether an owner ever used the zone; `count`
+ * bounds insertion. */
 typedef struct {
-    ngx_uint_t api_version; /* active or inactive current-layout stamp */
+    ngx_uint_t api_version; /* layout stamp, see ngx_autocert_requests_active */
     ngx_uint_t          count;         /* live node count, for the cap */
     ngx_rbtree_t        rbtree;
     ngx_rbtree_node_t   sentinel;
@@ -216,21 +221,27 @@ ngx_autocert_requests_init_zone(ngx_shm_zone_t *shm_zone, void *data);
  * builds the same layout but stamps NGX_AUTOCERT_API_INACTIVE_VERSION, so the
  * exact-version check reports "not managed" while retaining the layout
  * identity. On reload it adopts the arena's existing header exactly like the
- * owner callback (the tree survives) and changes only a proven-current layout
- * to inactive.
+ * owner callback (the tree survives) and keeps an inherited active stamp, which
+ * the old workers still need: they serve until the reload succeeds and finish
+ * their connections after it.
  *
- * That re-stamp is deliberate and is the FAIL-SAFE direction: this callback
- * runs only when autocert did NOT install its owner callback in this cycle,
- * i.e. autocert is absent or disabled. Leaving an inherited active stamp in
- * place would tell the consumer "autocert is managing this zone" when no driver
- * exists to drain it — ensure() would keep accepting REQUESTED nodes up to the
- * cap and serve.c would admit an SNI whose state can never advance. The
- * inactive-current stamp makes the feature inert without making a later reload
- * guess the stored layout.
+ * It always sets `shm_zone->data = shm_zone`. This callback runs only when
+ * autocert did NOT install its owner callback in this cycle, i.e. autocert is
+ * absent or disabled. Without that mark ensure() would keep accepting REQUESTED
+ * nodes up to the cap with no driver to drain them. The mark makes every helper
+ * inert in this cycle only.
  */
 NGX_AUTOCERT_REQUESTS_API ngx_int_t
 ngx_autocert_requests_init_zone_consumer(ngx_shm_zone_t *shm_zone,
     void *data);
+
+/*
+ * Whether autocert manages the zone in the caller's own cycle and the stored
+ * layout is the compiled one. 0 before init, in a consumer-only cycle and on a
+ * foreign layout. Every helper below checks this itself. Takes no lock.
+ */
+NGX_AUTOCERT_REQUESTS_API ngx_uint_t
+ngx_autocert_requests_active(ngx_shm_zone_t *shm_zone);
 
 /*
  * Idempotent enqueue. Validates host (non-empty, <=
@@ -263,7 +274,8 @@ ngx_autocert_requests_available(ngx_shm_zone_t *shm_zone, ngx_str_t *host);
 /*
  * Driver-side state transition (autocert only). Sets an existing node's state
  * and, for FAILED, bumps fail_count + stamps next_eligible = now + backoff.
- * ISSUED publishes availability without clearing the failure streak.
+ * ISSUED publishes availability without clearing the failure streak and
+ * refreshes the idle-TTL age; every other state keeps that age.
  * No-op if the host is absent. Under the slab mutex. Returns NGX_OK / NGX_ERROR
  * (bad arg).
  */
@@ -285,12 +297,36 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *shm_zone,
     ngx_str_t *host, time_t next_eligible);
 
 /*
+ * Private owner identity, shared with the TLS-ALPN store. A PID alone does not
+ * name an owner: the system can give it to another process later.
+ *
+ * The incarnation is a 31-bit value from the start time of a process, 0 when
+ * it is unknown. Two different values prove two different processes; equal
+ * values prove nothing. The first call that can read it caches our own value.
+ * Call both only from the event thread of a worker.
+ */
+NGX_AUTOCERT_REQUESTS_API uint32_t
+ngx_autocert_requests_incarnation(void);
+
+/* Whether the process that recorded this PID and incarnation is certainly
+ * gone: there is no such process, or the PID now has another incarnation.
+ * Everything else, such as an unknown incarnation on either side or a refused
+ * lookup, returns 0. Safe under the slab mutex: no allocation, no logging. */
+NGX_AUTOCERT_REQUESTS_API ngx_uint_t
+ngx_autocert_requests_owner_gone(ngx_pid_t pid, uint32_t incarnation);
+
+/*
  * Driver-side drain-and-claim (autocert worker-0 only). Under the slab mutex,
  * claims eligible REQUESTED/FAILED nodes and PENDING nodes whose recorded
- * owner has exited. It stamps PENDING with the claiming worker's PID and
- * appends a COPY of the host (allocated from `pool`) to `out`. A live or
- * unknown owner is never reclaimed here. Every claim honors next_eligible.
- * The owner tag uses the existing last_attempt slot without changing layout.
+ * owner has exited. It stamps PENDING with the claiming worker and appends a
+ * COPY of the host (allocated from `pool`) to `out`. A live or unknown owner
+ * is never reclaimed here. Every claim honors next_eligible.
+ *
+ * The owner tag uses the existing last_attempt slot without changing layout:
+ * -((incarnation << 32) | PID), see ngx_autocert_requests_incarnation(). It
+ * is plain -PID when the incarnation is unknown, when time_t has 32 bits, and
+ * in claims of older versions. A cast of the negated value to ngx_pid_t gives
+ * the PID in every form.
  *
  * At most `max` hosts are claimed per call (0 = no limit); the rest stay
  * REQUESTED for the next tick. The caller MUST, for each returned host, either
@@ -310,7 +346,8 @@ ngx_autocert_requests_drain(ngx_shm_zone_t *shm_zone, ngx_pool_t *pool,
 
 /* Private serial-driver entry point. Claims at most one node. The caller must
  * have no live order or undisposed claim of its own. Only with that invariant
- * can a PENDING node tagged with this PID be treated as abandoned.
+ * can a PENDING node tagged with this PID be treated as abandoned, whatever
+ * its incarnation.
  * When ttl > 0, leave idle-expired PENDING nodes for GC. */
 NGX_AUTOCERT_REQUESTS_API ngx_int_t
 ngx_autocert_requests_drain_idle_driver(ngx_shm_zone_t *shm_zone,
@@ -348,13 +385,12 @@ ngx_autocert_requests_list_issued(ngx_shm_zone_t *shm_zone,
  * consumer has no write path beyond ensure().
  *
  * Under the slab mutex, walks the tree and evicts every node whose
- * `last_seen` is more than `ttl` seconds in the past — EXCEPT PENDING nodes
- * (an ACME order is in flight for them; they are re-stamped by set_state()
- * when the order completes, and evicting one would orphan the completion's
- * set_state into a no-op that then re-inserts nothing). A node is kept alive
- * by ensure() hits (the consumer re-asserting the host) and by set_state()
- * (driver activity, including the renewal re-queue), so a live host never
- * ages out while a de-labelled one does.
+ * `last_seen` is more than `ttl` seconds in the past, PENDING included. The
+ * driver must therefore call this only while its order slot is empty, and
+ * before it claims new work: evicting the node of a running order would turn
+ * its outcome into a no-op. A node is kept alive by ensure() hits (the consumer
+ * re-asserting the host) and by a recorded ISSUED, so a wanted host never ages
+ * out while a de-labelled one does, also when its orders keep failing.
  *
  * For each evicted node a COPY of its host (allocated from `pool`) is
  * appended to `out` so the caller can clean up per-host residue (the A6

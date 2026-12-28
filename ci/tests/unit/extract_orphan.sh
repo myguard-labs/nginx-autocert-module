@@ -14,10 +14,9 @@
 #
 # The slice is anchored on exact production lines: from the
 # NGX_AUTOCERT_ORPHAN_MAX #define through the end of
-# ngx_autocert_orphan_reap(), which covers the entry struct, the table, the
-# injectable-waitpid typedef, _reset(), _add() and _reap(). The arm/timer
-# handler below it are NOT sliced -- they need a live nginx event loop and are
-# out of this TU's reach (stated in the test header too).
+# ngx_autocert_orphan_timer_handler(), which covers the entry struct, the
+# table, the injectable-waitpid typedef, _reset(), _add(), _reap(), the timer,
+# _arm() and the handler. The test supplies the timer tree.
 #
 # The function body runs from its signature line through the line where
 # brace depth returns to zero -- see lib/slice.sh for the extraction rule,
@@ -49,14 +48,14 @@ fi
 # path has no partial write to clean up -- unlike the check below it, which
 # runs after $OUT is written.
 rc=0
-body=$(slice_function "$SRC" "$start" "ngx_autocert_orphan_reap") || rc=$?
+body=$(slice_function "$SRC" "$start" "ngx_autocert_orphan_timer_handler") || rc=$?
 if [ "$rc" -ne 0 ]; then
 	if [ "$rc" -eq 2 ]; then
-		echo "✗ ngx_autocert_orphan_reap(): brace depth went negative in $SRC (unmatched '}' in a string/char literal or comment?)" >&2
+		echo "✗ ngx_autocert_orphan_timer_handler(): brace depth went negative in $SRC (unmatched '}' in a string/char literal or comment?)" >&2
 	elif [ "$rc" -eq 4 ]; then
-		echo "✗ ngx_autocert_orphan_reap(): $SRC is missing or unreadable" >&2
+		echo "✗ ngx_autocert_orphan_timer_handler(): $SRC is missing or unreadable" >&2
 	else
-		echo "✗ ngx_autocert_orphan_reap() body never closed at brace depth 0 in $SRC (reformatted?)" >&2
+		echo "✗ ngx_autocert_orphan_timer_handler() body never closed at brace depth 0 in $SRC (reformatted?)" >&2
 	fi
 	exit 1
 fi
@@ -67,7 +66,7 @@ fi
 	printf '%s\n' "$body"
 } >"$OUT"
 
-for sym in NGX_AUTOCERT_ORPHAN_MAX ngx_autocert_orphan_add ngx_autocert_orphan_reap ngx_autocert_orphans_reset; do
+for sym in NGX_AUTOCERT_ORPHAN_MAX ngx_autocert_orphan_add ngx_autocert_orphan_reap ngx_autocert_orphans_reset ngx_autocert_orphan_arm ngx_autocert_orphan_timer_handler; do
 	if ! grep -q "$sym" "$OUT"; then
 		echo "✗ $sym missing from generated output (source layout changed?)" >&2
 		rm -f "$OUT"

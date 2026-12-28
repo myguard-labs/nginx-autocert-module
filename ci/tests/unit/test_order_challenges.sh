@@ -12,11 +12,59 @@ trap 'rm -rf -- "$build"' EXIT
 source "$dir/lib/slice.sh"
 
 src="$root/src/ngx_autocert_order.c"
-for fn in dup token_safe authz_done; do
+{
+	grep -E '^#define NGX_AUTOCERT_LOG_OFFERED_MAX ' "$src"
+	for fn in offers offered; do
+		name="ngx_autocert_order_$fn"
+		start=$(slice_find_start "$src" "$name")
+		slice_function "$src" "$start" "$name"
+	done
+	# The authz callback logs the CA URL through the ACME client's helper.
+	acme="$root/src/ngx_autocert_acme.c"
+	grep -E '^#define NGX_AUTOCERT_LOG_MAX ' "$acme"
+	for fn in log_safe log_url; do
+		name="ngx_autocert_acme_$fn"
+		start=$(slice_find_start "$acme" "$name")
+		slice_function "$acme" "$start" "$name"
+	done
+} >"$build/order_offers.inc"
+for fn in dup token_safe select_challenge build_keyauth publish_challenge \
+	authz_done; do
 	name="ngx_autocert_order_$fn"
 	start=$(slice_find_start "$src" "$name")
 	slice_function "$src" "$start" "$name"
 done >"$build/order_challenges.inc"
+{
+	grep -E '^#define NGX_AUTOCERT_(ORDER_(FIN_(POLL_MAX|DELAY)|POLL_(DELAY|MAX)|RESUME_DELAY|PROFILE_MEMBERS)|LOG_(TYPE|DETAIL)_MAX) ' "$src"
+	for fn in url_target alt_url_normal url_escapes cert_url_usable \
+		date_shape http_date retry_delay note_retry_after poll_delay \
+		authz_delay authz_unfinished respond_done poll_done \
+		resume_timer poll_timer poll_order_timer \
+		classic_hold_excessive hold_rc domain_identifier_safe open \
+		unique_member unique_string key_refused finalize_done \
+		poll_status poll_order_done resume; do
+		name="ngx_autocert_order_$fn"
+		start=$(slice_find_start "$src" "$name")
+		slice_function "$src" "$start" "$name"
+	done
+} >"$build/order_poll.inc"
+{
+	grep -E '^#define NGX_AUTOCERT_ALT_WAIT_MAX ' "$src"
+	# download_done holds one on its stack.
+	sed -n '/^struct ngx_autocert_pqc_validation_s {/,/^};/p' "$src"
+	for fn in alt_next download_done; do
+		name="ngx_autocert_order_$fn"
+		start=$(slice_find_start "$src" "$name")
+		slice_function "$src" "$start" "$name"
+	done
+} >"$build/order_lost.inc"
+{
+	for fn in profile_advertised new_order directory_done; do
+		name="ngx_autocert_order_$fn"
+		start=$(slice_find_start "$src" "$name")
+		slice_function "$src" "$start" "$name"
+	done
+} >"$build/order_directory.inc"
 
 san_flags=()
 if [[ -n ${SANITIZE:-} ]]; then
@@ -27,7 +75,11 @@ fi
 "${CC:-gcc}" ${EXTRA_CFLAGS:-} "${san_flags[@]}" -Wall -Wextra -Werror \
 	-I"$build" -I"$root/src" -I"$ngx/src/core" -I"$ngx/src/event" \
 	-I"$ngx/src/event/modules" -I"$ngx/src/os/unix" -I"$ngx/objs" \
+	-I"$ngx/src/event/quic" -I"$ngx/src/http" -I"$ngx/src/http/modules" \
+	-I"$ngx/src/http/v2" -I"$ngx/src/http/v3" \
 	"$dir/test_order_challenges.c" "$root/src/ngx_autocert_json.c" \
 	"$ngx/objs/src/core/ngx_palloc.o" "$ngx/objs/src/core/ngx_string.o" \
+	"$ngx/objs/src/core/ngx_parse_time.o" \
+	"$ngx/objs/src/core/ngx_inet.o" \
 	"$ngx/objs/src/os/unix/ngx_alloc.o" -o "$build/test_order_challenges"
 "$build/test_order_challenges"

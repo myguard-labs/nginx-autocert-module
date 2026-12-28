@@ -37,6 +37,7 @@
 
 #include <openssl/bio.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <openssl/x509.h>
 #include <openssl/err.h>
@@ -96,8 +97,13 @@
 #define NGX_AUTOCERT_MTC_CA_EXT_OID     "1.3.6.1.4.1.44363.47.4"
 #define NGX_AUTOCERT_MTC_CA_EXT_ID_PE   "1.3.6.1.5.5.7.1.38"
 #define NGX_AUTOCERT_ORDER_RESUME_DELAY 100     /* ms */
-#define NGX_AUTOCERT_CLASSIC_HOLD_MAX   10      /* seconds */
 #define NGX_AUTOCERT_ORDER_PROFILE_MEMBERS  64
+
+/* Challenge types listed in an error: bytes per type, and escaped in total. */
+#define NGX_AUTOCERT_LOG_TYPE_MAX       32
+#define NGX_AUTOCERT_LOG_OFFERED_MAX    512
+/* Bytes of a problem document's "detail" in an error, before escaping. */
+#define NGX_AUTOCERT_LOG_DETAIL_MAX     200
 
 /* PQC-08b alternate polling. Each alternate has its own budget: a 202 waits
  * for its Retry-After (or the default), plus up to 10% jitter. A single wait
@@ -154,6 +160,8 @@ static void ngx_autocert_order_pause(ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_resume_timer(ngx_event_t *ev);
 static ngx_msec_t ngx_autocert_order_poll_delay(ngx_autocert_order_t *order,
     ngx_msec_t normal);
+static ngx_msec_t ngx_autocert_order_authz_delay(ngx_autocert_order_t *order,
+    ngx_int_t wait);
 static ngx_uint_t ngx_autocert_order_classic_hold_excessive(
     ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_finalize(ngx_autocert_order_t *order);
@@ -194,11 +202,26 @@ static ngx_int_t ngx_autocert_order_write_chunks_at(ngx_autocert_order_t *order,
     ngx_uint_t mode, int flags);
 static ngx_int_t ngx_autocert_order_fsync_dirfd(ngx_autocert_order_t *order,
     int fd, const char *label);
-static void ngx_autocert_order_rm_staging_at(int cfd, const char *leaf);
+static void ngx_autocert_order_rm_staging_at(ngx_autocert_order_t *order,
+    int cfd, const char *leaf, const char *dir);
 static ngx_int_t ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order,
-    int cfd, const char *dir, int sfd, ngx_uint_t skip_kt);
+    int cfd, const char *dir, int sfd, ngx_uint_t skip_kt,
+    ngx_uint_t *left_out);
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+static ngx_int_t ngx_autocert_order_swap_by_rename(ngx_autocert_order_t *order,
+    int cfd, u_char *staging, const char *dir, const char *cdir);
+static ngx_int_t ngx_autocert_order_recover_at(ngx_autocert_order_t *order,
+    int cfd, const u_char *staging, const char *dir, const char *cdir);
+#else
 static ngx_int_t ngx_autocert_order_swap_dirs_at(ngx_autocert_order_t *order,
     int cfd, const char *staging, const char *dir);
+#endif
+#if !(NGX_WIN32)
+static ngx_int_t ngx_autocert_order_set_aside_at(ngx_autocert_order_t *order,
+    int cfd, u_char *staging);
+#endif
+static void ngx_autocert_order_keep_old_at(ngx_autocert_order_t *order,
+    int cfd, const char *leaf, const char *dir, ngx_uint_t flushed);
 #if (NGX_WIN32)
 static ngx_int_t ngx_autocert_order_publish_files_at(
     ngx_autocert_order_t *order, int cfd, const char *staging,
@@ -207,7 +230,7 @@ static ngx_int_t ngx_autocert_order_publish_files_at(
 static ngx_int_t ngx_autocert_order_publish_alpn(ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_publish_dns(ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_dns_hook(ngx_autocert_order_t *order,
-    ngx_str_t *hook, ngx_uint_t is_add);
+    ngx_keyval_t *conf, ngx_uint_t is_add);
 static void ngx_autocert_order_dns_hook_timer(ngx_event_t *ev);
 static void ngx_autocert_order_dns_hook_deadline(ngx_event_t *ev);
 static void ngx_autocert_order_dns_hook_done(ngx_autocert_order_t *order,
@@ -217,12 +240,14 @@ static void ngx_autocert_order_dns_delay_start(ngx_autocert_order_t *order);
 static void ngx_autocert_order_unpublish(ngx_autocert_order_t *order);
 static void ngx_autocert_order_finish(ngx_autocert_order_t *order,
     ngx_int_t rc);
-static void ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
-    ngx_autocert_acme_request_t *req);
+static ngx_int_t ngx_autocert_order_note_retry_after(
+    ngx_autocert_order_t *order, ngx_autocert_acme_request_t *req);
 static ngx_int_t ngx_autocert_order_dup(ngx_autocert_order_t *order,
     ngx_str_t *dst, ngx_str_t *src);
 static ngx_int_t ngx_autocert_order_get(ngx_autocert_order_t *order,
     ngx_str_t *url, ngx_autocert_acme_handler_pt handler);
+static ngx_uint_t ngx_autocert_order_cert_url_usable(
+    ngx_autocert_order_t *order, ngx_str_t *url);
 
 
 /* Copy an ngx_str_t into the order pool (the source aliases a per-request pool
@@ -274,81 +299,76 @@ ngx_autocert_order_token_safe(ngx_str_t *token)
 
 
 /*
- * Inspect a completed ACME response for an HTTP 429 (rate limited) and, if so,
- * stamp order->retry_after with the absolute time before which this name must
- * not be retried. RFC 7231 Retry-After is either delta-seconds or an HTTP-date;
- * we honour both. A 429 with no/unparsable Retry-After falls back to a 60s hold
- * so a rate-limited CA is never hammered. Called at the top of every response
- * handler (must run before req->pool is destroyed — the header aliases it).
- * Real Let's Encrypt enforces rate limits; honouring Retry-After avoids
- * compounding a block with our own exponential guess.
+ * If a completed ACME response is a 429 (rate limited) or a 503, or the POST
+ * failed because newNonce answered so, stamp
+ * order->retry_after with the absolute time before which this name must not be
+ * retried. A 429 without a usable Retry-After falls back to a 60s hold so a
+ * rate-limited CA is never hammered; a 503 without one keeps the caller's own
+ * retry delay. Called at the top of every response handler (must run before
+ * req->pool is destroyed: the header aliases it).
+ *
+ * Returns the seconds a 200 or 202 answer asks to wait, at most
+ * NGX_AUTOCERT_PROCESSING_WAIT_MAX, or 0. That is no hold: only the caller
+ * knows whether the order or authorization is in progress.
  */
-static void
+static ngx_int_t
 ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
     ngx_autocert_acme_request_t *req)
 {
-    ngx_str_t  *ra;
-    ngx_int_t   secs;
-    time_t      when, now;
+    ngx_str_t   *ra;
+    ngx_int_t    secs;
+    time_t       when, now;
+    const char  *why;
 
-    /* Cap any honoured Retry-After at a sane maximum: it bounds how long a name
-     * is held, keeps ngx_time()+delay clear of time_t overflow for absurd
-     * values, and no legitimate ACME rate limit needs longer than a day. */
-    enum { RETRY_AFTER_MAX = 24 * 60 * 60 };
-
-    if (req == NULL || req->status != 429) {
-        return;
+    if (req == NULL) {
+        return 0;
     }
 
     now = ngx_time();
-    ra = ngx_autocert_acme_header(req, "Retry-After");
 
-    if (ra != NULL && ra->len > 0) {
-        /* delta-seconds: an unsigned decimal count */
-        secs = ngx_atoi(ra->data, ra->len);
-        if (secs != NGX_ERROR) {
-            if (secs > RETRY_AFTER_MAX) {
-                secs = RETRY_AFTER_MAX;
-            }
-            when = now + secs;
-            if (when > order->retry_after) {
-                order->retry_after = when;
-            }
-            ngx_log_error(NGX_LOG_WARN, order->log, 0,
-                          "autocert: rate limited (429) for \"%V\", "
-                          "honouring Retry-After %i s", &order->domain, secs);
-            return;
-        }
+    if (req->nonce_retry_after > 0) {
+        why = "CA sent no nonce";
+        secs = req->nonce_retry_after;
 
-        /* HTTP-date form */
-        when = ngx_parse_http_time(ra->data, ra->len);
-        if (when != NGX_ERROR && when > now) {
-            if (when - now > RETRY_AFTER_MAX) {
-                when = now + RETRY_AFTER_MAX;
-            }
-            if (when > order->retry_after) {
-                order->retry_after = when;
-            }
-            ngx_log_error(NGX_LOG_WARN, order->log, 0,
-                          "autocert: rate limited (429) for \"%V\", "
-                          "honouring Retry-After until %T", &order->domain,
-                          when);
-            return;
-        }
+    } else if (req->status == 429 || req->status == 503) {
+        why = req->status == 429 ? "rate limited (429)"
+                                 : "CA unavailable (503)";
+        ra = ngx_autocert_acme_header(req, "Retry-After");
+        secs = ra != NULL ? ngx_autocert_order_retry_delay(ra, now)
+                          : NGX_ERROR;
+
+    } else if (req->status == 200 || req->status == 202) {
+        ra = ngx_autocert_acme_header(req, "Retry-After");
+        secs = ra != NULL ? ngx_autocert_order_retry_delay(ra, now)
+                          : NGX_ERROR;
+        return secs == NGX_ERROR
+               ? 0 : ngx_min(secs, NGX_AUTOCERT_PROCESSING_WAIT_MAX);
+
+    } else {
+        return 0;
     }
 
-    /* 429 with no usable hint: hold off 60s rather than retrying immediately.
-     */
-    when = ngx_time() + 60;
+    if (secs != NGX_ERROR) {
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: %s for \"%V\", honouring Retry-After %i s",
+                      why, &order->domain, secs);
+
+    } else if (req->status == 429) {
+        secs = 60;
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: %s for \"%V\", no usable Retry-After; "
+                      "holding 60 s", why, &order->domain);
+
+    } else {
+        return 0;
+    }
+
+    when = now + secs;
     if (when > order->retry_after) {
         order->retry_after = when;
     }
-    ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: 429 with no usable Retry-After for \"%V\"",
-                   &order->domain);
-    ngx_log_error(NGX_LOG_WARN, order->log, 0,
-                  "autocert: rate limited (429) for \"%V\", no usable "
-                  "Retry-After; holding 60 s", &order->domain);
+
+    return 0;
 }
 
 
@@ -388,8 +408,8 @@ ngx_autocert_order_resume_timer(ngx_event_t *ev)
 
 /* Retry-After is an absolute wall-clock deadline. Keep the normal poll
  * cadence when there is no hold, but never access the same ACME resource
- * before a recorded 429 deadline. The parser caps holds at 24 hours, which is
- * safely representable as milliseconds on every nginx target. */
+ * before a recorded 429 or 503 deadline. The parser caps holds at 24 hours,
+ * which is safely representable as milliseconds on every nginx target. */
 static ngx_msec_t
 ngx_autocert_order_poll_delay(ngx_autocert_order_t *order, ngx_msec_t normal)
 {
@@ -405,6 +425,26 @@ ngx_autocert_order_poll_delay(ngx_autocert_order_t *order, ngx_msec_t normal)
 }
 
 
+/* The delay before the next authorization poll, when the last answer asked to
+ * wait. The challenge must stay published until the CA has looked at it, so a
+ * classical order is neither ended nor parked here: a longer wait is cut to
+ * what an order may spend in the one slot. A PQ order waits outside it. */
+static ngx_msec_t
+ngx_autocert_order_authz_delay(ngx_autocert_order_t *order, ngx_int_t wait)
+{
+    if (!order->pqc && wait > NGX_AUTOCERT_CLASSIC_HOLD_MAX) {
+        wait = NGX_AUTOCERT_CLASSIC_HOLD_MAX;
+    }
+
+    wait = ngx_autocert_order_charge_wait(order->pqc, &order->poll_tries,
+                                          NGX_AUTOCERT_ORDER_POLL_MAX, wait);
+
+    return ngx_autocert_order_poll_delay(order,
+               ngx_max(NGX_AUTOCERT_ORDER_POLL_DELAY,
+                       (ngx_msec_t) wait * 1000));
+}
+
+
 /* A long CA hold belongs in the classical per-name backoff, not in the sole
  * active order slot. Short holds can still recover the same durable order. */
 static ngx_uint_t
@@ -417,8 +457,18 @@ ngx_autocert_order_classic_hold_excessive(ngx_autocert_order_t *order)
 }
 
 
-ngx_int_t
-ngx_autocert_order_start(ngx_autocert_order_t *order)
+/* How an order ends on a long CA hold. Once the CA has the CSR, the order and
+ * its key are worth keeping: NGX_AGAIN lets the caller resume it later. */
+static ngx_int_t
+ngx_autocert_order_hold_rc(ngx_autocert_order_t *order)
+{
+    return order->finalized && !order->account->lost ? NGX_AGAIN : NGX_ERROR;
+}
+
+
+/* Reset the private fields, check the inputs and create the order pool. */
+static ngx_int_t
+ngx_autocert_order_open(ngx_autocert_order_t *order)
 {
     order->done = 0;
     order->challenge_set = 0;
@@ -431,6 +481,10 @@ ngx_autocert_order_start(ngx_autocert_order_t *order)
     order->poll_tries = 0;
     order->order_poll_tries = 0;
     order->finalize_retried = 0;
+    order->finalized = 0;
+    order->parked_at = 0;
+    order->csr_key_type = order->key_type;
+    order->key_step = 0;
     order->download_retried = 0;
     order->retry_after = 0;
     order->alt_n = 0;
@@ -442,10 +496,6 @@ ngx_autocert_order_start(ngx_autocert_order_t *order)
     ngx_str_null(&order->challenge_url);
     ngx_str_null(&order->token);
     ngx_str_null(&order->keyauth);
-
-    ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: order start for \"%V\", challenge %ui",
-                   &order->domain, (ngx_uint_t) order->challenge);
 
     if (order->account == NULL || order->account->kid.len == 0
         || order->domain.len == 0)
@@ -463,7 +513,19 @@ ngx_autocert_order_start(ngx_autocert_order_t *order)
     }
 
     order->pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, order->log);
-    if (order->pool == NULL) {
+
+    return order->pool != NULL ? NGX_OK : NGX_ERROR;
+}
+
+
+ngx_int_t
+ngx_autocert_order_start(ngx_autocert_order_t *order)
+{
+    ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
+                   "autocert: order start for \"%V\", challenge %ui",
+                   &order->domain, (ngx_uint_t) order->challenge);
+
+    if (ngx_autocert_order_open(order) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -474,6 +536,51 @@ ngx_autocert_order_start(ngx_autocert_order_t *order)
                                ngx_autocert_order_directory_done)
         != NGX_OK)
     {
+        ngx_destroy_pool(order->pool);
+        order->pool = NULL;
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_autocert_order_resume(ngx_autocert_order_t *order, ngx_str_t *order_url,
+    EVP_PKEY *key, time_t parked_at)
+{
+    ngx_str_t  empty = ngx_null_string;
+
+    ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
+                   "autocert: order resume for \"%V\", order URL \"%V\"",
+                   &order->domain, order_url);
+
+    if (ngx_autocert_order_open(order) != NGX_OK) {
+        ngx_http_autocert_key_free(key);
+        return NGX_ERROR;
+    }
+
+    order->cert_key = key;
+    order->finalized = 1;
+    order->parked_at = parked_at;
+
+    /* The reply's handler rearms this timer to poll again. */
+    ngx_memzero(&order->order_timer, sizeof(ngx_event_t));
+    order->order_timer.handler = ngx_autocert_order_poll_order_timer;
+    order->order_timer.data = order;
+    order->order_timer.log = order->log;
+    order->order_timer.cancelable = 1;   /* don't pin exiting worker 0 */
+
+    if (ngx_autocert_order_dup(order, &order->order_url, order_url) != NGX_OK
+        || ngx_http_autocert_key_to_pem(order->pool, key, &order->cert_key_pem)
+           != NGX_OK
+        || ngx_autocert_account_post(order->account, &order->order_url, &empty,
+                                     ngx_autocert_order_poll_order_done, order)
+           != NGX_OK)
+    {
+        ngx_http_autocert_key_free(order->cert_key);
+        order->cert_key = NULL;
+        ngx_http_autocert_cleanse(&order->cert_key_pem);
         ngx_destroy_pool(order->pool);
         order->pool = NULL;
         return NGX_ERROR;
@@ -614,6 +721,7 @@ static void
 ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
 {
+    static const ngx_str_t      shortlived = ngx_string("shortlived");
     ngx_autocert_order_t       *order = req->data;
     ngx_autocert_json_value_t  *root;
     ngx_str_t                   no;
@@ -636,6 +744,21 @@ ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
             ok = order->pqc
                  ? ngx_autocert_order_profile_advertised(root, &order->profile)
                  : NGX_OK;
+
+            /* Let's Encrypt issues IP certificates under this profile only.
+             * An explicit autocert_profile wins, also an empty one. */
+            if (!order->pqc && order->profile.data == NULL
+                && ngx_autocert_str_is_ip(&order->domain, NULL) != 0
+                && ngx_autocert_order_profile_advertised(root, &shortlived)
+                   == NGX_OK)
+            {
+                order->profile = shortlived;
+                ngx_log_error(NGX_LOG_INFO, order->log, 0,
+                              "autocert: the CA offers profile \"%V\", using "
+                              "it for IP address \"%V\"", &order->profile,
+                              &order->domain);
+            }
+
             ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                            "autocert: discovered newOrder \"%V\"",
                            &order->new_order_url);
@@ -694,7 +817,7 @@ ngx_autocert_order_new_order(ngx_autocert_order_t *order)
     /*
      * {"profile":"<p>",}{"identifiers":[{"type":"<type>","value":"<domain>"}]}
      * The optional profile member (ACME Profiles draft) is emitted only when
-     * autocert_profile is set — LE requires "shortlived" for IP certs. The
+     * autocert_profile is set or directory_done chose one for an IP. The
      * profile value is a CA-defined token (letters/digits/'-'), no JSON-special
      * chars, so it needs no escaping. It is placed FIRST inside the object.
      */
@@ -868,13 +991,234 @@ ngx_autocert_order_get_authz(ngx_autocert_order_t *order)
 }
 
 
+/* Whether the authorization lists a challenge of this type, usable or not. */
+static ngx_uint_t
+ngx_autocert_order_offers(ngx_autocert_json_value_t *challenges,
+    const char *want)
+{
+    ngx_str_t                     type;
+    ngx_autocert_json_element_t  *element;
+
+    if (challenges == NULL || challenges->type != NGX_AUTOCERT_JSON_ARRAY) {
+        return 0;
+    }
+
+    for (element = challenges->u.elements;
+         element != NULL;
+         element = element->next)
+    {
+        if (element->value != NULL
+            && ngx_autocert_json_object_str(element->value, "type", &type)
+               == NGX_OK
+            && type.len == ngx_strlen(want)
+            && ngx_strncmp(type.data, want, type.len) == 0)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* The offered challenge types for the log. This is text from the CA, so each
+ * type is cut short and escaped. */
+static ngx_str_t
+ngx_autocert_order_offered(ngx_autocert_json_value_t *challenges, u_char *buf,
+    size_t size)
+{
+    u_char                       *p = buf;
+    ngx_str_t                     type, out;
+    ngx_autocert_json_element_t  *element;
+
+    element = (challenges != NULL
+               && challenges->type == NGX_AUTOCERT_JSON_ARRAY)
+              ? challenges->u.elements : NULL;
+
+    for ( /* void */ ; element != NULL; element = element->next) {
+        if (element->value == NULL
+            || ngx_autocert_json_object_str(element->value, "type", &type)
+               != NGX_OK)
+        {
+            continue;
+        }
+
+        type.len = ngx_min(type.len, NGX_AUTOCERT_LOG_TYPE_MAX);
+        if ((size_t) (buf + size - p) < 2 + 6 * type.len) {
+            break;
+        }
+
+        if (p != buf) {
+            p = ngx_cpymem(p, ", ", 2);
+        }
+        p = (u_char *) ngx_escape_json(p, type.data, type.len);
+    }
+
+    if (p == buf) {
+        ngx_str_set(&out, "none");
+        return out;
+    }
+
+    out.data = buf;
+    out.len = p - buf;
+    return out;
+}
+
+
+/* Copy token and URL of the first usable `want` challenge into the order. */
+static ngx_int_t
+ngx_autocert_order_select_challenge(ngx_autocert_order_t *order,
+    ngx_autocert_json_value_t *challenges, ngx_str_t *want)
+{
+    ngx_str_t                     token, type, url, chstatus;
+    ngx_autocert_json_value_t    *ch;
+    ngx_autocert_json_element_t  *element;
+
+    if (challenges != NULL && challenges->type == NGX_AUTOCERT_JSON_ARRAY)
+    {
+        ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
+                       "autocert: selecting authz challenge, want \"%V\"",
+                       want);
+
+        /* Indexed lookups would restart at the list head each time. */
+        for (element = challenges->u.elements;
+             element != NULL;
+             element = element->next)
+        {
+            ch = element->value;
+            if (ch == NULL) {
+                continue;
+            }
+            if (ngx_autocert_json_object_str(ch, "type", &type) != NGX_OK
+                || type.len != want->len
+                || ngx_strncmp(type.data, want->data, want->len) != 0)
+            {
+                continue;
+            }
+            if (ngx_autocert_json_object_str(ch, "status", &chstatus)
+                == NGX_OK)
+            {
+                if (chstatus.len != sizeof("pending") - 1
+                    || ngx_strncmp(chstatus.data, "pending",
+                                   sizeof("pending") - 1) != 0)
+                {
+                    continue;
+                }
+            }
+            if (ngx_autocert_json_object_str(ch, "token", &token) == NGX_OK
+                && ngx_autocert_order_token_safe(&token)
+                && ngx_autocert_json_object_str(ch, "url", &url) == NGX_OK
+                && ngx_autocert_order_dup(order, &order->token, &token)
+                   == NGX_OK
+                && ngx_autocert_order_dup(order, &order->challenge_url,
+                                          &url) == NGX_OK)
+            {
+                ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
+                               "autocert: selected %V challenge token "
+                               "\"%V\"", want, &order->token);
+                return NGX_OK;  /* first usable challenge */
+            }
+            /* malformed/unsafe challenge entry — keep scanning for a usable
+             * one (a hostile token never reaches the keyauth/store/cert).
+             */
+        }
+    }
+
+    return NGX_ERROR;
+}
+
+
+/* Set order->keyauth. Destroys the request pool in every case. */
+static ngx_int_t
+ngx_autocert_order_build_keyauth(ngx_autocert_order_t *order,
+    ngx_autocert_acme_request_t *req)
+{
+    u_char     *p;
+    ngx_str_t   thumb, keyauth;
+
+    /* keyauth = token "." base64url(SHA-256(account JWK)). */
+    if (ngx_http_autocert_jwk_thumbprint(req->pool, order->account->key,
+                                         &thumb)
+        != NGX_OK)
+    {
+        ngx_destroy_pool(req->pool);
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: JWK thumbprint failed");
+        return NGX_ERROR;
+    }
+
+    keyauth.len = order->token.len + 1 + thumb.len;
+    keyauth.data = ngx_pnalloc(order->pool, keyauth.len);
+    if (keyauth.data == NULL) {
+        ngx_destroy_pool(req->pool);
+        return NGX_ERROR;
+    }
+    p = ngx_cpymem(keyauth.data, order->token.data, order->token.len);
+    *p++ = '.';
+    ngx_memcpy(p, thumb.data, thumb.len);
+    order->keyauth = keyauth;
+
+    ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
+                   "autocert: built key authorization for \"%V\", %uz bytes",
+                   &order->domain, keyauth.len);
+
+    ngx_destroy_pool(req->pool);
+
+    return NGX_OK;
+}
+
+
+/* NGX_AGAIN: dns-01 is armed and responds later by itself. */
+static ngx_int_t
+ngx_autocert_order_publish_challenge(ngx_autocert_order_t *order)
+{
+    /*
+     * Publish the challenge answer where the worker can serve it:
+     *  - tls-alpn-01: a self-signed challenge cert (SAN + acmeIdentifier) in
+     * the ALPN store, served at the handshake on ALPN "acme-tls/1" (M10b);
+     *  - http-01: token->keyauth in the token store, served by the :80 handler.
+     */
+    if (order->challenge == NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01) {
+        if (ngx_autocert_order_publish_alpn(order) != NGX_OK) {
+            return NGX_ERROR;
+        }
+    } else if (order->challenge == NGX_AUTOCERT_CHALLENGE_DNS_01) {
+        /*
+         * dns-01 publishes a TXT record out-of-band (an operator exec hook,
+         * D3) and must then WAIT for DNS propagation before asking the CA to
+         * validate. publish_dns arms the propagation-delay timer, whose handler
+         * calls ngx_autocert_order_respond — so the caller must NOT
+         * respond itself.
+         */
+        if (ngx_autocert_order_publish_dns(order) != NGX_OK) {
+            return NGX_ERROR;
+        }
+        return NGX_AGAIN;
+    } else {
+        if (ngx_autocert_challenge_set(order->challenge_zone, &order->token,
+                                       &order->keyauth)
+            != NGX_OK)
+        {
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: could not publish challenge token");
+            return NGX_ERROR;
+        }
+        order->challenge_set = 1;
+        ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
+                       "autocert: published http-01 challenge for \"%V\"",
+                       &order->domain);
+    }
+
+    return NGX_OK;
+}
+
+
 static void
 ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 {
     ngx_autocert_order_t       *order;
-    ngx_autocert_json_value_t  *root, *challenges, *ch;
-    ngx_str_t                   thumb, token, type, url, keyauth, chstatus;
-    u_char                     *p;
+    ngx_autocert_json_value_t  *root, *challenges;
+    ngx_uint_t                  fallback = 0;
     ngx_int_t                   ok = NGX_ERROR;
 
     if (req == NULL) {
@@ -888,10 +1232,22 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                    "autocert: authz done rc:%i status:%ui", rc, req->status);
 
     if (rc == NGX_OK && req->status == 200) {
-        ngx_str_t  azstatus;
+        ngx_str_t  azstatus, want;
 
         root = ngx_autocert_json_parse(req->pool, req->body_out.data,
                                        req->body_out.len);
+        challenges = (root != NULL)
+                     ? ngx_autocert_json_object_get(root, "challenges") : NULL;
+
+        /* The default tls-alpn-01 is only a guess about the CA: follow what it
+         * offers. Before the reuse check, as the PQ record names the type. */
+        if (order->http01_fallback != NGX_AUTOCERT_HTTP01_FALLBACK_OFF
+            && ngx_autocert_order_offers(challenges, "http-01")
+            && !ngx_autocert_order_offers(challenges, "tls-alpn-01"))
+        {
+            order->challenge = NGX_AUTOCERT_CHALLENGE_HTTP_01;
+            fallback = 1;
+        }
 
         /*
          * If the CA already considers this authorization valid (it caches a
@@ -916,10 +1272,7 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             return;
         }
 
-        /* The challenge type to answer, per the autocert_challenge directive.
-         */
-        ngx_str_t  want;
-
+        /* The challenge type to answer. */
         if (order->challenge == NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01) {
             ngx_str_set(&want, "tls-alpn-01");
         } else if (order->challenge == NGX_AUTOCERT_CHALLENGE_DNS_01) {
@@ -928,142 +1281,60 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             ngx_str_set(&want, "http-01");
         }
 
-        challenges = (root != NULL)
-                     ? ngx_autocert_json_object_get(root, "challenges") : NULL;
+        ok = ngx_autocert_order_select_challenge(order, challenges, &want);
+        if (ok != NGX_OK) {
+            u_char     buf[NGX_AUTOCERT_LOG_OFFERED_MAX];
+            ngx_str_t  offered, ca;
 
-        if (challenges != NULL && challenges->type == NGX_AUTOCERT_JSON_ARRAY)
-        {
-            ngx_autocert_json_element_t  *element;
-
-            ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                           "autocert: selecting authz challenge, want \"%V\"",
-                           &want);
-
-            /* Indexed lookups would restart at the list head each time. */
-            for (element = challenges->u.elements;
-                 element != NULL;
-                 element = element->next)
+            if (order->http01_fallback != NGX_AUTOCERT_HTTP01_FALLBACK_OFF
+                && !fallback
+                && !ngx_autocert_order_offers(challenges, "tls-alpn-01"))
             {
-                ch = element->value;
-                if (ch == NULL) {
-                    continue;
-                }
-                if (ngx_autocert_json_object_str(ch, "type", &type) != NGX_OK
-                    || type.len != want.len
-                    || ngx_strncmp(type.data, want.data, want.len) != 0)
-                {
-                    continue;
-                }
-                if (ngx_autocert_json_object_str(ch, "status", &chstatus)
-                    == NGX_OK)
-                {
-                    if (chstatus.len != sizeof("pending") - 1
-                        || ngx_strncmp(chstatus.data, "pending",
-                                       sizeof("pending") - 1) != 0)
-                    {
-                        continue;
-                    }
-                }
-                if (ngx_autocert_json_object_str(ch, "token", &token) == NGX_OK
-                    && ngx_autocert_order_token_safe(&token)
-                    && ngx_autocert_json_object_str(ch, "url", &url) == NGX_OK
-                    && ngx_autocert_order_dup(order, &order->token, &token)
-                       == NGX_OK
-                    && ngx_autocert_order_dup(order, &order->challenge_url,
-                                              &url) == NGX_OK)
-                {
-                    ok = NGX_OK;
-                    ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
-                                   "autocert: selected %V challenge token "
-                                   "\"%V\"", &want, &order->token);
-                    break;          /* first usable challenge */
-                }
-                /* malformed/unsafe challenge entry — keep scanning for a usable
-                 * one (a hostile token never reaches the keyauth/store/cert).
-                 */
+                ngx_str_set(&want, "tls-alpn-01 or http-01");
             }
+
+            offered = ngx_autocert_order_offered(challenges, buf, sizeof(buf));
+            ca = ngx_autocert_acme_log_url(req->pool, &order->directory_url);
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: CA \"%V\" offers no usable %V challenge "
+                          "for \"%V\"; offered: %V", &ca,
+                          &want, &order->domain, &offered);
+            ngx_destroy_pool(req->pool);
+            ngx_autocert_order_finish(order, NGX_ERROR);
+            return;
+        }
+
+        if (fallback) {
+            ngx_str_t  ca = ngx_autocert_acme_log_url(req->pool,
+                                                      &order->directory_url);
+
+            ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                          "autocert: CA \"%V\" offers no tls-alpn-01 for "
+                          "\"%V\", using http-01; set \"autocert_challenge\" "
+                          "to choose the challenge", &ca, &order->domain);
+            ngx_autocert_http01_port80_log(order->log, order->http01_fallback);
         }
     }
 
     if (ok != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: no usable challenge of the configured type in "
-                      "authorization (status %ui)", req->status);
+                      "autocert: could not read the authorization for \"%V\" "
+                      "(status %ui)", &order->domain, req->status);
         ngx_destroy_pool(req->pool);
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
     }
 
-    /* keyauth = token "." base64url(SHA-256(account JWK)). */
-    if (ngx_http_autocert_jwk_thumbprint(req->pool, order->account->key,
-                                         &thumb)
-        != NGX_OK)
-    {
-        ngx_destroy_pool(req->pool);
-        ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: JWK thumbprint failed");
+    if (ngx_autocert_order_build_keyauth(order, req) != NGX_OK) {
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
     }
 
-    keyauth.len = order->token.len + 1 + thumb.len;
-    keyauth.data = ngx_pnalloc(order->pool, keyauth.len);
-    if (keyauth.data == NULL) {
-        ngx_destroy_pool(req->pool);
-        ngx_autocert_order_finish(order, NGX_ERROR);
+    rc = ngx_autocert_order_publish_challenge(order);
+    if (rc == NGX_AGAIN) {
         return;
     }
-    p = ngx_cpymem(keyauth.data, order->token.data, order->token.len);
-    *p++ = '.';
-    ngx_memcpy(p, thumb.data, thumb.len);
-    order->keyauth = keyauth;
-
-    ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: built key authorization for \"%V\", %uz bytes",
-                   &order->domain, keyauth.len);
-
-    ngx_destroy_pool(req->pool);
-
-    /*
-     * Publish the challenge answer where the worker can serve it:
-     *  - tls-alpn-01: a self-signed challenge cert (SAN + acmeIdentifier) in
-     * the ALPN store, served at the handshake on ALPN "acme-tls/1" (M10b);
-     *  - http-01: token->keyauth in the token store, served by the :80 handler.
-     */
-    if (order->challenge == NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01) {
-        if (ngx_autocert_order_publish_alpn(order) != NGX_OK) {
-            ngx_autocert_order_finish(order, NGX_ERROR);
-            return;
-        }
-    } else if (order->challenge == NGX_AUTOCERT_CHALLENGE_DNS_01) {
-        /*
-         * dns-01 publishes a TXT record out-of-band (an operator exec hook,
-         * D3) and must then WAIT for DNS propagation before asking the CA to
-         * validate. publish_dns arms the propagation-delay timer, whose handler
-         * calls ngx_autocert_order_respond — so do NOT fall through to the
-         * synchronous respond below.
-         */
-        if (ngx_autocert_order_publish_dns(order) != NGX_OK) {
-            ngx_autocert_order_finish(order, NGX_ERROR);
-        }
-        return;
-    } else {
-        if (ngx_autocert_challenge_set(order->challenge_zone, &order->token,
-                                       &order->keyauth)
-            != NGX_OK)
-        {
-            ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                          "autocert: could not publish challenge token");
-            ngx_autocert_order_finish(order, NGX_ERROR);
-            return;
-        }
-        order->challenge_set = 1;
-        ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                       "autocert: published http-01 challenge for \"%V\"",
-                       &order->domain);
-    }
-
-    if (ngx_autocert_order_respond(order) != NGX_OK) {
+    if (rc != NGX_OK || ngx_autocert_order_respond(order) != NGX_OK) {
         ngx_autocert_order_finish(order, NGX_ERROR);
     }
 }
@@ -1165,7 +1436,8 @@ done:
 
 /*
  * M16 (D3): run a dns-01 operator hook (publish or remove the TXT record) by
- * fork+execve, argv = { hook, "_acme-challenge.<name>", <txt>, NULL }.
+ * fork+execve, argv = { hook, "_acme-challenge.<name>", <txt>, NULL }, or
+ * { hook, "--", "_acme-challenge.<name>", <txt>, NULL } with end_of_options.
  *
  * The hook inherits the worker's environment by design: operators routinely
  * pass DNS-provider credentials to the hook via environment (certbot-manual
@@ -1188,8 +1460,8 @@ done:
 /*
  * Worst-case win32 lpCommandLine size: hook path (NGX_MAX_PATH) + the
  * "_acme-challenge." name (bounded by domain_identifier_safe's own length
- * checks, well under NGX_MAX_PATH) + the fixed 43-char TXT value, each
- * wrapped in quotes and worst-case byte-doubled by
+ * checks, well under NGX_MAX_PATH) + the fixed 43-char TXT value + an optional
+ * "--", each wrapped in quotes and worst-case byte-doubled by
  * ngx_autocert_win32_quote_arg(), plus separators. Generous by design —
  * quote_arg() itself is the hard bound (ENAMETOOLONG on overflow), this only
  * sizes the stack buffer comfortably above any real input.
@@ -1220,9 +1492,9 @@ done:
  *  - environ -> lpEnvironment = NULL: the child inherits the worker's
  *    environment, matching POSIX (operators pass DNS credentials via env).
  *    Never reference environ/__p__environ on win32.
- *  - close-every-fd -> bInheritHandles = FALSE: stronger than the POSIX
- *    close loop (the child never sees any inherited handle at all, not just
- *    the ones above stderr).
+ *  - close-every-fd -> bInheritHandles = TRUE with a
+ *    PROC_THREAD_ATTRIBUTE_HANDLE_LIST that names only the NUL handle used
+ *    for the standard streams: the child inherits no other handle.
  *  - status polling -> the timer callback uses WaitForSingleObject(proc, 0),
  *    never an in-worker wait.
  *  - SIGKILL -> TerminateJobObject() on the deadline, then the status timer
@@ -1240,6 +1512,7 @@ ngx_autocert_dns_hook_spawn_win32(ngx_autocert_order_t *order, ngx_str_t *hook,
 {
     ngx_int_t                          rc;
     ngx_int_t                          off;
+    ngx_uint_t                         n;
     char cmdline[NGX_AUTOCERT_DNS_HOOK_CMDLINE_MAX];
     HANDLE                              job, proc, thr, nul;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION  jeli;
@@ -1259,16 +1532,11 @@ ngx_autocert_dns_hook_spawn_win32(ngx_autocert_order_t *order, ngx_str_t *hook,
     attrlist = NULL;
     rc = NGX_ERROR;
 
-    /* Build one lpCommandLine string: hook, name, txt -- properly quoted,
-     * never shell-interpreted. argv[] is NULL-terminated {hook, name, txt},
-     * same layout the POSIX arm execve()s. */
-    off = ngx_autocert_win32_quote_arg(argv[0], cmdline, sizeof(cmdline), 0);
-    if (off >= 0) {
-        off = ngx_autocert_win32_quote_arg(argv[1], cmdline, sizeof(cmdline),
-                                            (size_t) off);
-    }
-    if (off >= 0) {
-        off = ngx_autocert_win32_quote_arg(argv[2], cmdline, sizeof(cmdline),
+    /* Build one lpCommandLine string from the NULL-terminated argv[] the
+     * POSIX arm execve()s -- properly quoted, never shell-interpreted. */
+    off = 0;
+    for (n = 0; argv[n] != NULL && off >= 0; n++) {
+        off = ngx_autocert_win32_quote_arg(argv[n], cmdline, sizeof(cmdline),
                                             (size_t) off);
     }
     if (off < 0) {
@@ -1314,7 +1582,9 @@ ngx_autocert_dns_hook_spawn_win32(ngx_autocert_order_t *order, ngx_str_t *hook,
     }
 
     ngx_memzero(&six, sizeof(six));
-    six.StartupInfo.cb = sizeof(six.StartupInfo);
+    /* EXTENDED_STARTUPINFO_PRESENT: the size of the whole extended struct,
+     * else CreateProcessW() fails with ERROR_INVALID_PARAMETER. */
+    six.StartupInfo.cb = sizeof(six);
     ngx_memzero(&pi, sizeof(pi));
 
     /* Open NUL as the child's stdin/stdout/stderr: one inheritable handle,
@@ -1518,7 +1788,9 @@ ngx_autocert_dns_hook_spawn(ngx_autocert_order_t *order, ngx_str_t *hook,
     }
 
     if (pid == 0) {
+#if !defined(__FreeBSD__)
         long  maxfd, fd;
+#endif
         int   nullfd;
         extern char **environ;
 
@@ -1597,6 +1869,9 @@ ngx_autocert_dns_hook_spawn(ngx_autocert_order_t *order, ngx_str_t *hook,
         if (nullfd > STDOUT_FILENO) {
             (void) ngx_autocert_close(nullfd);
         }
+#if defined(__FreeBSD__)
+        closefrom(3);
+#else
 #if defined(__linux__) && defined(SYS_close_range)
         if (syscall(SYS_close_range, 3, ~0U, 0) != 0)
 #endif
@@ -1607,6 +1882,7 @@ ngx_autocert_dns_hook_spawn(ngx_autocert_order_t *order, ngx_str_t *hook,
                 (void) ngx_autocert_close( (int) fd );
             }
         }
+#endif
         (void) execve(argv[0], argv, environ);
         _exit(127);
     }
@@ -1783,14 +2059,16 @@ ngx_autocert_order_dns_hook_deadline(ngx_event_t *ev)
 
 
 static ngx_int_t
-ngx_autocert_order_dns_hook(ngx_autocert_order_t *order, ngx_str_t *hook,
+ngx_autocert_order_dns_hook(ngx_autocert_order_t *order, ngx_keyval_t *conf,
     ngx_uint_t is_add)
 {
+    ngx_str_t        *hook = &conf->key;
     ngx_str_t         name;      /* _acme-challenge.<base> */
     ngx_str_t         base;      /* domain with any leading "*." stripped */
     size_t            i;
     u_char           *hook_cstr, *name_cstr, *txt_cstr;
-    char             *argv[4];
+    char             *argv[5];
+    ngx_uint_t        n;
     ngx_msec_t        timeout_ms;
 
     /* A dns-01 identifier may be a wildcard ("*.example.com", D4); the TXT is
@@ -1860,20 +2138,21 @@ ngx_autocert_order_dns_hook(ngx_autocert_order_t *order, ngx_str_t *hook,
     ngx_memcpy(txt_cstr, order->dns_txt_value.data, order->dns_txt_value.len);
     txt_cstr[order->dns_txt_value.len] = '\0';
 
-    /* argv layout: { hook, "_acme-challenge.<name>", <txt>, NULL }. No `--`
-     * separator. argv[1] always starts with '_' and is never option-like.
-     * argv[2] is base64url(SHA-256(keyauth)): a uniform 43-char string over
+    /* argv layout: { hook, "_acme-challenge.<name>", <txt>, NULL }. The name
+     * always starts with '_' and is never option-like. The TXT value is
+     * base64url(SHA-256(keyauth)): a uniform 43-char string over
      * [A-Za-z0-9_-], so it CAN start with '-' (~1/64 of challenges) and a
-     * getopt-based hook can misparse it as a flag. Inserting `--` here was
-     * considered and rejected: it would change argv[1] for every existing
-     * hook, a breaking change to this documented contract. The mitigation
-     * is the README "DNS-01 hook contract" guidance: read argv[1]/argv[2]
-     * positionally (no getopt), and place `--` before forwarding them to
-     * any other command. */
-    argv[0] = (char *) hook_cstr;
-    argv[1] = (char *) name_cstr;
-    argv[2] = (char *) txt_cstr;
-    argv[3] = NULL;
+     * getopt-based hook can misparse it as a flag. This default is a
+     * documented contract and must not change: `--` goes in front of the name
+     * only for a hook configured with end_of_options. */
+    n = 0;
+    argv[n++] = (char *) hook_cstr;
+    if (conf->value.len != 0) {
+        argv[n++] = (char *) "--";
+    }
+    argv[n++] = (char *) name_cstr;
+    argv[n++] = (char *) txt_cstr;
+    argv[n] = NULL;
 
     ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                   "autocert: dns-01 exec %s hook \"%V\" for \"%V\"",
@@ -1948,7 +2227,7 @@ ngx_autocert_order_publish_dns(ngx_autocert_order_t *order)
      * plumbing test; production dns-01 requires the hook (enforced at config).
      */
     order->dns_set = 1;
-    if (order->dns_hook_add.len != 0) {
+    if (order->dns_hook_add.key.len != 0) {
         ngx_int_t  hook_rc;
 
         order->dns_hook_is_add = 1;
@@ -2030,17 +2309,32 @@ ngx_autocert_order_respond(ngx_autocert_order_t *order)
 }
 
 
+/* Is a challenge or authorization with this status still undecided? */
+static ngx_uint_t
+ngx_autocert_order_authz_unfinished(ngx_str_t *status)
+{
+    return (status->len == sizeof("pending") - 1
+            && ngx_strncmp(status->data, "pending", status->len) == 0)
+           || (status->len == sizeof("processing") - 1
+               && ngx_strncmp(status->data, "processing", status->len) == 0);
+}
+
+
 static void
 ngx_autocert_order_respond_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 {
-    ngx_autocert_order_t  *order;
+    ngx_autocert_order_t       *order;
+    ngx_autocert_json_value_t  *root;
+    ngx_str_t                   status;
+    ngx_int_t                   wait;
+    ngx_msec_t                  delay;
 
     if (req == NULL) {
         return;
     }
 
     order = req->data;
-    ngx_autocert_order_note_retry_after(order, req);
+    wait = ngx_autocert_order_note_retry_after(order, req);
 
     ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: challenge response done rc:%i status:%ui", rc,
@@ -2075,6 +2369,18 @@ ngx_autocert_order_respond_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         }
     }
 
+    /* A challenge that is already decided has nothing to wait for. */
+    if (wait > 0) {
+        root = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                       req->body_out.len);
+        if (root == NULL
+            || ngx_autocert_json_object_str(root, "status", &status) != NGX_OK
+            || !ngx_autocert_order_authz_unfinished(&status))
+        {
+            wait = 0;
+        }
+    }
+
     ngx_destroy_pool(req->pool);
 
     /* Step 5: begin polling the authorization for "valid". */
@@ -2086,11 +2392,11 @@ ngx_autocert_order_respond_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
      * on reload — see audit MED). The bare re-arm in the handler reuses this
      * event, so the flag persists across re-arms. */
     order->poll_timer.cancelable = 1;
-    ngx_add_timer(&order->poll_timer, NGX_AUTOCERT_ORDER_POLL_DELAY);
+    delay = ngx_autocert_order_authz_delay(order, wait);
+    ngx_add_timer(&order->poll_timer, delay);
     ngx_autocert_order_pause(order);
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: authz poll armed in %M ms",
-                   (ngx_msec_t) NGX_AUTOCERT_ORDER_POLL_DELAY);
+                   "autocert: authz poll armed in %M ms", delay);
 }
 
 
@@ -2131,13 +2437,14 @@ ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     ngx_autocert_json_value_t  *root;
     ngx_str_t                   status;
     ngx_uint_t                  valid, pending;
+    ngx_int_t                   wait;
 
     if (req == NULL) {
         return;
     }
 
     order = req->data;
-    ngx_autocert_order_note_retry_after(order, req);
+    wait = ngx_autocert_order_note_retry_after(order, req);
     valid = 0;
     pending = 0;
 
@@ -2156,13 +2463,7 @@ ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             {
                 valid = 1;
 
-            } else if ((status.len == sizeof("pending") - 1
-                        && ngx_strncmp(status.data, "pending", status.len)
-                           == 0)
-                       || (status.len == sizeof("processing") - 1
-                           && ngx_strncmp(status.data, "processing",
-                                          status.len) == 0))
-            {
+            } else if (ngx_autocert_order_authz_unfinished(&status)) {
                 pending = 1;
             }
             /* anything else (invalid/deactivated/revoked/expired) -> fail */
@@ -2179,7 +2480,7 @@ ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         /* Step 6: challenge answer no longer needed once validation completed.
          * DNS removal is asynchronous; do not finalize until its callback has
          * cleared the record (a failed remove remains non-fatal). */
-        if (order->dns_set && order->dns_hook_remove.len != 0) {
+        if (order->dns_set && order->dns_hook_remove.key.len != 0) {
             ngx_int_t  hook_rc;
 
             order->dns_hook_is_add = 0;
@@ -2213,8 +2514,7 @@ ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: authz still pending for \"%V\"", &order->domain);
     ngx_add_timer(&order->poll_timer,
-                  ngx_autocert_order_poll_delay(
-                      order, NGX_AUTOCERT_ORDER_POLL_DELAY));
+                  ngx_autocert_order_authz_delay(order, wait));
     ngx_autocert_order_pause(order);
 }
 
@@ -2443,15 +2743,19 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t curve)
     }
 
     tp = ngx_thread_pool_get((ngx_cycle_t *) ngx_cycle, &name);
-    if (tp == NULL) {
+    if (tp == NULL
+        || !ngx_autocert_account_pool_started((ngx_cycle_t *) ngx_cycle))
+    {
         if (order->pqc) {
             return NGX_ERROR;
         }
-        /* No "default" thread pool configured in this build/cycle. Fall back
-         * to generating inline: a stalled worker is bad, but failing issuance
-         * outright is worse. */
+        /* No "default" thread pool, or one nginx never started (a
+         * "master_process off" reload): a task posted there never runs. Fall
+         * back to generating inline: a stalled worker is bad, but failing
+         * issuance outright is worse. */
         ngx_log_error(NGX_LOG_WARN, order->log, 0,
-                      "autocert: no \"default\" thread pool; generating the "
+                      "autocert: no running \"default\" thread pool; "
+                      "generating the "
                       "RSA certificate key on the event loop");
         return ngx_autocert_keygen_inline(order, curve);
     }
@@ -2624,15 +2928,17 @@ ngx_autocert_order_finalize(ngx_autocert_order_t *order)
 
     /* conf key_type enum and crypto curve enum share identical ordering
      * (P256,P384,RSA2048,RSA3072,RSA4096) — map 1:1 by value. */
-    curve = (ngx_uint_t) order->key_type;
+    curve = order->csr_key_type;
 
     /* A ready->re-finalize cycle (finalize-400 recovery) re-enters here; free
-     * the prior key handle first so it does not leak in the long-lived worker.
+     * the prior key handle first so it does not leak in the long-lived worker,
+     * and wipe its PEM, which the new key's PEM replaces.
      */
     if (order->cert_key != NULL) {
         ngx_http_autocert_key_free(order->cert_key);
         order->cert_key = NULL;
     }
+    ngx_http_autocert_cleanse(&order->cert_key_pem);
 
 #if (NGX_THREADS)
     /*
@@ -2728,33 +3034,121 @@ ngx_autocert_order_finalize_csr(ngx_autocert_order_t *order)
 }
 
 
+/* Read the problem document of a failed finalize. `reason` becomes
+ * " (TYPE: DETAIL)" for the log, or stays empty: this is text from the CA, so
+ * both parts are cut short and escaped into `buf`. Returns 1 if the CA refused
+ * the key or the CSR made with it. */
+static ngx_uint_t
+ngx_autocert_order_key_refused(ngx_autocert_acme_request_t *req, u_char *buf,
+    ngx_str_t *reason)
+{
+    static const ngx_str_t      type_key = ngx_string("type");
+    static const ngx_str_t      detail_key = ngx_string("detail");
+    static const ngx_str_t      prefix =
+        ngx_string("urn:ietf:params:acme:error:");
+    ngx_autocert_json_value_t  *root;
+    ngx_str_t                   type, detail;
+    ngx_uint_t                  refused = 0;
+    u_char                     *p;
+
+    root = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                   req->body_out.len);
+    if (ngx_autocert_order_unique_string(root, &type_key, &type) != NGX_OK
+        || type.len == 0)
+    {
+        return 0;
+    }
+
+    if (type.len > prefix.len
+        && ngx_memcmp(type.data, prefix.data, prefix.len) == 0)
+    {
+        type.data += prefix.len;
+        type.len -= prefix.len;
+
+        refused = req->status == 400
+                  && ((type.len == sizeof("badCSR") - 1
+                       && ngx_memcmp(type.data, "badCSR", type.len) == 0)
+                      || (type.len == sizeof("badPublicKey") - 1
+                          && ngx_memcmp(type.data, "badPublicKey", type.len)
+                             == 0));
+    }
+
+    p = ngx_cpymem(buf, " (", 2);
+    p = (u_char *) ngx_escape_json(p, type.data,
+                                   ngx_min(type.len,
+                                           NGX_AUTOCERT_LOG_TYPE_MAX));
+    if (ngx_autocert_order_unique_string(root, &detail_key, &detail) == NGX_OK
+        && detail.len != 0)
+    {
+        p = ngx_cpymem(p, ": ", 2);
+        p = (u_char *) ngx_escape_json(p, detail.data,
+                                       ngx_min(detail.len,
+                                               NGX_AUTOCERT_LOG_DETAIL_MAX));
+    }
+    *p++ = ')';
+
+    reason->data = buf;
+    reason->len = p - buf;
+
+    return refused;
+}
+
+
 static void
 ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 {
     ngx_autocert_order_t  *order;
+    ngx_str_t              reason = ngx_null_string;
+    ngx_uint_t             refused, step;
+    ngx_int_t              wait;
+    ngx_msec_t             delay;
+    u_char                 buf[sizeof(" (: )")
+                               + 6 * (NGX_AUTOCERT_LOG_TYPE_MAX
+                                      + NGX_AUTOCERT_LOG_DETAIL_MAX)];
 
     if (req == NULL) {
         return;
     }
 
     order = req->data;
-    ngx_autocert_order_note_retry_after(order, req);
+    wait = ngx_autocert_order_note_retry_after(order, req);
 
     ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: finalize done rc:%i status:%ui", rc,
                    req->status);
 
+    refused = rc == NGX_OK && req->status >= 400 && !order->pqc
+              && ngx_autocert_order_key_refused(req, buf, &reason);
+
+    /* One step per order: the CSR key is P-256 from here on. The old key stays
+     * until the next finalize replaces it. */
+    step = refused && order->key_default
+           && order->csr_key_type == order->key_type;
+
     /* A 400/403 here is recoverable: the CA can report a valid authorization
      * before its order reaches "ready". Poll the same durable order and
-     * re-finalize its prepared CSR once, for both classical and PQ orders. */
-    if (rc == NGX_OK && (req->status == 400 || req->status == 403)
-        && !order->finalize_retried)
+     * re-finalize its prepared CSR once, for both classical and PQ orders.
+     * A refusal of the P-256 key as well is final. */
+    if (step
+        || (rc == NGX_OK && (req->status == 400 || req->status == 403)
+            && !order->finalize_retried
+            && !(refused && order->csr_key_type != order->key_type)))
     {
-        ngx_log_error(
-            NGX_LOG_WARN, order->log, 0,
-            "autocert: finalize got %ui for \"%V\"; polling order "
-            "until ready, then retrying",
-            req->status, &order->domain );
+        if (step) {
+            ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                          "autocert: the CA refused a p384 key for \"%V\"%V; "
+                          "trying p256 in the same order",
+                          &order->domain, &reason);
+            order->csr_key_type = NGX_HTTP_AUTOCERT_KEY_P256;
+            order->key_step = 1;
+
+        } else {
+            ngx_log_error(
+                NGX_LOG_WARN, order->log, 0,
+                "autocert: finalize got %ui for \"%V\"; polling order "
+                "until ready, then retrying",
+                req->status, &order->domain );
+        }
         ngx_destroy_pool(req->pool);
 
         ngx_memzero(&order->order_timer, sizeof(ngx_event_t));
@@ -2767,6 +3161,23 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                           order, NGX_AUTOCERT_ORDER_FIN_DELAY));
         ngx_autocert_order_pause(order);
         return;
+    }
+
+    if (wait > 0) {
+        ngx_autocert_json_value_t  *object;
+        ngx_str_t                   state;
+
+        /* RFC 8555, 7.4: only an order in "processing" has a wait. */
+        object = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                         req->body_out.len);
+        if (object == NULL
+            || ngx_autocert_json_object_str(object, "status", &state)
+               != NGX_OK
+            || state.len != sizeof("processing") - 1
+            || ngx_strncmp(state.data, "processing", state.len) != 0)
+        {
+            wait = 0;
+        }
     }
 
     if (order->pqc) {
@@ -2806,13 +3217,26 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         /* Finalize returns the order object (200). The order may already be
          * "valid" with a certificate URL, or still "processing" -> poll. */
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: finalize failed, status %ui", req->status);
+                      "autocert: finalize failed for \"%V\", status %ui%V%s",
+                      &order->domain, req->status, &reason,
+                      refused ? "; set autocert_key_type to a type this CA "
+                                "accepts" : "");
         ngx_destroy_pool(req->pool);
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
 
     } else {
+        order->finalized = 1;
         ngx_destroy_pool(req->pool);
+    }
+
+    if (!order->pqc && wait > NGX_AUTOCERT_CLASSIC_HOLD_MAX) {
+        order->retry_after = ngx_time() + wait;
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: long finalize hold for \"%V\"; "
+                      "deferring classical retry", &order->domain);
+        ngx_autocert_order_finish(order, ngx_autocert_order_hold_rc(order));
+        return;
     }
 
     /* Begin polling the order resource for "valid" + certificate URL. */
@@ -2821,13 +3245,16 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     order->order_timer.data = order;
     order->order_timer.log = order->log;
     order->order_timer.cancelable = 1;   /* don't pin exiting worker 0 */
-    ngx_add_timer(&order->order_timer,
-                  ngx_autocert_order_poll_delay(
-                      order, NGX_AUTOCERT_ORDER_FIN_DELAY));
+    wait = ngx_autocert_order_charge_wait(order->pqc, &order->order_poll_tries,
+                                          NGX_AUTOCERT_ORDER_FIN_POLL_MAX,
+                                          wait);
+    delay = ngx_autocert_order_poll_delay(order,
+                ngx_max(NGX_AUTOCERT_ORDER_FIN_DELAY,
+                        (ngx_msec_t) wait * 1000));
+    ngx_add_timer(&order->order_timer, delay);
     ngx_autocert_order_pause(order);
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: order poll armed in %M ms",
-                   (ngx_msec_t) NGX_AUTOCERT_ORDER_FIN_DELAY);
+                   "autocert: order poll armed in %M ms", delay);
 }
 
 /* M6b step 8: POST-as-GET the order URL, look for status=valid + certificate.
@@ -2862,95 +3289,128 @@ ngx_autocert_order_poll_order_timer(ngx_event_t *ev)
 }
 
 
+/* Read the order object: set the flag of its status. A valid order needs a
+ * usable certificate URL, which is copied into the order. The wait that the
+ * answer asked for is kept only for an order in "processing". */
+static void
+ngx_autocert_order_poll_status(ngx_autocert_order_t *order,
+    ngx_autocert_acme_request_t *req, ngx_uint_t *valid, ngx_uint_t *ready,
+    ngx_uint_t *pending, ngx_int_t *wait)
+{
+    static const ngx_str_t      status_key = ngx_string("status");
+    static const ngx_str_t      certificate_key = ngx_string("certificate");
+    ngx_str_t                   status, cert_url;
+    ngx_autocert_json_value_t  *root;
+
+    ngx_str_null(&cert_url);
+
+    root = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                   req->body_out.len);
+    if (root != NULL
+        && (!order->pqc
+            || ngx_autocert_order_pqc_profile_matches(root,
+                                                      &order->profile))
+        && (order->pqc
+            ? ngx_autocert_order_unique_string(root, &status_key, &status)
+            : ngx_autocert_json_object_str(root, "status", &status))
+           == NGX_OK)
+    {
+        if (status.len == sizeof("valid") - 1
+            && ngx_strncmp(status.data, "valid", status.len) == 0)
+        {
+            /* A PQ order needs exactly one certificate URL, as it
+             * needs exactly one status. */
+            if ((order->pqc
+                 ? ngx_autocert_order_unique_string(root, &certificate_key,
+                                                    &cert_url)
+                 : ngx_autocert_json_object_str(root, "certificate",
+                                                &cert_url)) == NGX_OK
+                && cert_url.len != 0
+                && ngx_autocert_order_cert_url_usable(order, &cert_url)
+                && ngx_autocert_order_dup(order, &order->cert_url,
+                                          &cert_url) == NGX_OK)
+            {
+                *valid = 1;
+            }
+
+        } else if (status.len == sizeof("ready") - 1
+                   && ngx_strncmp(status.data, "ready", status.len) == 0)
+        {
+            /* The order is ready to be finalized. This is the state a
+             * recovered finalize-400 was waiting for: re-finalize once.
+             * (A first-time finalize never lands here -- finalize moves a
+             * ready order straight to processing/valid -- so "ready" on a
+             * poll means our earlier finalize was too early.) */
+            *ready = 1;
+
+        } else if (status.len == sizeof("pending") - 1
+                   && ngx_strncmp(status.data, "pending", status.len) == 0)
+        {
+            *pending = 1;
+            *wait = 0;
+
+        } else if (status.len == sizeof("processing") - 1
+                   && ngx_strncmp(status.data, "processing", status.len) == 0)
+        {
+            *pending = 1;
+        }
+        /* "invalid" or anything else -> fail */
+    }
+}
+
+
 static void
 ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
 {
-    static const ngx_str_t      status_key = ngx_string("status");
-    static const ngx_str_t      certificate_key = ngx_string("certificate");
-    ngx_autocert_order_t       *order;
-    ngx_autocert_json_value_t  *root;
-    ngx_str_t                   status, cert_url;
-    ngx_uint_t                  valid, pending, ready, transient, status_code;
+    ngx_autocert_order_t  *order;
+    ngx_uint_t             valid, pending, ready, transient, held;
+    ngx_uint_t             status_code;
+    ngx_int_t              wait;
 
     if (req == NULL) {
         return;
     }
 
     order = req->data;
-    ngx_autocert_order_note_retry_after(order, req);
+    wait = ngx_autocert_order_note_retry_after(order, req);
     valid = 0;
     pending = 0;
     ready = 0;
     status_code = req->status;
     transient = (rc != NGX_OK || req->status != 200);
-    ngx_str_null(&cert_url);
+    /* This reply's own hold, or that of a newNonce answer: its delay, or a 429
+     * without one. */
+    held = req->status == 429 || req->status == 503
+           || req->nonce_retry_after > 0;
 
     ngx_log_debug2(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: order poll done rc:%i status:%ui", rc,
                    req->status);
 
     if (rc == NGX_OK && req->status == 200) {
-        root = ngx_autocert_json_parse(req->pool, req->body_out.data,
-                                       req->body_out.len);
-        if (root != NULL
-            && (!order->pqc
-                || ngx_autocert_order_pqc_profile_matches(root,
-                                                          &order->profile))
-            && (order->pqc
-                ? ngx_autocert_order_unique_string(root, &status_key, &status)
-                : ngx_autocert_json_object_str(root, "status", &status))
-               == NGX_OK)
-        {
-            if (status.len == sizeof("valid") - 1
-                && ngx_strncmp(status.data, "valid", status.len) == 0)
-            {
-                /* A PQ order needs exactly one certificate URL, as it
-                 * needs exactly one status. */
-                if ((order->pqc
-                     ? ngx_autocert_order_unique_string(root, &certificate_key,
-                                                        &cert_url)
-                     : ngx_autocert_json_object_str(root, "certificate",
-                                                    &cert_url)) == NGX_OK
-                    && cert_url.len != 0
-                    && ngx_autocert_order_dup(order, &order->cert_url,
-                                              &cert_url) == NGX_OK)
-                {
-                    valid = 1;
-                }
-
-            } else if (status.len == sizeof("ready") - 1
-                       && ngx_strncmp(status.data, "ready", status.len) == 0)
-            {
-                /* The order is ready to be finalized. This is the state a
-                 * recovered finalize-400 was waiting for: re-finalize once.
-                 * (A first-time finalize never lands here -- finalize moves a
-                 * ready order straight to processing/valid -- so "ready" on a
-                 * poll means our earlier finalize was too early.) */
-                ready = 1;
-
-            } else if ((status.len == sizeof("pending") - 1
-                        && ngx_strncmp(status.data, "pending", status.len)
-                           == 0)
-                       || (status.len == sizeof("processing") - 1
-                           && ngx_strncmp(status.data, "processing",
-                                          status.len) == 0))
-            {
-                pending = 1;
-            }
-            /* "invalid" or anything else -> fail */
-        }
+        ngx_autocert_order_poll_status(order, req, &valid, &ready, &pending,
+                                       &wait);
     }
 
     ngx_destroy_pool(req->pool);
 
-    if (status_code == 429
-        && ngx_autocert_order_classic_hold_excessive(order))
-    {
+    if (pending && !order->pqc && wait > NGX_AUTOCERT_CLASSIC_HOLD_MAX) {
+        if (order->finalized) {
+            order->retry_after = ngx_time() + wait;
+            held = 1;
+
+        } else {
+            /* Nothing to park: this order goes on in its slot. */
+            wait = NGX_AUTOCERT_CLASSIC_HOLD_MAX;
+        }
+    }
+
+    if (held && ngx_autocert_order_classic_hold_excessive(order)) {
         ngx_log_error(NGX_LOG_WARN, order->log, 0,
                       "autocert: long order poll hold for \"%V\"; "
                       "deferring classical retry", &order->domain);
-        ngx_autocert_order_finish(order, NGX_ERROR);
+        ngx_autocert_order_finish(order, ngx_autocert_order_hold_rc(order));
         return;
     }
 
@@ -2967,8 +3427,12 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
     if (ready) {
         /* The order reached "ready" after an early finalize was rejected.
          * Re-finalize exactly once (the flag also gates finalize_done's
-         * recovery, so a second rejection is terminal -- no infinite loop). */
-        if (order->finalize_retried) {
+         * recovery, so a second rejection is terminal -- no infinite loop).
+         * The one P-256 step after a refused key does not use up that retry. */
+        if (order->key_step) {
+            order->key_step = 0;
+
+        } else if (order->finalize_retried) {
             ngx_log_error(
                 NGX_LOG_ERR, order->log, 0,
                 "autocert: order \"%V\" still 'ready' after a finalize "
@@ -2976,8 +3440,11 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
                 &order->domain );
             ngx_autocert_order_finish(order, NGX_ERROR);
             return;
+
+        } else {
+            order->finalize_retried = 1;
         }
-        order->finalize_retried = 1;
+        order->finalized = 0;       /* the next CSR has a new key */
         ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                       "autocert: order \"%V\" now ready, re-finalizing",
                       &order->domain);
@@ -3010,6 +3477,22 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
          * looping forever. A real 200 carrying "invalid" is NOT transient and
          * stays terminal below.
          */
+        if (transient && order->account->lost) {
+            /* Polling on would only delay the new registration. */
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: order poll for \"%V\": the CA no longer "
+                          "knows the account; giving up", &order->domain);
+            ngx_autocert_order_finish(order, NGX_ERROR);
+            return;
+        }
+        if (transient && order->parked_at != 0 && status_code == 404) {
+            /* The wait outlived the order: polling on only holds the slot. */
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: the CA no longer has the order for "
+                          "\"%V\"", &order->domain);
+            ngx_autocert_order_finish(order, NGX_ERROR);
+            return;
+        }
         if (transient) {
             ngx_log_error(NGX_LOG_WARN, order->log, 0,
                           "autocert: order poll for \"%V\" got no usable "
@@ -3023,16 +3506,23 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
         }
 
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: order did not become valid");
+                      "autocert: order did not become valid%s",
+                      order->key_step
+                      ? " after the CA refused its p384 key; set "
+                        "autocert_key_type p256" : "");
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
     }
 
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: order still pending for \"%V\"", &order->domain);
+    wait = ngx_autocert_order_charge_wait(order->pqc, &order->order_poll_tries,
+                                          NGX_AUTOCERT_ORDER_FIN_POLL_MAX,
+                                          wait);
     ngx_add_timer(&order->order_timer,
-                  ngx_autocert_order_poll_delay(
-                      order, NGX_AUTOCERT_ORDER_FIN_DELAY));
+                  ngx_autocert_order_poll_delay(order,
+                      ngx_max(NGX_AUTOCERT_ORDER_FIN_DELAY,
+                              (ngx_msec_t) wait * 1000)));
     ngx_autocert_order_pause(order);
 }
 
@@ -3041,14 +3531,13 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
 static ngx_int_t
 ngx_autocert_order_download(ngx_autocert_order_t *order)
 {
-    ngx_str_t  empty = ngx_null_string;
-
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: downloading certificate from \"%V\"",
                    &order->cert_url);
 
-    return ngx_autocert_account_post(order->account, &order->cert_url, &empty,
-                                     ngx_autocert_order_download_done, order);
+    return ngx_autocert_account_post_chain(order->account, &order->cert_url,
+                                           ngx_autocert_order_download_done,
+                                           order);
 }
 
 
@@ -3771,64 +4260,22 @@ ngx_autocert_order_mtc_ca_check(ngx_log_t *log, ngx_str_t *path,
 }
 
 
-/*
- * Sanity-check the freshly-downloaded pair before it can overwrite the live
- * cert: the fullchain must parse to at least a leaf X509, any further certs
- * must be well-formed (no truncated/garbage intermediate), and the leaf's
- * public key must match the private key we generated for this order. This is
- * the same contract the serve path enforces at load time (serve.c), pulled
- * forward so a bad CA response is rejected before order_store() commits it.
- * Returns NGX_OK if usable, NGX_ERROR otherwise.
- */
+/* Read the certificates after the leaf up to a clean end of the data, into
+ * `untrusted` when it is not NULL. */
 static ngx_int_t
-ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
-    const ngx_str_t *certificate_url, ngx_autocert_pqc_validation_t *validation)
+ngx_autocert_order_read_chain(ngx_autocert_order_t *order, BIO *bio,
+    STACK_OF(X509) *untrusted)
 {
-    BIO              *bio;
-    X509             *leaf, *x;
-    EVP_PKEY         *key;
-    X509_STORE       *store;
-    X509_STORE_CTX   *ctx;
-    STACK_OF(X509)   *untrusted;
-    ngx_int_t         rc = NGX_ERROR;
-    ngx_uint_t        mtc, mtc_verify;
-    unsigned          mtc_policy;
+    X509  *x;
 
-    leaf = NULL;
-    key = NULL;
-    store = NULL;
-    ctx = NULL;
-    untrusted = NULL;
-
-    bio = BIO_new_mem_buf(chain->data, (int) chain->len);
-    if (bio == NULL) {
-        return NGX_ERROR;
-    }
-
-    leaf = PEM_read_bio_X509(bio, NULL, NULL, NULL);
-    if (leaf == NULL) {
-        ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: downloaded chain has no leaf certificate");
-        goto done;
-    }
-
-    /* Drain the rest of the chain; only a clean end-of-data is acceptable, a
-     * malformed intermediate must fail validation (mirrors serve.c). The
-     * intermediates are retained (not freed) when an issuance anchor is
-     * configured: X509_verify_cert needs them as untrusted chain-building
-     * material to reach the root. */
-    if (order->issuance_certificate.len != 0) {
-        untrusted = sk_X509_new_null();
-        if (untrusted == NULL) {
-            goto done;
-        }
-    }
-
-    while ((x = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+    while ((x = PEM_read_bio_X509(bio, NULL,
+                                  ngx_http_autocert_no_passphrase_cb, NULL))
+           != NULL)
+    {
         if (untrusted != NULL) {
             if (sk_X509_push(untrusted, x) == 0) {
                 X509_free(x);
-                goto done;
+                return NGX_ERROR;
             }
             continue;       /* owned by the stack now */
         }
@@ -3844,45 +4291,124 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
                           "autocert: downloaded chain has a malformed "
                           "certificate");
             ERR_clear_error();
-            goto done;
+            return NGX_ERROR;
         }
     }
     ERR_clear_error();
 
-    /*
-     * Operator policy for a PQ Merkle Tree Certificate: a TLS library that can
-     * verify MTC proofs must verify this one against the autocert_pqc_mtc_ca
-     * anchor, so fail closed without one. An MTC-aware library without the
-     * proof verifier fails closed too. A library without MTC support gets the
-     * other checks below and an upgrade warning.
-     */
-    mtc = order->pqc && ngx_autocert_order_leaf_is_mtc(leaf);
-    mtc_policy = mtc ? ngx_autocert_order_mtc_policy()
-                     : NGX_AUTOCERT_TLS_MTC_UNVERIFIED;
-    if (mtc_policy == NGX_AUTOCERT_TLS_MTC_REJECT) {
+    return NGX_OK;
+}
+
+
+/* Check that a downloaded PQ chain holds only whole certificate blocks. */
+static ngx_int_t
+ngx_autocert_order_chain_text(ngx_autocert_order_t *order, ngx_str_t *chain)
+{
+    u_char           *p, *last, *eol, *end;
+    size_t            len;
+    ngx_uint_t        inside;
+    static const char cert[] = "-----BEGIN CERTIFICATE-----";
+    static const char prop[] = "-----BEGIN CERTIFICATE PROPERTIES-----";
+
+    /* OpenSSL skips every line outside a PEM block, so it drops a certificate
+     * whose BEGIN line is damaged. The PQ serve path refuses such a chain
+     * (ngx_autocert_pq_chain_text in serve.c): apply the same rule here, so
+     * it never replaces a good one. */
+    p = chain->data;
+    last = p + chain->len;
+
+    for (inside = 0; p < last; p = eol + 1) {
+        eol = ngx_strlchr(p, last, '\n');
+        if (eol == NULL) {
+            eol = last;
+        }
+
+        if (inside) {
+            inside = eol - p < 9 || ngx_memcmp(p, "-----END ", 9) != 0;
+            continue;
+        }
+
+        end = eol;
+        while (end > p
+               && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
+        {
+            end--;
+        }
+
+        len = end - p;
+        if (len == 0) {
+            continue;
+        }
+
+        if ((len != sizeof(cert) - 1 || ngx_memcmp(p, cert, len) != 0)
+            && (len != sizeof(prop) - 1 || ngx_memcmp(p, prop, len) != 0))
+        {
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: downloaded chain has a malformed "
+                          "certificate");
+            return NGX_ERROR;
+        }
+
+        inside = 1;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Set *mtc and *mtc_verify for the leaf and refuse an MTC proof this library
+ * or configuration cannot judge.
+ *
+ * Operator policy for a PQ Merkle Tree Certificate: a TLS library that can
+ * verify MTC proofs must verify this one against the autocert_pqc_mtc_ca
+ * anchor, so fail closed without one. An MTC-aware library without the
+ * proof verifier fails closed too. A library without MTC support gets the
+ * other checks below and an upgrade warning.
+ */
+static ngx_int_t
+ngx_autocert_order_mtc_allowed(ngx_autocert_order_t *order, X509 *leaf,
+    ngx_uint_t *mtc, ngx_uint_t *mtc_verify)
+{
+    unsigned  policy;
+
+    *mtc = order->pqc && ngx_autocert_order_leaf_is_mtc(leaf);
+    policy = *mtc ? ngx_autocert_order_mtc_policy()
+                  : NGX_AUTOCERT_TLS_MTC_UNVERIFIED;
+    if (policy == NGX_AUTOCERT_TLS_MTC_REJECT) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: PQ certificate for \"%V\" carries an "
                       "MTC proof, but %s supports MTC without the proof "
                       "verifier, so it cannot be verified",
                       &order->domain, OpenSSL_version(OPENSSL_VERSION));
-        goto done;
+        return NGX_ERROR;
     }
-    mtc_verify = mtc_policy == NGX_AUTOCERT_TLS_MTC_VERIFY;
-    if (mtc_verify) {
+    *mtc_verify = policy == NGX_AUTOCERT_TLS_MTC_VERIFY;
+    if (*mtc_verify) {
         if (order->pqc_mtc_ca.len == 0) {
             ngx_log_error(NGX_LOG_ERR, order->log, 0,
                           "autocert: PQ certificate for \"%V\" carries an "
                           "MTC proof that %s could verify, but no MTC CA "
                           "anchor is configured",
                           &order->domain, OpenSSL_version(OPENSSL_VERSION));
-            goto done;
+            return NGX_ERROR;
         }
     }
 
+    return NGX_OK;
+}
+
+
+/* Check that the leaf has the order's key, covers its name and is valid now. */
+static ngx_int_t
+ngx_autocert_order_check_leaf(ngx_autocert_order_t *order, X509 *leaf)
+{
+    BIO        *bio = NULL;
+    EVP_PKEY   *key = NULL;
+    ngx_int_t   rc = NGX_ERROR;
+
     /* Leaf public key must match the private key minted for this order. The
      * PQ key is checked in place, without a PEM copy of the secret. */
-    BIO_free(bio);
-    bio = NULL;
     if (order->pqc) {
         if (order->cert_key != NULL && EVP_PKEY_up_ref(order->cert_key) == 1) {
             key = order->cert_key;
@@ -3912,12 +4438,12 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
      * sign the CSR key into another DNS name, or return an unusable validity
      * window. Reject it before it can replace the last known-good certificate.
      *
-     * The PQ snapshot is stored under the requested identifier, so require
-     * its wildcard SAN exactly. A concrete probe also matches an ordinary
-     * x.rest SAN and could publish that certificate as *.rest. A concrete
-     * PQ identifier needs its SAN: the worker never accepts a CN in its
-     * place, so a CN-only leaf must not replace the live snapshot. Retain
-     * the existing checks for classical storage. */
+     * A wildcard needs its wildcard SAN exactly: a concrete probe also
+     * matches an ordinary x.rest SAN and could publish that certificate as
+     * *.rest. The PQ snapshot is stored under the requested identifier, so
+     * a concrete PQ identifier needs its SAN: the worker never accepts a CN
+     * in its place, so a CN-only leaf must not replace the live snapshot.
+     * Classical storage keeps the CN fallback for a concrete name. */
     if (!ngx_autocert_publish_covers(leaf, &order->domain, order->pqc)) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: downloaded leaf does not cover \"%V\"",
@@ -3937,6 +4463,211 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
             NGX_LOG_ERR, order->log, 0,
             "autocert: downloaded leaf for \"%V\" is not currently valid",
             &order->domain );
+        goto done;
+    }
+
+    rc = NGX_OK;
+
+done:
+    if (key) {
+        EVP_PKEY_free(key);
+    }
+    if (bio) {
+        BIO_free(bio);
+    }
+    return rc;
+}
+
+
+/* Record the anchor and the common validity window of the verified chain. */
+static void
+ngx_autocert_order_record_path(X509_STORE_CTX *ctx,
+    ngx_autocert_pqc_validation_t *validation)
+{
+    STACK_OF(X509)  *verified;
+    const ASN1_TIME *before, *after;
+    int              n, i, cmp;
+
+    /* The verified chain ends at the certificate OpenSSL trusted,
+     * including when a configured intermediate terminated the path. */
+    verified = X509_STORE_CTX_get0_chain(ctx);
+    n = sk_X509_num(verified);
+    validation->x509_verified = 1;
+    if (n <= 0
+        || X509_digest(sk_X509_value(verified, n - 1), EVP_sha256(),
+                       validation->anchor, NULL) != 1)
+    {
+        validation->recordable = 0;
+        ERR_clear_error();
+    }
+
+    if (n > 0) {
+        before = X509_get0_notBefore(sk_X509_value(verified, 0));
+        after = X509_get0_notAfter(sk_X509_value(verified, 0));
+        for (i = 1; i < n; i++) {
+            const ASN1_TIME *candidate;
+
+            candidate = X509_get0_notBefore(sk_X509_value(verified, i));
+            cmp = ASN1_TIME_compare(candidate, before);
+            if (cmp == -2) {
+                validation->recordable = 0;
+                ERR_clear_error();
+                break;
+            }
+            if (cmp > 0) {
+                before = candidate;
+            }
+            candidate = X509_get0_notAfter(sk_X509_value(verified, i));
+            cmp = ASN1_TIME_compare(candidate, after);
+            if (cmp == -2) {
+                validation->recordable = 0;
+                ERR_clear_error();
+                break;
+            }
+            if (cmp < 0) {
+                after = candidate;
+            }
+        }
+        if (validation->recordable
+            && (ASN1_TIME_to_tm(before,
+                                 &validation->chain_not_before) != 1
+                || ASN1_TIME_to_tm(after,
+                                   &validation->chain_not_after) != 1))
+        {
+            validation->recordable = 0;
+            ERR_clear_error();
+        }
+    }
+}
+
+
+/* Verify the leaf against the configured issuance anchor and, when
+ * `validation` is not NULL, record the verified path. */
+static ngx_int_t
+ngx_autocert_order_verify_anchor(ngx_autocert_order_t *order, X509 *leaf,
+    STACK_OF(X509) *untrusted, ngx_autocert_pqc_validation_t *validation)
+{
+    X509_STORE      *store;
+    X509_STORE_CTX  *ctx = NULL;
+    ngx_int_t        rc = NGX_ERROR;
+
+    store = X509_STORE_new();
+    if (store == NULL) {
+        goto done;
+    }
+
+    /* NUL-terminated by ngx_conf_full_name/str_slot;
+     * X509_STORE_load_locations takes a C string. */
+    if (X509_STORE_load_locations(store,
+                                  (char *) order->issuance_certificate.data,
+                                  NULL) != 1)
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: cannot load the issuance trust anchor "
+                      "\"%V\"", &order->issuance_certificate);
+        goto done;
+    }
+
+    ctx = X509_STORE_CTX_new();
+    if (ctx == NULL) {
+        goto done;
+    }
+
+    if (X509_STORE_CTX_init(ctx, store, leaf, untrusted) != 1) {
+        goto done;
+    }
+
+    /* Let the anchor itself terminate the chain. Without PARTIAL_CHAIN,
+     * OpenSSL insists on reaching a self-signed root that is IN the store,
+     * so pinning the issuing (intermediate) CA — the natural reading of
+     * this directive — fails with "unable to get issuer certificate" even
+     * though the chain is valid. With it, verification succeeds at any
+     * certificate present in the store, which is exactly the pin the
+     * operator asked for. Anchoring on a root still works unchanged. */
+    X509_STORE_CTX_set_flags(ctx, X509_V_FLAG_PARTIAL_CHAIN);
+
+    if (X509_verify_cert(ctx) != 1) {
+        int  err = X509_STORE_CTX_get_error(ctx);
+
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: downloaded chain for \"%V\" does not "
+                      "verify against \"%V\" (%d: %s)",
+                      &order->domain, &order->issuance_certificate,
+                      err, X509_verify_cert_error_string(err));
+        goto done;
+    }
+
+    if (validation != NULL) {
+        ngx_autocert_order_record_path(ctx, validation);
+    }
+
+    rc = NGX_OK;
+
+done:
+    if (ctx) {
+        X509_STORE_CTX_free(ctx);
+    }
+    if (store) {
+        X509_STORE_free(store);
+    }
+    return rc;
+}
+
+
+/*
+ * Sanity-check the freshly-downloaded pair before it can overwrite the live
+ * cert: the fullchain must parse to at least a leaf X509, any further certs
+ * must be well-formed (no truncated/garbage intermediate), and the leaf's
+ * public key must match the private key we generated for this order. This is
+ * the same contract the serve path enforces at load time (serve.c), pulled
+ * forward so a bad CA response is rejected before order_store() commits it.
+ * Returns NGX_OK if usable, NGX_ERROR otherwise.
+ */
+static ngx_int_t
+ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
+    const ngx_str_t *certificate_url, ngx_autocert_pqc_validation_t *validation)
+{
+    BIO              *bio;
+    X509             *leaf;
+    STACK_OF(X509)   *untrusted;
+    ngx_int_t         rc = NGX_ERROR;
+    ngx_uint_t        mtc, mtc_verify;
+
+    leaf = NULL;
+    untrusted = NULL;
+
+    bio = BIO_new_mem_buf(chain->data, (int) chain->len);
+    if (bio == NULL) {
+        return NGX_ERROR;
+    }
+
+    leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
+                             NULL);
+    if (leaf == NULL) {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: downloaded chain has no leaf certificate");
+        goto done;
+    }
+
+    /* Drain the rest of the chain; only a clean end-of-data is acceptable, a
+     * malformed intermediate must fail validation (mirrors serve.c). The
+     * intermediates are retained (not freed) when an issuance anchor is
+     * configured: X509_verify_cert needs them as untrusted chain-building
+     * material to reach the root. */
+    if (order->issuance_certificate.len != 0) {
+        untrusted = sk_X509_new_null();
+        if (untrusted == NULL) {
+            goto done;
+        }
+    }
+
+    if (ngx_autocert_order_read_chain(order, bio, untrusted) != NGX_OK
+        || (order->pqc
+            && ngx_autocert_order_chain_text(order, chain) != NGX_OK)
+        || ngx_autocert_order_mtc_allowed(order, leaf, &mtc, &mtc_verify)
+           != NGX_OK
+        || ngx_autocert_order_check_leaf(order, leaf) != NGX_OK)
+    {
         goto done;
     }
 
@@ -3969,109 +4700,11 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
      * exactly this), so anchoring issuance on it breaks real deployments.
      * An unverifiable MTC still meets this check and fails it.
      */
-    if (!mtc_verify && order->issuance_certificate.len != 0) {
-        store = X509_STORE_new();
-        if (store == NULL) {
-            goto done;
-        }
-
-        /* NUL-terminated by ngx_conf_full_name/str_slot;
-         * X509_STORE_load_locations takes a C string. */
-        if (X509_STORE_load_locations(store,
-                                      (char *) order->issuance_certificate.data,
-                                      NULL) != 1)
-        {
-            ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                          "autocert: cannot load the issuance trust anchor "
-                          "\"%V\"", &order->issuance_certificate);
-            goto done;
-        }
-
-        ctx = X509_STORE_CTX_new();
-        if (ctx == NULL) {
-            goto done;
-        }
-
-        if (X509_STORE_CTX_init(ctx, store, leaf, untrusted) != 1) {
-            goto done;
-        }
-
-        /* Let the anchor itself terminate the chain. Without PARTIAL_CHAIN,
-         * OpenSSL insists on reaching a self-signed root that is IN the store,
-         * so pinning the issuing (intermediate) CA — the natural reading of
-         * this directive — fails with "unable to get issuer certificate" even
-         * though the chain is valid. With it, verification succeeds at any
-         * certificate present in the store, which is exactly the pin the
-         * operator asked for. Anchoring on a root still works unchanged. */
-        X509_STORE_CTX_set_flags(ctx, X509_V_FLAG_PARTIAL_CHAIN);
-
-        if (X509_verify_cert(ctx) != 1) {
-            int  err = X509_STORE_CTX_get_error(ctx);
-
-            ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                          "autocert: downloaded chain for \"%V\" does not "
-                          "verify against \"%V\" (%d: %s)",
-                          &order->domain, &order->issuance_certificate,
-                          err, X509_verify_cert_error_string(err));
-            goto done;
-        }
-
-        if (validation != NULL) {
-            STACK_OF(X509)  *verified;
-            const ASN1_TIME *before, *after;
-            int              n, i, cmp;
-
-            /* The verified chain ends at the certificate OpenSSL trusted,
-             * including when a configured intermediate terminated the path. */
-            verified = X509_STORE_CTX_get0_chain(ctx);
-            n = sk_X509_num(verified);
-            validation->x509_verified = 1;
-            if (n <= 0
-                || X509_digest(sk_X509_value(verified, n - 1), EVP_sha256(),
-                               validation->anchor, NULL) != 1)
-            {
-                validation->recordable = 0;
-                ERR_clear_error();
-            }
-
-            if (n > 0) {
-                before = X509_get0_notBefore(sk_X509_value(verified, 0));
-                after = X509_get0_notAfter(sk_X509_value(verified, 0));
-                for (i = 1; i < n; i++) {
-                    const ASN1_TIME *candidate;
-
-                    candidate = X509_get0_notBefore(sk_X509_value(verified, i));
-                    cmp = ASN1_TIME_compare(candidate, before);
-                    if (cmp == -2) {
-                        validation->recordable = 0;
-                        ERR_clear_error();
-                        break;
-                    }
-                    if (cmp > 0) {
-                        before = candidate;
-                    }
-                    candidate = X509_get0_notAfter(sk_X509_value(verified, i));
-                    cmp = ASN1_TIME_compare(candidate, after);
-                    if (cmp == -2) {
-                        validation->recordable = 0;
-                        ERR_clear_error();
-                        break;
-                    }
-                    if (cmp < 0) {
-                        after = candidate;
-                    }
-                }
-                if (validation->recordable
-                    && (ASN1_TIME_to_tm(before,
-                                         &validation->chain_not_before) != 1
-                        || ASN1_TIME_to_tm(after,
-                                           &validation->chain_not_after) != 1))
-                {
-                    validation->recordable = 0;
-                    ERR_clear_error();
-                }
-            }
-        }
+    if (!mtc_verify && order->issuance_certificate.len != 0
+        && ngx_autocert_order_verify_anchor(order, leaf, untrusted, validation)
+           != NGX_OK)
+    {
+        goto done;
     }
 
     if (validation != NULL) {
@@ -4100,17 +4733,10 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
     rc = NGX_OK;
 
 done:
-    if (ctx) {
-        X509_STORE_CTX_free(ctx);
-    }
-    if (store) {
-        X509_STORE_free(store);
-    }
+    /* Both callers use only rc; leave no rejection reason queued. */
+    ERR_clear_error();
     if (untrusted) {
         sk_X509_pop_free(untrusted, X509_free);
-    }
-    if (key) {
-        EVP_PKEY_free(key);
     }
     if (leaf) {
         X509_free(leaf);
@@ -4140,6 +4766,20 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                    "body:%uz", rc, req->status, req->body_out.len);
 
     if (rc != NGX_OK || req->status != 200 || req->body_out.len == 0) {
+        /* A long hold ends any attempt, the retry below included. */
+        if (!order->account->lost
+            && (rc != NGX_OK || (req->status >= 400 && req->status != 404))
+            && ngx_autocert_order_classic_hold_excessive(order))
+        {
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: long certificate download hold for "
+                          "\"%V\"; deferring classical retry",
+                          &order->domain);
+            ngx_destroy_pool(req->pool);
+            ngx_autocert_order_finish(order, ngx_autocert_order_hold_rc(order));
+            return;
+        }
+
         /*
          * A transient download failure is recoverable: the cert URL stays valid
          * (the order is already "valid"), so a single nonce hiccup -- e.g. a
@@ -4149,9 +4789,9 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
          * poll_order_done sees "valid" and re-drives the download with a fresh
          * nonce. A 200 with an empty/garbage body, or a second failure, stays
          * terminal (the flag also gates against a CA that keeps failing the
-         * download forever).
+         * download forever). A lost account is terminal at once.
          */
-        if (!order->download_retried
+        if (!order->download_retried && !order->account->lost
             && (rc != NGX_OK || (req->status >= 400 && req->status != 404)))
         {
             order->download_retried = 1;
@@ -4160,15 +4800,6 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                           "\"%V\"; re-polling order, then retrying once",
                           req->status, &order->domain);
             ngx_destroy_pool(req->pool);
-
-            if (ngx_autocert_order_classic_hold_excessive(order)) {
-                ngx_log_error(NGX_LOG_WARN, order->log, 0,
-                              "autocert: long certificate download hold for "
-                              "\"%V\"; deferring classical retry",
-                              &order->domain);
-                ngx_autocert_order_finish(order, NGX_ERROR);
-                return;
-            }
 
             /* The order poll counter is shared with the finalize->valid poll
              * that already ran; reset it so the recovery gets the full poll
@@ -4365,9 +4996,10 @@ ngx_autocert_order_url_target(ngx_str_t *url)
 
 
 /*
- * Whether an https URL's target is free of fragments and of dot segments
- * ("." or "..", in any escaped spelling), which would make two spellings of
- * one resource compare unequal (RFC 3986 6.2.2.3). The query is not checked.
+ * Whether an https URL's target holds only path and query characters (RFC 3986
+ * 3.3, 3.4), so no fragment, and no dot segment ("." or "..", in any escaped
+ * spelling). Otherwise two spellings of one resource could compare unequal
+ * (6.2.2). Dots in the query are not checked, nor is what follows a '%'.
  */
 static ngx_uint_t
 ngx_autocert_order_alt_url_normal(ngx_str_t *url)
@@ -4377,8 +5009,14 @@ ngx_autocert_order_alt_url_normal(ngx_str_t *url)
 
     last = url->data + url->len;
 
-    if (ngx_strlchr(url->data, last, '#') != NULL) {
-        return 0;
+    for (p = ngx_autocert_order_url_target(url); p < last; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')
+              || (*p >= '0' && *p <= '9')
+              || (*p != '\0' && ngx_strchr("-._~:/?@!$&'()*+,;=%", *p)
+                                 != NULL)))
+        {
+            return 0;
+        }
     }
 
     p = ngx_autocert_order_url_target(url);
@@ -4411,14 +5049,51 @@ ngx_autocert_order_alt_url_normal(ngx_str_t *url)
 }
 
 
+/* Whether every '%' starts an escape. */
+static ngx_uint_t
+ngx_autocert_order_url_escapes(u_char *p, size_t len)
+{
+    size_t  i;
+
+    for (i = 0; i < len; i++) {
+        if (p[i] == '%'
+            && (len - i < 3 || ngx_hextoi(&p[i + 1], 2) == NGX_ERROR))
+        {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
+/* The finished order's certificate URL gets the byte checks of an alternate.
+ * The ACME client still pins its origin when it is fetched. */
+static ngx_uint_t
+ngx_autocert_order_cert_url_usable(ngx_autocert_order_t *order, ngx_str_t *url)
+{
+    if (url->len > sizeof("https://") - 1
+        && ngx_autocert_order_url_escapes(url->data, url->len)
+        && ngx_autocert_order_alt_url_normal(url))
+    {
+        return 1;
+    }
+
+    ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                  "autocert: certificate URL for \"%V\" has a fragment, dot "
+                  "segment or invalid character", &order->domain);
+    return 0;
+}
+
+
 /*
  * Accept one alternate target if it is usable. An absolute-path reference
  * ("/path") resolves against the certificate URL's origin; every other
  * relative form is refused. The result must be an https URL in the CA
- * directory's origin, without a fragment or dot segment, distinct from the
- * certificate URL and earlier alternates, and within the per-order limit.
- * Returns NGX_ERROR only on allocation failure; a refused target is logged
- * and skipped.
+ * directory's origin, without a fragment, dot segment or non-URI character,
+ * distinct from the certificate URL and earlier alternates, and within the
+ * per-order limit. Returns NGX_ERROR only on allocation failure; a refused
+ * target is logged and skipped.
  */
 static ngx_int_t
 ngx_autocert_order_alt_add(ngx_autocert_order_t *order, u_char *uri,
@@ -4438,16 +5113,12 @@ ngx_autocert_order_alt_add(ngx_autocert_order_t *order, u_char *uri,
 
     /* A '%' must start an escape. The target is kept as written; only the
      * comparison below decodes escapes. */
-    for (i = 0; i < len; i++) {
-        if (uri[i] == '%'
-            && (len - i < 3 || ngx_hextoi(&uri[i + 1], 2) == NGX_ERROR))
-        {
-            ngx_log_error(NGX_LOG_WARN, order->log, 0,
-                          "autocert: PQ alternate link %ui for \"%V\" has an "
-                          "invalid percent escape; ignoring it",
-                          n, &order->domain);
-            return NGX_OK;
-        }
+    if (!ngx_autocert_order_url_escapes(uri, len)) {
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: PQ alternate link %ui for \"%V\" has an "
+                      "invalid percent escape; ignoring it",
+                      n, &order->domain);
+        return NGX_OK;
     }
 
     authority = 0;
@@ -4483,7 +5154,8 @@ ngx_autocert_order_alt_add(ngx_autocert_order_t *order, u_char *uri,
     if (!ngx_autocert_order_alt_url_normal(&url)) {
         ngx_log_error(NGX_LOG_WARN, order->log, 0,
                       "autocert: PQ alternate link %ui for \"%V\" has a "
-                      "fragment or dot segment; ignoring it",
+                      "fragment or dot segment or an invalid character; "
+                      "ignoring it",
                       n, &order->domain);
         return NGX_OK;
     }
@@ -4790,6 +5462,47 @@ ngx_autocert_order_http_date(ngx_str_t *value)
 }
 
 
+/*
+ * The delay in seconds a Retry-After value asks for (RFC 9110 10.2.3), or
+ * NGX_ERROR if it is neither delta-seconds nor a future HTTP-date. A day is
+ * the most that is honoured: the value is untrusted, and no legitimate ACME
+ * limit needs longer. A count too large to parse asks for that maximum too.
+ */
+ngx_int_t
+ngx_autocert_order_retry_delay(ngx_str_t *value, time_t now)
+{
+    size_t     n;
+    time_t     when;
+    ngx_int_t  secs;
+
+    enum { RETRY_AFTER_MAX = 24 * 60 * 60 };
+
+    for (n = 0; n < value->len; n++) {
+        if (value->data[n] < '0' || value->data[n] > '9') {
+            break;
+        }
+    }
+
+    if (n != 0 && n == value->len) {
+        secs = ngx_atoi(value->data, value->len);
+        return secs == NGX_ERROR || secs > RETRY_AFTER_MAX ? RETRY_AFTER_MAX
+                                                           : secs;
+    }
+
+    if (!ngx_autocert_order_http_date(value)) {
+        return NGX_ERROR;
+    }
+
+    when = ngx_parse_http_time(value->data, value->len);
+    if (when == NGX_ERROR || when <= now) {
+        return NGX_ERROR;
+    }
+
+    return when - now > RETRY_AFTER_MAX ? RETRY_AFTER_MAX
+                                        : (ngx_int_t) (when - now);
+}
+
+
 /* Spread polls of several alternates and orders: add up to 10% of base. */
 static ngx_msec_t
 ngx_autocert_order_alt_jitter(ngx_msec_t base)
@@ -4826,6 +5539,36 @@ ngx_autocert_order_alt_next(ngx_autocert_order_t *order)
 {
     ngx_msec_int_t  wait, best;
     ngx_uint_t      i, found, valid;
+
+    /* A lost account can fetch no alternate, so none is waited for. */
+    if (order->account->lost) {
+        for (i = 0; i < order->alt_n; i++) {
+            if (order->alt[i].state != NGX_AUTOCERT_ALT_PENDING) {
+                continue;
+            }
+            order->alt[i].state = NGX_AUTOCERT_ALT_ABANDONED;
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: PQ alternate %ui for \"%V\": the CA no "
+                          "longer knows the account; abandoned",
+                          i + 1, &order->domain);
+        }
+    }
+
+    /* The CA's hold covers every alternate. One longer than an alternate may
+     * ask for itself is not waited out, as they are optional. The hold stays
+     * on the order. */
+    if (order->retry_after - ngx_time() > NGX_AUTOCERT_ALT_WAIT_MAX) {
+        for (i = 0; i < order->alt_n; i++) {
+            if (order->alt[i].state != NGX_AUTOCERT_ALT_PENDING) {
+                continue;
+            }
+            order->alt[i].state = NGX_AUTOCERT_ALT_ABANDONED;
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: PQ alternate %ui for \"%V\" held by the "
+                          "CA longer than %d s; abandoned",
+                          i + 1, &order->domain, NGX_AUTOCERT_ALT_WAIT_MAX);
+        }
+    }
 
     found = 0;
     valid = 0;
@@ -4872,7 +5615,6 @@ ngx_autocert_order_alt_timer(ngx_event_t *ev)
 {
     ngx_autocert_order_t      *order = ev->data;
     ngx_autocert_order_alt_t  *alt;
-    ngx_str_t                  empty = ngx_null_string;
     ngx_msec_int_t             wait, best;
     ngx_uint_t                 i, pick;
 
@@ -4906,8 +5648,8 @@ ngx_autocert_order_alt_timer(ngx_event_t *ev)
                    "autocert: PQ alternate %ui poll %ui for \"%V\"",
                    pick + 1, alt->tries, &order->domain);
 
-    if (ngx_autocert_account_post(order->account, &alt->url, &empty,
-                                  ngx_autocert_order_alt_done, order)
+    if (ngx_autocert_account_post_chain(order->account, &alt->url,
+                                        ngx_autocert_order_alt_done, order)
         != NGX_OK)
     {
         ngx_autocert_order_alt_retry(order, alt, NGX_AUTOCERT_ORDER_FIN_DELAY);
@@ -5194,15 +5936,12 @@ static ngx_int_t ngx_autocert_order_split_chain( ngx_str_t *full,
  * The EC names are kept flat (no .ecdsa. suffix) so an existing single-cert
  * store keeps serving without a reissue.
  */
-#define ngx_autocert_keytype_is_rsa(kt)                                       \
-    ((kt) == NGX_HTTP_AUTOCERT_KEY_RSA2048                                     \
-     || (kt) == NGX_HTTP_AUTOCERT_KEY_RSA3072                                  \
-     || (kt) == NGX_HTTP_AUTOCERT_KEY_RSA4096)
+#define ngx_autocert_keytype_is_rsa(kt)  ngx_http_autocert_keytype_is_rsa(kt)
 
 /*
  * PEM files either layout can leave in a <seg> dir, across BOTH keytypes.
- * Used to (a) seed staging from live so the OTHER keytype's files survive the
- * whole-dir swap, and (b) sweep a staging dir clean. Order is irrelevant.
+ * Used to tell our own files from others and to sweep a staging dir clean.
+ * Order is irrelevant.
  */
 static const char *ngx_autocert_store_files[] = {
     "privkey.pem",      "fullchain.pem",      "cert.pem",      "chain.pem",
@@ -5210,9 +5949,38 @@ static const char *ngx_autocert_store_files[] = {
     NULL
 };
 
+/* Bound on the "<seg>.~N~" dirs kept per certificate; one digit only. */
+#define NGX_AUTOCERT_STORE_ASIDE_MAX  9
+
 #define NGX_AUTOCERT_PQ_DIR         ".pqc"
 #define NGX_AUTOCERT_PQ_STANDALONE  "standalone"
 #define NGX_AUTOCERT_PQ_ALT_PREFIX  "alternate-"
+
+#define NGX_AUTOCERT_PQ_NAME_MAX                                             \
+    (sizeof(NGX_AUTOCERT_PQ_ALT_PREFIX) + NGX_INT_T_LEN)
+#define NGX_AUTOCERT_PQ_STAGE_MAX                                            \
+    (NGX_AUTOCERT_PQ_NAME_MAX + sizeof(".tmp") - 1)
+
+
+/* The live and staging names of one variant, both NUL-terminated. Returns
+ * the length of the live name. */
+static size_t
+ngx_autocert_order_pq_names(ngx_uint_t variant, u_char *name, u_char *staging)
+{
+    u_char  *p;
+
+    if (variant == 0) {
+        p = ngx_snprintf(name, NGX_AUTOCERT_PQ_NAME_MAX,
+                         NGX_AUTOCERT_PQ_STANDALONE "%Z");
+    } else {
+        p = ngx_snprintf(name, NGX_AUTOCERT_PQ_NAME_MAX,
+                         NGX_AUTOCERT_PQ_ALT_PREFIX "%ui%Z", variant);
+    }
+    (void) ngx_snprintf(staging, NGX_AUTOCERT_PQ_STAGE_MAX, "%s.tmp%Z", name);
+
+    return p - name - 1;
+}
+
 
 #if !(NGX_WIN32)
 /* A crash between linkat and unlinkat in the no-replace fallback leaves two
@@ -5252,19 +6020,12 @@ static ngx_int_t
 ngx_autocert_order_pq_recover_links(ngx_autocert_order_t *order, int dir,
     ngx_uint_t variant)
 {
-    u_char      name[sizeof(NGX_AUTOCERT_PQ_ALT_PREFIX) + NGX_INT_T_LEN];
-    u_char      staging[sizeof(name) + sizeof(".tmp") - 1];
+    u_char      name[NGX_AUTOCERT_PQ_NAME_MAX];
+    u_char      staging[NGX_AUTOCERT_PQ_STAGE_MAX];
     ngx_uint_t  v;
 
     for (v = 0; v <= NGX_AUTOCERT_ORDER_ALT_MAX; v++) {
-        if (v == 0) {
-            (void) ngx_snprintf(name, sizeof(name),
-                                NGX_AUTOCERT_PQ_STANDALONE "%Z");
-        } else {
-            (void) ngx_snprintf(name, sizeof(name),
-                                NGX_AUTOCERT_PQ_ALT_PREFIX "%ui%Z", v);
-        }
-        (void) ngx_snprintf(staging, sizeof(staging), "%s.tmp%Z", name);
+        (void) ngx_autocert_order_pq_names(v, name, staging);
 
         if (ngx_autocert_order_pq_recover_link(order, dir, (const char *) name,
                                                (const char *) staging)
@@ -5275,59 +6036,6 @@ ngx_autocert_order_pq_recover_links(ngx_autocert_order_t *order, int dir,
         }
     }
 
-    return NGX_OK;
-}
-#endif
-
-#if (NGX_WIN32)
-/* The win32 stat shim has no UID. Compare the real object owner on its
- * pinned handle with the worker's user and kernel-assigned default owner. */
-static ngx_int_t
-ngx_autocert_order_pq_owner(int fd, ngx_log_t *log, const char *what)
-{
-    PSID                  owner;
-    PSECURITY_DESCRIPTOR  sd;
-    BYTE                  user[SECURITY_MAX_SID_SIZE];
-    BYTE                  default_owner[SECURITY_MAX_SID_SIZE];
-    DWORD                 err;
-    ngx_int_t             match;
-
-    owner = NULL;
-    sd = NULL;
-    err = GetSecurityInfo(ngx_autocert_fd_handle(fd), SE_FILE_OBJECT,
-                          OWNER_SECURITY_INFORMATION, &owner, NULL, NULL,
-                          NULL, &sd);
-    if (err == ERROR_SUCCESS) {
-        if (owner == NULL || !IsValidSid(owner)) {
-            err = ERROR_INVALID_OWNER;
-        } else {
-            err = ngx_autocert_win32_token_sid(TokenUser, user, sizeof(user));
-            if (err == ERROR_SUCCESS) {
-                err = ngx_autocert_win32_token_sid(TokenOwner, default_owner,
-                                                   sizeof(default_owner));
-            }
-        }
-    }
-
-    match = err == ERROR_SUCCESS
-            && (EqualSid(owner, (PSID) user)
-                || EqualSid(owner, (PSID) default_owner));
-    if (sd != NULL) {
-        LocalFree(sd);
-    }
-    if (err != ERROR_SUCCESS) {
-        SetLastError(err);
-        errno = ngx_autocert_win32_errno(err);
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
-                      "autocert: cannot inspect owner of %s", what);
-        return NGX_ERROR;
-    }
-    if (!match) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
-                      "autocert: %s is not owned by the worker "
-                      "(refusing to adopt it)", what);
-        return NGX_ERROR;
-    }
     return NGX_OK;
 }
 #endif
@@ -5355,11 +6063,7 @@ ngx_autocert_order_pq_dir(ngx_autocert_order_t *order, int parent,
         return -1;
     }
 
-    if (ngx_autocert_check_owner_mode(fd, order->log, name, 1) != NGX_OK
-#if (NGX_WIN32)
-        || ngx_autocert_order_pq_owner(fd, order->log, name) != NGX_OK
-#endif
-       ) {
+    if (ngx_autocert_check_owner_mode(fd, order->log, name, 1) != NGX_OK) {
         (void) ngx_autocert_close(fd);
         return -1;
     }
@@ -5373,9 +6077,10 @@ static ngx_int_t
 ngx_autocert_order_pq_file(ngx_autocert_order_t *order, int dir,
     const char *name)
 {
+    ngx_uint_t           owned;
     ngx_autocert_stat_t  st;
 #if (NGX_WIN32)
-    int                 fd;
+    int                  fd;
 
     fd = ngx_autocert_openat(dir, name,
                             O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -5393,10 +6098,7 @@ ngx_autocert_order_pq_file(ngx_autocert_order_t *order, int dir,
         (void) ngx_autocert_close(fd);
         return NGX_ERROR;
     }
-    if (ngx_autocert_order_pq_owner(fd, order->log, name) != NGX_OK) {
-        (void) ngx_autocert_close(fd);
-        return NGX_ERROR;
-    }
+    owned = ngx_autocert_owner_check(fd, &st, order->log) == NGX_OK;
     (void) ngx_autocert_close(fd);
 #else
 
@@ -5409,10 +6111,10 @@ ngx_autocert_order_pq_file(ngx_autocert_order_t *order, int dir,
                       "autocert: stat PQ file \"%s\" failed", name);
         return NGX_ERROR;
     }
+    owned = ngx_autocert_owner_check(-1, &st, order->log) == NGX_OK;
 #endif
 
-    if (!S_ISREG(st.st_mode) || st.st_nlink != 1
-        || st.st_uid != ngx_autocert_geteuid()
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || !owned
         || (st.st_mode & (S_IRWXG | S_IRWXO)) != 0)
     {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
@@ -5422,6 +6124,37 @@ ngx_autocert_order_pq_file(ngx_autocert_order_t *order, int dir,
     }
 
     return NGX_OK;
+}
+
+
+/* An order that no longer offers an alternate never publishes it again, so
+ * every publish removes the stage a crash left for another variant. The
+ * driver's store singleton means no other publisher can own one. Anything
+ * that is not our private file stays, and a failure is only logged. */
+static void
+ngx_autocert_order_pq_drop_stages(ngx_autocert_order_t *order, int dir,
+    ngx_uint_t variant)
+{
+    u_char      name[NGX_AUTOCERT_PQ_NAME_MAX];
+    u_char      staging[NGX_AUTOCERT_PQ_STAGE_MAX];
+    ngx_uint_t  v;
+
+    for (v = 0; v <= NGX_AUTOCERT_ORDER_ALT_MAX; v++) {
+        if (v == variant) {
+            continue;
+        }
+
+        (void) ngx_autocert_order_pq_names(v, name, staging);
+
+        if (ngx_autocert_order_pq_file(order, dir, (const char *) staging)
+            == NGX_OK
+            && ngx_autocert_unlinkat(dir, (const char *) staging, 0) == -1)
+        {
+            ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                          "autocert: remove stale PQ staging file \"%s\" "
+                          "failed", staging);
+        }
+    }
 }
 
 
@@ -5473,21 +6206,88 @@ ngx_autocert_order_pq_still_valid(const struct tm *start, const struct tm *end)
 }
 
 
+/* The latest notBefore and earliest notAfter of all certificates in the
+ * response. The worker serves none of it outside that window. */
+static ngx_int_t
+ngx_autocert_order_pq_chain_window(const ngx_str_t *pem, struct tm *start,
+    struct tm *expiry)
+{
+    int               i, n, cmp;
+    BIO              *bio;
+    ngx_int_t         rc = NGX_ERROR;
+    const ASN1_TIME  *before, *after, *candidate;
+    STACK_OF(X509)   *certs;
+
+    bio = BIO_new_mem_buf(pem->data, (int) pem->len);
+    certs = sk_X509_new_null();
+    if (bio == NULL || certs == NULL
+        || ngx_http_autocert_read_intermediates(bio, certs) != NGX_OK)
+    {
+        goto done;
+    }
+
+    n = sk_X509_num(certs);
+    if (n <= 0) {
+        goto done;
+    }
+
+    before = X509_get0_notBefore(sk_X509_value(certs, 0));
+    after = X509_get0_notAfter(sk_X509_value(certs, 0));
+    for (i = 1; i < n; i++) {
+        candidate = X509_get0_notAfter(sk_X509_value(certs, i));
+        cmp = ASN1_TIME_compare(candidate, after);
+        if (cmp == -2) {
+            goto done;
+        }
+        if (cmp < 0) {
+            after = candidate;
+        }
+        candidate = X509_get0_notBefore(sk_X509_value(certs, i));
+        cmp = ASN1_TIME_compare(candidate, before);
+        if (cmp == -2) {
+            goto done;
+        }
+        if (cmp > 0) {
+            before = candidate;
+        }
+    }
+
+    if (ASN1_TIME_to_tm(before, start) == 1
+        && ASN1_TIME_to_tm(after, expiry) == 1)
+    {
+        rc = NGX_OK;
+    }
+
+done:
+
+    sk_X509_pop_free(certs, X509_free);
+    BIO_free(bio);
+    ERR_clear_error();
+
+    return rc;
+}
+
+
 /*
- * Version 1 is a line-oriented header followed by the exact certificate
+ * Version 2 is a line-oriented header followed by the exact certificate
  * response (including any embedded proof) and the matching PKCS#8 key.
  * Lengths delimit the two payloads, even if the response ends without LF.
+ * Its second line is a random id, at a fixed offset, that tells two
+ * snapshots apart when their file times and size are equal. Version 1 had
+ * neither that line nor chain_not_after.
  */
 static ngx_int_t
 ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
-    const ngx_autocert_pqc_validation_t *validation, ngx_str_t *name,
-    ngx_str_t *header, size_t capacity, size_t key_len)
+    const ngx_autocert_pqc_validation_t *validation, const struct tm *expiry,
+    ngx_str_t *name, ngx_str_t *header, size_t capacity, size_t key_len)
 {
     const struct tm  *before, *after;
     u_char         *end;
     const char     *trust, *proof, *challenge;
     ngx_uint_t      i;
-    ngx_str_t       hex[6];
+    ngx_str_t       hex[6], generation;
+    u_char          random[NGX_AUTOCERT_PQ_GENERATION_LEN / 2];
+    u_char          random_hex[NGX_AUTOCERT_PQ_GENERATION_LEN];
     u_char          encoded[6][2 * SHA256_DIGEST_LENGTH];
     u_char          digest[SHA256_DIGEST_LENGTH];
     const ngx_str_t *urls[] = { &order->directory_url, &order->order_url,
@@ -5504,6 +6304,14 @@ ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
 
         hex[i] = ngx_autocert_order_pq_hex(encoded[i], digest);
     }
+
+    if (RAND_bytes(random, sizeof(random)) != 1) {
+        ERR_clear_error();
+        return NGX_ERROR;
+    }
+    (void) ngx_hex_dump(random_hex, random, sizeof(random));
+    generation.data = random_hex;
+    generation.len = sizeof(random_hex);
 
     trust = validation->mtc_verified ? "mtc"
             : validation->x509_verified ? "x509" : "acme-only";
@@ -5525,15 +6333,16 @@ ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
     after = &validation->not_after;
 
     end = ngx_snprintf(header->data, capacity,
-        "autocert-pq 1\nvariant=%V\nalgorithm=ML-DSA-65\n"
+        "autocert-pq 2\ngeneration=%V\nvariant=%V\nalgorithm=ML-DSA-65\n"
         "identifier=%V\nprofile=%V\nchallenge=%s\nauthorization=%s\n"
         "directory_sha256=%V\norder_sha256=%V\ncertificate_url_sha256=%V\n"
         "not_before=%04d-%02d-%02dT%02d:%02d:%02dZ\n"
         "not_after=%04d-%02d-%02dT%02d:%02d:%02dZ\n"
         "trust=%s\nproof=%s\nanchor_sha256=%V\n"
         "landmarks_sha256=%V\nsubtrees_sha256=%V\n"
-        "chain_bytes=%uz\nkey_bytes=%uz\n\n",
-        name, &order->domain, &order->profile, challenge,
+        "chain_bytes=%uz\nkey_bytes=%uz\n"
+        "chain_not_after=%04d-%02d-%02dT%02d:%02d:%02dZ\n\n",
+        &generation, name, &order->domain, &order->profile, challenge,
         order->authz_uncertain ? "unknown"
         : order->authz_reused ? "reused" : "fresh",
         &hex[0], &hex[1], &hex[2],
@@ -5542,10 +6351,124 @@ ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
         after->tm_year + 1900, after->tm_mon + 1, after->tm_mday,
         after->tm_hour, after->tm_min, after->tm_sec,
         trust, proof, &hex[3], &hex[4], &hex[5], validation->chain.len,
-        key_len);
+        key_len,
+        expiry->tm_year + 1900, expiry->tm_mon + 1, expiry->tm_mday,
+        expiry->tm_hour, expiry->tm_min, expiry->tm_sec);
 
     header->len = end - header->data;
     return header->len < capacity ? NGX_OK : NGX_ERROR;
+}
+
+
+/* Write the snapshot into the staging file and check that it is valid now. */
+static ngx_int_t
+ngx_autocert_order_pq_write_stage(ngx_autocert_order_t *order, int dfd,
+    const char *staging, ngx_str_t *identity,
+    const ngx_autocert_pqc_validation_t *validation)
+{
+    u_char     header[NGX_AUTOCERT_PQ_HEADER_MAX];
+    ngx_int_t  rc;
+    ngx_str_t  chunks[3];
+    struct tm  start, expiry;
+
+    rc = NGX_ERROR;
+    ngx_str_null(&chunks[2]);
+
+    if (ngx_autocert_order_pq_chain_window(&validation->chain, &start,
+                                           &expiry)
+        != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: cannot read the validity of the PQ "
+                      "certificate chain");
+        goto done;
+    }
+
+    chunks[0].data = header;
+    chunks[1] = validation->chain;
+    if (ngx_http_autocert_key_to_pem(order->pool, order->cert_key, &chunks[2])
+        != NGX_OK
+        || ngx_autocert_order_pq_header(order, validation, &expiry,
+                                        identity, &chunks[0],
+                                        sizeof(header), chunks[2].len)
+           != NGX_OK
+        || ngx_autocert_order_write_chunks_at(order, dfd,
+                  staging, chunks, 3, 0600, O_EXCL | O_NONBLOCK)
+           != NGX_OK)
+    {
+        goto done;
+    }
+
+    /* The stored chain, and the verified path when there is one: a snapshot
+     * with an expired or not yet valid intermediate is never served, so it
+     * must not replace one that is. */
+    if (ngx_autocert_order_pq_still_valid(&start, &expiry)
+        != NGX_OK
+        || (validation->x509_verified
+            && ngx_autocert_order_pq_still_valid(
+                   &validation->chain_not_before,
+                   &validation->chain_not_after) != NGX_OK))
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: PQ candidate not currently valid "
+                      "before publication");
+        (void) ngx_autocert_unlinkat(dfd, staging, 0);
+        goto done;
+    }
+
+    rc = NGX_OK;
+
+done:
+
+    ngx_http_autocert_cleanse(&chunks[2]);
+    return rc;
+}
+
+
+/*
+ * Move the staging file to the live name. NGX_DECLINED: installed, but the
+ * staging name is still there and recovery may be needed.
+ */
+static ngx_int_t
+ngx_autocert_order_pq_commit(ngx_autocert_order_t *order, int dfd,
+    const char *staging, const char *name, ngx_int_t live)
+{
+    ngx_int_t  rc;
+
+    if (live == NGX_DECLINED) {
+        rc = ngx_autocert_renameat2(dfd, staging, dfd, name, RENAME_NOREPLACE);
+#if !(NGX_WIN32)
+        if (rc == NGX_DECLINED) {
+            /* linkat creates the live name only if absent. The staged file
+             * was already flushed; the caller's directory flush commits the
+             * new name even when temporary-name removal fails. */
+            if (ngx_autocert_linkat(dfd, staging, dfd, name, 0) == -1) {
+                rc = NGX_ERROR;
+            } else if (ngx_autocert_unlinkat(dfd, staging, 0) == -1) {
+                ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                              "autocert: remove linked PQ staging file failed");
+                return NGX_DECLINED;
+            } else {
+                rc = NGX_OK;
+            }
+        }
+#endif
+    } else {
+#if (NGX_WIN32)
+        rc = ngx_autocert_renameat2(dfd, staging, dfd, name, 0);
+#else
+        rc = renameat(dfd, staging, dfd, name) == 0 ? NGX_OK : NGX_ERROR;
+#endif
+    }
+
+    if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: rename PQ snapshot \"%s\" failed", name);
+        (void) ngx_autocert_unlinkat(dfd, staging, 0);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
 }
 
 
@@ -5560,15 +6483,13 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
 {
     u_char      *base, *p;
     u_char       segment[NGX_AUTOCERT_DOMAIN_SEG_MAX + 1];
-    u_char       header[1152];
-    u_char       name_buf[sizeof(NGX_AUTOCERT_PQ_ALT_PREFIX) + NGX_INT_T_LEN];
-    u_char       stage_buf[sizeof(name_buf) + sizeof(".tmp") - 1];
+    u_char       name_buf[NGX_AUTOCERT_PQ_NAME_MAX];
+    u_char       stage_buf[NGX_AUTOCERT_PQ_STAGE_MAX];
     const char  *name, *staging;
     size_t       len;
     int          bfd, pfd, dfd;
     ngx_int_t    live, stage, rc;
     ngx_str_t    identity;
-    ngx_str_t    chunks[3];
 
     if (variant > NGX_AUTOCERT_ORDER_ALT_MAX
         || validation == NULL || !validation->recordable
@@ -5581,15 +6502,8 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
 
     /* The CA can issue new URLs on every order. The accepted Link position
      * bounds retained snapshots without relying on prior file contents. */
-    if (variant == 0) {
-        ngx_str_set(&identity, NGX_AUTOCERT_PQ_STANDALONE);
-    } else {
-        identity.data = name_buf;
-        p = ngx_snprintf(name_buf, sizeof(name_buf), NGX_AUTOCERT_PQ_ALT_PREFIX
-                         "%ui%Z", variant);
-        identity.len = p - name_buf - 1;
-    }
-    (void) ngx_snprintf(stage_buf, sizeof(stage_buf), "%V.tmp%Z", &identity);
+    identity.data = name_buf;
+    identity.len = ngx_autocert_order_pq_names(variant, name_buf, stage_buf);
     name = (const char *) identity.data;
     staging = (const char *) stage_buf;
 
@@ -5616,15 +6530,9 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
     pfd = -1;
     dfd = -1;
     rc = NGX_ERROR;
-    ngx_str_null(&chunks[2]);
 
     if (ngx_autocert_check_owner_mode(bfd, order->log, "store directory", 0)
-        != NGX_OK
-#if (NGX_WIN32)
-        || ngx_autocert_order_pq_owner(bfd, order->log, "store directory")
-           != NGX_OK
-#endif
-       )
+        != NGX_OK)
     {
         goto done;
     }
@@ -5659,6 +6567,8 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
         goto done;
     }
 
+    ngx_autocert_order_pq_drop_stages(order, dfd, variant);
+
     /* Even an existing directory may be left over from an interrupted
      * first publish. Make its parent entry durable before publishing. */
     if (ngx_autocert_order_fsync_dirfd(order, bfd, (char *) base) != NGX_OK
@@ -5668,72 +6578,17 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
         goto done;
     }
 
-    chunks[0].data = header;
-    chunks[1] = validation->chain;
-    if (ngx_http_autocert_key_to_pem(order->pool, order->cert_key, &chunks[2])
-        != NGX_OK
-        || ngx_autocert_order_pq_header(order, validation, &identity,
-                                        &chunks[0],
-                                        sizeof(header), chunks[2].len)
-           != NGX_OK
-        || ngx_autocert_order_write_chunks_at(order, dfd,
-                  staging, chunks, 3, 0600, O_EXCL | O_NONBLOCK)
-           != NGX_OK)
+    if (ngx_autocert_order_pq_write_stage(order, dfd, staging, &identity,
+                                          validation)
+        != NGX_OK)
     {
         goto done;
     }
 
-    if (ngx_autocert_order_pq_still_valid(
-            validation->x509_verified ? &validation->chain_not_before
-                                      : &validation->not_before,
-            validation->x509_verified ? &validation->chain_not_after
-                                      : &validation->not_after) != NGX_OK)
-    {
-        ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: PQ candidate not currently valid "
-                      "before publication");
-        (void) ngx_autocert_unlinkat(dfd, staging, 0);
+    rc = ngx_autocert_order_pq_commit(order, dfd, staging, name, live);
+    if (rc == NGX_ERROR) {
         goto done;
     }
-
-    if (live == NGX_DECLINED) {
-        rc = ngx_autocert_renameat2(dfd, staging, dfd, name, RENAME_NOREPLACE);
-#if !(NGX_WIN32)
-        if (rc == NGX_DECLINED) {
-            /* linkat creates the live name only if absent. The staged file
-             * was already flushed; the directory flush below commits the
-             * new name even when temporary-name removal fails. */
-            if (ngx_autocert_linkat(dfd, staging, dfd, name, 0) == -1) {
-                rc = NGX_ERROR;
-            } else if (ngx_autocert_unlinkat(dfd, staging, 0) == -1) {
-                ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
-                              "autocert: remove linked PQ staging file failed");
-                rc = NGX_DECLINED; /* installed; recovery may be needed */
-                goto installed;
-            } else {
-                rc = NGX_OK;
-            }
-        }
-#endif
-    } else {
-#if (NGX_WIN32)
-        rc = ngx_autocert_renameat2(dfd, staging, dfd, name, 0);
-#else
-        rc = renameat(dfd, staging, dfd, name) == 0 ? NGX_OK : NGX_ERROR;
-#endif
-    }
-
-    if (rc != NGX_OK) {
-        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
-                      "autocert: rename PQ snapshot \"%s\" failed", name);
-        (void) ngx_autocert_unlinkat(dfd, staging, 0);
-        rc = NGX_ERROR;
-        goto done;
-    }
-
-#if !(NGX_WIN32)
-installed:
-#endif
 
     if (ngx_autocert_order_fsync_dirfd(order, dfd, (char *) segment)
         != NGX_OK)
@@ -5743,7 +6598,6 @@ installed:
 
 done:
 
-    ngx_http_autocert_cleanse(&chunks[2]);
     if (dfd != -1) {
         (void) ngx_autocert_close(dfd);
     }
@@ -5775,6 +6629,244 @@ ngx_autocert_keytype_pem_names(ngx_uint_t kt, const char **priv,
 
 
 /*
+ * Open the container directory `cdir` and return its fd, or -1.
+ *
+ * Pin the container inode. O_NOFOLLOW rejects a planted symlink at the
+ * final component; O_DIRECTORY rejects a non-directory. Every later
+ * store mutation is *at()-relative to this fd.
+ *
+ * certbot: <store_path>/live is created (0755) and pinned via
+ * mkdirat/openat relative to a freshly-pinned <store_path> fd — never
+ * path-based, so a swapped <store_path> component cannot redirect the live/
+ * creation either.
+ */
+static int
+ngx_autocert_order_open_container(ngx_autocert_order_t *order, u_char *cdir,
+    ngx_uint_t certbot)
+{
+    int         bfd, cfd;
+    u_char     *base, *p;
+    ngx_err_t   err;
+
+    if (!certbot) {
+        cfd = ngx_autocert_open_dir_path((char *) cdir, 0, 0);
+        if (cfd == -1) {
+            ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                          "autocert: open store dir \"%s\" failed", cdir);
+        }
+        return cfd;
+    }
+
+    /* NUL-terminated <store_path> (store_path.data may not be). */
+    base = ngx_pnalloc(order->pool, order->store_path.len + 1);
+    if (base == NULL) {
+        return -1;
+    }
+    p = ngx_cpymem(base, order->store_path.data, order->store_path.len);
+    *p = '\0';
+
+    bfd = ngx_autocert_open_dir_path((char *) base, 0, 0);
+    if (bfd == -1) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: open store dir \"%V\" failed",
+                      &order->store_path);
+        return -1;
+    }
+    if ( ngx_autocert_mkdirat( bfd, "live", 0755 ) == -1 &&
+         ngx_errno != NGX_EEXIST ) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: mkdir(\"%s\") failed", cdir);
+        (void) ngx_autocert_close(bfd);
+        return -1;
+    }
+    cfd = ngx_autocert_openat(bfd, "live",
+                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    err = (cfd == -1) ? ngx_errno : 0;
+    (void) ngx_autocert_close(bfd);
+    if (cfd == -1) {
+        ngx_log_error(NGX_LOG_ERR, order->log, err,
+                      "autocert: open store dir \"%s\" failed", cdir);
+    }
+    return cfd;
+}
+
+
+/* Make an empty staging dir in the container and return its fd, or -1. */
+static int
+ngx_autocert_order_make_staging(ngx_autocert_order_t *order, int cfd,
+    u_char *staging, u_char *dir, u_char *cdir)
+{
+    int                  sfd;
+    ngx_autocert_stat_t  st;
+
+    /*
+     * A leftover staging dir can hold the old pair of a swap that never reached
+     * the disk, because of a crash or a failed flush. Flush before clearing it,
+     * and leave both dirs alone when that fails.
+     */
+    if ((ngx_autocert_fstatat(cfd, (char *) staging, &st, AT_SYMLINK_NOFOLLOW)
+         == 0 || ngx_errno != NGX_ENOENT)
+        && ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir) != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: cannot flush the last update of \"%s\"; "
+                      "keeping its old files in \"%s\" and deferring renewal",
+                      dir, staging);
+        return -1;
+    }
+
+    /* Clear any staging dir a previous crash left behind, then create a fresh
+     * one we own (0700) relative to the pinned container. */
+    ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                     (char *) dir);
+
+    if (ngx_autocert_mkdirat(cfd, (char *) staging, 0700) == -1) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: mkdir(\"%s\") failed", staging);
+        return -1;
+    }
+
+    /* Re-open the staging dir we just made, NOFOLLOW, and verify it is a real
+     * directory (defeats a swap of "<seg>.tmp" between mkdirat and this open).
+     * All PEM writes go *at()-relative to this staging fd. */
+    sfd = ngx_autocert_openat(cfd, (char *) staging,
+                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd == -1) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: open staging \"%s\" failed", staging);
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
+        return -1;
+    }
+    if (ngx_autocert_fstat(sfd, &st) == -1 || !S_ISDIR(st.st_mode)) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: staging \"%s\" is not a directory", staging);
+        (void) ngx_autocert_close(sfd);
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
+        return -1;
+    }
+
+    return sfd;
+}
+
+
+/* Fill the staging dir with the live files to keep and the issued pair. */
+static ngx_int_t
+ngx_autocert_order_fill_staging(ngx_autocert_order_t *order, int cfd, int sfd,
+    u_char *dir, ngx_uint_t *left_out)
+{
+    ngx_str_t    leaf, rest;
+    const char  *priv_name, *chain_name, *leaf_name, *rest_name;
+
+    /*
+     * Dual-cert: seed staging from the live dir (hardlink) so the OTHER
+     * keytype's files survive the whole-<seg> atomic swap below. Must run
+     * BEFORE we write this keytype's pair so our writes overwrite the seeded
+     * (stale) copy of our own files; the other keytype's files pass through.
+     */
+    if (ngx_autocert_order_seed_staging_at(order, cfd, (char *) dir, sfd,
+                                           order->key_type, left_out)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    ngx_autocert_keytype_pem_names(order->key_type, &priv_name, &chain_name,
+                                   &leaf_name, &rest_name);
+
+    /* Write + fsync both PEMs into the staging dir (openat O_NOFOLLOW leaves).
+     */
+    if (ngx_autocert_order_write_tmp_at(order, sfd, priv_name,
+                                        &order->cert_key_pem, 0600) != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+    if (ngx_autocert_order_write_tmp_at(order, sfd, chain_name,
+                                        &order->cert_chain, 0644) != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    /*
+     * certbot layout also ships cert.pem (the leaf alone) and chain.pem (the
+     * intermediates alone) beside privkey.pem + fullchain.pem. Split the
+     * downloaded fullchain at the end of the first certificate. (We only SERVE
+     * fullchain+privkey; this is purely for certbot-tool compatibility.)
+     */
+    if (order->store == NGX_HTTP_AUTOCERT_STORE_CERTBOT) {
+        if (ngx_autocert_order_split_chain(&order->cert_chain, &leaf, &rest)
+            != NGX_OK)
+        {
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: cannot split fullchain for \"%V\"",
+                          &order->domain);
+            return NGX_ERROR;
+        }
+
+        if (ngx_autocert_order_write_tmp_at(order, sfd, leaf_name, &leaf,
+                                            0644) != NGX_OK
+            || ngx_autocert_order_write_tmp_at(order, sfd, rest_name, &rest,
+                                               0644) != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/* Move the staging dir into place when there is no live dir yet. */
+static ngx_int_t
+ngx_autocert_order_commit_first(ngx_autocert_order_t *order, int cfd,
+    u_char *staging, u_char *dir, u_char *cdir)
+{
+    ngx_int_t  rc;
+
+    /* First issuance: no live dir -> move staging into place atomically,
+     * never replacing an existing entry that raced in (RENAME_NOREPLACE).
+     * We do NOT fall back to a plain renameat() when the flag is
+     * unsupported: without RENAME_NOREPLACE a destination that raced in
+     * after the fstatat would be clobbered. On an old kernel/fs (renameat2
+     * is Linux 3.15+) we defer and let renewal retry, same as the
+     * RENAME_EXCHANGE-unsupported renewal path. A system without renameat2()
+     * checks and renames under the store lock instead; there rename(2) could
+     * replace at most an empty directory. */
+    rc = ngx_autocert_rename_noreplace(cfd, (char *) staging, cfd,
+                                       (char *) dir);
+    if (rc == NGX_DECLINED) {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: RENAME_NOREPLACE unsupported; cannot "
+                      "atomically commit \"%s\" without risking a clobber; "
+                      "deferring", dir);
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
+        return NGX_ERROR;
+    }
+    if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: rename(\"%s\" -> \"%s\") failed",
+                      staging, dir);
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
+        return NGX_ERROR;
+    }
+    /* The pair is live from here on, so a failed flush is not a failed
+     * order. */
+    if (ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir)
+        != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: \"%s\" is published but not flushed to "
+                      "disk", dir);
+    }
+
+    return NGX_OK;
+}
+
+
+/*
  * Commit the issued pair into the store. TOCTOU-hardened: a single container
  * directory fd (cfd) is pinned with O_DIRECTORY|O_NOFOLLOW and every mutation
  * (mkdirat / openat / renameat2 / fstatat / unlinkat) is performed relative to
@@ -5795,9 +6887,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
     size_t                content_len;
     ngx_autocert_stat_t   st;
     ngx_int_t             rc, swap;
-    ngx_uint_t            certbot;
+    ngx_uint_t            certbot, left_out, flushed;
     ngx_str_t             seg;
-    const char           *priv_name, *chain_name, *leaf_name, *rest_name;
     u_char                seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
 
     if (order->store_path.len == 0) {
@@ -5846,58 +6937,9 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
     }
     *p = '\0';
 
-    /*
-     * Pin the container inode. O_NOFOLLOW rejects a planted symlink at the
-     * final component; O_DIRECTORY rejects a non-directory. Every store
-     * mutation below is *at()-relative to this fd.
-     *
-     * certbot: <store_path>/live is created (0755) and pinned via
-     * mkdirat/openat relative to a freshly-pinned <store_path> fd — never
-     * path-based, so a swapped <store_path> component cannot redirect the live/
-     * creation either.
-     */
-    if (certbot) {
-        int      bfd;
-        u_char  *base;
-
-        /* NUL-terminated <store_path> (store_path.data may not be). */
-        base = ngx_pnalloc(order->pool, order->store_path.len + 1);
-        if (base == NULL) {
-            return NGX_ERROR;
-        }
-        p = ngx_cpymem(base, order->store_path.data, order->store_path.len);
-        *p = '\0';
-
-        bfd = ngx_autocert_open_dir_path((char *) base, 0, 0);
-        if (bfd == -1) {
-            ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
-                          "autocert: open store dir \"%V\" failed",
-                          &order->store_path);
-            return NGX_ERROR;
-        }
-        if ( ngx_autocert_mkdirat( bfd, "live", 0755 ) == -1 &&
-             ngx_errno != NGX_EEXIST ) {
-            ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
-                          "autocert: mkdir(\"%s\") failed", cdir);
-            (void) ngx_autocert_close(bfd);
-            return NGX_ERROR;
-        }
-        cfd = ngx_autocert_openat(bfd, "live",
-                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        (void) ngx_autocert_close(bfd);
-        if (cfd == -1) {
-            ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
-                          "autocert: open store dir \"%s\" failed", cdir);
-            return NGX_ERROR;
-        }
-
-    } else {
-        cfd = ngx_autocert_open_dir_path((char *) cdir, 0, 0);
-        if (cfd == -1) {
-            ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
-                          "autocert: open store dir \"%s\" failed", cdir);
-            return NGX_ERROR;
-        }
+    cfd = ngx_autocert_order_open_container(order, cdir, certbot);
+    if (cfd == -1) {
+        return NGX_ERROR;
     }
 
     /* A long legacy wildcard live name uses a short hashed staging sibling. */
@@ -5913,109 +6955,34 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
     ngx_memcpy(dir, seg.data, seg.len);
     dir[seg.len] = '\0';
 
-    /* Clear any staging dir a previous crash left behind, then create a fresh
-     * one we own (0700) relative to the pinned container. */
-    ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
-
-    if (ngx_autocert_mkdirat(cfd, (char *) staging, 0700) == -1) {
-        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
-                      "autocert: mkdir(\"%s\") failed", staging);
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+    if (ngx_autocert_order_recover_at(order, cfd, staging, (char *) dir,
+                                      (char *) cdir) == NGX_ERROR)
+    {
         (void) ngx_autocert_close(cfd);
         return NGX_ERROR;
     }
+#endif
 
-    /* Re-open the staging dir we just made, NOFOLLOW, and verify it is a real
-     * directory (defeats a swap of "<seg>.tmp" between mkdirat and this open).
-     * All PEM writes go *at()-relative to this staging fd. */
-    sfd = ngx_autocert_openat(cfd, (char *) staging,
-                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    sfd = ngx_autocert_order_make_staging(order, cfd, staging, dir, cdir);
     if (sfd == -1) {
-        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
-                      "autocert: open staging \"%s\" failed", staging);
-        ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
         (void) ngx_autocert_close(cfd);
         return NGX_ERROR;
-    }
-    if (ngx_autocert_fstat(sfd, &st) == -1 || !S_ISDIR(st.st_mode)) {
-        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
-                      "autocert: staging \"%s\" is not a directory", staging);
-        (void) ngx_autocert_close(sfd);
-        ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
-        (void) ngx_autocert_close(cfd);
-        return NGX_ERROR;
-    }
-
-#define NGX_AUTOCERT_STORE_FAIL()                                              \
-    do {                                                                       \
-        (void) ngx_autocert_close( sfd );                                      \
-        ngx_autocert_order_rm_staging_at( cfd, (char *) staging );             \
-        (void) ngx_autocert_close( cfd );                                      \
-        return NGX_ERROR;                                                      \
-    } while ( 0 )
-
-    /*
-     * Dual-cert: seed staging from the live dir (hardlink) so the OTHER
-     * keytype's files survive the whole-<seg> atomic swap below. Must run
-     * BEFORE we write this keytype's pair so our writes overwrite the seeded
-     * (stale) copy of our own files; the other keytype's files pass through.
-     */
-    if (ngx_autocert_order_seed_staging_at(order, cfd, (char *) dir, sfd,
-                                           order->key_type) != NGX_OK)
-    {
-        NGX_AUTOCERT_STORE_FAIL();
-    }
-
-    ngx_autocert_keytype_pem_names(order->key_type, &priv_name, &chain_name,
-                                   &leaf_name, &rest_name);
-
-    /* Write + fsync both PEMs into the staging dir (openat O_NOFOLLOW leaves).
-     */
-    if (ngx_autocert_order_write_tmp_at(order, sfd, priv_name,
-                                        &order->cert_key_pem, 0600) != NGX_OK)
-    {
-        NGX_AUTOCERT_STORE_FAIL();
-    }
-    if (ngx_autocert_order_write_tmp_at(order, sfd, chain_name,
-                                        &order->cert_chain, 0644) != NGX_OK)
-    {
-        NGX_AUTOCERT_STORE_FAIL();
-    }
-
-    /*
-     * certbot layout also ships cert.pem (the leaf alone) and chain.pem (the
-     * intermediates alone) beside privkey.pem + fullchain.pem. Split the
-     * downloaded fullchain at the end of the first certificate. (We only SERVE
-     * fullchain+privkey; this is purely for certbot-tool compatibility.)
-     */
-    if (certbot) {
-        ngx_str_t  leaf, rest;
-
-        if (ngx_autocert_order_split_chain(&order->cert_chain, &leaf, &rest)
-            != NGX_OK)
-        {
-            ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                          "autocert: cannot split fullchain for \"%V\"",
-                          &order->domain);
-            NGX_AUTOCERT_STORE_FAIL();
-        }
-
-        if (ngx_autocert_order_write_tmp_at(order, sfd, leaf_name, &leaf,
-                                            0644) != NGX_OK
-            || ngx_autocert_order_write_tmp_at(order, sfd, rest_name, &rest,
-                                               0644) != NGX_OK)
-        {
-            NGX_AUTOCERT_STORE_FAIL();
-        }
     }
 
     /* fsync the staging dir so its new entries are durable before the swap. */
-    if ( ngx_autocert_order_fsync_dirfd( order, sfd, (char *) staging ) !=
-         NGX_OK ) {
-        NGX_AUTOCERT_STORE_FAIL();
+    if (ngx_autocert_order_fill_staging(order, cfd, sfd, dir, &left_out)
+        != NGX_OK
+        || ngx_autocert_order_fsync_dirfd(order, sfd, (char *) staging)
+           != NGX_OK)
+    {
+        (void) ngx_autocert_close(sfd);
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
+        (void) ngx_autocert_close(cfd);
+        return NGX_ERROR;
     }
     (void) ngx_autocert_close(sfd);
-
-#undef NGX_AUTOCERT_STORE_FAIL
 
     /* Commit, relative to the pinned container. fstatat NOFOLLOW so a planted
      * symlink at "<seg>" is detected, not followed. */
@@ -6025,38 +6992,13 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
         if (ngx_errno != NGX_ENOENT) {
             ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
                           "autocert: lstat(\"%s\") failed", dir);
-            ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+            ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                             (char *) dir);
             (void) ngx_autocert_close(cfd);
             return NGX_ERROR;
         }
 
-        /* First issuance: no live dir -> move staging into place atomically,
-         * never replacing an existing entry that raced in (RENAME_NOREPLACE).
-         * We do NOT fall back to a plain renameat() when the flag is
-         * unsupported: without RENAME_NOREPLACE a destination that raced in
-         * after the fstatat would be clobbered. On an old kernel/fs (renameat2
-         * is Linux 3.15+) we defer and let renewal retry, same as the
-         * RENAME_EXCHANGE-unsupported renewal path. */
-        rc = ngx_autocert_renameat2(cfd, (char *) staging, cfd, (char *) dir,
-                                    RENAME_NOREPLACE);
-        if (rc == NGX_DECLINED) {
-            ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                          "autocert: RENAME_NOREPLACE unsupported; cannot "
-                          "atomically commit \"%s\" without risking a clobber; "
-                          "deferring", dir);
-            ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
-            (void) ngx_autocert_close(cfd);
-            return NGX_ERROR;
-        }
-        if (rc != NGX_OK) {
-            ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
-                          "autocert: rename(\"%s\" -> \"%s\") failed",
-                          staging, dir);
-            ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
-            (void) ngx_autocert_close(cfd);
-            return NGX_ERROR;
-        }
-        rc = ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir);
+        rc = ngx_autocert_order_commit_first(order, cfd, staging, dir, cdir);
         (void) ngx_autocert_close(cfd);
         return rc;
     }
@@ -6066,21 +7008,55 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
     if (!S_ISDIR(st.st_mode)) {
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: store path \"%s\" is not a directory", dir);
-        ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
         (void) ngx_autocert_close(cfd);
         return NGX_ERROR;
     }
 
+#if (NGX_WIN32)
+    left_out = 0;   /* no whole-dir swap: the live files stay in place */
+#else
+    if (left_out
+        && ngx_autocert_order_set_aside_at(order, cfd, staging) != NGX_OK)
+    {
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
+        (void) ngx_autocert_close(cfd);
+        return NGX_ERROR;
+    }
+#endif
+
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+    swap = ngx_autocert_order_swap_by_rename(order, cfd, staging, (char *) dir,
+                                             (char *) cdir);
+#else
     swap = ngx_autocert_order_swap_dirs_at(order, cfd, (char *) staging,
                                            (char *) dir);
+#endif
 
     if (swap == NGX_OK) {
         /* POSIX: staging now holds the OLD pair. win32: the per-file publish
-         * left staging holding spent copies. Either way it is garbage now. */
-        ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
-        rc = ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir);
+         * left staging holding spent copies. Either way the known files are
+         * garbage now, except those left out of the new dir; unknown files go
+         * back to the live dir.
+         *
+         * Flush the swap first: a crash could otherwise keep the deletions
+         * but not the swap, and leave the live name on the emptied old dir.
+         * When the flush fails the new pair is live all the same, so the order
+         * succeeds, but the old pair stays until a later store can flush. */
+        flushed = (ngx_autocert_order_fsync_dirfd(order, cfd, (char *) cdir)
+                   == NGX_OK);
+
+        if (left_out || !flushed) {
+            ngx_autocert_order_keep_old_at(order, cfd, (char *) staging,
+                                           (char *) dir, flushed);
+        } else {
+            ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                             (char *) dir);
+        }
         (void) ngx_autocert_close(cfd);
-        return rc;
+        return NGX_OK;
     }
 
     /*
@@ -6089,7 +7065,8 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
      * retry can finish; every other outcome leaves it disposable.
      */
     if (swap != NGX_ABORT) {
-        ngx_autocert_order_rm_staging_at(cfd, (char *) staging);
+        ngx_autocert_order_rm_staging_at(order, cfd, (char *) staging,
+                                         (char *) dir);
     }
     (void) ngx_autocert_close(cfd);
 
@@ -6130,11 +7107,9 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
 
 /*
  * fsync an open directory fd so a preceding rename/create in it is durable.
- * Does not close the fd (caller owns it). NOT best-effort: every caller here
- * treats a failure as a hard NGX_ERROR (see NGX_AUTOCERT_STORE_FAIL() and the
- * renewal-commit callers above) because this fsync is what makes the commit
- * rename durable -- reporting success here when the directory entry never
- * hit disk would let a renewal claim durability it does not have.
+ * Does not close the fd (caller owns it). A failure before the commit rename
+ * aborts the store. After it the new pair is already live: the order succeeds,
+ * the log says that it is not flushed, and the old pair is not deleted.
  *
  * EINTR is retried in a bounded loop: a signal interrupting fsync(2) is not
  * a real failure, just an interruption, and POSIX.1-2001 leaves it
@@ -6164,49 +7139,415 @@ ngx_autocert_order_fsync_dirfd(ngx_autocert_order_t *order, int fd,
 }
 
 
+/* A name the store itself writes into a <seg> dir. */
+static ngx_uint_t
+ngx_autocert_order_known_file(const char *name)
+{
+    ngx_uint_t  i;
+
+    for (i = 0; ngx_autocert_store_files[i] != NULL; i++) {
+        if (ngx_strcmp(name, ngx_autocert_store_files[i]) == 0) {
+            return 1;
+        }
+    }
+
+    return ngx_strcmp(name, NGX_AUTOCERT_RUNTIME_MARKER) == 0;
+}
+
+
 /*
- * Best-effort removal of the staging dir <leaf> and its known files, all
- * relative to the pinned container dir fd. The staging dir is opened
- * O_NOFOLLOW via openat so a planted symlink at "<leaf>" is never followed:
- * children are unlinked relative to the verified directory fd, and if the entry
- * is itself a symlink / non-directory it is unlinkat'd as a plain entry so the
- * caller's mkdirat can proceed.
+ * Move entries the store does not know (a README, a subdirectory, a symlink)
+ * from staging <leaf> back into the live <dir>, where they were before the
+ * swap. Each move is one rename that never replaces a live entry and never
+ * follows a symlink. Known names stay behind: moving one could mix key and
+ * chain of two generations in the live dir.
+ *
+ * Returns NGX_OK when every entry was tried (some may still be in staging) and
+ * NGX_ERROR when staging or live could not be read; staging must then stay as
+ * it is, so that the next store can try again.
+ */
+static ngx_int_t
+ngx_autocert_order_restore_unknown_at(ngx_autocert_order_t *order, int cfd,
+    const char *leaf, const char *dir)
+{
+    int                     fd, lfd;
+    ngx_err_t               err;
+    ngx_uint_t              moved;
+    ngx_autocert_dir_t     *dh;
+    ngx_autocert_dirent_t  *de;
+
+    lfd = ngx_autocert_openat(cfd, dir,
+                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (lfd == -1) {
+        if (ngx_errno == NGX_ENOENT || ngx_errno == NGX_ENOTDIR) {
+            return NGX_OK;              /* no live dir to move them to */
+        }
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: open \"%s\" failed", dir);
+        return NGX_ERROR;
+    }
+
+    fd = ngx_autocert_openat(cfd, leaf,
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    dh = (fd == -1) ? NULL : ngx_autocert_fdopendir(fd);
+    if (dh == NULL) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: read staging \"%s\" failed", leaf);
+        if (fd != -1) {
+            (void) ngx_autocert_close(fd);
+        }
+        (void) ngx_autocert_close(lfd);
+        return NGX_ERROR;
+    }
+
+    moved = 0;
+
+    while ((de = ngx_autocert_readdir(dh)) != NULL) {
+        if (ngx_strcmp(de->d_name, ".") == 0
+            || ngx_strcmp(de->d_name, "..") == 0
+            || ngx_autocert_order_known_file(de->d_name))
+        {
+            continue;
+        }
+
+        if (ngx_autocert_rename_noreplace(fd, de->d_name, lfd, de->d_name)
+            == NGX_OK)
+        {
+            moved = 1;
+            continue;
+        }
+
+        ngx_log_error(NGX_LOG_WARN, order->log, ngx_errno,
+                      "autocert: cannot move \"%s\" from \"%s\" back to \"%s\"",
+                      de->d_name, leaf, dir);
+    }
+
+    err = ngx_autocert_readdir_err(dh);
+
+    if (moved) {
+        /* Logs its own failure; the entries are in the live dir either way. */
+        (void) ngx_autocert_order_fsync_dirfd(order, lfd, dir);
+    }
+
+    (void) ngx_autocert_closedir(dh);   /* closes fd */
+    (void) ngx_autocert_close(lfd);
+
+    if (err != 0) {
+        ngx_log_error(NGX_LOG_ERR, order->log, err,
+                      "autocert: read staging \"%s\" failed", leaf);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Rename staging <leaf> to the first free "<seg>.~N~" and return that name in
+ * <aside>, which has room for the longest staging name. On NGX_ERROR ngx_errno
+ * is NGX_EEXIST when all names are taken.
+ */
+static ngx_int_t
+ngx_autocert_order_rename_aside_at(int cfd, const char *leaf, u_char *aside)
+{
+    size_t      len;
+    ngx_uint_t  n;
+
+    len = ngx_strlen(leaf) - (sizeof(".tmp") - 1);
+
+    for (n = 1; n <= NGX_AUTOCERT_STORE_ASIDE_MAX; n++) {
+        (void) ngx_snprintf(aside, NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp"),
+                            "%*s.~%ui~%Z", len, leaf, n);
+
+        if (ngx_autocert_rename_noreplace(cfd, leaf, cfd, (char *) aside)
+            == NGX_OK)
+        {
+            return NGX_OK;
+        }
+
+        if (ngx_errno != NGX_EEXIST) {
+            break;
+        }
+    }
+
+    return NGX_ERROR;
+}
+
+
+/*
+ * Rename a staging dir that cannot be emptied to "<seg>.~N~", so it no longer
+ * blocks the mkdirat of the next store. The suffix is as long as ".tmp", so the
+ * name always fits, and '~' cannot occur in a domain. At most
+ * NGX_AUTOCERT_STORE_ASIDE_MAX of these exist per certificate. When all are
+ * taken the staging dir stays, and stores fail until an operator cleans up:
+ * nothing here may delete a file the store did not write.
  */
 static void
-ngx_autocert_order_rm_staging_at(int cfd, const char *leaf)
+ngx_autocert_order_keep_staging_at(ngx_autocert_order_t *order, int cfd,
+    const char *leaf, ngx_err_t err)
 {
-    int  fd;
+    u_char  aside[NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp")];
+    size_t  len;
+
+    if (ngx_autocert_order_rename_aside_at(cfd, leaf, aside) == NGX_OK) {
+        ngx_log_error(NGX_LOG_WARN, order->log, err,
+                      "autocert: remove staging \"%s\" failed; kept "
+                      "with its remaining files as \"%s\"", leaf, aside);
+        return;
+    }
+
+    if (ngx_errno != NGX_EEXIST) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: remove staging \"%s\" failed and it could "
+                      "not be renamed to keep its files", leaf);
+        return;
+    }
+
+    len = ngx_strlen(leaf) - (sizeof(".tmp") - 1);
+
+    ngx_log_error(NGX_LOG_ERR, order->log, err,
+                  "autocert: remove staging \"%s\" failed and it cannot be "
+                  "moved aside; certificate updates fail until it and old "
+                  "\"%*s.~N~\" directories are cleaned up", leaf, len, leaf);
+}
+
+
+/*
+ * Removal of the staging dir <leaf> and its known files, all relative to the
+ * pinned container dir fd. The staging dir is opened O_NOFOLLOW via openat so a
+ * planted symlink at "<leaf>" is never followed: children are unlinked relative
+ * to the verified directory fd, and if the entry is itself a symlink /
+ * non-directory it is unlinkat'd as a plain entry so the caller's mkdirat can
+ * proceed.
+ *
+ * Unknown entries are never deleted. The swap carried them here with the old
+ * live dir, so they go back to the live <dir>; what cannot go back is kept
+ * together with the staging dir under another name.
+ */
+static void
+ngx_autocert_order_rm_staging_at(ngx_autocert_order_t *order, int cfd,
+    const char *leaf, const char *dir)
+{
+    int        fd, i;
+    ngx_err_t  err;
 
     fd = ngx_autocert_openat( cfd, leaf,
                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
     if (fd == -1) {
-        if (ngx_errno == NGX_ENOENT) {
+        err = ngx_errno;
+        if (err == NGX_ENOENT) {
             return;                     /* nothing there */
         }
         /* symlink (ELOOP), a file (ENOTDIR), etc. — remove the entry itself,
          * relative to the pinned dir, without following it. */
-        (void) ngx_autocert_unlinkat(cfd, leaf, 0);
+        if (ngx_autocert_unlinkat(cfd, leaf, 0) == -1) {
+            /* A directory that did not open: the open error is the cause. */
+            if (ngx_errno != NGX_EISDIR) {
+                err = ngx_errno;
+            }
+            ngx_log_error(NGX_LOG_ERR, order->log, err,
+                          "autocert: remove staging \"%s\" failed", leaf);
+        }
         return;
     }
 
     /* Remove every file either layout / either keytype can leave here: secure
      * has privkey + fullchain; certbot adds cert + chain; RSA adds .rsa.
      * variants of all four. unlinkat on an absent name is a harmless ENOENT, so
-     * always try them all (else a leftover file keeps rmdir failing and blocks
-     * the next renewal's mkdirat). */
-    {
-        int  i;
-        for (i = 0; ngx_autocert_store_files[i] != NULL; i++) {
-            (void) ngx_autocert_unlinkat(fd, ngx_autocert_store_files[i], 0);
-        }
+     * always try them all. */
+    for (i = 0; ngx_autocert_store_files[i] != NULL; i++) {
+        (void) ngx_autocert_unlinkat(fd, ngx_autocert_store_files[i], 0);
     }
     /* After a whole-dir swap, staging also holds the old runtime marker.
      * Remove it here only: seeding it would publish a marker before the
      * success callback and hardlink it to the live marker. */
     (void) ngx_autocert_unlinkat(fd, NGX_AUTOCERT_RUNTIME_MARKER, 0);
     (void) ngx_autocert_close(fd);
-    (void) ngx_autocert_unlinkat(cfd, leaf, AT_REMOVEDIR);
+
+    if (ngx_autocert_unlinkat(cfd, leaf, AT_REMOVEDIR) == 0) {
+        return;
+    }
+
+    if (ngx_autocert_order_restore_unknown_at(order, cfd, leaf, dir)
+        != NGX_OK)
+    {
+        return;
+    }
+
+    if (ngx_autocert_unlinkat(cfd, leaf, AT_REMOVEDIR) == -1) {
+        ngx_autocert_order_keep_staging_at(order, cfd, leaf, ngx_errno);
+    }
 }
+
+
+#if !(NGX_WIN32)
+/*
+ * Give the complete staging dir its "<seg>.~N~" name before the swap, for a
+ * store that leaves files of the other keytype out. The swap then puts the old
+ * live dir under that name in the same atomic step, so at no moment does a
+ * crash leave the only copy of those files under the staging name, which the
+ * next store empties. <staging> is updated to the new name.
+ */
+static ngx_int_t
+ngx_autocert_order_set_aside_at(ngx_autocert_order_t *order, int cfd,
+    u_char *staging)
+{
+    u_char  aside[NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp")];
+
+    if (ngx_autocert_order_rename_aside_at(cfd, (char *) staging, aside)
+        != NGX_OK)
+    {
+        if (ngx_errno != NGX_EEXIST) {
+            ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                          "autocert: staging dir could not be renamed to "
+                          "keep the old files of \"%V\"", &order->domain);
+            return NGX_ERROR;
+        }
+
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: no name to keep the old files of \"%V\" "
+                      "under; certificate updates fail until its old "
+                      "\".~N~\" directories are cleaned up", &order->domain);
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(staging, aside, ngx_strlen(aside) + 1);
+    return NGX_OK;
+}
+#endif
+
+
+/*
+ * After the swap: <leaf> is the old live dir, which must stay because it holds
+ * files left out of the new one, because the swap is not <flushed>, or both.
+ * Remove the marker and, once the swap is flushed, the pair this order
+ * replaced. Move unknown entries back to the live <dir> and keep the rest.
+ */
+static void
+ngx_autocert_order_keep_old_at(ngx_autocert_order_t *order, int cfd,
+    const char *leaf, const char *dir, ngx_uint_t flushed)
+{
+    int          fd, i;
+    const char  *names[4];
+
+    fd = ngx_autocert_openat(cfd, leaf,
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd != -1) {
+        ngx_autocert_keytype_pem_names(order->key_type, &names[0], &names[1],
+                                       &names[2], &names[3]);
+        for (i = 0; flushed && i < 4; i++) {
+            (void) ngx_autocert_unlinkat(fd, names[i], 0);
+        }
+        (void) ngx_autocert_unlinkat(fd, NGX_AUTOCERT_RUNTIME_MARKER, 0);
+        (void) ngx_autocert_close(fd);
+    }
+
+    (void) ngx_autocert_order_restore_unknown_at(order, cfd, leaf, dir);
+
+    if (!flushed) {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: \"%s\" is published but not flushed to disk; "
+                      "its old files are kept in \"%s\"", dir, leaf);
+        return;
+    }
+
+    ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                  "autocert: the files left out of \"%s\" are kept in \"%s\"",
+                  dir, leaf);
+}
+
+
+/*
+ * Copy <name> from the live dir into staging, for a file that linkat() refuses
+ * with EPERM: fs.protected_hardlinks does so for a file of another user, and
+ * some filesystems have no hardlinks. A key is copied only when serving would
+ * accept it. A copy gets our owner and mode 0600, which would put a refused key
+ * back in service instead of having it renewed.
+ *
+ * NGX_DECLINED: this file must be left out, <why> says for what reason and
+ * <err> holds the errno, if any. NGX_ERROR: a failure that a retry may cure;
+ * it is logged.
+ */
+static ngx_int_t
+ngx_autocert_order_copy_live_at(ngx_autocert_order_t *order, int lfd, int sfd,
+    const char *name, ngx_uint_t is_key, const char **why, ngx_err_t *err)
+{
+    int                  fd;
+    ngx_int_t            rc;
+    ngx_str_t            data;
+    ngx_autocert_stat_t  st;
+
+    *err = 0;
+
+    /* O_NONBLOCK: a FIFO that raced in must not stall the worker. */
+    fd = ngx_autocert_openat(lfd, name,
+                             O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd == -1) {
+        if (ngx_errno == NGX_EACCES || ngx_errno == NGX_EPERM) {
+            *err = ngx_errno;
+            *why = "not readable";
+            return NGX_DECLINED;
+        }
+        goto failed;
+    }
+
+    if (ngx_autocert_fstat(fd, &st) == -1) {
+        goto failed;
+    }
+
+    rc = is_key && S_ISREG(st.st_mode)
+         ? ngx_autocert_owner_check(fd, &st, order->log) : NGX_OK;
+    if (rc == NGX_ERROR) {
+        goto failed;            /* unknown owner: keep the live pair */
+    }
+
+    if (!S_ISREG(st.st_mode)) {
+        *why = "not a regular file";
+        rc = NGX_DECLINED;
+
+    } else if (is_key && (rc != NGX_OK
+                          || (st.st_mode & (S_IRWXG | S_IRWXO))))
+    {
+        *why = "key has another owner or group/other access";
+        rc = NGX_DECLINED;
+
+    } else if (st.st_size == 0) {
+        ngx_str_null(&data);            /* chain.pem without intermediates */
+        rc = NGX_OK;
+
+    } else {
+        rc = ngx_http_autocert_read_pem(order->pool, fd, st.st_size, &data);
+        if (rc == NGX_ERROR) {
+            goto failed;
+        }
+        if (rc == NGX_ABORT) {
+            *why = "too large";
+            rc = NGX_DECLINED;
+        }
+    }
+
+    (void) ngx_autocert_close(fd);
+
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    rc = ngx_autocert_order_write_tmp_at(order, sfd, name, &data,
+                                         is_key ? 0600 : 0644);
+    OPENSSL_cleanse(data.data, data.len);
+    return rc;
+
+failed:
+
+    ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                  "autocert: seed staging copy of \"%s\" failed; "
+                  "aborting store to preserve the live cert", name);
+    if (fd != -1) {
+        (void) ngx_autocert_close(fd);
+    }
+    return NGX_ERROR;
+}
+
 
 /*
  * Dual-cert seed-from-live: hardlink every existing file in the live <dir> into
@@ -6235,25 +7576,41 @@ ngx_autocert_order_rm_staging_at(int cfd, const char *leaf)
  * or non-regular live file is skipped (we only carry forward real cert files).
  *
  * NOT best-effort on a PRESENT file. If an existing regular other-keytype file
- * cannot be linked into staging (cross-device, ENOSPC, permission, …), seeding
- * MUST fail: the subsequent whole-<seg> RENAME_EXCHANGE would otherwise publish
- * a live dir missing that file and the cleanup of the old dir would then
- * destroy the only copy — i.e. the other keytype's live cert is lost. So this
- * is a commit precondition; the caller aborts the store on NGX_ERROR (the
- * existing live dir is left untouched). Returns NGX_OK when staging holds a
- * faithful copy of every present other-keytype file.
+ * cannot be linked into staging (cross-device, ENOSPC, …), seeding MUST fail:
+ * the subsequent whole-<seg> RENAME_EXCHANGE would otherwise publish a live dir
+ * missing that file and the cleanup of the old dir would then destroy the only
+ * copy — i.e. the other keytype's live cert is lost. So this is a commit
+ * precondition; the caller aborts the store on NGX_ERROR (the existing live dir
+ * is left untouched).
+ *
+ * EPERM is the exception. It does not go away by itself, so failing here would
+ * throw away every certificate the CA issues. The file is copied instead, and
+ * what cannot be copied is left out with *left_out set: the caller then keeps
+ * the old live dir. A key or chain takes its whole keytype with it, never half
+ * a pair, so that the keytype becomes due; cert.pem and chain.pem only take
+ * each other.
+ *
+ * Returns NGX_OK when staging holds every present other-keytype file, except
+ * for those *left_out stands for.
  */
 static ngx_int_t
 ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order, int cfd,
-    const char *dir, int sfd, ngx_uint_t skip_kt)
+    const char *dir, int sfd, ngx_uint_t skip_kt, ngx_uint_t *left_out)
 {
     int                   lfd, i;
+    ngx_err_t             err;
+    ngx_int_t             rc;
     ngx_autocert_stat_t   st;
-    const char           *name;
-    const char           *sp, *sc, *sl, *sr;
+    const char           *name, *why = "";
+    const char           *names[4];     /* key, fullchain, cert, chain */
 
-    /* This keytype's own names — excluded from seeding (see CRITICAL above). */
-    ngx_autocert_keytype_pem_names(skip_kt, &sp, &sc, &sl, &sr);
+    *left_out = 0;
+
+    /* Only the OTHER keytype's names; never our own (see CRITICAL above). */
+    ngx_autocert_keytype_pem_names(ngx_autocert_keytype_is_rsa(skip_kt)
+                                   ? NGX_HTTP_AUTOCERT_KEY_P256
+                                   : NGX_HTTP_AUTOCERT_KEY_RSA2048,
+                                   &names[0], &names[1], &names[2], &names[3]);
 
     lfd = ngx_autocert_openat(
         cfd, dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
@@ -6274,13 +7631,8 @@ ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order, int cfd,
         return NGX_ERROR;
     }
 
-    for (i = 0; (name = ngx_autocert_store_files[i]) != NULL; i++) {
-
-        if (ngx_strcmp(name, sp) == 0 || ngx_strcmp(name, sc) == 0
-            || ngx_strcmp(name, sl) == 0 || ngx_strcmp(name, sr) == 0)
-        {
-            continue; /* this keytype overwrites it; never seed */
-        }
+    for (i = 0; i < 4; i++) {
+        name = names[i];
 
         /* Only hardlink real, regular files; skip symlinks/dirs/specials so a
          * planted non-regular entry can't be carried into staging. A missing
@@ -6301,9 +7653,13 @@ ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order, int cfd,
             continue;
         }
 
-        if (ngx_autocert_linkat(lfd, name, sfd, name, 0) == -1
-            && ngx_errno != NGX_EEXIST)
+        if (ngx_autocert_linkat(lfd, name, sfd, name, 0) == 0
+            || ngx_errno == NGX_EEXIST)
         {
+            continue;
+        }
+
+        if (ngx_errno != NGX_EPERM) {
             /* A PRESENT regular file we could not carry forward. Failing the
              * seed here keeps the live dir intact (caller aborts before any
              * swap) rather than publishing a dir that drops this file. */
@@ -6313,12 +7669,317 @@ ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order, int cfd,
             (void) ngx_autocert_close(lfd);
             return NGX_ERROR;
         }
+
+        rc = ngx_autocert_order_copy_live_at(order, lfd, sfd, name, i == 0,
+                                             &why, &err);
+        if (rc == NGX_ERROR) {
+            (void) ngx_autocert_close(lfd);
+            return NGX_ERROR;
+        }
+
+        if (rc == NGX_DECLINED) {
+            ngx_log_error(NGX_LOG_WARN, order->log, err,
+                          "autocert: cannot link or copy \"%s\" of \"%s\" "
+                          "(%s); storing the new certificate without %s",
+                          name, dir, why,
+                          i < 2 ? "the pair of that key type, which has to be "
+                                  "issued again"
+                                : "that file and its companion");
+
+            for (i = (i < 2) ? 0 : 2; i < 4; i++) {
+                (void) ngx_autocert_unlinkat(sfd, names[i], 0);
+            }
+            *left_out = 1;
+
+        } else {
+            ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                          "autocert: hard link refused for \"%s\" of \"%s\", "
+                          "copied it", name, dir);
+        }
     }
 
     (void) ngx_autocert_close(lfd);
     return NGX_OK;
 }
 
+
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+/*
+ * The name the live dir has while an update without renameat2() is under way:
+ * <staging> with its last four bytes (".tmp" or ".~N~") replaced by ".~0~".
+ * '~' cannot occur in a domain and kept dirs count from 1. <old> has room for
+ * the longest staging name.
+ */
+static void
+ngx_autocert_order_old_name(u_char *old, const u_char *staging)
+{
+    size_t  len;
+
+    len = ngx_strlen(staging) - (sizeof(".~0~") - 1);
+    ngx_memcpy(old, staging, len);
+    ngx_memcpy(old + len, ".~0~", sizeof(".~0~"));
+}
+
+
+/*
+ * Swap <staging> with the live <dir> on a system without renameat2():
+ *
+ *   1. live    -> ".~0~"
+ *   2. staging -> live
+ *   3. flush the container
+ *   4. ".~0~"  -> staging
+ *
+ * Between 1 and 2 there is no live dir. ngx_autocert_order_recover_at() repairs
+ * a crash there. The flush keeps a filesystem from storing 4 without 2: the
+ * next store would then empty the only old pair.
+ *
+ * NGX_OK: the new pair is live and <staging> is the name of the old one, which
+ * is changed to ".~0~" when 3 or 4 failed. NGX_ERROR: not swapped and logged.
+ */
+static ngx_int_t
+ngx_autocert_order_swap_by_rename(ngx_autocert_order_t *order, int cfd,
+    u_char *staging, const char *dir, const char *cdir)
+{
+    u_char  old[NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp")];
+
+    ngx_autocert_order_old_name(old, staging);
+
+    if (ngx_autocert_rename_noreplace(cfd, dir, cfd, (char *) old) != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: rename(\"%s\" -> \"%s\") failed", dir, old);
+        return NGX_ERROR;
+    }
+
+    if (ngx_autocert_rename_noreplace(cfd, (char *) staging, cfd, dir)
+        != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: rename(\"%s\" -> \"%s\") failed",
+                      staging, dir);
+
+        if (ngx_autocert_rename_noreplace(cfd, (char *) old, cfd, dir)
+            != NGX_OK)
+        {
+            ngx_log_error(NGX_LOG_ALERT, order->log, ngx_errno,
+                          "autocert: \"%s\" is missing and its files in \"%s\" "
+                          "could not be put back; the next update tries again",
+                          dir, old);
+        }
+        return NGX_ERROR;
+    }
+
+    if (ngx_autocert_order_fsync_dirfd(order, cfd, cdir) == NGX_OK) {
+        if (ngx_autocert_rename_noreplace(cfd, (char *) old, cfd,
+                                          (char *) staging) == NGX_OK)
+        {
+            return NGX_OK;
+        }
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: rename(\"%s\" -> \"%s\") failed",
+                      old, staging);
+    }
+
+    ngx_memcpy(staging, old, ngx_strlen(old) + 1);
+    return NGX_OK;
+}
+
+
+/*
+ * Both the live <dir> and <old> (".~0~") exist: the new pair is live and the
+ * update stopped before it cleaned up. Remove <old>, but when it holds a file
+ * that live lacks (the other keytype was left out), keep that as "<seg>.~N~".
+ * NGX_ERROR: <old> could not be handled and nothing live is lost; logged.
+ */
+static ngx_int_t
+ngx_autocert_order_finish_old_at(ngx_autocert_order_t *order, int cfd,
+    const char *old, const char *dir, const char *cdir)
+{
+    int                  fd, lfd, i;
+    u_char               aside[NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp")];
+    ngx_uint_t           left_out;
+    const char          *name;
+    ngx_autocert_stat_t  st;
+    u_char               both[sizeof(ngx_autocert_store_files)
+                              / sizeof(ngx_autocert_store_files[0])];
+
+    /* The swap may not be on disk yet. Do not delete anything before it is. */
+    if (ngx_autocert_order_fsync_dirfd(order, cfd, cdir) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    left_out = 0;
+    ngx_memzero(both, sizeof(both));
+
+    lfd = -1;
+    fd = ngx_autocert_openat(cfd, old,
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) {
+        goto failed;
+    }
+    lfd = ngx_autocert_openat(cfd, dir,
+                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (lfd == -1) {
+        goto failed;
+    }
+
+    for (i = 0; (name = ngx_autocert_store_files[i]) != NULL; i++) {
+        if (ngx_autocert_fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == -1) {
+            if (ngx_errno != NGX_ENOENT) {
+                goto failed;
+            }
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            continue;
+        }
+
+        if (ngx_autocert_fstatat(lfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            both[i] = S_ISREG(st.st_mode) ? 1 : 0;
+        } else if (ngx_errno != NGX_ENOENT) {
+            goto failed;
+        }
+        if (!both[i]) {
+            left_out = 1;
+        }
+    }
+
+    (void) ngx_autocert_close(lfd);
+
+    if (!left_out) {
+        (void) ngx_autocert_close(fd);
+        ngx_autocert_order_rm_staging_at(order, cfd, old, dir);
+        return NGX_OK;
+    }
+
+    for (i = 0; ngx_autocert_store_files[i] != NULL; i++) {
+        if (both[i]) {
+            (void) ngx_autocert_unlinkat(fd, ngx_autocert_store_files[i], 0);
+        }
+    }
+    (void) ngx_autocert_unlinkat(fd, NGX_AUTOCERT_RUNTIME_MARKER, 0);
+    (void) ngx_autocert_close(fd);
+
+    (void) ngx_autocert_order_restore_unknown_at(order, cfd, old, dir);
+
+    if (ngx_autocert_order_rename_aside_at(cfd, old, aside) != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: \"%s\" holds files left out of \"%s\" and "
+                      "could not be renamed to \".~N~\"; certificate updates "
+                      "fail until old directories are cleaned up", old, dir);
+        return NGX_ERROR;
+    }
+
+    /* The next update reuses the ".~0~" name, and this dir holds the only copy
+     * of those files. */
+    if (ngx_autocert_order_fsync_dirfd(order, cfd, cdir) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                  "autocert: the files left out of \"%s\" are kept in \"%s\"",
+                  dir, aside);
+    return NGX_OK;
+
+failed:
+
+    ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                  "autocert: cannot compare \"%s\" with \"%s\"", old, dir);
+    if (lfd != -1) {
+        (void) ngx_autocert_close(lfd);
+    }
+    if (fd != -1) {
+        (void) ngx_autocert_close(fd);
+    }
+    return NGX_ERROR;
+}
+
+
+/*
+ * Repair an update that ngx_autocert_order_swap_by_rename() did not finish.
+ * The caller holds the store lock.
+ *
+ * NGX_OK: the old pair is live again. NGX_DECLINED: there was nothing to put
+ * back; leftovers of a finished swap are cleaned up. NGX_ERROR: logged, both
+ * dirs are kept and a store must not go on.
+ */
+static ngx_int_t
+ngx_autocert_order_recover_at(ngx_autocert_order_t *order, int cfd,
+    const u_char *staging, const char *dir, const char *cdir)
+{
+    u_char               old[NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp")];
+    ngx_autocert_stat_t  st;
+
+    ngx_autocert_order_old_name(old, staging);
+
+    if (ngx_autocert_fstatat(cfd, (char *) old, &st, AT_SYMLINK_NOFOLLOW)
+        == -1)
+    {
+        if (ngx_errno == NGX_ENOENT) {
+            return NGX_DECLINED;
+        }
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: lstat(\"%s\") failed", old);
+        return NGX_ERROR;
+    }
+
+    if (!S_ISDIR(st.st_mode)) {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: store path \"%s\" is not a directory", old);
+        return NGX_ERROR;
+    }
+
+    /* Replaces an empty dir at most; anything else in the way is an error. */
+    if (renameat(cfd, (char *) old, cfd, dir) == 0) {
+        ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                      "autocert: put \"%s\" back as \"%s\" after an "
+                      "interrupted update", old, dir);
+        /* Logs its own failure; the pair is live either way. */
+        (void) ngx_autocert_order_fsync_dirfd(order, cfd, cdir);
+        return NGX_OK;
+    }
+
+    if (ngx_errno != ENOTEMPTY && ngx_errno != NGX_EEXIST) {
+        ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
+                      "autocert: rename(\"%s\" -> \"%s\") failed", old, dir);
+        return NGX_ERROR;
+    }
+
+    return ngx_autocert_order_finish_old_at(order, cfd, (char *) old, dir, cdir)
+           == NGX_OK ? NGX_DECLINED : NGX_ERROR;
+}
+
+
+ngx_int_t
+ngx_autocert_order_recover(ngx_log_t *log, int cfd, ngx_str_t *domain)
+{
+    size_t                len;
+    u_char                dir[NGX_AUTOCERT_DOMAIN_SEG_MAX + 1];
+    u_char                staging[NGX_AUTOCERT_DOMAIN_SEG_MAX + sizeof(".tmp")];
+    ngx_autocert_order_t  order;
+
+    if (ngx_autocert_order_domain_safe(domain) != NGX_OK) {
+        return NGX_DECLINED;            /* the store never writes this name */
+    }
+
+    len = ngx_autocert_fs_segment(dir, sizeof(dir) - 1, domain);
+    if (len == 0
+        || ngx_autocert_fs_staging_segment(staging, sizeof(staging), domain)
+           == 0)
+    {
+        return NGX_DECLINED;
+    }
+    dir[len] = '\0';
+
+    /* The functions below read nothing else from the order. */
+    ngx_memzero(&order, sizeof(ngx_autocert_order_t));
+    order.log = log;
+    order.domain = *domain;
+
+    return ngx_autocert_order_recover_at(&order, cfd, staging, (char *) dir,
+                                         "store directory");
+}
+
+#else
 
 /*
  * Atomically swap the staging leaf with the live leaf via
@@ -6358,6 +8019,7 @@ ngx_autocert_order_swap_dirs_at(ngx_autocert_order_t *order, int cfd,
     return rc;
 #endif
 }
+#endif
 
 
 #if (NGX_WIN32)
@@ -6483,7 +8145,7 @@ ngx_autocert_order_publish_files_at(ngx_autocert_order_t *order, int cfd,
                 rc = NGX_ERROR;
                 break;
             }
-            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
                           "autocert: publish \"%s\" not a regular file; "
                           "skipping", name);
             continue;
@@ -6736,7 +8398,7 @@ ngx_autocert_order_finish(ngx_autocert_order_t *order, ngx_int_t rc)
         ngx_del_timer(&order->dns_delay_timer);
     }
 
-    if (order->dns_set && order->dns_hook_remove.len != 0) {
+    if (order->dns_set && order->dns_hook_remove.key.len != 0) {
         ngx_int_t  hook_rc;
 
         order->dns_hook_is_add = 0;
@@ -6933,9 +8595,8 @@ ngx_autocert_orphan_reap(ngx_autocert_waitpid_pt wp)
 }
 
 
-/* Timer state lives BELOW the table logic on purpose: everything above this
- * line is what ci/tests/unit/extract_orphan.sh slices, and that slice must
- * compile without a live nginx event loop. */
+/* ci/tests/unit/extract_orphan.sh slices from the table through the timer
+ * handler below, so this region must compile without the rest of the file. */
 static ngx_event_t  ngx_autocert_orphan_timer;
 
 static void ngx_autocert_orphan_timer_handler(ngx_event_t *ev);
@@ -6944,16 +8605,22 @@ static void ngx_autocert_orphan_timer_handler(ngx_event_t *ev);
 static void
 ngx_autocert_orphan_arm(void)
 {
+    /* The event core's debug log reads data as a connection to print its fd,
+     * so a timer without a connection needs a placeholder. */
+    static ngx_connection_t  dumb;
+
     if (ngx_autocert_orphan_timer.timer_set) {
         return;
     }
+
+    dumb.fd = (ngx_socket_t) -1;
 
     /* data/log are re-stamped on every arm: a reload replaces ngx_cycle, and
      * this timer must never point at a retired cycle's log. cancelable so a
      * pending reap never holds up shutdown — an unreaped pid at process exit
      * is reaped by init, which is acceptable; a dangling timer is not. */
     ngx_autocert_orphan_timer.handler = ngx_autocert_orphan_timer_handler;
-    ngx_autocert_orphan_timer.data = NULL;
+    ngx_autocert_orphan_timer.data = &dumb;
     ngx_autocert_orphan_timer.log = ngx_cycle->log;
     ngx_autocert_orphan_timer.cancelable = 1;
     ngx_add_timer(&ngx_autocert_orphan_timer, NGX_AUTOCERT_ORPHAN_TICK);

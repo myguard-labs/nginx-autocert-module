@@ -1,4 +1,4 @@
-# sync-sha: b7fccb5a6130270a00bc13714668377e6795d0e09a9f029319f17c35bd8bcdf2
+# sync-sha: a5dd855f05a53d51a86bff85d9b699073378b66fe4ee66d26e5178a3bcc729b2
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -104,8 +104,8 @@ jobs:
           # -x so shellcheck follows `# shellcheck source=` directives into
           # sourced libraries (ci/tests/unit/lib/slice.sh). Without it every
           # `source "$VAR"` is an SC1091, which is INFO -- and this invocation
-          # has no -S floor, so INFO is fatal here. ci/linter/lint-sh.sh already
-          # runs `shellcheck -S warning -x`; this keeps the two gates agreeing.
+          # has no -S floor, so INFO is fatal here. ci/linter/lint-sh.sh runs
+          # the same `shellcheck -x` with no -S floor; this keeps the two gates agreeing.
           shellcheck -x ci/tests/e2e/*.sh ci/fuzz/*.sh ci/tests/unit/*.sh \
             ci/tools/sync-stamp.sh
           # Each stamped .github/ file carries a `# sync-sha:` of its own
@@ -120,17 +120,6 @@ jobs:
           if LC_ALL=C grep -laP '\x00' src/*.c src/*.h; then
             echo "::error::NUL byte in tracked C source (listed above)"; exit 1
           fi
-          # intToPointerCast: `(void *) 1` in ngx_autocert_serve.c is a non-null
-          # sentinel for SSL_set_ex_data, which stores a void* and never
-          # dereferences it -- the value is only ever compared against NULL.
-          # The cast is idiomatic OpenSSL and portable in practice, so the
-          # portability warning is noise here. Suppressed rather than fixed
-          # because the alternative (a file-scope dummy object to take the
-          # address of) is more machinery than the warning is worth. The check
-          # arrived with a cppcheck upgrade on the self-hosted runners, not with
-          # a code change: cppcheck 2.17.1 does not report it, the runners'
-          # newer build does, and the line predates this workflow edit.
-          #
           # Tell cppcheck the OpenSSL version so it takes the satisfied branch
           # of the >= 3.0.0 floor guard instead of evaluating the intentional
           # `#error` with the macro undefined (cppcheck doesn't parse the system
@@ -142,7 +131,6 @@ jobs:
             --suppress=missingIncludeSystem \
             --suppress=normalCheckLevelMaxBranches \
             --suppress=unusedFunction \
-            --suppress=intToPointerCast \
             src/*.c
           git diff --check
 
@@ -481,7 +469,7 @@ jobs:
           BIN=objs/nginx
           test -x "$BIN"
           PREFIX=/tmp/guard; mkdir -p "$PREFIX/conf" "$PREFIX/logs"
-          for dir in autocert_test_challenge autocert_test_alpn; do
+          for dir in autocert_test_challenge autocert_test_alpn autocert_test_resolv_conf; do
             cat > "$PREFIX/conf/nginx.conf" <<EOF
           load_module $PWD/objs/ngx_http_autocert_module.so;
           events {}
@@ -496,6 +484,9 @@ jobs:
               exit 1
             fi
           done
+          # Deprecated and lab-only directives in the same prod build.
+          AC_PRODUCTION=1 SERVER_BIN="$PWD/$BIN" \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/config-rejects.sh"
           ccache -s || true
 
       - name: Slow-drip total-read budget (#37)
@@ -512,9 +503,10 @@ jobs:
             cd "$dir"
             # -DNGX_AUTOCERT_READ_TOTAL=2000 shrinks the 60s budget to 2s so the
             # slow-drip abort is observable in a few seconds, not a minute.
+            # REQUEST_TOTAL=4000 does the same for the whole-request limit.
             AUTOCERT_TEST=1 ./configure --with-compat --with-http_ssl_module \
               --with-cc="ccache cc" \
-              --with-cc-opt="-Wall -Wextra -Werror -DNGX_AUTOCERT_READ_TOTAL=2000" \
+              --with-cc-opt="-Wall -Wextra -Werror -DNGX_AUTOCERT_READ_TOTAL=2000 -DNGX_AUTOCERT_REQUEST_TOTAL=4000" \
               --add-dynamic-module="$GITHUB_WORKSPACE" > "/tmp/conf-${flavor}.log" 2>&1 \
               || { tail -40 "/tmp/conf-${flavor}.log"; exit 1; }
             make > "/tmp/make-${flavor}.log" 2>&1 || { tail -40 "/tmp/make-${flavor}.log"; exit 1; }
@@ -523,6 +515,8 @@ jobs:
             test -x "$BIN"
             SERVER_BIN="$PWD/$BIN" NGX_BUILD_DIR="$PWD" \
               bash "$GITHUB_WORKSPACE/ci/tests/e2e/slowloris-read.sh"
+            SERVER_BIN="$PWD/$BIN" NGX_BUILD_DIR="$PWD" \
+              python3 "$GITHUB_WORKSPACE/ci/tests/e2e/acme-request-limits.py"
             cd "$GITHUB_WORKSPACE"
             echo "✓ slowloris budget guard passed for ${flavor} ${version}"
           }
@@ -530,6 +524,75 @@ jobs:
             "$HOME/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz"
           run_slowloris angie "$ANGIE_VERSION" \
             "$HOME/.cache/src-tarballs/angie-${ANGIE_VERSION}.tar.gz"
+
+      # The shared build has no http_v3, so the QUIC cases get their own build.
+      - name: QUIC cases (http_v3 build)
+        env:
+          FORK_PR: ${{ github.event.pull_request.head.repo.fork }}
+          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
+        run: |
+          set -euo pipefail
+          rm -rf quic && mkdir quic
+          tar -xzf "$HOME/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz" \
+            -C quic --strip-components=1
+          cd quic
+          AUTOCERT_TEST=1 ./configure --with-compat --with-threads \
+            --with-http_ssl_module --with-http_v2_module --with-http_v3_module \
+            --with-cc="ccache cc" --with-cc-opt="-Wall -Wextra -Werror" \
+            --add-dynamic-module="$GITHUB_WORKSPACE" > configure.log 2>&1 \
+            || { tail -40 configure.log; exit 1; }
+          make -j"$(nproc)" > make.log 2>&1 || { tail -40 make.log; exit 1; }
+          BIN="$PWD/objs/nginx"
+          # zero-config binds 80 and 443; its skip must not pass unnoticed.
+          sudo env SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/zero-config.sh" 2>&1 | tee zero.log
+          if grep -q '^SKIP 443 quic' zero.log; then
+            echo "::error::zero-config.sh skipped the quic cases"; exit 1
+          fi
+          rc=0
+          SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/quic-seed.sh" || rc=$?
+          # A fork runs on a hosted image whose openssl may lack QUIC.
+          [ "$rc" -eq 0 ] || { [ "$rc" -eq 77 ] && [ "$FORK_PR" = true ]; }
+          # HTTP/3 authority parity, then its negative control.
+          SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" AC_TEST_PORT=18398 \
+            PREFIX=/tmp/ac-http01-authority-h3 \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/http01-authority.sh" 2>&1 \
+            | tee authority.log
+          SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" AC_TEST_PORT=18399 \
+            PREFIX=/tmp/ac-http01-authority-h3-control \
+            AC_AUTHORITY_AUTOCERT_ON=1 \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/http01-authority.sh" 2>&1 \
+            | tee authority-control.log
+          if grep -q -- '-- (f) SKIPPED' authority.log authority-control.log; then
+            [ "$FORK_PR" = true ] ||
+              { echo "::error::http01-authority.sh skipped the HTTP/3 case"; exit 1; }
+          fi
+
+      # Linux has renameat2(), so the store path used on FreeBSD needs its own
+      # build. Host ports below 5001 stay clear of a concurrent e2e job.
+      - name: Renewal without renameat2 (FreeBSD store path)
+        env:
+          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y python3-cryptography
+          rm -rf norenameat2 && mkdir norenameat2
+          tar -xzf "$HOME/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz" \
+            -C norenameat2 --strip-components=1
+          cd norenameat2
+          AUTOCERT_TEST=1 AUTOCERT_TEST_NO_RENAMEAT2=1 ./configure \
+            --with-compat --with-threads --with-http_ssl_module \
+            --with-cc="ccache cc" --with-cc-opt="-Wall -Wextra -Werror" \
+            --add-dynamic-module="$GITHUB_WORKSPACE" > configure.log 2>&1 \
+            || { tail -40 configure.log; exit 1; }
+          make -j"$(nproc)" > make.log 2>&1 || { tail -40 make.log; exit 1; }
+          sudo env SERVER_BIN="$PWD/objs/nginx" NGX_BUILD_DIR="$PWD" \
+            AC_E2E_NO_RENAMEAT2=1 PREFIX=/tmp/ac-renewal-norenameat2 \
+            AC_PORT_5001=4443 AC_PORT_5002=4002 AC_PORT_14000=4000 \
+            AC_PORT_15000=4001 AC_PORT_15353=4053 \
+            bash "$GITHUB_WORKSPACE/ci/tests/e2e/renewal.sh"
 
   unit-tests:
     name: Unit tests

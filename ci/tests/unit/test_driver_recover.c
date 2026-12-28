@@ -1,0 +1,624 @@
+/*
+ * Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * The driver without renameat2(), sliced from ngx_autocert_driver.c, on a real
+ * directory: the certificate check and the start-up seed put an interrupted
+ * store update back, and the legacy account key moves to its CA directory.
+ *
+ * A stopped process keeps what it wrote, so the crash cases do not prove that
+ * the data is flushed before the legacy name goes. The call order does that.
+ */
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_event.h>
+#include "ngx_http_autocert_conf.h"
+#include "ngx_autocert_shared.h"
+#include "ngx_autocert_account.h"
+#include "ngx_autocert_ident.h"
+#include "ngx_autocert_order.h"
+#include "ngx_autocert_pqdue.h"
+#include "ngx_autocert_requests.h"
+#include "ngx_http_autocert_crypto.h"
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+
+#define CRASHED  42
+
+volatile ngx_cycle_t *ngx_cycle;
+ngx_pid_t ngx_pid;
+
+static unsigned  checks, failures;
+static char      root[512], store[640];
+static int       sfd = -1;
+static ngx_log_t test_log;
+static ngx_cycle_t cycle;
+static unsigned  warns, notices;
+
+#define CHECK(cond, ...)                                                    \
+    do {                                                                    \
+        checks++;                                                           \
+        if (!(cond)) {                                                      \
+            printf("FAIL line %d: %s: ", __LINE__, #cond);                  \
+            printf(__VA_ARGS__);                                            \
+            printf("\n");                                                   \
+            failures++;                                                     \
+        }                                                                   \
+    } while (0)
+
+
+void
+ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
+#ifdef ngx_src_file
+    const char *filename,
+#endif
+    ngx_err_t err, const char *fmt, ...)
+{
+#ifdef ngx_src_file
+    (void) filename;
+#endif
+    (void) log; (void) err; (void) fmt;
+    warns += (level <= NGX_LOG_WARN);
+    notices += (level == NGX_LOG_NOTICE);
+}
+
+
+/* File operations of the account key move. */
+static unsigned  ops, crash_at, fail_flush, flushes;
+static int       link_errno, unlink_fails;
+static char      trace[64];
+
+static void
+did(char op)
+{
+    size_t  n = strlen(trace);
+
+    if (n + 1 < sizeof(trace)) {
+        trace[n] = op;
+        trace[n + 1] = '\0';
+    }
+    if (++ops == crash_at) {
+        _exit(CRASHED);
+    }
+}
+
+
+static int
+hook_linkat(int ofd, const char *from, int nfd, const char *to, int flags)
+{
+    int  rc, err;
+
+    if (link_errno) {
+        errno = link_errno;
+        return -1;
+    }
+    rc = ngx_autocert_linkat(ofd, from, nfd, to, flags);
+    err = errno;
+    if (rc == 0) {
+        did('L');
+    }
+    errno = err;
+    return rc;
+}
+
+
+static int
+hook_unlinkat(int dfd, const char *name, int flags)
+{
+    int  rc;
+
+    if (unlink_fails) {
+        errno = EIO;
+        return -1;
+    }
+    rc = ngx_autocert_unlinkat(dfd, name, flags);
+    if (rc == 0) {
+        did('U');
+    }
+    return rc;
+}
+
+
+static int
+hook_fsync_dir(int fd)
+{
+    if (++flushes == fail_flush) {
+        errno = EIO;
+        return -1;
+    }
+    if (fsync(fd) == -1) {
+        return -1;
+    }
+    did('D');
+    return 0;
+}
+
+
+/* The registry and the configured names, as the seed sees them. */
+static char       restored[128];
+static ngx_uint_t restored_state;
+
+static ngx_uint_t
+ngx_autocert_name_is_config(ngx_str_t *host, ngx_str_t **covering)
+{
+    (void) host; (void) covering;
+    return 0;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_ensure(ngx_shm_zone_t *zone, ngx_str_t *host)
+{
+    (void) zone; (void) host;
+    return NGX_AUTOCERT_REQ_REQUESTED;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_set_state(ngx_shm_zone_t *zone, ngx_str_t *host,
+    ngx_uint_t state, time_t next_eligible)
+{
+    (void) zone; (void) next_eligible;
+    snprintf(restored, sizeof(restored), "%.*s", (int) host->len, host->data);
+    restored_state = state;
+    return NGX_OK;
+}
+
+
+static unsigned  recoveries;
+
+static ngx_int_t
+count_recover(ngx_log_t *log, int cfd, ngx_str_t *name)
+{
+    recoveries++;
+    return ngx_autocert_order_recover(log, cfd, name);
+}
+
+
+static time_t      ngx_autocert_sched_window;
+static ngx_uint_t  ngx_autocert_seed_key_type = NGX_HTTP_AUTOCERT_KEY_P256;
+
+#define ngx_autocert_order_recover  count_recover
+#define ngx_autocert_linkat         hook_linkat
+#define ngx_autocert_unlinkat       hook_unlinkat
+#undef ngx_autocert_fsync_dir
+#define ngx_autocert_fsync_dir      hook_fsync_dir
+#include "driver_recover.inc"
+
+
+static void
+put(const char *name, const void *data, size_t len, mode_t mode)
+{
+    int  fd = openat(sfd, name, O_CREAT | O_WRONLY | O_TRUNC, mode);
+
+    if (fd < 0 || write(fd, data, len) != (ssize_t) len
+        || fchmod(fd, mode) != 0)
+    {
+        perror(name);
+        exit(2);
+    }
+    close(fd);
+}
+
+
+static int
+exists(const char *name)
+{
+    struct stat  st;
+
+    return fstatat(sfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+
+static const char *
+content(const char *name)
+{
+    static char  buf[64];
+    int          fd = openat(sfd, name, O_RDONLY);
+    ssize_t      n;
+
+    if (fd < 0) {
+        return "-";
+    }
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    buf[n < 0 ? 0 : n] = '\0';
+    return buf;
+}
+
+
+static void
+must_mkdir(const char *name)
+{
+    if (mkdirat(sfd, name, 0700) != 0 && errno != EEXIST) {
+        perror(name);
+        exit(2);
+    }
+}
+
+
+static void
+fresh(void)
+{
+    static unsigned  n;
+
+    if (sfd != -1) {
+        close(sfd);
+    }
+    snprintf(store, sizeof(store), "%s/s%u", root, ++n);
+    if (mkdir(store, 0700) != 0
+        || (sfd = open(store, O_RDONLY | O_DIRECTORY)) == -1)
+    {
+        perror(store);
+        exit(2);
+    }
+    ops = crash_at = fail_flush = flushes = 0;
+    link_errno = unlink_fails = 0;
+    warns = notices = recoveries = 0;
+    memset(trace, 0, sizeof(trace));
+}
+
+
+/* An EC pair for `name`, valid from yesterday for 90 days, in `dir`. */
+static void
+put_pair(const char *dir, const char *name)
+{
+    EVP_PKEY        *key = EVP_EC_gen("P-256");
+    X509            *x = X509_new();
+    X509_EXTENSION  *ext;
+    BIO             *bio;
+    char             san[160], path[256];
+    char            *data;
+    long             len;
+
+    snprintf(san, sizeof(san), "DNS:%s", name);
+    ext = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name, san);
+    if (key == NULL || x == NULL || ext == NULL
+        || !X509_set_version(x, 2)
+        || !ASN1_INTEGER_set(X509_get_serialNumber(x), 1)
+        || !X509_gmtime_adj(X509_getm_notBefore(x), -86400)
+        || !X509_gmtime_adj(X509_getm_notAfter(x), 90 * 86400L)
+        || !X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN",
+               MBSTRING_ASC, (const unsigned char *) "t", -1, -1, 0)
+        || !X509_set_issuer_name(x, X509_get_subject_name(x))
+        || !X509_set_pubkey(x, key) || !X509_add_ext(x, ext, -1)
+        || !X509_sign(x, key, EVP_sha256()))
+    {
+        fprintf(stderr, "cannot make a certificate\n");
+        exit(2);
+    }
+
+    must_mkdir(dir);
+
+    bio = BIO_new(BIO_s_mem());
+    PEM_write_bio_PrivateKey(bio, key, NULL, NULL, 0, NULL, NULL);
+    len = BIO_get_mem_data(bio, &data);
+    snprintf(path, sizeof(path), "%s/privkey.pem", dir);
+    put(path, data, len, 0600);
+    BIO_free(bio);
+
+    bio = BIO_new(BIO_s_mem());
+    PEM_write_bio_X509(bio, x);
+    len = BIO_get_mem_data(bio, &data);
+    snprintf(path, sizeof(path), "%s/fullchain.pem", dir);
+    put(path, data, len, 0644);
+    BIO_free(bio);
+
+    X509_EXTENSION_free(ext);
+    X509_free(x);
+    EVP_PKEY_free(key);
+}
+
+
+static ngx_autocert_conf_t  acf;
+
+static void
+use_store(ngx_uint_t layout)
+{
+    ngx_memzero(&acf, sizeof(acf));
+    acf.path.data = (u_char *) store;
+    acf.path.len = strlen(store);
+    acf.store = layout;
+    acf.renew_before = 30 * 86400;
+}
+
+
+static int          due;
+static ngx_int_t    read_result;
+static time_t       next_at;
+static ngx_uint_t   available;
+
+static void
+check_name(const char *host, ngx_uint_t key_type)
+{
+    ngx_str_t  name;
+
+    name.data = (u_char *) host;
+    name.len = strlen(host);
+    next_at = 0;
+    recoveries = 0;
+    due = ngx_autocert_name_check(&cycle, &acf, &name, key_type, &available,
+                                  NULL, NULL, &read_result, &next_at);
+}
+
+
+static void
+test_name_check(void)
+{
+    static const ngx_uint_t  layouts[] = {
+        NGX_HTTP_AUTOCERT_STORE_SECURE, NGX_HTTP_AUTOCERT_STORE_CERTBOT
+    };
+    ngx_uint_t  i, certbot;
+    char        live[64], old[80];
+    time_t      before;
+
+    for (i = 0; i < 2; i++) {
+        certbot = layouts[i] == NGX_HTTP_AUTOCERT_STORE_CERTBOT;
+        snprintf(live, sizeof(live), "%sa.example", certbot ? "live/" : "");
+        snprintf(old, sizeof(old), "%s.~0~", live);
+
+        fresh();
+        use_store(layouts[i]);
+        check_name("a.example", NGX_HTTP_AUTOCERT_KEY_P256);
+        CHECK(due == 1 && read_result == NGX_DECLINED,
+              "layout %d, no container: due=%d rc=%d", (int) certbot, due,
+              (int) read_result);
+
+        if (certbot) {
+            must_mkdir("live");
+        }
+        check_name("a.example", NGX_HTTP_AUTOCERT_KEY_P256);
+        CHECK(due == 1 && read_result == NGX_DECLINED && recoveries == 1,
+              "layout %d, nothing stored: due=%d rc=%d", (int) certbot, due,
+              (int) read_result);
+
+        put_pair(old, "a.example");
+        check_name("a.example", NGX_HTTP_AUTOCERT_KEY_P256);
+        CHECK(due == 0 && read_result == NGX_OK && available == 1,
+              "layout %d, old pair: due=%d rc=%d", (int) certbot, due,
+              (int) read_result);
+        CHECK(exists(live) && !exists(old) && recoveries == 1,
+              "layout %d: old pair not put back", (int) certbot);
+
+        /* The other type is missing after the recovery: due, one attempt. */
+        if (renameat(sfd, live, sfd, old) != 0) {
+            perror("renameat");
+            exit(2);
+        }
+        check_name("a.example", NGX_HTTP_AUTOCERT_KEY_RSA2048);
+        CHECK(due == 1 && read_result == NGX_DECLINED && recoveries == 1,
+              "layout %d, RSA missing: due=%d rc=%d recoveries=%u",
+              (int) certbot, due, (int) read_result, recoveries);
+        CHECK(exists(live) && !exists(old), "layout %d: RSA check",
+              (int) certbot);
+
+        fresh();
+        use_store(layouts[i]);
+        if (certbot) {
+            must_mkdir("live");
+        }
+        put(old, "x", 1, 0600);
+        before = ngx_time();
+        check_name("a.example", NGX_HTTP_AUTOCERT_KEY_P256);
+        CHECK(due == 0 && read_result == NGX_ERROR && next_at >= before + 60,
+              "layout %d, file as old name: due=%d rc=%d next=%ld",
+              (int) certbot, due, (int) read_result, (long) next_at);
+    }
+}
+
+
+static void
+test_seed(void)
+{
+    ngx_autocert_seed_ctx_t  ctx;
+    ngx_autocert_dir_t      *dh;
+    ngx_int_t                rc;
+    u_char                   buf[NGX_AUTOCERT_REQUEST_NAME_MAX];
+    int                      cfd;
+
+    fresh();
+    use_store(NGX_HTTP_AUTOCERT_STORE_SECURE);
+    put_pair("h.example.~0~", "h.example");
+    put("h.example.~0~/" NGX_AUTOCERT_RUNTIME_MARKER, "h.example", 9, 0600);
+    ctx.cycle = &cycle;
+    ctx.acf = &acf;
+    restored[0] = '\0';
+    restored_state = 0;
+
+    cfd = ngx_autocert_open_dir_path(store, 0, 0);
+    dh = cfd == -1 ? NULL : ngx_autocert_fdopendir(cfd);
+    if (dh == NULL) {
+        perror("fdopendir");
+        exit(2);
+    }
+    do {
+        rc = ngx_autocert_seed_walk_chunk(dh, cfd, NGX_AUTOCERT_SEED_CHUNK,
+                 buf, ngx_autocert_seed_restore_entry, &ctx);
+    } while (rc == NGX_AGAIN);
+    (void) ngx_autocert_closedir(dh);
+
+    CHECK(rc == NGX_DONE, "walk rc=%d", (int) rc);
+    CHECK(strcmp(restored, "h.example") == 0
+          && restored_state == NGX_AUTOCERT_REQ_ISSUED,
+          "restored \"%s\" state %d", restored, (int) restored_state);
+    CHECK(exists("h.example") && !exists("h.example.~0~"), "not put back");
+}
+
+
+#define FLAT  "account.key"
+#define MOVED "accounts/ca1/account.key"
+
+static void
+start(ngx_uint_t migrate)
+{
+    static ngx_autocert_ca_entry_t  ca;
+    static u_char                   key_path[NGX_MAX_PATH];
+    ngx_pool_t                     *pool;
+    u_char                         *got;
+
+    use_store(NGX_HTTP_AUTOCERT_STORE_SECURE);
+    ngx_memzero(&ca, sizeof(ca));
+    memcpy(ca.account_dir, "ca1", sizeof("ca1"));
+    snprintf((char *) key_path, sizeof(key_path), "%s/" MOVED, store);
+    ca.account_key_path.data = key_path;
+    ca.account_key_path.len = strlen((char *) key_path);
+
+    pool = ngx_create_pool(4096, &test_log);
+    if (pool == NULL) {
+        exit(2);
+    }
+    got = ngx_autocert_prepare_account_key(&cycle, &acf, &ca, migrate, pool);
+    CHECK(got == key_path, "no key path");
+    ngx_destroy_pool(pool);
+}
+
+
+static void
+again(void)
+{
+    ops = crash_at = fail_flush = flushes = 0;
+    link_errno = unlink_fails = 0;
+    warns = notices = 0;
+    memset(trace, 0, sizeof(trace));
+    start(1);
+}
+
+
+static int
+moved(void)
+{
+    return !exists(FLAT) && strcmp(content(MOVED), "KEY") == 0;
+}
+
+
+static int
+both(void)
+{
+    return exists(FLAT) && strcmp(content(MOVED), "KEY") == 0;
+}
+
+
+static void
+with_flat_key(void)
+{
+    fresh();
+    put(FLAT, "KEY", 3, 0600);
+}
+
+
+static void
+test_account_key_move(void)
+{
+    unsigned  k;
+    int       status;
+    pid_t     pid;
+
+    with_flat_key();
+    start(1);
+    CHECK(moved() && strcmp(trace, "LDDDUD") == 0, "trace %s", trace);
+    CHECK(warns == 0 && notices == 1, "warns %u notices %u", warns, notices);
+    again();
+    CHECK(moved() && warns == 0 && notices == 0 && strcmp(trace, "") == 0,
+          "second start: trace %s", trace);
+
+    for (k = 1; k <= 6; k++) {
+        with_flat_key();
+        fflush(stdout);
+        pid = fork();
+        if (pid == 0) {
+            crash_at = k;
+            start(1);
+            _exit(0);
+        }
+        if (pid == -1 || waitpid(pid, &status, 0) != pid) {
+            perror("fork");
+            exit(2);
+        }
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == CRASHED,
+              "no crash at %u", k);
+        CHECK(strcmp(content(MOVED), "KEY") == 0, "crash %u: no per-CA key", k);
+        again();
+        CHECK(moved() && warns == 0, "crash %u: warns %u", k, warns);
+    }
+
+    for (k = 1; k <= 3; k++) {
+        with_flat_key();
+        fail_flush = k;
+        start(1);
+        CHECK(both() && warns == 1, "flush %u fails: warns %u", k, warns);
+        again();
+        CHECK(moved() && warns == 0, "after flush %u: warns %u", k, warns);
+    }
+
+    /* The flush after the unlink only repeats work if it is lost. */
+    with_flat_key();
+    fail_flush = 4;
+    start(1);
+    CHECK(moved() && warns == 0 && notices == 1, "last flush: warns %u", warns);
+
+    with_flat_key();
+    unlink_fails = 1;
+    start(1);
+    CHECK(both() && warns == 1, "unlink fails: warns %u", warns);
+    again();
+    CHECK(moved() && warns == 0, "after unlink failure");
+
+    with_flat_key();
+    must_mkdir("accounts");
+    must_mkdir("accounts/ca1");
+    put(MOVED, "OTHER", 5, 0600);
+    start(1);
+    CHECK(exists(FLAT) && strcmp(content(MOVED), "OTHER") == 0 && warns == 0
+          && notices == 0, "other key: warns %u", warns);
+
+    with_flat_key();
+    link_errno = EPERM;
+    start(1);
+    CHECK(exists(FLAT) && !exists(MOVED) && warns == 1, "linkat refused: %u",
+          warns);
+
+    with_flat_key();
+    must_mkdir("accounts");
+    must_mkdir("accounts/ca1");
+    put("accounts/ca1/" NGX_AUTOCERT_ACCOUNT_KEY_NEXT, "N", 1, 0600);
+    start(1);
+    CHECK(exists(FLAT) && !exists(MOVED) && strcmp(trace, "") == 0,
+          "pending key: trace %s", trace);
+
+    with_flat_key();
+    start(0);
+    CHECK(exists(FLAT) && !exists(MOVED) && strcmp(trace, "") == 0,
+          "not the primary CA: trace %s", trace);
+
+    fresh();
+    start(1);
+    CHECK(!exists(FLAT) && !exists(MOVED) && warns == 0, "no flat key");
+}
+
+
+int
+main(int argc, char **argv)
+{
+    if (argc != 2) {
+        return 2;
+    }
+    snprintf(root, sizeof(root), "%s", argv[1]);
+    test_log.log_level = NGX_LOG_DEBUG - 1;
+    cycle.log = &test_log;
+    ngx_cycle = &cycle;
+    ngx_pagesize = 4096;
+    ngx_cacheline_size = 64;
+    ngx_time_init();
+
+    test_name_check();
+    test_seed();
+    test_account_key_move();
+
+    close(sfd);
+    printf("driver recover: %u checks, %u failed\n", checks, failures);
+    return failures != 0;
+}

@@ -95,6 +95,16 @@ ngx_autocert_json_value_t *ngx_autocert_json_parse(ngx_pool_t *pool,
 
 
 /*
+ * The same parse for a caller that must tell a malformed document from a
+ * failed allocation. NGX_OK sets *root. NGX_DECLINED means the input is not one
+ * valid JSON value or is nested too deep. NGX_ERROR means memory ran out, which
+ * says nothing about the input. *root is NULL unless NGX_OK.
+ */
+ngx_int_t ngx_autocert_json_parse_status(ngx_pool_t *pool, u_char *data,
+    size_t len, ngx_autocert_json_value_t **root);
+
+
+/*
  * Look up a member by key in an OBJECT value. Returns the value, or NULL if v
  * is not an object or the key is absent. Key match is exact (case-sensitive),
  * as ACME member names are. On a duplicate key the FIRST occurrence (source

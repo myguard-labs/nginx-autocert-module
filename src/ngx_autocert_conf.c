@@ -1,15 +1,13 @@
 /*
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
- * ngx_autocert_conf — accessor that lets the CORE helper module read the HTTP
- * autocert module's main configuration. Compiled INTO the CORE process module
- * (not the HTTP module), because the two ship as separate dlopen()ed .so files
- * with no cross-module symbol resolution (see ngx_http_autocert_conf.h).
+ * ngx_autocert_conf — accessor that lets the ACME driver read the HTTP autocert
+ * module's main configuration. The driver is built into the same HTTP module
+ * .so, so the accessor locates that module by NAME in cycle->modules[] to get
+ * its ctx_index (see ngx_http_autocert_conf.h).
  *
- * It cannot reference ngx_http_autocert_module directly (that symbol lives in
- * the other .so), so it locates the HTTP module by NAME in cycle->modules[] to
- * get its ctx_index. ngx_http_module is a builtin exported by the server
- * binary, so it resolves fine from either .so.
+ * ngx_http_module is a builtin exported by the server binary, so it resolves
+ * from the module's .so.
  */
 
 #include <ngx_config.h>
@@ -100,10 +98,12 @@ ngx_autocert_get_conf(ngx_cycle_t *cycle, ngx_autocert_conf_t *out)
     out->dns_hook_timeout = amcf->dns_hook_timeout;
     out->key_type = amcf->key_type;
     out->cert_key_types = amcf->key_types;
+    out->key_type_default = amcf->key_type_default;
     out->store = amcf->store;
     out->path = amcf->path;
     out->renew_before = amcf->renew_before;
     out->challenge = amcf->challenge;
+    out->http01_fallback = amcf->http01_fallback;
     out->profile = amcf->profile;
     out->challenge_zone = amcf->challenge_zone;
     out->names = amcf->names;

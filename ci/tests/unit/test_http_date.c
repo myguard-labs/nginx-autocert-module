@@ -7,8 +7,10 @@
  * date and time fields but ignores the zone and any text after the seconds,
  * so "Sun, 06 Nov 1994 08:49:37 XYZ" parsed like the GMT form. The check
  * accepts exactly the three RFC 9110 5.6.7 forms before the parser runs.
+ * ngx_autocert_order_retry_delay() turns a whole value, seconds or date, into
+ * the delay that orders and account bootstraps wait.
  *
- * The functions are static, so ci/tests/unit/extract_http_date.sh slices
+ * ngx_autocert_order.c needs the whole module, so ci/tests/unit/extract_http_date.sh slices
  * them from the shipped source. Exit 0 = all pass.
  */
 
@@ -17,7 +19,32 @@
 
 #include <stdio.h>
 
+/* ngx_string.o refers to these; nothing called here uses them. */
+volatile ngx_cycle_t  *ngx_cycle;
+
+void *
+ngx_alloc(size_t size, ngx_log_t *log)
+{
+    (void) size;
+    (void) log;
+    return NULL;
+}
+
+void *
+ngx_pnalloc(ngx_pool_t *pool, size_t size)
+{
+    (void) pool;
+    (void) size;
+    return NULL;
+}
+
+ngx_int_t  ngx_autocert_order_retry_delay(ngx_str_t *value, time_t now);
+
 #include "generated_http_date.inc"
+
+
+#define NOW  784111777  /* Sun, 06 Nov 1994 08:49:37 GMT */
+#define DAY  86400
 
 
 static int  failures;
@@ -38,6 +65,27 @@ check(const char *value, ngx_uint_t want)
     }
 
     fprintf(stderr, "ok:   %s \"%s\"\n", want ? "accept" : "reject", value);
+}
+
+
+static void
+delay(const char *value, ngx_int_t want)
+{
+    ngx_int_t  got;
+    ngx_str_t  v;
+
+    v.data = (u_char *) value;
+    v.len = strlen(value);
+
+    got = ngx_autocert_order_retry_delay(&v, NOW);
+    if (got != want) {
+        fprintf(stderr, "FAIL: delay \"%s\" is %ld, want %ld\n", value,
+                (long) got, (long) want);
+        failures++;
+        return;
+    }
+
+    fprintf(stderr, "ok:   delay \"%s\" is %ld\n", value, (long) got);
 }
 
 
@@ -91,6 +139,41 @@ main(void)
     check("Sun,", 0);
     check("120", 0);
     check("soon", 0);
+
+    /* delta-seconds, at most a day; too large to parse is that maximum */
+    delay("0", 0);
+    delay("120", 120);
+    delay("0000000000000000000000000120", 120);
+    delay("86400", DAY);
+    delay("86401", DAY);
+    delay("9223372036854775807", DAY);
+    delay("9223372036854775808", DAY);
+    delay("99999999999999999999999", DAY);
+    delay("-5", NGX_ERROR);
+    delay("+5", NGX_ERROR);
+    delay("5x", NGX_ERROR);
+    delay("5.5", NGX_ERROR);
+    delay(" 5", NGX_ERROR);
+    delay("", NGX_ERROR);
+
+    /* a future date in each form, at most a day ahead */
+    delay("Sun, 06 Nov 1994 08:50:37 GMT", 60);
+    delay("Sunday, 06-Nov-94 08:50:37 GMT", 60);
+    delay("Sun Nov  6 08:50:37 1994", 60);
+    delay("Mon, 07 Nov 1994 08:49:37 GMT", DAY);
+    delay("Mon, 07 Nov 1994 08:49:38 GMT", DAY);
+    delay("Wed, 01 Dec 2027 00:00:00 GMT", DAY);
+
+    /* now or past, malformed, and a day that does not exist */
+    delay("Sun, 06 Nov 1994 08:49:37 GMT", NGX_ERROR);
+    delay("Sun, 06 Nov 1994 08:49:36 GMT", NGX_ERROR);
+    delay("Sun, 06 Nxv 1994 08:50:37 GMT", NGX_ERROR);
+    delay("Sun, 06 Nov 1994 08:50:37 PST", NGX_ERROR);
+    delay("Wed, 31 Nov 1994 08:50:37 GMT", NGX_ERROR);
+
+    /* A weekday that does not fit the date is not checked, here or for
+     * alternates: the date itself is unambiguous. */
+    delay("Tue, 06 Nov 1994 08:50:37 GMT", 60);
 
     return failures != 0;
 }

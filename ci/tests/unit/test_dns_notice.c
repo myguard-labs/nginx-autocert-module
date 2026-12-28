@@ -3,7 +3,8 @@
 #include <ngx_core.h>
 
 typedef struct {
-    ngx_str_t    domain, keyauth, dns_txt_value, dns_hook_add;
+    ngx_str_t    domain, keyauth, dns_txt_value;
+    ngx_keyval_t dns_hook_add;
     ngx_pool_t  *pool;
     ngx_log_t   *log;
     time_t       dns_hook_timeout;
@@ -11,9 +12,11 @@ typedef struct {
 } ngx_autocert_order_t;
 
 #define TEST_TXT "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+#define DASH_TXT "-bcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
 
 static u_char      notice[512], error[512], allocations[3][512];
 static const char *hook_owner;
+static char        hook_argv[512];     /* every argument, "|" after each */
 static int         failures, computes, spawns, delays, allocated, fail_alloc;
 static int         compute_fail;
 
@@ -86,13 +89,18 @@ static ngx_int_t
 ngx_autocert_dns_hook_spawn(ngx_autocert_order_t *order, ngx_str_t *hook,
     char **argv, ngx_msec_t timeout_ms)
 {
+    size_t  len;
+    int     n;
+
     (void) order;
     (void) hook;
     (void) timeout_ms;
     spawns++;
-    CHECK(strcmp(argv[0], "synthetic-hook") == 0);
-    CHECK(strcmp(argv[2], TEST_TXT) == 0);
-    CHECK(argv[3] == NULL);
+    for (len = 0, n = 0; argv[n] != NULL; n++) {
+        len += (size_t) snprintf(hook_argv + len, sizeof(hook_argv) - len,
+                                 "%s|", argv[n]);
+        CHECK(len < sizeof(hook_argv));
+    }
     hook_owner = argv[1];
     return NGX_OK;
 }
@@ -115,7 +123,7 @@ test_order(ngx_str_t domain)
     ngx_autocert_order_t  order = {0};
 
     order.domain = domain;
-    ngx_str_set(&order.dns_hook_add, "synthetic-hook");
+    ngx_str_set(&order.dns_hook_add.key, "synthetic-hook");
     notice[0] = error[0] = '\0';
     hook_owner = "";
     computes = spawns = delays = allocated = fail_alloc = compute_fail = 0;
@@ -131,9 +139,31 @@ check_publish(ngx_str_t domain, const char *expected_notice)
     printf("%s\nadd-hook owner: %s\n", (char *) notice, hook_owner);
     CHECK(strcmp((char *) notice, expected_notice) == 0);
     CHECK(strcmp(hook_owner, "_acme-challenge.example.com") == 0);
+    CHECK(strcmp(hook_argv, "synthetic-hook|_acme-challenge.example.com|"
+                 TEST_TXT "|") == 0);
     CHECK(computes == 1 && spawns == 1 && delays == 1 && error[0] == '\0');
     CHECK(order.dns_set && order.dns_hook_is_add);
     CHECK(order.domain.data == domain.data && order.domain.len == domain.len);
+}
+
+/* A TXT value may start with "-": the default arguments never change, and
+ * end_of_options puts "--" in front of the name. */
+static void
+check_hook_args(ngx_uint_t is_add, ngx_uint_t end_of_options,
+    const char *expected)
+{
+    ngx_str_t             domain = ngx_string("*.example.com");
+    ngx_autocert_order_t  order = test_order(domain);
+
+    ngx_str_set(&order.dns_txt_value, DASH_TXT);
+    if (end_of_options) {
+        ngx_str_set(&order.dns_hook_add.value, "end_of_options");
+    }
+    hook_argv[0] = '\0';
+    CHECK(ngx_autocert_order_dns_hook(&order, &order.dns_hook_add, is_add)
+          == NGX_OK);
+    CHECK(spawns == 1 && error[0] == '\0');
+    CHECK(strcmp(hook_argv, expected) == 0);
 }
 
 int
@@ -151,6 +181,13 @@ main(void)
     check_publish(plain,
         "autocert: dns-01 challenge for \"example.com\": publish TXT "
         "_acme-challenge.example.com = \"" TEST_TXT "\"");
+
+    for (n = 0; n <= 1; n++) {  /* remove, then add */
+        check_hook_args(n, 0,
+            "synthetic-hook|_acme-challenge.example.com|" DASH_TXT "|");
+        check_hook_args(n, 1,
+            "synthetic-hook|--|_acme-challenge.example.com|" DASH_TXT "|");
+    }
 
     order = test_order(wildcard);
     compute_fail = 1;
@@ -175,6 +212,6 @@ main(void)
         fprintf(stderr, "%d DNS notice check(s) failed\n", failures);
         return 1;
     }
-    puts("DNS notice, TXT error, empty base and allocation checks passed");
+    puts("DNS notice, hook arguments, TXT error, empty base and allocation checks passed");
     return 0;
 }

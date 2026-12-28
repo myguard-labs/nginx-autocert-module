@@ -4,7 +4,7 @@
 # first-vhost email").
 #
 # Two vhosts, each pinned (SRV-scope `autocert_ca`) to a DIFFERENT CA directory,
-# each with its OWN `autocert on <email>`. The fix binds the account contact
+# each with its OWN `autocert_contact`. The fix binds the account contact
 # per-CA group, so each CA's newAccount must carry ITS vhost's mailto — not the
 # first-vhost email shared across both CAs.
 #
@@ -23,6 +23,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 # shellcheck source=ci/tests/e2e/image-pins.sh
 . "$(dirname "${BASH_SOURCE[0]}")/image-pins.sh"
 
@@ -33,6 +36,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-multica-contact}"
+ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT_A="${CA_PORT_A:-${AC_PORT_14041:-14041}}"
 CA_PORT_B="${CA_PORT_B:-${AC_PORT_14042:-14042}}"
@@ -51,7 +55,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$PREFIX"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
@@ -69,7 +73,7 @@ for n in "$NAME_A" "$NAME_B"; do
 done
 
 docker network ls >/dev/null
-docker run -d --name "$DNS_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$DNS_NAME" \
     -p "${DNS_PORT}":53/udp -p "${DNS_PORT}":53/tcp \
     "$CHALLTESTSRV_IMAGE" \
     -dnsserver :53 -management :8055 \

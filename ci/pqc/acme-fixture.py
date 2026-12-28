@@ -104,9 +104,19 @@ class Authority:
         csr_file.write_bytes(csr)
         # Retain the CLI fixture preflight, but accept the DER used by ACME.
         encoding = "PEM" if csr.startswith(b"-----BEGIN ") else "DER"
-        description = openssl(
-            "req", "-inform", encoding, "-in", csr_file, "-noout", "-text", "-verify"
-        )
+        try:
+            description = openssl(
+                "req",
+                "-inform",
+                encoding,
+                "-in",
+                csr_file,
+                "-noout",
+                "-text",
+                "-verify",
+            )
+        except subprocess.CalledProcessError as error:
+            raise ValueError("CSR cannot be parsed or verified") from error
         if not (
             has_algorithm(description, b"Public Key Algorithm")
             and has_algorithm(description, b"Signature Algorithm")
@@ -231,7 +241,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_reply(404, {"error": "not found"})
         except subprocess.TimeoutExpired:
             self.json_reply(500, {"error": "OpenSSL timed out"})
-        except (ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+        except subprocess.CalledProcessError:
+            self.json_reply(500, {"error": "OpenSSL failed"})
+        except (ValueError, KeyError, TypeError):
             self.json_reply(400, {"error": "malformed request"})
 
 

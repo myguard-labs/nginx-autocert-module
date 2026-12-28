@@ -1,4 +1,4 @@
-# sync-sha: f89d7d504900dc1f96984dfb3948d204dbaaa9a639c417fb414ee5f89adcd414
+# sync-sha: f5963d4ac387b1032eca0ef3101b4f5f69e6a5f5fbafad37965946d8219b059e
 name: Fuzzing
 
 # Fast fuzz regression — 30s/target on the JSON + HTTP + base64url ACME parsers
@@ -39,6 +39,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Check the corpus gitignore policy
+        run: bash ci/tests/unit/test_corpus_policies.sh
 
       - name: Install clang + libFuzzer
         run: |

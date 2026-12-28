@@ -98,6 +98,12 @@ typedef enum {
     NGX_HTTP_AUTOCERT_KEY_RSA4096
 } ngx_http_autocert_key_type_e;
 
+/* The one list of the RSA key types; every other type is EC. */
+#define ngx_http_autocert_keytype_is_rsa(kt)                                  \
+    ((kt) == NGX_HTTP_AUTOCERT_KEY_RSA2048                                     \
+     || (kt) == NGX_HTTP_AUTOCERT_KEY_RSA3072                                  \
+     || (kt) == NGX_HTTP_AUTOCERT_KEY_RSA4096)
+
 typedef enum {
     NGX_HTTP_AUTOCERT_STORE_SECURE = 0,
     NGX_HTTP_AUTOCERT_STORE_CERTBOT
@@ -113,7 +119,8 @@ typedef enum {
 typedef enum {
     NGX_AUTOCERT_PQC_AUTO = 1,
     NGX_AUTOCERT_PQC_OFF = 2,
-    NGX_AUTOCERT_PQC_REQUIRE = 4
+    NGX_AUTOCERT_PQC_REQUIRE = 4,
+    NGX_AUTOCERT_PQC_HYBRID = 8   /* counts as AUTO in a CA group */
 } ngx_autocert_pqc_mode_e;
 
 /* Config-time disposition, not a measured handshake or issuance result. */
@@ -133,22 +140,19 @@ typedef enum {
     NGX_AUTOCERT_PQC_REQUIRE_GROUPS
 } ngx_autocert_pqc_status_e;
 
-/* autocert_staging presets. "on" is an alias for LETSENCRYPT. */
-#define NGX_AUTOCERT_STAGING_OFF          0
-#define NGX_AUTOCERT_STAGING_LETSENCRYPT  1
-#define NGX_AUTOCERT_STAGING_MAGNOLIA     2
+/* ca_conf.staging of a CA selected by the name "magnolia", else 0. */
+#define NGX_AUTOCERT_STAGING_MAGNOLIA     1
 
 /*
  * multi-CA M1 (#15 residual): the CA-identifying knobs grouped into one struct
- * so they live per-server (autocert_ca / _staging / _ca_certificate / _eab_kid
- * / _eab_hmac_key). M4 gives srv_conf its own ca_conf and merges global→server;
+ * so they live per-server (autocert_ca / _ca_certificate / _eab_kid /
+ * _eab_hmac_key). M4 gives srv_conf its own ca_conf and merges global→server;
  * M2 groups names by effective CA into main_conf.ca_list; M5's driver iterates
  * ca_list and drives one ACME engine per CA from each entry's ca_conf.
  */
 typedef struct {
     ngx_str_t    ca;                /* ACME directory URL */
-    ngx_uint_t   staging;           /* autocert_staging preset, see
-                                     * NGX_AUTOCERT_STAGING_* */
+    ngx_uint_t   staging;           /* 0 or NGX_AUTOCERT_STAGING_MAGNOLIA */
     ngx_str_t    ca_certificate;    /* PEM trust bundle to verify the CA, "" */
     ngx_str_t    issuance_certificate;
                                     /* PEM trust anchor for the ISSUED chain,
@@ -159,6 +163,7 @@ typedef struct {
                                      * certificates under another. */
     ngx_str_t    eab_kid;           /* EAB key id (RFC 8555 §7.3.4), "" */
     ngx_str_t    eab_hmac_key;      /* base64url EAB HMAC key, "" */
+    ngx_str_t    account_key;       /* operator's account key file, "" */
 } ngx_autocert_ca_conf_t;
 
 /*
@@ -174,10 +179,15 @@ typedef struct {
     u_char                  account_dir[NGX_AUTOCERT_CA_HASH_HEX
                                 + sizeof(NGX_AUTOCERT_CA_MAGNOLIA_PREFIX)];
     ngx_str_t               account_key_path;  /* M3 fills; "" in M2 */
+    /* Validated bytes of ca_conf.account_key, or "" without the directive.
+     * In master-worker mode the master retains them for future workers. POSIX
+     * non-signing workers wipe their copies at startup; on Windows every
+     * worker retains its copy. */
+    ngx_str_t               account_pem;
     /*
      * Per-CA account contact. Each CA has its own ACME account, so each gets
      * its own newAccount contact: the FIRST enabled vhost in this CA group with
-     * a non-empty `autocert on <email>` supplies it; a second vhost in the same
+     * a non-empty `autocert_contact` supplies it; a second vhost in the same
      * group with a DIFFERENT non-empty email is rejected at postconfig (one CA
      * = one account = one contact). "" if no vhost in the group set an email.
      */
@@ -200,7 +210,6 @@ typedef struct {
     unsigned     enable_local:1;
     ngx_str_t    email;    /* optional ACME account contact, "" if absent */
     ngx_uint_t   pqc_mode;  /* ngx_autocert_pqc_mode_e */
-    ngx_flag_t   pqc_prefer_hybrid;
     ngx_autocert_pqc_status_e pqc_tls;
     ngx_autocert_pqc_status_e pqc_acme;
 
@@ -208,9 +217,9 @@ typedef struct {
      * here via SRV_CONF_OFFSET; merge_srv_conf folds the http{} default into
      * each server, postconfig resolves + validates each effective ca_conf and
      * groups names by CA URL and Magnolia preset selection into
-     * main_conf.ca_list. staging starts UNSET_UINT so merge can tell
-     * "not set" from "off". */
+     * main_conf.ca_list. */
     ngx_autocert_ca_conf_t  ca_conf;
+    ngx_flag_t   old_staging;   /* deprecated autocert_staging on|off */
 
     /* D5 (#16): explicit wildcard SANs (autocert_wildcard *.example.com ...).
      * MAIN+SRV scope, stored here via SRV_CONF_OFFSET; merge_srv_conf folds the
@@ -236,14 +245,17 @@ typedef struct {
     ngx_array_t *key_types;         /* ngx_uint_t list (dual-cert, Phase B);
                                        key_type above == key_types[0] for the
                                        not-yet-array-aware consumers. */
+    ngx_uint_t   key_type_default;  /* autocert_key_type is not set */
     ngx_uint_t   store;             /* ngx_http_autocert_store_e */
     ngx_str_t    path;              /* cert store directory */
+    ngx_uint_t   path_default;      /* autocert_store_path is not set */
     ngx_uint_t   challenge;         /* ngx_http_autocert_challenge_e */
+    ngx_uint_t   http01_fallback;   /* NGX_AUTOCERT_HTTP01_* */
 
     /* ACME Profiles (draft-aaron-acme-profiles): the CA-defined issuance
      * profile requested in newOrder. Let's Encrypt requires the "shortlived"
      * profile for IP-address certs. "" = omit the field (CA default profile).
-     */
+     * Not set (data NULL): IP names use "shortlived" if the CA lists it. */
     ngx_str_t    profile;
     ngx_str_t    pqc_directory;
     ngx_str_t    pqc_profile;
@@ -255,14 +267,17 @@ typedef struct {
     ngx_str_t    pqc_mtc_subtrees;
 
     /* M4b outbound-client knobs, read by the worker-0 ACME driver. */
-    ngx_resolver_t  *resolver;      /* built at config time, NULL if unset */
+    ngx_resolver_t  *resolver;      /* autocert_resolver, else resolv.conf when
+                                       http{} has none either; may be NULL */
     time_t       resolver_timeout;  /* seconds */
 
     /* M16: dns-01 challenge. The driver publishes a TXT record by exec'ing an
      * operator hook (D3), waits dns_propagation_delay, then asks the CA to
      * validate. Hooks "" until set; delay defaults at init_main_conf. */
-    ngx_str_t    dns_hook_add;      /* exec to publish the TXT, "" if unset */
-    ngx_str_t    dns_hook_remove;   /* exec to remove the TXT, "" if unset */
+    ngx_keyval_t dns_hook_add;      /* exec to publish the TXT, "" if unset */
+    ngx_keyval_t dns_hook_remove;   /* exec to remove the TXT, "" if unset */
+                                    /* key: path; value: "end_of_options" to
+                                     * pass "--" as argv[1], else "" */
     time_t       dns_propagation_delay;  /* seconds to wait after publish */
     time_t       dns_hook_timeout;  /* seconds to wait for a hook exec */
 
@@ -310,6 +325,12 @@ typedef struct {
      * ngx_autocert_requests.h. */
     ngx_shm_zone_t  *requests_zone;
 
+    /* Order results and ARI windows for autocert_metrics, written by the
+     * driver. NULL unless autocert is enabled and a location uses the
+     * directive. */
+    ngx_shm_zone_t  *metrics_zone;
+    ngx_uint_t       metrics;       /* a location has autocert_metrics */
+
     /* M10b test-only seed: autocert_test_alpn <domain> <keyauth>; the helper
      * builds the challenge cert at startup and inserts it into alpn_zone so the
      * ALPN serve path can be exercised without a full order flow. domain.len ==
@@ -324,12 +345,16 @@ typedef struct {
      * module. host.len == 0 when unset. */
     ngx_str_t        test_runtime_host;
 
+    /* test-only: autocert_test_resolv_conf <path>, read instead of
+     * /etc/resolv.conf. len == 0 when unset. */
+    ngx_str_t        test_resolv_conf;
+
     /* autolabel GC: idle TTL for runtime registry nodes. The registry is a
      * bounded table (NGX_AUTOCERT_REQUESTS_MAX); without eviction a gateway
      * churning distinct runtime hosts wedges at the cap. A node's last_seen is
      * refreshed on every consumer ensure() and driver set_state(); the sched
      * tick evicts nodes idle past this TTL (+ removes their A6 marker).
-     * 0 = GC off (pre-TTL behavior: learned hosts persist forever). */
+     * 7d; only test builds can change it (0 = GC off). */
     time_t           runtime_ttl;
 
     /* Max synchronous certificate loads (open + read + PEM parse) a worker will
@@ -344,6 +369,10 @@ typedef struct {
 
     ngx_flag_t       pqc_groups;    /* any vhost opts into hybrid TLS */
     ngx_flag_t       pqc_require;   /* any vhost enforces PQ key exchange */
+
+#if (NGX_THREADS)
+    ngx_uint_t       keygen_pool_flags;  /* parse-time enable and key type */
+#endif
 } ngx_http_autocert_main_conf_t;
 
 

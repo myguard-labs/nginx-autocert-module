@@ -11,17 +11,32 @@
 #   - Two server{} blocks (two domains) -> assert BOTH get a cert on first run.
 #   - Pebble issues 1h certs (certificateValidityPeriod: 3600). At provisioning,
 #     autocert_renew_before is 60s (< lifetime) so stored certs are NOT
-#     immediately due; later we switch renew_before higher for renewal. A
-#     reload spawns a fresh helper whose initial scan then reissues both
-#     domains. We capture each leaf's serial before the switch and assert it
-#     changes after the reload — i.e. a genuine reissue landed atomically in
-#     the store and the per-SNI serve path would hot-reload it (M7).
+#     immediately due. The window is min(renew_before, lifetime/3), so a fresh
+#     1h cert cannot be made due by config alone: each stored leaf is replaced
+#     by one over the same key that is in its last 10 minutes, then
+#     renew_before is raised to 2h (window 20m). A reload spawns a fresh helper
+#     whose initial scan then reissues both domains. We capture each aged
+#     leaf's serial and assert it changes after the reload — i.e. a genuine
+#     reissue landed atomically in the store and the per-SNI serve path would
+#     hot-reload it (M7).
+#   - The reissued certs live 1h, less than the 2h renew_before. Another sweep
+#     must leave them alone: the window is a third of the lifetime. A third
+#     name is added for that reload; names are swept in order, so its issuance
+#     proves the sweep checked the first two.
 #
 # Inputs (env):
 #   SERVER_BIN   - path to the built nginx/angie binary (required)
 #   NGX_BUILD_DIR- build dir holding objs/*.so (defaults to dir of SERVER_BIN)
+#   AC_E2E_NO_RENAMEAT2=1 - fail unless the module was built without
+#                  renameat2() (AUTOCERT_TEST_NO_RENAMEAT2=1); such a build
+#                  also runs the interrupted-update case, others skip it
 
 set -euo pipefail
+
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+# shellcheck source=ci/tests/e2e/pid-alive.sh
+. "$(dirname "${BASH_SOURCE[0]}")/pid-alive.sh"
 
 # shellcheck source=ci/tests/e2e/image-pins.sh
 . "$(dirname "${BASH_SOURCE[0]}")/image-pins.sh"
@@ -32,13 +47,23 @@ NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
+# Only a build without renameat2() has the message for putting a pair back.
+NO_RENAMEAT2=0
+if grep -qa 'after an interrupted update' "$HTTP_SO"; then NO_RENAMEAT2=1; fi
+if [ "${AC_E2E_NO_RENAMEAT2:-}" = 1 ] && [ "$NO_RENAMEAT2" != 1 ]; then
+    echo "::error::AC_E2E_NO_RENAMEAT2=1 but $HTTP_SO was built with renameat2()"
+    exit 1
+fi
+
 PREFIX="${PREFIX:-/tmp/ac-renewal}"
+ac_prefix_require "$PREFIX"
 AC_E2E_RUN_TAG="${AC_E2E_RUN_TAG:-local$$}"
 NET_NAME="ac-net-${AC_E2E_RUN_TAG}-$$"
 PEBBLE_NAME="ac-pebble-${AC_E2E_RUN_TAG}-$$"
 DNS_NAME="ac-dns-${AC_E2E_RUN_TAG}-$$"
 DOMAIN_A="a.example.com"
 DOMAIN_B="b.example.com"
+DOMAIN_C="c.example.com"
 
 cleanup() {
     "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s stop 2>/dev/null || true
@@ -47,20 +72,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$PREFIX"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
 chmod 0700 "$PREFIX/store"
 
-docker network create "$NET_NAME" >/dev/null
+docker network create ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} "$NET_NAME" >/dev/null
 HOST_IP=$(docker network inspect "$NET_NAME" \
     -f '{{ (index .IPAM.Config 0).Gateway }}')
 echo "== host IP reachable from containers: $HOST_IP =="
 
 DNS_PORT="${DNS_PORT:-${AC_PORT_15353:-15353}}"
 MGMT_PORT=$((DNS_PORT + 1))
-docker run -d --name "$DNS_NAME" --network "$NET_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$DNS_NAME" --network "$NET_NAME" \
     -p "${DNS_PORT}":53/udp -p "${DNS_PORT}":53/tcp \
     -p "${MGMT_PORT}":8055 \
     "$CHALLTESTSRV_IMAGE" \
@@ -97,7 +122,7 @@ cat > "$PREFIX/pebble-config.json" <<EOF
     "externalAccountBindingRequired": false,
     "profiles": {
       "default": {
-        "description": "short-lived certs so renew_before <= 89d forces a renewal",
+        "description": "short-lived 1h certs for the renewal window",
         "validityPeriod": 3600
       }
     }
@@ -106,7 +131,7 @@ cat > "$PREFIX/pebble-config.json" <<EOF
 EOF
 
 echo "== starting Pebble =="
-docker run -d --name "$PEBBLE_NAME" --network "$NET_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$PEBBLE_NAME" --network "$NET_NAME" \
     -p "${AC_PORT_14000:-14000}":14000 -p "${AC_PORT_15000:-15000}":15000 \
     -e PEBBLE_VA_NOSLEEP=1 \
     -e PEBBLE_WFE_NONCEREJECT=0 \
@@ -227,17 +252,67 @@ SERIAL_A1=$(wait_for_cert "$CHAIN_A") || { echo "::error::${DOMAIN_A} not provis
 SERIAL_B1=$(wait_for_cert "$CHAIN_B") || { echo "::error::${DOMAIN_B} not provisioned"; grep autocert "$PREFIX/logs/error.log" || true; docker logs "$PEBBLE_NAME" 2>&1 | tail -40; exit 1; }
 echo "✓ both domains provisioned (multi-name): A=$SERIAL_A1 B=$SERIAL_B1"
 
-# Now switch the config file to renew_before 2h (> the 1h cert lifetime,
-# under the 89d config clamp). The running instance keeps renew_before 60s
-# until the reload below, so the first moment either cert can read as due is
-# the fresh helper's initial scan — any serial change after the reload is
-# attributable to it and not to a background scheduler race.
+# Replace each stored leaf with a self-signed one over the same key and name,
+# 50 minutes into a 1h lifetime. Only its age can make it due.
+age_cert() {
+    python3 - "$PREFIX/store/$1" "$1" <<'PY'
+import datetime
+import os
+import stat
+import sys
+import tempfile
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.x509.oid import NameOID
+
+directory, domain = sys.argv[1], sys.argv[2]
+with open(directory + "/privkey.pem", "rb") as handle:
+    key = serialization.load_pem_private_key(handle.read(), None)
+now = datetime.datetime.now(datetime.timezone.utc)
+name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, domain)])
+leaf = (
+    x509.CertificateBuilder()
+    .subject_name(name)
+    .issuer_name(name)
+    .public_key(key.public_key())
+    .serial_number(x509.random_serial_number())
+    .not_valid_before(now - datetime.timedelta(minutes=50))
+    .not_valid_after(now + datetime.timedelta(minutes=10))
+    .add_extension(x509.SubjectAlternativeName([x509.DNSName(domain)]), False)
+    .sign(key, hashes.SHA256())
+)
+# The server is running: never let it see a half-written chain.
+chain = os.path.realpath(directory + "/fullchain.pem")
+old = os.stat(chain)
+fd, temp = tempfile.mkstemp(dir=os.path.dirname(chain))
+with os.fdopen(fd, "wb") as handle:
+    handle.write(leaf.public_bytes(serialization.Encoding.PEM))
+    os.fchown(handle.fileno(), old.st_uid, old.st_gid)
+    os.fchmod(handle.fileno(), stat.S_IMODE(old.st_mode))
+os.replace(temp, chain)
+PY
+}
+
+# 10 minutes left is outside the running instance's 60s window, so these are
+# not due yet. The serials to beat are the aged leaves', not the issued ones.
+age_cert "$DOMAIN_A"
+age_cert "$DOMAIN_B"
+SERIAL_A1=$(openssl x509 -in "$CHAIN_A" -noout -serial)
+SERIAL_B1=$(openssl x509 -in "$CHAIN_B" -noout -serial)
+
+# Now switch the config file to renew_before 2h. The window becomes a third of
+# the 1h lifetime (20m), which holds the 10 minutes left. The running instance
+# keeps renew_before 60s until the reload below, so the first moment either
+# cert can read as due is the fresh helper's initial scan — any serial change
+# after the reload is attributable to it and not to a background scheduler
+# race. A due cert stays due, so a slow runner cannot miss the window.
 echo "== updating config: autocert_renew_before 60s -> 2h =="
 switch_renew_before 60s 2h "pass-2 switch"
 "$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
 
 # Reload -> fresh helper -> initial scan finds both inside the renew window
-# (renew_before 2h > 1h cert lifetime) -> reissues both. New serials prove it.
+# (10m left, window 20m) -> reissues both. New serials prove it.
 echo "== reload: force renewal scan =="
 "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s reload
 
@@ -253,37 +328,87 @@ renewed() {
 
 SERIAL_A2=$(renewed "$CHAIN_A" "$SERIAL_A1") || { echo "::error::${DOMAIN_A} not renewed (serial unchanged)"; grep autocert "$PREFIX/logs/error.log" | tail -30; exit 1; }
 SERIAL_B2=$(renewed "$CHAIN_B" "$SERIAL_B1") || { echo "::error::${DOMAIN_B} not renewed (serial unchanged)"; grep autocert "$PREFIX/logs/error.log" | tail -30; exit 1; }
+# A key mismatch or bad SAN would also reissue; require the age reason.
+for d in "$DOMAIN_A" "$DOMAIN_B"; do
+    grep -q "\"${d}\" within renew window" "$PREFIX/logs/error.log" \
+        || { echo "::error::${d} was not renewed for its age"; grep autocert "$PREFIX/logs/error.log" | tail -30; exit 1; }
+done
 echo "✓ both domains reissued inside renew window: A=$SERIAL_A2 B=$SERIAL_B2"
 
-# The running instance still holds renew_before 2h against 1h Pebble certs, so
-# every stored cert reads as permanently due and the scheduler will keep
-# reissuing (driven by the 1s initial scan and order completion pumping the
-# scan forward -- at 2h the rearm is min(12h, 1h) = 1h, so the 5s floor never
-# binds here). Bring the store back to a not-due, quiescent
-# state before reading it, or the consistency checks below can sample across a
-# live reissue's atomic swap.
-echo "== restart with small renew_before (quiesce store before verification) =="
-"$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s stop
-# `-s stop` signals the master and returns; it does not wait. A fixed sleep is
-# both too long on an idle runner and too short on a loaded one, and what it
-# hides is the old master still holding the store (or its listening socket)
-# when the new instance starts below -- which would let the 2h instance's
-# scheduler reissue into the store the consistency checks are about to read,
-# i.e. exactly the race this test exists to close. Poll for real exit instead.
-NGINX_PID_FILE="$PREFIX/logs/nginx.pid"
-for _ in $(seq 1 100); do
-    [ -e "$NGINX_PID_FILE" ] || break
-    old_pid=$(cat "$NGINX_PID_FILE" 2>/dev/null || true)
-    [ -n "$old_pid" ] || break
-    kill -0 "$old_pid" 2>/dev/null || break
-    sleep 0.1
+# The new certs' whole lifetime (1h) is shorter than renew_before (2h). They
+# must not be due again. The sweep interval is long here, so reload for an
+# initial scan.
+for chain in "$CHAIN_A" "$CHAIN_B"; do
+    # Precondition: expires inside renew_before, but not inside the 20m window.
+    if openssl x509 -in "$chain" -noout -checkend 7200 >/dev/null; then
+        echo "::error::$chain outlives renew_before; the short-lifetime case proves nothing"
+        exit 1
+    fi
+    openssl x509 -in "$chain" -noout -checkend 1200 >/dev/null \
+        || { echo "::error::$chain already inside its 20m window"; exit 1; }
 done
-if [ -e "$NGINX_PID_FILE" ] \
-   && old_pid=$(cat "$NGINX_PID_FILE" 2>/dev/null) \
-   && [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-    echo "::error::nginx master $old_pid still alive 10s after -s stop"
-    exit 1
-fi
+
+due_lines() {
+    grep -Ec "\"(${DOMAIN_A}|${DOMAIN_B})\" within renew window" \
+        "$PREFIX/logs/error.log" || [[ $? == 1 ]]
+}
+
+# Names are swept in config order, one order at a time. A third name without a
+# cert, listed last, is therefore issued only after the same sweep has checked
+# the first two and finished any order for them.
+curl -sf -X POST "http://127.0.0.1:${MGMT_PORT}/add-a" \
+    -d "{\"host\":\"${DOMAIN_C}.\",\"addresses\":[\"${HOST_IP}\"]}" >/dev/null
+CHAIN_C="$PREFIX/store/${DOMAIN_C}/fullchain.pem"
+[ ! -e "$CHAIN_C" ] || { echo "::error::${DOMAIN_C} already has a cert"; exit 1; }
+sed -i "/server_name ${DOMAIN_B};/a\\    server { listen ${AC_PORT_5002:-5002}; server_name ${DOMAIN_C}; }" \
+    "$PREFIX/conf/nginx.conf"
+grep -q "server_name ${DOMAIN_C};" "$PREFIX/conf/nginx.conf" \
+    || { echo "::error::could not add ${DOMAIN_C} to nginx.conf"; exit 1; }
+"$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
+DUE_BEFORE=$(due_lines)
+
+echo "== reload: sweep over short-lifetime certs =="
+"$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s reload
+wait_for_cert "$CHAIN_C" >/dev/null \
+    || { echo "::error::${DOMAIN_C} not provisioned; no proof a sweep ran"; grep autocert "$PREFIX/logs/error.log" | tail -30; exit 1; }
+[ "$(openssl x509 -in "$CHAIN_A" -noout -serial)" = "$SERIAL_A2" ] \
+    || { echo "::error::${DOMAIN_A} reissued straight away: lifetime shorter than renew_before"; grep autocert "$PREFIX/logs/error.log" | tail -30; exit 1; }
+[ "$(openssl x509 -in "$CHAIN_B" -noout -serial)" = "$SERIAL_B2" ] \
+    || { echo "::error::${DOMAIN_B} reissued straight away: lifetime shorter than renew_before"; grep autocert "$PREFIX/logs/error.log" | tail -30; exit 1; }
+[ "$(due_lines)" = "$DUE_BEFORE" ] \
+    || { echo "::error::a short-lifetime cert read as due"; grep autocert "$PREFIX/logs/error.log" | tail -30; exit 1; }
+sed -i "/server_name ${DOMAIN_C};/d" "$PREFIX/conf/nginx.conf"
+echo "✓ lifetime shorter than renew_before: not reissued across a sweep"
+
+# Restart under the small renew_before so the reads below and the M9 control
+# run against an instance with a known sweep period.
+echo "== restart with small renew_before (quiesce store before verification) =="
+# Stop the server and wait until the master is gone.
+stop_server() {
+    "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s stop
+    # `-s stop` signals the master and returns; it does not wait. A fixed sleep is
+    # both too long on an idle runner and too short on a loaded one, and what it
+    # hides is the old master still holding the store (or its listening socket)
+    # when the new instance starts below -- which would let the 2h instance's
+    # scheduler reissue into the store the checks that follow are about to read,
+    # i.e. exactly the race this test exists to close. Poll for real exit instead.
+    local _ old_pid NGINX_PID_FILE
+    NGINX_PID_FILE="$PREFIX/logs/nginx.pid"
+    for _ in $(seq 1 100); do
+        [ -e "$NGINX_PID_FILE" ] || break
+        old_pid=$(cat "$NGINX_PID_FILE" 2>/dev/null || true)
+        [ -n "$old_pid" ] || break
+        if pid_gone "$old_pid"; then break; fi
+        sleep 0.1
+    done
+    if [ -e "$NGINX_PID_FILE" ] \
+       && old_pid=$(cat "$NGINX_PID_FILE" 2>/dev/null) \
+       && [ -n "$old_pid" ] && ! pid_gone "$old_pid"; then
+        echo "::error::nginx master $old_pid not seen to exit within 10s of -s stop"
+        exit 1
+    fi
+}
+stop_server
 switch_renew_before 2h 60s "quiesce"
 "$SERVER_BIN" -t -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
 "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
@@ -303,7 +428,60 @@ for d in "$DOMAIN_A" "$DOMAIN_B"; do
     # The atomic-swap commit (renameat2 RENAME_EXCHANGE) must leave no staging dir.
     [ ! -e "$PREFIX/store/$d.tmp" ] || { echo "::error::staging $d.tmp left after renewal swap"; ls -la "$PREFIX/store/$d.tmp"; exit 1; }
 done
+# Without renameat2() the live dir is moved to ".~0~" during an update. No
+# build may leave one behind.
+LEFT=$(find "$PREFIX/store" -name '*.~0~')
+[ -z "$LEFT" ] || { echo "::error::left after the renewal swap: $LEFT"; exit 1; }
 echo "✓ renewed key/chain pairs are consistent, no staging leftover (atomic swap)"
+
+# --- Interrupted update (builds without renameat2()) ------------------------
+# A crash between the two renames leaves only "<name>.~0~". A start must put it
+# back and serve the same certificate without ordering a new one.
+if [ "$NO_RENAMEAT2" = 1 ]; then
+    echo "== live dir moved to .~0~, start =="
+    TLS_PORT="${AC_PORT_5001:-5001}"
+    LIVE_A="$PREFIX/store/$DOMAIN_A"
+    order_lines() {
+        grep -c 'starting ACME order for' "$PREFIX/logs/error.log" || [[ $? == 1 ]]
+    }
+    served_serial() {
+        timeout 5 openssl s_client -connect "127.0.0.1:${TLS_PORT}" \
+            -servername "$DOMAIN_A" </dev/null 2>/dev/null \
+            | openssl x509 -noout -serial 2>/dev/null || true
+    }
+    SERIAL_CRASH=$(openssl x509 -in "$CHAIN_A" -noout -serial)
+    stop_server
+    mv "$LIVE_A" "$LIVE_A.~0~"
+    cp "$PREFIX/conf/nginx.conf" "$PREFIX/conf/nginx.conf.plain"
+    # Nothing uses the CA's tls-alpn port here: http-01 only.
+    sed -i "s/server_name ${DOMAIN_A};/server_name ${DOMAIN_A}; listen 127.0.0.1:${TLS_PORT} ssl;/" \
+        "$PREFIX/conf/nginx.conf"
+    grep -q "listen 127.0.0.1:${TLS_PORT} ssl;" "$PREFIX/conf/nginx.conf" \
+        || { echo "::error::could not add a TLS listener to nginx.conf"; exit 1; }
+    ORDERS_BEFORE=$(order_lines)
+    [ "$ORDERS_BEFORE" -gt 0 ] \
+        || { echo "::error::no order line in the log; the order check proves nothing"; exit 1; }
+    "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
+    SERVED=""
+    for _ in $(seq 1 60); do
+        SERVED=$(served_serial)
+        [ "$SERVED" = "$SERIAL_CRASH" ] && break
+        [ "$(order_lines)" = "$ORDERS_BEFORE" ] || break
+        sleep 0.5
+    done
+    [ "$(order_lines)" = "$ORDERS_BEFORE" ] \
+        || { echo "::error::a new order was started instead of putting ${DOMAIN_A}.~0~ back"; grep autocert "$PREFIX/logs/error.log" | tail -30; exit 1; }
+    [ "$SERVED" = "$SERIAL_CRASH" ] \
+        || { echo "::error::served '${SERVED}', want ${SERIAL_CRASH}"; grep autocert "$PREFIX/logs/error.log" | tail -30; exit 1; }
+    [ ! -e "$LIVE_A.~0~" ] && [ "$(openssl x509 -in "$CHAIN_A" -noout -serial)" = "$SERIAL_CRASH" ] \
+        || { echo "::error::${DOMAIN_A} was not put back in the store"; ls -la "$PREFIX/store"; exit 1; }
+    stop_server
+    mv "$PREFIX/conf/nginx.conf.plain" "$PREFIX/conf/nginx.conf"
+    "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf"
+    echo "✓ interrupted update repaired at start: same certificate served, no new order"
+else
+    echo "SKIP interrupted-update case: module built with renameat2() (needs AUTOCERT_TEST_NO_RENAMEAT2=1)"
+fi
 
 # --- Negative cases (M9): staleness detection -------------------------------
 # The instance is already running under the small renew_before from the quiesce
@@ -346,7 +524,7 @@ echo "✓ healthy certs not reissued under small renew_before (control)"
 echo "== corrupt A + remove B, reload =="
 printf '%s\n' '-----BEGIN CERTIFICATE-----' 'not a real cert' '-----END CERTIFICATE-----' \
     > "$CHAIN_A"
-rm -rf "$PREFIX/store/${DOMAIN_B}"
+ac_rm_rf "$PREFIX/store/${DOMAIN_B}"
 "$SERVER_BIN" -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" -s reload
 
 SERIAL_A4=$(renewed "$CHAIN_A" "$SERIAL_A3") \

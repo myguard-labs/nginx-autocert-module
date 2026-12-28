@@ -159,7 +159,14 @@ def run():
         root = Path(directory)
         (root / "logs").mkdir()
         (root / "store").mkdir(mode=0o700)
-        wanted = certificate(root, HOST)
+        # 12d lifetime with 2d left: not due under renew_before 60s, due under
+        # 3d (the window is at most a third of the lifetime, here 4d).
+        wanted = certificate(
+            root,
+            HOST,
+            starts_at=datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(days=10),
+        )
         certificate(root, "expired.example.com", expired=True)
         certificate(root, "wrong.example.com", identity="other.example.com")
         certificate(root, "never.example.com", marker=False)
@@ -197,6 +204,7 @@ def run():
             stderr=subprocess.DEVNULL,
         )
         allow_directory = threading.Event()
+        directory_seen = threading.Event()
         order_seen = threading.Event()
         fail_order = threading.Event()
         orders = []
@@ -283,6 +291,7 @@ def run():
 
             def do_GET(self):
                 if self.path == "/dir":
+                    directory_seen.set()
                     if not allow_directory.wait(25):
                         return
                     self.reply(
@@ -352,7 +361,7 @@ def run():
         conf = root / "nginx.conf"
         process = None
 
-        def write_config(renew, seed, ttl="10s"):
+        def write_config(renew, seed, ttl="1h"):
             conf.write_text(f"""load_module {MODULE};
 {("user root;" if os.geteuid() == 0 else "")}
 master_process on;
@@ -556,9 +565,7 @@ http {{
                     flush=True,
                 )
 
-                if case == "missing-anchor":
-                    issuance_anchor.unlink()
-                elif case == "complete-intermediate":
+                if case == "complete-intermediate":
                     retained_fingerprint = certificate(
                         root, HOST, marker=False, issuer=intermediate
                     )
@@ -627,7 +634,22 @@ http {{
                 # second GC pass. Keep the same bounded wait for that eviction.
                 write_config("60s", True, ttl="10s")
                 before = len(orders)
-                process.send_signal(signal.SIGHUP)
+                if case == "missing-anchor":
+                    # The anchor must load with the config, so remove it from a
+                    # new master before its first use. The held directory keeps
+                    # the account, and so reuse, waiting until it is gone.
+                    stop(process)
+                    marker.unlink(missing_ok=True)
+                    (root / "logs/error.log").write_text("")
+                    allow_directory.clear()
+                    directory_seen.clear()
+                    process = start()
+                    wait_for(directory_seen.is_set, "new worker asks the directory")
+                    issuance_anchor.unlink()
+                    allow_directory.set()
+                    assert peer(HOST)[1] == "localhost", "pair served before reuse"
+                else:
+                    process.send_signal(signal.SIGHUP)
                 if case == "missing-anchor" or (
                     case == "unreadable" and os.geteuid() != 0
                 ):

@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
-# Build and run the production store/marker lifecycle in isolation.
+# Build and run the production store/marker lifecycle in isolation, twice: with
+# renameat2() and, as on systems without it, with one rename at a time.
 set -euo pipefail
+
+if [[ -z ${STORE_NORENAME:-} ]]; then
+	STORE_NORENAME=0 bash "${BASH_SOURCE[0]}"
+	STORE_NORENAME=1 bash "${BASH_SOURCE[0]}"
+	exit 0
+fi
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$DIR/../../.." && pwd)"
@@ -8,10 +15,19 @@ ROOT="$(cd "$DIR/../../.." && pwd)"
 source "$DIR/lib/slice.sh"
 NGX="$(cd "${NGX_BUILD_DIR:?point NGX_BUILD_DIR at a configured nginx tree}" && pwd)"
 BUILD="${UNIT_BUILD_DIR:-$ROOT/.build/unit/runtime-store}"
+SWAP=(order_swap_dirs_at)
+MODE_FLAGS=()
+if [[ $STORE_NORENAME == 1 ]]; then
+	BUILD=$BUILD/norename
+	SWAP=(order_old_name order_swap_by_rename order_finish_old_at
+		order_recover_at order_recover)
+	MODE_FLAGS=(-DNGX_AUTOCERT_TEST_NO_RENAMEAT2=1)
+fi
 mkdir -p "$BUILD"
 BUILD="$(cd "$BUILD" && pwd)"
 ORDER="$ROOT/src/ngx_autocert_order.c"
 DRIVER="$ROOT/src/ngx_autocert_driver.c"
+CRYPTO="$ROOT/src/ngx_http_autocert_crypto.c"
 
 # Keep the production PEM list and keytype predicate together; the marker is
 # intentionally cleanup-only, never a member of the seed-from-live list.
@@ -27,15 +43,27 @@ sed -n "${start},$((end - 1))p" "$ORDER" >"$BUILD/runtime_store.inc"
 start=$(awk '/^static ngx_int_t ngx_autocert_order_split_chain\(/ { print NR }' "$ORDER")
 [[ $start =~ ^[0-9]+$ ]]
 slice_function "$ORDER" "$start" 'static ngx_int_t ngx_autocert_order_split_chain' >>"$BUILD/runtime_store.inc"
-for fn in keytype_pem_names order_domain_safe order_store order_fsync_dirfd \
-	order_rm_staging_at order_seed_staging_at order_swap_dirs_at \
+start=$(slice_find_start "$CRYPTO" ngx_http_autocert_read_pem)
+slice_function "$CRYPTO" "$start" ngx_http_autocert_read_pem >>"$BUILD/runtime_store.inc"
+for fn in keytype_pem_names order_domain_safe order_open_container \
+	order_make_staging order_fill_staging order_commit_first order_store \
+	order_fsync_dirfd \
+	order_known_file order_restore_unknown_at order_rename_aside_at \
+	order_keep_staging_at order_rm_staging_at order_set_aside_at \
+	order_keep_old_at order_copy_live_at order_seed_staging_at \
+	"${SWAP[@]}" \
 	order_write_chunks_at order_write_tmp_at; do
 	name="ngx_autocert_$fn"
 	start=$(slice_find_start "$ORDER" "$name")
 	slice_function "$ORDER" "$start" "$name" >>"$BUILD/runtime_store.inc"
 done
-sed -n '/^#define NGX_AUTOCERT_RUNTIME_POLL[[:space:]]/p' "$DRIVER" >>"$BUILD/runtime_store.inc"
-for fn in sched_order_done runtime_poll runtime_dir runtime_marker_write order_complete; do
+{
+	sed -n '/^#define NGX_AUTOCERT_RUNTIME_POLL[[:space:]]/p' "$DRIVER"
+	# The 12h ceiling is a two-line define; the NGX_TEST floor is the second FLOOR.
+	sed -n '/^#define NGX_AUTOCERT_SCHED_INTERVAL[[:space:]]/,+1p' "$DRIVER"
+	sed -n '/^#define NGX_AUTOCERT_SCHED_FLOOR[[:space:]].*60 \* 1000/p' "$DRIVER"
+} >>"$BUILD/runtime_store.inc"
+for fn in sweep_interval sched_tighten sched_order_done runtime_poll runtime_dir runtime_marker_write order_complete; do
 	name="ngx_autocert_$fn"
 	if [[ $fn == order_complete ]]; then
 		# Count calls while forwarding to the actual marker writer.
@@ -57,7 +85,7 @@ fi
 # Match run.sh's compiler/extra-flags contract. Build these two nginx sources
 # with section GC so unrelated nginx runtime symbols need no fabricated stubs.
 # shellcheck disable=SC2086
-"${CC:-gcc}" -O2 ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -Wall -Wextra -Werror \
+"${CC:-gcc}" -O2 ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" "${MODE_FLAGS[@]}" -Wall -Wextra -Werror \
 	-ffunction-sections -fdata-sections "${INC[@]}" \
 	"$DIR/test_runtime_store.c" "$NGX/src/core/ngx_string.c" \
 	"$NGX/src/core/ngx_inet.c" -Wl,--gc-sections -lcrypto -o "$BUILD/test_runtime_store"

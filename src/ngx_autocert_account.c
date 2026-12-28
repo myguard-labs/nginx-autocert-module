@@ -17,6 +17,7 @@
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_account.h"
 #include "ngx_autocert_json.h"
+#include "ngx_autocert_order.h"  /* ngx_autocert_order_retry_delay */
 #include "ngx_http_autocert_crypto.h"
 
 #include <openssl/pem.h>
@@ -24,13 +25,20 @@
 #include <fcntl.h>
 
 #if !(NGX_WIN32)
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#endif
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
 #endif
 
 
 #define NGX_AUTOCERT_ROLLOVER_TAG        "# nginx-autocert-keyChange "
 #define NGX_AUTOCERT_ROLLOVER_VERSION    "1 "
 #define NGX_AUTOCERT_ACCOUNT_KEY_LIMIT   (64 * 1024)
+/* Every new key, the first one or a pending one, is written under this name. */
 #define NGX_AUTOCERT_ACCOUNT_KEY_STAGE   "account.key.next.tmp"
 
 
@@ -52,6 +60,13 @@ ngx_autocert_account_pool_initialized(ngx_cycle_t *cycle)
 {
     ngx_autocert_rollover_pool_cycle = cycle;
 }
+
+
+ngx_uint_t
+ngx_autocert_account_pool_started(ngx_cycle_t *cycle)
+{
+    return cycle == ngx_autocert_rollover_pool_cycle;
+}
 #endif
 
 
@@ -61,6 +76,8 @@ static ngx_int_t ngx_autocert_account_save_key(ngx_autocert_account_t *acct,
 static ngx_int_t ngx_autocert_account_start(ngx_autocert_account_t *acct,
     ngx_str_t *method, ngx_str_t *url, ngx_str_t *body, ngx_str_t *ctype,
     ngx_autocert_acme_handler_pt handler);
+static void ngx_autocert_account_note_reply(
+    ngx_autocert_account_t *acct, ngx_autocert_acme_request_t *req);
 static void ngx_autocert_account_directory_done(
     ngx_autocert_acme_request_t *req, ngx_int_t rc);
 static void ngx_autocert_account_nonce_done(
@@ -69,6 +86,8 @@ static ngx_int_t ngx_autocert_account_post_account(
     ngx_autocert_account_t *acct);
 static void ngx_autocert_account_register_done(
     ngx_autocert_acme_request_t *req, ngx_int_t rc);
+static ngx_int_t ngx_autocert_account_parse_key(ngx_autocert_account_t *acct,
+    const char *suffix, ngx_str_t *pem, EVP_PKEY **key);
 static ngx_int_t ngx_autocert_account_read_key(ngx_autocert_account_t *acct,
     int fd, const char *suffix, EVP_PKEY **key, ngx_file_uniq_t *ino,
     ngx_str_t *rollover_kid);
@@ -110,8 +129,7 @@ static ngx_int_t ngx_autocert_account_rollover_replay(
  * the parent chain nor the final component can be redirected through a planted
  * symlink between operations — the kernel resolves the leaf against the pinned
  * directory inode. Returns -1 on failure (errno set). On success *leaf points
- * into key_path.data (NUL-terminated original; leaf is a suffix that is itself
- * NUL-terminated because key_path is).
+ * into norm, the caller's buffer of norm_cap bytes, which must outlive it.
  *
  * To close the full parent chain (not just the final parent component), the
  * directory is opened by walking it ONE component at a time from the root:
@@ -149,8 +167,11 @@ ngx_autocert_account_open_keydir(ngx_autocert_account_t *acct,
     dfd = ngx_autocert_split_root((const char *) path, norm, norm_cap,
                                   &rest);
     if (dfd == -1) {
-        ngx_log_error(NGX_LOG_ERR, acct->log, ngx_errno,
+        ngx_err_t  err = ngx_errno;
+
+        ngx_log_error(NGX_LOG_ERR, acct->log, err,
                       "autocert: open store root failed");
+        ngx_set_errno(err);
         return -1;
     }
     comp = (char *) rest;
@@ -176,7 +197,9 @@ ngx_autocert_account_open_keydir(ngx_autocert_account_t *acct,
         nfd = ngx_autocert_openat(dfd, comp,
                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         {
-            ngx_err_t  err = ngx_errno;
+            ngx_err_t    err = ngx_errno;
+            const char  *step = "open";
+
             *slash = '/';               /* restore `norm` before any return */
             if (nfd != -1 && sync_parents) {
                 while (ngx_autocert_fsync_dir(dfd) != 0) {
@@ -184,6 +207,7 @@ ngx_autocert_account_open_keydir(ngx_autocert_account_t *acct,
                         continue;
                     }
                     err = ngx_errno;
+                    step = "sync of the parent";
                     (void) ngx_autocert_close(nfd);
                     nfd = -1;
                     break;
@@ -191,9 +215,14 @@ ngx_autocert_account_open_keydir(ngx_autocert_account_t *acct,
             }
             (void) ngx_autocert_close(dfd);
             if (nfd == -1) {
+                ngx_str_t  name;
+
+                name.data = (u_char *) comp;
+                name.len = slash - comp;
                 ngx_log_error(NGX_LOG_ERR, acct->log, err,
                               "autocert: open or sync key dir component "
-                              "failed");
+                              "failed: %s \"%V\"", step, &name);
+                ngx_set_errno(err);
                 return -1;
             }
         }
@@ -227,7 +256,12 @@ ngx_autocert_account_register(ngx_autocert_account_t *acct)
      * but don't depend on that.) */
     acct->done = 0;
     acct->register_retried = 0;
+    /* Another host may have registered this key already. Ask first, so that
+     * an EAB credential, which may be good for one use, is not spent. */
+    acct->lookup = acct->fixed_pem.len != 0 && acct->eab_kid.len != 0;
     acct->rollover_attempted = 0;
+    acct->retry_after = 0;
+    acct->answered = 0;
     acct->key = NULL;
     acct->recovery = NULL;
     ngx_str_null(&acct->kid);
@@ -272,9 +306,11 @@ ngx_autocert_account_register(ngx_autocert_account_t *acct)
 
 
 /*
- * Load the account key from <key_path>, or generate + persist one if the file
- * is absent. Stored as unencrypted PKCS#8 PEM with 0600 perms (helper is the
- * only reader). On any error returns NGX_ERROR.
+ * With "autocert_account_key": parse the key read at configuration load
+ * (fixed_pem) and touch no file. Otherwise load the account key from
+ * <key_path>, or generate + persist one if the file is absent. Stored as
+ * unencrypted PKCS#8 PEM with 0600 perms (helper is the only reader). On any
+ * error returns NGX_ERROR.
  */
 static ngx_int_t
 ngx_autocert_account_load_key(ngx_autocert_account_t *acct)
@@ -287,6 +323,19 @@ ngx_autocert_account_load_key(ngx_autocert_account_t *acct)
     ngx_int_t                        rc = NGX_ERROR;
     ngx_autocert_account_recovery_t  *recovery;
     char                             norm[NGX_MAX_PATH];
+
+    if (acct->fixed_pem.len != 0) {
+        if (ngx_autocert_account_parse_key(acct, "", &acct->fixed_pem,
+                                           &acct->key)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+        ngx_log_error(NGX_LOG_NOTICE, acct->log, 0,
+                      "autocert: using account key \"%V\" from "
+                      "\"autocert_account_key\"", &acct->key_path);
+        return NGX_OK;
+    }
 
     /* Pin the directory through lookup and creation, and keep it through
      * recovery if a pending key exists. Nonblocking opens let fstat reject
@@ -313,23 +362,26 @@ ngx_autocert_account_load_key(ngx_autocert_account_t *acct)
         goto done;
     }
 
-    /* A prior process may have stopped before publishing a complete pending
-     * key. The staging name was never submitted to the CA. Only the driver
-     * singleton reaches this path, so no live writer can own it now. */
+    /* A prior process may have stopped before it published a new key. The CA
+     * never saw the staged one. Only the driver singleton reaches this path,
+     * so no live writer can own it now. Its permissions do not matter: on
+     * Windows they are open until fchmod, and a file left there would block
+     * every new key. */
     {
         ngx_autocert_stat_t  stage;
 
         if (ngx_autocert_fstatat(dfd, NGX_AUTOCERT_ACCOUNT_KEY_STAGE, &stage,
                                 AT_SYMLINK_NOFOLLOW) == 0
             && S_ISREG(stage.st_mode)
-            && stage.st_uid == ngx_autocert_geteuid()
-            && !(stage.st_mode & (S_IRWXG | S_IRWXO)))
+            && ngx_autocert_owner_check_at(dfd, NGX_AUTOCERT_ACCOUNT_KEY_STAGE,
+                                           &stage, acct->log) == NGX_OK)
         {
             if (ngx_autocert_unlinkat(dfd, NGX_AUTOCERT_ACCOUNT_KEY_STAGE, 0)
                 != 0)
             {
                 ngx_log_error(NGX_LOG_WARN, acct->log, ngx_errno,
-                              "autocert: remove incomplete pending key failed");
+                              "autocert: remove leftover account key stage \""
+                              NGX_AUTOCERT_ACCOUNT_KEY_STAGE "\" failed");
             }
         }
     }
@@ -381,7 +433,7 @@ ngx_autocert_account_load_key(ngx_autocert_account_t *acct)
                     NGX_LOG_WARN, acct->log, 0,
                     "autocert: account key \"%V\" is %s, not the expected "
                     "P-384; grandfathered — rotate it to P-384",
-                    &acct->key_path, curve );
+                    &acct->key_path, curve);
             }
         }
 
@@ -483,68 +535,81 @@ ngx_autocert_account_read_marker(ngx_autocert_account_t *acct, ngx_str_t *pem,
 }
 
 
+/*
+ * Check the open key file and read it into memory of its own, not from a pool.
+ * The caller releases it with ngx_autocert_account_free_pem().
+ */
 static ngx_int_t
-ngx_autocert_account_read_key(ngx_autocert_account_t *acct, int fd,
-    const char *suffix, EVP_PKEY **key, ngx_file_uniq_t *ino,
-    ngx_str_t *rollover_kid)
+ngx_autocert_account_read_pem(ngx_autocert_account_t *acct, int fd,
+    const char *suffix, ngx_str_t *pem, ngx_file_uniq_t *ino)
 {
-    ngx_str_t    pem;
-    ssize_t      n;
-    size_t       off;
-    ngx_int_t    rc;
+    ssize_t    n;
+    size_t     off;
+    ngx_int_t  owner;
 
     {
         ngx_autocert_stat_t  st;
 
-        if (ngx_autocert_fstat(fd, &st) == -1
-            || st.st_size <= 0
-            || st.st_size > NGX_AUTOCERT_ACCOUNT_KEY_LIMIT)
-        {
-            ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                          "autocert: account key \"%V%s\" bad size",
+        if (ngx_autocert_fstat(fd, &st) == -1) {
+            ngx_log_error(NGX_LOG_ERR, acct->log, ngx_errno,
+                          "autocert: fstat account key \"%V%s\" failed",
                           &acct->key_path, suffix);
             return NGX_ERROR;
         }
 
-        /* Must be a plain file owned tightly: reject anything with group/other
-         * permission bits set (the private key must stay 0600). */
+        /* Account keys must be regular files without group/other access. */
         if (!S_ISREG(st.st_mode)) {
             ngx_log_error(NGX_LOG_ERR, acct->log, 0,
                           "autocert: account key \"%V%s\" is not a regular "
                           "file",
                           &acct->key_path, suffix);
-            return NGX_ERROR;
+            return NGX_DECLINED;
+        }
+        /* After the type: the size of a FIFO or directory says nothing. */
+        if (st.st_size <= 0 || st.st_size > NGX_AUTOCERT_ACCOUNT_KEY_LIMIT) {
+            ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                          "autocert: account key \"%V%s\" bad size",
+                          &acct->key_path, suffix);
+            return NGX_DECLINED;
         }
         if (st.st_mode & (S_IRWXG | S_IRWXO)) {
             ngx_log_error(NGX_LOG_ERR, acct->log, 0,
                           "autocert: account key \"%V%s\" has group/other "
-                          "permissions (must be 0600)", &acct->key_path,
+                          "permissions (use 0600 or 0400)", &acct->key_path,
                           suffix);
-            return NGX_ERROR;
+            return NGX_DECLINED;
         }
-        if (st.st_uid != ngx_autocert_geteuid()) {
+        owner = ngx_autocert_owner_check(fd, &st, acct->log);
+        if (owner != NGX_OK) {
             ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                          "autocert: account key \"%V%s\" is not owned by "
-                          "the helper user", &acct->key_path, suffix);
-            return NGX_ERROR;
+                          "autocert: account key \"%V%s\" %s",
+                          &acct->key_path, suffix,
+                          owner == NGX_DECLINED
+                          ? "is not owned by the helper user"
+                          : "refused: its owner could not be checked");
+            return owner;
         }
-        pem.len = (size_t) st.st_size;
+        pem->len = (size_t) st.st_size;
         *ino = st.st_ino;
     }
 
-    pem.data = ngx_pnalloc(acct->pool, pem.len);
-    if (pem.data == NULL) {
+    pem->data = ngx_alloc(pem->len, acct->log);
+    if (pem->data == NULL) {
         return NGX_ERROR;
     }
 
-    for (off = 0; off < pem.len; /* void */) {
-        n = ngx_autocert_read(fd, pem.data + off, pem.len - off);
+    for (off = 0; off < pem->len; /* void */) {
+        n = ngx_autocert_read(fd, pem->data + off, pem->len - off);
 
         if (n < 0) {
             if (ngx_autocert_err_is_intr(ngx_errno)) {
                 continue;
             }
-            break;
+            ngx_log_error(NGX_LOG_ERR, acct->log, ngx_errno,
+                          "autocert: read account key \"%V%s\" failed",
+                          &acct->key_path, suffix);
+            ngx_autocert_account_free_pem(pem);
+            return NGX_ERROR;
         }
         if (n == 0) {
             break;                    /* short read -> length mismatch below */
@@ -557,39 +622,41 @@ ngx_autocert_account_read_key(ngx_autocert_account_t *acct, int fd,
                    "autocert: read account key PEM from \"%V%s\", %z bytes",
                    &acct->key_path, suffix, n);
 
-    if (n != (ssize_t) pem.len) {
+    if (n != (ssize_t) pem->len) {
         ngx_log_error(NGX_LOG_ERR, acct->log, 0,
                       "autocert: short read on account key \"%V%s\"",
                       &acct->key_path, suffix);
-        /* pem.len still holds the allocation extent, not the partial fill
+        /* pem->len still holds the allocation extent, not the partial fill
          * length, but the whole buffer was freshly allocated for this read
          * and never held anything else, so wiping the full extent covers
          * whatever bytes did land before the short read. */
-        ngx_http_autocert_cleanse(&pem);
+        ngx_autocert_account_free_pem(pem);
         return NGX_ERROR;
     }
 
-    if (rollover_kid != NULL
-        && ngx_autocert_account_read_marker(acct, &pem, rollover_kid) != NGX_OK)
-    {
-        ngx_http_autocert_cleanse(&pem);
-        ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                      "autocert: invalid pending account rollover marker");
-        return NGX_ERROR;
+    return NGX_OK;
+}
+
+
+void
+ngx_autocert_account_free_pem(ngx_str_t *pem)
+{
+    if (pem->data != NULL) {
+        ngx_http_autocert_cleanse(pem);
+        ngx_free(pem->data);
     }
+    ngx_str_null(pem);
+}
 
-    rc = ngx_http_autocert_key_from_pem(&pem, key);
 
-    /* Last read of the on-disk private key PEM: key_from_pem has parsed it
-     * into an EVP_PKEY that owns its own copy, so the buffer is dead here on
-     * BOTH the success and the parse-failure path. It lives in the account
-     * pool, which is not freed until worker exit. */
-    ngx_http_autocert_cleanse(&pem);
-
+static ngx_int_t
+ngx_autocert_account_parse_key(ngx_autocert_account_t *acct,
+    const char *suffix, ngx_str_t *pem, EVP_PKEY **key)
+{
     /* key_from_pem returns NGX_OK only after assigning a non-NULL *key;
      * the second guard is unreachable with that contract, but fails closed
      * if a future key parser violates it. */
-    if (rc != NGX_OK || *key == NULL) {
+    if (ngx_http_autocert_key_from_pem(pem, key) != NGX_OK || *key == NULL) {
         ngx_log_error(NGX_LOG_ERR, acct->log, 0,
                       "autocert: parse account key \"%V%s\" failed",
                       &acct->key_path, suffix);
@@ -598,6 +665,206 @@ ngx_autocert_account_read_key(ngx_autocert_account_t *acct, int fd,
 
     return NGX_OK;
 }
+
+
+static ngx_int_t
+ngx_autocert_account_read_key(ngx_autocert_account_t *acct, int fd,
+    const char *suffix, EVP_PKEY **key, ngx_file_uniq_t *ino,
+    ngx_str_t *rollover_kid)
+{
+    ngx_int_t  rc;
+    ngx_str_t  pem;
+
+    if (ngx_autocert_account_read_pem(acct, fd, suffix, &pem, ino) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (rollover_kid != NULL
+        && ngx_autocert_account_read_marker(acct, &pem, rollover_kid) != NGX_OK)
+    {
+        ngx_autocert_account_free_pem(&pem);
+        ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                      "autocert: invalid pending account rollover marker");
+        return NGX_ERROR;
+    }
+
+    rc = ngx_autocert_account_parse_key(acct, suffix, &pem, key);
+    ngx_autocert_account_free_pem(&pem);
+
+    return rc;
+}
+
+
+static ngx_int_t
+ngx_autocert_account_check_pem_inline(ngx_autocert_account_t *acct,
+    ngx_str_t *pem)
+{
+    EVP_PKEY  *key = NULL;
+
+    if (ngx_autocert_account_parse_key(acct, "", pem, &key) != NGX_OK) {
+        return NGX_DECLINED;
+    }
+
+    ngx_http_autocert_key_free(key);
+    return NGX_OK;
+}
+
+
+/*
+ * Whether the key can be used. OpenSSL leaves the private number in freed
+ * memory when it parses a key, and every worker gets a copy of the master's
+ * memory. On Unix, initial configuration and master reloads parse the key in
+ * a child process whose memory goes with it.
+ * Returns NGX_DECLINED for a key that cannot be used, NGX_ERROR when that
+ * could not be found out; the reason is logged. The parser does not tell a
+ * lack of memory from a bad key, so the former is NGX_DECLINED too; the key
+ * is refused either way.
+ */
+static ngx_int_t
+ngx_autocert_account_check_pem(ngx_autocert_account_t *acct, ngx_str_t *pem)
+{
+#if (NGX_WIN32)
+
+    /* Each Windows process reads the file as it loads the configuration. */
+    return ngx_autocert_account_check_pem_inline(acct, pem);
+#else
+    int                status;
+    pid_t              pid, rc;
+    sigset_t           set, omask;
+    ngx_err_t          err;
+    ngx_flag_t         changed_action;
+    const char        *failed;
+    struct sigaction   sa, osa;
+    EVP_PKEY          *key = NULL;
+
+    /* A live single process can have threads and handles ACME signing itself.
+     * nginx publishes its first configured cycle after startup checks. */
+    if (ngx_process == NGX_PROCESS_SINGLE && ngx_cycle != NULL
+        && !ngx_is_init_cycle(ngx_cycle))
+    {
+        return ngx_autocert_account_check_pem_inline(acct, pem);
+    }
+
+    /* A SIGCHLD handler can take the result on a reload. Blocking delivery
+     * does not stop an ignored signal or SA_NOCLDWAIT from auto-reaping. */
+    ngx_memzero(&sa, sizeof(struct sigaction));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sigemptyset(&set);
+    sigaddset(&set, SIGCHLD);
+
+    if (sigaction(SIGCHLD, NULL, &osa) == -1
+        || sigprocmask(SIG_BLOCK, &set, &omask) == -1)
+    {
+        ngx_log_error(NGX_LOG_ERR, acct->log, ngx_errno,
+                      "autocert: blocking SIGCHLD failed, account key \"%V\" "
+                      "is not checked", &acct->key_path);
+        return NGX_ERROR;
+    }
+    status = 0;
+    err = 0;
+    failed = NULL;
+    changed_action = osa.sa_handler == SIG_IGN;
+#ifdef SA_NOCLDWAIT
+    changed_action |= (osa.sa_flags & SA_NOCLDWAIT) != 0;
+#endif
+    if (changed_action && sigaction(SIGCHLD, &sa, NULL) == -1) {
+        err = ngx_errno;
+        failed = "setting SIGCHLD disposition";
+        changed_action = 0;
+        goto restore_signals;
+    }
+
+    pid = fork();
+
+    if (pid == 0) {
+        _exit(ngx_autocert_account_parse_key(acct, "", pem, &key) == NGX_OK
+              ? 0 : 1);
+    }
+
+    if (pid == -1) {
+        err = ngx_errno;
+        failed = "fork()";
+
+    } else {
+        do {
+            rc = waitpid(pid, &status, 0);
+            err = ngx_errno;
+        } while (rc == -1 && err == NGX_EINTR);
+
+        if (rc == -1) {
+            failed = "waitpid()";
+        }
+    }
+
+restore_signals:
+
+    if (changed_action && sigaction(SIGCHLD, &osa, NULL) == -1) {
+        err = ngx_errno;
+        failed = "restoring SIGCHLD disposition";
+    }
+    if (sigprocmask(SIG_SETMASK, &omask, NULL) == -1) {
+        err = ngx_errno;
+        failed = "restoring the signal mask";
+    }
+
+    if (failed != NULL) {
+        ngx_log_error(NGX_LOG_ERR, acct->log, err,
+                      "autocert: %s failed, account key \"%V\" is not checked",
+                      failed, &acct->key_path);
+        return NGX_ERROR;
+    }
+
+    if (WIFEXITED(status) && WEXITSTATUS(status) <= 1) {
+        return WEXITSTATUS(status) == 0 ? NGX_OK : NGX_DECLINED;
+    }
+
+    ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                  "autocert: the process that checks account key \"%V\" "
+                  "ended with %s %d", &acct->key_path,
+                  WIFSIGNALED(status) ? "signal" : "code",
+                  WIFSIGNALED(status) ? WTERMSIG(status)
+                                      : WEXITSTATUS(status));
+    return NGX_ERROR;
+#endif
+}
+
+
+ngx_int_t
+ngx_autocert_account_read_file(ngx_str_t *path, ngx_str_t *pem, ngx_log_t *log)
+{
+    int                     fd;
+    ngx_int_t               rc;
+    ngx_file_uniq_t         ino;
+    ngx_autocert_account_t  acct;
+
+    /* A nonblocking open lets fstat reject a FIFO without waiting on it. */
+    fd = ngx_autocert_open_file_path((char *) path->data,
+                                     O_RDONLY | O_NONBLOCK);
+    if (fd == -1) {
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                      "autocert: open account key \"%V\" failed", path);
+        return NGX_DECLINED;
+    }
+
+    ngx_memzero(&acct, sizeof(ngx_autocert_account_t));
+    acct.log = log;
+    acct.key_path = *path;
+
+    rc = ngx_autocert_account_read_pem(&acct, fd, "", pem, &ino);
+    (void) ngx_autocert_close(fd);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    rc = ngx_autocert_account_check_pem(&acct, pem);
+    if (rc != NGX_OK) {
+        ngx_autocert_account_free_pem(pem);
+    }
+
+    return rc;
+}
+
 
 static ngx_int_t
 ngx_autocert_account_write(int fd, ngx_str_t *data)
@@ -612,6 +879,11 @@ ngx_autocert_account_write(int fd, ngx_str_t *data)
                 continue;
             }
 
+            if (n == 0) {
+                /* no progress sets no error code: do not log a stale one */
+                ngx_set_errno(0);
+            }
+
             return NGX_ERROR;
         }
 
@@ -623,10 +895,55 @@ ngx_autocert_account_write(int fd, ngx_str_t *data)
 
 
 /*
+ * Give the staged first key its final name, never replacing a key that is
+ * there. The key is in place once that name exists: a leftover stage is
+ * removed by the next load.
+ */
+static ngx_int_t
+ngx_autocert_account_publish_key(ngx_autocert_account_t *acct, int dfd,
+    const char *leaf)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_autocert_renameat2(dfd, NGX_AUTOCERT_ACCOUNT_KEY_STAGE, dfd, leaf,
+                                RENAME_NOREPLACE);
+
+    if (rc == NGX_DECLINED) {
+        /* No such rename on this kernel or filesystem. */
+        if (ngx_autocert_linkat(dfd, NGX_AUTOCERT_ACCOUNT_KEY_STAGE, dfd, leaf,
+                                0) != 0)
+        {
+            rc = NGX_ERROR;
+
+        } else {
+            if (ngx_autocert_unlinkat(dfd, NGX_AUTOCERT_ACCOUNT_KEY_STAGE, 0)
+                != 0)
+            {
+                ngx_log_error(NGX_LOG_WARN, acct->log, ngx_errno,
+                              "autocert: remove account key stage failed");
+            }
+            rc = NGX_OK;
+        }
+    }
+
+    if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, acct->log, ngx_errno,
+                      "autocert: publish account key \"%V\" failed",
+                      &acct->key_path);
+        (void) ngx_autocert_unlinkat(dfd, NGX_AUTOCERT_ACCOUNT_KEY_STAGE, 0);
+    }
+
+    return rc;
+}
+
+
+/*
  * Persist the account key. dfd is the caller's pinned parent dir fd and leaf
- * the single-component filename relative to it. For a pending key, capture
- * the created inode and require the directory flush to succeed before the
- * caller can submit keyChange. The caller retains ownership of dfd.
+ * the single-component filename relative to it. The key is written and flushed
+ * under the staging name first, so a crash never leaves a partial file under
+ * leaf. For a pending key, capture the created inode and require the directory
+ * flush to succeed before the caller can submit keyChange. The caller retains
+ * ownership of dfd.
  */
 static ngx_int_t
 ngx_autocert_account_save_key(ngx_autocert_account_t *acct, int dfd,
@@ -634,8 +951,7 @@ ngx_autocert_account_save_key(ngx_autocert_account_t *acct, int dfd,
 {
     ngx_str_t    pem, marker = ngx_null_string;
     int          fd;
-    const char  *write_leaf = pending_ino != NULL
-                              ? NGX_AUTOCERT_ACCOUNT_KEY_STAGE : leaf;
+    const char  *write_leaf = NGX_AUTOCERT_ACCOUNT_KEY_STAGE;
 
     if (pending_ino != NULL) {
         marker.len = sizeof(NGX_AUTOCERT_ROLLOVER_TAG
@@ -675,29 +991,29 @@ ngx_autocert_account_save_key(ngx_autocert_account_t *acct, int dfd,
 
     /*
      * Exclusive create at 0600, no symlink follow: never world-readable, never
-     * clobber an existing key, never be redirected through a planted symlink at
-     * the leaf (parent chain is pinned by dfd). O_EXCL is the point — this is
-     * only reached when the load open returned ENOENT, so the file should not
-     * exist; if it now does (race) we bail rather than overwrite.
+     * write into an existing file, never be redirected through a planted
+     * symlink at the leaf (parent chain is pinned by dfd). The load removed a
+     * stage left by a crash, so if the file exists now (race) we bail.
      */
     fd = ngx_autocert_openat_mode(dfd, write_leaf,
                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd == -1) {
         ngx_log_error(NGX_LOG_ERR, acct->log, ngx_errno,
-                      "autocert: create account key \"%V\" failed",
+                      "autocert: create account key stage \""
+                      NGX_AUTOCERT_ACCOUNT_KEY_STAGE "\" for \"%V\" failed",
                       &acct->key_path);
         ngx_http_autocert_cleanse(&pem);
         return NGX_ERROR;
     }
 
     /*
-     * Force the perms rather than trusting the create mode. On POSIX O_CREAT
-     * honours umask, so a permissive umask would widen the key; on win32 the
-     * mode argument is not applied at creation at all (NtCreateFile takes a
-     * security descriptor, and the file lands with the parent directory's
-     * inherited DACL) and ngx_autocert_fchmod() is the ONLY thing that
-     * narrows it to the owner. Without this the account key would be readable
-     * by whatever the store directory grants, and the load path's own
+     * Force the perms rather than trusting the create mode. On POSIX a umask
+     * only removes bits: this restores owner bits under a restrictive one. On
+     * win32 the mode argument is not applied at creation at all (NtCreateFile
+     * takes a security descriptor, and the file lands with the parent
+     * directory's inherited DACL) and ngx_autocert_fchmod() is the ONLY thing
+     * that narrows it to the owner. Without this the account key would be
+     * readable by whatever the store directory grants, and the load path's own
      * group/other guard would then reject the key this function just wrote.
      * Same reasoning and same placement as ngx_autocert_order_write_tmp_at().
      */
@@ -730,9 +1046,9 @@ ngx_autocert_account_save_key(ngx_autocert_account_t *acct, int dfd,
      * path from here on is covered by construction. */
     ngx_http_autocert_cleanse(&pem);
 
-    /* Durably persist before close: the O_EXCL load path only regenerates on
-     * ENOENT, so a crash that left a zero/partial key would be refused forever.
-     * fsync the file (EINTR-retried). */
+    /* Durably persist before the key gets its final name: the load path only
+     * regenerates on ENOENT, so a zero/partial key there would be refused
+     * forever. fsync the file (EINTR-retried). */
     while (ngx_autocert_fsync(fd) != 0) {
         if (ngx_autocert_err_is_intr(ngx_errno)) {
             continue;
@@ -750,7 +1066,8 @@ ngx_autocert_account_save_key(ngx_autocert_account_t *acct, int dfd,
 
         if (ngx_autocert_fstat(fd, &st) == -1) {
             ngx_log_error(NGX_LOG_ERR, acct->log, ngx_errno,
-                          "autocert: stat pending account key failed");
+                          "autocert: stat pending account key failed: \"%V\"",
+                          &acct->key_path);
             (void) ngx_autocert_close(fd);
             (void) ngx_autocert_unlinkat(dfd, write_leaf, 0);
             return NGX_ERROR;
@@ -782,6 +1099,9 @@ ngx_autocert_account_save_key(ngx_autocert_account_t *acct, int dfd,
             (void) ngx_autocert_unlinkat(dfd, leaf, 0);
             return NGX_ERROR;
         }
+
+    } else if (ngx_autocert_account_publish_key(acct, dfd, leaf) != NGX_OK) {
+        return NGX_ERROR;
     }
 
     /* The initial key keeps its best-effort directory flush. A rollover
@@ -815,9 +1135,9 @@ ngx_autocert_account_save_key(ngx_autocert_account_t *acct, int dfd,
 
 
 /*
- * Allocate a per-step request on its own pool and launch it. The request pool
- * is the request's `data` so the step handler can destroy it after copying out
- * what it needs.
+ * Allocate a per-step request on its own pool and launch it. The pool is
+ * req->pool, req->data is the account; the step handler destroys the pool
+ * after copying out what it needs.
  */
 static ngx_int_t
 ngx_autocert_account_start(ngx_autocert_account_t *acct, ngx_str_t *method,
@@ -826,6 +1146,7 @@ ngx_autocert_account_start(ngx_autocert_account_t *acct, ngx_str_t *method,
 {
     ngx_pool_t                   *pool;
     ngx_autocert_acme_request_t  *req;
+    ngx_uint_t                    answered;
 
     pool = ngx_create_pool(NGX_MIN_POOL_SIZE, acct->log);
     if (pool == NULL) {
@@ -848,7 +1169,13 @@ ngx_autocert_account_start(ngx_autocert_account_t *acct, ngx_str_t *method,
     req->handler = handler;
     req->data = acct;
 
+    /* Until this request gets a reply, the CA has not answered. One that is
+     * not sent says nothing about the CA. */
+    answered = acct->answered;
+    acct->answered = 0;
+
     if (ngx_autocert_acme_request(req) != NGX_OK) {
+        acct->answered = answered;
         ngx_destroy_pool(pool);
         return NGX_ERROR;
     }
@@ -857,15 +1184,50 @@ ngx_autocert_account_start(ngx_autocert_account_t *acct, ngx_str_t *method,
 }
 
 
+/* Note for the driver's retry delay whether the CA answered, and the longest
+ * delay an error response asked for: of this bootstrap, or the one that said
+ * that the account is lost. */
+static void
+ngx_autocert_account_note_reply(ngx_autocert_account_t *acct,
+    ngx_autocert_acme_request_t *req)
+{
+    ngx_str_t  *ra;
+    ngx_int_t   secs;
+
+    /* The request that post_fail() makes up has no status, or the 429 of a
+     * newNonce answer already noted here. It must not hide that answer. */
+    if (req->status != 0) {
+        acct->answered = 1;
+    }
+
+    if (req->status < 400) {
+        return;
+    }
+
+    ra = ngx_autocert_acme_header(req, "Retry-After");
+    if (ra == NULL) {
+        return;
+    }
+
+    secs = ngx_autocert_order_retry_delay(ra, ngx_time());
+    if (secs != NGX_ERROR && secs > acct->retry_after) {
+        acct->retry_after = secs;
+    }
+}
+
+
 static void
 ngx_autocert_account_directory_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
 {
+    ngx_uint_t                  status;
     ngx_autocert_account_t     *acct = req->data;
     ngx_autocert_json_value_t  *root;
     ngx_str_t                   nn, na, kc, ri;
     ngx_str_t                   scheme = ngx_string("https://");
     ngx_int_t                   ok = NGX_ERROR;
+
+    ngx_autocert_account_note_reply(acct, req);
 
     if (rc == NGX_OK && req->status == 200) {
         root = ngx_autocert_json_parse(req->pool, req->body_out.data,
@@ -896,8 +1258,10 @@ ngx_autocert_account_directory_done(ngx_autocert_acme_request_t *req,
                  * URL leaves rollover off for this CA. */
                 && ngx_autocert_account_url_comparable(&kc))
             {
-                (void) ngx_autocert_account_dup(acct, &acct->key_change_url,
-                                                &kc);
+                /* Without memory for it, fail and retry: the CA has the
+                 * endpoint, so rollover is not off. */
+                ok = ngx_autocert_account_dup(acct, &acct->key_change_url,
+                                              &kc);
             }
 
             /* PQC-11c: RFC 9773 renewalInfo, optional. The CertID is
@@ -912,17 +1276,24 @@ ngx_autocert_account_directory_done(ngx_autocert_acme_request_t *req,
                 && ngx_autocert_acme_url_allowed(acct->client, req->pool, &ri)
                 && ngx_autocert_account_url_comparable(&ri))
             {
-                (void) ngx_autocert_account_dup(acct, &acct->renewal_info_url,
-                                                &ri);
+                /* As for keyChange: the CA has ARI, so do not run without. */
+                if (ngx_autocert_account_dup(acct, &acct->renewal_info_url,
+                                             &ri)
+                    != NGX_OK)
+                {
+                    ok = NGX_ERROR;
+                }
             }
         }
     }
 
+    status = req->status;
     ngx_destroy_pool(req->pool);
 
     if (ok != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                      "autocert: ACME directory missing/invalid endpoints");
+                      "autocert: ACME directory missing/invalid endpoints, "
+                      "or out of memory (rc %i, status %ui)", rc, status);
         ngx_autocert_account_finish(acct, NGX_ERROR);
         return;
     }
@@ -946,11 +1317,14 @@ ngx_autocert_account_directory_done(ngx_autocert_acme_request_t *req,
 static void
 ngx_autocert_account_nonce_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 {
+    ngx_uint_t               status;
     ngx_autocert_account_t  *acct = req->data;
     ngx_str_t               *nonce;
     ngx_int_t                ok = NGX_ERROR;
 
-    /* newNonce replies 200 (GET) or 204 (HEAD); either way the nonce is in the
+    ngx_autocert_account_note_reply(acct, req);
+
+    /* newNonce replies 200 (HEAD) or 204 (GET); either way the nonce is in the
      * Replay-Nonce header. */
     if (rc == NGX_OK && (req->status == 200 || req->status == 204)) {
         nonce = ngx_autocert_acme_header(req, "Replay-Nonce");
@@ -961,11 +1335,13 @@ ngx_autocert_account_nonce_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         }
     }
 
+    status = req->status;
     ngx_destroy_pool(req->pool);
 
     if (ok != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                      "autocert: no Replay-Nonce from newNonce");
+                      "autocert: no Replay-Nonce from newNonce, or an "
+                      "unusable one (rc %i, status %ui)", rc, status);
         ngx_autocert_account_finish(acct, NGX_ERROR);
         return;
     }
@@ -1109,7 +1485,8 @@ done:
 /*
  * Build and send the newAccount JWS POST. The protected header carries the
  * public JWK (newAccount is a JWK-signed request, not kid-signed), the alg, the
- * nonce and the target URL; the payload agrees to the ToS.
+ * nonce and the target URL. The payload agrees to the ToS, or asks only for an
+ * existing account (recovery and the lookup).
  */
 static ngx_int_t
 ngx_autocert_account_post_account(ngx_autocert_account_t *acct)
@@ -1154,7 +1531,8 @@ ngx_autocert_account_post_account(ngx_autocert_account_t *acct)
     }
 
     /*
-     * The newAccount payload carries ToS agreement plus two optional members:
+     * The newAccount payload is onlyReturnExisting in recovery and in the
+     * lookup, else ToS agreement plus two optional members:
      *  - contact:["mailto:<email>"] (audit LOW) when an account email is set;
      *  - externalAccountBinding:<JWS> (M15, RFC 8555 §7.3.4) when EAB is set.
      * EAB is sent ONLY on newAccount — kid-signed POSTs never carry it. Both
@@ -1164,12 +1542,12 @@ ngx_autocert_account_post_account(ngx_autocert_account_t *acct)
      *   {"termsOfServiceAgreed":true[,"contact":[...]]
      *   [,"externalAccountBinding":...]}
      */
-    if (acct->recovery != NULL) {
+    if (acct->recovery != NULL || acct->lookup) {
         ngx_str_set(&payload, "{\"onlyReturnExisting\":true}");
 
     } else if (acct->email.len != 0 || acct->eab_kid.len != 0) {
         ngx_str_t  contact = ngx_null_string;
-        size_t     contact_size;
+        size_t     payload_size;
 
         if (acct->email.len != 0) {
             if (!ngx_autocert_account_json_safe(&acct->email)) {
@@ -1197,11 +1575,11 @@ ngx_autocert_account_post_account(ngx_autocert_account_t *acct)
             ngx_str_null(&eab);
         }
 
-        contact_size =
-            sizeof( "{\"termsOfServiceAgreed\":true}" ) - 1 + contact.len +
-            ( eab.len ? sizeof( ",\"externalAccountBinding\":" ) - 1 + eab.len
-                      : 0 );
-        payload.data = ngx_pnalloc(acct->pool, contact_size);
+        payload_size = sizeof("{\"termsOfServiceAgreed\":true}") - 1
+                       + contact.len
+                       + (eab.len ? sizeof(",\"externalAccountBinding\":") - 1
+                                    + eab.len : 0);
+        payload.data = ngx_pnalloc(acct->pool, payload_size);
         if (payload.data == NULL) {
             return NGX_ERROR;
         }
@@ -1259,14 +1637,19 @@ ngx_autocert_account_post_account(ngx_autocert_account_t *acct)
 /* Check the names against the keys just probed before changing either name. */
 static ngx_uint_t
 ngx_autocert_account_key_unchanged(int dfd, const char *leaf,
-    ngx_file_uniq_t ino)
+    ngx_file_uniq_t ino, ngx_log_t *log)
 {
     ngx_autocert_stat_t  st;
 
-    return ngx_autocert_fstatat(dfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0
-           && S_ISREG(st.st_mode) && st.st_ino == ino
+    if (ngx_autocert_fstatat(dfd, leaf, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                      "autocert: stat of \"%s\" failed", leaf);
+        return 0;
+    }
+
+    return S_ISREG(st.st_mode) && st.st_ino == ino
            && (st.st_mode & (S_IRWXG | S_IRWXO)) == 0
-           && st.st_uid == ngx_autocert_geteuid();
+           && ngx_autocert_owner_check_at(dfd, leaf, &st, log) == NGX_OK;
 }
 
 
@@ -1296,6 +1679,9 @@ ngx_autocert_account_key_contents_unchanged(ngx_autocert_account_t *acct,
     fd = ngx_autocert_openat(recovery->dfd, leaf,
                             O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd == -1) {
+        ngx_log_error(NGX_LOG_ERR, acct->log, ngx_errno,
+                      "autocert: open account key \"%V%s\" failed",
+                      &acct->key_path, suffix);
         return 0;
     }
     if (ngx_autocert_account_read_key(acct, fd, suffix, &key, &ino,
@@ -1311,6 +1697,11 @@ ngx_autocert_account_key_contents_unchanged(ngx_autocert_account_t *acct,
         if (ctx != NULL) {
             same = EVP_PKEY_pairwise_check(ctx) == 1;
             EVP_PKEY_CTX_free(ctx);
+        }
+        if (!same) {
+            ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                          "autocert: pairwise check of account key \"%V%s\" "
+                          "failed", &acct->key_path, suffix);
         }
     }
     (void) ngx_autocert_close(fd);
@@ -1331,10 +1722,10 @@ ngx_autocert_account_resolve_pending(ngx_autocert_account_t *acct,
     ngx_int_t                        rc;
 
     if (!ngx_autocert_account_key_unchanged(dfd, "account.key",
-                                            recovery->key_ino)
+                                            recovery->key_ino, acct->log)
         || !ngx_autocert_account_key_unchanged(dfd,
                                      NGX_AUTOCERT_ACCOUNT_KEY_NEXT,
-                                     recovery->next_ino)
+                                     recovery->next_ino, acct->log)
         || !ngx_autocert_account_key_contents_unchanged(acct, 0)
         || !ngx_autocert_account_key_contents_unchanged(acct, 1))
     {
@@ -1419,35 +1810,45 @@ ngx_autocert_account_recovery_member(ngx_autocert_json_value_t *root,
 }
 
 
+/* The one header with this name: NGX_DECLINED if absent, NGX_ERROR if it is
+ * repeated. */
 static ngx_int_t
-ngx_autocert_account_location(ngx_autocert_acme_request_t *req,
-    ngx_str_t **loc)
+ngx_autocert_account_single_header(ngx_autocert_acme_request_t *req,
+    const char *name, ngx_str_t **value)
 {
     ngx_autocert_acme_header_t  *h;
     ngx_uint_t                  i;
-    const ngx_str_t             name = ngx_string("Location");
+    size_t                      len = ngx_strlen(name);
 
     /* A successful ACME response has an allocated header array: the parser
      * creates it before returning NGX_DONE. NULL is unreachable here after
      * rc == NGX_OK; retain this guard for a future parser contract change. */
-    *loc = NULL;
+    *value = NULL;
     if (req->headers == NULL) {
         return NGX_ERROR;
     }
 
     h = req->headers->elts;
     for (i = 0; i < req->headers->nelts; i++) {
-        if (h[i].name.len == name.len
-            && ngx_strncasecmp(h[i].name.data, name.data, name.len) == 0)
+        if (h[i].name.len == len
+            && ngx_strncasecmp(h[i].name.data, (u_char *) name, len) == 0)
         {
-            if (*loc != NULL) {
+            if (*value != NULL) {
                 return NGX_ERROR;
             }
-            *loc = &h[i].value;
+            *value = &h[i].value;
         }
     }
 
-    return *loc == NULL ? NGX_DECLINED : NGX_OK;
+    return *value == NULL ? NGX_DECLINED : NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_autocert_account_location(ngx_autocert_acme_request_t *req,
+    ngx_str_t **loc)
+{
+    return ngx_autocert_account_single_header(req, "Location", loc);
 }
 
 
@@ -1624,17 +2025,23 @@ ngx_autocert_account_recover_done(ngx_autocert_acme_request_t *req,
                    && ngx_autocert_account_recovery_member(root, "type",
                        "urn:ietf:params:acme:error:badNonce"))
         {
+            acct->register_retried = 1;
             nonce = ngx_autocert_acme_header(req, "Replay-Nonce");
             if (nonce != NULL
                 && ngx_autocert_account_set_nonce(acct, nonce) == NGX_OK)
             {
-                acct->register_retried = 1;
                 ngx_destroy_pool(req->pool);
                 if (ngx_autocert_account_post_account(acct) != NGX_OK) {
                     ngx_autocert_account_finish(acct, NGX_ERROR);
                 }
-                return;
+
+            } else {
+                ngx_destroy_pool(req->pool);
+                if (ngx_autocert_account_fetch_register_nonce(acct) != NGX_OK) {
+                    ngx_autocert_account_finish(acct, NGX_ERROR);
+                }
             }
+            return;
 
         } else if (ngx_autocert_account_recovery_member(root, "type",
                        "urn:ietf:params:acme:error:badSignatureAlgorithm"))
@@ -1643,8 +2050,8 @@ ngx_autocert_account_recover_done(ngx_autocert_acme_request_t *req,
                     ? acct->recovery->next_key : acct->key, "ML-DSA-65"))
             {
                 /* The CA refuses ML-DSA-65 signatures, so no retry in this
-                 * worker can succeed. Both files stay; a reload checks
-                 * again. */
+                 * worker can succeed: with a marker the pending key is
+                 * ML-DSA-65 too. Both files stay; a reload checks again. */
                 result = NGX_DECLINED;
 
             } else if (!acct->recovery->probe_next
@@ -1694,8 +2101,10 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
 {
     ngx_autocert_account_t  *acct = req->data;
-    ngx_str_t               *loc;
+    ngx_str_t               *loc, *nonce;
     ngx_int_t                result = NGX_ERROR;
+
+    ngx_autocert_account_note_reply(acct, req);
 
     if (acct->recovery != NULL) {
         ngx_autocert_account_recover_done(req, rc);
@@ -1709,8 +2118,6 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
         if (loc != NULL && loc->len > 0
             && ngx_autocert_account_dup(acct, &acct->kid, loc) == NGX_OK)
         {
-            ngx_str_t  *nonce;
-
             /* Capture the fresh Replay-Nonce so the first kid-signed POST
              * (newOrder) doesn't reuse the spent registration nonce and burn
              * its only badNonce retry. A missing header isn't fatal — the
@@ -1724,17 +2131,71 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
         }
     }
 
+    if (result != NGX_OK && rc == NGX_OK && acct->lookup
+        && req->status >= 400 && req->status < 500)
+    {
+        ngx_str_t  type = ngx_autocert_account_problem_type(req);
+        static const ngx_str_t  unknown =
+            ngx_string("urn:ietf:params:acme:error:accountDoesNotExist");
+        /* RFC 8555 7.3.4: the answer to a request without a binding. */
+        static const ngx_str_t  unbound =
+            ngx_string("urn:ietf:params:acme:error:externalAccountRequired");
+
+        if ((type.len == unknown.len
+             && ngx_memcmp(type.data, unknown.data, type.len) == 0)
+            || (type.len == unbound.len
+                && ngx_memcmp(type.data, unbound.data, type.len) == 0))
+        {
+            acct->lookup = 0;
+            acct->register_retried = 0;
+
+            ngx_log_error(NGX_LOG_NOTICE, acct->log, 0,
+                          "autocert: the CA names no account for \"%V\", "
+                          "registering one", &acct->key_path);
+
+            nonce = ngx_autocert_acme_header(req, "Replay-Nonce");
+            rc = nonce != NULL ? ngx_autocert_account_set_nonce(acct, nonce)
+                               : NGX_DECLINED;
+            ngx_destroy_pool(req->pool);
+
+            rc = rc == NGX_OK ? ngx_autocert_account_post_account(acct)
+                              : ngx_autocert_account_fetch_register_nonce(acct);
+            if (rc != NGX_OK) {
+                ngx_autocert_account_finish(acct, NGX_ERROR);
+            }
+            return;
+        }
+    }
+
     /*
      * newAccount is a one-shot POST (its own JWK-signed path, not the M6a
      * kid-signed primitive), so it didn't share that path's badNonce retry.
      * A fresh ACME server occasionally rejects the first nonce (badNonce) —
-     * re-fetch newNonce and re-POST newAccount once. (This is why CI previously
-     * needed PEBBLE_WFE_NONCEREJECT=0.)
+     * re-POST newAccount once with the nonce from the error (RFC 8555 s6.5),
+     * or with one from newNonce if the error has none that is usable. (This is
+     * why CI previously needed PEBBLE_WFE_NONCEREJECT=0.)
      */
     if (result != NGX_OK && !acct->register_retried
         && ngx_autocert_account_is_bad_nonce(req))
     {
         acct->register_retried = 1;
+
+        nonce = ngx_autocert_acme_header(req, "Replay-Nonce");
+        if (nonce != NULL
+            && ngx_autocert_account_set_nonce(acct, nonce) == NGX_OK)
+        {
+            ngx_destroy_pool(req->pool);
+
+            ngx_log_error(NGX_LOG_INFO, acct->log, 0,
+                          "autocert: newAccount badNonce, retrying with the "
+                          "nonce from the error");
+
+            if (ngx_autocert_account_post_account(acct) != NGX_OK) {
+                ngx_autocert_account_finish(acct, NGX_ERROR);
+            }
+            return;
+        }
+
         ngx_destroy_pool(req->pool);
 
         ngx_log_error(NGX_LOG_NOTICE, acct->log, 0,
@@ -1760,9 +2221,9 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
         static const ngx_str_t  bad_algorithm =
             ngx_string("urn:ietf:params:acme:error:badSignatureAlgorithm");
 
-        ngx_log_error( NGX_LOG_ERR, acct->log, 0,
-                       "autocert: newAccount failed, status %ui: %V",
-                       req->status, &safe_body );
+        ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                      "autocert: newAccount failed, status %ui: %V",
+                      req->status, &safe_body);
         ngx_autocert_account_log_problem_type(acct, &type);
 
         if (rc == NGX_OK && req->status >= 400 && req->status < 500
@@ -1775,20 +2236,30 @@ ngx_autocert_account_register_done(ngx_autocert_acme_request_t *req,
     }
 
 #if (NGX_THREADS)
-    if (result == NGX_OK && acct->rollover_new
-        && acct->key_change_url.len != 0
-        && ngx_http_autocert_key_curve_name(acct->key) != NULL
-        && ngx_autocert_account_rollover(acct, req) == NGX_OK)
+    if (result == NGX_OK && acct->rollover && acct->rollover_new
+        && ngx_http_autocert_key_curve_name(acct->key) != NULL)
     {
-        ngx_destroy_pool(req->pool);
-        return;
+        if (acct->key_change_url.len == 0) {
+            /* The CA offers no rollover, so there is none to wait for. */
+            ngx_log_error(NGX_LOG_WARN, acct->log, 0,
+                          "autocert: no usable keyChange URL in the CA "
+                          "directory, the account keeps its old key");
+
+        } else {
+            /* A rollover that cannot start holds the CA: no order runs with
+             * the old key while the operator asked for the new one. */
+            result = ngx_autocert_account_rollover(acct, req);
+            if (result == NGX_OK) {
+                ngx_destroy_pool(req->pool);
+                return;
+            }
+        }
     }
 #endif
 
     ngx_destroy_pool(req->pool);
     ngx_autocert_account_finish(acct, result);
 }
-
 
 
 static ngx_int_t
@@ -1812,9 +2283,12 @@ static void
 ngx_autocert_account_register_renonce_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
 {
+    ngx_uint_t               status;
     ngx_autocert_account_t  *acct = req->data;
     ngx_str_t               *nonce;
     ngx_int_t                ok = NGX_ERROR;
+
+    ngx_autocert_account_note_reply(acct, req);
 
     if (rc == NGX_OK && (req->status == 200 || req->status == 204)) {
         nonce = ngx_autocert_acme_header(req, "Replay-Nonce");
@@ -1825,11 +2299,13 @@ ngx_autocert_account_register_renonce_done(ngx_autocert_acme_request_t *req,
         }
     }
 
+    status = req->status;
     ngx_destroy_pool(req->pool);
 
     if (ok != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                      "autocert: no Replay-Nonce on newAccount retry");
+                      "autocert: no Replay-Nonce on newAccount retry, or "
+                      "an unusable one (rc %i, status %ui)", rc, status);
         ngx_autocert_account_finish(acct, NGX_ERROR);
         return;
     }
@@ -1847,12 +2323,12 @@ static void ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc);
 static void ngx_autocert_account_renonce_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc);
-static ngx_uint_t ngx_autocert_account_is_bad_nonce(
-    ngx_autocert_acme_request_t *req);
+static ngx_int_t ngx_autocert_account_fetch_post_nonce(
+    ngx_autocert_account_t *acct);
 static void ngx_autocert_account_post_fail(ngx_autocert_account_t *acct,
     ngx_uint_t bad_nonce_retry_not_sent);
-static ngx_int_t ngx_autocert_account_set_nonce(ngx_autocert_account_t *acct,
-    ngx_str_t *nonce);
+static void ngx_autocert_account_note_lost(ngx_autocert_account_t *acct,
+    ngx_autocert_acme_request_t *req);
 
 
 /*
@@ -2001,9 +2477,10 @@ ngx_autocert_account_set_nonce(ngx_autocert_account_t *acct, ngx_str_t *nonce)
 }
 
 
-ngx_int_t
-ngx_autocert_account_post(ngx_autocert_account_t *acct, ngx_str_t *url,
-    ngx_str_t *payload, ngx_autocert_acme_handler_pt handler, void *data)
+static ngx_int_t
+ngx_autocert_account_submit(ngx_autocert_account_t *acct, ngx_str_t *url,
+    ngx_str_t *payload, ngx_str_t *accept,
+    ngx_autocert_acme_handler_pt handler, void *data)
 {
     if (acct->kid.len == 0 || acct->key == NULL) {
         ngx_log_error(NGX_LOG_ERR, acct->log, 0,
@@ -2048,8 +2525,11 @@ ngx_autocert_account_post(ngx_autocert_account_t *acct, ngx_str_t *url,
     }
     ngx_memcpy(acct->post_url.data, url->data, url->len);
     acct->post_url.len = url->len;
-    ngx_memcpy(acct->post_payload.data, payload->data, payload->len);
+    if (payload->len != 0) {       /* POST-as-GET: data is NULL */
+        ngx_memcpy(acct->post_payload.data, payload->data, payload->len);
+    }
     acct->post_payload.len = payload->len;
+    acct->post_accept = *accept;
 
     acct->post_handler = handler;
     acct->post_data = data;
@@ -2079,7 +2559,12 @@ ngx_autocert_account_post(ngx_autocert_account_t *acct, ngx_str_t *url,
     acct->post_fail_req->pool = acct->post_fail_pool;
     acct->post_fail_req->log = acct->log;
 
-    if (ngx_autocert_account_send_post(acct) != NGX_OK) {
+    /* No nonce is left when the last newNonce request for a POST failed. */
+    if ((acct->nonce.len == 0
+         ? ngx_autocert_account_fetch_post_nonce(acct)
+         : ngx_autocert_account_send_post(acct))
+        != NGX_OK)
+    {
         ngx_destroy_pool(acct->post_fail_pool);
         acct->post_fail_pool = NULL;
         acct->post_fail_req = NULL;
@@ -2089,6 +2574,29 @@ ngx_autocert_account_post(ngx_autocert_account_t *acct, ngx_str_t *url,
     }
 
     return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_autocert_account_post(ngx_autocert_account_t *acct, ngx_str_t *url,
+    ngx_str_t *payload, ngx_autocert_acme_handler_pt handler, void *data)
+{
+    ngx_str_t  accept = ngx_null_string;
+
+    return ngx_autocert_account_submit(acct, url, payload, &accept, handler,
+                                       data);
+}
+
+
+ngx_int_t
+ngx_autocert_account_post_chain(ngx_autocert_account_t *acct, ngx_str_t *url,
+    ngx_autocert_acme_handler_pt handler, void *data)
+{
+    ngx_str_t  empty = ngx_null_string;
+    ngx_str_t  accept = ngx_string("application/pem-certificate-chain");
+
+    return ngx_autocert_account_submit(acct, url, &empty, &accept, handler,
+                                       data);
 }
 
 
@@ -2157,6 +2665,7 @@ ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
     {
         ngx_pool_t                   *pool;
         ngx_autocert_acme_request_t  *req;
+        ngx_uint_t                    answered;
 
         pool = ngx_create_pool(NGX_MIN_POOL_SIZE, acct->log);
         if (pool == NULL) {
@@ -2174,6 +2683,7 @@ ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
         req->log = acct->log;
         req->method = post;
         req->content_type = ctype;
+        req->accept = acct->post_accept;
         req->handler = ngx_autocert_account_post_done;
         req->data = acct;
 
@@ -2192,7 +2702,12 @@ ngx_autocert_account_send_post(ngx_autocert_account_t *acct)
         ngx_memcpy(req->body.data, jws.data, jws.len);
         req->body.len = jws.len;
 
+        /* An answer to an earlier request does not count for this one. */
+        answered = acct->answered;
+        acct->answered = 0;
+
         if (ngx_autocert_acme_request(req) != NGX_OK) {
+            acct->answered = answered;
             ngx_destroy_pool(pool);
             return NGX_ERROR;
         }
@@ -2312,7 +2827,8 @@ ngx_autocert_account_log_problem_type(ngx_autocert_account_t *acct,
 /*
  * Deliver a terminal failure to the caller's post handler. The contract gives
  * the caller a non-NULL req carrying its own post_data (so its handler can read
- * req->data and finish its state machine); status 0 marks "no HTTP response".
+ * req->data and finish its state machine); status 0 marks "no HTTP response",
+ * 429 such an answer to newNonce without a usable delay.
  * The caller owns and destroys req->pool, as on the success path.
  */
 static void
@@ -2352,10 +2868,38 @@ ngx_autocert_account_post_fail(ngx_autocert_account_t *acct,
     }
 
     req->data = data;
-    req->status = 0;
     req->bad_nonce_retry_not_sent = bad_nonce_retry_not_sent;
 
     handler(req, NGX_ERROR);
+}
+
+
+/* RFC 8555 s6.7: a CA that dropped the account answers every signed request
+ * with this error. The driver acts on it when the order ends. During the
+ * bootstrap only the recovery probes decide about the account. */
+static void
+ngx_autocert_account_note_lost(ngx_autocert_account_t *acct,
+    ngx_autocert_acme_request_t *req)
+{
+    if (!acct->done) {
+        return;
+    }
+
+    if (req->status >= 200 && req->status < 300) {
+        acct->lost = 0;
+
+    } else if (req->status >= 400 && req->status < 500
+               && req->body_out.len != 0
+               && ngx_autocert_account_recovery_member(
+                      ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                              req->body_out.len),
+                      "type",
+                      "urn:ietf:params:acme:error:accountDoesNotExist"))
+    {
+        acct->lost = 1;
+        acct->retry_after = 0;      /* drop a hint from the bootstrap */
+        ngx_autocert_account_note_reply(acct, req);
+    }
 }
 
 
@@ -2364,6 +2908,7 @@ ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 {
     ngx_autocert_account_t  *acct = req->data;
     ngx_str_t               *nonce;
+    ngx_uint_t               fresh = 0;
 
     /* Refresh the account nonce from any response that carries one (success or
      * error — ACME returns a fresh nonce on most replies). Stored in the
@@ -2374,56 +2919,54 @@ ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     if (rc == NGX_OK || req->headers_done) {
         nonce = ngx_autocert_acme_header(req, "Replay-Nonce");
         if (nonce != NULL && nonce->len > 0) {
-            (void) ngx_autocert_account_set_nonce(acct, nonce);
+            fresh = ngx_autocert_account_set_nonce(acct, nonce) == NGX_OK;
         }
     }
 
-    /* badNonce: re-fetch newNonce and retry the same POST once. */
+    /* badNonce: retry the same POST once with the nonce from the error (RFC
+     * 8555 s6.5), or with one from newNonce if the error has none that is
+     * usable. */
     if (rc == NGX_OK && !acct->post_retried
         && ngx_autocert_account_is_bad_nonce(req))
     {
         acct->post_retried = 1;
+        acct->answered = 1;     /* holds if the retry cannot be sent */
         ngx_destroy_pool(req->pool);
 
-        ngx_log_error(
-            NGX_LOG_NOTICE, acct->log, 0,
-            "autocert: badNonce, re-fetching nonce and retrying POST" );
+        if (fresh) {
+            ngx_log_error(NGX_LOG_INFO, acct->log, 0,
+                          "autocert: badNonce, retrying POST with the nonce "
+                          "from the error");
 
-        {
-            ngx_pool_t                   *pool;
-            ngx_autocert_acme_request_t  *nreq;
-            ngx_str_t                     get = ngx_string("GET");
-
-            pool = ngx_create_pool(NGX_MIN_POOL_SIZE, acct->log);
-            if (pool == NULL) {
-                ngx_autocert_account_post_fail(acct, 1);
-                return;
-            }
-            nreq = ngx_pcalloc(pool, sizeof(ngx_autocert_acme_request_t));
-            if (nreq == NULL) {
-                ngx_destroy_pool(pool);
-                ngx_autocert_account_post_fail(acct, 1);
-                return;
-            }
-            nreq->client = acct->client;
-            nreq->pool = pool;
-            nreq->log = acct->log;
-            nreq->method = get;
-            nreq->url = acct->new_nonce_url;
-            nreq->handler = ngx_autocert_account_renonce_done;
-            nreq->data = acct;
-
-            if (ngx_autocert_acme_request(nreq) != NGX_OK) {
-                ngx_destroy_pool(pool);
+            if (ngx_autocert_account_send_post(acct) != NGX_OK) {
+                ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                              "autocert: badNonce retry failed");
                 ngx_autocert_account_post_fail(acct, 1);
             }
+            return;
+        }
+
+        ngx_log_error(NGX_LOG_NOTICE, acct->log, 0,
+                      "autocert: badNonce, re-fetching nonce and retrying "
+                      "POST");
+
+        /* The CA refused this nonce. Keep none, so a failed newNonce request
+         * leaves the next POST to fetch one. */
+        ngx_str_null(&acct->nonce);
+
+        if (ngx_autocert_account_fetch_post_nonce(acct) != NGX_OK) {
+            ngx_autocert_account_post_fail(acct, 1);
         }
         return;
     }
 
-    /* Terminal success: hand the finished request to the caller, then it owns
-     * req->pool (it must destroy it). Release the per-POST signing pool and the
-     * unused reserved failure pool first. */
+    if (rc == NGX_OK) {
+        ngx_autocert_account_note_lost(acct, req);
+    }
+
+    /* Terminal result, success or failure: hand the finished request to the
+     * caller, then it owns req->pool (it must destroy it). Release the
+     * per-POST signing pool and the unused reserved failure pool first. */
     if (acct->post_pool) {
         ngx_destroy_pool(acct->post_pool);
         acct->post_pool = NULL;
@@ -2436,7 +2979,8 @@ ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 
     /* The request carried acct as its data (this handler reads it); hand the
      * caller's own context back through req->data so the caller's handler sees
-     * what it passed to ngx_autocert_account_post(). */
+     * what it passed to ngx_autocert_account_post(). That handler can end the
+     * order and free a lost account: acct is not valid after it. */
     req->data = acct->post_data;
 
     if (acct->post_handler) {
@@ -2447,13 +2991,46 @@ ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 }
 
 
+/* GET newNonce, then send the pending POST with the reply's nonce. */
+static ngx_int_t
+ngx_autocert_account_fetch_post_nonce(ngx_autocert_account_t *acct)
+{
+    ngx_str_t  get = ngx_string("GET");
+    ngx_str_t  empty = ngx_null_string;
+
+    return ngx_autocert_account_start(acct, &get, &acct->new_nonce_url,
+                                      &empty, &empty,
+                                      ngx_autocert_account_renonce_done);
+}
+
+
 static void
 ngx_autocert_account_renonce_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
 {
     ngx_autocert_account_t  *acct = req->data;
-    ngx_str_t               *nonce;
-    ngx_int_t                ok = NGX_ERROR;
+    ngx_str_t               *nonce, *ra;
+    ngx_int_t                ok = NGX_ERROR, secs;
+
+    ngx_autocert_account_note_reply(acct, req);
+
+    /* RFC 8555 s6.6: the order must wait too, as after the same answer to its
+     * POST. It only gets the reserved request. */
+    if ((req->status == 429 || req->status == 503)
+        && acct->post_fail_req != NULL)
+    {
+        ra = ngx_autocert_acme_header(req, "Retry-After");
+        secs = ra != NULL ? ngx_autocert_order_retry_delay(ra, ngx_time())
+                          : NGX_ERROR;
+
+        if (secs != NGX_ERROR) {
+            acct->post_fail_req->nonce_retry_after = secs;
+
+        } else if (req->status == 429) {
+            /* No usable delay: the order holds as after a 429 on its POST. */
+            acct->post_fail_req->status = 429;
+        }
+    }
 
     if (rc == NGX_OK && (req->status == 200 || req->status == 204)) {
         nonce = ngx_autocert_acme_header(req, "Replay-Nonce");
@@ -2466,11 +3043,14 @@ ngx_autocert_account_renonce_done(ngx_autocert_acme_request_t *req,
 
     ngx_destroy_pool(req->pool);
 
-    if (ok != NGX_OK || ngx_autocert_account_send_post(acct) != NGX_OK) {
-        ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                      "autocert: badNonce retry failed");
-        ngx_autocert_account_post_fail(acct, 1);
+    if (ok == NGX_OK && ngx_autocert_account_send_post(acct) == NGX_OK) {
+        return;
     }
+
+    ngx_log_error(NGX_LOG_ERR, acct->log, 0, "autocert: %s%s failed",
+                  ok == NGX_OK ? "sending a POST" : "nonce request for a POST",
+                  acct->post_retried ? " (badNonce retry)" : "");
+    ngx_autocert_account_post_fail(acct, 1);
 }
 
 
@@ -2503,7 +3083,8 @@ static EVP_PKEY                *ngx_autocert_rollover_key;
 
 /* Test builds only: AUTOCERT_TEST_ROLLOVER selects a rollover fault. "jwk"
  * fails the inner JWS key conversion. "post" refuses the keygen task post.
- * "next-stat" fails the pending-name lookup after a failed save.
+ * "pool" hides the thread pool, "keygen" fails the key generation and
+ * "memory" the pool of the request.
  * "compare" makes the 409 Location comparison fail as if out of memory.
  * "gate:<file>" creates <file>.started and holds the keygen thread until
  * <file> exists (at most 20 s), so the suite can retire the account
@@ -2595,37 +3176,6 @@ ngx_autocert_account_rollover_jws(ngx_autocert_account_t *acct,
 }
 
 
-/*
- * After a failed save: 0 when the pending name exists, else the errno of its
- * lookup. Test builds: "next-stat" fails the lookup with EIO.
- */
-static ngx_err_t
-ngx_autocert_account_next_stat(ngx_autocert_account_t *acct, int dfd)
-{
-    ngx_autocert_stat_t  st;
-    ngx_err_t            err = 0;
-
-    if (ngx_autocert_fstatat(dfd, NGX_AUTOCERT_ACCOUNT_KEY_NEXT, &st,
-                             AT_SYMLINK_NOFOLLOW)
-        != 0)
-    {
-        err = ngx_errno;
-    }
-
-    if (NGX_AUTOCERT_TEST_ROLLOVER_FAULT("next-stat")) {
-        err = EIO;
-    }
-
-    if (err != 0 && err != NGX_ENOENT) {
-        ngx_log_error(NGX_LOG_ERR, acct->log, err,
-                      "autocert: stat pending account key after a failed "
-                      "save failed");
-    }
-
-    return err;
-}
-
-
 /* Takes ownership of key only after a durable pending file is published. */
 static ngx_int_t
 ngx_autocert_account_rollover_save(ngx_autocert_account_t *acct, EVP_PKEY *key)
@@ -2634,7 +3184,6 @@ ngx_autocert_account_rollover_save(ngx_autocert_account_t *acct, EVP_PKEY *key)
     ngx_autocert_stat_t               st;
     const char                       *leaf;
     char                              norm[NGX_MAX_PATH];
-    ngx_int_t                         result = NGX_ERROR;
 
     recovery = ngx_pcalloc(acct->pool, sizeof(*recovery));
     if (recovery == NULL) {
@@ -2663,15 +3212,11 @@ ngx_autocert_account_rollover_save(ngx_autocert_account_t *acct, EVP_PKEY *key)
         }
     }
 
-    /* A pending name that appeared after bootstrap is not ours to discard,
-     * and a failed lookup cannot rule one out. Do not release orders until
-     * a later bootstrap resolves that state. */
-    if (ngx_autocert_account_next_stat(acct, recovery->dfd) != NGX_ENOENT) {
-        result = NGX_DECLINED;
-    }
+    /* A pending name that appeared after bootstrap is not ours to discard.
+     * The next bootstrap resolves it. */
     acct->recovery = NULL;
     (void) ngx_autocert_close(recovery->dfd);
-    return result;
+    return NGX_ERROR;
 }
 
 
@@ -2732,6 +3277,42 @@ ngx_autocert_account_rollover_algorithms(ngx_autocert_account_t *acct,
 }
 
 
+/* Whether the response has the media type of an ACME problem document (RFC
+ * 8555 s6.7), with or without parameters. */
+static ngx_uint_t
+ngx_autocert_account_is_problem(ngx_autocert_acme_request_t *req)
+{
+    static const u_char  media[] = "application/problem+json";
+    const size_t         len = sizeof(media) - 1;
+    ngx_str_t           *type;
+
+    return ngx_autocert_account_single_header(req, "Content-Type", &type)
+               == NGX_OK
+           && type->len >= len
+           && ngx_strncasecmp(type->data, (u_char *) media, len) == 0
+           && (type->len == len || type->data[len] == ';'
+               || type->data[len] == ' ' || type->data[len] == '\t');
+}
+
+
+/* Whether this problem type can show that the CA refused a keyChange: an
+ * ACME type (RFC 8555 s6.7) other than badNonce, which is transient, and
+ * serverInternal, which may follow an applied change. Any other type can
+ * come from something in front of the CA. */
+static ngx_uint_t
+ngx_autocert_account_is_refusal(ngx_str_t *type)
+{
+    static const u_char  prefix[] = "urn:ietf:params:acme:error:";
+    const size_t         len = sizeof(prefix) - 1;
+
+    return type->len > len
+           && ngx_memcmp(type->data, prefix, len) == 0
+           && !ngx_autocert_account_bad_nonce_type(type)
+           && !ngx_autocert_account_str_eq(type,
+                   "urn:ietf:params:acme:error:serverInternal");
+}
+
+
 static void
 ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
@@ -2743,22 +3324,30 @@ ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
     ngx_uint_t                  promote = 0, reject = 0, uncertain = 0;
     u_char                      buf[128];
 
+    ngx_autocert_account_note_reply(acct, req);
+
     if (rc == NGX_OK && (req->status == 200 || req->status == 409)) {
         if (req->status == 409 && req->body_out.len != 0) {
             /* RFC 8555 s6.5 sends badNonce with status 400, which the POST
              * layer retries. A 409 reporting badNonce is a nonce error,
-             * not an answer to the change, and a problem whose "type" is
-             * duplicated or not a string is ambiguous, as in the 4xx
-             * branch. Either way its Location neither promotes nor
-             * rejects, and the probes decide. A 409 without a "type"
-             * member, or without a JSON object body, is left to its
-             * Location. */
-            root = ngx_autocert_json_parse(req->pool, req->body_out.data,
-                                           req->body_out.len);
+             * not an answer to the change, any other type that shows no
+             * refusal proves nothing, and one that is duplicated or not a
+             * string is ambiguous, as in the 4xx branch. In each case the
+             * Location neither promotes nor rejects, and the probes
+             * decide. A 409 without a "type" member, or without a JSON
+             * object body, is left to its Location. A body that could not
+             * be parsed for lack of memory may hold any type, so it is
+             * uncertain too. */
+            uncertain = ngx_autocert_json_parse_status(req->pool,
+                            req->body_out.data, req->body_out.len, &root)
+                        == NGX_ERROR;
             type = ngx_autocert_account_recovery_type(root);
-            uncertain = type != NULL
-                        ? ngx_autocert_account_bad_nonce_type(type)
-                        : ngx_autocert_json_object_get(root, "type") != NULL;
+            if (type != NULL) {
+                uncertain = !ngx_autocert_account_is_refusal(type);
+
+            } else if (ngx_autocert_json_object_get(root, "type") != NULL) {
+                uncertain = 1;
+            }
         }
 
         location = ngx_autocert_account_location(req, &loc);
@@ -2802,10 +3391,20 @@ ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
          * apply the change. 408 may follow processing, and 409 is handled
          * above. A badNonce stays uncertain, both the exhausted retry of
          * a 400 and another status the POST layer did not retry: it is
-         * transient, and the replay settles it. */
+         * transient, and the replay settles it. JSON of another media type,
+         * or a type that is not from ACME, may come from something in front
+         * of the CA, and serverInternal may follow the change, so they
+         * prove nothing. */
         root = ngx_autocert_json_parse(req->pool, req->body_out.data,
                                        req->body_out.len);
         type = ngx_autocert_account_recovery_type(root);
+
+        if (type != NULL && !ngx_autocert_account_is_problem(req)) {
+            ngx_log_error(NGX_LOG_WARN, acct->log, 0,
+                          "autocert: keyChange error response is not "
+                          "application/problem+json");
+            type = NULL;
+        }
 
         if (ngx_autocert_account_str_eq(type,
                 "urn:ietf:params:acme:error:badSignatureAlgorithm"))
@@ -2821,9 +3420,7 @@ ngx_autocert_account_rollover_done(ngx_autocert_acme_request_t *req,
                           "the ML-DSA-65 account key");
             reject = 1;
 
-        } else if (type != NULL && type->len != 0
-                   && !ngx_autocert_account_bad_nonce_type(type))
-        {
+        } else if (type != NULL && ngx_autocert_account_is_refusal(type)) {
             safe = ngx_autocert_account_kid_log_safe(type, buf, sizeof(buf));
             ngx_log_error(NGX_LOG_WARN, acct->log, 0,
                           "autocert: keyChange rejected, status %ui, "
@@ -2926,7 +3523,8 @@ ngx_autocert_account_rollover_thread(void *data, ngx_log_t *log)
 
     ngx_autocert_tls_probe(NULL, NULL, &caps);
     ngx_autocert_rollover_key =
-        ngx_http_autocert_mldsa65_key_generate(NULL, NULL, &caps);
+        NGX_AUTOCERT_TEST_ROLLOVER_FAULT("keygen")
+        ? NULL : ngx_http_autocert_mldsa65_key_generate(NULL, NULL, &caps);
 }
 
 
@@ -2937,8 +3535,8 @@ ngx_autocert_account_rollover_completion(ngx_event_t *ev)
     EVP_PKEY                *key = ngx_autocert_rollover_key;
     ngx_pool_t              *pool;
     ngx_str_t                jws;
-    ngx_int_t                rc = NGX_ERROR, cleanup = NGX_OK;
-    ngx_int_t                save_rc = NGX_ERROR;
+    ngx_int_t                rc = NGX_ERROR;
+    const char              *cause = "key generation failed";
 
     (void) ev;
 
@@ -2956,16 +3554,30 @@ ngx_autocert_account_rollover_completion(ngx_event_t *ev)
     }
 
     if (key != NULL) {
-        pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, acct->log);
+        cause = "no memory";
+        pool = NGX_AUTOCERT_TEST_ROLLOVER_FAULT("memory")
+               ? NULL : ngx_create_pool(NGX_DEFAULT_POOL_SIZE, acct->log);
         if (pool != NULL) {
             if (ngx_autocert_account_rollover_jws(acct, pool, key, &jws)
-                == NGX_OK
-                && (save_rc = ngx_autocert_account_rollover_save(acct, key))
-                   == NGX_OK)
+                != NGX_OK)
             {
+                cause = "building the request failed";
+
+            } else if (ngx_autocert_account_rollover_save(acct, key)
+                       != NGX_OK)
+            {
+                cause = "saving the new key failed";
+
+            } else {
+                cause = "sending the request failed";
                 key = NULL; /* owned by acct->recovery */
+                /* Set it first: the handler may free acct in this call. */
+                acct->rollover_attempted = 1;
                 rc = ngx_autocert_account_post(acct, &acct->key_change_url,
                          &jws, ngx_autocert_account_rollover_done, acct);
+                if (rc != NGX_OK) {
+                    acct->rollover_attempted = 0;
+                }
             }
             ngx_destroy_pool(pool);
         }
@@ -2979,19 +3591,23 @@ ngx_autocert_account_rollover_completion(ngx_event_t *ev)
         ngx_http_autocert_key_free(key);
     }
     if (acct->recovery != NULL) {
-        /* The outer POST failed to start, so the CA still has the old key. */
-        cleanup = ngx_autocert_account_resolve_pending(acct, 0);
-    }
-    if (save_rc == NGX_DECLINED) {
-        cleanup = NGX_ERROR;
+        /* The outer POST failed to start, so the CA still has the old key.
+         * A pending key that cannot be removed is for the next bootstrap. A
+         * failed directory flush needs no hold until reload here: the CA
+         * never saw this key, and the next one is flushed before its POST. */
+        (void) ngx_autocert_account_resolve_pending(acct, 0);
     }
     ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                  "autocert: could not start ACME account keyChange; "
-                  "keeping the current key");
-    ngx_autocert_account_finish(acct, cleanup);
+                  "autocert: could not start ACME account keyChange: %s; "
+                  "orders for this CA wait", cause);
+    ngx_autocert_account_finish(acct, NGX_ERROR);
 }
 
 
+/*
+ * NGX_OK: the key is being generated. NGX_ERROR: a later attempt may work.
+ * NGX_DECLINED: this process has no thread pool, so no attempt can.
+ */
 static ngx_int_t
 ngx_autocert_account_rollover(ngx_autocert_account_t *acct,
     ngx_autocert_acme_request_t *req)
@@ -3000,14 +3616,13 @@ ngx_autocert_account_rollover(ngx_autocert_account_t *acct,
     ngx_str_t           name = ngx_string("default");
     ngx_str_t          *loc;
 
-    acct->rollover_attempted = 1;
-
     if (ngx_autocert_account_location(req, &loc) != NGX_OK
         || !ngx_autocert_account_json_safe(loc)
         || !ngx_autocert_acme_same_origin(req->pool, loc, &acct->directory_url))
     {
         ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                      "autocert: cannot roll over an unverified account URL");
+                      "autocert: cannot roll over an unverified account URL; "
+                      "orders for this CA wait");
         return NGX_ERROR;
     }
 
@@ -3017,8 +3632,17 @@ ngx_autocert_account_rollover(ngx_autocert_account_t *acct,
         ngx_autocert_account_rollover_test_load();
     }
 #endif
-    if (tp != NULL && acct->cycle == ngx_autocert_rollover_pool_cycle
-        && !ngx_autocert_rollover_task.event.active
+    if (tp == NULL || !ngx_autocert_account_pool_started(acct->cycle)
+        || NGX_AUTOCERT_TEST_ROLLOVER_FAULT("pool"))
+    {
+        ngx_log_error(NGX_LOG_ERR, acct->log, 0,
+                      "autocert: account rollover needs the \"default\" thread "
+                      "pool, which is not running; orders for this CA wait "
+                      "until nginx is restarted");
+        return NGX_DECLINED;
+    }
+
+    if (!ngx_autocert_rollover_task.event.active
         && !NGX_AUTOCERT_TEST_ROLLOVER_FAULT("post"))
     {
         ngx_autocert_rollover_task.handler =
@@ -3032,7 +3656,8 @@ ngx_autocert_account_rollover(ngx_autocert_account_t *acct,
     }
 
     ngx_log_error(NGX_LOG_ERR, acct->log, 0,
-                  "autocert: account rollover keygen thread unavailable");
+                  "autocert: account rollover keygen thread unavailable; "
+                  "orders for this CA wait");
     return NGX_ERROR;
 }
 
@@ -3067,8 +3692,9 @@ ngx_autocert_account_finish(ngx_autocert_account_t *acct, ngx_int_t rc)
                                  &acct->kid, safe_buf, sizeof(safe_buf));
 
         ngx_log_error(NGX_LOG_NOTICE, acct->log, 0,
-                      "autocert: ACME account registered, kid \"%V\"",
-                      &safe_kid);
+                      "autocert: ACME account registered, kid \"%V\"%s",
+                      &safe_kid, acct->fixed_pem.len == 0 ? ""
+                      : "; use this URL for \"accounturi\" in a CAA record");
     }
 
     /*
@@ -3100,9 +3726,8 @@ ngx_autocert_account_free(ngx_autocert_account_t *acct)
         ngx_destroy_pool(acct->nonce_pool);
         acct->nonce_pool = NULL;
     }
-    /* In-flight POST pools (normally NULL when the account is freed — it is
-     * freed only on register failure, before any kid POST — but release them
-     * defensively so a future caller can't leak them). */
+    /* In-flight POST pools: normally NULL, set when the worker exits or
+     * reloads during a POST. */
     if (acct->post_pool) {
         ngx_destroy_pool(acct->post_pool);
         acct->post_pool = NULL;

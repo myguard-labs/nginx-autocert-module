@@ -21,20 +21,25 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-coexist}"
-rm -rf "$PREFIX"
+ac_prefix_require "$PREFIX"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
 chmod 0700 "$PREFIX/store"
 
 # Native acme is angie-only. Detect it; skip otherwise (mainline nginx etc.).
-if ! "$SERVER_BIN" -V 2>&1 | grep -q -- '--with-http_acme_module'; then
+build_info=$("$SERVER_BIN" -V 2>&1)
+if ! grep -q -- '--with-http_acme_module' <<< "$build_info"; then
     # 77, not 0: this test genuinely does not apply to a server built without
     # the native acme module, and exiting 0 would make an opt-out
     # indistinguishable from a pass in the suite summary. run-all.sh maps 77
@@ -68,6 +73,7 @@ http {
 
     # This module.
     autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:1/directory;
     autocert_contact mailto:admin@example.com;
 
     # vhost driven by native acme.
@@ -109,7 +115,7 @@ if [ "$rc" -ne 0 ]; then
     printf '%s\n' "$both" | sed 's/^/    /'
     exit 1
 fi
-if ! printf '%s' "$both" | grep -q 'autocert:.*name(s) enabled for issuance'; then
+if ! grep -q 'autocert:.*name(s) enabled for issuance' <<< "$both"; then
     echo "::error::coexist-native-acme: autocert did not enumerate names"
     printf '%s\n' "$both" | sed 's/^/    /'
     exit 1

@@ -12,12 +12,16 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-acct-migrate}"
+ac_prefix_require "$PREFIX"
 mixed="$PREFIX/mixed"
 
 cleanup() {
@@ -28,7 +32,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "${PREFIX:?}"
+ac_rm_rf "${PREFIX:?}"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
@@ -124,7 +128,10 @@ pid $mixed/logs/nginx.pid;
 user root;
 events {}
 http {
-    # No resolver: both groups stop locally after preparing their account keys.
+    # A dead loopback resolver: both groups stop there after preparing their
+    # account keys, so the CA is never contacted.
+    autocert_resolver 127.0.0.1:1;
+    autocert_resolver_timeout 1s;
     autocert on;
     autocert_store_path $mixed/store;
     server {
@@ -135,7 +142,7 @@ http {
     server {
         listen ${AC_PORT_8081:-8081};
         server_name preset.example.com;
-        autocert_staging magnolia;
+        autocert_ca magnolia;
     }
 }
 EOF

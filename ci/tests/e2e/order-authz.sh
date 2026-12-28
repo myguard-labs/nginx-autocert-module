@@ -25,6 +25,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 # shellcheck source=ci/tests/e2e/image-pins.sh
 . "$(dirname "${BASH_SOURCE[0]}")/image-pins.sh"
 
@@ -35,6 +38,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-order-authz}"
+ac_prefix_require "$PREFIX"
 AC_E2E_RUN_TAG="${AC_E2E_RUN_TAG:-local$$}"
 NET_NAME="ac-net-${AC_E2E_RUN_TAG}-$$"
 PEBBLE_NAME="ac-pebble-${AC_E2E_RUN_TAG}-$$"
@@ -48,7 +52,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$PREFIX"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
@@ -56,7 +60,7 @@ chmod 0700 "$PREFIX/store"
 
 # A user-defined bridge so we know its gateway = the host address the Pebble
 # container uses to reach nginx on the host's :80.
-docker network create "$NET_NAME" >/dev/null
+docker network create ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} "$NET_NAME" >/dev/null
 HOST_IP=$(docker network inspect "$NET_NAME" \
     -f '{{ (index .IPAM.Config 0).Gateway }}')
 echo "== host IP reachable from containers: $HOST_IP =="
@@ -69,7 +73,7 @@ echo "== starting challtestsrv (pebble -> 127.0.0.1 view for the helper; order d
 # the helper reaches Pebble through the published 14000 with host 'pebble'.
 DNS_PORT="${DNS_PORT:-${AC_PORT_15353:-15353}}"
 MGMT_PORT="${MGMT_PORT:-${AC_PORT_15354:-15354}}"
-docker run -d --name "$DNS_NAME" --network "$NET_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$DNS_NAME" --network "$NET_NAME" \
     -p "${DNS_PORT}":53/udp -p "${DNS_PORT}":53/tcp \
     -p "${MGMT_PORT}":8055 \
     "$CHALLTESTSRV_IMAGE" \
@@ -110,7 +114,7 @@ cat > "$PREFIX/pebble-config.json" <<EOF
 EOF
 
 echo "== starting Pebble (VA -> http :80 at the order domain, DNS via challtestsrv) =="
-docker run -d --name "$PEBBLE_NAME" --network "$NET_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$PEBBLE_NAME" --network "$NET_NAME" \
     -p "${AC_PORT_14000:-14000}":14000 -p "${AC_PORT_15000:-15000}":15000 \
     -e PEBBLE_VA_NOSLEEP=1 \
     -e PEBBLE_WFE_NONCEREJECT=0 \

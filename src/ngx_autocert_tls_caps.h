@@ -59,6 +59,8 @@ void ngx_autocert_tls_credential_api(ngx_autocert_tls_credential_api_t *api);
 typedef struct {
     unsigned  mlkem;          /* Fetchable EVP_KEM variants */
     unsigned  mldsa;          /* Fetchable EVP_SIGNATURE variants */
+    unsigned  hybrid;         /* X25519MLKEM768 is fetchable */
+    unsigned  p384;           /* ECDSA and the group secp384r1 */
     unsigned  compiled_apis;  /* Public header surface */
     unsigned  available_apis; /* Compiled APIs the live backend provides */
 } ngx_autocert_tls_caps_t;

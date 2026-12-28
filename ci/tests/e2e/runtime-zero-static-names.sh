@@ -33,6 +33,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 # shellcheck source=ci/tests/e2e/image-pins.sh
 . "$(dirname "${BASH_SOURCE[0]}")/image-pins.sh"
 
@@ -43,6 +46,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-runtime-zero}"
+ac_prefix_require "$PREFIX"
 NET_NAME="ac-z-net-$$"
 PEBBLE_NAME="ac-z-pebble-$$"
 DNS_NAME="ac-z-dns-$$"
@@ -64,20 +68,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$PREFIX"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
 chmod 0700 "$PREFIX/store"
 
-docker network create "$NET_NAME" >/dev/null
+docker network create ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} "$NET_NAME" >/dev/null
 HOST_IP=$(docker network inspect "$NET_NAME" \
     -f '{{ (index .IPAM.Config 0).Gateway }}')
 echo "== host IP reachable from containers: $HOST_IP =="
 
 DNS_PORT="${DNS_PORT:-${AC_PORT_15353:-15353}}"
 MGMT_PORT=$((DNS_PORT + 1))
-docker run -d --name "$DNS_NAME" --network "$NET_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$DNS_NAME" --network "$NET_NAME" \
     -p "${DNS_PORT}":53/udp -p "${DNS_PORT}":53/tcp \
     -p "${MGMT_PORT}":8055 \
     "$CHALLTESTSRV_IMAGE" \
@@ -114,7 +118,7 @@ cat > "$PREFIX/pebble-config.json" <<EOF
 EOF
 
 echo "== starting Pebble =="
-docker run -d --name "$PEBBLE_NAME" --network "$NET_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$PEBBLE_NAME" --network "$NET_NAME" \
     -p "${AC_PORT_14000:-14000}":14000 -p "${AC_PORT_15000:-15000}":15000 \
     -e PEBBLE_VA_NOSLEEP=1 \
     -e PEBBLE_WFE_NONCEREJECT=0 \
@@ -248,7 +252,7 @@ echo "$san" | grep -qF "DNS:${RUNTIME_HOST}" \
 cn=$(echo | openssl s_client -connect "127.0.0.1:${TLS_PORT}" \
         -servername "$RUNTIME_HOST" 2>/dev/null \
         | openssl x509 -noout -subject 2>/dev/null || true)
-echo "$cn" | grep -q "M7 dummy" \
+grep -q "M7 dummy" <<< "$cn" \
     && { echo "::error::served the M7 dummy cert, not the issued one"; exit 1; }
 echo "✓ ${RUNTIME_HOST} served the ACME-issued cert (A4 cert_cb, from requests_zone)"
 

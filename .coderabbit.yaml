@@ -1,0 +1,8 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  path_instructions:
+    - path: "README.md"
+      instructions: >-
+        The README is for users of the module. CI, workflow and maintainer
+        text belongs in .github/CI.md; flag such content here and suggest
+        moving it.

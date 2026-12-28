@@ -18,12 +18,16 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 ANGIE_URL="${ANGIE_URL:?set ANGIE_URL to the angie source tarball}"
 WORKSPACE="${WORKSPACE:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 WORK="${WORK:-/tmp/abi-check}"
+ac_prefix_require "$WORK"
 JOBS="${JOBS:-$(nproc)}"
 
-rm -rf "$WORK"; mkdir -p "$WORK"
+ac_rm_rf "$WORK"; mkdir -p "$WORK"
 curl -fsSL -o "$WORK/angie.tar.gz" "$ANGIE_URL"
 
 # Build one flavor. $1=tree name, $2=enlarge? (yes|no)

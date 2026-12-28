@@ -8,7 +8,7 @@ if PQC_PACKAGE_SOURCE_DIR="$work/inputs" bash "$root/ci/pqc/run-package.sh" >"$w
   echo 'missing package accepted' >&2; exit 1
 fi
 grep -q 'libssl-myguard4_' "$work/log"
-printf 'changed\n' > "$work/inputs/libssl-myguard4_4.1.1+mtc.20261220-1myguard1~jammy_amd64.deb"
+printf 'changed\n' > "$work/inputs/libssl-myguard4_4.1.1+mtc.20261220-1myguard3~resolute_amd64.deb"
 if LC_ALL=C PQC_PACKAGE_SOURCE_DIR="$work/inputs" bash "$root/ci/pqc/run-package.sh" >"$work/log" 2>&1; then
   echo 'changed package accepted' >&2; exit 1
 fi

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# HTTP-01 authority parity (h1 Host / h2 :authority) coverage.
+# HTTP-01 authority parity (h1 Host / h2 and h3 :authority) coverage.
 #
 # The content-phase challenge handler (ngx_http_autocert_challenge_handler)
 # keys its token lookup on the shared, global challenge zone alone -- it never
@@ -45,11 +45,16 @@
 #       prove nothing about name matching.
 #   (e) HTTP/2 h2c :authority reproduces (a) and (b) exactly -- the gate is on
 #       server selection, not on the h1-specific Host header parsing.
+#       Skipped when the binary lacks http_v2 or curl lacks HTTP/2.
+#   (f) HTTP/3 :authority, the same two probes over a quic listener on the
+#       same port number, sent by h3-get.py without SNI so that only
+#       :authority selects the vhost. Skipped when the binary lacks http_v3
+#       or openssl lacks "s_client -quic".
 #
 # Negative control (AC_AUTHORITY_AUTOCERT_ON=1, RUN BY CI as its own step so
 # it is a gate rather than a claim): flips
 # `autocert on` onto the comparison vhost too, so it is no longer a
-# different/disabled authority -- (b)/(e)'s "must not leak" assertions must
+# different/disabled authority -- (b)/(e)/(f)'s "must not leak" assertions must
 # then flip to "must equal the keyauth", proving they are wired to something
 # real rather than vacuously true.
 #
@@ -61,6 +66,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
 
@@ -68,7 +76,24 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 HAS_HTTP2=0
-"$SERVER_BIN" -V 2>&1 | grep -q -- '--with-http_v2_module' && HAS_HTTP2=1
+H2_SKIP="binary was not built with --with-http_v2_module"
+build_info=$("$SERVER_BIN" -V 2>&1)
+if grep -q -- '--with-http_v2_module' <<< "$build_info"; then
+    if [[ $(curl -V) =~ (^|[[:space:]])HTTP2([[:space:]]|$) ]]; then
+        HAS_HTTP2=1
+    else
+        H2_SKIP="curl has no HTTP/2 support"
+    fi
+fi
+HAS_HTTP3=0
+H3_SKIP="binary was not built with --with-http_v3_module"
+if grep -q -- '--with-http_v3_module' <<< "$build_info"; then
+    if [[ $(openssl s_client -help 2>&1) == *" -quic "* ]]; then
+        HAS_HTTP3=1
+    else
+        H3_SKIP="openssl s_client has no -quic"
+    fi
+fi
 
 # The nginx and angie jobs share one self-hosted runner pool with no
 # concurrency group, and this script starts by rm -rf'ing its prefix -- so two
@@ -76,6 +101,7 @@ HAS_HTTP2=0
 # out from under its running master. action.yml therefore passes a
 # flavor-qualified PREFIX on both steps; the default below is for manual runs.
 PREFIX="${PREFIX:-${AC_E2E_PREFIX:-/tmp/ac-http01-authority}}"
+ac_prefix_require "$PREFIX"
 # action.yml passes AC_TEST_PORT explicitly. This script is not in run-all.sh's
 # SCRIPTS list, so run-all.sh never dispatches it and never exports a per-slot
 # AC_PORT_* for it; its ports are registered in PORT_BASES only so max-port.sh's
@@ -96,9 +122,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "${PREFIX:?PREFIX must not be empty}"
+ac_rm_rf "${PREFIX:?PREFIX must not be empty}"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store"
 chmod 0700 "$PREFIX/store"
+
+http2_on=
+if [ "$HAS_HTTP2" = 1 ]; then
+    http2_on="http2 on;"
+fi
+
+# quic listeners need a certificate, so only then add a throwaway one and a
+# UDP listener on the same port number to each server.
+h3_cert=
+h3_listen=
+h3_default=
+if [ "$HAS_HTTP3" = 1 ]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -days 1 -subj /CN=localhost -keyout "$PREFIX/conf/key.pem" \
+        -out "$PREFIX/conf/cert.pem" 2>/dev/null
+    h3_cert="ssl_certificate $PREFIX/conf/cert.pem; ssl_certificate_key $PREFIX/conf/key.pem;"
+    h3_listen="listen $PORT quic;"
+    h3_default="listen $PORT quic default_server;"
+fi
 
 cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
@@ -106,11 +151,14 @@ error_log $PREFIX/logs/error.log notice;
 events {}
 http {
     autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:1/directory;
     autocert_test_challenge $TOKEN "$KEYAUTH";
+    $h3_cert
 
     server {
         listen $PORT;
-        http2 on;
+        $h3_listen
+        $http2_on
         server_name a.example.com;
         autocert on;
     }
@@ -120,13 +168,15 @@ http {
     # sent -- see the header for why such a probe would prove nothing.
     server {
         listen $PORT;
-        http2 on;
+        $h3_listen
+        $http2_on
         server_name xn--fsq.example.com;
         autocert on;
     }
     server {
         listen $PORT default_server;
-        http2 on;
+        $h3_default
+        $http2_on
         server_name b.example.com;
         $B_AUTOCERT_LINE
         # deliberately no location block: any content-handler directive here
@@ -188,6 +238,14 @@ fetch_h2_both() {
     resp=$(curl -s --noproxy '*' --http2-prior-knowledge \
         --resolve "$host:$PORT:127.0.0.1" -w '\n%{http_code}' \
         "http://$host:$PORT/.well-known/acme-challenge/$TOKEN")
+    code=${resp##*$'\n'}
+    got=${resp%$'\n'*}
+}
+# Same single-exchange discipline, over HTTP/3.
+fetch_h3_both() {
+    local host="$1" resp
+    resp=$(python3 "$(dirname "${BASH_SOURCE[0]}")/h3-get.py" "$PORT" "$host" \
+        "/.well-known/acme-challenge/$TOKEN")
     code=${resp##*$'\n'}
     got=${resp%$'\n'*}
 }
@@ -317,7 +375,31 @@ if [ "$HAS_HTTP2" = 1 ]; then
         echo "✓ (e) h2c :authority parity: disabled authority never leaks the keyauth"
     fi
 else
-    echo "-- (e) SKIPPED: binary was not built with --with-http_v2_module (scoped gap, h1 fully covered) --"
+    echo "-- (e) SKIPPED: $H2_SKIP (scoped gap, h1 fully covered) --"
+fi
+
+if [ "$HAS_HTTP3" = 1 ]; then
+    echo "== (f) HTTP/3 :authority parity =="
+    fetch_h3_both a.example.com
+    if [ "$got" != "$KEYAUTH" ] || [ "$code" != 200 ]; then
+        echo "::error::(f) h3 :authority a.example.com (enabled): got code=$code body='$got'"
+        exit 1
+    fi
+    echo "✓ (f) h3 :authority enabled authority served exact key authorization"
+
+    fetch_h3_both b.example.com
+    if [ "$CONTROL" = 1 ]; then
+        if [ "$got" != "$KEYAUTH" ]; then
+            echo "::error::(f) [CONTROL] h3 :authority b did not flip to keyauth: got '$got'"
+            exit 1
+        fi
+        echo "✓ (f) [CONTROL] h3 :authority b now serves keyauth with autocert enabled"
+    else
+        assert_no_leak "f" "$got" "$code" 404
+        echo "✓ (f) h3 :authority parity: disabled authority never leaks the keyauth"
+    fi
+else
+    echo "-- (f) SKIPPED: $H3_SKIP --"
 fi
 
 echo "✓ HTTP-01 authority parity verified"

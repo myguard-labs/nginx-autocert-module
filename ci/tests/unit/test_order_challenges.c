@@ -1,26 +1,35 @@
 /*
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
- * Run the real authorization callback, JSON reader and pool copies; replace
- * only the actions that would publish, make an ACME request or finish an order.
+ * Run the real directory, newOrder, authorization, challenge, finalize, order
+ * poll and certificate download callbacks, the poll timers, the resume of a
+ * waiting order, JSON reader and pool copies; replace only the actions that
+ * would publish, make an ACME request, arm a timer or finish an order.
  */
 
 #include "ngx_autocert_alpn.h"
 #include "ngx_autocert_challenge.h"
+#include "ngx_autocert_ident.h"
 #include "ngx_autocert_json.h"
 #include "ngx_autocert_order.h"
+#include "ngx_autocert_shared.h"
+#include "ngx_http_autocert_conf.h"
 #include "ngx_http_autocert_crypto.h"
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 
 enum { PUBLISHED_HTTP = 1, PUBLISHED_ALPN = 2, PUBLISHED_DNS = 4,
-       RESPONDED = 8, FINALIZED = 16, FAILED = 32 };
+       RESPONDED = 8, FINALIZED = 16, FAILED = 32, PAUSED = 64,
+       SETTLED = 128, WAITING = 256, UNPUBLISHED = 512 };
 
 static unsigned  actions, visits, rescans, copy_calls, fail_copy;
-static ngx_log_t test_log;
+static ngx_log_t test_log = { .log_level = NGX_LOG_INFO };
+static char      logged[4096];      /* "<level>:<message>\n" per line */
 volatile ngx_cycle_t *ngx_cycle;
 
 
@@ -31,27 +40,34 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
 #endif
     ngx_err_t err, const char *fmt, ...)
 {
+    va_list  args;
+    u_char  *p, *last;
+
 #ifdef ngx_src_file
     (void) filename;
 #endif
-    (void) level; (void) log; (void) err; (void) fmt;
-}
+    (void) log; (void) err;
 
-
-static void
-ngx_autocert_order_note_retry_after(ngx_autocert_order_t *order,
-    ngx_autocert_acme_request_t *req)
-{
-    (void) order; (void) req;
+    p = (u_char *) logged + strlen(logged);
+    last = (u_char *) logged + sizeof(logged) - 2;
+    if (p >= last) {
+        return;                 /* full: keep what is there */
+    }
+    p = ngx_slprintf(p, last, "%ui:", level);
+    va_start(args, fmt);
+    p = ngx_vslprintf(p, last, fmt, args);
+    va_end(args);
+    *p++ = '\n';
+    *p = '\0';
 }
 
 
 static void
 ngx_autocert_order_finish(ngx_autocert_order_t *order, ngx_int_t rc)
 {
-    (void) order;
-    assert(rc == NGX_ERROR);
-    actions |= FAILED;
+    /* The account may be freed with the order: poison it against later reads. */
+    order->account = NULL;
+    actions |= rc == NGX_OK ? SETTLED : rc == NGX_AGAIN ? WAITING : FAILED;
 }
 
 
@@ -143,6 +159,984 @@ order_alloc(ngx_pool_t *pool, size_t size)
 }
 
 
+static ngx_time_t      test_time = { .sec = 1000000 };
+volatile ngx_time_t   *ngx_cached_time = &test_time;
+static ngx_msec_t      timer;              /* 0: none armed */
+static ngx_str_t       retry_after_header;
+
+
+ngx_str_t *
+ngx_autocert_acme_header(ngx_autocert_acme_request_t *req, const char *name)
+{
+    (void) req;
+    return retry_after_header.len
+           && ngx_strcasecmp((u_char *) name, (u_char *) "Retry-After") == 0
+           ? &retry_after_header : NULL;
+}
+
+
+static void
+ngx_autocert_order_pause(ngx_autocert_order_t *order)
+{
+    (void) order;
+    actions |= PAUSED;
+}
+
+
+static unsigned     downloads;
+
+
+static ngx_int_t
+ngx_autocert_order_download(ngx_autocert_order_t *order)
+{
+    (void) order;
+    downloads++;
+    return NGX_ERROR;
+}
+
+
+/* Every PQ reply here is for the profile that was asked for. */
+static ngx_uint_t
+ngx_autocert_order_pqc_profile_matches(ngx_autocert_json_value_t *object,
+    const ngx_str_t *profile)
+{
+    (void) object; (void) profile;
+    return 1;
+}
+
+
+static void
+ngx_autocert_order_unpublish(ngx_autocert_order_t *order)
+{
+    (void) order;
+    actions |= UNPUBLISHED;
+}
+
+
+/* Reached only by a dns-01 order, which no poll here is for. */
+static ngx_int_t
+ngx_autocert_order_dns_hook(ngx_autocert_order_t *order, ngx_keyval_t *conf,
+    ngx_uint_t is_add)
+{
+    (void) order; (void) conf; (void) is_add;
+    abort();
+}
+
+
+/* The real timers, sliced below: they post through the stub. */
+static void ngx_autocert_order_poll_timer(ngx_event_t *ev);
+static void ngx_autocert_order_poll_order_timer(ngx_event_t *ev);
+static void ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req,
+    ngx_int_t rc);
+static void ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
+    ngx_int_t rc);
+static ngx_msec_t ngx_autocert_order_poll_delay(ngx_autocert_order_t *order,
+    ngx_msec_t normal);
+static ngx_int_t ngx_autocert_order_dup(ngx_autocert_order_t *order,
+    ngx_str_t *dst, ngx_str_t *src);
+
+
+/* The order never looks inside its key. */
+static u_char                        test_key;
+static unsigned                      keys_freed, posts, fail_pem, fail_post;
+static ngx_str_t                     post_url;
+static ngx_autocert_acme_handler_pt  post_handler;
+static char                          posted[512];
+
+
+void
+ngx_http_autocert_key_free(EVP_PKEY *key)
+{
+    assert(key == (EVP_PKEY *) &test_key);
+    keys_freed++;
+}
+
+
+ngx_int_t
+ngx_http_autocert_key_to_pem(ngx_pool_t *pool, EVP_PKEY *key, ngx_str_t *out)
+{
+    static ngx_str_t  pem = ngx_string("PEM");
+
+    assert(key == (EVP_PKEY *) &test_key);
+    if (fail_pem) {
+        return NGX_ERROR;
+    }
+    out->len = pem.len;
+    out->data = ngx_pstrdup(pool, &pem);
+    return NGX_OK;
+}
+
+
+void
+ngx_http_autocert_cleanse(ngx_str_t *s)
+{
+    ngx_str_null(s);
+}
+
+
+ngx_int_t
+ngx_autocert_account_post(ngx_autocert_account_t *acct, ngx_str_t *url,
+    ngx_str_t *payload, ngx_autocert_acme_handler_pt handler, void *data)
+{
+    (void) acct; (void) data;
+    assert(payload->len < sizeof(posted));
+    if (payload->len != 0) {
+        ngx_memcpy(posted, payload->data, payload->len);
+    }
+    posted[payload->len] = '\0';
+    posts++;
+    post_url = *url;
+    post_handler = handler;
+    return fail_post ? NGX_ERROR : NGX_OK;
+}
+
+
+#undef ngx_add_timer
+#define ngx_add_timer(ev, ms)  (timer = (ms))
+#include "order_poll.inc"
+
+
+/* The order poll's answer to a CA hold, as the account layer reports it. */
+static int
+check_poll(const char *name, ngx_uint_t pqc, ngx_uint_t status,
+    ngx_int_t nonce_hold, const char *header, time_t earlier_hold,
+    ngx_msec_t want_timer)
+{
+    static const char            pending[] = "{\"status\":\"pending\"}";
+    int                          ok;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.pqc = pqc;
+    order.retry_after = earlier_hold ? ngx_time() + earlier_hold : 0;
+    ngx_str_set(&order.domain, "a.example.com");
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(req.pool != NULL);
+    req.data = &order;
+    req.status = status;
+    req.nonce_retry_after = nonce_hold;
+    req.body_out.data = (u_char *) pending;
+    req.body_out.len = status == 200 ? sizeof(pending) - 1 : 0;
+    retry_after_header.data = (u_char *) header;
+    retry_after_header.len = header ? strlen(header) : 0;
+    actions = 0;
+    timer = 0;
+    logged[0] = '\0';
+
+    ngx_autocert_order_poll_order_done(&req, status ? NGX_OK : NGX_ERROR);
+
+    ok = timer == want_timer
+         && actions == (want_timer ? PAUSED : FAILED)
+         && (strstr(logged, "long order poll hold") != NULL) == !want_timer;
+    printf("%s %s (actions=%u timer=%lu)\n", ok ? "PASS" : "FAIL", name,
+           actions, (unsigned long) timer);
+    return !ok;
+}
+
+
+static int
+check_poll_holds(void)
+{
+    int  failed;
+
+    failed = check_poll("long nonce hold ends a classical order",
+                        0, 0, 7200, NULL, 0, 0);
+    failed |= check_poll("short nonce hold polls again",
+                         0, 0, 5, NULL, 0, 5000);
+    failed |= check_poll("long 503 hold ends a classical order",
+                         0, 503, 0, "7200", 0, 0);
+    failed |= check_poll("long nonce hold keeps a PQ order polling",
+                         1, 0, 7200, NULL, 0, 7200000);
+    failed |= check_poll("earlier hold does not end a good reply",
+                         0, 200, 0, NULL, 7200, 7200000);
+    return failed;
+}
+
+
+/* A finished order is downloaded only from a URL inside the URI grammar. */
+static int
+check_cert_url(const char *name, const char *cert_url, ngx_uint_t usable)
+{
+    char                         json[256];
+    int                          ok;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.pool = ngx_create_pool(4096, &test_log);
+    ngx_str_set(&order.domain, "a.example.com");
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(order.pool != NULL && req.pool != NULL);
+    req.data = &order;
+    req.status = 200;
+    snprintf(json, sizeof(json),
+             "{\"status\":\"valid\",\"certificate\":\"%s\"}", cert_url);
+    req.body_out.data = (u_char *) json;
+    req.body_out.len = strlen(json);
+    retry_after_header.len = 0;
+    actions = downloads = 0;
+    logged[0] = '\0';
+
+    ngx_autocert_order_poll_order_done(&req, NGX_OK);
+
+    /* The download stub fails, so both outcomes finish the order. */
+    ok = downloads == usable && actions == FAILED
+         && (strstr(logged, "invalid character") != NULL) == !usable
+         && (order.cert_url.len != 0) == usable;
+    printf("%s %s (downloads=%u)\n", ok ? "PASS" : "FAIL", name, downloads);
+    ngx_destroy_pool(order.pool);
+    return !ok;
+}
+
+
+static int
+check_cert_urls(void)
+{
+    int  failed;
+
+    failed = check_cert_url("certificate URL",
+                            "https://ca.example/cert/a%2Fb?x=1", 1);
+    failed |= check_cert_url("certificate URL with a space",
+                             "https://ca.example/cert/a b", 0);
+    failed |= check_cert_url("certificate URL with '<'",
+                             "https://ca.example/cert/<", 0);
+    failed |= check_cert_url("certificate URL with a fragment",
+                             "https://ca.example/cert#1", 0);
+    failed |= check_cert_url("certificate URL with a dot segment",
+                             "https://ca.example/a/../cert", 0);
+    failed |= check_cert_url("certificate URL with a bad escape",
+                             "https://ca.example/cert/%zz", 0);
+    failed |= check_cert_url("certificate URL with a cut escape",
+                             "https://ca.example/cert/%2", 0);
+    failed |= check_cert_url("certificate URL without a host",
+                             "https://", 0);
+    return failed;
+}
+
+
+/* Reached only past a successful download, which no case here has. */
+static ngx_int_t
+ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
+    ngx_str_t *url, ngx_autocert_pqc_validation_t *validation)
+{
+    (void) order; (void) chain; (void) url; (void) validation;
+    abort();
+}
+
+
+static ngx_int_t
+ngx_autocert_order_alt_collect(ngx_autocert_order_t *order,
+    ngx_autocert_acme_request_t *req)
+{
+    (void) order; (void) req;
+    abort();
+}
+
+
+static ngx_int_t
+ngx_autocert_order_store(ngx_autocert_order_t *order)
+{
+    (void) order;
+    abort();
+}
+
+
+static ngx_msec_t
+ngx_autocert_order_alt_jitter(ngx_msec_t base)
+{
+    return base;
+}
+
+
+static void
+ngx_autocert_order_alt_timer(ngx_event_t *ev)
+{
+    (void) ev;
+}
+
+
+volatile ngx_msec_t  ngx_current_msec;
+
+#include "order_lost.inc"
+
+
+/* A reply saying the CA lost the account; the account layer has flagged it. */
+static int
+check_lost_poll(const char *name, ngx_uint_t lost, ngx_uint_t status,
+    ngx_msec_t want_timer)
+{
+    int                          ok;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    account.lost = lost;
+    order.order_poll_tries = 1;
+    ngx_str_set(&order.domain, "a.example.com");
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(req.pool != NULL);
+    req.data = &order;
+    req.status = status;
+    retry_after_header.len = 0;
+    actions = 0;
+    timer = 0;
+    logged[0] = '\0';
+
+    ngx_autocert_order_poll_order_done(&req, NGX_OK);
+
+    ok = timer == want_timer
+         && actions == (want_timer ? PAUSED : FAILED)
+         && (strstr(logged, "no longer knows the account") != NULL) == !!lost;
+    printf("%s %s (actions=%u timer=%lu)\n", ok ? "PASS" : "FAIL", name,
+           actions, (unsigned long) timer);
+    return !ok;
+}
+
+
+static int
+check_lost_download(const char *name, ngx_uint_t lost, ngx_msec_t want_timer)
+{
+    int                          ok;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    account.lost = lost;
+    ngx_str_set(&order.domain, "a.example.com");
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(req.pool != NULL);
+    req.data = &order;
+    req.status = 400;
+    retry_after_header.len = 0;
+    actions = 0;
+    timer = 0;
+    logged[0] = '\0';
+
+    ngx_autocert_order_download_done(&req, NGX_OK);
+
+    ok = timer == want_timer
+         && actions == (want_timer ? PAUSED : FAILED);
+    printf("%s %s (actions=%u timer=%lu)\n", ok ? "PASS" : "FAIL", name,
+           actions, (unsigned long) timer);
+    return !ok;
+}
+
+
+/* One alternate is still waiting when another one's reply lost the account. */
+static int
+check_lost_alternates(const char *name, ngx_uint_t lost, ngx_msec_t want_timer)
+{
+    int                     ok;
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    account.lost = lost;
+    ngx_str_set(&order.domain, "a.example.com");
+    order.alt_n = 2;
+    order.alt[0].state = NGX_AUTOCERT_ALT_QUARANTINED;
+    order.alt[1].state = NGX_AUTOCERT_ALT_PENDING;
+    order.alt[1].due = 60000;
+    actions = 0;
+    timer = 0;
+    logged[0] = '\0';
+
+    ngx_autocert_order_alt_next(&order);
+
+    ok = timer == want_timer
+         && actions == (want_timer ? PAUSED : SETTLED)
+         && order.alt[1].state == (want_timer ? NGX_AUTOCERT_ALT_PENDING
+                                              : NGX_AUTOCERT_ALT_ABANDONED);
+    printf("%s %s (actions=%u timer=%lu)\n", ok ? "PASS" : "FAIL", name,
+           actions, (unsigned long) timer);
+    return !ok;
+}
+
+
+static int
+check_lost_account(void)
+{
+    int  failed;
+
+    failed = check_lost_poll("lost account ends the order after one poll",
+                             1, 400, 0);
+    failed |= check_lost_poll("plain 503 polls again", 0, 503,
+                              NGX_AUTOCERT_ORDER_FIN_DELAY);
+    failed |= check_lost_download("lost account ends the download", 1, 0);
+    failed |= check_lost_download("plain 400 download re-polls the order", 0,
+                                  NGX_AUTOCERT_ORDER_FIN_DELAY);
+    failed |= check_lost_alternates("lost account abandons pending alternates",
+                                    1, 0);
+    failed |= check_lost_alternates("pending alternate is waited for", 0,
+                                    60000);
+    return failed;
+}
+
+
+static ngx_uint_t  reply_broken;  /* the status arrived, the body did not */
+
+
+/* Send one reply to the order through the real callback. */
+static void
+reply(ngx_autocert_order_t *order, ngx_autocert_acme_handler_pt callback,
+    ngx_uint_t status, const char *body, const char *header,
+    ngx_int_t nonce_hold)
+{
+    ngx_autocert_acme_request_t  req = {0};
+
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(req.pool != NULL);
+    req.data = order;
+    req.status = status;
+    req.nonce_retry_after = nonce_hold;
+    req.body_out.data = (u_char *) body;
+    req.body_out.len = strlen(body);
+    retry_after_header.data = (u_char *) header;
+    retry_after_header.len = header ? strlen(header) : 0;
+    actions = 0;
+    timer = 0;
+
+    callback(&req, status && !reply_broken ? NGX_OK : NGX_ERROR);
+}
+
+
+enum { POLL, DOWNLOAD, DOWNLOAD_AGAIN };
+
+
+/* An order whose finalize was answered with `finalize` gets a hold. */
+static int
+check_hold(const char *name, ngx_uint_t finalize, int step, ngx_uint_t lost,
+    ngx_uint_t status, ngx_int_t nonce_hold, const char *header, unsigned want,
+    ngx_msec_t want_timer)
+{
+    int                     ok;
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    ngx_str_set(&order.domain, "a.example.com");
+    logged[0] = '\0';
+
+    reply(&order, ngx_autocert_order_finalize_done, finalize, "{}", NULL, 0);
+    assert(actions == PAUSED && timer == NGX_AUTOCERT_ORDER_FIN_DELAY);
+
+    order.download_retried = step == DOWNLOAD_AGAIN;
+    account.lost = lost;
+    reply(&order, step == POLL ? ngx_autocert_order_poll_order_done
+                               : ngx_autocert_order_download_done,
+          status, "", header, nonce_hold);
+
+    ok = actions == want && timer == want_timer;
+    printf("%s %s (actions=%u timer=%lu)\n", ok ? "PASS" : "FAIL", name,
+           actions, (unsigned long) timer);
+    return !ok;
+}
+
+
+static int
+check_holds(void)
+{
+    int  failed;
+
+    failed = check_hold("poll hold keeps a finalized order", 200, POLL, 0,
+                        429, 0, "7200", WAITING, 0);
+    failed |= check_hold("poll 429 without a delay keeps it", 200, POLL, 0,
+                         429, 0, NULL, WAITING, 0);
+    failed |= check_hold("nonce hold before the poll keeps it", 200, POLL, 0,
+                         0, 7200, NULL, WAITING, 0);
+    failed |= check_hold("download hold keeps it", 200, DOWNLOAD, 0,
+                         503, 0, "7200", WAITING, 0);
+    failed |= check_hold("nonce hold before the download keeps it", 200,
+                         DOWNLOAD, 0, 0, 7200, NULL, WAITING, 0);
+    failed |= check_hold("second download hold keeps it", 200,
+                         DOWNLOAD_AGAIN, 0, 503, 0, "7200", WAITING, 0);
+    failed |= check_hold("second download 429 keeps it", 200,
+                         DOWNLOAD_AGAIN, 0, 429, 0, NULL, WAITING, 0);
+
+    failed |= check_hold("poll hold without a finalize ends the order", 403,
+                         POLL, 0, 429, 0, "7200", FAILED, 0);
+    failed |= check_hold("download hold without a finalize ends it", 403,
+                         DOWNLOAD, 0, 503, 0, "7200", FAILED, 0);
+    failed |= check_hold("second download hold without a finalize ends it",
+                         403, DOWNLOAD_AGAIN, 0, 503, 0, "7200", FAILED, 0);
+
+    failed |= check_hold("poll hold of a lost account ends it", 200, POLL, 1,
+                         429, 0, "7200", FAILED, 0);
+    failed |= check_hold("download hold of a lost account ends it", 200,
+                         DOWNLOAD, 1, 503, 0, "7200", FAILED, 0);
+    failed |= check_hold("download 404 ends it", 200, DOWNLOAD, 0, 404, 7200,
+                         NULL, FAILED, 0);
+
+    failed |= check_hold("poll waits 10 s", 200, POLL, 0, 429, 0, "10",
+                         PAUSED, 10000);
+    failed |= check_hold("download waits 10 s", 200, DOWNLOAD, 0, 503, 0,
+                         "10", PAUSED, 10000);
+    failed |= check_hold("second download hold of 10 s ends it", 200,
+                         DOWNLOAD_AGAIN, 0, 503, 0, "10", FAILED, 0);
+    failed |= check_hold("poll hold of 11 s keeps it", 200, POLL, 0, 429, 0,
+                         "11", WAITING, 0);
+    return failed;
+}
+
+
+#define STATUS(status)  "{\"status\":\"" status "\"}"
+#define PLAIN_DELAY     1000            /* ms, both polls without a wait */
+
+static const ngx_autocert_acme_handler_pt  answers[] = {
+    ngx_autocert_order_respond_done, ngx_autocert_order_poll_done,
+    ngx_autocert_order_finalize_done, ngx_autocert_order_poll_order_done
+};
+
+enum { RESPOND, AUTHZ, FINALIZE, ORDER };
+
+
+/* The HTTP-date `secs` from now. */
+static const char *
+date_in(time_t secs)
+{
+    static char  text[64];
+    struct tm    tm;
+    time_t       when = ngx_time() + secs;
+
+    assert(gmtime_r(&when, &tm) != NULL);
+    assert(strftime(text, sizeof(text), "%a, %d %b %Y %H:%M:%S GMT", &tm) > 0);
+    return text;
+}
+
+
+/* One answer to an order. `hold` is how long the driver must leave its name
+ * alone afterwards, 0 for no hold. */
+static int
+check_wait(const char *name, int step, ngx_uint_t pqc, ngx_uint_t finalized,
+    ngx_uint_t status, const char *body, const char *header, unsigned want,
+    ngx_msec_t want_timer, time_t hold)
+{
+    int                     ok;
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.pqc = pqc;
+    order.finalized = finalized;
+    ngx_str_set(&order.domain, "a.example.com");
+    logged[0] = '\0';
+
+    reply(&order, answers[step], status, body, header, 0);
+
+    ok = actions == want && timer == want_timer
+         && order.retry_after == (hold ? ngx_time() + hold : 0);
+    printf("%s wait: %s (step=%d actions=%u timer=%lu hold=%ld)\n",
+           ok ? "PASS" : "FAIL", name, step, actions, (unsigned long) timer,
+           order.retry_after ? (long) (order.retry_after - ngx_time()) : 0);
+    return !ok;
+}
+
+
+/* Every step: an answer that is not final yet, with a wait up to 10 s, with
+ * a wait that only a PQ order sits out, and without a usable one. */
+static int
+check_step_waits(int step, const char *unfinished)
+{
+    int                 failed;
+    char                label[64];
+    size_t              i;
+    ngx_uint_t          fin = step == ORDER;
+    static const char  *none[] = { NULL, "0", "-5", "soon", "5 s", "" };
+
+    failed = check_wait("5 s", step, 0, fin, 200, unfinished, "5",
+                        PAUSED, 5000, 0);
+    failed |= check_wait("date in 5 s", step, 0, fin, 200, unfinished,
+                         date_in(5), PAUSED, 5000, 0);
+    failed |= check_wait("10 s", step, 0, fin, 200, unfinished, "10",
+                         PAUSED, 10000, 0);
+    failed |= check_wait("PQ 299 s", step, 1, 0, 200, unfinished, "299",
+                         PAUSED, 299000, 0);
+    failed |= check_wait("PQ 7200 s", step, 1, 0, 200, unfinished, "7200",
+                         PAUSED, 300000, 0);
+    failed |= check_wait("PQ, a count too large to parse", step, 1, 0, 200,
+                         unfinished, "99999999999999999999", PAUSED, 300000,
+                         0);
+    failed |= check_wait("date in the past", step, 0, fin, 200, unfinished,
+                         date_in(-5), PAUSED, PLAIN_DELAY, 0);
+    for (i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+        snprintf(label, sizeof(label), "unusable: %s",
+                 none[i] ? none[i] : "no header");
+        failed |= check_wait(label, step, 0, fin, 200, unfinished, none[i],
+                             PAUSED, PLAIN_DELAY, 0);
+    }
+    return failed;
+}
+
+
+/* A wait on a successful answer counts for at most 300 s. An accepted order
+ * parks for that long; a PQ order waits it outside the slot. */
+static int
+check_wait_cap(void)
+{
+    int     failed, step;
+    size_t  i;
+    static const struct {
+        const char  *delta;
+        time_t       secs, counted;
+    } waits[] = {
+        { "299", 299, 299 }, { "300", 300, 300 }, { "301", 301, 300 },
+        { "86400", 86400, 300 }
+    };
+
+    failed = 0;
+    for (i = 0; i < sizeof(waits) / sizeof(waits[0]); i++) {
+        for (step = FINALIZE; step <= ORDER; step++) {
+            failed |= check_wait(waits[i].delta, step, 0, 1, 200,
+                                 STATUS("processing"), waits[i].delta, WAITING,
+                                 0, waits[i].counted);
+            failed |= check_wait("the same as a date", step, 0, 1, 200,
+                                 STATUS("processing"), date_in(waits[i].secs),
+                                 WAITING, 0, waits[i].counted);
+        }
+        for (step = RESPOND; step <= AUTHZ; step++) {
+            failed |= check_wait(waits[i].delta, step, 1, 0, 200,
+                                 STATUS("pending"), waits[i].delta, PAUSED,
+                                 (ngx_msec_t) waits[i].counted * 1000, 0);
+            failed |= check_wait("the same as a date", step, 1, 0, 200,
+                                 STATUS("pending"), date_in(waits[i].secs),
+                                 PAUSED, (ngx_msec_t) waits[i].counted * 1000,
+                                 0);
+        }
+    }
+
+    /* A 429 or 503 is no hint: it keeps the limit of a day. */
+    failed |= check_wait("503 for an order, a day", ORDER, 0, 1, 503, "",
+                         "86400", WAITING, 0, 86400);
+    failed |= check_wait("429 for a challenge, a day", RESPOND, 0, 0, 429, "",
+                         "86400", FAILED, 0, 86400);
+    return failed;
+}
+
+
+static int
+check_waits(void)
+{
+    int  failed, step;
+
+    failed = check_step_waits(RESPOND, STATUS("processing"));
+    failed |= check_step_waits(AUTHZ, STATUS("pending"));
+    failed |= check_step_waits(FINALIZE, STATUS("processing"));
+    failed |= check_step_waits(ORDER, STATUS("processing"));
+
+    /* The challenge stays published and the order in its slot. */
+    for (step = RESPOND; step <= AUTHZ; step++) {
+        failed |= check_wait("11 s for an authorization", step, 0, 0, 200,
+                             STATUS("pending"), "11", PAUSED, 10000, 0);
+        failed |= check_wait("date in 7200 s for an authorization", step, 0, 0,
+                             200, STATUS("processing"), date_in(7200), PAUSED,
+                             10000, 0);
+    }
+
+    /* The CA has the CSR: the order leaves the slot and is continued. */
+    for (step = FINALIZE; step <= ORDER; step++) {
+        failed |= check_wait("11 s for an order", step, 0, 1, 200,
+                             STATUS("processing"), "11", WAITING, 0, 11);
+        failed |= check_wait("date in 7200 s for an order", step, 0, 1, 200,
+                             STATUS("processing"), date_in(7200), WAITING, 0,
+                             300);
+    }
+    failed |= check_wait("order without an accepted CSR", ORDER, 0, 0, 200,
+                         STATUS("processing"), "7200", PAUSED, 10000, 0);
+
+    /* Nothing is in progress: the header changes nothing. */
+    failed |= check_wait("202 for a decided challenge", RESPOND, 0, 0, 202,
+                         STATUS("valid"), "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("challenge without a status", RESPOND, 0, 0, 200,
+                         "{}", "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("challenge 400", RESPOND, 0, 0, 400, "", "7200",
+                         PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("valid authorization", AUTHZ, 0, 0, 200,
+                         STATUS("valid"), "7200", UNPUBLISHED | FINALIZED, 0,
+                         0);
+    failed |= check_wait("invalid authorization", AUTHZ, 0, 0, 200,
+                         STATUS("invalid"), "7200", FAILED, 0, 0);
+    failed |= check_wait("finalize answered valid", FINALIZE, 0, 0, 200,
+                         STATUS("valid"), "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("finalize answered without JSON", FINALIZE, 0, 0, 200,
+                         "", "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("pending order", ORDER, 0, 1, 200, STATUS("pending"),
+                         "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("ready order", ORDER, 0, 0, 200, STATUS("ready"),
+                         "7200", FINALIZED, 0, 0);
+    failed |= check_wait("invalid order", ORDER, 0, 1, 200, STATUS("invalid"),
+                         "7200", FAILED, 0, 0);
+
+    /* A 202 or a broken 200 is no usable poll answer: no wait is taken. */
+    failed |= check_wait("202 for an order", ORDER, 0, 1, 202,
+                         STATUS("processing"), "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("202 for an authorization", AUTHZ, 0, 0, 202,
+                         STATUS("pending"), "7200", FAILED, 0, 0);
+    reply_broken = 1;
+    failed |= check_wait("broken 200 for an order", ORDER, 0, 1, 200,
+                         STATUS("processing"), "7200", PAUSED, PLAIN_DELAY, 0);
+    failed |= check_wait("broken 200 for an authorization", AUTHZ, 0, 0, 200,
+                         STATUS("pending"), "7200", FAILED, 0, 0);
+    failed |= check_wait("broken 200 for a challenge", RESPOND, 0, 0, 200,
+                         STATUS("pending"), "7200", FAILED, 0, 0);
+    failed |= check_wait("broken 200 for finalize", FINALIZE, 0, 0, 200,
+                         STATUS("processing"), "7200", FAILED, 0, 0);
+    reply_broken = 0;
+
+    /* A 429 or 503 still holds the name itself. */
+    failed |= check_wait("429 for a challenge", RESPOND, 0, 0, 429, "", "5",
+                         FAILED, 0, 5);
+    failed |= check_wait("503 for an authorization", AUTHZ, 0, 0, 503, "",
+                         "7200", FAILED, 0, 7200);
+    failed |= check_wait("429 for finalize", FINALIZE, 0, 0, 429, "", NULL,
+                         FAILED, 0, 60);
+    failed |= check_wait("429 for an order", ORDER, 0, 1, 429, "", "5",
+                         PAUSED, 5000, 5);
+    failed |= check_wait("503 for an order", ORDER, 0, 1, 503, "", "7200",
+                         WAITING, 0, 7200);
+    return failed;
+}
+
+
+/* An order that stays unfinished for ever: run its real timers and answer each
+ * poll with the same wait until it gives up. `seconds` is what it armed. */
+static int
+check_budget(const char *name, int step, ngx_uint_t pqc, ngx_uint_t status,
+    const char *body, const char *header, unsigned want_polls,
+    unsigned long want_seconds)
+{
+    int                     ok;
+    unsigned                sent, before;
+    unsigned long           seconds;
+    ngx_event_t            *ev;
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.pqc = pqc;
+    ngx_str_set(&order.domain, "a.example.com");
+    logged[0] = '\0';
+    ev = step <= AUTHZ ? &order.poll_timer : &order.order_timer;
+
+    reply(&order, answers[step], status, status == 200 ? body : "", header, 0);
+
+    for (sent = 0, seconds = 0; timer != 0 && sent < 1000; sent++) {
+        seconds += timer / 1000;
+        before = posts;
+        actions = 0;
+        timer = 0;
+        ev->handler(ev);
+        if (posts == before) {
+            break;
+        }
+        reply(&order, post_handler, 200, body, header, 0);
+    }
+
+    ok = actions == FAILED && sent == want_polls && seconds == want_seconds;
+    printf("%s budget: %s (polls=%u seconds=%lu actions=%u)\n",
+           ok ? "PASS" : "FAIL", name, sent, seconds, actions);
+    return !ok;
+}
+
+
+/* Waits spend the 180 polls, so a classical order leaves the slot after about
+ * three minutes either way. A PQ order waits outside it and spends one poll per
+ * 20 s begun: a poll phase of hinted waits ends after at most about an hour. */
+static int
+check_budgets(void)
+{
+    int  failed;
+
+    failed = check_budget("authorization, no wait", RESPOND, 0, 200,
+                          STATUS("pending"), NULL, 180, 181);
+    failed |= check_budget("authorization, 10 s", RESPOND, 0, 200,
+                           STATUS("pending"), "10", 18, 181);
+    failed |= check_budget("authorization, 3600 s", RESPOND, 0, 200,
+                           STATUS("pending"), "3600", 18, 181);
+    failed |= check_budget("accepted order, no wait", FINALIZE, 0, 200,
+                           STATUS("processing"), NULL, 180, 180);
+    failed |= check_budget("accepted order, 10 s", FINALIZE, 0, 200,
+                           STATUS("processing"), "10", 18, 180);
+    failed |= check_budget("order not yet accepted, 7200 s", FINALIZE, 0, 403,
+                           STATUS("processing"), "7200", 18, 172);
+    failed |= check_budget("PQ authorization, 300 s", RESPOND, 1, 200,
+                           STATUS("pending"), "300", 12, 12 * 300 + 1);
+    failed |= check_budget("PQ authorization, 10 s", RESPOND, 1, 200,
+                           STATUS("pending"), "10", 180, 180 * 10 + 1);
+    failed |= check_budget("PQ authorization, 30 s", RESPOND, 1, 200,
+                           STATUS("pending"), "30", 90, 90 * 30 + 1);
+    failed |= check_budget("PQ accepted order, 300 s", FINALIZE, 1, 200,
+                           STATUS("processing"), "300", 12, 12 * 300);
+    /* The last wait would leave no poll, so it is not sat out. */
+    failed |= check_budget("PQ accepted order, 130 s", FINALIZE, 1, 200,
+                           STATUS("processing"), "130", 25, 25 * 130 + 1);
+    failed |= check_budget("accepted order, 7 s", FINALIZE, 0, 200,
+                           STATUS("processing"), "7", 25, 25 * 7 + 1);
+    return failed;
+}
+
+
+/* Resume a waiting order and answer its one request. */
+static int
+check_resume(const char *name, ngx_uint_t status, const char *body,
+    const char *header, unsigned want, unsigned want_downloads,
+    ngx_msec_t want_timer)
+{
+    int                     ok;
+    ngx_int_t               rc;
+    ngx_str_t               url = ngx_string("https://ca.example/order/1");
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    ngx_str_set(&account.kid, "https://ca.example/acct/1");
+    ngx_str_set(&order.domain, "a.example.com");
+    /* Leftovers that the reset must clear. */
+    order.retry_after = ngx_time() + 7200;
+    order.order_poll_tries = NGX_AUTOCERT_ORDER_FIN_POLL_MAX;
+    order.download_retried = 1;
+    posts = keys_freed = downloads = 0;
+    logged[0] = '\0';
+
+    posted[0] = 'x';
+    rc = ngx_autocert_order_resume(&order, &url, (EVP_PKEY *) &test_key, 42);
+
+    ok = rc == NGX_OK && posts == 1 && posted[0] == '\0' && keys_freed == 0
+         && post_handler == ngx_autocert_order_poll_order_done
+         && post_url.len == url.len && post_url.data != url.data
+         && ngx_strncmp(post_url.data, url.data, url.len) == 0
+         && order.cert_key == (EVP_PKEY *) &test_key
+         && order.cert_key_pem.len == 3 && order.finalize_url.len == 0
+         && order.retry_after == 0 && order.order_poll_tries == 0
+         && order.download_retried == 0
+         && order.order_timer.handler == ngx_autocert_order_poll_order_timer
+         && order.order_timer.data == &order && order.order_timer.cancelable;
+    assert(rc == NGX_OK);
+
+    reply(&order, post_handler, status, body, header, 0);
+
+    ok = ok && actions == want && downloads == want_downloads
+         && timer == want_timer && posts == 1 && order.parked_at == 42;
+    printf("%s %s (rc=%ld posts=%u actions=%u downloads=%u timer=%lu)\n",
+           ok ? "PASS" : "FAIL", name, (long) rc, posts, actions, downloads,
+           (unsigned long) timer);
+    ngx_destroy_pool(order.pool);
+    return !ok;
+}
+
+
+/* A resume that cannot start frees the key it was given, once. */
+static int
+check_resume_fails(const char *name, unsigned pem, unsigned post,
+    ngx_uint_t no_kid)
+{
+    int                     ok;
+    ngx_int_t               rc;
+    ngx_str_t               url = ngx_string("https://ca.example/order/1");
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    if (!no_kid) {
+        ngx_str_set(&account.kid, "https://ca.example/acct/1");
+    }
+    ngx_str_set(&order.domain, "a.example.com");
+    posts = keys_freed = actions = 0;
+    logged[0] = '\0';
+    fail_pem = pem;
+    fail_post = post;
+
+    rc = ngx_autocert_order_resume(&order, &url, (EVP_PKEY *) &test_key, 42);
+
+    fail_pem = fail_post = 0;
+    ok = rc == NGX_ERROR && keys_freed == 1 && order.cert_key == NULL
+         && order.pool == NULL && order.cert_key_pem.data == NULL
+         && posts == post && actions == 0;
+    printf("%s %s (rc=%ld freed=%u)\n", ok ? "PASS" : "FAIL", name, (long) rc,
+           keys_freed);
+    return !ok;
+}
+
+
+static int
+check_resumes(void)
+{
+    int  failed;
+
+    failed = check_resume("resumed valid order downloads", 200,
+                          "{\"status\":\"valid\",\"certificate\":"
+                          "\"https://ca.example/cert/1\"}", NULL,
+                          FAILED /* the download stub */, 1, 0);
+    failed |= check_resume("resumed processing order polls again", 200,
+                           "{\"status\":\"processing\"}", NULL, PAUSED, 0,
+                           NGX_AUTOCERT_ORDER_FIN_DELAY);
+    failed |= check_resume("resumed processing order waits 5 s", 200,
+                           "{\"status\":\"processing\"}", "5", PAUSED, 0, 5000);
+    failed |= check_resume("resumed processing order waits again", 200,
+                           "{\"status\":\"processing\"}", "7200", WAITING, 0,
+                           0);
+    failed |= check_resume("resumed order waits again", 503, "", "7200",
+                           WAITING, 0, 0);
+    failed |= check_resume("resumed order that is gone ends", 404, "", NULL,
+                           FAILED, 0, 0);
+    failed |= check_resume("resumed order survives a 500", 500, "", NULL,
+                           PAUSED, 0, NGX_AUTOCERT_ORDER_FIN_DELAY);
+    failed |= check_resume("resumed invalid order ends", 200,
+                           "{\"status\":\"invalid\"}", NULL, FAILED, 0, 0);
+    failed |= check_resume_fails("resume without an account", 0, 0, 1);
+    failed |= check_resume_fails("resume without a PEM key", 1, 0, 0);
+    failed |= check_resume_fails("resume without a request", 0, 1, 0);
+    return failed;
+}
+
+
+/* A new finalize makes a new key, which the CA has not accepted yet. */
+static int
+check_refinalize(void)
+{
+    int                     ok;
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.key_type = order.csr_key_type = NGX_HTTP_AUTOCERT_KEY_P384;
+    order.key_default = 1;
+    ngx_str_set(&order.domain, "a.example.com");
+    logged[0] = '\0';
+
+    reply(&order, ngx_autocert_order_finalize_done, 200, "{}", NULL, 0);
+    reply(&order, ngx_autocert_order_poll_order_done, 200,
+          "{\"status\":\"ready\"}", NULL, 0);
+    ok = actions == FINALIZED;
+    reply(&order, ngx_autocert_order_finalize_done, 400,
+          "{\"type\":\"urn:ietf:params:acme:error:badPublicKey\"}", NULL, 0);
+    ok = ok && actions == PAUSED;
+    reply(&order, ngx_autocert_order_poll_order_done, 429, "", "7200", 0);
+    ok = ok && actions == FAILED;
+    printf("%s a new finalize starts unaccepted (actions=%u)\n",
+           ok ? "PASS" : "FAIL", actions);
+    return !ok;
+}
+
+
+/* Included before the probes, so the counts cover the selection loop only. */
+#include "order_offers.inc"
+
 #define ngx_autocert_json_object_str visit
 #define ngx_autocert_json_array_count count_from_head
 #define ngx_autocert_json_array_item item_from_head
@@ -175,6 +1169,12 @@ matches(ngx_str_t value, const char *want)
 }
 
 
+/* How the next check() starts and must end; reset by check(). */
+static ngx_uint_t   fallback_in, status_in = 200;
+static ngx_int_t    challenge_out = -1;      /* -1: unchanged */
+static const char  *log_out;                 /* NULL: not compared */
+
+
 static int
 check(const char *name, const char *json, ngx_uint_t kind, unsigned fail_at,
     unsigned want_actions, unsigned want_visits, const char *token)
@@ -189,14 +1189,19 @@ check(const char *name, const char *json, ngx_uint_t kind, unsigned fail_at,
     order.account = &account;
     order.pool = ngx_create_pool(4096, &test_log);
     order.challenge = kind;
+    order.http01_fallback = fallback_in;
+    /* The query can hold a secret: no log line may show it. */
+    ngx_str_set(&order.directory_url, "https://ca.example/dir?token=s3cr3t");
+    ngx_str_set(&order.domain, "a.example.com");
     req.pool = ngx_create_pool(4096, &test_log);
     assert(order.pool != NULL && req.pool != NULL);
     req.data = &order;
-    req.status = 200;
+    req.status = status_in;
     req.body_out.data = (u_char *) json;
     req.body_out.len = strlen(json);
     actions = visits = rescans = copy_calls = 0;
     fail_copy = fail_at;
+    logged[0] = '\0';
 
     ngx_autocert_order_authz_done(&req, NGX_OK);
 
@@ -207,11 +1212,272 @@ check(const char *name, const char *json, ngx_uint_t kind, unsigned fail_at,
         ok &= matches(order.token, token) && matches(order.challenge_url, url)
               && matches(order.keyauth, keyauth);
     }
+    ok &= order.challenge == (challenge_out < 0 ? kind
+                                                : (ngx_uint_t) challenge_out);
+    if (log_out != NULL && strcmp(logged, log_out) != 0) {
+        printf("log:  %swant: %s", logged, log_out);
+        ok = 0;
+    }
+    fallback_in = 0;
+    status_in = 200;
+    challenge_out = -1;
+    log_out = NULL;
     printf("%s %s (contract=%s actions=%u visits=%u rescans=%u)\n",
            ok && rescans == 0 ? "PASS" : "FAIL", name,
            ok ? "PASS" : "FAIL", actions, visits, rescans);
     ngx_destroy_pool(order.pool);
     return !ok || rescans != 0;
+}
+
+
+#define HTTP    CHALLENGE("http-01", "http", PENDING)
+#define ALPN    CHALLENGE("tls-alpn-01", "tls", PENDING)
+#define DNS     CHALLENGE("dns-01", "dns", PENDING)
+#define LIST(items)  "{\"challenges\":[" items "]}"
+#define X32     "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+#define TYPE_X32  "{\"type\":\"" X32 "\"}"
+#define FIVE(s)   s ", " s ", " s ", " s ", " s
+
+#define NOTICE  "6:autocert: CA \"https://ca.example/dir\" offers no "         \
+    "tls-alpn-01 for \"a.example.com\", using http-01; set "                  \
+    "\"autocert_challenge\" to choose the challenge\n"
+#define UNUSABLE(want, offered)                                               \
+    "4:autocert: CA \"https://ca.example/dir\" offers no usable " want        \
+    " challenge for \"a.example.com\"; offered: " offered "\n"
+
+
+/* The choice between the default tls-alpn-01 and http-01. */
+static int
+check_offers(void)
+{
+    int               failed;
+    const ngx_uint_t  alpn = NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01;
+    const ngx_uint_t  http = NGX_AUTOCERT_CHALLENGE_HTTP_01;
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    challenge_out = http;
+    log_out = NOTICE;
+    failed = check("default, CA without tls-alpn-01", LIST(DNS "," HTTP), alpn,
+                   0, PUBLISHED_HTTP | RESPONDED, 2, "http");
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80_OTHER;
+    challenge_out = http;
+    log_out = NOTICE "6:autocert: http-01 is in use but only servers without "
+              "autocert listen on port 80; they must redirect or proxy "
+              "/.well-known/acme-challenge/ to a server with autocert on\n";
+    failed |= check("fallback, port 80 without autocert", LIST(HTTP), alpn,
+                    0, PUBLISHED_HTTP | RESPONDED, 1, "http");
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80_NONE;
+    challenge_out = http;
+    log_out = NOTICE "5:autocert: http-01 is in use but no server listens on "
+              "port 80; validation fails unless port 80 is forwarded to a "
+              "server with autocert on\n";
+    failed |= check("fallback, no port 80", LIST(HTTP), alpn,
+                    0, PUBLISHED_HTTP | RESPONDED, 1, "http");
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80_NONE;
+    log_out = "";
+    failed |= check("default, both offered", LIST(HTTP "," ALPN), alpn,
+                    0, PUBLISHED_ALPN | RESPONDED, 2, "tls");
+
+    log_out = UNUSABLE("tls-alpn-01", "dns-01, http-01");
+    failed |= check("explicit tls-alpn-01 stays", LIST(DNS "," HTTP), alpn,
+                    0, FAILED, 2, NULL);
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    log_out = UNUSABLE("tls-alpn-01 or http-01", "dns-01");
+    failed |= check("default, neither offered", LIST(DNS), alpn,
+                    0, FAILED, 1, NULL);
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    log_out = UNUSABLE("tls-alpn-01 or http-01", "none");
+    failed |= check("default, nothing offered", LIST(""), alpn,
+                    0, FAILED, 0, NULL);
+
+    /* Listed but already failed: a retry with another type is not wanted. */
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    log_out = UNUSABLE("tls-alpn-01", "tls-alpn-01, http-01");
+    failed |= check("default, tls-alpn-01 listed as invalid",
+                    LIST(CHALLENGE("tls-alpn-01", "tls",
+                                   ",\"status\":\"invalid\"") "," HTTP), alpn,
+                    0, FAILED, 2, NULL);
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    challenge_out = http;
+    log_out = UNUSABLE("http-01", "http-01");
+    failed |= check("fallback, http-01 listed as invalid",
+                    LIST(CHALLENGE("http-01", "http",
+                                   ",\"status\":\"invalid\"")), alpn,
+                    0, FAILED, 1, NULL);
+
+    /* The PQ record of a reused authorization names the type too. */
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    challenge_out = http;
+    failed |= check("reused authorization over http-01",
+                    "{\"status\":\"valid\",\"challenges\":[" HTTP "]}", alpn,
+                    0, FINALIZED, 0, NULL);
+
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    failed |= check("reused authorization over tls-alpn-01",
+                    "{\"status\":\"valid\",\"challenges\":[" ALPN "]}", alpn,
+                    0, FINALIZED, 0, NULL);
+
+    /* CA text: escaped, cut to 32 bytes, a non-string type skipped. */
+    log_out = UNUSABLE("tls-alpn-01", "a\\nb\\u001B, " X32);
+    failed |= check("offered types are escaped and cut",
+                    LIST("{\"type\":\"a\\nb\\u001b\"},{\"type\":7},null,"
+                         "{\"type\":\"" X32 "yy\"}"), alpn,
+                    0, FAILED, 4, NULL);
+
+    /* A long list ends early instead of overrunning the buffer. */
+    log_out = UNUSABLE("tls-alpn-01", FIVE(X32) ", " FIVE(X32));
+    failed |= check("offered list is bounded",
+                    LIST(FIVE(TYPE_X32) "," FIVE(TYPE_X32) "," FIVE(TYPE_X32)),
+                    alpn, 0, FAILED, 15, NULL);
+
+    status_in = 500;
+    fallback_in = NGX_AUTOCERT_HTTP01_PORT80;
+    log_out = "4:autocert: could not read the authorization for "
+              "\"a.example.com\" (status 500)\n";
+    failed |= check("HTTP error, no fallback", LIST(HTTP), alpn,
+                    0, FAILED, 0, NULL);
+
+    return failed;
+}
+
+
+static void
+ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
+    ngx_int_t rc)
+{
+    (void) req; (void) rc;
+    abort();
+}
+
+
+#if (NGX_THREADS)
+/* Only a PQ order generates its key this early. */
+static ngx_int_t
+ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t kind)
+{
+    (void) order; (void) kind;
+    abort();
+}
+#endif
+
+
+#include "order_directory.inc"
+
+
+#define DIRECTORY(meta)                                                       \
+    "{\"newOrder\":\"https://ca.example/new\"" meta "}"
+#define PROFILES(value)  DIRECTORY(",\"meta\":{\"profiles\":" value "}")
+#define LISTED           PROFILES("{\"classic\":\"c\",\"shortlived\":\"s\"}")
+#define MEMBERS_8(p)                                                          \
+    "\"" p "0\":\"\",\"" p "1\":\"\",\"" p "2\":\"\",\"" p "3\":\"\","          \
+    "\"" p "4\":\"\",\"" p "5\":\"\",\"" p "6\":\"\",\"" p "7\":\"\","
+
+
+/* The profile an order asks for; configured NULL: autocert_profile not set. */
+static int
+check_profile(const char *name, const char *domain, const char *configured,
+    const char *json, const char *want)
+{
+    char                         body[256];
+    int                          ok;
+    ngx_uint_t                   chosen;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.pool = ngx_create_pool(4096, &test_log);
+    order.domain.data = (u_char *) domain;
+    order.domain.len = strlen(domain);
+    order.profile.data = (u_char *) configured;
+    order.profile.len = configured ? strlen(configured) : 0;
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(order.pool != NULL && req.pool != NULL);
+    req.data = &order;
+    req.status = 200;
+    req.body_out.data = (u_char *) json;
+    req.body_out.len = strlen(json);
+    retry_after_header.len = 0;
+    actions = 0;
+    logged[0] = posted[0] = '\0';
+
+    ngx_autocert_order_directory_done(&req, NGX_OK);
+
+    snprintf(body, sizeof(body),
+             "{%s%s%s\"identifiers\":[{\"type\":\"%s\",\"value\":\"%s\"}]}",
+             want ? "\"profile\":\"" : "", want ? want : "",
+             want ? "\"," : "",
+             strspn(domain, "0123456789abcdef.:") == strlen(domain)
+             ? "ip" : "dns", domain);
+    chosen = want != NULL && configured == NULL;
+    ok = actions == 0 && strcmp(posted, body) == 0
+         && (strstr(logged, "offers profile \"shortlived\"") != NULL) == chosen;
+    printf("%s %s (%s)\n", ok ? "PASS" : "FAIL", name, posted);
+    ngx_destroy_pool(order.pool);
+    return !ok;
+}
+
+
+static int
+check_profiles(void)
+{
+    int  failed;
+
+    failed = check_profile("IPv4 name, profile listed", "192.0.2.1", NULL,
+                           LISTED, "shortlived");
+    failed |= check_profile("IPv6 name, profile listed", "2001:db8::1", NULL,
+                            LISTED, "shortlived");
+    failed |= check_profile("IP name, other profiles only", "192.0.2.1", NULL,
+                            PROFILES("{\"classic\":\"c\"}"), NULL);
+    failed |= check_profile("IP name, no profiles", "192.0.2.1", NULL,
+                            DIRECTORY(",\"meta\":{}"), NULL);
+    failed |= check_profile("IP name, no meta", "192.0.2.1", NULL,
+                            DIRECTORY(""), NULL);
+    failed |= check_profile("DNS name, profile listed", "a.example.com", NULL,
+                            LISTED, NULL);
+    failed |= check_profile("explicit profile wins", "192.0.2.1", "classic",
+                            LISTED, "classic");
+    failed |= check_profile("explicit empty profile wins", "192.0.2.1", "",
+                            LISTED, NULL);
+
+    /* Malformed lists choose nothing, and the order still goes out. */
+    failed |= check_profile("profiles is an array", "192.0.2.1", NULL,
+                            PROFILES("[\"shortlived\"]"), NULL);
+    failed |= check_profile("profiles is a string", "192.0.2.1", NULL,
+                            PROFILES("\"shortlived\""), NULL);
+    failed |= check_profile("meta is null", "192.0.2.1", NULL,
+                            DIRECTORY(",\"meta\":null"), NULL);
+    failed |= check_profile("description is not a string", "192.0.2.1", NULL,
+                            PROFILES("{\"shortlived\":1}"), NULL);
+    failed |= check_profile("profile listed twice", "192.0.2.1", NULL,
+                            PROFILES("{\"shortlived\":\"a\","
+                                     "\"shortlived\":\"b\"}"), NULL);
+    failed |= check_profile("longer profile name", "192.0.2.1", NULL,
+                            PROFILES("{\"shortlived2\":\"a\"}"), NULL);
+    failed |= check_profile("64 profiles", "192.0.2.1", NULL,
+                            PROFILES("{" MEMBERS_8("a") MEMBERS_8("b")
+                                     MEMBERS_8("c") MEMBERS_8("d")
+                                     MEMBERS_8("e") MEMBERS_8("f")
+                                     MEMBERS_8("g")
+                                     "\"h0\":\"\",\"h1\":\"\",\"h2\":\"\","
+                                     "\"h3\":\"\",\"h4\":\"\",\"h5\":\"\","
+                                     "\"h6\":\"\",\"shortlived\":\"s\"}"),
+                            "shortlived");
+    failed |= check_profile("65 profiles", "192.0.2.1", NULL,
+                            PROFILES("{" MEMBERS_8("a") MEMBERS_8("b")
+                                     MEMBERS_8("c") MEMBERS_8("d")
+                                     MEMBERS_8("e") MEMBERS_8("f")
+                                     MEMBERS_8("g") MEMBERS_8("h")
+                                     "\"shortlived\":\"s\"}"), NULL);
+    return failed;
 }
 
 
@@ -242,5 +1508,8 @@ main(void)
     failed |= check("invalid response", "{", 0, 0, FAILED, 0, NULL);
     failed |= check("valid authorization", "{\"status\":\"valid\",\"challenges\":[]}",
                     0, 0, FINALIZED, 0, NULL);
-    return failed;
+    return failed | check_offers() | check_poll_holds() | check_cert_urls()
+           | check_lost_account() | check_holds() | check_waits()
+           | check_wait_cap() | check_budgets() | check_resumes()
+           | check_refinalize() | check_profiles();
 }

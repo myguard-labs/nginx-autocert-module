@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * ngx_http_autocert_module — automatic ACME certificate provisioning.
  *
- * M0: module skeleton plus `autocert on|off [email];` (http{} global or
- *     server{} per-vhost; per-vhost overrides global).
+ * M0: module skeleton plus `autocert on|off;` (http{} global or
+ *     server{} per-vhost; per-vhost overrides global). The contact is set by
+ *     `autocert_contact`.
  * M2: the global tuning directives (`autocert_ca`, `autocert_renew_before`,
  *     `autocert_key_type`, `autocert_store`, `autocert_path`,
  *     `autocert_challenge`) and the config-model walk that, at the end of
@@ -28,16 +29,22 @@
 #include <openssl/sha.h> /* SHA256() for the per-CA account-dir hash */
 
 #include "ngx_http_autocert_conf.h"
+#include "ngx_http_autocert_crypto.h" /* base64url decode, cleanse */
 #include "ngx_autocert_challenge.h"
 #include "ngx_autocert_alpn.h"
 #include "ngx_autocert_requests.h"
 #include "ngx_autocert_serve.h"
 #include "ngx_autocert_driver.h"
+#if (NGX_AUTOCERT_EXPERIMENTAL)
 #include "ngx_autocert_order.h" /* ngx_autocert_order_mtc_ca_check */
+#endif
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_account.h" /* ngx_autocert_account_json_safe */
+#include "ngx_autocert_acme.h"    /* ngx_autocert_acme_log_url */
 #include "ngx_autocert_tls_caps.h"
 #include "ngx_autocert_timeconv.h" /* NGX_AUTOCERT_TIMECONV_CAP_SEC */
+#include "ngx_autocert_metrics.h"
+#include "ngx_autocert_resolvconf.h"
 
 
 #define NGX_HTTP_AUTOCERT_DEFAULT_CA \
@@ -49,10 +56,33 @@
 /* Magnolia "Insecure" experimental MTC CA (Geomys): no domain validation,
  * challenges succeed at once, issues untrusted Merkle Tree Certificates. CI
  * and client testing only; best effort, no availability promise. */
-#define NGX_HTTP_AUTOCERT_STAGING_MAGNOLIA_CA \
+#define NGX_HTTP_AUTOCERT_MAGNOLIA_CA \
     "https://acme.insecure.exp.magnolia-ca.dev/directory"
 
+/* Google Trust Services. Both directories require EAB. */
+#define NGX_HTTP_AUTOCERT_GOOGLE_CA \
+    "https://dv.acme-v02.api.pki.goog/directory"
+
+#define NGX_HTTP_AUTOCERT_STAGING_GOOGLE_CA \
+    "https://dv.acme-v02.test-api.pki.goog/directory"
+
 #define NGX_HTTP_AUTOCERT_WK_PREFIX  "/.well-known/acme-challenge/"
+
+/* Store directory beside nginx.conf when autocert_store_path is not set. */
+#define NGX_HTTP_AUTOCERT_DEFAULT_PATH  "autocert"
+
+/* Name servers for the CA lookup when no resolver is configured. */
+#define NGX_HTTP_AUTOCERT_RESOLV_CONF  "/etc/resolv.conf"
+#define NGX_HTTP_AUTOCERT_RESOLV_CONF_MAX  (64 * 1024)
+
+/* Angie 1.12.0 made "resolver conf" the http{} default, so it reads resolv.conf
+ * itself and no resolver there means "resolver off". Windows has no file. */
+#if (NGX_WIN32)                                                               \
+    || (defined(angie_version) && angie_version >= 1012000)
+#define NGX_HTTP_AUTOCERT_READ_RESOLV  0
+#else
+#define NGX_HTTP_AUTOCERT_READ_RESOLV  1
+#endif
 
 /* Challenge token store zone: small; one node per in-flight authorization. */
 #define NGX_HTTP_AUTOCERT_CHALLENGE_ZONE_SIZE  (128 * 1024)
@@ -74,11 +104,18 @@
 static void *ngx_http_autocert_create_main_conf(ngx_conf_t *cf);
 static char *ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf);
 static char *ngx_http_autocert_seed_ssl(ngx_conf_t *cf);
+static ngx_uint_t ngx_http_autocert_tls_listens(ngx_http_core_main_conf_t *cmcf,
+    ngx_http_core_srv_conf_t *cscf);
 static void *ngx_http_autocert_create_srv_conf(ngx_conf_t *cf);
 static char *ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent,
     void *child);
 static ngx_int_t ngx_http_autocert_preconfig(ngx_conf_t *cf);
 static ngx_int_t ngx_http_autocert_postconfig(ngx_conf_t *cf);
+static ngx_int_t ngx_http_autocert_default_resolver(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf);
+static ngx_int_t ngx_http_autocert_default_challenge(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_http_core_main_conf_t *cmcf);
+static void ngx_http_autocert_free_account_keys(void *data);
 static ngx_int_t ngx_http_autocert_challenge_handler(ngx_http_request_t *r);
 static ngx_int_t ngx_http_autocert_challenge_serve(ngx_http_request_t *r);
 #if (NGX_AUTOCERT_TEST)
@@ -103,11 +140,24 @@ static char *ngx_http_autocert_uint_slot(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_challenge(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+#if (NGX_AUTOCERT_EXPERIMENTAL)
 static char *ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_pqc_mtc_ca(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+#else
+static char *ngx_http_autocert_experimental(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
+#endif
+#if !(NGX_AUTOCERT_TEST)
+static char *ngx_http_autocert_ignored(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+#endif
+static char *ngx_http_autocert_pqc_prefer_hybrid(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 static char *ngx_http_autocert_resolver(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_http_autocert_dns_hook(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_wildcard(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
@@ -127,17 +177,41 @@ static ngx_int_t ngx_http_autocert_catchall(ngx_conf_t *cf,
 
 static ngx_conf_enum_t ngx_http_autocert_pqc_modes[] = {
     { ngx_string("auto"), NGX_AUTOCERT_PQC_AUTO },
+    { ngx_string("hybrid"), NGX_AUTOCERT_PQC_HYBRID },
     { ngx_string("off"), NGX_AUTOCERT_PQC_OFF },
     { ngx_string("require"), NGX_AUTOCERT_PQC_REQUIRE },
     { ngx_null_string, 0 }
 };
 
-static ngx_conf_enum_t ngx_http_autocert_staging_presets[] = {
-    { ngx_string("off"), NGX_AUTOCERT_STAGING_OFF },
-    { ngx_string("on"), NGX_AUTOCERT_STAGING_LETSENCRYPT },
-    { ngx_string("letsencrypt"), NGX_AUTOCERT_STAGING_LETSENCRYPT },
-    { ngx_string("magnolia"), NGX_AUTOCERT_STAGING_MAGNOLIA },
-    { ngx_null_string, 0 }
+/* CA names accepted by autocert_ca. */
+typedef struct {
+    ngx_str_t   name;
+    ngx_str_t   url;
+    unsigned    eab:1;               /* the CA requires EAB */
+    unsigned    magnolia:1;
+} ngx_http_autocert_ca_preset_t;
+
+static ngx_http_autocert_ca_preset_t ngx_http_autocert_ca_presets[] = {
+    { ngx_string("letsencrypt"),
+      ngx_string(NGX_HTTP_AUTOCERT_DEFAULT_CA), 0, 0 },
+    { ngx_string("letsencrypt-staging"),
+      ngx_string(NGX_HTTP_AUTOCERT_STAGING_CA), 0, 0 },
+    { ngx_string("google"),
+      ngx_string(NGX_HTTP_AUTOCERT_GOOGLE_CA), 1, 0 },
+    { ngx_string("google-staging"),
+      ngx_string(NGX_HTTP_AUTOCERT_STAGING_GOOGLE_CA), 1, 0 },
+    { ngx_string("magnolia"),
+      ngx_string(NGX_HTTP_AUTOCERT_MAGNOLIA_CA), 0, 1 },
+    { ngx_null_string, ngx_null_string, 0, 0 }
+};
+
+static char *ngx_http_autocert_warn_staging(ngx_conf_t *cf, void *post,
+    void *data);
+static ngx_int_t ngx_http_autocert_apply_staging(ngx_conf_t *cf,
+    ngx_http_autocert_srv_conf_t *ascf);
+
+static ngx_conf_post_t ngx_http_autocert_staging_post = {
+    ngx_http_autocert_warn_staging
 };
 
 static ngx_command_t ngx_http_autocert_commands[] = {
@@ -158,10 +232,10 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       offsetof( ngx_http_autocert_srv_conf_t, pqc_mode ),
       ngx_http_autocert_pqc_modes },
 
+    /* Never released; fails with the name of its replacement. */
     { ngx_string( "autocert_pqc_prefer_hybrid" ),
-      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_FLAG,
-      ngx_conf_set_flag_slot, NGX_HTTP_SRV_CONF_OFFSET,
-      offsetof( ngx_http_autocert_srv_conf_t, pqc_prefer_hybrid ), NULL },
+      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_ANY,
+      ngx_http_autocert_pqc_prefer_hybrid, 0, 0, NULL },
 
     /* ACME account contact email (was the optional 2nd arg of `autocert on`;
      * split out for clarity so `autocert on|off` is a plain switch). MAIN+SRV,
@@ -186,14 +260,12 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       ngx_conf_set_str_slot, NGX_HTTP_SRV_CONF_OFFSET,
       offsetof( ngx_http_autocert_srv_conf_t, ca_conf.ca ), NULL },
 
-    /* Shorthand for a test CA directory URL; mutually exclusive with
-     * autocert_ca. Use in CI/CD to exercise the full issuance flow without
-     * consuming production rate limits. */
+    /* Deprecated: "on" is "autocert_ca letsencrypt-staging". */
     { ngx_string( "autocert_staging" ),
-      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
-      ngx_conf_set_enum_slot, NGX_HTTP_SRV_CONF_OFFSET,
-      offsetof( ngx_http_autocert_srv_conf_t, ca_conf.staging ),
-      &ngx_http_autocert_staging_presets },
+      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof( ngx_http_autocert_srv_conf_t, old_staging ),
+      &ngx_http_autocert_staging_post },
 
     /*
      * D5 (#16): declare wildcard SAN(s) for this scope without putting a
@@ -215,10 +287,15 @@ static ngx_command_t ngx_http_autocert_commands[] = {
 
     /* autolabel GC: evict runtime registry nodes idle longer than this (the
      * consumer's ensure() and the driver's set_state() both refresh a node's
-     * last_seen). 0 disables eviction. Default 7d (init_main_conf). */
+     * last_seen). Fixed at 7d (init_main_conf); only test builds can set it.
+     * 1.3.0 released the directive, so it is still accepted. */
     { ngx_string( "autocert_runtime_ttl" ), NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
+#if (NGX_AUTOCERT_TEST)
       ngx_conf_set_sec_slot, NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, runtime_ttl ), NULL },
+#else
+      ngx_http_autocert_ignored, 0, 0, NULL },
+#endif
 
     /* Per-worker, per-second ceiling on synchronous cert loads done on the TLS
      * handshake path. Bounds the SNI-flood amplification the per-name throttle
@@ -246,6 +323,7 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       ngx_conf_set_str_slot, NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, profile ), NULL },
 
+#if (NGX_AUTOCERT_EXPERIMENTAL)
     { ngx_string( "autocert_pqc_profile" ),
       NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE3, ngx_http_autocert_pqc_profile,
       NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
@@ -258,6 +336,20 @@ static ngx_command_t ngx_http_autocert_commands[] = {
     { ngx_string( "autocert_pqc_mtc_ca" ),
       NGX_HTTP_MAIN_CONF | NGX_CONF_1MORE, ngx_http_autocert_pqc_mtc_ca,
       NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
+#else
+    /* Lab directives; a build without them says how to get them. */
+    { ngx_string( "autocert_pqc_profile" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_ANY, ngx_http_autocert_experimental,
+      0, 0, NULL },
+
+    { ngx_string( "autocert_pqc_account_rollover" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_ANY, ngx_http_autocert_experimental,
+      0, 0, NULL },
+
+    { ngx_string( "autocert_pqc_mtc_ca" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_ANY, ngx_http_autocert_experimental,
+      0, 0, NULL },
+#endif
 
     /* M4b: outbound ACME client transport knobs (http{}-global). */
 
@@ -300,18 +392,27 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       ngx_conf_set_str_slot, NGX_HTTP_SRV_CONF_OFFSET,
       offsetof( ngx_http_autocert_srv_conf_t, ca_conf.eab_hmac_key ), NULL },
 
+    /* An account key that the operator keeps, so several hosts can use one
+     * account. autocert only reads the file. */
+
+    { ngx_string( "autocert_account_key" ),
+      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
+      ngx_conf_set_str_slot, NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof( ngx_http_autocert_srv_conf_t, ca_conf.account_key ), NULL },
+
     /* M16: dns-01 operator exec hooks (D3). Both required when
      * autocert_challenge dns-01 (enforced in init_main_conf). Each is run
      * fork+execve with argv {hook, _acme-challenge.<domain>, <txt>} to publish
-     * (add) / remove the TXT record. Paths must be absolute. http{}-global. */
+     * (add) / remove the TXT record; "end_of_options" puts "--" before the
+     * name. Paths must be absolute. http{}-global. */
 
     { ngx_string( "autocert_dns_hook_add" ),
-      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_str_slot,
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE12, ngx_http_autocert_dns_hook,
       NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, dns_hook_add ), NULL },
 
     { ngx_string( "autocert_dns_hook_remove" ),
-      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_str_slot,
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE12, ngx_http_autocert_dns_hook,
       NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, dns_hook_remove ), NULL },
 
@@ -324,6 +425,11 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_sec_slot,
       NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, dns_hook_timeout ), NULL },
+
+    /* Prometheus text status for the certificate store and runtime registry
+     * (ngx_autocert_metrics.c). Location-only, off unless configured. */
+    { ngx_string( "autocert_metrics" ), NGX_HTTP_LOC_CONF | NGX_CONF_NOARGS,
+      ngx_http_autocert_metrics, NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
 
 #if (NGX_AUTOCERT_TEST)
     /* TEST-ONLY: seed one token->keyauth into the challenge store at startup so
@@ -350,19 +456,17 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
       ngx_http_autocert_test_runtime_request, NGX_HTTP_MAIN_CONF_OFFSET, 0,
       NULL },
+
+    /* TEST-ONLY: read this file instead of /etc/resolv.conf. Compiled in ONLY
+     * under -DNGX_AUTOCERT_TEST. */
+    { ngx_string( "autocert_test_resolv_conf" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_str_slot,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      offsetof( ngx_http_autocert_main_conf_t, test_resolv_conf ), NULL },
 #endif
 
     ngx_null_command };
 
-/*
- * Worker-0 ACME driver gate. The ACME engine must run in exactly ONE process,
- * so arm it only on worker 0 of a normal (master+workers) run, or in the single
- * process of `master_process off`. ngx_worker is the 0-based worker index; the
- * NGX_PROCESS_SINGLE case (single-process mode) has ngx_worker == 0 too, so the
- * single gate covers both. Other workers (and the master / cache procs /
- * signaller) return without arming — they only serve challenges from the shared
- * zone.
- */
 /*
  * Single-process (`master_process off`) reload tracker. In single-process mode
  * the process survives a SIGHUP and nginx re-runs every module's init_module
@@ -378,16 +482,235 @@ static ngx_command_t ngx_http_autocert_commands[] = {
 static ngx_uint_t  ngx_http_autocert_single_started;
 
 
+#if (NGX_THREADS)
+#define NGX_AUTOCERT_POOL_ENABLED  1
+#define NGX_AUTOCERT_POOL_NEEDED   2
+
+
+/*
+ * nginx starts thread pools only in init_process, so none works in a cycle
+ * created by a single-process reload.
+ */
+static void
+ngx_http_autocert_reload_pool(ngx_cycle_t *cycle)
+{
+    ngx_http_autocert_main_conf_t  *amcf;
+
+    /* The old cycle's address may be reused by a later cycle. */
+    ngx_autocert_account_pool_initialized(NULL);
+
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+
+    if (amcf != NULL
+        && amcf->keygen_pool_flags
+           == (NGX_AUTOCERT_POOL_ENABLED | NGX_AUTOCERT_POOL_NEEDED))
+    {
+        ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                      "autocert: reload (master_process off) turned off "
+                      "background key generation; restart nginx to use it");
+    }
+}
+#endif
+
+
+#if !(NGX_WIN32)
+
+/*
+ * Create the default store directory for the worker user, who usually cannot
+ * write to the directory of nginx.conf. Runs in the root master at start and
+ * reload. An existing entry is never touched, and a failure is not fatal:
+ * the worker then tries by itself and logs the result.
+ */
+static void
+ngx_http_autocert_create_store(ngx_cycle_t *cycle)
+{
+    int                             dfd, fd;
+    size_t                          len;
+    u_char                          parent[NGX_MAX_PATH];
+    ngx_core_conf_t                *ccf;
+    ngx_autocert_stat_t             st;
+    ngx_http_autocert_main_conf_t  *amcf;
+
+    static const char               leaf[] = NGX_HTTP_AUTOCERT_DEFAULT_PATH;
+
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+
+    if (ngx_test_config
+        || amcf == NULL
+        || !amcf->path_default
+        || amcf->enabled_servers == 0
+        || geteuid() != 0)
+    {
+        return;
+    }
+
+    /* Without a master the ACME driver keeps running as root and refuses a
+     * store owned by the worker user. ngx_process is still "single" at the
+     * first start with a master, and a running master stays one whatever the
+     * new configuration says. */
+    ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
+
+    if ((!ccf->master && ngx_process != NGX_PROCESS_MASTER)
+        || ngx_http_autocert_single_started)
+    {
+        return;
+    }
+
+    len = amcf->path.len - (sizeof(leaf) - 1);
+    if (len >= sizeof(parent)) {
+        return;
+    }
+
+    ngx_memcpy(parent, amcf->path.data, len);
+    parent[len] = '\0';
+
+    dfd = ngx_autocert_open_dir_path((char *) parent, 0, 0);
+    if (dfd == -1) {
+        return;
+    }
+
+    /* Anyone else who can write to the parent could swap another root-owned
+     * directory in before the chown. */
+    if (ngx_autocert_fstat(dfd, &st) == -1
+        || st.st_uid != 0
+        || (st.st_mode & (S_IWGRP | S_IWOTH)))
+    {
+        goto done;
+    }
+
+    if (ngx_autocert_fstatat(dfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0
+        || ngx_errno != NGX_ENOENT)
+    {
+        goto done;
+    }
+
+    if (ngx_autocert_mkdirat(dfd, leaf, 0700) == -1) {
+        ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_errno,
+                      "autocert: cannot create store directory \"%V\"",
+                      &amcf->path);
+        goto done;
+    }
+
+    fd = ngx_autocert_openat(dfd, leaf,
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+
+    if (fd == -1 || fchown(fd, ccf->user, (gid_t) -1) == -1) {
+        ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_errno,
+                      "autocert: cannot give store directory \"%V\" to the "
+                      "worker user, removing it", &amcf->path);
+
+        /* A directory left here stops every later start and reload above. */
+        if (ngx_autocert_unlinkat(dfd, leaf, AT_REMOVEDIR) == -1) {
+            ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_errno,
+                          "autocert: cannot remove store directory \"%V\", "
+                          "remove it or give it to the worker user",
+                          &amcf->path);
+        }
+
+    } else {
+        ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                      "autocert: created store directory \"%V\"",
+                      &amcf->path);
+    }
+
+    if (fd != -1) {
+        (void) ngx_autocert_close(fd);
+    }
+
+done:
+
+    (void) ngx_autocert_close(dfd);
+}
+
+#endif
+
+
+/* What the probe found, kept from postconfiguration for the start-up line
+ * of the same configuration load. */
+static ngx_autocert_tls_caps_t  ngx_http_autocert_tls_report;
+
+
+/* One line per load saying what the linked OpenSSL can do, if any server has
+ * autocert on. */
+static void
+ngx_http_autocert_log_tls_report(ngx_cycle_t *cycle)
+{
+    int                             differs;
+    ngx_autocert_tls_caps_t        *caps = &ngx_http_autocert_tls_report;
+    ngx_http_autocert_main_conf_t  *amcf;
+
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+    if (amcf == NULL || amcf->enabled_servers == 0) {
+        return;
+    }
+
+    differs = OpenSSL_version_num() != OPENSSL_VERSION_NUMBER;
+
+    ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                  "autocert: %s%s%s%s: X25519MLKEM768 %s, ML-DSA-65 %s, "
+                  "P-384 %s", OpenSSL_version(OPENSSL_VERSION),
+                  differs ? " (built with " : "",
+                  differs ? OPENSSL_VERSION_TEXT : "", differs ? ")" : "",
+                  caps->hybrid ? "available" : "not available",
+                  (caps->mldsa & NGX_AUTOCERT_MLDSA_65)
+                  ? "available" : "not available",
+                  caps->p384 ? "available" : "not available");
+}
+
+
+/* Say once per load that an explicit autocert_key_type replaces the default,
+ * if any server has autocert on. Done here and not in the parser: the
+ * configured error log is open now. */
+static void
+ngx_http_autocert_log_key_override(ngx_cycle_t *cycle)
+{
+    /* in the order of ngx_http_autocert_key_type_e */
+    static const char *const  names[] = {
+        "p256", "p384", "rsa2048", "rsa3072", "rsa4096"
+    };
+    ngx_http_autocert_main_conf_t  *amcf;
+    ngx_uint_t                     *kt, i, n;
+
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+    if (amcf == NULL || amcf->enabled_servers == 0) {
+        return;
+    }
+
+    kt = amcf->key_types->elts;
+    n = amcf->key_types->nelts;         /* one, or one EC and one RSA */
+
+    for (i = 0; i < n; i++) {
+        if (kt[i] == NGX_HTTP_AUTOCERT_KEY_P384) {
+            return;
+        }
+    }
+
+    ngx_log_error(NGX_LOG_INFO, cycle->log, 0,
+                  "autocert_key_type \"%s%s%s\" is used instead of the "
+                  "default p384", names[kt[0]], n > 1 ? " " : "",
+                  n > 1 ? names[kt[1]] : "");
+}
+
+
 static ngx_int_t
 ngx_http_autocert_init_module(ngx_cycle_t *cycle)
 {
     ngx_autocert_cert_cb_cycle_publish(cycle);
+    ngx_http_autocert_log_key_override(cycle);
+    ngx_http_autocert_log_tls_report(cycle);
+
+#if !(NGX_WIN32)
+    ngx_http_autocert_create_store(cycle);
+#endif
 
     if (ngx_process == NGX_PROCESS_SINGLE
         && ngx_worker == 0
         && ngx_http_autocert_single_started)
     {
         /* A reload in `master_process off`: rebuild against the new cycle. */
+#if (NGX_THREADS)
+        ngx_http_autocert_reload_pool(cycle);
+#endif
         ngx_autocert_serve_reload();
         ngx_autocert_driver_reload(cycle);
     }
@@ -396,6 +719,15 @@ ngx_http_autocert_init_module(ngx_cycle_t *cycle)
 }
 
 
+/*
+ * Worker-0 ACME driver gate. The ACME engine must run in exactly ONE process,
+ * so arm it only on worker 0 of a normal (master+workers) run, or in the single
+ * process of `master_process off`. ngx_worker is the 0-based worker index; the
+ * NGX_PROCESS_SINGLE case (single-process mode) has ngx_worker == 0 too, so the
+ * single gate covers both. Other workers (and the master / cache procs /
+ * signaller) return without arming — they only serve challenges from the shared
+ * zone.
+ */
 static ngx_int_t
 ngx_http_autocert_init_process(ngx_cycle_t *cycle)
 {
@@ -408,11 +740,22 @@ ngx_http_autocert_init_process(ngx_cycle_t *cycle)
         }
 #if (NGX_THREADS)
         /* nginx initializes its thread pools earlier in this process hook.
-         * A single-process reload creates a new cycle without rerunning that
-         * hook, so its newly configured pools cannot be used. */
+         * A single-process reload does not rerun that hook; init_module
+         * clears this record there. */
         ngx_autocert_account_pool_initialized(cycle);
 #endif
         ngx_autocert_driver_init_process(cycle);
+
+    } else {
+        ngx_http_autocert_main_conf_t  *amcf;
+
+        /* Only the process above signs ACME requests. Do not keep the
+         * operator's account key in the others. */
+        amcf = ngx_http_cycle_get_module_main_conf(cycle,
+                                                   ngx_http_autocert_module);
+        if (amcf != NULL && amcf->ca_list != NULL) {
+            ngx_http_autocert_free_account_keys(amcf->ca_list);
+        }
     }
 
     return NGX_OK;
@@ -451,7 +794,7 @@ ngx_module_t ngx_http_autocert_module = {
     ngx_http_autocert_commands,     /* module directives */
     NGX_HTTP_MODULE,                /* module type */
     NULL,                           /* init master */
-    ngx_http_autocert_init_module,  /* init module (single-process reload hook)
+    ngx_http_autocert_init_module,  /* init module (cycle setup, 1-proc reload)
                                      */
     ngx_http_autocert_init_process, /* init process (arms ACME on worker 0) */
     NULL,                           /* init thread */
@@ -588,31 +931,234 @@ ngx_http_autocert_create_main_conf(ngx_conf_t *cf)
 }
 
 
+/* Safe profile token: [A-Za-z0-9._-] only.  An empty string passes. */
+static ngx_uint_t
+ngx_http_autocert_token_valid(ngx_str_t *s)
+{
+    size_t  i;
+    u_char  ch;
+
+    for (i = 0; i < s->len; i++) {
+        ch = s->data[i];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+              || (ch >= '0' && ch <= '9')
+              || ch == '.' || ch == '_' || ch == '-'))
+        {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
+#if (NGX_AUTOCERT_EXPERIMENTAL)
+
+/* The experimental PQC directives must agree with each other. */
+static ngx_int_t
+ngx_http_autocert_check_pqc_opts(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf)
+{
+    ngx_autocert_tls_caps_t  caps;
+
+    if (amcf->pqc_account_rollover && amcf->pqc_profile.len == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "autocert_pqc_account_rollover requires "
+                           "autocert_pqc_profile");
+        return NGX_ERROR;
+    }
+
+#if !(NGX_THREADS)
+    if (amcf->pqc_account_rollover) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "autocert_pqc_account_rollover needs nginx threads "
+                           "to generate a replacement key");
+    }
+#endif
+
+    if (amcf->pqc_profile.len != 0
+        && amcf->profile.len == amcf->pqc_profile.len
+        && ngx_memcmp(amcf->profile.data, amcf->pqc_profile.data,
+                      amcf->profile.len) == 0)
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "autocert_pqc_profile must differ from "
+                           "autocert_profile");
+        return NGX_ERROR;
+    }
+
+    /*
+     * The MTC CA anchor verifies the proof of a PQ Merkle Tree Certificate,
+     * so it means nothing without a PQ order profile. Check the file now so
+     * a bad anchor fails the load instead of every renewal.
+     */
+    if (amcf->pqc_mtc_ca.len != 0) {
+        if (amcf->pqc_profile.len == 0) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "autocert_pqc_mtc_ca requires "
+                               "autocert_pqc_profile");
+            return NGX_ERROR;
+        }
+
+        if (ngx_conf_full_name(cf->cycle, &amcf->pqc_mtc_ca, 1) != NGX_OK
+            || (amcf->pqc_mtc_landmarks.len != 0
+                && (ngx_conf_full_name(cf->cycle, &amcf->pqc_mtc_landmarks, 1)
+                    != NGX_OK
+                    || ngx_conf_full_name(cf->cycle, &amcf->pqc_mtc_subtrees, 1)
+                       != NGX_OK)))
+        {
+            return NGX_ERROR;
+        }
+
+        if (amcf->pqc_mtc_landmarks.len != 0) {
+            ngx_autocert_tls_probe(NULL, NULL, &caps);
+            if (ngx_autocert_tls_mtc_policy(caps.available_apis)
+                != NGX_AUTOCERT_TLS_MTC_VERIFY
+                || !(caps.available_apis & NGX_AUTOCERT_TLS_MTC_LANDMARKS))
+            {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                    "landmark-relative MTC proofs require a TLS library with "
+                    "the MTC proof and landmark trust APIs, which %s does not "
+                    "offer for \"autocert_pqc_mtc_ca\" landmarks=",
+                    OpenSSL_version(OPENSSL_VERSION));
+                return NGX_ERROR;
+            }
+        }
+
+        if (ngx_autocert_order_mtc_ca_check(cf->log, &amcf->pqc_mtc_ca,
+                                           &amcf->pqc_mtc_landmarks,
+                                           &amcf->pqc_mtc_subtrees)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+    }
+
+    return NGX_OK;
+}
+
+#endif
+
+
+/* autocert_dns_hook_add|remove <path> [end_of_options]; */
+static char *
+ngx_http_autocert_dns_hook(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    char          *p = conf;
+
+    char          *rv;
+    ngx_str_t     *value;
+    ngx_keyval_t  *hook;
+
+    /* the path is the first member, so this also catches a duplicate */
+    rv = ngx_conf_set_str_slot(cf, cmd, conf);
+    if (rv != NGX_CONF_OK || cf->args->nelts == 2) {
+        return rv;
+    }
+
+    value = cf->args->elts;
+
+    if (ngx_strcmp(value[2].data, "end_of_options") != 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "invalid parameter \"%V\" in \"%V\" directive, "
+                           "expected \"end_of_options\"", &value[2], &value[0]);
+        return NGX_CONF_ERROR;
+    }
+
+    hook = (ngx_keyval_t *) (p + cmd->offset);
+    hook->value = value[2];
+
+    return NGX_CONF_OK;
+}
+
+
+/* The dns-01 hook settings, checked after every default is in place. */
+static ngx_int_t
+ngx_http_autocert_check_dns_hooks(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf)
+{
+    /*
+     * A non-positive dns_hook_timeout reaches the driver as 0, which makes the
+     * wait loop SIGKILL the hook on the first poll tick — silently breaking ALL
+     * dns-01 issuance. Reject it at config time rather than fail mysteriously
+     * at runtime. (resolver_timeout / dns_propagation_delay tolerate 0 = "no
+     * wait", but a 0 hook timeout is never meaningful.)
+     */
+    if (amcf->dns_hook_timeout <= 0) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "autocert_dns_hook_timeout must be greater than 0");
+        return NGX_ERROR;
+    }
+
+    /*
+     * M16 dns-01: the publish/remove hooks are exec'd by the driver. A hook
+     * path must be absolute — the driver's CWD is undefined, so a relative path
+     * would resolve unpredictably (mirrors autocert_path in init_main_conf).
+     * Reject a given-but-empty value too.
+     */
+    if (amcf->dns_hook_add.key.data != NULL
+        && !ngx_autocert_dns_hook_path_is_absolute(&amcf->dns_hook_add.key))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "\"autocert_dns_hook_add\" must be a non-empty absolute path");
+        return NGX_ERROR;
+    }
+    if (amcf->dns_hook_remove.key.data != NULL
+        && !ngx_autocert_dns_hook_path_is_absolute(&amcf->dns_hook_remove.key))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "\"autocert_dns_hook_remove\" must be a non-empty absolute path");
+        return NGX_ERROR;
+    }
+
+    /*
+     * When dns-01 is the active challenge, both hooks are mandatory: without
+     * them the driver computes a TXT value it cannot publish, so every order
+     * would stall at the propagation wait and then fail validation. Fail fast
+     * at config rather than at first issuance.
+     */
+    if (amcf->challenge == NGX_HTTP_AUTOCERT_CHALLENGE_DNS_01
+        && (amcf->dns_hook_add.key.data == NULL
+            || amcf->dns_hook_remove.key.data == NULL))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "\"autocert_challenge dns-01\" requires both "
+            "\"autocert_dns_hook_add\" and \"autocert_dns_hook_remove\"");
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
 static char *
 ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
 {
     ngx_http_autocert_main_conf_t  *amcf = conf;
+    ngx_http_autocert_srv_conf_t   *amain;
 
     /*
-     * M4: the CA knobs (ca/staging/ca_certificate/eab_*) are now MAIN+SRV
-     * scope and live in srv_conf.ca_conf. Their defaulting + validation
-     * (staging<->ca exclusion, default CA, ca_certificate abspath, EAB
-     * both-or-neither) moved to ngx_http_autocert_resolve_ca_conf(), run
-     * per effective server ca_conf in postconfig. init_main_conf keeps only
-     * the genuinely instance-wide knobs below.
+     * M4: the CA knobs (ca/ca_certificate/eab_*) are now MAIN+SRV scope and
+     * live in srv_conf.ca_conf. Their defaulting + validation (default CA,
+     * ca_certificate abspath, EAB both-or-neither) moved to
+     * ngx_http_autocert_resolve_ca_conf(), run per effective server ca_conf in
+     * postconfig. init_main_conf keeps only the genuinely instance-wide knobs
+     * below, and applies an http{} autocert_staging before servers inherit it.
      */
+    amain = ngx_http_conf_get_module_srv_conf(cf, ngx_http_autocert_module);
+    if (ngx_http_autocert_apply_staging(cf, amain) != NGX_OK) {
+        return NGX_CONF_ERROR;
+    }
 
     /* User spec: 7d default (industry-safer 30d noted but honoring request). */
     ngx_conf_init_value(amcf->renew_before, 7 * 24 * 60 * 60);
 
     /*
-     * Clamp renew_before to a sane upper bound. It is subtracted from a cert's
-     * notAfter to decide the renew instant (driver: now >= notAfter -
-     * renew_before); a value at/above the cert lifetime makes that always-true,
-     * so every sweep reissues — hammering the CA and tripping ACME rate limits
-     * (self-DoS). No real deployment renews more than ~89d ahead (Let's Encrypt
-     * certs live 90d). Reject rather than silently clamp so a fat-fingered
-     * value is obvious.
+     * Clamp renew_before to a sane upper bound. The renewal window is also at
+     * most a third of each certificate's lifetime, but a stored certificate
+     * with unusable dates keeps renew_before as is. No real deployment renews
+     * more than ~89d ahead (Let's Encrypt certs live 90d). Reject rather than
+     * silently clamp so a fat-fingered value is obvious.
      */
     if (amcf->renew_before <= 0 || amcf->renew_before > 89 * 24 * 60 * 60) {
         ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
@@ -633,116 +1179,47 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
     ngx_conf_init_value(amcf->runtime_ttl, 7 * 24 * 60 * 60);
 
     /*
-     * Default 64 loads/worker/second. A load is one cache entry's slots: open +
-     * fstat + up to 1 MB read + PEM parse per slot, order-of-100us each. 64
-     * bounds the handshake-path disk work a worker can be made to do to a small
-     * fraction of a second while sitting far above any legitimate burst — the
-     * budget is only ever charged by a name whose entry has NOT been refreshed
-     * this second, so serving a cached cert again within the same second
-     * charges nothing; a refresh costs one unit per enabled key type, so a
-     * cold start clears in one second only when names x key types fit the
-     * general share (3/4 of the limit).
+     * Default 64 loads/worker/second. A load is one slot (one key type) of a
+     * cache entry: open + fstat + up to 1 MB read + PEM parse, order-of-100us
+     * each. 64 bounds the handshake-path disk work a worker can be made to do
+     * to a small fraction of a second. The budget is only ever charged by a
+     * name whose entry has NOT been refreshed this second, so serving a cached
+     * cert again within the same second charges nothing; a refresh costs one
+     * unit per enabled key type, so a cold start clears in one second only
+     * when names x key types fit the general share (3/4 of the limit: 48
+     * names with one key type, 24 with two).
      * A worker with more configured names than one second's budget can
-     * refresh serves the bootstrap
-     * certificate for not-yet-warmed names after start or reload (a fresh
-     * worker's cache is empty, same as cold start) until each name's first
-     * load is admitted. Under sustained traffic above the budget the names
-     * warmed first spend the general share again every second, so a late name
-     * can stay deferred while that traffic lasts. Size the limit by the README
-     * Fairness rule to stay out of that regime.
+     * refresh serves the bootstrap certificate for not-yet-warmed names after
+     * start or reload (a fresh worker's cache is empty, same as cold start)
+     * until each name's first load is admitted. Under sustained traffic above
+     * the budget the names warmed first spend the general share again every
+     * second, so a late name can stay deferred while that traffic lasts. The
+     * README row of autocert_handshake_load_limit says when to raise it.
      */
     ngx_conf_init_uint_value(amcf->handshake_load_limit, 64);
-
-    if (amcf->runtime_ttl < 0) {
-        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                      "autocert_runtime_ttl must be >= 0 (0 = off)");
-        return NGX_CONF_ERROR;
-    }
 
     /*
      * autocert_profile is emitted verbatim into the newOrder JSON, so restrict
      * it to the safe token charset [A-Za-z0-9._-] at config load. This both
      * guarantees no JSON-injection into the order payload and matches the shape
      * of CA-defined profile names (e.g. Let's Encrypt "shortlived", "classic").
-     * "" (unset) is fine: the field is then omitted entirely.
+     * "" is fine: the field is then omitted entirely. Unset (data NULL) also
+     * lets the order flow choose "shortlived" for an IP name.
      */
-    if (amcf->profile.len) {
-        ngx_uint_t  i;
-        u_char      ch;
-
-        for (i = 0; i < amcf->profile.len; i++) {
-            ch = amcf->profile.data[i];
-            if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
-                  || (ch >= '0' && ch <= '9')
-                  || ch == '.' || ch == '_' || ch == '-'))
-            {
-                ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                              "autocert_profile \"%V\" contains an invalid "
-                              "character (allowed: A-Z a-z 0-9 . _ -)",
-                              &amcf->profile);
-                return NGX_CONF_ERROR;
-            }
-        }
+    if (!ngx_http_autocert_token_valid(&amcf->profile)) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "autocert_profile \"%V\" contains an invalid "
+                      "character (allowed: A-Z a-z 0-9 . _ -)",
+                      &amcf->profile);
+        return NGX_CONF_ERROR;
     }
 
     ngx_conf_init_value(amcf->pqc_account_rollover, 0);
-    if (amcf->pqc_account_rollover && amcf->pqc_profile.len == 0) {
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                           "autocert_pqc_account_rollover requires "
-                           "autocert_pqc_profile");
+#if (NGX_AUTOCERT_EXPERIMENTAL)
+    if (ngx_http_autocert_check_pqc_opts(cf, amcf) != NGX_OK) {
         return NGX_CONF_ERROR;
-    }
-
-#if !(NGX_THREADS)
-    if (amcf->pqc_account_rollover) {
-        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
-                           "autocert_pqc_account_rollover needs nginx threads "
-                           "to generate a replacement key");
     }
 #endif
-
-    if (amcf->pqc_profile.len != 0
-        && amcf->profile.len == amcf->pqc_profile.len
-        && ngx_memcmp(amcf->profile.data, amcf->pqc_profile.data,
-                      amcf->profile.len) == 0)
-    {
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                           "autocert_pqc_profile must differ from "
-                           "autocert_profile");
-        return NGX_CONF_ERROR;
-    }
-
-    /*
-     * The MTC CA anchor verifies the proof of a PQ Merkle Tree Certificate,
-     * so it means nothing without a PQ order profile. Check the file now so
-     * a bad anchor fails the load instead of every renewal.
-     */
-    if (amcf->pqc_mtc_ca.len != 0) {
-        if (amcf->pqc_profile.len == 0) {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "autocert_pqc_mtc_ca requires "
-                               "autocert_pqc_profile");
-            return NGX_CONF_ERROR;
-        }
-
-        if (ngx_conf_full_name(cf->cycle, &amcf->pqc_mtc_ca, 1) != NGX_OK
-            || (amcf->pqc_mtc_landmarks.len != 0
-                && (ngx_conf_full_name(cf->cycle, &amcf->pqc_mtc_landmarks, 1)
-                    != NGX_OK
-                    || ngx_conf_full_name(cf->cycle, &amcf->pqc_mtc_subtrees, 1)
-                       != NGX_OK)))
-        {
-            return NGX_CONF_ERROR;
-        }
-
-        if (ngx_autocert_order_mtc_ca_check(cf->log, &amcf->pqc_mtc_ca,
-                                           &amcf->pqc_mtc_landmarks,
-                                           &amcf->pqc_mtc_subtrees)
-            != NGX_OK)
-        {
-            return NGX_CONF_ERROR;
-        }
-    }
 
     if (amcf->key_types == NGX_CONF_UNSET_PTR) {
         ngx_uint_t  *kt;
@@ -756,23 +1233,24 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
             return NGX_CONF_ERROR;
         }
         *kt = NGX_HTTP_AUTOCERT_KEY_P384;
+        amcf->key_type_default = 1;
     }
     amcf->key_type = *(ngx_uint_t *) amcf->key_types->elts;   /* element 0 */
     ngx_conf_init_uint_value(amcf->store, NGX_HTTP_AUTOCERT_STORE_SECURE);
-    ngx_conf_init_uint_value(amcf->challenge,
-                             NGX_HTTP_AUTOCERT_CHALLENGE_HTTP_01);
+    /* An unset challenge depends on the listeners: see postconfig. */
 
     if (amcf->path.data == NULL) {
-        ngx_str_set(&amcf->path, "autocert");
+        ngx_str_set(&amcf->path, NGX_HTTP_AUTOCERT_DEFAULT_PATH);
+        amcf->path_default = 1;
     }
 
     /*
-     * M7: make the store path absolute relative to the nginx prefix, NOT the
-     * process CWD. The helper (account.key) and the serve path (cert store)
-     * both read it; the helper's CWD is undefined, so a relative path would
-     * resolve differently between config-time and the helper.
-     * ngx_conf_full_name prepends the prefix when the path is not already
-     * absolute. (Folds the M6b residual.)
+     * M7: make the store path absolute relative to the directory of
+     * nginx.conf, NOT the process CWD. The helper (account.key) and the serve
+     * path (cert store) both read it; the helper's CWD is undefined, so a
+     * relative path would resolve differently between config-time and the
+     * helper. ngx_conf_full_name prepends that directory when the path is not
+     * already absolute. (Folds the M6b residual.)
      */
     if (ngx_conf_full_name(cf->cycle, &amcf->path, 1) != NGX_OK) {
         return NGX_CONF_ERROR;
@@ -798,53 +1276,7 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
         return NGX_CONF_ERROR;
     }
 
-    /*
-     * A non-positive dns_hook_timeout reaches the driver as 0, which makes the
-     * wait loop SIGKILL the hook on the first poll tick — silently breaking ALL
-     * dns-01 issuance. Reject it at config time rather than fail mysteriously
-     * at runtime. (resolver_timeout / dns_propagation_delay tolerate 0 = "no
-     * wait", but a 0 hook timeout is never meaningful.)
-     */
-    if (amcf->dns_hook_timeout <= 0) {
-        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                      "autocert_dns_hook_timeout must be greater than 0");
-        return NGX_CONF_ERROR;
-    }
-
-    /*
-     * M16 dns-01: the publish/remove hooks are exec'd by the driver. A hook
-     * path must be absolute — the driver's CWD is undefined, so a relative path
-     * would resolve unpredictably (mirrors the autocert_path reasoning above).
-     * Reject a given-but-empty value too.
-     */
-    if (amcf->dns_hook_add.data != NULL
-        && !ngx_autocert_dns_hook_path_is_absolute(&amcf->dns_hook_add))
-    {
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-            "\"autocert_dns_hook_add\" must be a non-empty absolute path");
-        return NGX_CONF_ERROR;
-    }
-    if (amcf->dns_hook_remove.data != NULL
-        && !ngx_autocert_dns_hook_path_is_absolute(&amcf->dns_hook_remove))
-    {
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-            "\"autocert_dns_hook_remove\" must be a non-empty absolute path");
-        return NGX_CONF_ERROR;
-    }
-
-    /*
-     * When dns-01 is the active challenge, both hooks are mandatory: without
-     * them the driver computes a TXT value it cannot publish, so every order
-     * would stall at the propagation wait and then fail validation. Fail fast
-     * at config rather than at first issuance.
-     */
-    if (amcf->challenge == NGX_HTTP_AUTOCERT_CHALLENGE_DNS_01
-        && (amcf->dns_hook_add.data == NULL
-            || amcf->dns_hook_remove.data == NULL))
-    {
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-            "\"autocert_challenge dns-01\" requires both "
-            "\"autocert_dns_hook_add\" and \"autocert_dns_hook_remove\"");
+    if (ngx_http_autocert_check_dns_hooks(cf, amcf) != NGX_OK) {
         return NGX_CONF_ERROR;
     }
 
@@ -856,9 +1288,10 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
  * config orders us before ngx_http_ssl_module. All directives have been parsed,
  * but SSL has not merged yet: leave operator arrays unset for native
  * inheritance
- * (including http{} certificates declared after server{}). Only explicit
- * server-level autocert on with no effective certificate gets an empty array,
- * making SSL build its fully wired SSL_CTX for our postconfig bootstrap cert.
+ * (including http{} certificates declared after server{}). Only a server with
+ * autocert on and no effective certificate gets an empty array, making SSL
+ * build its fully wired SSL_CTX for our postconfig bootstrap cert. When "on"
+ * is inherited from http{}, only servers on an ssl or quic listener are seeded.
  * Never seed the http{} template or replace independently configured keys.
  */
 static char *
@@ -867,9 +1300,10 @@ ngx_http_autocert_seed_ssl(ngx_conf_t *cf)
     ngx_http_core_main_conf_t    *cmcf;
     ngx_http_core_srv_conf_t    **cscfp;
     ngx_http_ssl_srv_conf_t      *parent, *sscf;
-    ngx_http_autocert_srv_conf_t *ascf;
+    ngx_http_autocert_srv_conf_t *ascf, *amain;
     ngx_uint_t                   s;
 
+    amain = ngx_http_conf_get_module_srv_conf(cf, ngx_http_autocert_module);
     parent = ngx_http_conf_get_module_srv_conf(cf, ngx_http_ssl_module);
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
     cscfp = cmcf->servers.elts;
@@ -878,8 +1312,19 @@ ngx_http_autocert_seed_ssl(ngx_conf_t *cf)
         ascf = cscfp[s]->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
         sscf = cscfp[s]->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
 
-        if (ascf->enable != 1
-            || sscf->certificates != NGX_CONF_UNSET_PTR
+        /* Server blocks are not merged yet: inherit "autocert on" by hand. */
+        if (ascf->enable == NGX_CONF_UNSET) {
+            if (amain->enable != 1
+                || !ngx_http_autocert_tls_listens(cmcf, cscfp[s]))
+            {
+                continue;
+            }
+
+        } else if (ascf->enable != 1) {
+            continue;
+        }
+
+        if (sscf->certificates != NGX_CONF_UNSET_PTR
             || (parent->certificates != NGX_CONF_UNSET_PTR
                 && parent->certificates != NULL))
         {
@@ -907,6 +1352,41 @@ ngx_http_autocert_seed_ssl(ngx_conf_t *cf)
 }
 
 
+/* Whether nginx's ssl module will want a certificate from this server. */
+static ngx_uint_t
+ngx_http_autocert_tls_listens(ngx_http_core_main_conf_t *cmcf,
+    ngx_http_core_srv_conf_t *cscf)
+{
+    ngx_uint_t                  p, a, s;
+    ngx_http_conf_port_t       *port;
+    ngx_http_conf_addr_t       *addr;
+    ngx_http_core_srv_conf_t  **cscfp;
+
+    if (cmcf->ports == NULL) {
+        return 0;
+    }
+
+    port = cmcf->ports->elts;
+    for (p = 0; p < cmcf->ports->nelts; p++) {
+        addr = port[p].addrs.elts;
+        for (a = 0; a < port[p].addrs.nelts; a++) {
+            if (!addr[a].opt.ssl && !addr[a].opt.quic) {
+                continue;
+            }
+
+            cscfp = addr[a].servers.elts;
+            for (s = 0; s < addr[a].servers.nelts; s++) {
+                if (cscfp[s] == cscf) {
+                    return 1;
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
+
 static void *
 ngx_http_autocert_create_srv_conf(ngx_conf_t *cf)
 {
@@ -920,11 +1400,9 @@ ngx_http_autocert_create_srv_conf(ngx_conf_t *cf)
     /* ascf->email is zeroed by pcalloc */
     ascf->enable = NGX_CONF_UNSET;
     ascf->pqc_mode = NGX_CONF_UNSET_UINT;
-    ascf->pqc_prefer_hybrid = NGX_CONF_UNSET;
 
-    /* pcalloc leaves the CA strings unset. The staging preset needs an
-     * explicit sentinel so the merge can distinguish unset from off. */
-    ascf->ca_conf.staging = NGX_CONF_UNSET_UINT;
+    /* pcalloc leaves the CA strings unset. */
+    ascf->old_staging = NGX_CONF_UNSET;
 
     /* D5: UNSET_PTR so merge can tell "no autocert_wildcard here" from "empty".
      */
@@ -945,57 +1423,44 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_str_value(conf->email, prev->email, "");
     ngx_conf_merge_uint_value(conf->pqc_mode, prev->pqc_mode,
                               NGX_AUTOCERT_PQC_AUTO);
-    ngx_conf_merge_value(conf->pqc_prefer_hybrid, prev->pqc_prefer_hybrid, 0);
+
+    /* An autocert_staging of this server counts as its autocert_ca below. A
+     * server without autocert is not checked. */
+    if (conf->enable == 1
+        && ngx_http_autocert_apply_staging(cf, conf) != NGX_OK)
+    {
+        return NGX_CONF_ERROR;
+    }
 
     /*
-     * M4 CA-config inheritance. The CA selector is the pair {autocert_ca,
-     * autocert_staging}; the ancillary knobs (ca_certificate and
-     * issuance_certificate trust bundles, EAB key-id + HMAC) are CA-BOUND
-     * credentials/roots.
-     *
-     * Rule 1 (selector is a unit): a server that explicitly sets EITHER ca or
-     * staging fully owns the selector and inherits NEITHER from the http{}
-     * default — so `server { autocert_staging on; }` overrides a global
-     * `autocert_ca` cleanly instead of inheriting it and then tripping the
-     * staging<->ca mutual-exclusion check.
-     *
-     * Rule 2 (CA-bound credentials follow selector inheritance): the trust
-     * bundles + EAB credentials inherit from the global ONLY when the server
-     * leaves BOTH CA selectors unset. Explicitly setting either selector
-     * suppresses inheritance even if the effective CA is unchanged. Such a
-     * server must set its trust and EAB values explicitly.
+     * M4 CA-config inheritance. The trust bundles (ca_certificate and
+     * issuance_certificate), the EAB key-id + HMAC and the account key are
+     * CA-BOUND: they inherit from the http{} default ONLY when the server does
+     * not set autocert_ca. Setting it suppresses inheritance even if the
+     * effective CA is unchanged. Such a server must set its trust, EAB and
+     * account key values explicitly.
      *
      * Strings use a raw data==NULL inherit (NOT ngx_conf_merge_str_value) so
      * the "unset" signal survives into postconfig's resolve step.
      */
-    {
-        ngx_flag_t  inherit_selector;
+    if (conf->ca_conf.ca.data == NULL) {
+        conf->ca_conf.ca = prev->ca_conf.ca;
 
-        /* staging starts NGX_CONF_UNSET_UINT; ca starts NULL. */
-        inherit_selector = (conf->ca_conf.ca.data == NULL
-                            && conf->ca_conf.staging == NGX_CONF_UNSET_UINT);
-
-        if (inherit_selector) {
-            conf->ca_conf.ca = prev->ca_conf.ca;
-            conf->ca_conf.staging = prev->ca_conf.staging;
+        if (conf->ca_conf.ca_certificate.data == NULL) {
+            conf->ca_conf.ca_certificate = prev->ca_conf.ca_certificate;
         }
-        ngx_conf_init_uint_value(conf->ca_conf.staging,
-                                 NGX_AUTOCERT_STAGING_OFF);
-
-        if (inherit_selector) {
-            if (conf->ca_conf.ca_certificate.data == NULL) {
-                conf->ca_conf.ca_certificate = prev->ca_conf.ca_certificate;
-            }
-            if (conf->ca_conf.issuance_certificate.data == NULL) {
-                conf->ca_conf.issuance_certificate =
-                                            prev->ca_conf.issuance_certificate;
-            }
-            if (conf->ca_conf.eab_kid.data == NULL) {
-                conf->ca_conf.eab_kid = prev->ca_conf.eab_kid;
-            }
-            if (conf->ca_conf.eab_hmac_key.data == NULL) {
-                conf->ca_conf.eab_hmac_key = prev->ca_conf.eab_hmac_key;
-            }
+        if (conf->ca_conf.issuance_certificate.data == NULL) {
+            conf->ca_conf.issuance_certificate =
+                prev->ca_conf.issuance_certificate;
+        }
+        if (conf->ca_conf.eab_kid.data == NULL) {
+            conf->ca_conf.eab_kid = prev->ca_conf.eab_kid;
+        }
+        if (conf->ca_conf.eab_hmac_key.data == NULL) {
+            conf->ca_conf.eab_hmac_key = prev->ca_conf.eab_hmac_key;
+        }
+        if (conf->ca_conf.account_key.data == NULL) {
+            conf->ca_conf.account_key = prev->ca_conf.account_key;
         }
     }
 
@@ -1027,34 +1492,142 @@ ngx_http_autocert_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
 }
 
 
-/*
- * M4: default + validate one server's effective CA config, in place. Mirrors
- * the logic that lived in init_main_conf when the CA knobs were http{}-global:
- * staging<->ca mutual exclusion, default/staging CA URL, ca_certificate made
- * absolute (the worker-0 driver loads it with a plain OpenSSL call from an
- * undefined CWD), and EAB key-id<->HMAC both-or-neither. Run per distinct
- * effective server ca_conf in postconfig, before grouping names.
- */
-static ngx_int_t
-ngx_http_autocert_resolve_ca_conf(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac)
+static ngx_http_autocert_ca_preset_t *
+ngx_http_autocert_find_ca(ngx_str_t *name)
 {
-    if (cac->staging != NGX_AUTOCERT_STAGING_OFF) {
-        if (cac->ca.data != NULL) {
+    ngx_http_autocert_ca_preset_t  *p;
+
+    for (p = ngx_http_autocert_ca_presets; p->name.len != 0; p++) {
+        if (name->len == p->name.len
+            && ngx_strncmp(name->data, p->name.data, name->len) == 0)
+        {
+            return p;
+        }
+    }
+
+    return NULL;
+}
+
+
+static char *
+ngx_http_autocert_warn_staging(ngx_conf_t *cf, void *post, void *data)
+{
+    ngx_flag_t  *on = data;
+
+    if (*on) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "the \"autocert_staging\" directive is deprecated, use "
+            "\"autocert_ca letsencrypt-staging;\" instead");
+
+    } else {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "the \"autocert_staging\" directive is deprecated, remove it, or "
+            "use \"autocert_ca letsencrypt;\" to override a CA set in http");
+    }
+
+    return NGX_CONF_OK;
+}
+
+
+/* Turn the deprecated autocert_staging of one block into its autocert_ca. */
+static ngx_int_t
+ngx_http_autocert_apply_staging(ngx_conf_t *cf,
+    ngx_http_autocert_srv_conf_t *ascf)
+{
+    if (ascf->old_staging == NGX_CONF_UNSET) {
+        return NGX_OK;
+    }
+
+    if (ascf->ca_conf.ca.data != NULL) {
+        if (ascf->old_staging) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                 "\"autocert_staging\" and \"autocert_ca\" are mutually "
                 "exclusive");
             return NGX_ERROR;
         }
 
-        if (cac->staging == NGX_AUTOCERT_STAGING_MAGNOLIA) {
-            ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_STAGING_MAGNOLIA_CA);
+        return NGX_OK;
+    }
 
-        } else {
-            ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_STAGING_CA);
+    if (ascf->old_staging) {
+        ngx_str_set(&ascf->ca_conf.ca, "letsencrypt-staging");
+
+    } else {
+        ngx_str_set(&ascf->ca_conf.ca, "letsencrypt");
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Turn autocert_ca (URL, CA name or unset) into the directory URL.
+ * require_eab is off for the http{} default, because a server may add the EAB
+ * credentials there.
+ */
+static ngx_int_t
+ngx_http_autocert_select_ca(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac,
+    ngx_uint_t require_eab)
+{
+    ngx_http_autocert_ca_preset_t  *preset;
+
+    if (cac->ca.data == NULL) {
+        ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_DEFAULT_CA);
+        return NGX_OK;
+    }
+
+    preset = ngx_http_autocert_find_ca(&cac->ca);
+
+    if (preset == NULL) {
+        if (ngx_strnstr(cac->ca.data, "://", cac->ca.len) == NULL) {
+            ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                "unknown CA \"%V\" in \"autocert_ca\": use a directory "
+                "URL, \"letsencrypt\", \"letsencrypt-staging\", "
+                "\"google\", \"google-staging\" or \"magnolia\"",
+                &url);
+            return NGX_ERROR;
         }
 
-    } else if (cac->ca.data == NULL) {
-        ngx_str_set(&cac->ca, NGX_HTTP_AUTOCERT_DEFAULT_CA);
+        return NGX_OK;
+    }
+
+    if (require_eab && preset->eab
+        && (cac->eab_kid.data == NULL || cac->eab_hmac_key.data == NULL))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "CA \"%V\" requires External Account Binding: set "
+            "\"autocert_eab_kid\" and \"autocert_eab_hmac_key\"",
+            &preset->name);
+        return NGX_ERROR;
+    }
+
+    cac->ca = preset->url;
+
+    /* The name, not the URL, selects Magnolia's origin policy and account. */
+    if (preset->magnolia) {
+        cac->staging = NGX_AUTOCERT_STAGING_MAGNOLIA;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * M4: default + validate one server's effective CA config, in place. Mirrors
+ * the logic that lived in init_main_conf when the CA knobs were http{}-global:
+ * CA selection (see above), ca_certificate made absolute (the worker-0 driver
+ * loads it with a plain OpenSSL call from an undefined CWD), and EAB
+ * key-id<->HMAC both-or-neither. Run per distinct effective server ca_conf in
+ * postconfig, before grouping names.
+ */
+static ngx_int_t
+ngx_http_autocert_resolve_ca_conf(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac,
+    ngx_uint_t require_eab)
+{
+    if (ngx_http_autocert_select_ca(cf, cac, require_eab) != NGX_OK) {
+        return NGX_ERROR;
     }
 
     if (cac->ca_certificate.len != 0
@@ -1083,6 +1656,18 @@ ngx_http_autocert_resolve_ca_conf(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac)
             "\"autocert_eab_kid\" and \"autocert_eab_hmac_key\" must both be "
             "set (non-empty) or both absent");
         return NGX_ERROR;
+    }
+
+    if (cac->account_key.data != NULL) {
+        if (cac->account_key.len == 0) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "\"autocert_account_key\" must not be empty");
+            return NGX_ERROR;
+        }
+
+        if (ngx_conf_full_name(cf->cycle, &cac->account_key, 1) != NGX_OK) {
+            return NGX_ERROR;
+        }
     }
 
     return NGX_OK;
@@ -1128,14 +1713,67 @@ ngx_http_autocert_pqc_reason(ngx_autocert_pqc_status_e status)
 }
 
 
+#if (NGX_THREADS)
+static ngx_int_t
+ngx_http_autocert_reserve_keygen_pool(ngx_conf_t *cf, ngx_uint_t flag)
+{
+    ngx_http_autocert_main_conf_t  *amcf;
+
+    amcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_autocert_module);
+
+    if (amcf->keygen_pool_flags & flag) {
+        return NGX_OK;
+    }
+
+    /*
+     * Angie initializes core thread pools before HTTP postconfiguration.
+     * Reserve the pool once parsing has seen both autocert on and a keygen
+     * option that uses it. Effective policy is resolved later. Core supplies
+     * the sizing or uses a thread_pool directive on either side of http{}.
+     *
+     * A single-process reload must not add the pool: nginx would not start
+     * it, but would still destroy it on exit and crash.
+     */
+    amcf->keygen_pool_flags |= flag;
+    if (amcf->keygen_pool_flags
+        == (NGX_AUTOCERT_POOL_ENABLED | NGX_AUTOCERT_POOL_NEEDED)
+        && !(ngx_process == NGX_PROCESS_SINGLE
+             && ngx_http_autocert_single_started)
+        && ngx_thread_pool_add(cf, NULL) == NULL)
+    {
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+#endif
+
+
+static char *
+ngx_http_autocert_pqc_prefer_hybrid(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    return "is replaced by \"autocert_pqc hybrid;\"";
+}
+
+
+#if !(NGX_AUTOCERT_EXPERIMENTAL)
+static char *
+ngx_http_autocert_experimental(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    return "is experimental: build the module with AUTOCERT_EXPERIMENTAL=1 "
+           "to use it";
+}
+#else
 static char *
 ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_autocert_main_conf_t  *amcf = conf;
     ngx_str_t                    *value = cf->args->elts;
     ngx_url_t                     url;
+    ngx_int_t                     port;
     size_t                        n;
-    u_char                        ch;
+    u_char                        ch, *p, *host, *last;
 
     (void) cmd;
 
@@ -1169,18 +1807,34 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         }
     }
 
+    /*
+     * ngx_parse_url() also takes a unix socket and a user name, which the
+     * ACME client cannot use; a fragment is no part of a request. "unix:443"
+     * is a host with that name.
+     */
+    host = value[1].data + sizeof("https://") - 1;
+    last = value[1].data + value[1].len;
+
+    for (p = host; p < last && *p != '/' && *p != '?' && *p != '@'; p++) {
+        /* void */
+    }
+
+    port = url.family == AF_UNIX ? ngx_atoi(host + 5, p - host - 5) : 0;
+
+    if ((p < last && *p == '@')
+        || ngx_strlchr(host, last, '#') != NULL
+        || (url.family == AF_UNIX && (port < 1 || port > 65535)))
+    {
+        return "requires a directory URL without \"unix:\" socket, "
+               "user name or fragment";
+    }
+
     if (value[2].len == 0 || value[2].len > 64) {
         return "requires a nonempty profile token of at most 64 bytes";
     }
 
-    for (n = 0; n < value[2].len; n++) {
-        ch = value[2].data[n];
-        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
-              || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_'
-              || ch == '-'))
-        {
-            return "contains an invalid profile character";
-        }
+    if (!ngx_http_autocert_token_valid(&value[2])) {
+        return "contains an invalid profile character";
     }
 
     if (value[3].len != sizeof("ML-DSA-65") - 1
@@ -1188,6 +1842,14 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     {
         return "supports only ML-DSA-65";
     }
+
+#if (NGX_THREADS)
+    if (ngx_http_autocert_reserve_keygen_pool(cf, NGX_AUTOCERT_POOL_NEEDED)
+        != NGX_OK)
+    {
+        return NGX_CONF_ERROR;
+    }
+#endif
 
     amcf->pqc_directory = value[1];
     amcf->pqc_profile = value[2];
@@ -1257,6 +1919,7 @@ ngx_http_autocert_pqc_mtc_ca(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     amcf->pqc_mtc_ca = value[1];
     return NGX_CONF_OK;
 }
+#endif
 
 
 /* Probe the actual HTTP context without changing it. The standalone
@@ -1264,12 +1927,21 @@ ngx_http_autocert_pqc_mtc_ca(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 static int
 ngx_http_autocert_has_groups(SSL_CTX *ctx, const char *groups)
 {
-    SSL  *ssl;
-    int   marked, supported;
+    SSL         *ssl;
+    int          marked, supported;
+    const char  *reason;
 
     marked = ERR_set_mark();
 
     ssl = SSL_new(ctx);
+    if (ssl == NULL) {
+        reason = ERR_reason_error_string(ERR_peek_last_error());
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                      "autocert: SSL_new() failed (%s), TLS groups \"%s\" not "
+                      "probed, taken as not offered",
+                      reason != NULL ? reason : "no reason", groups);
+    }
+
     supported = ssl != NULL
                 && SSL_set1_groups_list(ssl, groups) == 1;
     SSL_free(ssl);
@@ -1390,13 +2062,26 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     /* OpenSSL's system-wide group policy is not inspectable here. Only
      * replace it when explicitly requested. Keep diagnostics for require. */
     ascf->pqc_tls = ascf->pqc_mode == NGX_AUTOCERT_PQC_AUTO
-                    && !ascf->pqc_prefer_hybrid
                     ? NGX_AUTOCERT_PQC_HYBRID_OPT_IN_OFF
                     : ngx_http_autocert_pqc_tls(sscf,
                           ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE
                           ? NGX_AUTOCERT_REQUIRE_GROUPS
                           : NGX_AUTOCERT_HYBRID_GROUPS);
     ascf->pqc_acme = ngx_http_autocert_pqc_acme(amcf, &ascf->ca_conf, caps);
+
+    /* The PQ order profile of this CA cannot work without ML-DSA-65. */
+    if (amcf->pqc_directory.len != 0
+        && amcf->pqc_directory.len == ascf->ca_conf.ca.len
+        && ngx_memcmp(amcf->pqc_directory.data, ascf->ca_conf.ca.data,
+                      ascf->ca_conf.ca.len) == 0
+        && !(caps->mldsa & NGX_AUTOCERT_MLDSA_65))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "\"autocert_pqc_profile\" needs ML-DSA-65, which "
+                           "%s does not offer",
+                           OpenSSL_version(OPENSSL_VERSION));
+        return NGX_ERROR;
+    }
 
     if (ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE) {
 #if (NGX_AUTOCERT_REQUIRE_TEST)
@@ -1417,9 +2102,11 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
             amcf->pqc_require = 1;
             ngx_log_error(NGX_LOG_WARN, cf->log, 0,
                           "autocert: pqc server \"%V\" mode=require tls=%s "
-                          "acme=classic(%s): test build enforces %s",
+                          "acme=%s(%s): test build enforces %s",
                           &cscf->server_name,
                           ngx_http_autocert_pqc_reason(ascf->pqc_tls),
+                          ascf->pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
+                          ? "candidate" : "classic",
                           ngx_http_autocert_pqc_reason(ascf->pqc_acme),
                           test_policy);
             return NGX_OK;
@@ -1438,9 +2125,22 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
 
     amcf->pqc_groups |= ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS;
 
+    /* Not an error: a backend without the group keeps its own groups. */
+    if (ascf->pqc_mode == NGX_AUTOCERT_PQC_HYBRID
+        && ascf->pqc_tls == NGX_AUTOCERT_PQC_NO_ALGORITHMS)
+    {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "\"autocert_pqc hybrid\" has no effect for server "
+                           "\"%V\": %s does not offer X25519MLKEM768",
+                           &cscf->server_name,
+                           OpenSSL_version(OPENSSL_VERSION));
+    }
+
     ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                  "autocert: pqc server \"%V\" mode=auto tls=%s%s%s "
+                  "autocert: pqc server \"%V\" mode=%s tls=%s%s%s "
                   "acme=%s(%s)", &cscf->server_name,
+                  ascf->pqc_mode == NGX_AUTOCERT_PQC_HYBRID
+                  ? "hybrid" : "auto",
                   ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS
                   ? "" : "unchanged(",
                   ngx_http_autocert_pqc_reason(ascf->pqc_tls),
@@ -1471,7 +2171,7 @@ ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
     ngx_http_core_srv_conf_t     **cscfp = servers->elts;
     ngx_autocert_ca_entry_t       *entries = groups->elts;
     ngx_http_autocert_srv_conf_t  *ascf;
-    ngx_uint_t                     s, n;
+    ngx_uint_t                     s, n, mode;
 
     /* Catch-all vhosts may add no name but still contribute policy to an
      * existing group. Do not create a group or revalidate its account here. */
@@ -1488,9 +2188,13 @@ ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
                 continue;
             }
 
+            /* HYBRID differs from AUTO only in the served TLS groups. */
+            mode = ascf->pqc_mode == NGX_AUTOCERT_PQC_HYBRID
+                   ? NGX_AUTOCERT_PQC_AUTO : ascf->pqc_mode;
+
             /* An off vhost must not hide the shared auto fallback reason. */
-            entries[n].pqc_modes |= ascf->pqc_mode;
-            if (ascf->pqc_mode == NGX_AUTOCERT_PQC_AUTO) {
+            entries[n].pqc_modes |= mode;
+            if (mode == NGX_AUTOCERT_PQC_AUTO) {
                 entries[n].pqc_acme = ascf->pqc_acme;
             }
             break;
@@ -1499,9 +2203,142 @@ ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
 }
 
 
+/* Load a PEM trust file the way the ACME client and the order do later. */
+static ngx_int_t
+ngx_http_autocert_check_trust(ngx_conf_t *cf, const char *directive,
+    ngx_str_t *file)
+{
+    X509_STORE  *store;
+
+    if (file->len == 0) {
+        return NGX_OK;
+    }
+
+    store = X509_STORE_new();
+    if (store == NULL) {
+        ngx_ssl_error(NGX_LOG_EMERG, cf->log, 0, "X509_STORE_new() failed");
+        return NGX_ERROR;
+    }
+
+    if (X509_STORE_load_locations(store, (char *) file->data, NULL) != 1) {
+        ngx_ssl_error(NGX_LOG_EMERG, cf->log, 0,
+                      "cannot load \"%V\" from \"%s\"", file, directive);
+        X509_STORE_free(store);
+        return NGX_ERROR;
+    }
+
+    /* A successful load may leave entries in the error queue. */
+    ERR_clear_error();
+    X509_STORE_free(store);
+    return NGX_OK;
+}
+
+
+/* Reject at load what the ACME client would refuse on every attempt. */
+static ngx_int_t
+ngx_http_autocert_check_ca(ngx_conf_t *cf, ngx_autocert_ca_conf_t *cac)
+{
+    ngx_int_t  rc;
+    ngx_str_t  key, scheme = ngx_string("https://");
+
+    if (cac->ca.len <= scheme.len
+        || ngx_strncasecmp(cac->ca.data, scheme.data, scheme.len) != 0)
+    {
+        ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "\"autocert_ca\" requires an https:// URL, not "
+                           "\"%V\"", &url);
+        return NGX_ERROR;
+    }
+
+    if (cac->eab_hmac_key.len != 0) {
+        rc = ngx_http_autocert_base64url_decode(cf->temp_pool,
+                                                &cac->eab_hmac_key, &key);
+        if (rc != NGX_OK) {
+            /* Never log the value: it is a secret. */
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "\"autocert_eab_hmac_key\" is not valid "
+                               "base64url without padding");
+            return NGX_ERROR;
+        }
+
+        ngx_http_autocert_cleanse(&key);
+    }
+
+    if (ngx_http_autocert_check_trust(cf, "autocert_ca_trusted_certificate",
+                                      &cac->ca_certificate)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    return ngx_http_autocert_check_trust(cf,
+                                         "autocert_ca_issuance_certificate",
+                                         &cac->issuance_certificate);
+}
+
+
+/* Drop the account keys that ngx_http_autocert_load_account_key() read. */
+static void
+ngx_http_autocert_free_account_keys(void *data)
+{
+    ngx_array_t              *ca_list = data;
+    ngx_autocert_ca_entry_t  *e;
+    ngx_uint_t                i;
+
+    e = ca_list->elts;
+    for (i = 0; i < ca_list->nelts; i++) {
+        ngx_autocert_account_free_pem(&e[i].account_pem);
+    }
+}
+
+
+/* Read the operator's account key now: the worker user may not read it. */
+static ngx_int_t
+ngx_http_autocert_load_account_key(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_autocert_ca_entry_t *e)
+{
+    ngx_int_t   rc;
+    ngx_str_t  *path = &e->ca_conf.account_key;
+
+    if (path->len == 0) {
+        return NGX_OK;
+    }
+
+    if (amcf->pqc_account_rollover) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "\"autocert_account_key\" cannot be used with "
+                           "\"autocert_pqc_account_rollover\", which replaces "
+                           "the account key");
+        return NGX_ERROR;
+    }
+
+    rc = ngx_autocert_account_read_file(path, &e->account_pem, cf->log);
+    if (rc == NGX_ERROR) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "cannot check \"%V\" from \"autocert_account_key\"",
+                           path);
+        return NGX_ERROR;
+    }
+    if (rc != NGX_OK) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "cannot use \"%V\" from \"autocert_account_key\": "
+                           "it must be an unencrypted P-256, P-384 or "
+                           "ML-DSA-65 private key readable by and owned by "
+                           "the user that starts nginx, with no group or "
+                           "other permissions and no symlinks in its path",
+                           path);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
 /*
- * Find or create the entry for a CA group. Returns NULL on allocation failure
- * or conflicting settings within a group.
+ * Find or create the entry for a CA group. Returns NULL on allocation failure,
+ * unusable CA settings or conflicting settings within a group.
  */
 static ngx_autocert_ca_entry_t *
 ngx_http_autocert_ca_entry(ngx_conf_t *cf,
@@ -1521,13 +2358,14 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
         }
 
         /*
-         * Each group uses a single account, trust bundle, issuance anchor and
-         * EAB credential. Reject conflicting settings in the same group.
+         * Each group uses a single account, trust bundle, issuance anchor,
+         * EAB credential and account key. Reject conflicting settings in the
+         * same group.
          */
         /*
          * Compare lengths first, and only ngx_strncmp() when the shared length
          * is non-zero: an absent trust bundle / EAB field has data == NULL, and
-         * ngx_strncmp(NULL, NULL, 0) is undefined C (memcmp with NULL args),
+         * ngx_strncmp(NULL, NULL, 0) is undefined C (strncmp with NULL args),
          * even though glibc happens to tolerate it.
          */
         if (e[i].ca_conf.ca_certificate.len != cac->ca_certificate.len
@@ -1549,18 +2387,30 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
             || (cac->eab_hmac_key.len != 0
                 && ngx_strncmp(e[i].ca_conf.eab_hmac_key.data,
                                cac->eab_hmac_key.data,
-                               cac->eab_hmac_key.len) != 0))
+                               cac->eab_hmac_key.len) != 0)
+            || e[i].ca_conf.account_key.len != cac->account_key.len
+            || (cac->account_key.len != 0
+                && ngx_strncmp(e[i].ca_conf.account_key.data,
+                               cac->account_key.data,
+                               cac->account_key.len) != 0))
         {
+            ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                 "autocert: CA \"%V\" is configured with conflicting "
                 "\"autocert_ca_trusted_certificate\" / "
-                "\"autocert_ca_issuance_certificate\" / \"autocert_eab_*\" "
-                "across servers; one CA group must use one trust bundle, one "
-                "issuance anchor and one EAB credential", &cac->ca);
+                "\"autocert_ca_issuance_certificate\" / \"autocert_eab_*\" / "
+                "\"autocert_account_key\" across servers; one CA group must "
+                "use one trust bundle, one issuance anchor, one EAB credential "
+                "and one account key", &url);
             return NULL;
         }
 
         return &e[i];
+    }
+
+    if (ngx_http_autocert_check_ca(cf, cac) != NGX_OK) {
+        return NULL;
     }
 
     e = ngx_array_push(amcf->ca_list);
@@ -1574,12 +2424,18 @@ ngx_http_autocert_ca_entry(ngx_conf_t *cf,
         return NULL;
     }
 
+    if (ngx_http_autocert_load_account_key(cf, amcf, e) != NGX_OK) {
+        return NULL;
+    }
+
     /* Prefix only the new preset's account directory so explicit URLs keep
      * their existing paths and never share rollover state with the preset. */
     if (SHA256(cac->ca.data, cac->ca.len, md) == NULL) {
+        ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "autocert: SHA256() failed hashing CA URL \"%V\"",
-                           &cac->ca);
+                           &url);
         return NULL;
     }
     dir = e->account_dir;
@@ -1646,10 +2502,12 @@ ngx_http_autocert_bind_ca_email(ngx_conf_t *cf, ngx_autocert_ca_entry_t *ce,
     if (ce->email.len != email->len
         || ngx_strncmp(ce->email.data, email->data, email->len) != 0)
     {
+        ngx_str_t  url = ngx_autocert_acme_log_url(cf->pool, &ce->ca_conf.ca);
+
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
             "autocert: CA \"%V\" is configured with conflicting account "
             "contacts across servers (\"%V\" vs \"%V\"); one CA uses one "
-            "account and one contact", &ce->ca_conf.ca, &ce->email, email);
+            "account and one contact", &url, &ce->email, email);
         return NGX_ERROR;
     }
 
@@ -1657,12 +2515,6 @@ ngx_http_autocert_bind_ca_email(ngx_conf_t *cf, ngx_autocert_ca_entry_t *ce,
 }
 
 
-/*
- * Run after the whole http{} config is parsed and merged. Walk every server,
- * and for each one with autocert enabled, copy its server_name strings into
- * the main-conf name array (deduplicated) AND into its CA's ca_list group. Then
- * size and register the shared zone that publishes that set to the helper.
- */
 /*
  * D5: autocert_wildcard setter. Validates each arg is a sole-leading-label
  * wildcard ("*.example.com") and accumulates them on the scope's srv_conf
@@ -1719,7 +2571,9 @@ ngx_http_autocert_wildcard(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
  * Beyond the shape gate, reject a malformed "rest" — empty labels (".."), a
  * leading or trailing dot, or any other '*'. Without this, garbage like
  * "*..example.com" would pass config, suppress a concrete name, and only fail
- * later at issuance, leaving that name with no certificate. (Codex LOW.) */
+ * later at issuance, leaving that name with no certificate. (Codex LOW.)
+ * The characters of "rest" are checked by ngx_autocert_dns_name_valid() in
+ * ngx_http_autocert_add_name(). */
 static ngx_int_t
 ngx_http_autocert_is_wildcard(ngx_str_t *name)
 {
@@ -1731,9 +2585,10 @@ ngx_http_autocert_is_wildcard(ngx_str_t *name)
 
     end = name->data + name->len;
 
-    /* "rest" starts at data+2; must be a non-empty dotted name with no empty
-     * label and no further '*'. data[1] is the separating '.', so the byte at
-     * data+2 must not be another '.' (that would be a leading empty label). */
+    /* "rest" starts at data+2; must be a non-empty name with no empty label
+     * and no further '*'. One label is allowed: a private CA may issue
+     * "*.lan". data[1] is the separating '.', so the byte at data+2 must not
+     * be another '.' (that would be a leading empty label). */
     if (name->data[2] == '.' || end[-1] == '.') {
         return 0; /* leading/trailing empty label */
     }
@@ -1857,6 +2712,7 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
          */
         ngx_autocert_ca_entry_t  *owner = NULL;
         ngx_uint_t                k, m;
+        ngx_str_t                 a, b;
 
         ce = amcf->ca_list->elts;
         for (k = 0; k < amcf->ca_list->nelts && owner == NULL; k++) {
@@ -1878,25 +2734,30 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
                 && ngx_strncmp(owner->ca_conf.ca.data, cac->ca.data,
                                cac->ca.len) == 0)
             {
+                a = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
                 ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                     "autocert: server name \"%V\" is claimed by two vhosts "
                     "with different origin policies for CA \"%V\"",
-                    &name, &cac->ca);
+                    &name, &a);
                 return NGX_ERROR;
             }
+
+            a = ngx_autocert_acme_log_url(cf->pool, &owner->ca_conf.ca);
+            b = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
 
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                 "autocert: server name \"%V\" is claimed by two vhosts "
                 "with different CAs (\"%V\" vs \"%V\"); one name issues "
                 "one certificate from one CA — pin it to a single CA",
-                &name, &owner->ca_conf.ca, &cac->ca);
+                &name, &a, &b);
             return NGX_ERROR;
         }
 
         /* Dup name, same CA URL: this vhost adds no new name, but it must still
          * pass the SAME trust/EAB-conflict gate a name-contributing vhost does
          * (ngx_http_autocert_ca_entry rejects a same-URL group reconfigured
-         * with a different ca_certificate/EAB), and its `autocert on <email>`
+         * with a different ca_certificate/EAB), and its `autocert_contact`
          * binds to the CA group's contact. Route through ca_entry so the dup
          * path can't bypass that validation; the entry already exists so no
          * group grows. */
@@ -2095,6 +2956,15 @@ ngx_http_autocert_catchall(ngx_conf_t *cf, ngx_http_core_main_conf_t *cmcf,
         return NGX_ERROR;
     }
 
+    if (issued != 0) {
+        ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+            "autocert: catch-all server_name \"_\" or \"\" gets no "
+            "certificate (listen %V); the other names of this server are "
+            "issued as usual in %s:%ui",
+            &listen, file, cscf->line);
+        return NGX_OK;
+    }
+
     ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
         "autocert: catch-all server_name \"_\" or \"\" gets no certificate "
         "(listen %V); catch-all matching comes from \"listen ... "
@@ -2159,249 +3029,1068 @@ ngx_http_autocert_check_quic_policy(ngx_conf_t *cf,
 #endif
 
 
-static ngx_int_t
-ngx_http_autocert_postconfig(ngx_conf_t *cf)
+/* Whether reaching some configured CA takes a DNS lookup. */
+static ngx_uint_t
+ngx_http_autocert_ca_needs_dns(ngx_array_t *ca_list)
 {
-    ngx_str_t                       name;
-    ngx_uint_t                      s, n, placeholders, underscores, issued;
-    ngx_flag_t                      pqc_probed = 0;
-    ngx_autocert_tls_caps_t          pqc_caps;
-    ngx_http_server_name_t         *sn;
-    ngx_http_autocert_srv_conf_t   *ascf;
-    ngx_http_autocert_main_conf_t  *amcf;
-    ngx_http_core_srv_conf_t      **cscfp, *cscf;
-    ngx_http_core_main_conf_t      *cmcf;
-    ngx_array_t                    *wc;
-    ngx_autocert_ca_conf_t         *cac;
-    ngx_autocert_ca_entry_t        *entries;
+    u_char                   *p, *last;
+    ngx_str_t                 host, *url;
+    ngx_uint_t                n;
+    ngx_autocert_ca_entry_t  *entries;
 
-    amcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_autocert_module);
-    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+    entries = ca_list->elts;
 
-#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST && NGX_HTTP_V3)
-    if (ngx_http_autocert_check_quic_policy(cf, cmcf) != NGX_OK) {
-        return NGX_ERROR;
-    }
-#endif
+    for (n = 0; n < ca_list->nelts; n++) {
+        url = &entries[n].ca_conf.ca;       /* validated https:// URL */
 
-    amcf->names = ngx_array_create(cf->pool, 8, sizeof(ngx_str_t));
-    if (amcf->names == NULL) {
-        return NGX_ERROR;
-    }
+        p = url->data + sizeof("https://") - 1;
+        last = url->data + url->len;
 
-    /* M2: per-CA name groups. One entry in the M1/M2 single-CA world. */
-    amcf->ca_list = ngx_array_create(cf->pool, 2,
-                                     sizeof(ngx_autocert_ca_entry_t));
-    if (amcf->ca_list == NULL) {
-        return NGX_ERROR;
-    }
+        if (p < last && *p == '[') {
+            continue;                       /* IPv6 literal */
+        }
 
-    /*
-     * M4 (Codex #5): validate the http{}-level CA default even when no enabled
-     * server reaches resolve_ca_conf() below. Before M4 the CA knobs were
-     * http{}-global and init_main_conf validated them unconditionally; now the
-     * per-server resolve is the only validation, so `http { autocert_staging
-     * on; autocert_ca ...; }` with no `autocert on` anywhere would slip
-     * through. Resolve a COPY of the main-level srv default (merge has already
-     * run, so mutating the real one would be harmless, but a copy avoids a
-     * needless second ca_certificate abspath pass on a value a server may also
-     * resolve).
-     */
-    {
-        ngx_http_autocert_srv_conf_t  *amain;
-        ngx_autocert_ca_conf_t         dflt;
+        host.data = p;
+        while (p < last && *p != ':' && *p != '/' && *p != '?') {
+            p++;
+        }
+        host.len = p - host.data;
 
-        amain = ngx_http_conf_get_module_srv_conf(cf, ngx_http_autocert_module);
-        dflt = amain->ca_conf;
-        /* The main-level srv_conf never goes through the child merge.
-         * Apply the same default here before resolving its CA. */
-        ngx_conf_init_uint_value(dflt.staging, NGX_AUTOCERT_STAGING_OFF);
-        if (ngx_http_autocert_resolve_ca_conf(cf, &dflt) != NGX_OK) {
-            return NGX_ERROR;
+        if (ngx_autocert_str_is_ip(&host, NULL) == 0) {
+            return 1;
         }
     }
 
+    return 0;
+}
+
+
+#if (NGX_HTTP_AUTOCERT_READ_RESOLV)
+
+/*
+ * Collect up to NGX_AUTOCERT_RESOLVCONF_MAX_NS usable name servers from the
+ * file at path into ns, in the form ngx_resolver_create() takes. *n stays 0
+ * when the file is missing, unreadable or names none.
+ */
+static ngx_int_t
+ngx_http_autocert_read_resolv_conf(ngx_conf_t *cf, ngx_str_t *path,
+    ngx_str_t *ns, ngx_uint_t *n)
+{
+    int         family;
+    u_char     *buf, *p, *last;
+    size_t      size;
+    ssize_t     rc;
+    ngx_fd_t    fd;
+    ngx_err_t   err;
+    ngx_str_t   value;
+
+    *n = 0;
+
+    buf = ngx_palloc(cf->temp_pool, NGX_HTTP_AUTOCERT_RESOLV_CONF_MAX);
+    if (buf == NULL) {
+        return NGX_ERROR;
+    }
+
+    /* nonblocking: opening a FIFO must not hang the config load */
+    fd = ngx_open_file(path->data, NGX_FILE_RDONLY|NGX_FILE_NONBLOCK,
+                       NGX_FILE_OPEN, 0);
+    if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_WARN, cf->log, ngx_errno,
+                      "autocert: no resolver is configured and \"%V\" cannot "
+                      "be opened; set \"autocert_resolver\" or \"resolver\" "
+                      "to reach the CA", path);
+        return NGX_OK;
+    }
+
+    size = 0;
+    err = 0;
+
+    while (size < NGX_HTTP_AUTOCERT_RESOLV_CONF_MAX) {
+        rc = ngx_read_fd(fd, buf + size,
+                         NGX_HTTP_AUTOCERT_RESOLV_CONF_MAX - size);
+        if (rc == -1) {
+            err = ngx_errno;
+            if (err == NGX_EINTR) {
+                err = 0;
+                continue;
+            }
+            break;
+        }
+        if (rc == 0) {
+            break;
+        }
+        size += rc;
+    }
+
+    if (ngx_close_file(fd) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_ALERT, cf->log, ngx_errno,
+                      ngx_close_file_n " \"%V\" failed", path);
+    }
+
+    p = buf;
+    last = buf + ((err == 0) ? size : 0);
+
+    if (size == NGX_HTTP_AUTOCERT_RESOLV_CONF_MAX) {
+        /* the last line may be cut off */
+        while (last > buf && last[-1] != '\n') {
+            last--;
+        }
+    }
+
+    while (*n < NGX_AUTOCERT_RESOLVCONF_MAX_NS
+           && ngx_autocert_resolvconf_next(&p, last, &value) == NGX_OK)
+    {
+        family = ngx_autocert_resolvconf_family(&value);
+
+        if (family == 0) {
+            ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                          "autocert: skipping unusable nameserver \"%V\" in "
+                          "\"%V\"", &value, path);
+            continue;
+        }
+
+        ns[*n].data = ngx_pnalloc(cf->pool, value.len + 3);
+        if (ns[*n].data == NULL) {
+            return NGX_ERROR;
+        }
+        ns[*n].len = ngx_sprintf(ns[*n].data,
+                                 (family == AF_INET) ? "%V%Z" : "[%V]%Z",
+                                 &value)
+                     - ns[*n].data - 1;
+        (*n)++;
+    }
+
+    if (*n == 0) {
+        ngx_log_error(NGX_LOG_WARN, cf->log, err,
+                      "autocert: no resolver is configured and \"%V\" has no "
+                      "usable nameserver; set \"autocert_resolver\" or "
+                      "\"resolver\" to reach the CA", path);
+    }
+
+    return NGX_OK;
+}
+
+#endif
+
+
+/*
+ * Without autocert_resolver and an http-level resolver, use the system's name
+ * servers to look up the CA. Not finding any is a warning: the config still
+ * loads and serves the certificates already in the store. On Angie 1.12 and
+ * later the core does this, and "resolver off" is kept with the same warning.
+ */
+static ngx_int_t
+ngx_http_autocert_default_resolver(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf)
+{
+#if (NGX_HTTP_AUTOCERT_READ_RESOLV)
+    ngx_str_t            path, ns[NGX_AUTOCERT_RESOLVCONF_MAX_NS];
+    ngx_uint_t           n;
+#endif
+    ngx_autocert_conf_t  acf;
+
+    if (amcf->enabled_servers == 0
+        || !ngx_http_autocert_ca_needs_dns(amcf->ca_list))
+    {
+        return NGX_OK;
+    }
+
+    /* Applies the http-level resolver fallback the driver uses. */
+    if (ngx_autocert_get_conf(cf->cycle, &acf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+    if (acf.resolver != NULL) {
+        return NGX_OK;
+    }
+
+#if !(NGX_HTTP_AUTOCERT_READ_RESOLV)
+
+    ngx_log_error(NGX_LOG_WARN, cf->log, 0,
+                  "autocert: no resolver is configured; set "
+                  "\"autocert_resolver\" or \"resolver\" to reach the CA");
+
+#else
+
+    ngx_str_set(&path, NGX_HTTP_AUTOCERT_RESOLV_CONF);
+    if (amcf->test_resolv_conf.len != 0) {
+        path = amcf->test_resolv_conf;
+    }
+
+    if (ngx_http_autocert_read_resolv_conf(cf, &path, ns, &n) != NGX_OK) {
+        return NGX_ERROR;
+    }
+    if (n == 0) {
+        return NGX_OK;
+    }
+
+    amcf->resolver = ngx_resolver_create(cf, ns, n);
+    if (amcf->resolver == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                  "autocert: no resolver is configured, using %ui "
+                  "nameserver(s) from \"%V\"", n, &path);
+
+#endif
+
+    return NGX_OK;
+}
+
+
+/* A server_name, for matching one name across several server blocks. */
+typedef struct {
+    ngx_str_t   name;
+    ngx_uint_t  regex;
+} ngx_http_autocert_sn_t;
+
+
+static ngx_http_autocert_sn_t
+ngx_http_autocert_sn(ngx_http_server_name_t *sn)
+{
+    ngx_http_autocert_sn_t  key;
+
+    key.name = sn->name;
+#if (NGX_PCRE)
+    key.regex = (sn->regex != NULL);
+#else
+    key.regex = 0;
+#endif
+
+    return key;
+}
+
+
+static int ngx_libc_cdecl
+ngx_http_autocert_sn_cmp(const void *one, const void *two)
+{
+    const ngx_http_autocert_sn_t  *a = one, *b = two;
+
+    if (a->regex != b->regex) {
+        return a->regex ? 1 : -1;
+    }
+
+    return (int) ngx_memn2cmp(a->name.data, b->name.data,
+                              a->name.len, b->name.len);
+}
+
+
+/*
+ * The server of a listener that gets the handshake for this SNI, chosen as
+ * nginx does it: the exact name, the longest leading wildcard, the longest
+ * trailing one, the first matching regex, else the default server. The name
+ * hashes are not built yet at configuration time. Register names with the core
+ * key builder first: a conflict can discard an entire dot wildcard.
+ * Return NGX_DECLINED if a regex execution error would abort the handshake.
+ */
+static ngx_int_t
+ngx_http_autocert_sni_server(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
+    ngx_str_t *host, ngx_pool_t **scratch, ngx_http_core_srv_conf_t **server)
+{
+    size_t                      len, head_len, tail_len;
+    u_char                     *name;
+    ngx_uint_t                  s, n;
+    ngx_int_t                   rc;
+    ngx_hash_keys_arrays_t      ha;
+    ngx_http_server_name_t     *sn;
+    ngx_http_core_srv_conf_t  **cscfp, *head, *tail;
+#if (NGX_PCRE)
+    ngx_flag_t                  has_regex = 0;
+#endif
+
+    /* The core builds virtual names only for shared listeners or captures. */
+    if (addr->servers.nelts <= 1
+#if (NGX_PCRE)
+        && !addr->default_server->captures
+#endif
+       )
+    {
+        *server = addr->default_server;
+        return NGX_OK;
+    }
+
+    /* The hash builder's allocations never leave this lookup. */
+    if (*scratch == NULL) {
+        *scratch = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, cf->log);
+        if (*scratch == NULL) {
+            return NGX_ERROR;
+        }
+
+    } else {
+        ngx_reset_pool(*scratch);
+    }
+
+    ngx_memzero(&ha, sizeof(ngx_hash_keys_arrays_t));
+    ha.pool = *scratch;
+    ha.temp_pool = *scratch;
+
+    if (ngx_hash_keys_array_init(&ha, NGX_HASH_SMALL) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    head = NULL;
+    tail = NULL;
+    head_len = 0;
+    tail_len = 0;
+
+    cscfp = addr->servers.elts;
+    for (s = 0; s < addr->servers.nelts; s++) {
+        sn = cscfp[s]->server_names.elts;
+        for (n = 0; n < cscfp[s]->server_names.nelts; n++) {
+
+#if (NGX_PCRE)
+            if (sn[n].regex != NULL) {
+                has_regex = 1;
+                continue;
+            }
+#endif
+
+            rc = ngx_hash_add_key(&ha, &sn[n].name, sn[n].server,
+                                  NGX_HASH_WILDCARD_KEY);
+            if (rc == NGX_BUSY) {
+                continue;
+            }
+            if (rc != NGX_OK) {
+                return NGX_ERROR;
+            }
+
+            name = sn[n].name.data;
+            len = sn[n].name.len;
+
+            if (len == host->len
+                && ngx_strncasecmp(name, host->data, len) == 0)
+            {
+                *server = cscfp[s];
+                return NGX_OK;
+            }
+
+            /* ".name" is also the bare name. Of it and the exact name, nginx
+             * keeps the first and ignores the other as conflicting. */
+            if (len == host->len + 1 && name[0] == '.'
+                && ngx_strncasecmp(name + 1, host->data, host->len) == 0)
+            {
+                *server = cscfp[s];
+                return NGX_OK;
+            }
+
+            if (len > 2 && name[0] == '*' && name[1] == '.') {
+                name++;
+                len--;
+            }
+
+            if (len > 1 && name[0] == '.') {
+                if (len > head_len && len < host->len
+                    && ngx_strncasecmp(name, host->data + host->len - len, len)
+                       == 0)
+                {
+                    head = cscfp[s];
+                    head_len = len;
+                }
+
+            } else if (len > 2 && name[len - 1] == '*'
+                       && name[len - 2] == '.')
+            {
+                len--;
+
+                if (len > tail_len && len < host->len
+                    && ngx_strncasecmp(name, host->data, len) == 0)
+                {
+                    tail = cscfp[s];
+                    tail_len = len;
+                }
+            }
+        }
+    }
+
+    if (head != NULL || tail != NULL) {
+        *server = head != NULL ? head : tail;
+        return NGX_OK;
+    }
+
+#if (NGX_PCRE)
+    if (has_regex) {
+        for (s = 0; s < addr->servers.nelts; s++) {
+            sn = cscfp[s]->server_names.elts;
+            for (n = 0; n < cscfp[s]->server_names.nelts; n++) {
+                if (sn[n].regex == NULL) {
+                    continue;
+                }
+
+                rc = ngx_regex_exec(sn[n].regex->regex, host, NULL, 0);
+                if (rc >= 0) {
+                    *server = cscfp[s];
+                    return NGX_OK;
+                }
+
+                if (rc != NGX_REGEX_NO_MATCHED) {
+                    ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                        "autocert: " ngx_regex_exec_n " failed (%i) "
+                        "while selecting a server for reverse SNI \"%V\"",
+                        rc, host);
+                    return NGX_DECLINED;
+                }
+            }
+        }
+    }
+#endif
+
+    *server = addr->default_server;
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_autocert_listener_answers(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
+    ngx_str_t *sni, ngx_pool_t **scratch)
+{
+    ngx_int_t                      rc;
+    ngx_http_ssl_srv_conf_t       *sscf;
+    ngx_http_core_srv_conf_t      *cscf;
+    ngx_http_autocert_srv_conf_t  *ascf;
+
+    if (!addr->opt.ssl) {
+        return 0;
+    }
+
+    rc = ngx_http_autocert_sni_server(cf, addr, sni, scratch, &cscf);
+    if (rc != NGX_OK) {
+        return rc == NGX_DECLINED ? 0 : NGX_ERROR;
+    }
+
+    ascf = cscf->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
+    sscf = cscf->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
+
+    return ascf->enable == 1 && !sscf->reject_handshake;
+}
+
+
+/*
+ * Can the server that gets the tls-alpn-01 handshake for this IP address answer
+ * it? The CA sends the reverse name as SNI, so on the listener (the one on the
+ * exact address, else the wildcard of its family, else a dual-stack [::] for
+ * IPv4) that is the server with a server_name matching it, else the default
+ * server. With no such listener (NAT) the address is unknown, and every
+ * "443 ssl" listener must be able to answer.
+ */
+static ngx_int_t
+ngx_http_autocert_ip_tls443(ngx_conf_t *cf, ngx_http_core_main_conf_t *cmcf,
+    ngx_str_t *name, int family, struct in6_addr *v6, ngx_pool_t **scratch)
+{
+    ngx_uint_t            p, a, rank, best, all, any;
+    ngx_int_t             ok;
+    in_addr_t             ip4;
+    u_char                reverse[NGX_AUTOCERT_ALPN_REVERSE_MAX];
+    ngx_str_t             sni;
+    struct sockaddr      *sa;
+    ngx_http_conf_port_t  *port;
+    ngx_http_conf_addr_t  *addr, *listener;
+
+    if (cmcf->ports == NULL) {
+        return 0;
+    }
+
+    sni = ngx_autocert_alpn_name(name, reverse);
+    ip4 = (family == AF_INET) ? ngx_inet_addr(name->data, name->len) : 0;
+    listener = NULL;
+    best = 0;
+
+    /* Select the listener before evaluating any of its server names. */
+    port = cmcf->ports->elts;
+    for (p = 0; p < cmcf->ports->nelts; p++) {
+        if (port[p].port != 443) {
+            continue;
+        }
+
+        addr = port[p].addrs.elts;
+        for (a = 0; a < port[p].addrs.nelts; a++) {
+            if (addr[a].opt.quic) {
+                continue;
+            }
+
+            rank = 0;
+            sa = addr[a].opt.sockaddr;
+
+            if (sa->sa_family == family) {
+                if (addr[a].opt.wildcard) {
+                    rank = 2;
+
+                } else if (family == AF_INET) {
+                    if (((struct sockaddr_in *) sa)->sin_addr.s_addr == ip4) {
+                        rank = 3;
+                    }
+
+#if (NGX_HAVE_INET6)
+                } else if (ngx_memcmp(&((struct sockaddr_in6 *) sa)->sin6_addr,
+                                      v6, sizeof(struct in6_addr))
+                           == 0)
+                {
+                    rank = 3;
+#endif
+                }
+
+#if (NGX_HAVE_INET6)
+            } else if (family == AF_INET && sa->sa_family == AF_INET6
+                       && addr[a].opt.wildcard && !addr[a].opt.ipv6only)
+            {
+                rank = 1;
+#endif
+            }
+
+            if (rank > best) {
+                best = rank;
+                listener = &addr[a];
+            }
+        }
+    }
+
+    if (listener != NULL) {
+        return ngx_http_autocert_listener_answers(cf, listener, &sni, scratch);
+    }
+
+    all = 1;
+    any = 0;
+
+    for (p = 0; p < cmcf->ports->nelts; p++) {
+        if (port[p].port != 443) {
+            continue;
+        }
+
+        addr = port[p].addrs.elts;
+        for (a = 0; a < port[p].addrs.nelts; a++) {
+            if (addr[a].opt.quic || !addr[a].opt.ssl) {
+                continue;
+            }
+
+            ok = ngx_http_autocert_listener_answers(cf, &addr[a], &sni,
+                                                     scratch);
+            if (ok == NGX_ERROR) {
+                return NGX_ERROR;
+            }
+
+            any = 1;
+            all &= ok;
+        }
+    }
+
+    return any && all;
+}
+
+
+/*
+ * Find the first name of an enabled server that tls-alpn-01 cannot validate. A
+ * DNS name needs an enabled server with a "443 ssl" listener that also has it
+ * (the names in tls). A name may be split over several server blocks, so this
+ * is decided per name. An IP address (*ip is set) depends on the server that
+ * gets its reverse name instead. The catch-all "_" and "" get no certificate
+ * and are ignored.
+ */
+static ngx_int_t
+ngx_http_autocert_name_without_tls443(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_array_t *tls,
+    ngx_http_server_name_t **lacking, ngx_http_core_srv_conf_t **server,
+    int *ip, ngx_pool_t **scratch)
+{
+    ngx_uint_t                      n, s;
+    ngx_int_t                       covered;
+    struct in6_addr                 v6;
+    ngx_http_server_name_t         *sn;
+    ngx_http_autocert_sn_t          key;
+    ngx_http_core_srv_conf_t      **cscfp;
+    ngx_http_autocert_srv_conf_t   *ascf;
+
+    *lacking = NULL;
+    ngx_qsort(tls->elts, tls->nelts, tls->size, ngx_http_autocert_sn_cmp);
+
     cscfp = cmcf->servers.elts;
-
     for (s = 0; s < cmcf->servers.nelts; s++) {
-        cscf = cscfp[s];
-
-        ascf = cscf->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
-
+        ascf = cscfp[s]->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
         if (ascf->enable != 1) {
             continue;
         }
 
-        /* autolabel C: "autocert is in use" — counted even if this vhost's
-         * server_names are all regex/catch-all and contribute nothing issuable,
-         * because runtime issuance is exactly the case where they do. */
-        amcf->enabled_servers++;
+        sn = cscfp[s]->server_names.elts;
+        for (n = 0; n < cscfp[s]->server_names.nelts; n++) {
+            key = ngx_http_autocert_sn(&sn[n]);
 
-        /*
-         * Account contact is per-CA: each CA's newAccount gets the first email
-         * configured by a vhost in that CA group (bound below via
-         * ngx_http_autocert_bind_ca_email, conflicts rejected). amcf->email
-         * keeps the first-overall email only as a legacy fallback for a CA
-         * group whose own vhosts set none.
-         */
-        if (amcf->email.len == 0 && ascf->email.len != 0) {
-            amcf->email = ascf->email;
-        }
-
-        /* M4: this server's effective (merged) CA config, resolved + validated
-         * in place — defaults the CA URL, applies staging<->ca exclusion, makes
-         * ca_certificate absolute, enforces EAB both-or-neither. Must run
-         * before looking up the CA group.
-         * The ca_list entry itself is created LAZILY below, only when a
-         * globally-new name actually joins it, so a skip-only / duplicate-only
-         * server never makes an empty CA group (the invariant M5 relies on). */
-        cac = ngx_http_autocert_effective_ca(amcf, ascf);
-
-        if (ngx_http_autocert_resolve_ca_conf(cf, cac) != NGX_OK) {
-            return NGX_ERROR;
-        }
-
-        if (ngx_http_autocert_resolve_pqc(cf, amcf, ascf, cscf, &pqc_caps,
-                                         &pqc_probed)
-            != NGX_OK)
-        {
-            return NGX_ERROR;
-        }
-
-        sn = cscf->server_names.elts;
-
-        /* D5: this vhost's effective wildcard set (http{} default folded in by
-         * merge_srv_conf). A declared wildcard is issuable only over dns-01 —
-         * RFC 8555 §7.1.3 forbids a wildcard under http-01 / tls-alpn-01. */
-        wc = (ascf->wildcards == NGX_CONF_UNSET_PTR) ? NULL : ascf->wildcards;
-
-        if (wc != NULL && wc->nelts != 0
-            && amcf->challenge != NGX_HTTP_AUTOCERT_CHALLENGE_DNS_01)
-        {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                "autocert_wildcard requires \"autocert_challenge dns-01\" "
-                "(a wildcard certificate can only be issued over dns-01)");
-            return NGX_ERROR;
-        }
-
-        placeholders = 0;
-        underscores = 0;
-        issued = 0;
-
-        for (n = 0; n < cscf->server_names.nelts; n++) {
-            name = sn[n].name;
-
-            /*
-             * Only concrete FQDNs are issuable. Skip:
-             *  - regex names — nginx strips the leading '~' from sn->name, so
-             *    test sn->regex, not the first byte (which is then '^', etc.).
-             *  - wildcard forms — only a leading-label wildcard "*.rest" is
-             *    issuable, and only via dns-01 (RFC 8555 §7.1.3 forbids
-             * http-01/ tls-alpn-01 for a wildcard). Any other '*' (suffix ".*",
-             *    embedded, or a leading wildcard under a non-dns-01 challenge)
-             *    is rejected. A leading '.' (".rest") is never a concrete name.
-             *  - the catch-all placeholders "" and "_" (counted for the
-             *    notice below, never sent to the LDH gate in add_name).
-             */
-#if (NGX_PCRE)
-            if (sn[n].regex != NULL) {
+            if (!key.regex && ngx_http_autocert_placeholder(&key.name)) {
                 continue;
             }
-#endif
-            if (ngx_http_autocert_placeholder(&name)) {
-                placeholders++;
-                underscores += name.len;    /* "_" is the 1-byte one */
-                continue;
+
+            *ip = key.regex ? 0 : ngx_autocert_str_is_ip(&key.name, &v6);
+
+            if (*ip) {
+                covered = ngx_http_autocert_ip_tls443(cf, cmcf, &key.name,
+                                                     *ip, &v6, scratch);
+                if (covered == NGX_ERROR) {
+                    return NGX_ERROR;
+                }
+            } else {
+                covered = tls->nelts != 0
+                          && bsearch(&key, tls->elts, tls->nelts, tls->size,
+                                     ngx_http_autocert_sn_cmp)
+                             != NULL;
             }
-            if (name.data[0] == '.') {
-                continue;
+
+            if (!covered) {
+                *server = cscfp[s];
+                *lacking = &sn[n];
+                return NGX_OK;
             }
-            if (ngx_strlchr(name.data, name.data + name.len, '*') != NULL) {
-                /* D4: keep "*.rest" only under dns-01 and only if it is the
-                 * sole, leading-label wildcard. The order flow sends "*.rest"
-                 * as the ACME identifier and stores it under "_wildcard_.rest".
-                 */
-                if (amcf->challenge != NGX_HTTP_AUTOCERT_CHALLENGE_DNS_01
-                    || !ngx_http_autocert_is_wildcard(&name))
-                {
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * What the enabled servers ask of the default challenge: whether there is one,
+ * whether one has a wildcard, and one on the Magnolia CA (or NULL).
+ */
+static void
+ngx_http_autocert_challenge_servers(ngx_http_core_main_conf_t *cmcf,
+    ngx_uint_t *enabled, ngx_uint_t *wildcard,
+    ngx_http_core_srv_conf_t **magnolia)
+{
+    ngx_uint_t                      s;
+    ngx_http_core_srv_conf_t      **cscfp;
+    ngx_http_autocert_srv_conf_t   *ascf;
+    ngx_http_autocert_ca_preset_t  *preset;
+
+    *enabled = 0;
+    *wildcard = 0;
+    *magnolia = NULL;
+
+    cscfp = cmcf->servers.elts;
+    for (s = 0; s < cmcf->servers.nelts; s++) {
+        ascf = cscfp[s]->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
+
+        if (ascf->enable == 1) {
+            *enabled = 1;
+
+            if (ascf->wildcards != NGX_CONF_UNSET_PTR
+                && ascf->wildcards != NULL && ascf->wildcards->nelts != 0)
+            {
+                *wildcard = 1;
+            }
+
+            /* Merged, not yet resolved: still a CA name. */
+            preset = ngx_http_autocert_find_ca(&ascf->ca_conf.ca);
+
+            if (preset != NULL && preset->magnolia) {
+                *magnolia = cscfp[s];
+            }
+        }
+    }
+}
+
+
+/*
+ * What the listeners offer: any plain port 80, one of an enabled server, and
+ * a TLS port 443 of one.  The names of those 443 servers go to tls.
+ */
+static ngx_int_t
+ngx_http_autocert_challenge_listens(ngx_http_core_main_conf_t *cmcf,
+    ngx_array_t *tls, ngx_uint_t *port80, ngx_uint_t *enabled80,
+    ngx_uint_t *tls443)
+{
+    ngx_uint_t                      p, a, s, n, plain;
+    ngx_http_conf_port_t           *port;
+    ngx_http_conf_addr_t           *addr;
+    ngx_http_server_name_t         *sn;
+    ngx_http_autocert_sn_t         *key;
+    ngx_http_core_srv_conf_t      **cscfp;
+    ngx_http_autocert_srv_conf_t   *ascf;
+
+    *port80 = 0;
+    *enabled80 = 0;
+    *tls443 = 0;
+
+    port = (cmcf->ports != NULL) ? cmcf->ports->elts : NULL;
+    for (p = 0; port != NULL && p < cmcf->ports->nelts; p++) {
+        addr = port[p].addrs.elts;
+
+        for (a = 0; a < port[p].addrs.nelts; a++) {
+            plain = !addr[a].opt.ssl && !addr[a].opt.quic;
+
+            if (plain && port[p].port == 80) {
+                *port80 = 1;
+            }
+
+            cscfp = addr[a].servers.elts;
+            for (s = 0; s < addr[a].servers.nelts; s++) {
+                ascf = cscfp[s]->ctx->srv_conf[
+                                           ngx_http_autocert_module.ctx_index];
+                if (ascf->enable != 1) {
                     continue;
                 }
-            }
 
-            /* IP-address identifier (LE IP certs, RFC 8738). Only HTTP-01 and
-             * TLS-ALPN-01 can validate an IP — DNS-01 is meaningless for an
-             * address (no name to place a TXT record under, no CAA), and the CA
-             * rejects it. Fail the config explicitly rather than order an
-             * identifier the CA will refuse. */
-            if (ngx_autocert_str_is_ip(&name, NULL) != 0
-                && amcf->challenge == NGX_HTTP_AUTOCERT_CHALLENGE_DNS_01)
-            {
-                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                    "autocert cannot issue a certificate for IP address "
-                    "\"%V\" over dns-01 (use http-01 or tls-alpn-01)", &name);
-                return NGX_ERROR;
-            }
+                if (plain) {
+                    if (port[p].port == 80) {
+                        *enabled80 = 1;
+                    }
 
-            /* D5: a concrete subdomain covered by one of this vhost's
-             * autocert_wildcard entries is served from the wildcard cert, so do
-             * not also issue a separate certificate for it. */
-            if (wc != NULL && wc->nelts != 0
-                && ngx_http_autocert_name_covered(&name, wc))
-            {
-                continue;
-            }
+                } else if (addr[a].opt.ssl && port[p].port == 443) {
+                    *tls443 = 1;
 
-            if (ngx_http_autocert_add_name(cf, amcf, cac, ascf, name)
-                != NGX_OK)
-            {
-                return NGX_ERROR;
-            }
-            issued++;
-        }
-
-        if (ngx_http_autocert_catchall(cf, cmcf, cscf, ascf, placeholders,
-                                       underscores, issued)
-            != NGX_OK)
-        {
-            return NGX_ERROR;
-        }
-
-        /* D5: add the wildcard SAN(s) declared via autocert_wildcard. They run
-         * through the same dedup / one-name-one-CA / email-bind path as a
-         * server_name-derived name. */
-        if (wc != NULL) {
-            ngx_str_t  *wn = wc->elts;
-
-            for (n = 0; n < wc->nelts; n++) {
-                if (ngx_http_autocert_add_name(cf, amcf, cac, ascf, wn[n])
-                    != NGX_OK)
-                {
-                    return NGX_ERROR;
+                    sn = cscfp[s]->server_names.elts;
+                    for (n = 0; n < cscfp[s]->server_names.nelts; n++) {
+                        key = ngx_array_push(tls);
+                        if (key == NULL) {
+                            return NGX_ERROR;
+                        }
+                        *key = ngx_http_autocert_sn(&sn[n]);
+                    }
                 }
             }
         }
     }
 
+    return NGX_OK;
+}
+
+
+/*
+ * When autocert_challenge is not set, use tls-alpn-01 if every name of an
+ * enabled server has a TLS listener on port 443 in an enabled server (for an IP
+ * address: in the server that gets its reverse name) and no enabled server is
+ * on the Magnolia CA, which offers no tls-alpn-01; else http-01 for the
+ * instance with a notice. A default of tls-alpn-01 is not final: an order
+ * answers http-01 if its CA offers no tls-alpn-01. Report http-01 when no
+ * enabled server has a plain listener on port 80. An explicit tls-alpn-01 is
+ * not reported: port 443 may be forwarded to another port. autocert_wildcard
+ * needs dns-01 either way and keeps its existing error.
+ */
+static ngx_int_t
+ngx_http_autocert_default_challenge(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_http_core_main_conf_t *cmcf)
+{
+    ngx_uint_t                      enabled, wildcard;
+    ngx_uint_t                      port80, enabled80, tls443, http01;
+    ngx_int_t                       rc;
+    int                             ip;
+    ngx_pool_t                     *scratch = NULL;
+    ngx_array_t                    *tls;
+    ngx_http_server_name_t         *lacking;
+    ngx_http_core_srv_conf_t       *server, *magnolia;
+
+    tls = ngx_array_create(cf->temp_pool, 8, sizeof(ngx_http_autocert_sn_t));
+    if (tls == NULL) {
+        return NGX_ERROR;
+    }
+
+    ip = 0;
+
+    ngx_http_autocert_challenge_servers(cmcf, &enabled, &wildcard, &magnolia);
+
+    if (ngx_http_autocert_challenge_listens(cmcf, tls, &port80, &enabled80,
+                                            &tls443)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    http01 = enabled80 ? NGX_AUTOCERT_HTTP01_PORT80
+             : port80 ? NGX_AUTOCERT_HTTP01_PORT80_OTHER
+             : NGX_AUTOCERT_HTTP01_PORT80_NONE;
+
+    if (amcf->challenge == NGX_CONF_UNSET_UINT) {
+        rc = ngx_http_autocert_name_without_tls443(cf, cmcf, tls, &lacking,
+                                                  &server, &ip, &scratch);
+        if (scratch != NULL) {
+            ngx_destroy_pool(scratch);
+        }
+
+        if (rc != NGX_OK) {
+            return NGX_ERROR;
+        }
+
+        if (tls443 && lacking == NULL && magnolia == NULL) {
+            amcf->challenge = NGX_HTTP_AUTOCERT_CHALLENGE_TLS_ALPN_01;
+            amcf->http01_fallback = http01;
+            return NGX_OK;
+        }
+
+        amcf->challenge = NGX_HTTP_AUTOCERT_CHALLENGE_HTTP_01;
+
+        if (enabled && !wildcard) {
+            if (magnolia != NULL) {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                    "autocert: using http-01 because CA \"magnolia\" offers no "
+                    "tls-alpn-01; set \"autocert_challenge\" to choose another "
+                    "challenge (server in %s:%ui)",
+                    magnolia->file_name ? magnolia->file_name
+                                        : (u_char *) "(unknown)",
+                    magnolia->line);
+
+            } else if (lacking != NULL && ip) {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                    "autocert: using http-01 because the server that answers "
+                    "on port 443 for IP address \"%V\" is not known to have "
+                    "\"listen 443 ssl\" and autocert on without "
+                    "\"ssl_reject_handshake on\"; set \"autocert_challenge\" "
+                    "to choose another challenge (server in %s:%ui)",
+                    &lacking->name,
+                    server->file_name ? server->file_name
+                                      : (u_char *) "(unknown)",
+                    server->line);
+
+            } else if (lacking != NULL) {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                    "autocert: using http-01 because server name \"%V\" has no "
+                    "\"listen 443 ssl\" in a server with autocert on; set "
+                    "\"autocert_challenge\" to choose another challenge "
+                    "(server in %s:%ui)", &lacking->name,
+                    server->file_name ? server->file_name
+                                      : (u_char *) "(unknown)",
+                    server->line);
+
+            } else {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                    "autocert: using http-01 because no server with autocert "
+                    "on has \"listen 443 ssl\"; set \"autocert_challenge\" to "
+                    "choose another challenge");
+            }
+        }
+    }
+
+    if (amcf->challenge == NGX_HTTP_AUTOCERT_CHALLENGE_HTTP_01
+        && enabled && !wildcard)
+    {
+        ngx_autocert_http01_port80_log(cf->log, http01);
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Add the issuable server_name entries of one server to its CA group.  Count
+ * the ones added and the "" and "_" placeholders for the catch-all notice.
+ */
+static ngx_int_t
+ngx_http_autocert_add_server_names(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_autocert_ca_conf_t *cac,
+    ngx_http_autocert_srv_conf_t *ascf, ngx_http_core_srv_conf_t *cscf,
+    ngx_array_t *wc, ngx_uint_t *placeholders, ngx_uint_t *underscores,
+    ngx_uint_t *issued)
+{
+    ngx_str_t                name;
+    ngx_uint_t               n;
+    ngx_http_server_name_t  *sn;
+
+    sn = cscf->server_names.elts;
+    *placeholders = 0;
+    *underscores = 0;
+    *issued = 0;
+
+    for (n = 0; n < cscf->server_names.nelts; n++) {
+        name = sn[n].name;
+
+        /*
+         * Only concrete FQDNs are issuable. Skip:
+         *  - regex names — nginx strips the leading '~' from sn->name, so
+         *    test sn->regex, not the first byte (which is then '^', etc.).
+         *  - wildcard forms — only a leading-label wildcard "*.rest" is
+         *    issuable, and only via dns-01 (CA policy, CA/Browser Forum BR: no
+         *    http-01 / tls-alpn-01 for a wildcard). Any other '*' (suffix
+         *    ".*", embedded, or a leading wildcard under a non-dns-01
+         *    challenge) is rejected. A leading '.' (".rest") is never a
+         *    concrete name.
+         *  - the catch-all placeholders "" and "_" (counted for the
+         *    catch-all notice, never sent to the LDH gate in add_name).
+         */
+#if (NGX_PCRE)
+        if (sn[n].regex != NULL) {
+            continue;
+        }
+#endif
+        if (ngx_http_autocert_placeholder(&name)) {
+            (*placeholders)++;
+            *underscores += name.len;    /* "_" is the 1-byte one */
+            continue;
+        }
+        if (name.data[0] == '.') {
+            continue;
+        }
+        if (ngx_strlchr(name.data, name.data + name.len, '*') != NULL) {
+            /* D4: keep "*.rest" only under dns-01 and only if it is the
+             * sole, leading-label wildcard. The order flow sends "*.rest"
+             * as the ACME identifier and stores it under "_wildcard_.rest".
+             */
+            if (amcf->challenge != NGX_HTTP_AUTOCERT_CHALLENGE_DNS_01
+                || !ngx_http_autocert_is_wildcard(&name))
+            {
+                continue;
+            }
+        }
+
+        /* IP-address identifier (LE IP certs, RFC 8738). Only HTTP-01 and
+         * TLS-ALPN-01 can validate an IP — DNS-01 is meaningless for an
+         * address (no name to place a TXT record under, no CAA), and the CA
+         * rejects it. Fail the config explicitly rather than order an
+         * identifier the CA will refuse. */
+        if (ngx_autocert_str_is_ip(&name, NULL) != 0
+            && amcf->challenge == NGX_HTTP_AUTOCERT_CHALLENGE_DNS_01)
+        {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                "autocert cannot issue a certificate for IP address "
+                "\"%V\" over dns-01 (use http-01 or tls-alpn-01)", &name);
+            return NGX_ERROR;
+        }
+
+        /* D5: a concrete subdomain covered by one of this vhost's
+         * autocert_wildcard entries is served from the wildcard cert, so do
+         * not also issue a separate certificate for it. */
+        if (wc != NULL && wc->nelts != 0
+            && ngx_http_autocert_name_covered(&name, wc))
+        {
+            continue;
+        }
+
+        if (ngx_http_autocert_add_name(cf, amcf, cac, ascf, name)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+        (*issued)++;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * One server with autocert on: resolve its CA and PQC settings and collect its
+ * names.  pqc_caps and pqc_probed cache the TLS probe across servers.
+ */
+static ngx_int_t
+ngx_http_autocert_add_server(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_http_core_main_conf_t *cmcf,
+    ngx_http_core_srv_conf_t *cscf, ngx_http_autocert_srv_conf_t *ascf,
+    ngx_autocert_tls_caps_t *pqc_caps, ngx_flag_t *pqc_probed)
+{
+    ngx_uint_t               n, placeholders, underscores, issued;
+    ngx_array_t             *wc;
+    ngx_autocert_ca_conf_t  *cac;
+
+    /* autolabel C: "autocert is in use" — counted even if this vhost's
+     * server_names are all regex/catch-all and contribute nothing issuable,
+     * because runtime issuance is exactly the case where they do. */
+    amcf->enabled_servers++;
+
     /*
-     * autolabel C: runtime-only deployment (a label-driven gateway whose vhosts
-     * all match by regex/catch-all, so nothing issuable was collected above).
-     *
-     * ca_list entries are created lazily, per added name, so with zero config
-     * names ca_list is empty too — and the driver treats an empty ca_list as
-     * "nothing to do", never registering an ACME account. A runtime name
-     * drained later would then have no account to order under. Materialize the
-     * group for the effective CA of the FIRST enabled vhost so the account
-     * bootstraps.
-     *
-     * Deliberately only when names->nelts == 0: doing it for every enabled
-     * vhost would also mint an empty group for a skip-only vhost in an
-     * otherwise static config, bootstrapping an account for a CA nothing ever
-     * issues under. An empty group is inert for the config-name scheduler
-     * either way (it skips groups with no names) — the runtime drain path
-     * orders by host, not from the group's name list, so it only needs the
-     * account to exist.
+     * Account contact is per-CA: each CA's newAccount gets the first email
+     * configured by a vhost in that CA group (bound below via
+     * ngx_http_autocert_bind_ca_email, conflicts rejected). amcf->email
+     * keeps the first-overall email only as a legacy fallback for a CA
+     * group whose own vhosts set none.
      */
+    if (amcf->email.len == 0 && ascf->email.len != 0) {
+        amcf->email = ascf->email;
+    }
+
+    /* M4: this server's effective (merged) CA config, resolved + validated
+     * in place — defaults the CA URL, applies the CA selection rules, makes
+     * ca_certificate absolute, enforces EAB both-or-neither. Must run
+     * before looking up the CA group.
+     * The ca_list entry itself is created LAZILY below, only when a
+     * globally-new name actually joins it, so a skip-only / duplicate-only
+     * server never makes an empty CA group (the invariant M5 relies on). */
+    cac = ngx_http_autocert_effective_ca(amcf, ascf);
+
+    if (ngx_http_autocert_resolve_ca_conf(cf, cac, 1) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_autocert_resolve_pqc(cf, amcf, ascf, cscf, pqc_caps,
+                                     pqc_probed)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    /* D5: this vhost's effective wildcard set (http{} default folded in by
+     * merge_srv_conf). A declared wildcard is issuable only over dns-01 —
+     * CA policy (CA/Browser Forum BR) forbids a wildcard under http-01 and
+     * tls-alpn-01. */
+    wc = (ascf->wildcards == NGX_CONF_UNSET_PTR) ? NULL : ascf->wildcards;
+
+    if (wc != NULL && wc->nelts != 0
+        && amcf->challenge != NGX_HTTP_AUTOCERT_CHALLENGE_DNS_01)
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "autocert_wildcard requires \"autocert_challenge dns-01\" "
+            "(a wildcard certificate can only be issued over dns-01)");
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_autocert_add_server_names(cf, amcf, cac, ascf, cscf, wc,
+            &placeholders, &underscores, &issued)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_autocert_catchall(cf, cmcf, cscf, ascf, placeholders,
+                                   underscores, issued)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    /* D5: add the wildcard SAN(s) declared via autocert_wildcard. They run
+     * through the same dedup / one-name-one-CA / email-bind path as a
+     * server_name-derived name. */
+    if (wc != NULL) {
+        ngx_str_t  *wn = wc->elts;
+
+        for (n = 0; n < wc->nelts; n++) {
+            if (ngx_http_autocert_add_name(cf, amcf, cac, ascf, wn[n])
+                != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * autolabel C: runtime-only deployment (a label-driven gateway whose vhosts
+ * all match by regex/catch-all, so nothing issuable was collected above).
+ *
+ * ca_list entries are created lazily, per added name, so with zero config
+ * names ca_list is empty too — and the driver treats an empty ca_list as
+ * "nothing to do", never registering an ACME account. A runtime name
+ * drained later would then have no account to order under. Materialize the
+ * group for the effective CA of the FIRST enabled vhost so the account
+ * bootstraps.
+ *
+ * Deliberately only when names->nelts == 0: doing it for every enabled
+ * vhost would also mint an empty group for a skip-only vhost in an
+ * otherwise static config, bootstrapping an account for a CA nothing ever
+ * issues under. An empty group is inert for the config-name scheduler
+ * either way (it skips groups with no names) — the runtime drain path
+ * orders by host, not from the group's name list, so it only needs the
+ * account to exist.
+ */
+static ngx_int_t
+ngx_http_autocert_runtime_ca(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_http_core_main_conf_t *cmcf)
+{
+    ngx_uint_t                      s;
+    ngx_autocert_ca_conf_t         *cac;
+    ngx_http_core_srv_conf_t      **cscfp, *cscf;
+    ngx_http_autocert_srv_conf_t   *ascf;
+
+    cscfp = cmcf->servers.elts;
+
     if (amcf->names->nelts == 0 && amcf->enabled_servers != 0) {
+        ngx_str_t  url;
+
         for (s = 0; s < cmcf->servers.nelts; s++) {
             cscf = cscfp[s];
             ascf = cscf->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
@@ -2416,12 +4105,26 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
                 return NGX_ERROR;
             }
 
+            url = ngx_autocert_acme_log_url(cf->pool, &cac->ca);
+
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                           "autocert: no config names; provisioning CA \"%V\" "
-                          "for runtime-only issuance", &cac->ca);
+                          "for runtime-only issuance", &url);
             break;
         }
     }
+
+    return NGX_OK;
+}
+
+
+/* Decide the PQC policy of each CA group and report it. */
+static void
+ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_http_core_main_conf_t *cmcf)
+{
+    ngx_uint_t                n;
+    ngx_autocert_ca_entry_t  *entries;
 
     ngx_http_autocert_pqc_group_policy(amcf->ca_list, &cmcf->servers);
     entries = amcf->ca_list->elts;
@@ -2458,54 +4161,18 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
                           : ngx_http_autocert_pqc_reason(entries[n].pqc_acme));
         }
     }
+}
 
-    ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                  "autocert: %ui name(s) enabled for issuance across %ui CA(s)",
-                  amcf->names->nelts, amcf->ca_list->nelts);
 
-#if (NGX_THREADS)
-    for (n = 0; n < amcf->ca_list->nelts; n++) {
-        if (entries[n].pqc_account_rollover
-            || (entries[n].pqc_profile.len != 0 && entries[n].names != NULL
-                && entries[n].names->nelts != 0))
-        {
-            if (ngx_thread_pool_add(cf, NULL) == NULL) {
-                return NGX_ERROR;
-            }
-            break;
-        }
-    }
-
-    /*
-     * RSA leaf keygen runs on the thread pool (ngx_autocert_order.c) because a
-     * prime search stalls the worker's event loop for 100s of ms. Reserve the
-     * "default" pool HERE, at config time: ngx_thread_pool_get() at runtime
-     * only finds pools that were added during configuration, and only
-     * ngx_thread_pool_add() causes init_conf to give "default" its built-in
-     * 32-thread / 65536-queue sizing. Without this the order path would always
-     * take its inline fallback and the offload would never engage.
-     *
-     * Only when an RSA key type is actually configured: EC keygen is tens of
-     * microseconds and stays inline, so an EC-only configuration should not
-     * spawn 32 threads it will never use. A user-declared `thread_pool default
-     * ...` is returned as-is by _add(), so an explicit sizing still wins.
-     */
-    if (amcf->enabled_servers != 0 && amcf->key_types != NGX_CONF_UNSET_PTR) {
-        ngx_uint_t  *kt = amcf->key_types->elts;
-
-        for (n = 0; n < amcf->key_types->nelts; n++) {
-            if (kt[n] == NGX_HTTP_AUTOCERT_KEY_RSA2048
-                || kt[n] == NGX_HTTP_AUTOCERT_KEY_RSA3072
-                || kt[n] == NGX_HTTP_AUTOCERT_KEY_RSA4096)
-            {
-                if (ngx_thread_pool_add(cf, NULL) == NULL) {
-                    return NGX_ERROR;
-                }
-                break;
-            }
-        }
-    }
-#endif
+/*
+ * The request, metrics and tls-alpn-01 zones.  All exist before serve_init,
+ * which looks at amcf->alpn_zone.
+ */
+static ngx_int_t
+ngx_http_autocert_add_zones(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf)
+{
+    ngx_str_t  name;
 
     /*
      * autolabel A1: the runtime cert-request registry, shared BY NAME with a
@@ -2545,6 +4212,19 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         amcf->requests_zone->init = ngx_autocert_requests_init_zone;
     }
 
+    /* Order results for autocert_metrics; no zone unless a location uses it. */
+    if (amcf->enabled_servers != 0 && amcf->metrics) {
+        ngx_str_set(&name, NGX_AUTOCERT_METRICS_ZONE);
+
+        amcf->metrics_zone = ngx_shared_memory_add(cf, &name,
+                                 NGX_AUTOCERT_METRICS_ZONE_SIZE,
+                                 &ngx_http_autocert_module);
+        if (amcf->metrics_zone == NULL) {
+            return NGX_ERROR;
+        }
+        amcf->metrics_zone->init = ngx_autocert_metrics_init_zone;
+    }
+
     /*
      * M10b: when tls-alpn-01 is the configured challenge (or a test seed is
      * present), set up the challenge-cert store the helper writes and the
@@ -2569,6 +4249,200 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         amcf->alpn_zone->data = amcf;
     }
 
+    return NGX_OK;
+}
+
+
+/*
+ * Challenge token store + the :80 serving handler. Set up whenever autocert
+ * is enabled on any vhost (or a test seed is present) — a runtime-only
+ * deployment has no config names but MUST still be able to answer the
+ * http-01 validation GET for a name it learns at runtime (autolabel C).
+ * The zone reuses its tree across reload (noreuse off) so in-flight
+ * challenges survive a reconfigure.
+ */
+static ngx_int_t
+ngx_http_autocert_add_challenge(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf)
+{
+    ngx_str_t                   name;
+    ngx_http_handler_pt        *h;
+    ngx_http_core_main_conf_t  *cmcf;
+
+    ngx_str_set(&name, "autocert_challenges");
+
+    amcf->challenge_zone = ngx_shared_memory_add(cf, &name,
+                               NGX_HTTP_AUTOCERT_CHALLENGE_ZONE_SIZE,
+                               &ngx_http_autocert_module);
+    if (amcf->challenge_zone == NULL) {
+        return NGX_ERROR;
+    }
+    amcf->challenge_zone->init = ngx_autocert_challenge_init_zone;
+    amcf->challenge_zone->data = amcf;
+
+    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+
+    /*
+     * POST_READ, not CONTENT. Two distinct ways a vhost's own config
+     * shadows an HTTP-01 challenge served from a later phase:
+     *
+     *  - ngx_http_core_content_phase() short-circuits to
+     *    r->content_handler before running ANY content-phase handler, so a
+     *    matched location with proxy_pass / fastcgi_pass / uwsgi_pass never
+     *    reaches a content-phase challenge handler at all;
+     *  - `return 301 https://...;` (and `rewrite ... redirect`) is
+     *    ngx_http_rewrite_module running in the REWRITE phase, which
+     *    finalizes the request even earlier — before PRECONTENT.
+     *
+     * A catch-all `location / { return 301 https://...; }` is extremely
+     * common, so PRECONTENT is not early enough. POST_READ is the first
+     * phase of every request; the server (and therefore the autocert srv
+     * conf) is already chosen there, as ngx_http_realip_module relies on.
+     * The handler prefix-checks the URI and returns NGX_DECLINED for
+     * everything outside /.well-known/acme-challenge/, so no other request
+     * changes behaviour.
+     *
+     * Limitation of serving this early: at POST_READ no location has
+     * matched yet, so location and limit_except selection are skipped and
+     * ngx_http_update_location_config() never runs for a challenge
+     * request. Location-level directives therefore do not apply, and on a
+     * reused connection r->connection->sendfile can retain its value from
+     * the prior request. That is harmless for this fixed, tiny in-memory
+     * response. r->keepalive is initially derived from the HTTP version
+     * and Connection header. Skipping the update function omits its
+     * keepalive_requests and keepalive_time counter checks, so those two
+     * limits do not apply to challenge requests. For HTTP/1.x, final request
+     * handling still reads keepalive_timeout from the server/default location
+     * config both to decide whether to keep the connection open and to set
+     * the idle timer.
+     */
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_POST_READ_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+    *h = ngx_http_autocert_challenge_handler;
+
+    return NGX_OK;
+}
+
+
+/*
+ * Run after the whole http{} config is parsed and merged. Walk every server,
+ * and for each one with autocert enabled, copy its server_name strings into
+ * the main-conf name array (deduplicated) AND into its CA's ca_list group. Then
+ * size and register the shared zone that publishes that set to the helper.
+ */
+static ngx_int_t
+ngx_http_autocert_postconfig(ngx_conf_t *cf)
+{
+    ngx_uint_t                      s;
+    ngx_flag_t                      pqc_probed = 0;
+    ngx_pool_cleanup_t             *cln;
+    ngx_autocert_tls_caps_t          pqc_caps;
+    ngx_http_autocert_srv_conf_t   *ascf;
+    ngx_http_autocert_main_conf_t  *amcf;
+    ngx_http_core_srv_conf_t      **cscfp, *cscf;
+    ngx_http_core_main_conf_t      *cmcf;
+
+    amcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_autocert_module);
+    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+    ngx_memzero(&pqc_caps, sizeof(pqc_caps));
+
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST && NGX_HTTP_V3)
+    if (ngx_http_autocert_check_quic_policy(cf, cmcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+#endif
+
+    if (ngx_http_autocert_default_challenge(cf, amcf, cmcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    amcf->names = ngx_array_create(cf->pool, 8, sizeof(ngx_str_t));
+    if (amcf->names == NULL) {
+        return NGX_ERROR;
+    }
+
+    /* M2: per-CA name groups. One entry in the M1/M2 single-CA world. */
+    amcf->ca_list = ngx_array_create(cf->pool, 2,
+                                     sizeof(ngx_autocert_ca_entry_t));
+    if (amcf->ca_list == NULL) {
+        return NGX_ERROR;
+    }
+
+    cln = ngx_pool_cleanup_add(cf->pool, 0);
+    if (cln == NULL) {
+        return NGX_ERROR;
+    }
+    cln->handler = ngx_http_autocert_free_account_keys;
+    cln->data = amcf->ca_list;
+
+    /*
+     * M4 (Codex #5): validate the http{}-level CA default even when no enabled
+     * server reaches resolve_ca_conf() below. Before M4 the CA knobs were
+     * http{}-global and init_main_conf validated them unconditionally; now the
+     * per-server resolve is the only validation, so an unknown CA name with no
+     * `autocert on` anywhere would slip through. Resolve a COPY of the
+     * main-level srv default (merge has already run, so mutating the real one
+     * would be harmless, but a copy avoids a needless second ca_certificate
+     * abspath pass on a value a server may also resolve).
+     */
+    {
+        ngx_http_autocert_srv_conf_t  *amain;
+        ngx_autocert_ca_conf_t         dflt;
+
+        amain = ngx_http_conf_get_module_srv_conf(cf, ngx_http_autocert_module);
+        dflt = amain->ca_conf;
+        if (ngx_http_autocert_resolve_ca_conf(cf, &dflt, 0) != NGX_OK) {
+            return NGX_ERROR;
+        }
+    }
+
+    cscfp = cmcf->servers.elts;
+
+    for (s = 0; s < cmcf->servers.nelts; s++) {
+        cscf = cscfp[s];
+
+        ascf = cscf->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
+
+        if (ascf->enable != 1) {
+            continue;
+        }
+
+        if (ngx_http_autocert_add_server(cf, amcf, cmcf, cscf, ascf,
+                                         &pqc_caps, &pqc_probed)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+    }
+
+    if (ngx_http_autocert_runtime_ca(cf, amcf, cmcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    /* For the start-up line: probe here if no server's PQ mode needed it. */
+    if (amcf->enabled_servers != 0) {
+        if (!pqc_probed) {
+            ngx_autocert_tls_probe(NULL, NULL, &pqc_caps);
+        }
+        ngx_http_autocert_tls_report = pqc_caps;
+    }
+
+    if (ngx_http_autocert_default_resolver(cf, amcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    ngx_http_autocert_apply_pqc_groups(cf, amcf, cmcf);
+
+    ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                  "autocert: %ui name(s) enabled for issuance across %ui CA(s)",
+                  amcf->names->nelts, amcf->ca_list->nelts);
+
+    if (ngx_http_autocert_add_zones(cf, amcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
     /*
      * M7: install per-SNI cert serving on every enabled ssl server (builds a
      * bootstrap SSL_CTX where the operator gave no ssl_certificate). Runs after
@@ -2584,72 +4458,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         return NGX_OK;
     }
 
-    /*
-     * Challenge token store + the :80 serving handler. Set up whenever autocert
-     * is enabled on any vhost (or a test seed is present) — a runtime-only
-     * deployment has no config names but MUST still be able to answer the
-     * http-01 validation GET for a name it learns at runtime (autolabel C).
-     * The zone reuses its tree across reload (noreuse off) so in-flight
-     * challenges survive a reconfigure.
-     */
-    ngx_str_set(&name, "autocert_challenges");
-
-    amcf->challenge_zone = ngx_shared_memory_add(cf, &name,
-                               NGX_HTTP_AUTOCERT_CHALLENGE_ZONE_SIZE,
-                               &ngx_http_autocert_module);
-    if (amcf->challenge_zone == NULL) {
-        return NGX_ERROR;
-    }
-    amcf->challenge_zone->init = ngx_autocert_challenge_init_zone;
-    amcf->challenge_zone->data = amcf;
-
-    {
-        ngx_http_handler_pt        *h;
-        ngx_http_core_main_conf_t  *cmcf2;
-
-        cmcf2 = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
-        /*
-         * POST_READ, not CONTENT. Two distinct ways a vhost's own config
-         * shadows an HTTP-01 challenge served from a later phase:
-         *
-         *  - ngx_http_core_content_phase() short-circuits to
-         *    r->content_handler before running ANY content-phase handler, so a
-         *    matched location with proxy_pass / fastcgi_pass / autoindex never
-         *    reaches a content-phase challenge handler at all;
-         *  - `return 301 https://...;` (and `rewrite ... redirect`) is
-         *    ngx_http_rewrite_module running in the REWRITE phase, which
-         *    finalizes the request even earlier — before PRECONTENT.
-         *
-         * A catch-all `location / { return 301 https://...; }` is extremely
-         * common, so PRECONTENT is not early enough. POST_READ is the first
-         * phase of every request; the server (and therefore the autocert srv
-         * conf) is already chosen there, as ngx_http_realip_module relies on.
-         * The handler prefix-checks the URI and returns NGX_DECLINED for
-         * everything outside /.well-known/acme-challenge/, so no other request
-         * changes behaviour.
-         *
-         * Limitation of serving this early: at POST_READ no location has
-         * matched yet, so location and limit_except selection are skipped and
-         * ngx_http_update_location_config() never runs for a challenge
-         * request. Location-level directives therefore do not apply, and on a
-         * reused connection r->connection->sendfile can retain its value from
-         * the prior request. That is harmless for this fixed, tiny in-memory
-         * response. r->keepalive is initially derived from the HTTP version
-         * and Connection header. Skipping the update function omits its
-         * keepalive_requests and keepalive_time counter checks. For HTTP/1.x,
-         * final request handling still reads keepalive_timeout from the
-         * server/default location config both to decide whether to keep the
-         * connection open and to set the idle timer. Calling the update
-         * function here would not help because there is no matched location.
-         */
-        h = ngx_array_push(&cmcf2->phases[NGX_HTTP_POST_READ_PHASE].handlers);
-        if (h == NULL) {
-            return NGX_ERROR;
-        }
-        *h = ngx_http_autocert_challenge_handler;
-    }
-
-    return NGX_OK;
+    return ngx_http_autocert_add_challenge(cf, amcf);
 }
 
 
@@ -2844,9 +4653,9 @@ ngx_http_autocert_resolver(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 
 /*
- * autocert on|off [email];
+ * autocert on|off;
  *
- * arg[1] is the on/off flag; optional arg[2] is the ACME account email.
+ * arg[1] is the on/off flag. The ACME account email is set by autocert_contact.
  */
 static char *
 ngx_http_autocert(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
@@ -2864,6 +4673,14 @@ ngx_http_autocert(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     if (ngx_strcasecmp(value[1].data, (u_char *) "on") == 0) {
         ascf->enable = 1;
         ascf->enable_local = 1;
+
+#if (NGX_THREADS)
+        if (ngx_http_autocert_reserve_keygen_pool(cf, NGX_AUTOCERT_POOL_ENABLED)
+            != NGX_OK)
+        {
+            return NGX_CONF_ERROR;
+        }
+#endif
 
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, cf->log, 0,
                        "autocert: directive parsed: on (cmd_type %xi)",
@@ -2981,14 +4798,6 @@ ngx_http_autocert_map_key_type(ngx_str_t *s, ngx_uint_t *out)
     return NGX_ERROR;
 }
 
-static ngx_int_t
-ngx_http_autocert_key_is_rsa(ngx_uint_t kt)
-{
-    return kt == NGX_HTTP_AUTOCERT_KEY_RSA2048
-        || kt == NGX_HTTP_AUTOCERT_KEY_RSA3072
-        || kt == NGX_HTTP_AUTOCERT_KEY_RSA4096;
-}
-
 static char *
 ngx_http_autocert_key_type(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -2997,6 +4806,7 @@ ngx_http_autocert_key_type(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_str_t   *value = cf->args->elts;
     ngx_uint_t  *kt, kv, i, j;
     ngx_uint_t   have_ec = 0, have_rsa = 0;
+    ngx_autocert_tls_caps_t  caps;
 
     if (amcf->key_types != NGX_CONF_UNSET_PTR) {
         return "is duplicate";
@@ -3033,7 +4843,7 @@ ngx_http_autocert_key_type(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             }
         }
 
-        if (ngx_http_autocert_key_is_rsa(kv)) {
+        if (ngx_http_autocert_keytype_is_rsa(kv)) {
             if (have_rsa) {
                 return "lists more than one RSA key type "
                        "(at most one RSA + one ECDSA allowed)";
@@ -3054,8 +4864,33 @@ ngx_http_autocert_key_type(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         *kt = kv;
     }
 
+#if (NGX_THREADS)
+    /* RSA leaf keygen also needs the pool reserved before core init. */
+    if (have_rsa
+        && ngx_http_autocert_reserve_keygen_pool(cf, NGX_AUTOCERT_POOL_NEEDED)
+           != NGX_OK)
+    {
+        return NGX_CONF_ERROR;
+    }
+#endif
+
     /* keep the scalar in sync for the not-yet-array-aware consumers */
     amcf->key_type = *(ngx_uint_t *) amcf->key_types->elts;
+
+    kt = amcf->key_types->elts;
+    for (i = 0; i < amcf->key_types->nelts; i++) {
+        if (kt[i] == NGX_HTTP_AUTOCERT_KEY_P384) {
+            ngx_autocert_tls_probe(NULL, NULL, &caps);
+            if (!caps.p384) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "\"autocert_key_type p384\" needs P-384 "
+                                   "ECDSA, which %s does not offer",
+                                   OpenSSL_version(OPENSSL_VERSION));
+                return NGX_CONF_ERROR;
+            }
+            break;
+        }
+    }
 
     return NGX_CONF_OK;
 }
@@ -3097,6 +4932,17 @@ ngx_http_autocert_uint_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
+#if !(NGX_AUTOCERT_TEST)
+static char *
+ngx_http_autocert_ignored(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                       "\"%V\" has no effect and can be removed", &cmd->name);
+    return NGX_CONF_OK;
+}
+#endif
+
+
 static char *
 ngx_http_autocert_store(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -3110,10 +4956,14 @@ ngx_http_autocert_store(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     /* "default" is the module's own hardened layout (was "secure" — renamed so
      * it doesn't imply the certbot layout is insecure). "secure" still
-     * accepted. */
-    if (ngx_strcmp(value[1].data, "default") == 0
-        || ngx_strcmp(value[1].data, "secure") == 0)
-    {
+     * accepted, with a warning. */
+    if (ngx_strcmp(value[1].data, "secure") == 0) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "\"autocert_store_layout secure\" is deprecated, "
+                           "use \"default\"");
+        amcf->store = NGX_HTTP_AUTOCERT_STORE_SECURE;
+
+    } else if (ngx_strcmp(value[1].data, "default") == 0) {
         amcf->store = NGX_HTTP_AUTOCERT_STORE_SECURE;
 
     } else if (ngx_strcmp(value[1].data, "certbot") == 0) {

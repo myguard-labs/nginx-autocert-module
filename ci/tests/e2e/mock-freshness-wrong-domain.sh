@@ -22,6 +22,9 @@
 
 set -euo pipefail
 
+# shellcheck source=ci/tests/e2e/prefix-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+
 # shellcheck source=ci/tests/e2e/image-pins.sh
 . "$(dirname "${BASH_SOURCE[0]}")/image-pins.sh"
 
@@ -32,6 +35,7 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 [ -f "$HTTP_SO" ] || { echo "missing $HTTP_SO"; exit 1; }
 
 PREFIX="${PREFIX:-/tmp/ac-fresh-wrongdom}"
+ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14037:-14037}}"
 DNS_NAME="ac-fresh-dns-$$"
@@ -47,7 +51,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$PREFIX"
+ac_rm_rf "$PREFIX"
 mkdir -p "$PREFIX/logs" "$PREFIX/conf" "$PREFIX/store/$NAME"
 # store mode must not depend on the caller's umask (the driver refuses a
 # group/other-writable store, and mkdir's mode is umask-filtered).
@@ -71,7 +75,7 @@ echo "== pre-seeded a wrong-domain ($WRONG) EC leaf at the store path for $NAME 
 openssl x509 -in "$PREFIX/store/$NAME/fullchain.pem" -noout -ext subjectAltName
 
 docker network ls >/dev/null
-docker run -d --name "$DNS_NAME" \
+docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name "$DNS_NAME" \
     -p "${DNS_PORT}":53/udp -p "${DNS_PORT}":53/tcp \
     "$CHALLTESTSRV_IMAGE" \
     -dnsserver :53 -management :8055 \
@@ -262,7 +266,7 @@ SAN="$(openssl x509 -in "$PREFIX/store/$NAME/fullchain.pem" -noout -ext subjectA
 echo "stored SAN now: $SAN"
 printf '%s\n' "$SAN" | grep -q "DNS:$NAME" \
     || { echo "::error::replacement leaf does not cover $NAME"; exit 1; }
-if printf '%s\n' "$SAN" | grep -q "DNS:$WRONG"; then
+if grep -q "DNS:$WRONG" <<< "$SAN"; then
     echo "::error::wrong-domain leaf still present"; exit 1
 fi
 echo "✓ replacement leaf covers $NAME (wrong-domain leaf gone)"

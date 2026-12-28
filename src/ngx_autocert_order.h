@@ -28,7 +28,9 @@
  *
  * Single in-flight order per helper. The caller allocates the order struct,
  * fills the inputs, and is notified once via the handler with NGX_OK (cert
- * issued + stored) or NGX_ERROR.
+ * issued + stored), NGX_ERROR, or NGX_AGAIN: the CA accepted the CSR and then
+ * asked for a long wait. That order can go on after retry_after, see
+ * ngx_autocert_order_resume().
  */
 
 #ifndef _NGX_AUTOCERT_ORDER_H_INCLUDED_
@@ -49,6 +51,37 @@
 typedef struct ngx_autocert_order_s  ngx_autocert_order_t;
 
 typedef struct ngx_autocert_pqc_validation_s  ngx_autocert_pqc_validation_t;
+
+/* The longest a classical order waits for the CA in the one order slot. */
+#define NGX_AUTOCERT_CLASSIC_HOLD_MAX     10    /* seconds */
+/* The wait on a successful answer is only a hint, so it is bounded too. */
+#define NGX_AUTOCERT_PROCESSING_WAIT_MAX  300   /* seconds */
+/* The seconds of a wait that spend one poll of a PQ order. */
+#define NGX_AUTOCERT_PQC_WAIT_PER_POLL    20
+
+/* A wait spends polls of *tries. A classical order spends one for each second,
+ * so waits do not make it hold the slot longer than one-second polls would. A
+ * PQ order waits outside the slot but holds back other PQ orders: it spends one
+ * for each 20 seconds begun, so hinted waits end after about an hour. Returns
+ * the wait, or 0 when no poll of `max` is left after it: the timer then ends
+ * the order without that wait. */
+static ngx_inline ngx_int_t
+ngx_autocert_order_charge_wait(ngx_uint_t pqc, ngx_uint_t *tries,
+    ngx_uint_t max, ngx_int_t wait)
+{
+    ngx_int_t  polls = wait;
+
+    if (pqc) {
+        polls = (wait + NGX_AUTOCERT_PQC_WAIT_PER_POLL - 1)
+                / NGX_AUTOCERT_PQC_WAIT_PER_POLL;
+    }
+
+    if (polls > 1) {
+        *tries += polls - 1;    /* the poll itself counts one */
+    }
+
+    return *tries < max ? wait : 0;
+}
 
 /* PQC-08b: at most this many `Link: <...>;rel="alternate"` certificate
  * variants are fetched per PQ order. */
@@ -89,26 +122,33 @@ struct ngx_autocert_order_s {
     ngx_str_t                        domain;         /* identifier (one) */
     ngx_shm_zone_t                  *challenge_zone; /* M5 token store */
     ngx_uint_t                       key_type;       /* cert key curve (M6b) */
+    /* key_type is the built-in default: the order may use P-256 instead if the
+     * CA refuses it. key_type stays the slot for storage and backoff. */
+    ngx_uint_t                       key_default;
     ngx_str_t                        store_path;     /* cert store dir (M6b) */
     ngx_uint_t                       store; /* ngx_http_autocert_store_e */
 
-    /* ACME Profiles: CA issuance profile emitted in newOrder ("shortlived" for
-     * LE IP certs). "" = omit the field. */
+    /* ACME Profiles: CA issuance profile emitted in newOrder. "" = omit the
+     * field; data NULL (not configured) lets an IP order use "shortlived" if
+     * the CA's directory lists it. */
     ngx_str_t                        profile;
     ngx_uint_t                       pqc;            /* ML-DSA-65 order */
     ngx_uint_t                       pqc_created;    /* CA accepted newOrder */
     ngx_uint_t                       authz_reused;   /* CA already said valid */
     ngx_uint_t                       authz_uncertain; /* recovery poll valid */
 
-    /* M10c challenge selection: NGX_AUTOCERT_CHALLENGE_* (0 = http-01 default).
+    /* M10c challenge selection: NGX_AUTOCERT_CHALLENGE_* (0 = http-01).
      * tls-alpn-01 publishes a challenge cert into alpn_zone instead of a token
      * into challenge_zone. */
     ngx_uint_t                       challenge;
+    /* NGX_AUTOCERT_HTTP01_*: if set and the CA offers http-01 but no
+     * tls-alpn-01, the authorization callback changes challenge to http-01. */
+    ngx_uint_t                       http01_fallback;
     ngx_shm_zone_t                  *alpn_zone; /* M10b tls-alpn cert store */
 
     /* M16 dns-01: publish a TXT via the exec hooks, wait, then validate. */
-    ngx_str_t                        dns_hook_add; /* publish-TXT exec, "" */
-    ngx_str_t                        dns_hook_remove;  /* remove-TXT exec, "" */
+    ngx_keyval_t                     dns_hook_add; /* publish-TXT exec, "" */
+    ngx_keyval_t                     dns_hook_remove;  /* remove-TXT exec, "" */
     time_t                           dns_propagation_delay;  /* seconds */
     time_t dns_hook_timeout; /* hook exec wait, secs */
 
@@ -147,7 +187,9 @@ struct ngx_autocert_order_s {
     /* Set when the CA rate-limited a request (HTTP 429): the absolute time
      * (ngx_time() base) before which this name must not be retried, taken from
      * the Retry-After header. 0 = no rate-limit hint. The scheduler folds this
-     * into the per-name backoff so it waits exactly as long as the CA asks. */
+     * into the per-name backoff so it waits exactly as long as the CA asks.
+     * Also set when an accepted order asks for a long wait (NGX_AGAIN); a short
+     * one stays in the poll timer, as it is no reason to hold the name. */
     time_t                           retry_after;
 
     /* internals */
@@ -160,6 +202,10 @@ struct ngx_autocert_order_s {
     ngx_uint_t                       poll_tries;       /* authz poll counter */
     ngx_uint_t                       order_poll_tries; /* order poll counter */
     ngx_uint_t finalize_retried; /* re-finalized after ready? */
+    ngx_uint_t                       finalized; /* CA has cert_key's CSR */
+    time_t                           parked_at; /* first long wait, 0: none */
+    ngx_uint_t                       csr_key_type; /* key of the next CSR */
+    ngx_uint_t                       key_step; /* P-256 CSR not sent yet */
     ngx_uint_t download_retried; /* re-downloaded after transient non-200? */
     ngx_uint_t                       challenge_set;    /* token in store? */
     uint64_t                         alpn_publication; /* 0 if unpublished */
@@ -209,6 +255,23 @@ struct ngx_autocert_order_s {
 ngx_int_t ngx_autocert_order_start(ngx_autocert_order_t *order);
 
 
+/*
+ * As _start, but go on with an order that ended with NGX_AGAIN: poll order_url
+ * and download the certificate made for `key`. The key is the order's from
+ * this call on, also when it returns NGX_ERROR (the key is then freed).
+ * `parked_at` is when that order first had to wait.
+ */
+ngx_int_t ngx_autocert_order_resume(ngx_autocert_order_t *order,
+    ngx_str_t *order_url, EVP_PKEY *key, time_t parked_at);
+
+
+/* The longest snapshot header ngx_autocert_order_publish_pq() writes and the
+ * worker cache reads, including the blank line that ends it. */
+#define NGX_AUTOCERT_PQ_HEADER_MAX      1280
+/* Hex digits of the random id in the header's second line. */
+#define NGX_AUTOCERT_PQ_GENERATION_LEN  32
+
+
 /* Publish a validated PQ candidate while holding the driver lock.
  * NGX_DECLINED means the file was installed but cleanup or directory
  * durability is unconfirmed; callers must not assume the previous snapshot
@@ -218,12 +281,28 @@ ngx_int_t ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
 
 ngx_uint_t ngx_autocert_order_leaf_is_mtc(X509 *leaf);
 
+/* Seconds a CA's Retry-After value asks to wait, at most a day, or NGX_ERROR
+ * if the value is not usable. */
+ngx_int_t ngx_autocert_order_retry_delay(ngx_str_t *value, time_t now);
+
 /*
  * Config-time check of MTC anchors and optional landmark trust files.
  * The paths are NUL-terminated. Logs any configuration or load error.
  */
 ngx_int_t ngx_autocert_order_mtc_ca_check(ngx_log_t *log, ngx_str_t *path,
     ngx_str_t *landmarks, ngx_str_t *subtrees);
+
+/* As NGX_AUTOCERT_NO_RENAMEAT2; this header can come before the shared one. */
+#if !(NGX_WIN32)                                                              \
+    && (!defined(__linux__) || (NGX_AUTOCERT_TEST_NO_RENAMEAT2))
+/*
+ * Repair an interrupted store update of <domain> in the store container <cfd>,
+ * while holding the store lock. NGX_OK: the old certificate is live again, read
+ * it once more. NGX_DECLINED: nothing to put back. NGX_ERROR: failed, logged.
+ */
+ngx_int_t ngx_autocert_order_recover(ngx_log_t *log, int cfd,
+    ngx_str_t *domain);
+#endif
 
 void ngx_autocert_order_free(ngx_autocert_order_t *order);
 

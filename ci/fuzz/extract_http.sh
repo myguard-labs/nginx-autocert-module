@@ -14,7 +14,9 @@
 #
 # Extracted (in source order, by exact function signature):
 #   ngx_autocert_acme_url_part_safe   static URL-component byte validator
+#   ngx_autocert_acme_ipv6_addr       static IPv6 literal check
 #   ngx_autocert_acme_parse_url       static absolute-https URL splitter
+#   ngx_autocert_acme_read_url        static parse_url plus the literal check
 #   ngx_autocert_memmem               static NUL-free needle search
 #   ngx_autocert_acme_header          public header lookup
 #   ngx_autocert_acme_parse_response  static incremental response parser
@@ -44,7 +46,9 @@ fi
 # on the name-and-open-paren and walk backwards to the return type.
 fns=(
     "ngx_autocert_acme_url_part_safe"
+    "ngx_autocert_acme_ipv6_addr"
     "ngx_autocert_acme_parse_url"
+    "ngx_autocert_acme_read_url"
     "ngx_autocert_memmem"
     "ngx_autocert_acme_header"
     "ngx_autocert_acme_parse_response"

@@ -33,8 +33,19 @@
 
 #include <openssl/x509.h>
 #include <openssl/evp.h>
+#include <openssl/err.h>
 
 #include "src/ngx_autocert_shared.h" /* ngx_autocert_stat_t */
+
+/* The crypto helper the validity parse asks whether an error was transient. */
+static ngx_int_t  transient;
+
+static ngx_int_t
+ngx_http_autocert_openssl_error_transient(ngx_err_t read_errno)
+{
+    (void) read_errno;
+    return transient;
+}
 
 #include "generated_slotfresh.inc"
 
@@ -111,11 +122,37 @@ stat_file(const char *path, ngx_autocert_stat_t *st)
 }
 
 
+/* The sub-second half of the freshness key, where stat reports one. */
+static void
+set_fine(ngx_autocert_slot_t *sl, ngx_autocert_stat_t *st)
+{
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+    sl->mtime_ns = st->st_mtim.tv_nsec;
+    sl->ctim = st->st_ctim;
+#else
+    (void) sl;
+    (void) st;
+#endif
+}
+
+
+/* Parse the slot's certificates as a load does, then ask at time `now`. */
+static int
+usable_at(ngx_autocert_slot_t *sl, time_t now)
+{
+    if (ngx_autocert_slot_validity(sl) != NGX_OK) {
+        return -1;
+    }
+    return ngx_autocert_slot_usable(sl, now) != 0;
+}
+
+
 static void
 test_slot_validity(void)
 {
     ngx_autocert_slot_t sl;
     time_t now = 1700000000;
+    X509 *inter;
 
     memset(&sl, 0, sizeof(sl));
     CHECK(!ngx_autocert_slot_usable(&sl, now), "empty slot unusable");
@@ -124,29 +161,80 @@ test_slot_validity(void)
     if (sl.cert == NULL) {
         return;
     }
-    CHECK(!ngx_autocert_slot_usable(&sl, now), "certificate without key unusable");
+    CHECK(ASN1_TIME_set(X509_getm_notBefore(sl.cert), now - 1) != NULL,
+          "set past notBefore");
+    CHECK(ASN1_TIME_set(X509_getm_notAfter(sl.cert), now + 1) != NULL,
+          "set future notAfter");
+    CHECK(usable_at(&sl, now) == 0, "certificate without key unusable");
     sl.key = EVP_PKEY_new();
     CHECK(sl.key != NULL, "allocate validity key");
     if (sl.key == NULL) {
         X509_free(sl.cert);
         return;
     }
-    CHECK(ASN1_TIME_set(X509_getm_notBefore(sl.cert), now - 1) != NULL,
-          "set past notBefore");
-    CHECK(ASN1_TIME_set(X509_getm_notAfter(sl.cert), now + 1) != NULL,
-          "set future notAfter");
-    CHECK(ngx_autocert_slot_usable(&sl, now), "unexpired cached leaf usable");
+    CHECK(usable_at(&sl, now) == 1, "unexpired cached leaf usable");
+    CHECK(sl.not_before == now - 1 && sl.not_after == now + 1,
+          "bounds parsed to the second");
+    /* The clock moves on a held generation; nothing is parsed again. */
+    CHECK(ngx_autocert_slot_usable(&sl, now - 1), "usable at notBefore");
+    CHECK(!ngx_autocert_slot_usable(&sl, now - 2), "future cached leaf unusable");
     CHECK(!ngx_autocert_slot_usable(&sl, now + 1), "exact expiry unusable");
     CHECK(!ngx_autocert_slot_usable(&sl, now + 2), "expired cached leaf unusable");
-    CHECK(!ngx_autocert_slot_usable(&sl, now - 2), "future cached leaf unusable");
+    CHECK(ngx_autocert_slot_usable(&sl, now), "usable again when clock returns");
+
+    /* An intermediate narrows the path window, never the leaf's. */
+    inter = X509_new();
+    sl.chain = sk_X509_new_null();
+    CHECK(inter != NULL && sl.chain != NULL
+          && sk_X509_push(sl.chain, inter) > 0, "allocate intermediate");
+    CHECK(ASN1_TIME_set(X509_getm_notBefore(inter), now - 100) != NULL
+          && ASN1_TIME_set(X509_getm_notAfter(inter), now - 50) != NULL,
+          "set expired intermediate");
+    CHECK(usable_at(&sl, now) == 1, "expired intermediate leaves leaf usable");
+    CHECK(sl.path_not_before == now - 1 && sl.path_not_after == now - 50,
+          "path window is the narrowest");
+    CHECK(ASN1_STRING_set(X509_getm_notAfter(inter), "invalid", 7) == 1,
+          "set malformed intermediate");
+    CHECK(usable_at(&sl, now) == 1 && sl.path_not_after == 0,
+          "malformed intermediate: path never usable, leaf usable");
+    sk_X509_pop_free(sl.chain, X509_free);
+    sl.chain = NULL;
+
+    /* Outside time_t's non-negative range, and past 2038. */
+    CHECK(ASN1_TIME_set_string(X509_getm_notBefore(sl.cert), "500101000000Z")
+          == 1
+          && ASN1_TIME_set_string(X509_getm_notAfter(sl.cert),
+                                  "99991231235959Z") == 1,
+          "set pre-1970 and year 9999 bounds");
+    CHECK(usable_at(&sl, now) == 1 && sl.not_before == 0,
+          "pre-1970 notBefore clamps to 0");
+    CHECK(sl.not_after == (sizeof(time_t) > 4 ? (time_t) 253402300799LL
+                                              : NGX_MAX_TIME_T_VALUE),
+          "year 9999 notAfter");
+    CHECK(ASN1_TIME_set_string(X509_getm_notAfter(sl.cert), "600101000000Z")
+          == 1, "set pre-1970 notAfter");
+    CHECK(usable_at(&sl, now) == 0 && sl.not_after == 0,
+          "pre-1970 notAfter unusable");
+
+    CHECK(ASN1_TIME_set(X509_getm_notAfter(sl.cert), now + 1) != NULL,
+          "restore future notAfter");
+    CHECK(usable_at(&sl, now) == 1, "restored leaf usable");
     CHECK(ASN1_STRING_set(X509_getm_notAfter(sl.cert), "invalid", 7) == 1,
           "set malformed notAfter");
-    CHECK(!ngx_autocert_slot_usable(&sl, now), "malformed notAfter unusable");
+    CHECK(usable_at(&sl, now) == 0 && sl.not_after == 0,
+          "malformed notAfter unusable");
     CHECK(ASN1_TIME_set(X509_getm_notAfter(sl.cert), now + 1) != NULL,
           "restore future notAfter");
     CHECK(ASN1_STRING_set(X509_getm_notBefore(sl.cert), "invalid", 7) == 1,
           "set malformed notBefore");
-    CHECK(!ngx_autocert_slot_usable(&sl, now), "malformed notBefore unusable");
+    CHECK(usable_at(&sl, now) == 0 && sl.not_after == 0,
+          "malformed notBefore unusable");
+    /* A compare that ran out of memory is a failed load, not a verdict. */
+    transient = 1;
+    CHECK(ngx_autocert_slot_validity(&sl) == NGX_AGAIN,
+          "out of memory is retried");
+    transient = 0;
+    ERR_clear_error();
     EVP_PKEY_free(sl.key);
     X509_free(sl.cert);
 }
@@ -200,9 +288,24 @@ main(void)
     sl.mtime = sta.st_mtime;
     sl.size = sta.st_size;
     sl.uniq = sta.st_ino;
+    set_fine(&sl, &sta);
 
     CHECK(ngx_autocert_slot_fresh(&sl, &sta) == 1,
           "slot fresh against the SAME file it was loaded from");
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+    sl.mtime_ns ^= 1;
+    CHECK(ngx_autocert_slot_fresh(&sl, &sta) == 0,
+          "slot STALE when only the sub-second mtime differs");
+    set_fine(&sl, &sta);
+    sl.ctim.tv_nsec ^= 1;
+    CHECK(ngx_autocert_slot_fresh(&sl, &sta) == 0,
+          "slot STALE when only the change time differs (nanoseconds)");
+    set_fine(&sl, &sta);
+    sl.ctim.tv_sec ^= 1;
+    CHECK(ngx_autocert_slot_fresh(&sl, &sta) == 0,
+          "slot STALE when only the change time differs (seconds)");
+    set_fine(&sl, &sta);
+#endif
     CHECK(ngx_autocert_slot_fresh(&sl, &stb) == 0,
           "slot STALE against a different file with equal mtime+size "
           "(inode differs) -- this is the bug the fix closes");
@@ -234,6 +337,7 @@ main(void)
         sl.mtime = st_short.st_mtime;
         sl.size = st_short.st_size;
         sl.uniq = st_short.st_ino;
+        set_fine(&sl, &st_short);
 
         CHECK(ngx_autocert_slot_fresh(&sl, &st_long) == 0,
               "slot STALE when only size changed at an equal mtime");
@@ -257,6 +361,7 @@ main(void)
         sl.mtime = sta.st_mtime;
         sl.size = sta.st_size;
         sl.uniq = sta.st_ino;
+        set_fine(&sl, &sta);
 
         CHECK(st_new.st_mtime != sta.st_mtime,
               "mtime fixture: rewrite advanced mtime");

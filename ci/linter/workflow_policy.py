@@ -5,7 +5,7 @@
 
     ci/linter/workflow_policy.py runners     runner trust boundary + pool labels
     ci/linter/workflow_policy.py ports       per-job test port bands
-    ci/linter/workflow_policy.py docs        README <-> workflows drift
+    ci/linter/workflow_policy.py docs        .github/CI.md <-> workflows drift
     ci/linter/workflow_policy.py cadence     one PR entry point per member
     ci/linter/workflow_policy.py secrets     typed per-member secrets, no inherit
 
@@ -32,6 +32,7 @@ import os
 import pathlib
 import re
 import sys
+import urllib.parse
 
 try:
     import yaml
@@ -224,6 +225,39 @@ def report(name: str, errors: list[str], ok_msg: str) -> int:
 # runners
 
 
+# One `${{ ... }}` up to its real end: a `}` or `}}` inside a quoted string does
+# not close it. `''` is an escaped quote, which reads here as two strings.
+EXPRESSION_RE = re.compile(r"\$\{\{((?:'[^']*'|\}(?!\})|[^'}])*)\}\}")
+STRING_RE = re.compile(r"'[^']*'")
+# `github.event['inputs']` is `github.event.inputs`.
+INDEX_RE = re.compile(r"\s*\[\s*'([\w-]+)'\s*\]")
+# Context names are case-insensitive. A property that happens to be called
+# `inputs` is not the context, except `github.event.inputs`.
+INPUTS_RE = re.compile(r"(?<![\w.-])(?:github\.event\.)?inputs(?![\w-])", re.IGNORECASE)
+
+
+def _expands_inputs(run: str) -> bool:
+    return any(
+        INPUTS_RE.search(STRING_RE.sub("''", INDEX_RE.sub(r".\1", body)))
+        for body in EXPRESSION_RE.findall(run)
+    )
+
+
+def _inputs_in_run() -> list[str]:
+    """`${{ inputs.* }}` inside a composite action's `run:` is pasted into the
+    script before the shell parses it. It has to travel through `env:`."""
+    errors: list[str] = []
+    for path in actions():
+        runs = load(path).get("runs") or {}
+        for index, run in enumerate(_steps(runs), 1):
+            if _expands_inputs(run):
+                errors.append(
+                    f"{path.relative_to(ROOT)}: step {index} expands inputs "
+                    "inside run: -- pass the value through env:"
+                )
+    return errors
+
+
 def check_runners() -> int:
     errors: list[str] = []
     for path in workflows():
@@ -302,6 +336,7 @@ def check_runners() -> int:
                 "a job that never starts "
                 "(see TRUST_SPLITS in ci/linter/workflow_policy.py)"
             )
+    errors += _inputs_in_run()
     return report(
         "lint-ci-runners",
         errors,
@@ -317,8 +352,9 @@ def _body(node: dict) -> str:
     """A job node re-serialised, for the substring questions asked below.
 
     The job SPLIT is structural (see jobs()); only the "does this job mention
-    the driver / --port" questions are textual, and those are asked of this
-    normalised dump rather than of the file. Two consequences, both wanted: a
+    the driver" questions are textual, and those are asked of this
+    normalised dump rather than of the file (--port is read from the `run:`
+    text, see _steps). Two consequences, both wanted: a
     comment can no longer hide a job from the split -- `runtime: # note` used
     to yield ZERO jobs and a cheerful "no runtime-bearing jobs" -- and a port
     mentioned only in a comment no longer counts as a declaration.
@@ -407,6 +443,34 @@ def _order_finding(where: str, node: dict) -> str | None:
 _PREFIX_WORD_RE = re.compile(r"(?:export|env|sudo|time|command|nice)[ \t]+")
 _ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(\S*)[ \t]*")
 _PORT_NAME_RE = re.compile(r"AC_TEST_PORT[0-9]*")
+# The --port option itself, and the only argument allowed to follow it.
+_PORT_OPT_RE = re.compile(r"(?<![\w-])--port(?![\w-])")
+# Single quotes are left out: the shell would not expand the name.
+_BAND_ARG_RE = re.compile(r"(?:[ \t=]|\\\n)+\"?\$\{?TEST_BASE_PORT(?!\w)")
+# A heredoc body; group 3 keeps the rest of the line that opened it.
+_HEREDOC_RE = re.compile(
+    r"""(?<!<)<<-?[ \t]*\\?(["']?)([A-Za-z_]\w*)\1([^\n]*)\n.*?^[ \t]*\2$""",
+    re.S | re.M,
+)
+# A quoted or escaped span (group 1, kept), else a shell comment (dropped).
+_SHELL_COMMENT_RE = re.compile(
+    r"""(\\.|'[^']*'|"(?:\\.|[^"\\])*")|(?<![^\s;&|()])#[^\n]*""", re.S
+)
+
+
+def _passes_port(run: str) -> bool:
+    """True if `run` has a --port that is shell code: not in a comment, a
+    heredoc body or a quoted string of several words (message text)."""
+    code = _SHELL_COMMENT_RE.sub(r"\1", _HEREDOC_RE.sub(r"\3", run))
+    text = [
+        m.span()
+        for m in _SHELL_COMMENT_RE.finditer(code)
+        if m[1] and m[1][0] in "'\"" and len(m[1].split()) > 1
+    ]
+    return any(
+        not any(start < opt.start() < end for start, end in text)
+        for opt in _PORT_OPT_RE.finditer(code)
+    )
 
 
 def _inline_ports(run: str) -> list[tuple[str, str]]:
@@ -564,13 +628,19 @@ def _check_port_node(
         bands[port] = (where, "TEST_BASE_PORT")
 
     # A declared band that is not passed through is decoration: the
-    # driver still binds its default.
-    if starts_runtime and "--port" not in body:
+    # driver still binds its default. Read the raw step text without shell
+    # comments: `body` cannot tell a comment or a longer option from a --port.
+    if not starts_runtime:
+        return
+    code = "\n".join(_SHELL_COMMENT_RE.sub(r"\1", run) for run in _steps(node))
+    if not any(_passes_port(run) for run in _steps(node)):
         errors.append(
             f"{where} declares TEST_BASE_PORT but never passes --port; "
             "the driver would bind its default anyway"
         )
-    if starts_runtime and "TEST_BASE_PORT" not in body.split("--port")[-1][:40]:
+    if any(
+        not _BAND_ARG_RE.match(code, opt.end()) for opt in _PORT_OPT_RE.finditer(code)
+    ):
         errors.append(
             f"{where} passes --port with something other than "
             "$TEST_BASE_PORT -- the declaration and the bind must be "
@@ -588,10 +658,10 @@ def _register_workflow_env_band(
 
     A workflow-level `env:` sits on `doc`, one level above every job node
     `jobs()` hands out, so a job's own `_body(node)` dump never contains it --
-    the same false-positive shape an action-level `env:` has one level up
-    over `runs.steps`. Registering it here, once per FILE rather than once
-    per JOB, is what keeps N jobs sharing one declaration from colliding with
-    each other; `_check_port_node` recognizes a job's own match on an
+    a false positive on a shared declaration. Registering it here, once per
+    FILE rather than once per JOB, is what keeps N jobs sharing one declaration
+    from colliding with each other; `_check_port_node` recognizes a job's own
+    match on an
     already-file-registered port as its inherited declaration (see its
     docstring) and neither re-registers nor collides on it.
     """
@@ -660,17 +730,14 @@ def check_ports() -> int:
         if not isinstance(steps, list):
             continue
 
-        # Action-granularity, mirroring the job-level treatment above: an
-        # action-level `env:` sits on `doc`, not on any one step, and a
+        # Action-granularity, mirroring the job-level treatment above: a
         # declare-then-bind split across two sibling steps is invisible if
-        # each step's body is checked in isolation. Rooting the body dump
-        # at `doc` (which contains `runs`, which contains every step) puts
-        # the whole action's declarations and every step's binder calls in
-        # ONE substring search, closing both the action-level-env false
-        # positive and the cross-step-declaration false negative. The order
-        # check gets the same treatment: `runs` carries exactly the `steps`
-        # list `_order_finding` wants, so the verifier-precedes-binder rule
-        # applies to the action as a whole instead of going unchecked.
+        # each step's body is checked in isolation, so the body dump covers
+        # all of `runs.steps` at once. Action metadata has no top-level
+        # `env:`, so one there declares nothing: GitHub would never set
+        # TEST_BASE_PORT from it. The order check gets the same treatment:
+        # `runs` carries exactly the `steps` list `_order_finding` wants, so
+        # the verifier-precedes-binder rule applies to the action as a whole.
         rel = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
         where = str(rel)
 
@@ -679,7 +746,7 @@ def check_ports() -> int:
             errors.append(order)
 
         _check_port_node(
-            where, runs, _body(doc), bands, errors, "ALL workflows and actions"
+            where, runs, _body(runs), bands, errors, "ALL workflows and actions"
         )
 
     return report(
@@ -695,34 +762,120 @@ def check_ports() -> int:
 # docs
 
 
+def _technical_readme_errors(docs: pathlib.Path, names: set[str]) -> list[str]:
+    """The technical README set names the sources and workflows; links resolve.
+
+    docs/README.md names every source file, docs/ci.md every workflow, and the
+    relative links of every docs/*.md resolve.
+    """
+    src = ROOT / "src"
+    sources = (
+        {p.relative_to(src).as_posix() for p in src.rglob("*") if p.is_file()}
+        if src.is_dir()
+        else set()
+    )
+    errors: list[str] = []
+    for part, wanted in (("README.md", sources), ("ci.md", names)):
+        doc = docs / part
+        if not doc.is_file():
+            errors.append(f"docs/{part} is missing")
+            continue
+        text = re.sub(r"<!--.*?-->", "", doc.read_text(encoding="utf-8"), flags=re.S)
+        errors += [
+            f"{name} is not mentioned in docs/{part}"
+            for name in sorted(wanted)
+            # A longer name, dotted or not, does not mention this one.
+            if not re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", text)
+        ]
+    for doc in sorted(docs.glob("*.md")):
+        if not doc.is_file():
+            continue
+        text = doc.read_text(encoding="utf-8")
+        # A link inside code or a comment is not a link. A fence may be long,
+        # indented or follow a list marker; a code span may wrap, but not across
+        # a blank line. Indented blocks are not recognised: fence a sample link.
+        fence = (
+            r"^[ \t]*(?:(?:[-*+]|\d+[.)]|>)[ \t]+)*(`{3,}(?=[^`\n]*$)|~{3,}(?!~))"
+            r".*?^[ \t]*(?:>[ \t]*)*\1[`~]*[ \t]*$"
+        )
+        prose = re.sub(fence, "", text, flags=re.M | re.S)
+        # One pass, so that the one which opens first wins.
+        skip = r"<!--.*?-->|(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)"
+        prose = re.sub(skip, "", prose, flags=re.S)
+        # A destination in angle brackets may contain spaces. An inline one
+        # may hold balanced parentheses, a reference definition any. A form
+        # this cannot parse is taken whole, so that it is reported, not passed.
+        angle = r"<[^<>\n]*>"
+        inline = r"(?:[^()\s>]|\([^()\s>]*\))+"
+        targets = re.findall(rf"\]\(\s*({angle}|{inline}(?=[\s)])|\S+)", prose)
+        # "[^1]:" is a footnote. A label that was code is empty by now.
+        ref = rf"^[ \t]*\[(?!\^)[^\]]*\]:[ \t]*\n?[ \t]*({angle}|\S+)"
+        targets += re.findall(ref, prose, re.M)
+        for target in targets:
+            target = target.removeprefix("<").removesuffix(">")
+            if re.match(r"[A-Za-z][\w+.-]*:|#|//", target):
+                continue
+            path = urllib.parse.unquote(re.split(r"[?#]", target, maxsplit=1)[0])
+            # A leading slash means the repository root, not that of the host.
+            base = ROOT if path.startswith("/") else doc.parent
+            found = (base / path.lstrip("/")).resolve()
+            if not (found.is_relative_to(ROOT.resolve()) and found.exists()):
+                errors.append(
+                    f"docs/{doc.name} links to {target}, which does not exist"
+                )
+    return errors
+
+
 def check_docs() -> int:
-    """Every workflow is documented, and every documented workflow exists.
+    """Every workflow is documented in .github/CI.md, and every documented one exists.
+
+    docs/README.md also names every file in src/, docs/ci.md every workflow, and
+    the relative links of docs/*.md resolve. Whether the text is still right is
+    left to review.
 
     The drift this catches is silent in both directions and neither direction
-    fails anything else: a workflow added without a README row is a gate nobody
-    knows exists (so nobody notices when it is later removed), and a README row
-    for a deleted workflow is a badge that 404s and a claim of coverage the repo
-    does not have. Structural facts only -- deliberately NOT exact job counts or
-    durations, which are the brittle claims that get a drift check deleted.
+    fails anything else: a workflow added without a CI.md row is a gate nobody
+    knows exists (so nobody notices when it is later removed), and a CI.md row
+    for a deleted workflow is a claim of coverage the repo does not have. The
+    README keeps its own path-qualified dead-link check. Structural facts only
+    -- deliberately NOT exact job counts or durations, which are the brittle
+    claims that get a drift check deleted.
     """
     errors: list[str] = []
+    ci_md = ROOT / ".github" / "CI.md"
+    if not ci_md.is_file():
+        print("lint-docs-drift: no .github/CI.md", file=sys.stderr)
+        return 2
+    text = ci_md.read_text(encoding="utf-8")
     readme = ROOT / "README.md"
     if not readme.is_file():
         print("lint-docs-drift: no README.md", file=sys.stderr)
         return 2
-    text = readme.read_text(encoding="utf-8")
+    readme_text = readme.read_text(encoding="utf-8")
 
     names = {p.name for p in workflows()}
     for name in sorted(names):
         if name not in text:
             errors.append(
                 f"{name} exists under .github/workflows/ but is not mentioned "
-                "in README.md -- an undocumented gate"
+                "in .github/CI.md -- an undocumented gate"
             )
     # Only PATH-QUALIFIED references. A bare "ci.yml" in prose could mean any
     # file; ".github/workflows/ci.yml" is unambiguously a claim that this repo
     # has that workflow, which is the claim worth checking.
-    for ref in sorted(set(re.findall(r"\.github/workflows/([\w.-]+\.ya?ml)", text))):
+    # A table row in CI.md is such a claim too: its first cell names a workflow.
+    refs = set(re.findall(r"\.github/workflows/([\w.-]+\.ya?ml)", text))
+    refs |= set(re.findall(r"^[ \t]*\|[ \t]*`([\w.-]+\.ya?ml)`[ \t]*\|", text, re.M))
+    for ref in sorted(refs):
+        if ref not in names:
+            errors.append(
+                f".github/CI.md references .github/workflows/{ref}, which does not "
+                "exist -- a dead link or a stale claim"
+            )
+    errors += _technical_readme_errors(ROOT / "docs", names)
+    for ref in sorted(
+        set(re.findall(r"(?:\.github|actions)/workflows/([\w.-]+\.ya?ml)", readme_text))
+    ):
         if ref not in names:
             errors.append(
                 f"README.md references .github/workflows/{ref}, which does not "
@@ -731,7 +884,7 @@ def check_docs() -> int:
     return report(
         "lint-docs-drift",
         errors,
-        f"{len(names)} workflow(s), all documented in README.md",
+        f"{len(names)} workflow(s), all documented in .github/CI.md and docs/ci.md",
     )
 
 

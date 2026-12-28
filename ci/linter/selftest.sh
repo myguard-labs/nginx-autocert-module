@@ -74,6 +74,8 @@ chmod +x "$discoveryroot/bin/git" "$discoveryroot/bin/shellcheck"
 discovery_case() {
     local want="$1" desc="$2" mode="$3" fail="$4"; shift 4
     rm -f "$discoveryroot/args"
+    # SC2016: the bash -c script stays single-quoted so $1 and $@ expand in the child shell.
+    # shellcheck disable=SC2016
     case_ "$want" "$desc" env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR PATH="$discoveryroot/bin:$PATH" REAL_GIT="$realgit" \
         DISCOVERY_ARGS="$discoveryroot/args" DISCOVERY_FAIL="$fail" LINT_MODE="$mode" \
         bash -c 'cd "$1" && shift && bash "$@"' _ "$discoveryroot/repo" "$ROOT/ci/linter/lint-sh.sh" "$@"
@@ -91,6 +93,23 @@ discovery_case 0 'discovery staged' staged ''
 discovery_case 0 'discovery explicit' all '' 'space name.sh'
 discovery_case 0 'discovery empty' all '' absent.txt
 rm -rf "$discoveryroot"
+
+# lint-sh.sh has no severity floor: a style-only finding (SC2006, backticks) must fail it,
+# and a clean file must pass it.
+shroot="$(mktemp -d)" || exit 2
+mkdir -p "$shroot/ci/linter"
+cp ci/linter/lib.sh "$shroot/ci/linter/lib.sh"
+env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$shroot" init -q
+# shellcheck disable=SC2016  # single quotes keep $1, $2 and the backticks literal
+printf '#!/bin/sh\nx=`date`\necho "$x"\n' > "$shroot/style.sh"
+printf '#!/bin/sh\n{ echo a; echo b; } >> out\n' > "$shroot/clean.sh"
+# shellcheck disable=SC2016  # single quotes keep $1, $2 and the backticks literal
+case_ 1 'lint-sh: style-only SC2006 fails (no severity floor)' \
+    bash -c 'cd "$1" && bash "$2" style.sh' _ "$shroot" "$ROOT/ci/linter/lint-sh.sh"
+# shellcheck disable=SC2016  # single quotes keep $1, $2 and the backticks literal
+case_ 0 'lint-sh: clean file passes' \
+    bash -c 'cd "$1" && bash "$2" clean.sh' _ "$shroot" "$ROOT/ci/linter/lint-sh.sh"
+rm -rf "$shroot"
 
 case_ 0 "tracked hook and CI use the same selector" \
     bash ci/linter/test-hook-parity.sh
@@ -237,7 +256,180 @@ policy_ 0 clean docs
 # A `.yaml` workflow was invisible to every check: unchecked runner, unchecked
 # ports, undocumented gate.
 policy_ 1 bypass-yaml-extension runners
-policy_ 1 bypass-yaml-extension docs
+policy_msg_ bypass-yaml-extension docs 'probe\.yaml exists under \.github/workflows/ but is not mentioned in \.github/CI\.md'
+
+# An input expanded inside a composite action's run: is shell source.
+# Step 1 is a `uses:` step and step 2 reads the value from env: neither counts.
+for step in 3 4 5; do
+    policy_msg_ action-inputs-in-run runners "x/action\.yml: step $step expands inputs inside run:"
+done
+policy_count_ action-inputs-in-run runners 'expands inputs inside run:' 3
+# Forms that semgrep cannot parse in a fixture: 1 = expands inputs, 0 = does not.
+while IFS='|' read -r want expr; do
+    got=$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=ci/linter python3 -c \
+        'import sys, workflow_policy as p; print(int(p._expands_inputs(sys.argv[1])))' "$expr")
+    if [[ "$got" == "$want" ]]; then
+        echo "ok   inputs matcher: $expr -> $want"
+    else
+        echo "FAIL inputs matcher: $expr: expected $want, got $got" >&2; rc=1
+    fi
+done <<'EXPRS'
+1|${{ format('{0}}}/objs', inputs.dir) }}
+1|${{ github.event['inputs'].dir }}
+1|${{ github['event'].inputs['dir'] }}
+0|${{ 'inputs' }}
+0|${{ 'it''s inputs' }}
+0|${{ env['inputs'] }}
+EXPRS
+
+# docs reads .github/CI.md, not README.md: a workflow named only in the README
+# is still undocumented, a CI.md row for a missing workflow is a stale claim,
+# and a README path to a missing workflow is still a dead link.
+policy_msg_ docs-readme-only-mention docs 'extra\.yml exists under \.github/workflows/ but is not mentioned in \.github/CI\.md'
+policy_msg_ docs-ci-dead-row docs '\.github/CI\.md references \.github/workflows/nosuch\.yml'
+policy_msg_ docs-readme-dead-link docs 'README\.md references \.github/workflows/nosuch\.yml'
+policy_msg_ docs-ci-dead-table-row docs '\.github/CI\.md references \.github/workflows/nosuch\.yml'
+policy_msg_ docs-ci-dead-table-row docs '\.github/CI\.md references \.github/workflows/nospace\.yml'
+policy_msg_ docs-readme-dead-badge docs 'README\.md references \.github/workflows/nosuch\.yml'
+
+# docs/README.md names every source file, docs/ci.md every workflow, and the
+# links of docs/*.md resolve. Each case is one change to a copy of the clean
+# fixture.
+techroot="$(mktemp -d)" || exit 2
+tech_abort() { rm -rf "$techroot"; exit 2; }
+tech_() {  # tech_ <expected-exit> <grep-ere> <what> <command run in the copy>
+    local want="$1" want_re="$2" what="$3" out got=0
+    rm -rf "$techroot/tree"
+    cp -r ci/linter/fixtures/policy/clean "$techroot/tree" || tech_abort
+    mkdir "$techroot/tree/src"
+    (cd "$techroot/tree" && eval "$4") || tech_abort
+    out="$(WORKFLOW_POLICY_ROOT="$techroot/tree" \
+        python3 ci/linter/workflow_policy.py docs 2>&1)" || got=$?
+    if [ "$got" = "$want" ] && printf '%s\n' "$out" | grep -qE "$want_re"; then
+        echo "ok   technical readme: $what (exit $got)"
+    else
+        echo "FAIL technical readme: $what: expected exit $want matching /$want_re/, got $got" >&2
+        printf '%s\n' "$out" | sed 's/^/       | /' >&2
+        rc=1
+    fi
+}
+tech_ 0 'all documented' "query string on a local link passes" \
+    'printf "[q](ci.md?plain=1) [r](ci.md?plain=1#x)\n" >> docs/README.md'
+tech_ 0 'all documented' "angle-bracket link with a space passes" \
+    ': > "docs/a b.txt"; printf "[s](<a b.txt>)\n[t]: <a b.txt>\n" >> docs/README.md'
+tech_ 0 'all documented' "reference link with parentheses passes" \
+    ': > "docs/n(2).txt"; printf "[p]: n(2).txt\n[i](n(2).txt)\n" >> docs/README.md'
+tech_ 0 'all documented' "directory named like a part is skipped" \
+    'mkdir docs/old.md'
+# The backticks are literal Markdown.
+# shellcheck disable=SC2016
+tech_ 0 'all documented' "anchor, URL and code links pass" \
+    'printf "[a](#x) [b](https://e.invalid/n) [c](../README.md#x) \`[d](no.md)\`\n" >> docs/README.md'
+tech_ 1 'ci\.yml is not mentioned in docs/ci\.md' "workflow name removed" \
+    'sed -i "s/ci\.yml/x/g" docs/ci.md'
+tech_ 1 'new\.c is not mentioned in docs/README\.md' "source file not named" \
+    ': > src/new.c'
+tech_ 1 'links to no\.md, which does not exist' "dead link" \
+    'printf "[d](no.md)\n" >> docs/README.md'
+tech_ 1 'links to gone\.md, which does not exist' "dead reference link" \
+    'printf "[d]: gone.md\n" >> docs/README.md'
+tech_ 1 'links to no file\.md, which does not exist' "dead angle-bracket link" \
+    'printf "[d](<no file.md>)\n" >> docs/README.md'
+tech_ 1 'links to ci\.md\(a\(b\)\)' "nested parentheses are not cut to a prefix" \
+    'printf "[d](ci.md(a(b)))\n" >> docs/README.md'
+tech_ 1 'docs/ci\.md links to no\.md, which does not exist' "dead link in a part" \
+    'printf "[d](no.md)\n" >> docs/ci.md'
+# shellcheck disable=SC2016
+tech_ 0 'all documented' "wrapped and double-backtick code spans pass" \
+    'printf "see \`a\nb\` and \`[x](no.md)\`, or \`\`[y](no.md)\`\`\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 0 'all documented' "indented and long fences pass" \
+    'printf "\n  \`\`\`\n  [x](no.md)\n  \`\`\`\n\n\`\`\`\`\n\`\`\`\n[y](no.md)\n\`\`\`\`\n" >> docs/README.md'
+tech_ 0 'all documented' "footnote and commented link pass" \
+    'printf "\n[^1]: nothing here\n<!-- [x](no.md) -->\n" >> docs/README.md'
+tech_ 0 'all documented' "encoded and root-relative links pass" \
+    ': > "docs/p q.txt"; printf "[x](p%%20q.txt) [r](/README.md)\n" >> docs/README.md'
+tech_ 1 'links to /etc/hostname, which does not exist' "link to a host path" \
+    'printf "[x](/etc/hostname)\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 1 'links to gone\.md, which does not exist' "dead reference link with a code label" \
+    'printf "\n[\`x\`]: gone.md\n" >> docs/README.md'
+tech_ 1 'ci\.yml is not mentioned' "longer dotted names do not count" \
+    'sed -i "s/ci\.yml/pre.ci.yml ci.yml.in/g" docs/ci.md'
+tech_ 1 'ci\.yml is not mentioned' "a name in a comment does not count" \
+    'sed -i "s/ci\.yml/<!-- ci.yml -->/g" docs/ci.md'
+tech_ 1 'sub/deep\.c is not mentioned in docs/README\.md' "source file in a subdirectory" \
+    'mkdir src/sub && : > src/sub/deep.c'
+# shellcheck disable=SC2016
+tech_ 0 'all documented' "fence after a list marker passes" \
+    'printf "\n- \`\`\`\n  [x](no.md)\n  \`\`\`\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 1 'links to no\.md' "a list-marker fence does not swallow prose" \
+    'printf "\n- \`\`\`\n  a\n  \`\`\`\n\n[x](no.md)\n\n\`\`\`\nb\n\`\`\`\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 1 'links to no\.md' "a line with text does not close a fence" \
+    'printf "\n\`\`\`\n\`\`\`sh\n\`\`\`\n\n[x](no.md)\n\n\`\`\`\n\`\`\`\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 1 'links to no\.md' "a backtick in a comment opens no code span" \
+    'printf "\n<!-- a \` -->\n[x](no.md) \`y\`\n" >> docs/README.md'
+tech_ 1 'links to gone\.md' "reference target on the next line" \
+    'printf "\n[x]:\n  gone.md\n" >> docs/README.md'
+tech_ 1 'links to ci\.md>' "an unparsed target is not cut at a bracket" \
+    'printf "[x](ci.md>)\n" >> docs/README.md'
+# shellcheck disable=SC2016
+tech_ 1 'which does not exist' "link that leaves the repository" \
+    'printf "[x](%s/etc/hostname)\n" "$(printf "../%.0s" {1..20})" >> docs/README.md'
+tech_ 1 'docs/README\.md is missing' "file removed" 'rm docs/README.md'
+tech_ 1 'docs/ci\.md is missing' "ci.md removed" 'rm docs/ci.md'
+rm -rf "$techroot"
+
+# A commit that only deletes CI.md or a workflow must still run the check.
+docsroot="$(mktemp -d)" || exit 2
+docs_git_() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "$docsroot" \
+        -c user.name=selftest -c user.email=selftest@example.invalid \
+        -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"
+}
+docs_staged_() {
+    local want="$1" what="$2" out got=0
+    out="$(cd "$docsroot" && env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+        LINT_MODE=staged bash ci/linter/lint-docs-drift.sh 2>&1)" || got=$?
+    if [ "$got" = "$want" ]; then
+        echo "ok   docs-drift staged: $what (exit $got)"
+    else
+        echo "FAIL docs-drift staged: $what: expected exit $want, got $got" >&2
+        printf '%s\n' "$out" | sed 's/^/       | /' >&2
+        rc=1
+    fi
+}
+mkdir -p "$docsroot/ci/linter" "$docsroot/.github/workflows"
+cp ci/linter/lib.sh ci/linter/lint-docs-drift.sh ci/linter/workflow_policy.py "$docsroot/ci/linter/"
+cp ci/linter/fixtures/policy/clean/README.md "$docsroot/"
+cp ci/linter/fixtures/policy/clean/.github/CI.md "$docsroot/.github/"
+cp -r ci/linter/fixtures/policy/clean/docs "$docsroot/"
+cp ci/linter/fixtures/policy/clean/.github/workflows/*.yml "$docsroot/.github/workflows/"
+cp "$docsroot/.github/workflows/ci.yml" "$docsroot/.github/workflows/extra.yml"
+printf "\n| \`extra.yml\` | removed below |\n" >> "$docsroot/.github/CI.md"
+mkdir -p "$docsroot/ci/pqc" && : > "$docsroot/ci/pqc/linked.txt"
+printf '[p](../ci/pqc/linked.txt)\n' >> "$docsroot/docs/ci.md"
+if docs_git_ init -q && docs_git_ add -A && docs_git_ commit -qm fixture; then
+    docs_staged_ 0 "nothing staged"
+    docs_git_ rm -q .github/CI.md
+    docs_staged_ 2 "CI.md deleted"
+    docs_git_ reset -q --hard
+    docs_git_ rm -q .github/workflows/extra.yml
+    docs_staged_ 1 "workflow deleted"
+    docs_git_ reset -q --hard
+    docs_git_ rm -q docs/README.md
+    docs_staged_ 1 "technical readme deleted"
+    docs_git_ reset -q --hard
+    docs_git_ rm -q ci/pqc/linked.txt
+    docs_staged_ 1 "linked file outside docs deleted"
+else
+    echo "FAIL docs-drift staged: cannot build the fixture repository" >&2
+    rc=1
+fi
+rm -rf "$docsroot"
 
 # `on: [pull_request]` / `on: pull_request` are the same trigger as the mapping
 # form; both used to skip the runner-trust check, as did an inline
@@ -264,10 +456,26 @@ policy_ 1 prove-only-binder-exempt ports
 # job-level treatment above -- not per-step, which cannot see an action-level
 # `env:` or a declaration made in a sibling step, and cannot enforce the
 # verifier-precedes-binder order rule inside `runs.steps` at all.
-policy_ 0 action-level-env-declared ports
+policy_msg_ action-level-env-declared ports \
+    'actions/build/action\.yml binds a port .* without declaring TEST_BASE_PORT'
 policy_ 0 action-cross-step-declare-bind ports
 
-# The same action-level-env false positive one level up: a WORKFLOW-level
+# Every --port must pass the declared band, not only the last one.
+policy_msg_ port-earlier-literal ports \
+    'ci\.yml:build passes --port with something other than'
+policy_msg_ port-literal-then-mention ports \
+    'ci\.yml:build passes --port with something other than'
+policy_ 0 port-comment-and-longer-option ports
+policy_msg_ port-trailing-comment ports \
+    'ci\.yml:build declares TEST_BASE_PORT but never passes --port'
+policy_msg_ port-single-quoted ports \
+    'ci\.yml:build passes --port with something other than'
+for t in port-echoed-only port-heredoc-comment; do
+    policy_msg_ "$t" ports \
+        'ci\.yml:build declares TEST_BASE_PORT but never passes --port'
+done
+
+# The action-cross-step-declare-bind false positive one level up: a WORKFLOW-level
 # `env:` sits on `doc`, above every job node, so a job's own body dump alone
 # cannot see it either.
 policy_ 0 workflow-level-env-declared ports
@@ -710,6 +918,165 @@ calog_case 1 "lint-ca-log-safety: legitimate trailing comment after ; still term
 
 case_ 0 "lint-ca-log-safety: C lexical and complete-field controls" \
 	python3 ci/tests/unit/test_ca_log_safety.py
+
+# lint-nginx pem-cb: same scratch-repo arrangement as the guard above.
+pemcb_case() {
+    # pemcb_case <expected-exit> <description> <statement-body>
+    local expect="$1" desc="$2" body="$3"
+    cat > "$calogroot/src/fixture.c" <<EOF
+void f(BIO *bio) {
+    $body
+}
+EOF
+    case_ "$expect" "$desc" \
+        bash -c "cd '$calogroot' && bash '$ROOT/ci/linter/lint-nginx.sh' src/fixture.c"
+}
+
+pemcb_case 1 "lint-nginx pem-cb: NULL certificate callback is caught" \
+    'x = PEM_read_bio_X509(bio, NULL, NULL, NULL);'
+pemcb_case 1 "lint-nginx pem-cb: call split over lines is caught" \
+    'x = PEM_read_bio_X509(bio, NULL,
+                          0, NULL);'
+pemcb_case 1 "lint-nginx pem-cb: cast NULL key callback is caught" \
+    'k = PEM_read_bio_PrivateKey(bio, NULL, (pem_password_cb *) NULL, NULL);'
+pemcb_case 0 "lint-nginx pem-cb: refusing callback passes" \
+    'x = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb, NULL);'
+pemcb_case 1 "lint-nginx pem-cb: NULL in parentheses is caught" \
+    'x = PEM_read_bio_X509(bio, NULL, ((pem_password_cb *) (0)), NULL);'
+pemcb_case 1 "lint-nginx pem-cb: NULL behind a function pointer cast is caught" \
+    'k = PEM_read_bio_PrivateKey(bio, NULL,
+        (int (*)(char *, int, int, void *)) 0, NULL);'
+pemcb_case 0 "lint-nginx pem-cb: callback chosen by a call passes" \
+    'x = PEM_read_bio_X509(bio, NULL, select_callback(0), NULL);'
+pemcb_case 0 "lint-nginx pem-cb: NOLINT-nginx suppresses a call" \
+    'x = PEM_read_bio_X509(bio, NULL, NULL, NULL); /* NOLINT-nginx */'
+pemcb_case 0 "lint-nginx pem-cb: raw block read takes no callback" \
+    'n = PEM_read_bio(bio, &name, &header, &der, &len);'
+pemcb_case 0 "lint-nginx pem-cb: parameter read takes no callback" \
+    'p = PEM_read_bio_Parameters_ex(bio, NULL, NULL, NULL);'
+pemcb_case 0 "lint-nginx pem-cb: comment and string are not calls" \
+    '/* PEM_read_bio_X509(bio, NULL, NULL, NULL) */
+    s = "PEM_read_bio_X509(bio, NULL, NULL, NULL)";'
+
+# A message with a slash in it once broke the report.
+printf 'void f(void) {\n    p = malloc(1);\n}\n' > "$calogroot/src/fixture.c"
+case_ 0 "lint-nginx: a finding names its file and line" \
+    bash -c "cd '$calogroot' && bash '$ROOT/ci/linter/lint-nginx.sh' src/fixture.c \
+        | grep -q '^  src/fixture.c:2:.*libc-alloc'"
+
+# A scratch repository for the controls below, with only what they copy in.
+gitless_() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR "$@"
+}
+tooldir="$(mktemp -d)" || exit 2
+trap 'rm -rf "$badroot" "$yamlroot" "$sarifroot" "$calogroot" "${tooldir:?}"' EXIT
+mkdir -p "$tooldir/repo/ci/linter" "$tooldir/bin" "$tooldir/tmp"
+cp ci/linter/lib.sh "$tooldir/repo/ci/linter/lib.sh"
+gitless_ git -C "$tooldir/repo" init -q
+printf 'x = 1\n' > "$tooldir/repo/a.py"
+
+# lint-python refuses a ruff other than the pinned one. The stub stands in for
+# ruff, so no linter is needed here.
+pin="$(sed -n 's/^ *"ruff:ruff==\([0-9][0-9.]*\)".*/\1/p' ci/linter/install-linters.sh)"
+ruff_case_() {
+    local want="$1" ver="$2" desc="$3"
+    # shellcheck disable=SC2016  # $1 belongs to the stub
+    printf '#!/bin/sh\n[ "$1" != --version ] || echo "ruff %s"\n' "$ver" > "$tooldir/bin/ruff"
+    chmod +x "$tooldir/bin/ruff"
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    case_ "$want" "lint-python: $desc" gitless_ env "PATH=$tooldir/bin:$PATH" \
+        bash -c 'cd "$1" && bash "$2" a.py' _ "$tooldir/repo" "$ROOT/ci/linter/lint-python.sh"
+}
+ruff_case_ 0 "$pin" "the pinned ruff passes"
+ruff_case_ 2 "0.0.1" "another ruff version is refused"
+
+# lint-yaml: a yamllint that cannot run is red. Needs yamllint, as the two
+# YAML controls above do.
+printf 'rules:\n  no-such-rule: enable\n' > "$tooldir/repo/.yamllint"
+printf 'a: 1\n' > "$tooldir/repo/a.yml"
+# shellcheck disable=SC2016  # expanded by the inner shell
+case_ 1 "lint-yaml: invalid .yamllint fails the gate" gitless_ \
+    bash -c 'cd "$1" && bash "$2" a.yml' _ "$tooldir/repo" "$ROOT/ci/linter/lint-yaml.sh"
+
+# Warnings alone pass, but a yamllint that printed one and then failed is red.
+yaml_case_() {
+    local want="$1" status="$2" desc="$3"
+    printf '#!/bin/sh\necho "a.yml:1:1: [warning] stub"\nexit %s\n' "$status" > "$tooldir/bin/yamllint"
+    chmod +x "$tooldir/bin/yamllint"
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    case_ "$want" "lint-yaml: $desc" gitless_ env "PATH=$tooldir/bin:$PATH" \
+        bash -c 'cd "$1" && bash "$2" a.yml' _ "$tooldir/repo" "$ROOT/ci/linter/lint-yaml.sh"
+}
+yaml_case_ 0 0 "warnings alone pass"
+yaml_case_ 1 1 "a crash after a warning fails the gate"
+rm "$tooldir/bin/yamllint"
+
+# sync-stamp: no symlink under .github, and a failed restore keeps the copy.
+mkdir -p "$tooldir/repo/.github/workflows" "$tooldir/repo/.github/actions/x"
+printf 'name: x\n' > "$tooldir/repo/.github/actions/x/action.yml"
+printf 'name: a\n' > "$tooldir/repo/.github/workflows/a.yml"
+stamp_() {
+    (cd "$tooldir/repo" && gitless_ env "TMPDIR=$tooldir/tmp" \
+        bash "$ROOT/ci/tools/sync-stamp.sh" "$@")
+}
+case_ 0 "sync-stamp: a plain tree is stamped" stamp_
+case_ 0 "sync-stamp: a plain tree checks clean" stamp_ --check
+
+printf 'name: outside\n' > "$tooldir/outside.yml"
+ln -s "$tooldir/outside.yml" "$tooldir/repo/.github/workflows/b.yml"
+case_ 2 "sync-stamp: a symlinked workflow file is refused" stamp_
+case_ 0 "sync-stamp: the symlink target is unchanged" \
+    test "$(cat "$tooldir/outside.yml")" = "name: outside"
+rm "$tooldir/repo/.github/workflows/b.yml"
+
+mv "$tooldir/repo/.github/workflows" "$tooldir/realwf"
+ln -s "$tooldir/realwf" "$tooldir/repo/.github/workflows"
+case_ 2 "sync-stamp: a symlinked workflows directory is refused" stamp_ --check
+rm "$tooldir/repo/.github/workflows"
+mv "$tooldir/realwf" "$tooldir/repo/.github/workflows"
+
+ln -s "$tooldir/bin" "$tooldir/repo/.github/actions/linked"
+case_ 2 "sync-stamp: a symlinked action directory is refused" stamp_ --check
+rm "$tooldir/repo/.github/actions/linked"
+
+mv "$tooldir/repo/.github" "$tooldir/realgh"
+ln -s "$tooldir/realgh" "$tooldir/repo/.github"
+case_ 2 "sync-stamp: a symlinked .github is refused" stamp_ --check
+rm "$tooldir/repo/.github"
+mv "$tooldir/realgh" "$tooldir/repo/.github"
+
+# A cat that always fails: the write and the restore both fail.
+printf '#!/bin/sh\nexit 1\n' > "$tooldir/bin/cat"
+chmod +x "$tooldir/bin/cat"
+printf 'name: kept\n' > "$tooldir/repo/.github/workflows/a.yml"
+out="$(PATH="$tooldir/bin:$PATH" stamp_ "" 2>&1)"; got=$?
+if [ "$got" -ne 0 ] && printf '%s\n' "$out" | grep -q 'restore failed' &&
+    grep -qx 'name: kept' "$tooldir"/tmp/* 2>/dev/null; then
+    echo "ok   sync-stamp: a failed restore says so and keeps the copy"
+else
+    echo "FAIL sync-stamp: failed restore (exit $got)" >&2
+    printf '%s\n' "$out" | sed 's/^/       | /' >&2
+    rc=1
+fi
+
+# A cat that fails once: the write fails and the restore works.
+printf '#!/bin/sh\n[ -e "%s" ] && exec /bin/cat "$@"\n: > "%s"\nexit 1\n' \
+    "$tooldir/failed-once" "$tooldir/failed-once" > "$tooldir/bin/cat"
+printf 'name: kept\n' > "$tooldir/repo/.github/workflows/a.yml"
+out="$(PATH="$tooldir/bin:$PATH" stamp_ "" 2>&1)"; got=$?
+if [ "$got" -ne 0 ] && printf '%s\n' "$out" | grep -q 'a\.yml -- retry succeeded' &&
+    grep -qx 'name: kept' "$tooldir/repo/.github/workflows/a.yml"; then
+    echo "ok   sync-stamp: a short write is restored and reported"
+else
+    echo "FAIL sync-stamp: restore after a short write (exit $got)" >&2
+    printf '%s\n' "$out" | sed 's/^/       | /' >&2
+    rc=1
+fi
+rm "$tooldir/bin/cat"
+
+# Needs ruff: one control runs lint-python.sh itself.
+case_ 0 "lint-python: duplicate module-level assignment controls" \
+	python3 ci/linter/test_dup_module_names.py
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="

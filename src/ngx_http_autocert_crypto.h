@@ -48,12 +48,12 @@ void ngx_http_autocert_key_free(EVP_PKEY *pkey);
 
 
 /*
- * PEM passphrase callback for PEM_read_bio_PrivateKey() call sites that load
- * unattended, from-disk keys. A NULL callback makes OpenSSL fall back to its
- * default console prompt; on an nginx worker with no controlling tty that
- * blocks forever on a read that will never be answered. This callback always
- * returns 0 (no passphrase available), so an encrypted key fails to load
- * cleanly instead of hanging the worker.
+ * PEM passphrase callback for unattended PEM key and certificate reads (a
+ * certificate block can carry an encryption header too). A NULL callback makes
+ * OpenSSL fall back to its default console prompt; on an nginx worker with no
+ * controlling tty that blocks forever on a read that will never be answered.
+ * This callback always returns 0 (no passphrase available), so an encrypted
+ * block fails to load cleanly instead of hanging the worker.
  */
 int ngx_http_autocert_no_passphrase_cb(char *buf, int size, int rwflag,
     void *u);
@@ -243,6 +243,7 @@ X509 *ngx_http_autocert_acme_tls_cert(EVP_PKEY *pkey, ngx_str_t *domain,
 typedef struct {
     int         key_id;
     ngx_uint_t  started;
+    time_t      not_before;   /* 0: unreadable */
 } ngx_http_autocert_leaf_info_t;
 
 
@@ -252,18 +253,18 @@ typedef struct {
  * leaf is the FIRST certificate in the file (per the store layout). Returns
  * NGX_OK on success; NGX_DECLINED if the file is absent (ENOENT/ENOTDIR);
  * NGX_ABORT if the stored chain is persistently invalid (including malformed
- * PEM, malformed notAfter, or a symlinked chain entry); NGX_ERROR on a
- * transient open, BIO/system read, or allocation failure. Used by the renewal
- * scheduler (M8) to decide whether a stored cert is inside its renew window.
- * No nginx pool dependency.
+ * PEM, malformed notAfter, or an entry that is a symlink, not a regular file,
+ * or not readable to us in a directory that is); NGX_ERROR on a transient open,
+ * BIO/system read, or allocation failure. Used by the renewal scheduler (M8) to
+ * decide whether a stored cert is inside its renew window.
  *
  * info (nullable): on success, returns the leaf public key's EVP_PKEY family
  * (EVP_PKEY_NONE if unreadable) and whether its validity period has started.
  *
  * verify_name (nullable): when non-NULL and non-empty, the stored leaf must
  * cover this host (X509_check_host) or the call returns NGX_ABORT — used by the
- * scheduler to treat a wrong-domain stored cert as due (M2). Pass a concrete
- * sub-label for a wildcard name so default wildcard matching applies.
+ * scheduler to treat a wrong-domain stored cert as due (M2). Pass a wildcard
+ * name as "*.rest": the leaf must then carry that wildcard SAN.
  *
  * key_path (nullable): when non-NULL, the private key stored at this path must
  * pair with the leaf (X509_check_private_key) or the call returns NGX_ABORT.
@@ -271,20 +272,22 @@ typedef struct {
  * mid-commit or a partially restored backup can leave a new key beside an old
  * but otherwise perfectly valid chain; without this the chain reads as fresh
  * forever while the serve path refuses the mismatched pair on every handshake.
- * A missing, unparsable or mismatched key all report NGX_ABORT (=> reissue).
- * A persistent permission error while opening key_path reports NGX_ABORT so
- * the scheduler can replace the unusable pair. Other transient open,
- * BIO/system read, or allocation errors report NGX_ERROR, like an unreadable
- * chain. The scheduler backs off rather than letting the chain's age force an
- * ACME reissue. `log` is used to report that
- * failure; pass the caller's cycle/request log.
+ * A missing, unparsable or mismatched key all report NGX_ABORT (=> reissue),
+ * and so does a key serving refuses: not readable (EACCES/EPERM), not a regular
+ * file, accessible by group/other, not owned by our euid, or over 1 MiB. The
+ * whole chain is then held to serving's rules too: at most 1 MiB, and every
+ * certificate after the leaf must parse. Transient open, BIO/system read, or
+ * allocation errors report NGX_ERROR, as for the chain. The scheduler backs off
+ * rather than letting the chain's age force an ACME reissue. `log` is used to
+ * report that failure; pass the caller's cycle/request log.
  */
 ngx_int_t ngx_http_autocert_cert_not_after(const char *path, time_t *out,
     ngx_http_autocert_leaf_info_t *info, const ngx_str_t *verify_name,
     const char *key_path, ngx_log_t *log);
 
-/* As above, but also check the full PEM chain, serving key policy, and the
+/* As above, but also check the full PEM chain, the PEM size limits, and the
  * optional issuance anchor used when this CA originally accepted the order.
+ * A chain that is not readable reports NGX_ERROR here.
  * The caller owns the scratch pool. Only for releasing retained certs. */
 ngx_int_t ngx_http_autocert_reuse_cert_not_after(ngx_pool_t *pool,
     const char *path, time_t *out, ngx_http_autocert_leaf_info_t *info,
@@ -297,6 +300,9 @@ ngx_int_t ngx_http_autocert_read_pem(ngx_pool_t *pool, int fd, off_t fsize,
     ngx_str_t *out);
 ngx_int_t ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path,
     ngx_str_t *out, ngx_log_t *log);
+/* As above, with the level of the refusal lines; *said: one was written. */
+ngx_int_t ngx_http_autocert_read_key_at(ngx_pool_t *pool, const char *path,
+    ngx_str_t *out, ngx_log_t *log, ngx_uint_t level, ngx_uint_t *said);
 
 /* Check the PEM after the leaf; optionally retain intermediates in chain.
  * The caller owns the BIO and any certificates added to the stack. */
