@@ -16,6 +16,7 @@ check on its own. The `.githooks/pre-commit` hook calls
 | `lint-ci-runners.sh` | `.github/workflows/` | fork PRs never select the self-hosted pool; `pull_request_target` forbidden; every `runs-on` names labels that exist, including on workflows no pull request can reach |
 | `lint-ci-ports.sh` | `.github/workflows/`, `.github/actions/` | every port-binding job or composite action declares a distinct `TEST_BASE_PORT` band (or inline `AC_TEST_PORT*`), binds it, and verifies it above the FIRST binding step |
 | `lint-ci-cadence.sh` | `.github/workflows/` | a `workflow_call` member carries no `push:`/`pull_request:` of its own, so it runs once per change rather than twice on two uncancellable concurrency keys (`schedule:` allowed) |
+| `lint-ci-schedules.sh` | `.github/workflows/` | every workflow with a `schedule:` trigger is watched by `notify-scheduled-failure.yml` or has a reason in `SCHEDULE_UNWATCHED` (`workflow_policy.py`), and every watched name belongs to a workflow |
 | `lint-ci-secrets.sh` | `.github/workflows/` | a `workflow_call` member declares the secrets it needs with `required: true`; callers wire them by name and never use `secrets: inherit` |
 | `lint-sync-stamp.sh` | `.github/workflows/`, `.github/scripts/`, `.github/actions/` | every skeleton-shared file carries a current `# sync-sha:` stamp, so an adopter can diff two repos' `--list` output and see exactly what drifted |
 | `lint-docs-drift.sh` | `.github/workflows/`, `.github/CI.md`, `README.md`, `docs/`, `src/` | every workflow documented in `.github/CI.md`, every documented workflow exists; README dead workflow links; `docs/README.md` names every file in `src/`, `docs/ci.md` names every workflow, and the relative links of every `docs/*.md` resolve |
@@ -24,7 +25,7 @@ check on its own. The `.githooks/pre-commit` hook calls
 | `run-all.sh` | all of the above | runs every check, reports once |
 | `install-linters.sh` | — | apt-get → pipx → cpan → upstream binary |
 | `lib.sh` | — | sourced helpers (file selection, missing-tool failure) |
-| `workflow_policy.py` | — | the repo-policy checks the `ci-*`/`docs-drift` wrappers call (`runners`, `ports`, `docs`, `cadence`, `secrets`) |
+| `workflow_policy.py` | — | the repo-policy checks the `ci-*`/`docs-drift` wrappers call (`runners`, `ports`, `docs`, `cadence`, `secrets`, `schedules`) |
 | `selftest.sh` | — | negative controls for the gate itself; run before the linters in `lint.yml` |
 | `fixtures/policy/` | — | trees the policy checks must go RED on — the known bypasses, the runner-label and step-ordering cases, and the four ways a `secrets:` declaration goes wrong; `clean/` and the `-ok` trees must stay GREEN |
 
@@ -44,7 +45,7 @@ that only this repo knows: which self-hosted labels exist, that the runners are
 persistent and shared with the Debian package builds, which port band each job
 owns, that `ci.yml` is the single orchestrator, that a member's secret surface
 is declared at the member, which files an adopter copies, and which file
-documents the pipeline. Each one goes red when a NEW workflow is added without
+documents the pipeline, and which scheduled failures are reported. Each one goes red when a NEW workflow is added without
 a property that every existing workflow happens to have - the case where
 copying an existing file is the only thing between the repo and a regression,
 and nothing enforces the copy.
@@ -366,7 +367,7 @@ Never a blanket disable in a `zizmor.yml`.
 ## In CI
 
 `.github/workflows/lint.yml` runs `install-linters.sh` then
-`LINT_ONLY="ca-log-safety ci-cadence ci-ports ci-runners ci-secrets docs-drift
+`LINT_ONLY="ca-log-safety ci-cadence ci-ports ci-runners ci-schedules ci-secrets docs-drift
 nginx python sh spelling sync-stamp yaml" run-all.sh` — the same entry point as the hook, so a
 clone that never enabled `core.hooksPath` still cannot land a regression.
 `c` is left out of that list: `security-scanners.yml` already runs the same
