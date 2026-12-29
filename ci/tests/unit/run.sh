@@ -299,13 +299,16 @@ done
 # autocert_metrics Prometheus text writer and label escaping
 # (ngx_autocert_metrics_fmt.h), checked by a strict 0.0.4 reader in the test.
 # Header-only; links ONLY ngx_string.o, same idiom as test_pqdue.c above.
-# The sync pass is static in ngx_autocert_metrics.c: slice it, do not copy it.
+# The sync and collect passes are static in ngx_autocert_metrics.c: slice them,
+# do not copy them.
 (
 	# shellcheck source=ci/tests/unit/lib/slice.sh
 	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
 	src="$WORKSPACE/src/ngx_autocert_metrics.c"
+	grep '^#define NGX_AUTOCERT_METRICS_ENTRIES_MAX ' "$src" || exit 1
 	for fn in ngx_autocert_metrics_key_types ngx_autocert_metrics_sync_pass \
-		ngx_autocert_metrics_pq_certid; do
+		ngx_autocert_metrics_pq_certid ngx_autocert_metrics_key_type_name \
+		ngx_autocert_metrics_add_cert ngx_autocert_metrics_collect; do
 		start=$(slice_find_start "$src" "$fn") &&
 			slice_function "$src" "$start" "$fn" || exit 1
 	done
