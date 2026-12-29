@@ -4918,7 +4918,7 @@ check_stored(const char *name, const char *sni, int usable, const char *step)
     acf.renew_before = 3600;
     CHECK(ngx_autocert_name_check(&cycle, &acf, &configured,
                                   NGX_HTTP_AUTOCERT_KEY_P256, NULL, NULL, NULL,
-                                  NULL, NULL) == !usable);
+                                  NULL, NULL, NULL) == !usable);
 
     ngx_memzero(&amcf, sizeof(amcf));
     ngx_memzero(&entry, sizeof(entry));

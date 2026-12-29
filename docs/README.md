@@ -386,7 +386,7 @@ All sources are in `src/`. A `.c` file with a header has its contract in that he
 | `ngx_autocert_ident.h` | Classifies names and IP addresses and maps them to store directory names. |
 | `ngx_autocert_ratecap.h` | Pure rate-limit and wildcard-cover helpers used by the driver. |
 | `ngx_autocert_loadcap.h` | Cap on certificate loads per second per worker on the handshake path. |
-| `ngx_autocert_ari.h` | ACME Renewal Information (RFC 9773) helpers for ML-DSA-65 snapshots. |
+| `ngx_autocert_ari.h` | RFC 9773 helpers for EC, RSA and ML-DSA-65 renewals. |
 | `ngx_autocert_pqdue.h` | Renewal-window arithmetic for ML-DSA-65 snapshots. |
 | `ngx_autocert_tls_caps.c` | Detects which post-quantum features the TLS library offers. |
 | `ngx_autocert_tls_caps.h` | Feature flags and the report of the above. |

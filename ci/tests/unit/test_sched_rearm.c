@@ -13,6 +13,7 @@
 #include <ngx_event.h>
 #include "ngx_http_autocert_conf.h"
 #include "ngx_autocert_shared.h"
+#include "ngx_autocert_ari.h"
 #include <openssl/evp.h>
 #include <stdio.h>
 
@@ -102,6 +103,7 @@ typedef struct {
     ngx_uint_t                   bootstrap_fails;
     ngx_msec_t                   bootstrap_at;
     ngx_autocert_backoff_t      *backoff;
+    ngx_autocert_ari_classic_t  *classic_ari;
     ngx_uint_t                   backoff_n;
     ngx_uint_t                   backoff_nkt;
     ngx_autocert_pqc_attempt_t  *pqc;
@@ -119,6 +121,10 @@ static ngx_cycle_t              *ngx_autocert_cycle;
 static void                     *ngx_autocert_order;
 static void                     *ngx_autocert_ari_pool;
 static void                     *ngx_autocert_pqc_paused;
+static struct {
+    ngx_array_t  *names;
+    ngx_uint_t    index;
+} ngx_autocert_runtime_scan;
 static ngx_event_t               ngx_autocert_sched_timer;
 volatile ngx_msec_t              ngx_current_msec;
 ngx_uint_t  ngx_autocert_runtime_poll_order, ngx_autocert_sched_ca,
@@ -130,7 +136,8 @@ ngx_uint_t  ngx_autocert_runtime_poll_order, ngx_autocert_sched_ca,
     ngx_autocert_pqc_revisit;
 time_t  ngx_autocert_sched_classic_at, ngx_autocert_sched_due_at,
     ngx_autocert_sched_window, ngx_autocert_sched_sweep_start,
-    ngx_autocert_sched_hint;
+    ngx_autocert_sched_hint, ngx_autocert_sched_classic_ari_wake,
+    ngx_autocert_sched_classic_ari_hint;
 
 static void ngx_autocert_sched_pump(ngx_cycle_t *cycle);
 static void ngx_autocert_order_complete(ngx_autocert_order_t *done,
@@ -186,6 +193,18 @@ ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
     return 0;
 }
+
+static ngx_int_t
+ngx_autocert_classic_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_ca_state_t *state, ngx_str_t *name, ngx_uint_t key_type,
+    ngx_autocert_ari_classic_t *hint, ngx_uint_t runtime, time_t *next_at)
+{
+    (void) state;
+    (void) hint;
+    (void) runtime;
+    return ngx_autocert_name_due(cycle, acf, name, key_type, next_at);
+}
+
 
 static ngx_uint_t
 ngx_autocert_pqc_alpn_busy(ngx_autocert_conf_t *acf, ngx_str_t *name)

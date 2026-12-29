@@ -4458,20 +4458,20 @@ ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
     ngx_pool_t *pool, ngx_str_t *certid, time_t *not_before,
     time_t *not_after, ngx_log_t *log)
 {
-    int                         fd, der_len, crit;
+    int                         fd;
     BIO                        *bio = NULL;
     X509                       *leaf = NULL;
-    size_t                      want, need, off, slen;
+    size_t                      want, need, off;
     ssize_t                     n;
-    u_char                     *data, *der = NULL, *p;
+    u_char                     *data;
     ngx_int_t                   rc;
     const char                 *reason;
-    AUTHORITY_KEYID            *akid = NULL;
     ngx_autocert_stat_t         st;
-    const ASN1_INTEGER         *serial;
     ngx_autocert_pq_header_t    h;
     u_char                      path[NGX_MAX_PATH];
     u_char                      buf[NGX_AUTOCERT_PQ_HEADER_MAX];
+    u_char                      id[NGX_AUTOCERT_ARI_CERTID_MAX];
+    ngx_str_t                   encoded = { sizeof(id), id };
 
     if (ngx_autocert_cache_pq_path(path, root, store, 0, log) != NGX_OK) {
         return NGX_DECLINED;
@@ -4564,52 +4564,18 @@ ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
         goto done;
     }
 
-    rc = NGX_DECLINED;
-
-    /* Decoded here, not by X509_get0_authority_key_id(): that one reports a
-     * failed allocation like a missing extension (crit -1). */
-    ERR_clear_error();
-    akid = X509_get_ext_d2i(leaf, NID_authority_key_identifier, &crit, NULL);
-    if (akid == NULL && crit != -1
-        && ngx_http_autocert_openssl_error_transient(0))
-    {
-        rc = NGX_ERROR;
-        goto done;
+    rc = ngx_http_autocert_leaf_certid(leaf, &encoded);
+    if (rc == NGX_OK) {
+        certid->data = ngx_pstrdup(pool, &encoded);
+        if (certid->data == NULL) {
+            rc = NGX_ERROR;
+        } else {
+            certid->len = encoded.len;
+        }
     }
-
-    serial = X509_get0_serialNumber(leaf);
-    if (akid == NULL || akid->keyid == NULL || serial == NULL) {
-        goto done;
-    }
-
-    /* The serial's DER content octets: strip the INTEGER tag and the
-     * short-form length (at most 21 content octets). */
-    der_len = i2d_ASN1_INTEGER(serial, &der);
-    if (der_len < 3 || der[0] != 0x02 || der[1] != (u_char) (der_len - 2)) {
-        rc = der_len <= 0 ? NGX_ERROR : NGX_DECLINED;
-        goto done;
-    }
-    p = der + 2;
-    slen = (size_t) der_len - 2;
-
-    certid->data = ngx_pnalloc(pool, NGX_AUTOCERT_ARI_CERTID_MAX);
-    if (certid->data == NULL) {
-        rc = NGX_ERROR;
-        goto done;
-    }
-
-    certid->len = ngx_autocert_ari_certid(certid->data,
-                                          NGX_AUTOCERT_ARI_CERTID_MAX,
-                                          ASN1_STRING_get0_data(akid->keyid),
-                                          (size_t)
-                                              ASN1_STRING_length(akid->keyid),
-                                          p, slen);
-    rc = certid->len != 0 ? NGX_OK : NGX_DECLINED;
 
 done:
 
-    OPENSSL_free(der);
-    AUTHORITY_KEYID_free(akid);
     X509_free(leaf);
     BIO_free(bio);
     ngx_explicit_memzero(data, need);

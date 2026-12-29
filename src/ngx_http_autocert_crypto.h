@@ -285,6 +285,16 @@ ngx_int_t ngx_http_autocert_cert_not_after(const char *path, time_t *out,
     ngx_http_autocert_leaf_info_t *info, const ngx_str_t *verify_name,
     const char *key_path, ngx_log_t *log);
 
+/* Extract the CertID into a caller buffer (len is capacity on entry).
+ * On failure, returns NGX_DECLINED/NGX_ERROR and sets len to zero. */
+ngx_int_t ngx_http_autocert_leaf_certid(X509 *leaf, ngx_str_t *out);
+
+/* As cert_not_after, with an optional CertID from the same parsed leaf.
+ * CertID extraction failure leaves len zero and preserves the local verdict. */
+ngx_int_t ngx_http_autocert_cert_renewal_info(const char *path, time_t *out,
+    ngx_http_autocert_leaf_info_t *info, const ngx_str_t *verify_name,
+    const char *key_path, ngx_str_t *certid, ngx_log_t *log);
+
 /* As above, but also check the full PEM chain, the PEM size limits, and the
  * optional issuance anchor used when this CA originally accepted the order.
  * A chain that is not readable reports NGX_ERROR here.

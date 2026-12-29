@@ -155,11 +155,13 @@ struct ngx_autocert_order_s {
     ngx_autocert_order_handler_pt    handler;
     void                            *data;
 
-    /* A3.4: optional hook invoked exactly once, when the ACME newOrder POST has
-     * been accepted for sending (a real order against the CA's budget), NOT at
-     * _start (which only launches directory discovery). The driver uses it to
-     * count runtime new-orders against the global rate cap so a pre-newOrder
-     * failure never consumes budget. NULL = not counted (config orders). */
+    /* The driver leaves room for a possible second newOrder before enabling
+     * classical ARI on a runtime order. The CertID is owned by order->pool. */
+    ngx_uint_t                       allow_replaces;
+    ngx_str_t                        replaces;
+
+    /* Count each logical newOrder POST accepted for sending. The account's
+     * badNonce retry is part of the same POST. NULL for configured orders. */
     void                           (*on_new_order)(ngx_autocert_order_t *order);
 
     /* Low-priority PQ orders yield while waiting on local timers so classical

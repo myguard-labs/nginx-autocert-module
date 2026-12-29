@@ -944,6 +944,68 @@ test_set_state(ngx_shm_zone_t *zone)
 
 
 static void
+test_requeue_issued(ngx_shm_zone_t *zone)
+{
+    ngx_autocert_requests_sh_t  *sh;
+    ngx_autocert_request_t      *request;
+    ngx_str_t                    host = S("renew.example.com");
+    ngx_str_t                    absent = S("absent-renew.example.com");
+    ngx_str_t                    invalid = S("");
+    time_t                       now = ngx_time();
+    time_t                       deadline = now + 60;
+    time_t                       last_seen = now - 60;
+    time_t                       last_attempt = now - 30;
+    ngx_uint_t                   i, fails;
+    ngx_uint_t                   states[] = {
+        NGX_AUTOCERT_REQ_FAILED, NGX_AUTOCERT_REQ_REQUESTED
+    };
+
+    CHECK(ngx_autocert_requests_ensure(zone, &host) == NGX_AUTOCERT_REQ_REQUESTED
+          && ngx_autocert_requests_set_state(zone, &host,
+                  NGX_AUTOCERT_REQ_FAILED, deadline) == NGX_OK
+          && ngx_autocert_requests_set_state(zone, &host,
+                  NGX_AUTOCERT_REQ_ISSUED, deadline) == NGX_OK,
+          "requeue: publish a leaf after one failed attempt");
+    sh = ((ngx_slab_pool_t *) zone->shm.addr)->data;
+    request = ngx_autocert_requests_lookup(sh, &host,
+                                  ngx_crc32_long(host.data, host.len));
+    CHECK(request != NULL, "requeue: find issued node");
+    if (request == NULL) {
+        return;
+    }
+
+    request->last_seen = last_seen;
+    CHECK(ngx_autocert_requests_requeue_issued(zone, &host) == NGX_OK
+          && request->state == NGX_AUTOCERT_REQ_REQUESTED
+          && request->next_eligible == 0 && request->available
+          && request->last_seen == last_seen && request->fail_count == 1,
+          "requeue: issued becomes eligible and keeps availability and history");
+
+    for (i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        CHECK(ngx_autocert_requests_set_state(zone, &host, states[i],
+                                              deadline) == NGX_OK,
+              "requeue: record a newer failure or hold");
+        request->last_attempt = last_attempt;
+        fails = request->fail_count;
+        CHECK(ngx_autocert_requests_requeue_issued(zone, &host) == NGX_DECLINED
+              && request->state == states[i]
+              && request->next_eligible == deadline && request->available
+              && request->last_seen == last_seen
+              && request->last_attempt == last_attempt
+              && request->fail_count == fails,
+              "requeue: newer failure or hold keeps state, deadline and history");
+    }
+
+    CHECK(ngx_autocert_requests_requeue_issued(zone, &absent) == NGX_DECLINED
+          && ngx_autocert_requests_state(zone, &absent)
+             == NGX_AUTOCERT_REQ_UNKNOWN,
+          "requeue: an absent host stays absent");
+    CHECK(ngx_autocert_requests_requeue_issued(zone, &invalid) == NGX_ERROR,
+          "requeue: reject an invalid host");
+}
+
+
+static void
 test_issued_backoff(ngx_uint_t new_order)
 {
     ngx_shm_zone_t             *zone;
@@ -1099,6 +1161,8 @@ test_version_mismatch_failsafe(void)
     CHECK(ngx_autocert_requests_set_state(zone, &h,
               NGX_AUTOCERT_REQ_ISSUED, 0) == NGX_ERROR,
           "set_state fail-safes on api_version mismatch");
+    CHECK(ngx_autocert_requests_requeue_issued(zone, &h) == NGX_ERROR,
+          "requeue fails safe on api_version mismatch");
 
     ngx_autocert_test_zone_destroy();
 }
@@ -2565,6 +2629,7 @@ main(void)
     test_reject_charset(zone);
     test_reject_ip_literals(zone);
     test_set_state(zone);
+    test_requeue_issued(zone);
     test_availability(zone);
 
     ngx_autocert_test_zone_destroy();

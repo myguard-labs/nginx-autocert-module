@@ -220,13 +220,13 @@ Limits:
 [renewal window](../README.md#renewal-window) of the module opens. ACME Renewal
 Information (ARI, RFC 9773) is how it says so.
 
-**Choice.** ARI is used for one thing: the stored ML-DSA-65 certificate of the
-separate [PQC](#post-quantum-cryptography-pqc) order. Classical certificates
-renew by their local window and never ask for `renewalInfo`.
+**Choice.** The scheduler fetches ARI for stored classical certificates and
+for the ML-DSA-65 certificate of the separate
+[PQC](#post-quantum-cryptography-pqc) order. Classical hints are tracked
+separately for each CA, name and key family.
 
-**Consequence.** A hint can move the renewal of a PQC certificate earlier, never
-later. A hostile or broken `renewalInfo` answer cannot delay it past the local
-window.
+**Consequence.** A usable hint can bring renewal forward. The local renewal
+window remains the deadline used by the scheduler.
 
 Rules:
 
@@ -251,8 +251,13 @@ How it works (`ngx_autocert_ari_fetch` and `ngx_autocert_ari_done` in
 5. A transport error, `429` or `5xx` concerns the CA as a whole and holds further
    `renewalInfo` fetches to it.
 
-Limit: an early replacement request from the CA is not seen for classical
-certificates. The reason for that restriction is not recorded.
+For a classical replacement order, the module includes `replaces` when the CA
+advertises ARI and the stored predecessor was issued by the same CA and account
+for that name and key family. The module checks this against its publication
+record for the stored chain. First issuance, an unavailable or mismatched
+record, or insufficient runtime order budget uses an ordinary `newOrder`.
+On ACME `409 alreadyReplaced`, the module sends one more `newOrder` without
+`replaces`. Both POSTs count against the runtime order budget when it applies.
 
 ## Certificate keys when a CA refuses one
 

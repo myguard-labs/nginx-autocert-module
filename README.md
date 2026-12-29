@@ -396,6 +396,12 @@ lifetime if that is less. It must be above `0` and at most `89d`, or the load
 fails. Public certificates live about 90 days at most, so a larger value is a
 mistake.
 
+If the CA advertises ACME Renewal Information (ARI), its suggested window can
+bring renewal forward for EC, RSA and separately issued ML-DSA-65 certificates.
+The scheduler takes the earlier date and uses the local window on its own when
+the hint is unavailable.
+See [Renewal information](docs/issuance.md#renewal-information-ari).
+
 ### Handshake load limit
 
 This caps the certificate loads from disk that each worker does per second on

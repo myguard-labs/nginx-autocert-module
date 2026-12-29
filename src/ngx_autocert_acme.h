@@ -130,6 +130,7 @@ struct ngx_autocert_acme_request_s {
      * retry, so the POST was not sent or was explicitly rejected, and the
      * caller may safely try a new order later. */
     ngx_uint_t                    bad_nonce_retry_not_sent;
+    ngx_uint_t                    fresh_nonce; /* usable POST reply nonce */
     /* Then also the seconds that a 429 or 503 answer to newNonce asked to
      * wait; not positive if it did not. */
     ngx_int_t                     nonce_retry_after;

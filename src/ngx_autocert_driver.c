@@ -181,9 +181,10 @@ typedef struct {
     ngx_autocert_backoff_t      *backoff;
     ngx_uint_t                   backoff_n;     /* total slots (names*nkt) */
     ngx_uint_t                   backoff_nkt;   /* keytypes per name (stride) */
+    ngx_autocert_ari_classic_t  *classic_ari;    /* same slots as backoff */
     ngx_autocert_pqc_attempt_t  *pqc;            /* one attempt slot per name */
     time_t                      pqc_retry_after;  /* CA-wide hold */
-    time_t                      ari_hold;   /* PQC-11c: no renewalInfo fetch
+    time_t                      ari_hold;   /* no renewalInfo fetch
                                              * for this CA before this */
 } ngx_autocert_ca_state_t;
 
@@ -208,12 +209,33 @@ typedef struct {
 } ngx_autocert_parked_t;
 
 
-/* PQC-11c: the renewalInfo GET in flight. */
+/* Only the runtime CA uses this bounded worker-local cache. Keep entries
+ * with pending hints or checks; a full bucket uses the local deadline. */
+#define NGX_AUTOCERT_RT_ARI_BUCKETS  256
+#define NGX_AUTOCERT_RT_ARI_WAYS     4
+
+typedef struct {
+    ngx_uint_t                 key_type;
+    ngx_autocert_ari_classic_t  hint;
+} ngx_autocert_rt_ari_t;
+
+static ngx_autocert_rt_ari_t  *ngx_autocert_rt_ari;
+
+/* Keep one issued-name snapshot across runtime ARI completions. A second
+ * pass restarts the snapshot only after the remaining names were checked. */
+static struct {
+    ngx_array_t  *names;
+    ngx_uint_t    index;
+} ngx_autocert_runtime_scan;
+
+
+/* The renewalInfo GET in flight. Exactly one of pq and classic is set. */
 typedef struct {
     ngx_cycle_t                 *cycle;
     ngx_autocert_ca_state_t     *state;
-    ngx_autocert_pqc_attempt_t  *attempt;
-    ngx_str_t                   *name;
+    ngx_autocert_pqc_attempt_t  *pq;
+    ngx_autocert_ari_classic_t  *classic;
+    ngx_str_t                    name;
     ngx_str_t                    certid;    /* the CertID in the URL */
     time_t                       not_before;
     time_t                       not_after;
@@ -1278,6 +1300,8 @@ static ngx_uint_t ngx_autocert_sched_kt;     /* next keytype for that name */
  * nothing constrains it. It only ever falls between full scans, so a stale
  * value costs one extra rescan, never a missed renewal. */
 static time_t               ngx_autocert_sched_classic_at;
+static time_t               ngx_autocert_sched_classic_ari_wake;
+static time_t               ngx_autocert_sched_classic_ari_hint;
 /* Earliest renewal deadline, or transient-read retry time, of a certificate
  * the current classical scan found not due or renewed. One that passes sends
  * the cursor back before the next order (ngx_autocert_sched_recheck); one that
@@ -1367,6 +1391,10 @@ static ngx_msec_t ngx_autocert_sweep_interval(ngx_msec_t ceiling,
 static void ngx_autocert_sched_tighten(void);
 static ngx_int_t ngx_autocert_name_due(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_str_t *name, ngx_uint_t key_type,
+    time_t *next_at);
+static ngx_int_t ngx_autocert_classic_check(ngx_cycle_t *cycle,
+    ngx_autocert_conf_t *acf, ngx_autocert_ca_state_t *state, ngx_str_t *name,
+    ngx_uint_t key_type, ngx_autocert_ari_classic_t *hint, ngx_uint_t runtime,
     time_t *next_at);
 static ngx_int_t ngx_autocert_start_order_for(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_autocert_ca_state_t *state, ngx_str_t *name,
@@ -1619,7 +1647,7 @@ ngx_autocert_ca_backoff_ensure(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     if (state->backoff != NULL && state->backoff_n == n
         && state->backoff_nkt == nkt)
     {
-        return NGX_OK;
+        goto ari;
     }
 
     if (n > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_autocert_backoff_t)) {
@@ -1637,6 +1665,16 @@ ngx_autocert_ca_backoff_ensure(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
     state->backoff_n = n;
     state->backoff_nkt = nkt;
+    state->classic_ari = NULL;
+
+ari:
+
+    if (state->classic_ari == NULL && state->account->renewal_info_url.len != 0
+        && n <= NGX_MAX_SIZE_T_VALUE / sizeof(ngx_autocert_ari_classic_t))
+    {
+        state->classic_ari = ngx_pcalloc(cycle->pool,
+                                n * sizeof(ngx_autocert_ari_classic_t));
+    }
     return NGX_OK;
 }
 
@@ -1682,6 +1720,10 @@ ngx_autocert_sched_rescan(void)
     ngx_autocert_sched_index = 0;
     ngx_autocert_sched_kt = 0;
     ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
+    ngx_autocert_sched_classic_ari_wake = 0;
+    ngx_autocert_sched_classic_ari_hint = 0;
+    /* Rebuild the saved runtime prefix's contributions to these minima. */
+    ngx_autocert_runtime_scan.index = 0;
     ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
     ngx_autocert_sched_mark_ca = 0;
     ngx_autocert_sched_mark_index = 0;
@@ -1773,9 +1815,14 @@ ngx_autocert_sched_try_variant(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return 0;
     }
 
-    if (!ngx_autocert_name_due(cycle, acf, name, key_type,
-                               &next_at))
-    {
+    rc = ngx_autocert_classic_check(cycle, acf, state, name, key_type,
+                state->classic_ari != NULL ? &state->classic_ari[slot] : NULL,
+                0, &next_at);
+    if (rc == NGX_AGAIN) {
+        ngx_autocert_sched_kt--;  /* revisit this leaf after the GET */
+        return 1;
+    }
+    if (rc == 0) {
         ngx_autocert_sched_classic_note(next_at);
         ngx_autocert_sched_due_at =
             ngx_min(ngx_autocert_sched_due_at, next_at);
@@ -1957,8 +2004,12 @@ ngx_autocert_sched_pqc_wake(ngx_autocert_ca_state_t *s, time_t now,
 static time_t
 ngx_autocert_sched_soonest(time_t now, time_t *hint)
 {
-    time_t      soonest = 0;
+    time_t      soonest = ngx_autocert_sched_classic_ari_wake;
     ngx_uint_t  c, i;
+
+    if (ngx_autocert_sched_classic_ari_hint > now) {
+        *hint = ngx_autocert_sched_classic_ari_hint;
+    }
 
     /* If any name under any CA is backing off, wake when the soonest hold
      * expires (so a 60s backoff isn't stuck behind a 12h sweep). */
@@ -2290,7 +2341,7 @@ static ngx_int_t
 ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t *name, ngx_uint_t key_type, ngx_uint_t *available,
     ngx_pool_t *reuse_pool, const ngx_str_t *issuance_anchor,
-    ngx_int_t *read_result, time_t *next_at)
+    ngx_int_t *read_result, time_t *next_at, ngx_autocert_ari_leaf_t *leaf)
 {
     u_char      path[NGX_MAX_PATH];
     u_char      key_path[NGX_MAX_PATH];
@@ -2303,6 +2354,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t   chain;
     ngx_str_t   priv;
     ngx_http_autocert_leaf_info_t  info;
+    ngx_str_t   certid = ngx_null_string;
     u_char      seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
 #if (NGX_AUTOCERT_NO_RENAMEAT2)
     ngx_uint_t  recovered = 0;
@@ -2313,6 +2365,10 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
     if (available != NULL) {
         *available = 0;
+    }
+
+    if (leaf != NULL) {
+        leaf->len = 0;
     }
 
     /* Per-keytype fullchain leaf name: EC keeps the legacy flat name, RSA gets
@@ -2432,6 +2488,11 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
             rc = ngx_http_autocert_reuse_cert_not_after(reuse_pool,
                      (char *) path, &not_after, &info, name,
                      (char *) key_path, issuance_anchor, cycle->log);
+        } else if (leaf != NULL) {
+            certid.data = leaf->id;
+            certid.len = sizeof(leaf->id);
+            rc = ngx_http_autocert_cert_renewal_info((char *) path, &not_after,
+                     &info, name, (char *) key_path, &certid, cycle->log);
         } else {
             rc = ngx_http_autocert_cert_not_after((char *) path, &not_after,
                      &info, name, (char *) key_path, cycle->log);
@@ -2495,6 +2556,13 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
 
     now = ngx_time();
+    if (leaf != NULL && reuse_pool == NULL && info.started
+        && info.not_before > 0 && info.not_before < not_after)
+    {
+        leaf->len = certid.len;
+        leaf->not_before = info.not_before;
+        leaf->not_after = not_after;
+    }
     if (available != NULL && info.started && now < not_after) {
         *available = 1;
     }
@@ -2525,7 +2593,7 @@ ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t *name, ngx_uint_t key_type, time_t *next_at)
 {
     return ngx_autocert_name_check(cycle, acf, name, key_type, NULL, NULL,
-                                   NULL, NULL, next_at);
+                                   NULL, NULL, next_at, NULL);
 }
 
 
@@ -2965,10 +3033,14 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     order->handler = pqc ? ngx_autocert_pqc_complete
                          : ngx_autocert_order_issued;
     order->data = cycle;
-    /* A3.4: only runtime orders count against the global new-order cap; the
-     * hook fires once, when the real newOrder POST is accepted (not here at
-     * launch). */
     order->on_new_order = runtime ? ngx_autocert_rt_order_accounted : NULL;
+    /* This order owns the serial slot through the replacement fallback.
+     * With only one budget slot available, omit the advisory field up front. */
+    order->allow_replaces = !pqc && order->account->renewal_info_url.len != 0
+        && (!runtime || ngx_autocert_rt_window_count(ngx_autocert_rt_order_ring,
+                   NGX_AUTOCERT_RT_ORDER_MAX, ngx_time(),
+                   NGX_AUTOCERT_RT_ORDER_WINDOW)
+            < NGX_AUTOCERT_RT_ORDER_MAX - 1);
     order->on_pause = pqc ? ngx_autocert_pqc_pause : NULL;
     order->on_resume = pqc ? ngx_autocert_pqc_resume : NULL;
     order->on_candidate = pqc ? ngx_autocert_pqc_candidate : NULL;
@@ -3088,7 +3160,7 @@ static void
 ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 {
     ngx_autocert_ari_ctx_t      *ctx = req->data;
-    ngx_autocert_pqc_attempt_t  *attempt = ctx->attempt;
+    ngx_autocert_pqc_attempt_t  *attempt = ctx->pq;
     ngx_cycle_t                 *cycle = ctx->cycle;
     ngx_uint_t                   status;
     const char                  *reason;
@@ -3117,40 +3189,58 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         retry = NGX_AUTOCERT_ARI_RETRY_DEFAULT;
     }
 
-    /* Any outcome but an accepted window falls back to the local window. */
-    attempt->ari_at = 0;
-    attempt->ari_next = ngx_autocert_ari_next_at(attempt, now + retry);
-
-    ngx_autocert_metrics_pq_window(cycle, ctx->name,
-                                   reason == NULL ? start : 0,
-                                   reason == NULL ? end : 0,
-                                   ctx->not_before, ctx->not_after,
-                                   &ctx->certid);
-
-    if (reason == NULL) {
-        /* The hint is for the leaf named in the request, not for whatever
-         * shares its validity later: pqc_due checks this CertID before use. */
-        ngx_memcpy(attempt->ari_id, ctx->certid.data, ctx->certid.len);
-        attempt->ari_id_len = ctx->certid.len;
-        attempt->ari_at = ngx_autocert_ari_pick(start, end, ctx->not_after,
-                              ngx_autocert_pq_jitter_seed(ctx->name->data,
-                                                          ctx->name->len));
-        ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
-                      "autocert: ML-DSA-65 renewal hint for \"%V\": window "
-                      "%T..%T, renew by %T; next check %T", ctx->name,
-                      start, end, ngx_min(attempt->ari_at,
-                                          attempt->ari_local),
-                      attempt->ari_next);
+    if (ctx->classic != NULL) {
+        ctx->classic->valid = (reason == NULL);
+        ctx->classic->start = reason == NULL ? start : 0;
+        ctx->classic->end = reason == NULL ? end : 0;
+        ctx->classic->next = now + retry;
+        if (reason == NULL) {
+            ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                          "autocert: renewal hint for \"%V\": window %T..%T, "
+                          "next check %T", &ctx->name, start, end,
+                          ctx->classic->next);
+        }
 
     } else {
-        /* Transport, rate-limit and server errors are CA-wide. */
-        if (rc != NGX_OK || status == 429 || status >= 500) {
-            ctx->state->ari_hold = now + retry;
+        /* Any outcome but an accepted window falls back to the local window. */
+        attempt->ari_at = 0;
+        attempt->ari_next = ngx_autocert_ari_next_at(attempt, now + retry);
+
+        ngx_autocert_metrics_pq_window(cycle, &ctx->name,
+                                       reason == NULL ? start : 0,
+                                       reason == NULL ? end : 0,
+                                       ctx->not_before, ctx->not_after,
+                                       &ctx->certid);
+
+        if (reason == NULL) {
+            /* The hint is for the leaf named in the request, not for whatever
+             * shares its validity later: pqc_due checks the CertID before use.
+             */
+            ngx_memcpy(attempt->ari_id, ctx->certid.data, ctx->certid.len);
+            attempt->ari_id_len = ctx->certid.len;
+            attempt->ari_at = ngx_autocert_ari_pick(start, end, ctx->not_after,
+                                  ngx_autocert_pq_jitter_seed(ctx->name.data,
+                                                              ctx->name.len));
+            ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                          "autocert: ML-DSA-65 renewal hint for \"%V\": window "
+                          "%T..%T, renew by %T; next check %T", &ctx->name,
+                          start, end, ngx_min(attempt->ari_at,
+                                              attempt->ari_local),
+                          attempt->ari_next);
         }
+    }
+
+    if (rc != NGX_OK || status == 429 || status >= 500) {
+        ctx->state->ari_hold = now + retry;
+    }
+
+    if (reason != NULL) {
         ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
                       "autocert: no usable renewal hint for \"%V\" "
                       "(status %ui, %s); local renewal window, next check %T",
-                      ctx->name, status, reason, attempt->ari_next);
+                      &ctx->name, status, reason,
+                      ctx->classic != NULL ? ctx->classic->next
+                                           : attempt->ari_next);
     }
 
     ngx_autocert_ari_pool = NULL;
@@ -3158,12 +3248,8 @@ ngx_autocert_ari_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     ngx_autocert_pqc_recheck = 1;
 
     if (!ngx_autocert_ari_starting) {
-        /* No order could start during the GET, and the classical cursor sat
-         * at its end meanwhile: a certificate that fell due during the GET
-         * is scanned now, before the PQ cursor resumes (as after a PQ
-         * order). The scan reads every classical certificate and key, so it
-         * runs only once the earliest deadline noted by the last full scan
-         * has passed: otherwise a chain of GETs would repeat it unchanged. */
+        /* Revisit classical names passed by the cursor only when a deadline
+         * has elapsed during the GET. Otherwise continue at the saved slot. */
         if (ngx_time() >= ngx_autocert_sched_classic_at) {
             ngx_autocert_sched_rescan();
         }
@@ -3190,6 +3276,79 @@ ngx_autocert_bootstrap_inflight(void)
 }
 
 
+/* Both renewal paths use one origin-pinned, serialized GET. The pool owns
+ * the URL, the context and the copied name (runtime scan storage can end). */
+static ngx_int_t
+ngx_autocert_ari_request(ngx_cycle_t *cycle, ngx_autocert_ca_state_t *state,
+    ngx_pool_t *pool, ngx_str_t *name, ngx_str_t *certid, time_t nb, time_t na,
+    ngx_autocert_pqc_attempt_t *pq, ngx_autocert_ari_classic_t *classic)
+{
+    u_char                       *p;
+    ngx_str_t                    *base;
+    ngx_int_t                     rc;
+    ngx_autocert_ari_ctx_t        *ctx;
+    ngx_autocert_acme_request_t   *req;
+
+    base = &state->account->renewal_info_url;
+    ctx = ngx_pcalloc(pool, sizeof(ngx_autocert_ari_ctx_t));
+    req = ngx_pcalloc(pool, sizeof(ngx_autocert_acme_request_t));
+    p = ngx_pnalloc(pool, base->len + 1 + certid->len);
+    if (ctx == NULL || req == NULL || p == NULL) {
+        ngx_destroy_pool(pool);
+        return NGX_OK;
+    }
+
+    /* RFC 9773 4.1: renewalInfo "/" CertID; a directory URL that already
+     * ends in "/" must not produce "//". */
+    req->url.data = p;
+    p = ngx_cpymem(p, base->data, base->len);
+    if (base->len == 0 || base->data[base->len - 1] != '/') {
+        *p++ = '/';
+    }
+    p = ngx_cpymem(p, certid->data, certid->len);
+    req->url.len = p - req->url.data;
+
+    ctx->name.len = name->len;
+    ctx->name.data = ngx_pstrdup(pool, name);
+    if (ctx->name.data == NULL) {
+        ngx_destroy_pool(pool);
+        return NGX_OK;
+    }
+
+    ctx->cycle = cycle;
+    ctx->state = state;
+    ctx->pq = pq;
+    ctx->classic = classic;
+    ctx->certid.len = certid->len;
+    ctx->certid.data = p - certid->len;
+    ctx->not_before = nb;
+    ctx->not_after = na;
+
+    req->client = &state->client;
+    req->pool = pool;
+    req->log = cycle->log;
+    ngx_str_set(&req->method, "GET");
+    req->handler = ngx_autocert_ari_done;
+    req->data = ctx;
+
+    ngx_autocert_ari_pool = pool;
+    ngx_autocert_ari_starting = 1;
+    rc = ngx_autocert_acme_request(req);
+    ngx_autocert_ari_starting = 0;
+
+    if (rc != NGX_OK) {
+        /* The transport never called the handler: apply its CA-wide hold
+         * for a transport error here, so the rest of the sweep skips ARI. */
+        state->ari_hold = ngx_time() + NGX_AUTOCERT_ARI_RETRY_DEFAULT;
+        ngx_autocert_ari_pool = NULL;
+        ngx_destroy_pool(pool);
+        return NGX_OK;
+    }
+
+    return ngx_autocert_ari_pool != NULL ? NGX_AGAIN : NGX_DONE;
+}
+
+
 /*
  * Start the renewalInfo GET for a name whose stored snapshot is valid and not
  * due. NGX_AGAIN: in flight (the completion pumps); NGX_DONE: completed
@@ -3201,13 +3360,10 @@ ngx_autocert_ari_fetch(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_autocert_ca_state_t *state, ngx_str_t *name,
     ngx_autocert_pqc_attempt_t *attempt)
 {
-    u_char                       *p;
     time_t                        now, nb, na;
     ngx_int_t                     rc;
-    ngx_str_t                     seg, certid, *base;
+    ngx_str_t                     seg, certid;
     ngx_pool_t                   *pool;
-    ngx_autocert_ari_ctx_t       *ctx;
-    ngx_autocert_acme_request_t  *req;
     u_char                        seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
 
     now = ngx_time();
@@ -3246,55 +3402,143 @@ ngx_autocert_ari_fetch(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return NGX_OK;
     }
 
-    base = &state->account->renewal_info_url;
-    ctx = ngx_pcalloc(pool, sizeof(ngx_autocert_ari_ctx_t));
-    req = ngx_pcalloc(pool, sizeof(ngx_autocert_acme_request_t));
-    p = ngx_pnalloc(pool, base->len + 1 + certid.len);
-    if (ctx == NULL || req == NULL || p == NULL) {
-        ngx_destroy_pool(pool);
-        return NGX_OK;
+    return ngx_autocert_ari_request(cycle, state, pool, name, &certid, nb, na,
+                                    attempt, NULL);
+}
+
+
+static ngx_autocert_ari_classic_t *
+ngx_autocert_runtime_ari_slot(ngx_cycle_t *cycle, ngx_uint_t key_type,
+    const ngx_autocert_ari_leaf_t *leaf, time_t now)
+{
+    ngx_autocert_rt_ari_t  *bucket, *free_slot = NULL;
+    ngx_uint_t             i;
+
+    if (ngx_autocert_rt_ari == NULL) {
+        ngx_autocert_rt_ari = ngx_pcalloc(cycle->pool,
+                  NGX_AUTOCERT_RT_ARI_BUCKETS * NGX_AUTOCERT_RT_ARI_WAYS
+                  * sizeof(ngx_autocert_rt_ari_t));
+        if (ngx_autocert_rt_ari == NULL) {
+            return NULL;
+        }
     }
 
-    /* RFC 9773 4.1: renewalInfo "/" CertID; a directory URL that already
-     * ends in "/" must not produce "//". */
-    req->url.data = p;
-    p = ngx_cpymem(p, base->data, base->len);
-    if (base->len == 0 || base->data[base->len - 1] != '/') {
-        *p++ = '/';
-    }
-    p = ngx_cpymem(p, certid.data, certid.len);
-    req->url.len = p - req->url.data;
+    i = ngx_crc32_short((u_char *) leaf->id, leaf->len)
+        % NGX_AUTOCERT_RT_ARI_BUCKETS;
+    bucket = &ngx_autocert_rt_ari[i * NGX_AUTOCERT_RT_ARI_WAYS];
+    for (i = 0; i < NGX_AUTOCERT_RT_ARI_WAYS; i++) {
+        if (bucket[i].key_type == key_type
+            && ngx_autocert_ari_same_leaf(&bucket[i].hint.leaf, leaf))
+        {
+            return &bucket[i].hint;
+        }
 
-    ctx->cycle = cycle;
-    ctx->state = state;
-    ctx->attempt = attempt;
-    ctx->name = name;
-    ctx->certid = certid;
-    ctx->not_before = nb;
-    ctx->not_after = na;
-
-    req->client = &state->client;
-    req->pool = pool;
-    req->log = cycle->log;
-    ngx_str_set(&req->method, "GET");
-    req->handler = ngx_autocert_ari_done;
-    req->data = ctx;
-
-    ngx_autocert_ari_pool = pool;
-    ngx_autocert_ari_starting = 1;
-    rc = ngx_autocert_acme_request(req);
-    ngx_autocert_ari_starting = 0;
-
-    if (rc != NGX_OK) {
-        /* The transport never called the handler: apply its CA-wide hold
-         * for a transport error here, so the rest of the sweep skips ARI. */
-        state->ari_hold = now + ngx_autocert_ari_retry(NULL, now);
-        ngx_autocert_ari_pool = NULL;
-        ngx_destroy_pool(pool);
-        return NGX_OK;
+        if (free_slot == NULL
+            && (bucket[i].hint.leaf.len == 0
+                || bucket[i].hint.leaf.not_after <= now
+                || (!bucket[i].hint.valid && bucket[i].hint.next <= now)))
+        {
+            free_slot = &bucket[i];
+        }
     }
 
-    return ngx_autocert_ari_pool != NULL ? NGX_AGAIN : NGX_DONE;
+    if (free_slot == NULL) {
+        return NULL;
+    }
+
+    free_slot->key_type = key_type;
+    free_slot->hint.leaf.len = 0;
+    return &free_slot->hint;
+}
+
+
+/* 1 due, 0 local/hinted deadline still ahead, NGX_AGAIN while the GET runs. */
+static ngx_int_t
+ngx_autocert_classic_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_ca_state_t *state, ngx_str_t *name, ngx_uint_t key_type,
+    ngx_autocert_ari_classic_t *hint, ngx_uint_t runtime, time_t *next_at)
+{
+    ngx_autocert_ari_leaf_t  leaf;
+    ngx_pool_t             *pool;
+    ngx_str_t               id;
+    ngx_int_t               rc;
+    time_t                  now, due, check;
+
+    if ((hint == NULL && !runtime) || state->account->renewal_info_url.len == 0)
+    {
+        return ngx_autocert_name_due(cycle, acf, name, key_type, next_at);
+    }
+
+    rc = ngx_autocert_name_check(cycle, acf, name, key_type, NULL, NULL, NULL,
+                                 NULL, next_at, &leaf);
+    if (rc != 0 || leaf.len == 0) {
+        return rc;
+    }
+
+    now = ngx_time();
+    if (runtime) {
+        hint = ngx_autocert_runtime_ari_slot(cycle, key_type, &leaf, now);
+        if (hint == NULL) {
+            return 0;
+        }
+    }
+
+    if (!ngx_autocert_ari_same_leaf(&hint->leaf, &leaf)) {
+        hint->valid = 0;
+        hint->start = 0;
+        hint->end = 0;
+        hint->next = 0;
+        hint->leaf.not_before = leaf.not_before;
+        hint->leaf.not_after = leaf.not_after;
+        hint->leaf.len = leaf.len;
+        ngx_memcpy(hint->leaf.id, leaf.id, leaf.len);
+    }
+
+    due = ngx_autocert_ari_classic_at(hint, &leaf, *next_at,
+                     ngx_autocert_pq_jitter_seed(name->data, name->len));
+    if (due <= now) {
+        return 1;
+    }
+
+    check = ngx_max(hint->next, state->ari_hold);
+    if (check <= now && ngx_autocert_order == NULL
+        && ngx_autocert_ari_pool == NULL)
+    {
+        hint->next = now + NGX_AUTOCERT_ARI_RETRY_DEFAULT;
+        pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, cycle->log);
+        if (pool != NULL) {
+            id.data = leaf.id;
+            id.len = leaf.len;
+            if (ngx_autocert_ari_request(cycle, state, pool, name, &id,
+                                        leaf.not_before, leaf.not_after,
+                                        NULL, hint) == NGX_AGAIN)
+            {
+                return NGX_AGAIN;
+            }
+        }
+
+        due = ngx_autocert_ari_classic_at(hint, &leaf, *next_at,
+                     ngx_autocert_pq_jitter_seed(name->data, name->len));
+        if (due <= now) {
+            return 1;
+        }
+        check = ngx_max(hint->next, state->ari_hold);
+    }
+
+    if (due < *next_at && (ngx_autocert_sched_classic_ari_hint == 0
+                          || due < ngx_autocert_sched_classic_ari_hint))
+    {
+        ngx_autocert_sched_classic_ari_hint = due;
+    }
+    *next_at = due;
+    check = ngx_min(ngx_max(check, now), due);
+    if (ngx_autocert_sched_classic_ari_wake == 0
+        || check < ngx_autocert_sched_classic_ari_wake)
+    {
+        ngx_autocert_sched_classic_ari_wake = check;
+    }
+
+    return 0;
 }
 
 
@@ -3543,10 +3787,8 @@ ngx_autocert_rt_order_record(time_t now)
 }
 
 /*
- * A3.4: order->on_new_order hook for runtime orders. Fires exactly once, from
- * the order flow, when the ACME newOrder POST has been accepted for sending —
- * so the global cap counts real CA orders, not launch attempts that die before
- * newOrder.
+ * A3.4: count a runtime newOrder when accepted for sending. A replacement
+ * fallback is a second newOrder and spends a second budget slot.
  */
 static void
 ngx_autocert_rt_order_accounted(ngx_autocert_order_t *order)
@@ -3678,7 +3920,7 @@ ngx_autocert_runtime_reuse(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
     due = ngx_autocert_name_check(cycle, acf, host, key_type, &available,
                                  pool, &ca[0].ca_conf.issuance_certificate,
-                                 &read_result, NULL);
+                                 &read_result, NULL, NULL);
     ngx_destroy_pool(pool);
 
     if (read_result == NGX_ERROR) {
@@ -3836,7 +4078,8 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
              * the cert, spinning the host on the 300s re-check forever.
              */
             (void) ngx_autocert_name_check(cycle, acf, cover, key_type,
-                                           &available, NULL, NULL, NULL, NULL);
+                                          &available, NULL, NULL, NULL, NULL,
+                                          NULL);
             if (available) {
                 (void) ngx_autocert_requests_set_state(acf->requests_zone, h,
                                                    NGX_AUTOCERT_REQ_ISSUED, 0);
@@ -3959,8 +4202,9 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                                                NGX_AUTOCERT_REQ_FAILED, 0);
     }
 
-    /* Only the regular sweep checks issued certificates. */
-    if (!maintenance) {
+    /* An inline order completion may already have resumed the issued scan
+     * and launched its GET. Let its completion own the saved cursor. */
+    if (!maintenance || ngx_autocert_ari_pool != NULL) {
         ngx_destroy_pool(pool);
         return;
     }
@@ -3979,33 +4223,54 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
      * re-requesting here would only bounce the node back to a 300s defer.
      */
     {
-        ngx_array_t  *issued;
+        ngx_array_t  *issued = ngx_autocert_runtime_scan.names;
         ngx_str_t    *iv;
-        ngx_int_t     m;
         ngx_uint_t    j;
+        time_t        next_at;
 
-        issued = ngx_array_create(pool, 4, sizeof(ngx_str_t));
-        if (issued != NULL) {
-            m = ngx_autocert_requests_list_issued(acf->requests_zone, pool,
-                                                  issued, 0);
-            iv = issued->elts;
-
-            for (j = 0; m > 0 && j < (ngx_uint_t) m; j++) {
-                if (ngx_autocert_name_is_config(&iv[j], NULL)) {
-                    continue; /* config sweep owns this name's renewal */
-                }
-
-                /* Runtime certs are stored under the concrete host (no wildcard
-                 * cover), so name_due stats the right path directly. */
-                if (ngx_autocert_name_due(cycle, acf, &iv[j], key_type, NULL)) {
-                    (void) ngx_autocert_requests_set_state(acf->requests_zone,
-                               &iv[j], NGX_AUTOCERT_REQ_REQUESTED, 0);
-                    ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
-                        "autocert: runtime cert \"%V\" is due for renewal; "
-                        "re-queued", &iv[j]);
-                }
+        if (issued == NULL) {
+            issued = ngx_array_create(pool, 4, sizeof(ngx_str_t));
+            if (issued == NULL
+                || ngx_autocert_requests_list_issued(acf->requests_zone, pool,
+                                                      issued, 0) <= 0)
+            {
+                ngx_destroy_pool(pool);
+                return;
             }
         }
+
+        iv = issued->elts;
+        for (j = ngx_autocert_runtime_scan.index; j < issued->nelts; j++) {
+            if (ngx_autocert_name_is_config(&iv[j], NULL)) {
+                continue; /* config sweep owns this name's renewal */
+            }
+
+            next_at = NGX_MAX_TIME_T_VALUE;
+            n = ngx_autocert_classic_check(cycle, acf, state, &iv[j],
+                                             key_type, NULL, 1, &next_at);
+            if (n == NGX_AGAIN) {
+                ngx_autocert_runtime_scan.names = issued;
+                ngx_autocert_runtime_scan.index = j;
+                if (issued->pool != pool) {
+                    ngx_destroy_pool(pool);
+                }
+                return;
+            }
+            if (n == 1
+                && ngx_autocert_requests_requeue_issued(acf->requests_zone,
+                                                        &iv[j]) == NGX_OK)
+            {
+                ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                    "autocert: runtime cert \"%V\" is due for renewal; "
+                    "re-queued", &iv[j]);
+            }
+        }
+
+        if (issued->pool != pool) {
+            ngx_destroy_pool(issued->pool);
+        }
+        ngx_autocert_runtime_scan.names = NULL;
+        ngx_autocert_runtime_scan.index = 0;
     }
 
     ngx_destroy_pool(pool);             /* host copies no longer needed */
@@ -4872,7 +5137,7 @@ ngx_autocert_seed_restore_entry(void *data, ngx_str_t *host)
 
     (void) ngx_autocert_name_check(cycle, acf, host,
                                   ngx_autocert_seed_key_type, &available,
-                                  NULL, NULL, NULL, NULL);
+                                  NULL, NULL, NULL, NULL, NULL);
     if (!available) {
         /* Cert missing/invalid/expired while the process was down. A valid
          * leaf inside the renewal window remains available. Nothing valid to
@@ -5574,6 +5839,12 @@ ngx_autocert_driver_drop_order(void)
      * request pool. Destroying it here again would be a double free. */
     ngx_autocert_ari_pool = NULL;
     ngx_autocert_ari_starting = 0;
+    ngx_autocert_rt_ari = NULL;
+    if (ngx_autocert_runtime_scan.names != NULL) {
+        ngx_destroy_pool(ngx_autocert_runtime_scan.names->pool);
+        ngx_autocert_runtime_scan.names = NULL;
+        ngx_autocert_runtime_scan.index = 0;
+    }
 }
 
 /* Tear down every per-CA engine (account + bootstrap pool + client). The
