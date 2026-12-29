@@ -17,6 +17,8 @@ ACQUIRED = "autocert: acquired driver lock"
 WAITING = "autocert: ACME driver lock held"
 ARMED = "autocert: ACME driver armed"
 STILL_HELD = "autocert: ACME driver relock still held"
+# Logged once the new cycle of a single-process reload has the driver.
+RELOADED = "autocert: reload (master_process off)"
 # Below the 4s lock retry of a test build: a worker that waits for a pending
 # retry before it exits misses this limit.
 PROMPT_EXIT = 3
@@ -219,6 +221,8 @@ def check_transient(server, shim, root, call, error):
         fault.wait_hits(1)
         wait_for_log(log, error, f"{call} error was not logged")
         process.send_signal(signal.SIGHUP)
+        # The pending retry alone also reaches two attempts.
+        wait_for_log(log, RELOADED, f"reload ignored during the {call} retry")
         fault.wait_hits(2)
         require(ACQUIRED not in log.read_text(), f"{call} fault was not injected")
         fault.clear()
