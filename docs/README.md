@@ -307,7 +307,7 @@ Details: [ci.md](ci.md).
 | Challenges | One type for the whole instance; no other type after a failed validation | [Challenges](issuance.md#challenges) |
 | Challenges | Wildcards only with `dns-01`; `tls-alpn-01` not behind a proxy that ends TLS | [Challenges](issuance.md#challenges) |
 | DNS hooks | Fixed propagation delay; the record is not checked | [DNS hooks](issuance.md#dns-hooks) |
-| Renewal hints (ARI) | Not used for classical certificates | [ARI](issuance.md#renewal-information-ari) |
+| Renewal hints (ARI) | Can only bring a renewal forward, never past the local renewal window | [ARI](issuance.md#renewal-information-ari) |
 | OCSP, revocation | Not supported | [OCSP and revocation](issuance.md#ocsp-and-revocation) |
 | PQC certificates | Experimental builds only, ML-DSA-65 only; no preset CA is known to issue them (December 2026) | [PQC](issuance.md#post-quantum-cryptography-pqc) |
 | Key exchange | Hybrid needs nginx 1.29.2 or Angie 1.12.0, and TLS 1.3 | [PQC](issuance.md#post-quantum-cryptography-pqc) |
@@ -386,7 +386,7 @@ All sources are in `src/`. A `.c` file with a header has its contract in that he
 | `ngx_autocert_ident.h` | Classifies names and IP addresses and maps them to store directory names. |
 | `ngx_autocert_ratecap.h` | Pure rate-limit and wildcard-cover helpers used by the driver. |
 | `ngx_autocert_loadcap.h` | Cap on certificate loads per second per worker on the handshake path. |
-| `ngx_autocert_ari.h` | ACME Renewal Information (RFC 9773) helpers for ML-DSA-65 snapshots. |
+| `ngx_autocert_ari.h` | RFC 9773 helpers for EC, RSA and ML-DSA-65 renewals. |
 | `ngx_autocert_pqdue.h` | Renewal-window arithmetic for ML-DSA-65 snapshots. |
 | `ngx_autocert_tls_caps.c` | Detects which post-quantum features the TLS library offers. |
 | `ngx_autocert_tls_caps.h` | Feature flags and the report of the above. |

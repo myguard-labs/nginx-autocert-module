@@ -27,8 +27,13 @@ driver="$root/src/ngx_autocert_driver.c"
 {
 	sed -n '/^#define NGX_AUTOCERT_PARKED_MAX[[:space:]]/,/^} ngx_autocert_parked_t;/p' "$driver"
 	sed -n '/^static ngx_autocert_parked_t .*ngx_autocert_parked\[/p' "$driver"
+	# The shipped global new-order budget that start_order_for reads.
+	sed -n '/^#define NGX_AUTOCERT_RT_ORDER_MAX[[:space:]]/p
+		/^#define NGX_AUTOCERT_RT_ORDER_WINDOW[[:space:]]/,/)/p
+		/^static time_t .*ngx_autocert_rt_order_ring\[/p' "$driver"
 } >"$build/parked_type.inc"
 grep -q '^} ngx_autocert_parked_t;' "$build/parked_type.inc"
+grep -q 'ngx_autocert_rt_order_ring\[' "$build/parked_type.inc"
 {
 	slice "$root/src/ngx_autocert_order.c" order_dup order_open order_resume
 	slice "$driver" parked_free parked_add parked_find parked_drop \

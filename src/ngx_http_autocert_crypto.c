@@ -7,6 +7,7 @@
 
 #include <ngx_config.h>
 
+#include "ngx_autocert_ari.h"
 #include "ngx_autocert_ident.h" /* ngx_autocert_str_is_ip, _cert_covers */
 #include "ngx_autocert_shared.h"
 #include "ngx_http_autocert_crypto.h"
@@ -1910,6 +1911,61 @@ ngx_http_autocert_chain_refused(const char *path)
 }
 
 
+/* RFC 9773 4.1: extract the AKI keyIdentifier and DER serial. */
+ngx_int_t
+ngx_http_autocert_leaf_certid(X509 *leaf, ngx_str_t *out)
+{
+    size_t               capacity = out->len;
+    int                  crit, der_len;
+    size_t               slen;
+    u_char              *der = NULL, *p;
+    ngx_int_t            rc;
+    AUTHORITY_KEYID     *akid;
+    const ASN1_INTEGER  *serial;
+
+    out->len = 0;
+    rc = NGX_DECLINED;
+
+    /* Decoded here, not by X509_get0_authority_key_id(): that one reports a
+     * failed allocation like a missing extension (crit -1). */
+    ERR_clear_error();
+    akid = X509_get_ext_d2i(leaf, NID_authority_key_identifier, &crit, NULL);
+    if (akid == NULL && crit != -1
+        && ngx_http_autocert_openssl_error_transient(0))
+    {
+        rc = NGX_ERROR;
+        goto done;
+    }
+
+    serial = X509_get0_serialNumber(leaf);
+    if (akid == NULL || akid->keyid == NULL || serial == NULL) {
+        goto done;
+    }
+
+    /* The serial's DER content octets: strip the INTEGER tag and the
+     * short-form length (at most 21 content octets). */
+    der_len = i2d_ASN1_INTEGER(serial, &der);
+    if (der_len < 3 || der[0] != 0x02 || der[1] != (u_char) (der_len - 2)) {
+        rc = der_len <= 0 ? NGX_ERROR : NGX_DECLINED;
+        goto done;
+    }
+    p = der + 2;
+    slen = (size_t) der_len - 2;
+
+    out->len = ngx_autocert_ari_certid(out->data, capacity,
+                   ASN1_STRING_get0_data(akid->keyid),
+                   (size_t) ASN1_STRING_length(akid->keyid), p, slen);
+    rc = out->len != 0 ? NGX_OK : NGX_DECLINED;
+
+done:
+
+    OPENSSL_free(der);
+    AUTHORITY_KEYID_free(akid);
+    ERR_clear_error();
+    return rc;
+}
+
+
 /*
  * With a pool, the whole chain is read at once and every certificate in it must
  * parse, as serving requires. `reuse` adds the checks for a retained cert.
@@ -1918,7 +1974,8 @@ static ngx_int_t
 ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
     const char *path, time_t *out,
     ngx_http_autocert_leaf_info_t *info, const ngx_str_t *verify_name,
-    const char *key_path, const ngx_str_t *anchor, ngx_log_t *log)
+    const char *key_path, const ngx_str_t *anchor, ngx_str_t *certid,
+    ngx_log_t *log)
 {
     int                  fd;
     BIO                 *bio;
@@ -2082,6 +2139,10 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
         }
     }
 
+    if (rc == NGX_OK && certid != NULL) {
+        (void) ngx_http_autocert_leaf_certid(leaf, certid);
+    }
+
     X509_free(leaf);
     return rc;
 }
@@ -2092,12 +2153,23 @@ ngx_http_autocert_cert_not_after(const char *path, time_t *out,
     ngx_http_autocert_leaf_info_t *info, const ngx_str_t *verify_name,
     const char *key_path, ngx_log_t *log)
 {
+    return ngx_http_autocert_cert_renewal_info(path, out, info, verify_name,
+                                               key_path, NULL, log);
+}
+
+
+ngx_int_t
+ngx_http_autocert_cert_renewal_info(const char *path, time_t *out,
+    ngx_http_autocert_leaf_info_t *info, const ngx_str_t *verify_name,
+    const char *key_path, ngx_str_t *certid, ngx_log_t *log)
+{
     ngx_int_t    rc;
     ngx_pool_t  *pool;
 
     if (key_path == NULL) {
         return ngx_http_autocert_cert_check(NULL, 0, path, out, info,
-                                            verify_name, NULL, NULL, log);
+                                            verify_name, NULL, NULL, certid,
+                                            log);
     }
 
     pool = ngx_create_pool(NGX_MIN_POOL_SIZE, log);
@@ -2106,7 +2178,7 @@ ngx_http_autocert_cert_not_after(const char *path, time_t *out,
     }
 
     rc = ngx_http_autocert_cert_check(pool, 0, path, out, info, verify_name,
-                                      key_path, NULL, log);
+                                      key_path, NULL, certid, log);
     ngx_destroy_pool(pool);
 
     return rc;
@@ -2120,5 +2192,5 @@ ngx_http_autocert_reuse_cert_not_after(ngx_pool_t *pool, const char *path,
     const ngx_str_t *anchor, ngx_log_t *log)
 {
     return ngx_http_autocert_cert_check(pool, 1, path, out, info, verify_name,
-                                        key_path, anchor, log);
+                                        key_path, anchor, NULL, log);
 }

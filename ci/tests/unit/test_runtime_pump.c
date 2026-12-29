@@ -15,6 +15,7 @@
 #include "ngx_http_autocert_conf.h"
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_requests.h"
+#include "ngx_autocert_ari.h"
 #include <stdio.h>
 
 #define TTL  100
@@ -32,7 +33,7 @@ static unsigned  failures;
 #undef ngx_time
 #define ngx_time() ((time_t) 1700000000)
 #undef ngx_log_error
-#define ngx_log_error(...)
+#define ngx_log_error(level, ...) (notices += (level) == NGX_LOG_NOTICE)
 #undef ngx_log_debug1
 #define ngx_log_debug1(...)
 #define ngx_create_pool(size, log) (&test_pool)
@@ -62,7 +63,13 @@ typedef struct {
 static ngx_autocert_ca_state_t   ca_state = { 1, &test_pool };
 static ngx_autocert_ca_state_t  *ngx_autocert_ca_states = &ca_state;
 static ngx_uint_t                ngx_autocert_ca_states_n = 1;
+static struct {
+    ngx_array_t  *names;
+    ngx_uint_t    index;
+} ngx_autocert_runtime_scan;
+
 static void                     *ngx_autocert_order;
+static void                     *ngx_autocert_ari_pool;
 static time_t                    ngx_autocert_rt_order_ring[1];
 
 /* The node: 0 is absent. */
@@ -70,6 +77,7 @@ static ngx_uint_t   node_state;
 static time_t       node_age;
 static ngx_str_t    node_host = ngx_string("host.example.com");
 static ngx_uint_t   markers_removed;
+static ngx_uint_t   notices;
 static ngx_int_t    start_result;
 static time_t       node_hold;
 
@@ -78,7 +86,7 @@ static ngx_str_t   *config_name;
 static ngx_uint_t   pair_available;
 static ngx_uint_t   pair_due;
 static ngx_uint_t   config_checks;
-static ngx_uint_t   launches;
+static ngx_uint_t   launches, issued_lists, hold_ari;
 
 /* The rate caps, and an order for the host that waits for its CA. */
 static ngx_uint_t   order_cap, fail_cap;
@@ -87,15 +95,16 @@ static ngx_autocert_parked_t   ticket, *waiting;
 ngx_array_t *
 ngx_array_create(ngx_pool_t *p, ngx_uint_t n, size_t size)
 {
-    static ngx_array_t  arrays[4];
-    static ngx_str_t    items[4];
+    static ngx_array_t  arrays[8];
+    static ngx_str_t    items[8];
     static ngx_uint_t   next;
-    ngx_array_t        *a = &arrays[next % 4];
+    ngx_uint_t          slot = next++ % (sizeof(arrays) / sizeof(arrays[0]));
+    ngx_array_t        *a = &arrays[slot];
 
-    (void) p;
     (void) n;
     CHECK(size == sizeof(ngx_str_t), "arrays of names");
-    a->elts = &items[next++ % 4];
+    a->elts = &items[slot];
+    a->pool = p;
     a->nelts = 0;
     return a;
 }
@@ -143,6 +152,7 @@ ngx_autocert_requests_list_issued(ngx_shm_zone_t *zone, ngx_pool_t *pool,
     (void) zone;
     (void) pool;
     (void) max;
+    issued_lists++;
     if (node_state != NGX_AUTOCERT_REQ_ISSUED) {
         return 0;
     }
@@ -156,9 +166,22 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *zone, ngx_str_t *host,
 {
     (void) zone;
     (void) host;
-    node_hold = next_eligible;
-    node_state = state;
+    if (node_state != NGX_AUTOCERT_REQ_UNKNOWN) {
+        node_hold = next_eligible;
+        node_state = state;
+    }
     return NGX_OK;
+}
+
+ngx_int_t
+ngx_autocert_requests_requeue_issued(ngx_shm_zone_t *zone, ngx_str_t *host)
+{
+    if (node_state != NGX_AUTOCERT_REQ_ISSUED) {
+        return NGX_DECLINED;
+    }
+
+    return ngx_autocert_requests_set_state(zone, host,
+                                           NGX_AUTOCERT_REQ_REQUESTED, 0);
 }
 
 ngx_int_t
@@ -185,7 +208,7 @@ static ngx_int_t
 ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t *name, ngx_uint_t key_type, ngx_uint_t *available,
     ngx_pool_t *reuse_pool, const ngx_str_t *issuance_anchor,
-    ngx_int_t *read_result, time_t *next_at)
+    ngx_int_t *read_result, time_t *next_at, ngx_autocert_ari_leaf_t *leaf)
 {
     (void) cycle;
     (void) acf;
@@ -193,6 +216,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     (void) reuse_pool;
     (void) issuance_anchor;
     (void) read_result;
+    (void) leaf;
     (void) next_at;
     CHECK(name == config_name, "the pair of the covering name is checked");
     config_checks++;
@@ -202,13 +226,21 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
 /* An issued certificate is always due here. */
 static ngx_int_t
-ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
-    ngx_str_t *name, ngx_uint_t key_type, time_t *next_at)
+ngx_autocert_classic_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_ca_state_t *state, ngx_str_t *name, ngx_uint_t key_type,
+    ngx_autocert_ari_classic_t *hint, ngx_uint_t runtime, time_t *next_at)
 {
     (void) cycle;
     (void) acf;
+    (void) state;
+    (void) hint;
+    (void) runtime;
     (void) key_type;
     (void) next_at;
+    if (hold_ari) {
+        hold_ari = 0;
+        return NGX_AGAIN;
+    }
     return name == config_name ? pair_due : 1;
 }
 
@@ -305,10 +337,8 @@ ngx_autocert_runtime_marker_remove(ngx_cycle_t *cycle,
 
 #include "runtime_pump.inc"
 
-/* Run one pump; want is the node's state after it. */
 static void
-pump(ngx_uint_t state, time_t age, time_t ttl, ngx_uint_t maintenance,
-    ngx_int_t start, ngx_uint_t want, const char *what)
+run_pump(time_t ttl, ngx_uint_t maintenance)
 {
     static ngx_log_t       log;
     static ngx_cycle_t     cycle;
@@ -319,14 +349,23 @@ pump(ngx_uint_t state, time_t age, time_t ttl, ngx_uint_t maintenance,
     ngx_memzero(&acf, sizeof(acf));
     acf.requests_zone = &zone;
     acf.runtime_ttl = ttl;
+    ngx_autocert_order = NULL;
+    markers_removed = 0;
+    notices = 0;
+
+    ngx_autocert_sched_pump_runtime(&cycle, &acf, maintenance);
+}
+
+/* Run one pump; want is the node's state after it. */
+static void
+pump(ngx_uint_t state, time_t age, time_t ttl, ngx_uint_t maintenance,
+    ngx_int_t start, ngx_uint_t want, const char *what)
+{
     node_state = state;
     node_age = age;
     node_hold = 0;
     start_result = start;
-    ngx_autocert_order = NULL;
-    markers_removed = 0;
-
-    ngx_autocert_sched_pump_runtime(&cycle, &acf, maintenance);
+    run_pump(ttl, maintenance);
 
     if (node_state != want) {
         printf("FAIL: %s: state %lu, want %lu\n", what,
@@ -403,6 +442,34 @@ evicted(void)
     waiting = NULL;
 }
 
+static void
+suspend_issued_scan(void)
+{
+    issued_lists = 0;
+    hold_ari = 1;
+    pump(NGX_AUTOCERT_REQ_ISSUED, 0, TTL, 1, NGX_OK,
+         NGX_AUTOCERT_REQ_ISSUED, "ARI in flight leaves the issued node alone");
+    CHECK(issued_lists == 1 && ngx_autocert_runtime_scan.names != NULL,
+          "ARI keeps the issued scan across completion");
+}
+
+/* The next pump can see a hold or failure recorded while the GET was pending. */
+static void
+stale_issued_scan(ngx_uint_t state, const char *what)
+{
+    time_t  deadline = ngx_time() + 60;
+
+    suspend_issued_scan();
+    node_state = state;
+    node_hold = deadline;
+
+    run_pump(TTL, 1);
+    CHECK(node_state == state && node_hold == deadline, what);
+    CHECK(notices == 0, "a held or failed node has no renewal notice");
+    CHECK(issued_lists == 1 && ngx_autocert_runtime_scan.names == NULL,
+          "ARI consumes the stale snapshot without relisting");
+}
+
 int
 main(void)
 {
@@ -418,6 +485,8 @@ main(void)
          NGX_AUTOCERT_REQ_FAILED, "a failed launch");
     pump(NGX_AUTOCERT_REQ_ISSUED, TTL, TTL, 1, NGX_OK,
          NGX_AUTOCERT_REQ_REQUESTED, "a due renewal is queued again");
+    CHECK(node_hold == 0 && notices == 1,
+          "a due renewal is immediately eligible and logged");
     pump(NGX_AUTOCERT_REQ_ISSUED, TTL + 1, TTL, 1, NGX_OK, 0,
          "an expired host is not renewed");
 
@@ -431,6 +500,30 @@ main(void)
     covered(0, 0, NGX_AUTOCERT_REQ_REQUESTED, "a pair that cannot be read");
     covered(0, 1, NGX_AUTOCERT_REQ_REQUESTED, "no pair");
     covered(1, 0, NGX_AUTOCERT_REQ_ISSUED, "the pair can be read again");
+
+    suspend_issued_scan();
+    ngx_autocert_ari_pool = &test_pool;
+    pump(NGX_AUTOCERT_REQ_ISSUED, 0, TTL, 1, NGX_OK,
+         NGX_AUTOCERT_REQ_ISSUED, "reentry does not advance the in-flight scan");
+    ngx_autocert_ari_pool = NULL;
+    pump(NGX_AUTOCERT_REQ_ISSUED, 0, TTL, 1, NGX_OK,
+         NGX_AUTOCERT_REQ_REQUESTED, "ARI completion revisits the same host");
+    CHECK(issued_lists == 1 && ngx_autocert_runtime_scan.names == NULL,
+          "completing ARI drains the original snapshot without relisting");
+    CHECK(node_hold == 0 && notices == 1,
+          "ARI completion requeues a still-issued host and logs it");
+
+    stale_issued_scan(NGX_AUTOCERT_REQ_FAILED,
+                      "resumed ARI preserves the failure state and deadline");
+    stale_issued_scan(NGX_AUTOCERT_REQ_REQUESTED,
+                      "resumed ARI preserves the deferred request deadline");
+
+    suspend_issued_scan();
+    node_age = TTL + 1;
+    run_pump(TTL, 1);
+    CHECK(markers_removed == 1 && node_state == NGX_AUTOCERT_REQ_UNKNOWN,
+          "the host evicted before ARI resumes stays absent");
+    CHECK(notices == 0, "an evicted host has no renewal notice");
 
     printf("runtime-pump: %u failures\n", failures);
     return failures ? 1 : 0;

@@ -583,6 +583,7 @@ check_lost_account(void)
 }
 
 
+static ngx_uint_t  fresh_reply_nonce;
 static ngx_uint_t  reply_broken;  /* the status arrived, the body did not */
 
 
@@ -599,6 +600,7 @@ reply(ngx_autocert_order_t *order, ngx_autocert_acme_handler_pt callback,
     req.data = order;
     req.status = status;
     req.nonce_retry_after = nonce_hold;
+    req.fresh_nonce = fresh_reply_nonce;
     req.body_out.data = (u_char *) body;
     req.body_out.len = strlen(body);
     retry_after_header.data = (u_char *) header;
@@ -1348,12 +1350,15 @@ check_offers(void)
 }
 
 
+static void ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
+    ngx_int_t rc);
+static ngx_int_t ngx_autocert_order_get_authz(ngx_autocert_order_t *order);
+
 static void
-ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
-    ngx_int_t rc)
+ngx_autocert_order_load_replaces(ngx_autocert_order_t *order, ngx_pool_t *scratch)
 {
-    (void) req; (void) rc;
-    abort();
+    (void) scratch;
+    ngx_str_set(&order->replaces, "AQID.AIE");
 }
 
 
@@ -1369,6 +1374,95 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t kind)
 
 
 #include "order_directory.inc"
+
+
+static unsigned  new_order_charged;
+
+static void
+count_new_order(ngx_autocert_order_t *order)
+{
+    (void) order;
+    new_order_charged++;
+}
+
+
+static int
+check_replaces(const char *label, const char *directory, ngx_uint_t status,
+    const char *problem, unsigned expect_replaces, unsigned expect_retry,
+    ngx_uint_t fresh)
+{
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+    int                     ok;
+
+    ngx_str_set(&order.domain, "a.example.com");
+    ngx_str_set(&account.renewal_info_url, "https://ca.example/ari");
+    order.account = &account;
+    order.log = &test_log;
+    order.pool = ngx_create_pool(4096, &test_log);
+    assert(order.pool != NULL);
+    order.allow_replaces = 1;
+    order.on_new_order = count_new_order;
+    posts = new_order_charged = 0;
+
+    reply(&order, ngx_autocert_order_directory_done, 200, directory, NULL, 0);
+    ok = posts == 1 && new_order_charged == 1
+         && !!strstr(posted, "\"replaces\":\"AQID.AIE\"") == expect_replaces;
+
+    ngx_str_set(&account.nonce, "stored-nonce");
+    fresh_reply_nonce = fresh;
+    reply(&order, ngx_autocert_order_new_order_done, status, problem,
+          status == 429 ? "120" : NULL, 0);
+    fresh_reply_nonce = 0;
+    ok = ok && posts == 1 + expect_retry && new_order_charged == posts;
+    if (expect_retry) {
+        ok = ok && actions == 0 && order.replaces.len == 0
+             && (account.nonce.len != 0) == fresh
+             && strstr(posted, "\"replaces\"") == NULL;
+        reply(&order, ngx_autocert_order_new_order_done, 409, problem, NULL, 0);
+        ok = ok && actions == FAILED && posts == 2 && new_order_charged == 2;
+    } else {
+        ok = ok && actions == FAILED;
+    }
+    if (status == 429) {
+        ok = ok && order.retry_after == test_time.sec + 120;
+    }
+    ngx_destroy_pool(order.pool);
+    printf("%s %s (posts=%u, charges=%u)\n", ok ? "PASS" : "FAIL",
+           label, posts, new_order_charged);
+    return !ok;
+}
+
+
+static int
+check_replacement_orders(void)
+{
+    const char *ari = "{\"newOrder\":\"https://ca.example/new\","
+                      "\"renewalInfo\":\"https://ca.example/ari\"}";
+    const char *no_ari = "{\"newOrder\":\"https://ca.example/new\"}";
+    const char *other = "{\"newOrder\":\"https://ca.example/new\","
+                        "\"renewalInfo\":\"https://other.example/ari\"}";
+    const char *replaced = "{\"type\":"
+                           "\"urn:ietf:params:acme:error:alreadyReplaced\"}";
+    int         failed;
+
+    failed = check_replaces("409 retries exactly once using the fresh nonce",
+                            ari, 409, replaced, 1, 1, 1);
+    failed |= check_replaces("409 without a usable nonce clears the spent nonce",
+                             ari, 409, replaced, 1, 1, 0);
+    failed |= check_replaces("429 keeps Retry-After and makes no fallback POST",
+                             ari, 429, replaced, 1, 0, 0);
+    failed |= check_replaces("an unrelated 409 makes no fallback POST",
+                             ari, 409, "{\"type\":\"alreadyReplaced\"}", 1, 0, 0);
+    failed |= check_replaces("409 with duplicate problem type makes no fallback",
+                             ari, 409, "{\"type\":\"other\",\"type\":\"urn:ietf:"
+                             "params:acme:error:alreadyReplaced\"}", 1, 0, 0);
+    failed |= check_replaces("directory without ARI omits replaces",
+                             no_ari, 409, replaced, 0, 0, 0);
+    failed |= check_replaces("directory with changed ARI origin omits replaces",
+                             other, 409, replaced, 0, 0, 0);
+    return failed;
+}
 
 
 #define DIRECTORY(meta)                                                       \
@@ -1593,5 +1687,5 @@ main(void)
     return failed | check_offers() | check_poll_holds() | check_cert_urls()
            | check_lost_account() | check_holds() | check_waits()
            | check_wait_cap() | check_budgets() | check_resumes()
-           | check_refinalize() | check_profiles();
+           | check_refinalize() | check_profiles() | check_replacement_orders();
 }

@@ -168,12 +168,6 @@ static void ngx_autocert_account_renonce_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc);
 
 
-static ngx_int_t
-ngx_autocert_account_set_nonce(ngx_autocert_account_t *acct, ngx_str_t *nonce)
-{
-    acct->nonce = *nonce;
-    return NGX_OK;
-}
 
 
 #include "bootstrap_delay.inc"
@@ -563,17 +557,74 @@ test_unsent_request(void)
         req.pool = ngx_create_pool(1024, &test_log);
         req.body_out.data = (u_char *) nonce_error;
         req.body_out.len = sizeof(nonce_error) - 1;
-        ngx_str_set(&delay, "7");       /* the model: the nonce header */
+        ngx_str_set(&delay, "Bw");      /* the model: the nonce header */
         reply_delay = i == 0 ? &delay : NULL;
         request = NULL;
         ngx_autocert_account_post_done(&req, NGX_OK);
         check(request != NULL && acct.post_fail_req == NULL,
               "badNonce retry not tried or not failed");
         check(acct.answered == 1, "badNonce answer lost by an unsent retry");
+        if (acct.nonce_pool != NULL) {
+            (ngx_destroy_pool)(acct.nonce_pool);
+        }
     }
 
     real_pools = 0;
     request_rc = NGX_OK;
+}
+
+
+static ngx_uint_t  reply_nonce_is_fresh;
+
+static void
+capture_post_nonce(ngx_autocert_acme_request_t *req, ngx_int_t rc)
+{
+    check(rc == NGX_OK, "409 response did not complete as a POST");
+    reply_nonce_is_fresh = req->fresh_nonce;
+    (ngx_destroy_pool)(req->pool);
+}
+
+
+static void
+test_post_reply_nonce(void)
+{
+    ngx_autocert_account_t       acct = {0};
+    ngx_autocert_acme_request_t  req = {0};
+    ngx_str_t                    invalid = ngx_string("a=b");
+    ngx_str_t                    valid = ngx_string("AQID");
+
+    acct.log = &test_log;
+    acct.post_handler = capture_post_nonce;
+    acct.post_data = &acct;
+    req.status = 409;
+    real_pools = 1;
+
+    req.pool = ngx_create_pool(1024, &test_log);
+    req.data = &acct;
+    reply_delay = NULL;
+    ngx_autocert_account_post_done(&req, NGX_OK);
+    check(!reply_nonce_is_fresh, "absent Replay-Nonce was accepted");
+
+    req.pool = ngx_create_pool(1024, &test_log);
+    req.data = &acct;
+    reply_delay = &invalid;
+    ngx_autocert_account_post_done(&req, NGX_OK);
+    check(!reply_nonce_is_fresh && acct.nonce.len == 0,
+          "invalid Replay-Nonce was accepted");
+
+    req.pool = ngx_create_pool(1024, &test_log);
+    req.data = &acct;
+    reply_delay = &valid;
+    ngx_autocert_account_post_done(&req, NGX_OK);
+    check(reply_nonce_is_fresh && acct.nonce.len == valid.len
+          && ngx_memcmp(acct.nonce.data, valid.data, valid.len) == 0,
+          "valid Replay-Nonce was unavailable to the next POST");
+
+    if (acct.nonce_pool != NULL) {
+        (ngx_destroy_pool)(acct.nonce_pool);
+    }
+    reply_delay = NULL;
+    real_pools = 0;
 }
 
 
@@ -652,7 +703,7 @@ test_no_nonce(void)
     }
 
     /* With a nonce the POST goes out, and its own answer counts. */
-    ngx_str_set(&delay, "7");       /* the model gives it for any header */
+    ngx_str_set(&delay, "Bw");      /* the model gives it for any header */
     reply_delay = &delay;
     request_rc = NGX_OK;
     acct.log = &test_log;
@@ -663,7 +714,7 @@ test_no_nonce(void)
     req.pool = malloc(sizeof(ngx_pool_t));
     pools++;
     ngx_autocert_account_renonce_done(&req, NGX_OK);
-    check(request != NULL && acct.nonce.len == 1,
+    check(request != NULL && acct.nonce.len == delay.len,
           "POST not sent with the nonce");
     check(!acct.answered, "answer to newNonce counted for the POST");
     ngx_memzero(&reserved, sizeof(reserved));
@@ -672,6 +723,7 @@ test_no_nonce(void)
     check(!acct.answered, "unanswered POST counted as answered");
     (ngx_destroy_pool)(request->pool);
     (ngx_destroy_pool)(acct.post_pool);
+    (ngx_destroy_pool)(acct.nonce_pool);
 }
 
 
@@ -756,6 +808,7 @@ main(void)
     test_request_start();
     test_no_nonce();
     test_unsent_request();
+    test_post_reply_nonce();
     test_error_type();
     check(accounts == 0 && pools == 0, "accounts left");
 

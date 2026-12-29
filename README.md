@@ -396,6 +396,12 @@ lifetime if that is less. It must be above `0` and at most `89d`, or the load
 fails. Public certificates live about 90 days at most, so a larger value is a
 mistake.
 
+If the CA advertises ACME Renewal Information (ARI), its suggested window can
+bring renewal forward for EC, RSA and separately issued ML-DSA-65 certificates.
+The scheduler takes the earlier date and uses the local window on its own when
+the hint is unavailable.
+See [Renewal information](docs/issuance.md#renewal-information-ari).
+
 ### Handshake load limit
 
 This caps the certificate loads from disk that each worker does per second on
@@ -1302,17 +1308,17 @@ without an eligible PQ path keep EC/RSA. Selection uses the cache and reads no
 extra files.
 
 **Renewal.** The stored standalone snapshot decides when a name gets its next PQ
-order; `autocert_renew_before` does not apply. notAfter is the earliest expiry of
-the leaf and its stored intermediates. With lifetime L = notAfter - notBefore, the
-window is W = L/3, clamped to 60 seconds .. 30 days. A name is due at
-notAfter - W, earlier by a per-name jitter of up to W/10, and never later than
-five minutes before notAfter. A CA renewal hint (ARI, RFC 9773) can move a PQ
-renewal earlier, never later; classical renewals do not use ARI. A missing or
-unusable snapshot is due at once. A snapshot whose notBefore is more than five
-minutes ahead is not renewed before it is valid. A restart reads the snapshot
-again. A failed order, or one that leaves the name due, takes the next backoff
-step. When the CA declines the PQ order (profile not advertised or
-`invalidProfile`), the name is not asked again for 12 hours.
+order; `autocert_renew_before` does not apply. notAfter is the earliest expiry
+of the leaf and its stored intermediates. With lifetime L = notAfter -
+notBefore, the window is W = L/3, clamped to 60 seconds .. 30 days. A name is
+due at notAfter - W, earlier by a per-name jitter of up to W/10, and never later
+than five minutes before notAfter. A CA renewal hint (ARI, RFC 9773) can move a
+PQ renewal earlier, never later. A missing or unusable snapshot is due at once.
+A snapshot whose notBefore is more than five minutes ahead is not renewed before
+it is valid. A restart reads the snapshot again. A failed order, or one that
+leaves the name due, takes the next backoff step. When the CA declines the PQ
+order (profile not advertised or `invalidProfile`), the name is not asked again
+for 12 hours.
 
 ### Lab: account key rollover
 

@@ -21,11 +21,17 @@ static int test_renameat(int, const char *, int, const char *);
 #define renameat test_renameat
 #endif
 #include "ngx_autocert_order.h"
+#include "ngx_autocert_ari.h"
+#include "ngx_http_autocert_crypto.h"
 #include "ngx_http_autocert_conf.h"
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_requests.h"
 #include "ngx_autocert_metrics.h"
 #include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/sha.h>
+#include <openssl/x509v3.h>
 #include <assert.h>
 #include <grp.h>
 #include <stdio.h>
@@ -524,6 +530,32 @@ static ino_t owner_unknown;
      owner_unknown != 0 && (st)->st_ino == owner_unknown ? NGX_ERROR          \
      : (st)->st_uid == geteuid() ? NGX_OK : NGX_DECLINED)
 
+static u_char *
+test_pstrdup(ngx_pool_t *pool, ngx_str_t *value)
+{
+    u_char  *copy = test_alloc(pool, value->len);
+
+    ngx_memcpy(copy, value->data, value->len);
+    return copy;
+}
+
+
+int
+ngx_http_autocert_no_passphrase_cb(char *buf, int size, int rwflag, void *u)
+{
+    (void) buf; (void) size; (void) rwflag; (void) u;
+    return 0;
+}
+
+
+ngx_int_t
+ngx_http_autocert_openssl_error_transient(ngx_err_t err)
+{
+    return err == ENOMEM;
+}
+
+
+#define ngx_pstrdup test_pstrdup
 #include "runtime_store.inc"
 
 static void
@@ -1799,19 +1831,154 @@ test_foreign_real(const char *base, ngx_cycle_t *cycle)
     assert(seteuid(0) == 0 && setegid(gid) == 0);
 }
 
+/* A real X.509 leaf with a synthetic issuer identifier and serial. */
+static BIO *
+test_ari_chain(ngx_uint_t rsa, long serial)
+{
+    static const u_char  aki_bytes[] = {1, 2, 3};
+    BIO                 *pem;
+    EVP_PKEY            *key;
+    X509                *leaf;
+    X509_NAME           *subject;
+    AUTHORITY_KEYID     *aki;
+
+    key = rsa ? EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t) 2048)
+              : EVP_PKEY_Q_keygen(NULL, NULL, "EC", "prime256v1");
+    leaf = X509_new();
+    aki = AUTHORITY_KEYID_new();
+    pem = BIO_new(BIO_s_mem());
+    assert(key != NULL && leaf != NULL && aki != NULL && pem != NULL);
+    subject = X509_get_subject_name(leaf);
+    assert(X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                    (const u_char *) "marker.example", -1, -1, 0) == 1);
+    assert(X509_set_version(leaf, 2) == 1);
+    assert(X509_set_issuer_name(leaf, subject) == 1);
+    assert(X509_set_pubkey(leaf, key) == 1);
+    assert(ASN1_INTEGER_set(X509_get_serialNumber(leaf), serial) == 1);
+    assert(X509_gmtime_adj(X509_getm_notBefore(leaf), -60) != NULL);
+    assert(X509_gmtime_adj(X509_getm_notAfter(leaf), 86400) != NULL);
+    aki->keyid = ASN1_OCTET_STRING_new();
+    assert(aki->keyid != NULL);
+    assert(ASN1_OCTET_STRING_set(aki->keyid, aki_bytes, sizeof(aki_bytes)) == 1);
+    assert(X509_add1_ext_i2d(leaf, NID_authority_key_identifier, aki, 0,
+                            X509V3_ADD_DEFAULT) == 1);
+    assert(X509_sign(leaf, key, EVP_sha256()) > 0);
+    assert(PEM_write_bio_X509(pem, leaf) == 1);
+
+    AUTHORITY_KEYID_free(aki);
+    X509_free(leaf);
+    EVP_PKEY_free(key);
+    return pem;
+}
+
+
+static void
+test_ari_use_chain(ngx_autocert_order_t *order, BIO *pem)
+{
+    char  *bytes;
+
+    order->cert_chain.len = (size_t) BIO_get_mem_data(pem, &bytes);
+    order->cert_chain.data = (u_char *) bytes;
+}
+
+
+static int
+has_predecessor(ngx_autocert_order_t *order, const char *want)
+{
+    ngx_str_null(&order->replaces);
+    ngx_autocert_order_load_replaces(order, order->pool);
+    if (want == NULL) {
+        return order->replaces.len == 0;
+    }
+    return order->replaces.len == strlen(want)
+           && memcmp(order->replaces.data, want, order->replaces.len) == 0;
+}
+
+
+static void
+test_ari_provenance(char *path, int certbot, ngx_cycle_t *cycle)
+{
+    ngx_autocert_order_t  order, renew;
+    const ngx_str_t       dir = ngx_string("https://ca.example/directory");
+    const ngx_str_t       kid = ngx_string("https://ca.example/account/1");
+    BIO                  *ec, *rsa;
+    int                   cfd, fd;
+
+    assert(mkdir(path, 0700) == 0);
+    init_order(&order, cycle, path, certbot, 0);
+    renew = order;  /* a new order context reads the durable record */
+    order.directory_url = renew.directory_url = dir;
+    order.account->kid = kid;
+    ngx_str_set(&order.cert_key_pem, "fixture only\n");
+
+    CHECK(has_predecessor(&renew, NULL), "first issuance has no predecessor");
+    ec = test_ari_chain(0, 129);
+    test_ari_use_chain(&order, ec);
+    CHECK(ngx_autocert_order_store(&order) == NGX_OK, "publish untracked EC leaf");
+    CHECK(has_predecessor(&renew, NULL), "bare imported leaf has no provenance");
+
+    ngx_str_set(&order.account->renewal_info_url, "https://ca.example/ari");
+    CHECK(ngx_autocert_order_store(&order) == NGX_OK, "publish EC with provenance");
+    CHECK(has_predecessor(&renew, "AQID.AIE"), "EC predecessor retains DER sign octet");
+
+    order.key_type = renew.key_type = NGX_HTTP_AUTOCERT_KEY_RSA2048;
+    rsa = test_ari_chain(1, 42);
+    test_ari_use_chain(&order, rsa);
+    CHECK(ngx_autocert_order_store(&order) == NGX_OK, "publish RSA with provenance");
+    CHECK(has_predecessor(&renew, "AQID.Kg"), "RSA predecessor uses RSA leaf");
+    renew.key_type = NGX_HTTP_AUTOCERT_KEY_P256;
+    CHECK(has_predecessor(&renew, "AQID.AIE"), "RSA renewal preserves EC provenance");
+
+    ngx_str_set(&renew.directory_url, "https://other.example/directory");
+    CHECK(has_predecessor(&renew, NULL), "another CA cannot use EC provenance");
+    renew.directory_url = dir;
+    ngx_str_set(&order.account->kid, "https://ca.example/account/2");
+    CHECK(has_predecessor(&renew, NULL), "another account cannot use EC provenance");
+    order.account->kid = kid;
+
+    BIO_free(ec);
+    ec = test_ari_chain(0, 129);
+    test_ari_use_chain(&order, ec);
+    cfd = container_fd(path, certbot);
+    fd = openat(cfd, "marker.example/fullchain.pem",
+                 O_WRONLY | O_TRUNC | O_NOFOLLOW);
+    assert(fd >= 0);
+    assert(write(fd, order.cert_chain.data, order.cert_chain.len)
+           == (ssize_t) order.cert_chain.len);
+    assert(close(fd) == 0);
+    assert(close(cfd) == 0);
+    CHECK(has_predecessor(&renew, NULL), "stale provenance cannot name changed leaf bytes");
+    ngx_str_null(&order.account->renewal_info_url);
+    BIO_free(ec);
+    BIO_free(rsa);
+    while (allocation_count) {
+        free(allocations[--allocation_count]);
+    }
+}
+
+
 int
 main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 2 || (argc == 3 && strcmp(argv[2], "--ari") == 0));
     setvbuf(stdout, NULL, _IONBF, 0);
     ngx_log_t log = {0};
     ngx_cycle_t cycle = {0};
     cycle.log = &log;
+    char path[1024];
+    int len;
+    for (int certbot = 0; certbot < 2; certbot++) {
+        len = snprintf(path, sizeof(path), "%s/ari-%d", argv[1], certbot);
+        assert(len >= 0 && len < (int) sizeof(path));
+        test_ari_provenance(path, certbot, &cycle);
+    }
+    if (argc == 3) {
+        printf("ARI provenance: %u failures\n", failures);
+        return failures ? 1 : 0;
+    }
     test_poll_completion(&cycle);
     test_poll_tighten(&cycle);
     test_retry_after_holds(&cycle);
-    char path[1024];
-    int len;
     for (int certbot = 0; certbot < 2; certbot++) {
         for (unsigned mode = 0; mode < 3; mode++) {
             len = snprintf(path, sizeof(path), "%s/renew-%d-%u", argv[1],

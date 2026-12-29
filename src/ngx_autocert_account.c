@@ -3004,6 +3004,7 @@ ngx_autocert_account_post_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
      * caller's own context back through req->data so the caller's handler sees
      * what it passed to ngx_autocert_account_post(). That handler can end the
      * order and free a lost account: acct is not valid after it. */
+    req->fresh_nonce = fresh;
     req->data = acct->post_data;
 
     if (acct->post_handler) {
