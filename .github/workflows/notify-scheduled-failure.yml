@@ -1,4 +1,4 @@
-# sync-sha: 502ec0641ed59b694a34e395a800303b9512a10a19bc374bc4afb522dffa9caa
+# sync-sha: 6e8fef2658c04fb689826e4ee695bafdbd79371dd596fdaf5da04e1f9ff986a4
 name: Notify scheduled job failure
 
 # Split out of build-test.yml (PR #285): a job inside a workflow_call member
@@ -20,6 +20,13 @@ name: Notify scheduled job failure
 # needs.*.result is NOT available under workflow_run (there is no `needs:`
 # graph — this workflow doesn't run those jobs), so per-job results are
 # queried from the Actions API instead, which needs only `actions: read`.
+#
+# The `workflows:` list below holds the exact `name:` of every workflow with a
+# `schedule:` trigger whose failure nothing else reliably reports. This also
+# covers a lost runner: no step of the lost job can run, but this workflow runs
+# on a hosted runner after the run has concluded. A scheduled workflow left out
+# needs a reason in SCHEDULE_UNWATCHED in ci/linter/workflow_policy.py;
+# ci/linter/lint-ci-schedules.sh fails otherwise.
 
 # workflow_run is flagged by zizmor's dangerous-triggers audit because it is
 # commonly paired with checking out and executing the triggering ref's code
@@ -29,7 +36,13 @@ name: Notify scheduled job failure
 # conclusion) and queries the run's job list over the read-only Actions API.
 on: # zizmor: ignore[dangerous-triggers] no checkout, no execution of triggering-ref code -- see comment above
   workflow_run:
-    workflows: ["Build & Test"]
+    workflows:
+      - "Build & Test"
+      - "CI Deep"
+      - "ASan"
+      - "CodeQL"
+      - "Bump versions"
+      - "Magnolia live"
     types: [completed]
 
 concurrency:
@@ -42,9 +55,9 @@ permissions:
 jobs:
   notify-scheduled-failure:
     name: Notify scheduled job failure
-    # Only act on a scheduled Build & Test run, and only on genuine failure or
-    # timeout. A cancelled run (e.g. superseded by a newer push via
-    # build-test.yml's own concurrency group) is not a rot signal and must not
+    # Only act on a scheduled run of a watched workflow, and only on genuine failure or
+    # timeout. A cancelled run (e.g. superseded by a newer push via the
+    # workflow's own concurrency group) is not a rot signal and must not
     # open a tracking issue. `success`/`skipped`/`cancelled` all fall through.
     # `timed_out` is treated as a failure: a job hitting its timeout-minutes on
     # the unwatched scheduled lane is exactly the rot this notifier catches.
@@ -71,9 +84,9 @@ jobs:
           WORKFLOW_RUN_URL="${GH_SERVER}/${GH_REPO}/actions/runs/${RUN_ID}"
 
           # Per-job results: needs.*.result does not exist under workflow_run
-          # (this workflow never runs validation/resolve-stable/
-          # build-nginx-stable itself), so query the triggering run's jobs
-          # directly. actions: read is sufficient for this endpoint.
+          # (this workflow never runs the triggering run's jobs itself), so
+          # query that run's jobs directly. actions: read is sufficient for
+          # this endpoint.
           JOB_RESULTS=$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs" \
             --jq '[.jobs[] | "\(.name)=\(.conclusion)"] | join(", ")')
 

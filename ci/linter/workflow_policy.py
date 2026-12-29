@@ -8,6 +8,7 @@
     ci/linter/workflow_policy.py docs        .github/CI.md <-> workflows drift
     ci/linter/workflow_policy.py cadence     one PR entry point per member
     ci/linter/workflow_policy.py secrets     typed per-member secrets, no inherit
+    ci/linter/workflow_policy.py schedules   scheduled failures reach the notifier
 
 Each subcommand is wrapped by a ci/linter/lint-*.sh so run-all.sh picks it up by
 glob and a human can select it with LINT_ONLY. Exit: 0 clean, 1 findings,
@@ -1106,12 +1107,97 @@ def check_secrets() -> int:
     )
 
 
+# --------------------------------------------------------------------------
+# schedules
+
+
+NOTIFIER = "notify-scheduled-failure.yml"
+
+# Scheduled workflows the notifier deliberately does not watch, by `name:`, each
+# with its reason.
+SCHEDULE_UNWATCHED = {
+    "Dependabot update verification": (
+        "half-hourly cron, so a persisting API error would add a comment on "
+        "every run; a held update stays visible as an open pull request"
+    ),
+}
+
+
+def _watched_names(doc: dict) -> list[str]:
+    """The notifier's `on.workflow_run.workflows` list; empty if it has none."""
+    node = doc.get("on", doc.get(True))
+    run = node.get("workflow_run") if isinstance(node, dict) else None
+    listed = run.get("workflows") if isinstance(run, dict) else None
+    return [str(w) for w in listed] if isinstance(listed, list) else []
+
+
+def _reports_completed(doc: dict) -> bool:
+    """False if `on.workflow_run.types` is set and leaves out `completed`.
+
+    Without `types`, GitHub sends every activity type.
+    """
+    node = doc.get("on", doc.get(True))
+    run = node.get("workflow_run") if isinstance(node, dict) else None
+    if not isinstance(run, dict) or "types" not in run:
+        return True
+    types = run["types"]
+    return "completed" in (types if isinstance(types, list) else [types])
+
+
+def check_schedules() -> int:
+    """Every scheduled workflow is watched by the notifier or listed with a reason.
+
+    Nobody opens a scheduled run, and a step inside the run cannot report a lost
+    runner. `workflow_run` matches by workflow `name:`, and a name that matches
+    nothing is silently ignored by GitHub, so that fails too.
+    """
+    errors: list[str] = []
+    names: set[str] = set()
+    scheduled: list[tuple[str, str | None]] = []
+    watched: list[str] = []
+    for path in workflows():
+        doc = load(path)
+        name = doc.get("name")
+        if isinstance(name, str):
+            names.add(name)
+        if "schedule" in events(doc):
+            scheduled.append((path.name, name if isinstance(name, str) else None))
+        if path.name == NOTIFIER:
+            watched = _watched_names(doc)
+            if not watched:
+                errors.append(f"{NOTIFIER} has no on.workflow_run.workflows list")
+            if not _reports_completed(doc):
+                errors.append(
+                    f'{NOTIFIER}: on.workflow_run.types lacks "completed", so no '
+                    "finished run is reported"
+                )
+    for file, name in scheduled:
+        if name is None:
+            errors.append(f"{file} has a schedule trigger and no name:")
+        elif name not in watched and name not in SCHEDULE_UNWATCHED:
+            errors.append(
+                f'{file}: scheduled workflow "{name}" is not watched by '
+                f"{NOTIFIER} and has no reason in SCHEDULE_UNWATCHED"
+            )
+    errors += [
+        f'{NOTIFIER} watches "{name}", which no workflow is named'
+        for name in watched
+        if name not in names
+    ]
+    return report(
+        "lint-ci-schedules",
+        errors,
+        f"{len(scheduled)} scheduled workflow(s), all watched or listed",
+    )
+
+
 COMMANDS = {
     "runners": check_runners,
     "ports": check_ports,
     "docs": check_docs,
     "cadence": check_cadence,
     "secrets": check_secrets,
+    "schedules": check_schedules,
 }
 
 

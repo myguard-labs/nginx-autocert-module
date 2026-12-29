@@ -1,4 +1,4 @@
-# sync-sha: d0ebd1bbdf6deb76e3caed388b74955c5c86026eee3ceea7da4334783371fd85
+# sync-sha: 4a402061bea7c95421e2ea19cb3b9d895c56e3057ca0086ca234da45c6a283f0
 name: Lint
 
 # The same ci/linter/ scripts a developer runs locally, run again on the PR --
@@ -76,5 +76,5 @@ jobs:
           # fails on any omission not named there. Adding a lint-*.sh without
           # adding its name leaves it running locally and never in CI, which is
           # the quieter half of a gate that is not really a gate.
-          LINT_ONLY: ca-log-safety ci-cadence ci-ports ci-runners ci-secrets docs-drift nginx python sh spelling sync-stamp yaml
+          LINT_ONLY: ca-log-safety ci-cadence ci-ports ci-runners ci-schedules ci-secrets docs-drift nginx python sh spelling sync-stamp yaml
         run: ci/linter/run-all.sh

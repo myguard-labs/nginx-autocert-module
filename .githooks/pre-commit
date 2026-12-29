@@ -55,7 +55,7 @@ ROOT="$(git rev-parse --show-toplevel)"
 # value would let anything in the caller's environment narrow the gate --
 # LINT_ONLY=sh git commit would skip ci-secrets and sync-stamp while still
 # printing "all linters clean". The hook's set is not the caller's to choose.
-LINT_ONLY="ca-log-safety ci-cadence ci-ports ci-runners ci-secrets docs-drift nginx python sh spelling sync-stamp yaml"
+LINT_ONLY="ca-log-safety ci-cadence ci-ports ci-runners ci-schedules ci-secrets docs-drift nginx python sh spelling sync-stamp yaml"
 export LINT_ONLY
 
 "$ROOT/ci/linter/run-all.sh" --staged
