@@ -1791,6 +1791,25 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     url.uri_part = 1;
     url.no_resolve = 1;
 
+    /*
+     * ngx_parse_url() reads "unix:PORT/path" as a socket path and refuses a
+     * long one, although "unix" is a host name here. Only the port and URI
+     * are used, so parse it with the first byte of the host removed.
+     */
+    if (url.url.len > 5
+        && ngx_strncasecmp(url.url.data, (u_char *) "unix:", 5) == 0)
+    {
+        for (n = 5; n < url.url.len && url.url.data[n] != '/'; n++) {
+            /* void */
+        }
+
+        port = ngx_atoi(url.url.data + 5, n - 5);
+        if (port >= 1 && port <= 65535) {
+            url.url.data++;
+            url.url.len--;
+        }
+    }
+
     if (ngx_parse_url(cf->pool, &url) != NGX_OK
         || (url.uri.len != 0 && url.uri.data[0] != '/'))
     {

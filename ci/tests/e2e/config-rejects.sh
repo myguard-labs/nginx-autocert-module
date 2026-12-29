@@ -1006,8 +1006,11 @@ if [ "${AC_EXPERIMENTAL:-0}" = 1 ]; then
             "autocert_pqc_profile https://$url p ML-DSA-65;" "" \
             "requires an exact HTTPS directory URL"
     done
-    # A host named unix, and "@" behind the host.
+    # A host named unix, and "@" behind the host. The long paths do not fit
+    # in a socket path.
+    long=$(printf 'd%.0s' {1..200})
     for url in unix/d unix:443/d unix:1/d unix:65535/d UNIX:443/d \
+        "unix/$long" "unix:443/$long" "UNIX:65535/$long" unix:443/d:e \
         unix:443 'unix:443/d@x?to=a@b' example.com:443/d \
         '127.0.0.1:1/d@x?to=a@b' '[::1]:1/d' '[::1]/d'; do
         write_catchall "autocert on;
