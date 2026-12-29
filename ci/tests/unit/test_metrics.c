@@ -1121,6 +1121,25 @@ test_collect_size(void)
           && s.omitted == 3001 - NGX_AUTOCERT_METRICS_ENTRIES_MAX,
           "collect: over-limit entries are counted as omitted");
 
+    /* Literal numbers: a raised limit must fail here. */
+    body = render(&s, &len);
+    CHECK(body != NULL, "collect: over-limit renders");
+    if (body != NULL) {
+        const char  *p;
+        ngx_uint_t   n = 0;
+
+        for (p = body;
+             (p = strstr(p, "\nautocert_certificate_status{")) != NULL;
+             p++)
+        {
+            n++;
+        }
+        CHECK(n == 2048, "collect: over-limit output is bounded");
+        CHECK(strstr(body, "\nautocert_metrics_names_omitted 953\n") != NULL,
+              "collect: over-limit output reports the omission");
+    }
+    free(body);
+
     while (nallocs != 0) {
         free(allocs[--nallocs]);
     }
