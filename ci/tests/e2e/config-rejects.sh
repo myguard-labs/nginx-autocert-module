@@ -1006,6 +1006,18 @@ if [ "${AC_EXPERIMENTAL:-0}" = 1 ]; then
             "autocert_pqc_profile https://$url p ML-DSA-65;" "" \
             "requires an exact HTTPS directory URL"
     done
+    # Exactly ML-DSA-44 and ML-DSA-65, and one profile.
+    for algorithm in ML-DSA-87 ml-dsa-44 ml-dsa-65 ML-DSA-4 MLDSA44 '""'; do
+        expect_ca_reject "pqc algorithm $algorithm" \
+            "autocert_pqc_profile https://127.0.0.1:1/d p $algorithm;" "" \
+            "supports only ML-DSA-44 and ML-DSA-65"
+    done
+    expect_ca_reject "duplicate pqc profile" \
+        "autocert_pqc_profile https://127.0.0.1:1/d p ML-DSA-44;
+    autocert_pqc_profile https://127.0.0.1:1/d p ML-DSA-65;" "" "is duplicate"
+    write_catchall "autocert on;
+    autocert_pqc_profile https://127.0.0.1:1/d p ML-DSA-44;" "$vhost"
+    expect_accept "pqc algorithm ML-DSA-44"
     # A host named unix, and "@" behind the host.
     for url in unix/d unix:443/d unix:1/d unix:65535/d UNIX:443/d \
         unix:443 'unix:443/d@x?to=a@b' example.com:443/d \

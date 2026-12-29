@@ -46,6 +46,7 @@
 #include <openssl/evp.h>
 
 #include "ngx_autocert_account.h"
+#include "ngx_autocert_tls_caps.h"
 
 
 typedef struct ngx_autocert_order_s  ngx_autocert_order_t;
@@ -132,7 +133,8 @@ struct ngx_autocert_order_s {
      * field; data NULL (not configured) lets an IP order use "shortlived" if
      * the CA's directory lists it. */
     ngx_str_t                        profile;
-    ngx_uint_t                       pqc;            /* ML-DSA-65 order */
+    ngx_uint_t                       pqc;            /* ML-DSA order */
+    const ngx_autocert_mldsa_t      *pqc_alg;        /* its leaf algorithm */
     ngx_uint_t                       pqc_created;    /* CA accepted newOrder */
     ngx_uint_t                       authz_reused;   /* CA already said valid */
     ngx_uint_t                       authz_uncertain; /* recovery poll valid */

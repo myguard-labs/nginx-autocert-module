@@ -159,6 +159,27 @@ present(const char *leaf)
 }
 
 
+/* The file cases use a P-256 key, which every libcrypto can make. The header
+ * writer then sees ML-DSA-65; check_algorithm() turns this off. */
+static int  substitute_algorithm = 1;
+
+const ngx_autocert_mldsa_t *__real_ngx_autocert_mldsa_by_key(
+    const EVP_PKEY *key);
+const ngx_autocert_mldsa_t *__wrap_ngx_autocert_mldsa_by_key(
+    const EVP_PKEY *key);
+
+const ngx_autocert_mldsa_t *
+__wrap_ngx_autocert_mldsa_by_key(const EVP_PKEY *key)
+{
+    if (substitute_algorithm) {
+        return ngx_autocert_mldsa_by_name((const u_char *) "ML-DSA-65",
+                                          sizeof("ML-DSA-65") - 1);
+    }
+
+    return __real_ngx_autocert_mldsa_by_key(key);
+}
+
+
 /* Append one self-signed certificate valid from `from` to `to`, in seconds
  * from now. */
 static void
@@ -423,6 +444,54 @@ check_header(void)
 }
 
 
+/* The header names the key it is stored with, whatever the order asked for. */
+static void
+check_algorithm(void)
+{
+    static const char *const  names[] = { "ML-DSA-44", "ML-DSA-65" };
+    EVP_PKEY                      *saved = order.cert_key;
+    char                           want[32];
+    size_t                         i;
+    struct tm                      expiry;
+    ngx_int_t                      rc;
+    ngx_str_t                      name = ngx_string("standalone"), header;
+    u_char                         buf[4096];
+    ngx_autocert_pqc_validation_t  v;
+
+    ngx_memzero(&v, sizeof(v));
+    ngx_str_set(&v.certificate_url, "https://ca.test/cert/1");
+    set_time(&v.not_before, -7200);
+    set_time(&v.not_after, 86400);
+    set_time(&expiry, 86400);
+    substitute_algorithm = 0;
+    header.data = buf;
+
+    for (i = 0; i < 2; i++) {
+        order.cert_key = EVP_PKEY_Q_keygen(NULL, NULL, names[i]);
+        if (order.cert_key == NULL) {
+            printf("skip: libcrypto has no %s\n", names[i]);
+            continue;
+        }
+        order.pqc_alg = ngx_autocert_mldsa_by_name(
+                            (const u_char *) names[1 - i], strlen(names[i]));
+        rc = ngx_autocert_order_pq_header(&order, &v, &expiry, &name, &header,
+                                          sizeof(buf) - 1, 1);
+        CHECK(rc == NGX_OK);
+        buf[header.len] = '\0';
+        snprintf(want, sizeof(want), "\nalgorithm=%s\n", names[i]);
+        CHECK(strstr((char *) buf, want) != NULL);
+        EVP_PKEY_free(order.cert_key);
+    }
+
+    ERR_clear_error();
+    order.pqc_alg = NULL;
+    order.cert_key = saved;
+    CHECK(ngx_autocert_order_pq_header(&order, &v, &expiry, &name, &header,
+                                       sizeof(buf) - 1, 1) == NGX_ERROR);
+    substitute_algorithm = 1;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -448,6 +517,7 @@ main(int argc, char **argv)
 
     check_stale_stages();
     check_header();
+    check_algorithm();
 
     CHECK(installs != 0);
     EVP_PKEY_free(order.cert_key);

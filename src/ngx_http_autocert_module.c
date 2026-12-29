@@ -1767,6 +1767,7 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_autocert_main_conf_t  *amcf = conf;
     ngx_str_t                    *value = cf->args->elts;
+    const ngx_autocert_mldsa_t   *alg;
     ngx_url_t                     url;
     ngx_int_t                     port;
     size_t                        n;
@@ -1834,10 +1835,9 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return "contains an invalid profile character";
     }
 
-    if (value[3].len != sizeof("ML-DSA-65") - 1
-        || ngx_memcmp(value[3].data, "ML-DSA-65", value[3].len) != 0)
-    {
-        return "supports only ML-DSA-65";
+    alg = ngx_autocert_mldsa_by_name(value[3].data, value[3].len);
+    if (alg == NULL) {
+        return "supports only ML-DSA-44 and ML-DSA-65";
     }
 
 #if (NGX_THREADS)
@@ -1850,6 +1850,7 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     amcf->pqc_directory = value[1];
     amcf->pqc_profile = value[2];
+    amcf->pqc_alg = alg;
     return NGX_CONF_OK;
 }
 
@@ -2006,7 +2007,7 @@ ngx_http_autocert_pqc_acme(ngx_http_autocert_main_conf_t *amcf,
         && ngx_memcmp(amcf->pqc_directory.data, cac->ca.data, cac->ca.len) == 0)
     {
 #if (NGX_THREADS)
-        return (caps->mldsa & NGX_AUTOCERT_MLDSA_65) != 0
+        return (caps->mldsa & amcf->pqc_alg->bit) != 0
                ? NGX_AUTOCERT_PQC_ORDER_CONFIGURED
                : NGX_AUTOCERT_PQC_NO_ALGORITHMS;
 #else
@@ -2039,6 +2040,7 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     ngx_http_core_srv_conf_t *cscf, ngx_autocert_tls_caps_t *caps,
     ngx_flag_t *probed)
 {
+    ngx_uint_t                missing;
     ngx_http_ssl_srv_conf_t  *sscf;
 
     if (ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF) {
@@ -2066,16 +2068,22 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
                           : NGX_AUTOCERT_HYBRID_GROUPS);
     ascf->pqc_acme = ngx_http_autocert_pqc_acme(amcf, &ascf->ca_conf, caps);
 
-    /* The PQ order profile of this CA cannot work without ML-DSA-65. */
+    /* The PQ order profile of this CA cannot work without its algorithm, and
+     * account rollover always makes an ML-DSA-65 key. */
     if (amcf->pqc_directory.len != 0
         && amcf->pqc_directory.len == ascf->ca_conf.ca.len
         && ngx_memcmp(amcf->pqc_directory.data, ascf->ca_conf.ca.data,
                       ascf->ca_conf.ca.len) == 0
-        && !(caps->mldsa & NGX_AUTOCERT_MLDSA_65))
+        && (!(caps->mldsa & amcf->pqc_alg->bit)
+            || (amcf->pqc_account_rollover
+                && !(caps->mldsa & NGX_AUTOCERT_MLDSA_65))))
     {
+        missing = !(caps->mldsa & amcf->pqc_alg->bit);
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                           "\"autocert_pqc_profile\" needs ML-DSA-65, which "
-                           "%s does not offer",
+                           "\"%s\" needs %s, which %s does not offer",
+                           missing ? "autocert_pqc_profile"
+                                   : "autocert_pqc_account_rollover",
+                           missing ? amcf->pqc_alg->name : "ML-DSA-65",
                            OpenSSL_version(OPENSSL_VERSION));
         return NGX_ERROR;
     }
@@ -4130,6 +4138,7 @@ ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
             && entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO)
         {
             entries[n].pqc_profile = amcf->pqc_profile;
+            entries[n].pqc_alg = amcf->pqc_alg;
             entries[n].pqc_account_rollover = amcf->pqc_account_rollover;
             entries[n].pqc_mtc_ca = amcf->pqc_mtc_ca;
             entries[n].pqc_mtc_landmarks = amcf->pqc_mtc_landmarks;

@@ -786,6 +786,108 @@ test_mldsa_other_sets(const char *pem, const char *name)
 }
 
 
+/* The table row, key and CSR of one leaf parameter set. */
+static void
+test_mldsa_leaf(const char *name, unsigned bit, unsigned scheme)
+{
+    const ngx_autocert_mldsa_t  *alg;
+    ngx_autocert_tls_caps_t      caps;
+    const unsigned char         *p;
+    EVP_PKEY                    *pkey, *pub;
+    X509_REQ                    *req;
+    ngx_str_t                    domain, csr;
+    char                         msg[96];
+
+    alg = ngx_autocert_mldsa_by_name((const u_char *) name, strlen(name));
+    (void) snprintf(msg, sizeof(msg), "%s has its own table row", name);
+    CHECK(alg != NULL && strcmp(alg->name, name) == 0 && alg->bit == bit
+          && alg->scheme == scheme, msg);
+    if (alg == NULL) {
+        return;
+    }
+
+    ngx_memzero(&caps, sizeof(caps));
+    caps.mldsa = (NGX_AUTOCERT_MLDSA_44 | NGX_AUTOCERT_MLDSA_65
+                  | NGX_AUTOCERT_MLDSA_87) & ~bit;
+    (void) snprintf(msg, sizeof(msg), "no %s key without its capability",
+                    name);
+    CHECK(ngx_http_autocert_mldsa_key_generate(NULL, NULL, &caps, alg) == NULL,
+          msg);
+
+    caps.mldsa = bit;
+    pkey = ngx_http_autocert_mldsa_key_generate(NULL, NULL, &caps, alg);
+    (void) snprintf(msg, sizeof(msg), "generated leaf key is %s", name);
+    CHECK(pkey != NULL && EVP_PKEY_is_a(pkey, name)
+          && ngx_autocert_mldsa_by_key(pkey) == alg, msg);
+    if (pkey == NULL) {
+        return;
+    }
+
+    domain = S("leaf.example.test");
+    csr = (ngx_str_t) ngx_null_string;
+    (void) snprintf(msg, sizeof(msg), "%s CSR carries and is signed by its key",
+                    name);
+    CHECK(ngx_http_autocert_mldsa_csr_der(pool, NULL, NULL, pkey, &domain, &csr)
+          == NGX_OK, "ML-DSA CSR is built");
+    p = csr.data;
+    req = p != NULL ? d2i_X509_REQ(NULL, &p, (long) csr.len) : NULL;
+    pub = req != NULL ? X509_REQ_get0_pubkey(req) : NULL;
+    CHECK(pub != NULL && p == csr.data + csr.len && EVP_PKEY_is_a(pub, name)
+          && EVP_PKEY_eq(pub, pkey) == 1 && X509_REQ_verify(req, pub) == 1,
+          msg);
+    X509_REQ_free(req);
+    ngx_http_autocert_key_free(pkey);
+}
+
+
+/* What no leaf may use: ML-DSA-87, a classical key, an inexact name. */
+static void
+test_mldsa_leaf_refused(void)
+{
+    static const char *const  names[] = {
+        "ML-DSA-87", "ml-dsa-44", "ml-dsa-65", "ML-DSA-4", "ML-DSA-655",
+        "MLDSA44", ""
+    };
+    ngx_autocert_tls_caps_t   caps;
+    EVP_PKEY                 *pkey;
+    ngx_str_t                 domain, csr, sentinel;
+    char                      msg[96];
+    size_t                    i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        (void) snprintf(msg, sizeof(msg), "leaf algorithm \"%s\" is refused",
+                        names[i]);
+        CHECK(ngx_autocert_mldsa_by_name((const u_char *) names[i],
+                                         strlen(names[i])) == NULL, msg);
+    }
+
+    ngx_memzero(&caps, sizeof(caps));
+    caps.mldsa = NGX_AUTOCERT_MLDSA_87;
+    CHECK(ngx_http_autocert_mldsa_key_generate(NULL, NULL, &caps, NULL) == NULL,
+          "no leaf key without an algorithm");
+
+    domain = S("leaf.example.test");
+    sentinel = S("unpublished");
+    csr = sentinel;
+    pkey = raw_pem_key(VEC_MLDSA87_PEM);
+    CHECK(pkey != NULL && ngx_autocert_mldsa_by_key(pkey) == NULL
+          && ngx_http_autocert_mldsa_csr_der(pool, NULL, NULL, pkey, &domain,
+                                             &csr) == NGX_ERROR
+          && csr.data == sentinel.data,
+          "ML-DSA-87 leaf key and CSR are refused");
+    EVP_PKEY_free(pkey);
+
+    pkey = ngx_http_autocert_key_generate(NGX_HTTP_AUTOCERT_CRYPTO_P256);
+    CHECK(pkey != NULL && ngx_autocert_mldsa_by_key(pkey) == NULL
+          && ngx_http_autocert_mldsa_csr_der(pool, NULL, NULL, pkey, &domain,
+                                             &csr) == NGX_ERROR
+          && csr.data == sentinel.data, "P-256 key is no ML-DSA leaf key");
+    ngx_http_autocert_key_free(pkey);
+    CHECK(ngx_autocert_mldsa_by_key(NULL) == NULL, "no key has no algorithm");
+    ERR_clear_error();
+}
+
+
 static void
 test_mldsa65(void)
 {
@@ -849,6 +951,9 @@ test_mldsa65(void)
 
     test_mldsa_other_sets(VEC_MLDSA44_PEM, "ML-DSA-44");
     test_mldsa_other_sets(VEC_MLDSA87_PEM, "ML-DSA-87");
+    test_mldsa_leaf("ML-DSA-44", NGX_AUTOCERT_MLDSA_44, 0x0904);
+    test_mldsa_leaf("ML-DSA-65", NGX_AUTOCERT_MLDSA_65, 0x0905);
+    test_mldsa_leaf_refused();
 }
 
 

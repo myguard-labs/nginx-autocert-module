@@ -2711,6 +2711,7 @@ typedef struct {
     ngx_uint_t               busy;   /* task posted, completion pending */
     ngx_pool_t              *pqc_pool; /* owns the task's inputs and CSR */
     ngx_str_t                domain;
+    const ngx_autocert_mldsa_t  *pqc_alg; /* static table row */
     ngx_str_t                pqc_csr;
 } ngx_autocert_keygen_t;
 
@@ -2746,9 +2747,10 @@ ngx_autocert_keygen_thread(void *data, ngx_log_t *log)
 
     if (kg->pqc_pool != NULL) {
         ngx_autocert_tls_probe(NULL, NULL, &caps);
-        kg->key = ngx_http_autocert_mldsa65_key_generate(NULL, NULL, &caps);
+        kg->key = ngx_http_autocert_mldsa_key_generate(NULL, NULL, &caps,
+                                                       kg->pqc_alg);
         kg->failed = (kg->key == NULL
-                      || ngx_http_autocert_mldsa65_csr_der(kg->pqc_pool, NULL,
+                      || ngx_http_autocert_mldsa_csr_der(kg->pqc_pool, NULL,
                             NULL, kg->key, &kg->domain, &kg->pqc_csr)
                          != NGX_OK);
         return;
@@ -2960,6 +2962,7 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t curve)
             return NGX_ERROR;
         }
         ngx_autocert_keygen.domain.len = order->domain.len;
+        ngx_autocert_keygen.pqc_alg = order->pqc_alg;
     }
 
     ngx_autocert_keygen.order = order;
@@ -3040,7 +3043,8 @@ ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t curve)
 
     ngx_log_debug3(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: %s keygen (type %ui) offloaded for \"%V\"",
-                   order->pqc ? "ML-DSA-65" : "RSA", curve, &order->domain);
+                   order->pqc ? order->pqc_alg->name : "RSA", curve,
+                   &order->domain);
 
     return NGX_AGAIN;
 }
@@ -6426,7 +6430,8 @@ ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
     const ngx_autocert_pqc_validation_t *validation, const struct tm *expiry,
     ngx_str_t *name, ngx_str_t *header, size_t capacity, size_t key_len)
 {
-    const struct tm  *before, *after;
+    const struct tm             *before, *after;
+    const ngx_autocert_mldsa_t  *alg;
     u_char         *end;
     const char     *trust, *proof, *challenge;
     ngx_uint_t      i;
@@ -6437,6 +6442,12 @@ ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
     u_char          digest[SHA256_DIGEST_LENGTH];
     const ngx_str_t *urls[] = { &order->directory_url, &order->order_url,
                                &validation->certificate_url };
+
+    /* The header names the key it is stored with, not the configured one. */
+    alg = ngx_autocert_mldsa_by_key(order->cert_key);
+    if (alg == NULL) {
+        return NGX_ERROR;
+    }
 
     for (i = 0; i < sizeof(urls) / sizeof(urls[0]); i++) {
         if (urls[i]->len == 0
@@ -6478,7 +6489,7 @@ ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
     after = &validation->not_after;
 
     end = ngx_snprintf(header->data, capacity,
-        "autocert-pq 2\ngeneration=%V\nvariant=%V\nalgorithm=ML-DSA-65\n"
+        "autocert-pq 2\ngeneration=%V\nvariant=%V\nalgorithm=%s\n"
         "identifier=%V\nprofile=%V\nchallenge=%s\nauthorization=%s\n"
         "directory_sha256=%V\norder_sha256=%V\ncertificate_url_sha256=%V\n"
         "not_before=%04d-%02d-%02dT%02d:%02d:%02dZ\n"
@@ -6487,7 +6498,8 @@ ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
         "landmarks_sha256=%V\nsubtrees_sha256=%V\n"
         "chain_bytes=%uz\nkey_bytes=%uz\n"
         "chain_not_after=%04d-%02d-%02dT%02d:%02d:%02dZ\n\n",
-        &generation, name, &order->domain, &order->profile, challenge,
+        &generation, name, alg->name, &order->domain, &order->profile,
+        challenge,
         order->authz_uncertain ? "unknown"
         : order->authz_reused ? "reused" : "fresh",
         &hex[0], &hex[1], &hex[2],

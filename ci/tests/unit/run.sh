@@ -142,6 +142,7 @@ STORE_OBJS="$BASE_OBJS $NGX/objs/src/core/ngx_slab.o \
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror -DNGX_AUTOCERT_TEST_FAULTS $CORE_INC -o test_crypto \
 	"$WORKSPACE/ci/tests/unit/test_crypto.c" \
 	"$WORKSPACE/src/ngx_http_autocert_crypto.c" \
+	"$WORKSPACE/src/ngx_autocert_tls_caps.c" \
 	$INET_OBJS -lssl -lcrypto
 rm -f mldsa65-jws.spki.der mldsa65-jws.tbs mldsa65-jws.sig mldsa65-jws.bad
 ./test_crypto
@@ -532,9 +533,13 @@ bash "$WORKSPACE/ci/tests/unit/assert_dns_hook_timeout_reset.sh"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Werror $CORE_INC -c \
 	"$WORKSPACE/src/ngx_http_autocert_crypto.c" -o alpn_crypto.o
+# crypto.c looks up the ML-DSA parameter set of a leaf key here.
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Werror $CORE_INC -c \
+	"$WORKSPACE/src/ngx_autocert_tls_caps.c" -o alpn_tls_caps.o
 # Wrap only the ALPN test binary for allocation and owner-liveness controls.
 # shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_alpn test_alpn_tu.o alpn.o requests.o alpn_crypto.o \
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -o test_alpn test_alpn_tu.o alpn.o requests.o alpn_crypto.o alpn_tls_caps.o \
 	$STORE_OBJS "$NGX/objs/src/core/ngx_inet.o" -lssl -lcrypto \
 	-Wl,--wrap=ngx_pnalloc -Wl,--wrap=ngx_shmtx_lock -Wl,--wrap=kill
 ./test_alpn
@@ -549,6 +554,7 @@ cd "$WORKSPACE"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror $CORE_INC -o "$BUILD_DIR/test_cert_time" \
 	"$WORKSPACE/ci/tests/unit/test_cert_time.c" \
+	"$WORKSPACE/src/ngx_autocert_tls_caps.c" \
 	$INET_OBJS -lssl -lcrypto
 "$BUILD_DIR/test_cert_time"
 

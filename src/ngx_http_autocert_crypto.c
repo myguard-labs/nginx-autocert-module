@@ -186,18 +186,17 @@ ngx_http_autocert_sign_md(EVP_PKEY *pkey)
 
 
 EVP_PKEY *
-ngx_http_autocert_mldsa65_key_generate(OSSL_LIB_CTX *libctx, const char *propq,
-    const ngx_autocert_tls_caps_t *caps)
+ngx_http_autocert_mldsa_key_generate(OSSL_LIB_CTX *libctx, const char *propq,
+    const ngx_autocert_tls_caps_t *caps, const ngx_autocert_mldsa_t *alg)
 {
     EVP_PKEY      *pkey = NULL;
     EVP_PKEY_CTX  *ctx;
 
-    if (caps == NULL || !(caps->mldsa & NGX_AUTOCERT_MLDSA_65)) {
+    if (caps == NULL || alg == NULL || !(caps->mldsa & alg->bit)) {
         return NULL;
     }
 
-    ctx = EVP_PKEY_CTX_new_from_name(libctx, NGX_HTTP_AUTOCERT_MLDSA65_NAME,
-                                     propq);
+    ctx = EVP_PKEY_CTX_new_from_name(libctx, alg->name, propq);
     if (ctx == NULL) {
         return NULL;
     }
@@ -1155,12 +1154,12 @@ ngx_http_autocert_csr_der(ngx_pool_t *pool, EVP_PKEY *pkey, ngx_str_t *domain,
 
 
 ngx_int_t
-ngx_http_autocert_mldsa65_csr_der(ngx_pool_t *pool, OSSL_LIB_CTX *libctx,
+ngx_http_autocert_mldsa_csr_der(ngx_pool_t *pool, OSSL_LIB_CTX *libctx,
     const char *propq, EVP_PKEY *pkey, ngx_str_t *domain, ngx_str_t *out)
 {
     if (pool == NULL || pkey == NULL || domain == NULL || out == NULL
         || domain->data == NULL || domain->len == 0 || domain->len > 253
-        || !EVP_PKEY_is_a(pkey, NGX_HTTP_AUTOCERT_MLDSA65_NAME))
+        || ngx_autocert_mldsa_by_key(pkey) == NULL)
     {
         return NGX_ERROR;
     }

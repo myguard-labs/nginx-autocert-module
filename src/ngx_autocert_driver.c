@@ -3032,6 +3032,7 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     order->store = acf->store;
     order->store_path = acf->path;
     order->pqc = pqc;
+    order->pqc_alg = pqc ? state->entry->pqc_alg : NULL;
     order->profile = pqc ? state->entry->pqc_profile : acf->profile;
     if (pqc) {
         order->pqc_mtc_ca = state->entry->pqc_mtc_ca;
@@ -3065,9 +3066,11 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     slot = pqc ? NULL : ngx_autocert_parked_find(state, name, key_type);
 
     ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
-                  "autocert: %s ACME order for \"%V\"%s",
+                  "autocert: %s ACME order for \"%V\"%s%s%s",
                   slot != NULL ? "continuing" : "starting", name,
-                  runtime ? " (runtime)" : pqc ? " (ML-DSA-65)" : "");
+                  runtime || pqc ? " (" : "",
+                  runtime ? "runtime" : pqc ? order->pqc_alg->name : "",
+                  runtime || pqc ? ")" : "");
 
     if (slot != NULL) {
         /* Out of the table first: the order may end within this call. */
