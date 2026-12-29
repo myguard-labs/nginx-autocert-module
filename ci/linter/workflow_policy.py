@@ -1131,6 +1131,19 @@ def _watched_names(doc: dict) -> list[str]:
     return [str(w) for w in listed] if isinstance(listed, list) else []
 
 
+def _reports_completed(doc: dict) -> bool:
+    """False if `on.workflow_run.types` is set and leaves out `completed`.
+
+    Without `types`, GitHub sends every activity type.
+    """
+    node = doc.get("on", doc.get(True))
+    run = node.get("workflow_run") if isinstance(node, dict) else None
+    if not isinstance(run, dict) or "types" not in run:
+        return True
+    types = run["types"]
+    return "completed" in (types if isinstance(types, list) else [types])
+
+
 def check_schedules() -> int:
     """Every scheduled workflow is watched by the notifier or listed with a reason.
 
@@ -1153,6 +1166,11 @@ def check_schedules() -> int:
             watched = _watched_names(doc)
             if not watched:
                 errors.append(f"{NOTIFIER} has no on.workflow_run.workflows list")
+            if not _reports_completed(doc):
+                errors.append(
+                    f'{NOTIFIER}: on.workflow_run.types lacks "completed", so no '
+                    "finished run is reported"
+                )
     for file, name in scheduled:
         if name is None:
             errors.append(f"{file} has a schedule trigger and no name:")

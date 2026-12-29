@@ -575,6 +575,36 @@ policy_ 1 member-with-pull-request cadence
 policy_ 0 schedules-ok schedules
 policy_msg_ schedules-unwatched schedules '"Weekly" is not watched'
 policy_msg_ schedules-unknown-name schedules 'watches "Nightyl", which no workflow'
+# `types` without `completed` never reports a finished run; no `types` means all.
+policy_msg_ schedules-types-requested schedules 'types lacks "completed"'
+policy_ 0 schedules-types-absent schedules
+policy_ 0 schedules-types-string schedules
+
+# A commit that only deletes a watched workflow must still run the check.
+schedroot="$(mktemp -d)" || exit 2
+sched_git_() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "$schedroot" \
+        -c user.name=selftest -c user.email=selftest@example.invalid \
+        -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"
+}
+sched_staged_() {
+    # shellcheck disable=SC2016  # $1 expands in the child shell
+    case_ "$1" "ci-schedules staged: $2" env -u GIT_DIR -u GIT_WORK_TREE \
+        -u GIT_INDEX_FILE -u WORKFLOW_POLICY_ROOT LINT_MODE=staged \
+        bash -c 'cd "$1" && bash ci/linter/lint-ci-schedules.sh' _ "$schedroot"
+}
+mkdir -p "$schedroot/ci/linter"
+cp ci/linter/lib.sh ci/linter/lint-ci-schedules.sh ci/linter/workflow_policy.py "$schedroot/ci/linter/"
+cp -r ci/linter/fixtures/policy/schedules-ok/.github "$schedroot/"
+if sched_git_ init -q && sched_git_ add -A && sched_git_ commit -qm fixture; then
+    sched_staged_ 0 "nothing staged"
+    sched_git_ rm -q .github/workflows/nightly.yml
+    sched_staged_ 1 "watched workflow deleted"
+else
+    echo "FAIL ci-schedules staged: cannot build the fixture repository" >&2
+    rc=1
+fi
+rm -rf "${schedroot:?}"
 
 # The three ways a secret goes missing between a caller and a member, none of
 # which fails anything at the time it is introduced. `inherit` is green and

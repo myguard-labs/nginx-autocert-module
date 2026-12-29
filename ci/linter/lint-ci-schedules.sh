@@ -14,16 +14,15 @@
 # executes no reporting step, and a misspelled name under `workflow_run:` is
 # ignored by GitHub.
 #
-# Usage: ci/linter/lint-ci-schedules.sh [files...]   Env: LINT_MODE=staged|all
+# Usage: ci/linter/lint-ci-schedules.sh
+# Always runs: arguments and LINT_MODE are ignored, because a staged deletion of a
+# watched workflow leaves no file to select.
 # Extend: the unwatched list is SCHEDULE_UNWATCHED in workflow_policy.py.
 
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
 
-lint_collect '^\.github/workflows/.*\.ya?ml$' "$@" || exit 2
-[ "${#FILES[@]}" -gt 0 ] || { echo "lint-ci-schedules: no workflow files to check"; exit 0; }
-
 need python3 "apt-get install python3"
 # Whole-tree by nature: it compares the set of scheduled workflows with the
-# notifier's list, so the file list only decides whether the check is relevant.
+# notifier's list.
 exec python3 "$(git rev-parse --show-toplevel)/ci/linter/workflow_policy.py" schedules

@@ -1,0 +1,9 @@
+name: Notify
+"on":
+  workflow_run:
+    workflows: ["Nightly"]
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: 'true'
