@@ -299,16 +299,20 @@ main(void)
        "an exiting worker ends the walk");
     ngx_exiting = 0;
 
+    reset_counts();
     ngx_autocert_runtime_seed(&cycle);
     ngx_quit = 1;
     run(&cycle);
-    ok(!pending() && open_fds() == fds, "quit ends the walk");
+    ok(visited <= NGX_AUTOCERT_SEED_CHUNK && !pending() && open_fds() == fds,
+       "quit ends the walk");
     ngx_quit = 0;
 
+    reset_counts();
     ngx_autocert_runtime_seed(&cycle);
     ngx_terminate = 1;
     run(&cycle);
-    ok(!pending() && open_fds() == fds, "terminate ends the walk");
+    ok(visited <= NGX_AUTOCERT_SEED_CHUNK && !pending() && open_fds() == fds,
+       "terminate ends the walk");
 
     remove_store(large);
 
