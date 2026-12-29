@@ -1,4 +1,4 @@
-# sync-sha: e7ec677bac2cdad017a456785fa2edb11cb60f2d207b85912a68fae7db37361e
+# sync-sha: 072504fff07ffa2adb98f9a8ddb6869584b233b9730f872f31aa06628f7b17a9
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -34,6 +34,7 @@ on:
       - 'src/**'
       - 'config'
       - 'ci/tests/unit/test_tls_caps_windows.*'
+      - 'ci/tests/unit/test_win32_key_dacl.c'
       - 'ci/tests/e2e/win32-dns-hook*'
       - '.github/workflows/windows-build.yml'
       - '.github/versions.env'
@@ -749,6 +750,24 @@ jobs:
           # above already threw on failure. Clear it so the step exits on its
           # own result (W28).
           exit 0
+
+      # The rights a private key file has before its first byte, in a directory
+      # that hands down read access for Users. Only a real NtCreateFile applies
+      # them. The test holds its own control: a file with inherited rights must
+      # fail the same check in the same run. The include paths are those of the
+      # configured nginx tree.
+      - name: Key file DACL test (owner-only before the first write)
+        # vcvars.bat plus cl continuation and exit syntax are native cmd.
+        shell: cmd  # zizmor: ignore[misfeature]
+        working-directory: nginx-${{ env.NGINX_VERSION }}
+        run: |
+          call "%VCVARS%" || exit /b 1
+          cl /nologo /W4 /WX /O2 /MT /DFD_SETSIZE=1024 /Fekey-dacl.exe ^
+            /I src\core /I src\event /I src\event\modules /I src\event\quic ^
+            /I src\os\win32 /I objs /I ..\pcre2-10.44\src ^
+            /I "%OPENSSL_STAGE%\openssl\include" /I ..\src ^
+            ..\ci\tests\unit\test_win32_key_dacl.c advapi32.lib || exit /b 1
+          .\key-dacl.exe key-dacl || exit /b 1
 
       # W11: the store-directory guard on real NTFS. Three runs. (a) With no
       # store pre-created the module creates it, and its DACL must be the

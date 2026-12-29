@@ -4,7 +4,8 @@
  *
  * Unit test for the small win32 shims: which error the lock, flush and
  * truncate calls report, which access the opens and the hard link ask for,
- * the store path of any length, and who may open the singleton mutex.
+ * who may open a new private file or directory, the store path of any length,
+ * and who may open the singleton mutex.
  *
  * The production text is sliced by extract_win32_shim.sh and runs against the
  * stand-ins below, which record what they are asked. Windows values are
@@ -48,6 +49,7 @@ typedef struct { NTSTATUS Status; size_t Information; }
 typedef struct { int unused; } OVERLAPPED;
 typedef struct { PACL dacl; int present, ready, is_protected; }
     SECURITY_DESCRIPTOR;
+typedef SECURITY_DESCRIPTOR  *PSECURITY_DESCRIPTOR;
 typedef struct { DWORD nLength; void *lpSecurityDescriptor;
                  BOOL bInheritHandle; } SECURITY_ATTRIBUTES;
 
@@ -77,8 +79,10 @@ typedef struct { DWORD nLength; void *lpSecurityDescriptor;
 #define FILE_TRAVERSE          0x0020
 #define FILE_READ_ATTRIBUTES   0x0080
 #define FILE_WRITE_ATTRIBUTES  0x0100
+#define FILE_ALL_ACCESS        0x001F01FF
 #define MUTEX_ALL_ACCESS       0x001F0001
 #define NO_INHERITANCE         0
+#define SUB_CONTAINERS_AND_OBJECTS_INHERIT  3
 #define _O_RDONLY              0
 #define _O_RDWR                2
 #define CP_UTF8                65001
@@ -89,6 +93,7 @@ typedef struct { DWORD nLength; void *lpSecurityDescriptor;
 #define SECURITY_DESCRIPTOR_REVISION  1
 #define SE_DACL_PROTECTED      0x1000
 #define WinBuiltinAdministratorsSid  26
+#define TokenOwner             4
 
 #define ERROR_SUCCESS            0
 #define ERROR_FILE_NOT_FOUND     2
@@ -185,6 +190,13 @@ _chsize_s(int fd, long long len)
 /* The opens and the link. */
 
 static DWORD  open_access, link_class;
+static DWORD  open_error;                  /* 0: the open succeeds */
+static int    opens, open_is_link;
+
+/* The descriptor of the last open, looked at during the call. */
+static enum { SD_NONE, SD_OWNER_ONLY, SD_BAD }  open_sd;
+
+static int  sd_is_closed(SECURITY_DESCRIPTOR *sd);
 
 static ngx_int_t
 ngx_autocert_win32_resolve_ntdll(void)
@@ -193,13 +205,22 @@ ngx_autocert_win32_resolve_ntdll(void)
 }
 
 static int
-ngx_autocert_win32_ntopen(int dfd, const char *name, ULONG access,
-    ULONG disposition, ULONG options, int crt_flags)
+ngx_autocert_win32_ntopen_sd(int dfd, const char *name, ULONG access,
+    ULONG disposition, ULONG options, int crt_flags, PSECURITY_DESCRIPTOR sd)
 {
     (void) dfd; (void) name; (void) disposition; (void) options;
     (void) crt_flags;
 
+    opens++;
     open_access = access;
+    open_sd = sd == NULL ? SD_NONE
+              : sd_is_closed(sd) ? SD_OWNER_ONLY : SD_BAD;
+
+    if (open_error != 0) {
+        last_error = open_error;
+        return -1;
+    }
+
     open_fds++;
     return FD;
 }
@@ -208,6 +229,12 @@ static int
 ngx_autocert_win32_check_reparse(HANDLE h)
 {
     (void) h;
+
+    if (open_is_link) {
+        last_error = ERROR_TOO_MANY_LINKS;
+        return NGX_ERROR;
+    }
+
     return NGX_OK;
 }
 
@@ -329,11 +356,31 @@ WideCharToMultiByte(unsigned cp, DWORD flags, const wchar_t *in, int inlen,
 }
 
 
-/* The mutex. */
+/* The security descriptors and the mutex. */
+
+#define ADMINS_SID  "S-1-5-32-544"
+#define OWNER_SID   "S-1-5-21-1-2-3-1001"  /* the token's default owner */
 
 static int       dacl_mem, dacls;
-static DWORD     dacl_error, dacl_mask, dacl_inherit, mutex_error;
-static int       dacl_for_admins, mutex_calls, mutex_closed, mutex_open;
+static DWORD     token_error, dacl_error, dacl_mask, dacl_inherit, mutex_error;
+static int       fail_sd_call;             /* 1 to 3: this call fails */
+static char      dacl_owner[SECURITY_MAX_SID_SIZE];
+static int       mutex_calls, mutex_closed, mutex_open;
+
+static DWORD
+ngx_autocert_win32_token_sid(int cls, BYTE *buf, DWORD len)
+{
+    if (token_error != 0) {
+        return token_error;
+    }
+
+    if (cls != TokenOwner || len != SECURITY_MAX_SID_SIZE) {
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    memcpy(buf, OWNER_SID, sizeof(OWNER_SID));
+    return ERROR_SUCCESS;
+}
 
 static BOOL
 CreateWellKnownSid(int type, PSID domain, PSID sid, DWORD *len)
@@ -345,7 +392,7 @@ CreateWellKnownSid(int type, PSID domain, PSID sid, DWORD *len)
         return FALSE;
     }
 
-    strcpy(sid, "S-1-5-32-544");
+    strcpy(sid, ADMINS_SID);
     return TRUE;
 }
 
@@ -359,7 +406,7 @@ ngx_autocert_win32_build_owner_dacl(PSID owner, DWORD mask, DWORD inherit,
         return dacl_error;
     }
 
-    dacl_for_admins = strcmp(owner, "S-1-5-32-544") == 0;
+    snprintf(dacl_owner, sizeof(dacl_owner), "%s", (char *) owner);
     dacl_mask = mask;
     dacl_inherit = inherit;
     dacls++;
@@ -377,11 +424,22 @@ LocalFree(void *p)
 }
 
 static BOOL
+sd_call(int n)
+{
+    if (fail_sd_call == n) {
+        last_error = ERROR_INVALID_PARAMETER;
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+static BOOL
 InitializeSecurityDescriptor(SECURITY_DESCRIPTOR *sd, DWORD rev)
 {
     memset(sd, 0, sizeof(*sd));
     sd->ready = (rev == 1);
-    return TRUE;
+    return sd_call(1);
 }
 
 static BOOL
@@ -390,14 +448,22 @@ SetSecurityDescriptorDacl(SECURITY_DESCRIPTOR *sd, BOOL present, PACL dacl,
 {
     sd->present = present && !defaulted;
     sd->dacl = dacl;
-    return TRUE;
+    return sd_call(2);
 }
 
 static BOOL
 SetSecurityDescriptorControl(SECURITY_DESCRIPTOR *sd, DWORD mask, DWORD bits)
 {
     sd->is_protected = (mask & bits & 0x1000) != 0;
-    return TRUE;
+    return sd_call(3);
+}
+
+/* Complete, protected, and its DACL not freed yet. */
+static int
+sd_is_closed(SECURITY_DESCRIPTOR *sd)
+{
+    return sd->ready && sd->present && sd->dacl == &dacl_mem && dacls == 1
+           && sd->is_protected;
 }
 
 static const wchar_t  *mutex_name;
@@ -405,18 +471,14 @@ static const wchar_t  *mutex_name;
 static HANDLE
 CreateMutexW(SECURITY_ATTRIBUTES *sa, BOOL owner, const wchar_t *name)
 {
-    SECURITY_DESCRIPTOR  *sd;
-
     mutex_name = name;
 
     mutex_calls++;
     if (sa != NULL && !owner && !sa->bInheritHandle
         && sa->nLength == sizeof(SECURITY_ATTRIBUTES))
     {
-        sd = sa->lpSecurityDescriptor;
-        mutex_closed = sd != NULL && sd->ready && sd->present
-                       && sd->dacl == &dacl_mem && dacls == 1
-                       && sd->is_protected;
+        mutex_closed = sa->lpSecurityDescriptor != NULL
+                       && sd_is_closed(sa->lpSecurityDescriptor);
     }
 
     if (mutex_error != 0) {
@@ -435,8 +497,6 @@ WaitForSingleObject(HANDLE h, DWORD ms)
 }
 
 
-/* ngx_autocert_openat_mode() leaves its mode to ngx_autocert_fchmod(). */
-#pragma GCC diagnostic ignored "-Wunused-parameter"
 #include "generated_win32_shim.inc"
 
 
@@ -559,6 +619,137 @@ test_access(void)
     check(open_fds == 0 && bad_closes == 0, "no fd left open");
 }
 
+/* Values of the Windows SDK's ntstatus.h, not the names in the header. */
+static void
+test_status(void)
+{
+    DWORD  err;
+
+    err = ngx_autocert_win32_errno_from_ntstatus((NTSTATUS) 0xC000050B);
+    check(err == 1142 && ngx_autocert_win32_errno(err) == ELOOP,
+          "status: a reparse point in the way is ELOOP");
+
+    err = ngx_autocert_win32_errno_from_ntstatus((NTSTATUS) 0xC0000280);
+    check(err == 31 && ngx_autocert_win32_errno(err) == EIO,
+          "status: an unresolved reparse point is the general error");
+}
+
+#define CREATE_FLAGS  (O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)
+
+static int
+owner_only(DWORD inherit)
+{
+    return open_sd == SD_OWNER_ONLY && strcmp(dacl_owner, OWNER_SID) == 0
+           && dacl_mask == 0x001F01FF && dacl_inherit == inherit;
+}
+
+static int
+create_file(void)
+{
+    return ngx_autocert_openat_mode(DIR_FD, "k", CREATE_FLAGS, 0600);
+}
+
+static int
+create_dir(void)
+{
+    return ngx_autocert_mkdirat(DIR_FD, "d", 0700);
+}
+
+static int
+fails_unopened(int (*create)(void), DWORD want)
+{
+    opens = 0;
+    last_error = 0;
+    errno = 0;
+    return create() == -1 && opens == 0 && last_error == want
+           && errno == EIO && dacls == 0;
+}
+
+static void
+test_create(void)
+{
+    static const struct {
+        int          (*create)(void);
+        const char  *name;
+    } t[] = {
+        { create_file, "0600 file" },
+        { create_dir, "0700 directory" },
+    };
+
+    int     ok;
+    char    what[80];
+    size_t  i;
+
+    check(create_file() == FD && owner_only(0),
+          "create: a 0600 file starts owner-only, nothing to inherit");
+    (void) _close(FD);
+
+    check(create_dir() == 0 && owner_only(3),
+          "create: a 0700 directory starts owner-only, inheritable");
+
+    check(ngx_autocert_openat_mode(DIR_FD, "c", CREATE_FLAGS, 0644) == FD
+          && open_sd == SD_NONE, "create: a 0644 file inherits");
+    (void) _close(FD);
+
+    check(ngx_autocert_openat_mode(DIR_FD, "c", CREATE_FLAGS, 0640) == FD
+          && open_sd == SD_NONE, "create: a 0640 file inherits");
+    (void) _close(FD);
+
+    check(ngx_autocert_mkdirat(DIR_FD, "d", 0755) == 0 && open_sd == SD_NONE,
+          "create: a 0755 directory inherits");
+
+    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        token_error = ERROR_GEN_FAILURE;
+        ok = fails_unopened(t[i].create, 31);
+        token_error = 0;
+        snprintf(what, sizeof(what), "create: no %s without the owner",
+                 t[i].name);
+        check(ok, what);
+
+        dacl_error = ERROR_NOT_ENOUGH_MEMORY;
+        ok = fails_unopened(t[i].create, 8);
+        dacl_error = 0;
+        snprintf(what, sizeof(what), "create: no %s without its DACL",
+                 t[i].name);
+        check(ok, what);
+
+        for (fail_sd_call = 1; fail_sd_call <= 3; fail_sd_call++) {
+            snprintf(what, sizeof(what),
+                     "create: no %s when descriptor call %d fails", t[i].name,
+                     fail_sd_call);
+            check(fails_unopened(t[i].create, 87), what);
+        }
+        fail_sd_call = 0;
+
+        /* LocalFree() above clears the last error. */
+        open_error = ERROR_ALREADY_EXISTS;
+        ok = t[i].create() == -1 && last_error == 183 && dacls == 0;
+        open_error = 0;
+        snprintf(what, sizeof(what), "create: a %s that exists is reported",
+                 t[i].name);
+        check(ok, what);
+    }
+
+    /* A read builds no descriptor, so it cannot fail for one either. */
+    token_error = ERROR_ACCESS_DENIED;
+    dacl_error = ERROR_ACCESS_DENIED;
+    check(ngx_autocert_openat(DIR_FD, "k", O_RDONLY | O_NOFOLLOW) == FD
+          && open_sd == SD_NONE, "open: a read needs no descriptor");
+    token_error = 0;
+    dacl_error = 0;
+    (void) _close(FD);
+
+    open_is_link = 1;
+    check(create_file() == -1 && last_error == 1142 && errno == ELOOP,
+          "create: a link is refused");
+    check(ngx_autocert_openat(DIR_FD, "k", O_RDONLY | O_NOFOLLOW) == -1
+          && last_error == 1142 && errno == ELOOP, "open: a link is refused");
+    open_is_link = 0;
+
+    check(dacls == 0, "create: DACL freed on every path");
+    check(open_fds == 0 && bad_closes == 0, "create: no fd left open");
+}
+
 static int
 canon_is(DWORD units, wchar_t unit, size_t bytes)
 {
@@ -631,7 +822,8 @@ test_mutex(void)
           && rc == 0x102, "mutex: opened, wait result passed on");
     check(mutex_closed, "mutex: explicit protected DACL");
     check(mutex_name == name, "mutex: created under the given name");
-    check(dacl_for_admins && dacl_mask == 0x001F0001 && dacl_inherit == 0,
+    check(strcmp(dacl_owner, ADMINS_SID) == 0 && dacl_mask == 0x001F0001
+          && dacl_inherit == 0,
           "mutex: full access for Administrators and the token user");
 
     mutex_error = ERROR_ACCESS_DENIED;
@@ -657,6 +849,8 @@ main(void)
 
     test_errors();
     test_access();
+    test_status();
+    test_create();
     test_canon();
     test_mutex();
 

@@ -325,6 +325,18 @@ static ngx_event_t                  ngx_autocert_kick_timer;
  * actually built on.
  */
 static int                          ngx_autocert_lock_fd = -1;
+
+/*
+ * On win32 mode 0600 would create the lock file for this account only, and a
+ * service and a console of another account share it. It holds no data, so it
+ * keeps the rights the store directory hands down.
+ */
+#if (NGX_WIN32)
+#define NGX_AUTOCERT_LOCK_MODE  0644
+#else
+#define NGX_AUTOCERT_LOCK_MODE  0600
+#endif
+
 static ngx_event_t                  ngx_autocert_relock_timer;
 static ngx_uint_t                   ngx_autocert_lock_error_logged;
 static ngx_msec_t                   ngx_autocert_lock_error_at;
@@ -5533,7 +5545,7 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
 
     ngx_autocert_lock_fd = ngx_autocert_openat_mode(bfd, ".driver.lock",
                                   O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
-                                  0600);
+                                  NGX_AUTOCERT_LOCK_MODE);
     err = (ngx_autocert_lock_fd == -1) ? ngx_errno : 0;
     (void) ngx_autocert_close(bfd);
     if (ngx_autocert_lock_fd == -1) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Slice the win32 lock, flush, truncate, open, link, store path and mutex
+# Slice the win32 lock, flush, truncate, open, mkdir, link, store path and mutex
 # shims out of the shipped src/ngx_autocert_win32.h into
 # generated_win32_shim.inc, compiled on the host by
 # ci/tests/unit/test_win32_shim.c. The Linux suite cannot include that header:
@@ -18,7 +18,9 @@ source "$DIR/lib/slice.sh"
 body=""
 for fn in ngx_autocert_win32_errno_from_ntstatus ngx_autocert_win32_errno \
 	ngx_autocert_ftruncate ngx_autocert_flock_ex_nb ngx_autocert_fsync \
-	ngx_autocert_openat ngx_autocert_openat_mode ngx_autocert_linkat \
+	ngx_autocert_win32_owner_only_sd ngx_autocert_win32_ntopen \
+	ngx_autocert_openat ngx_autocert_openat_mode ngx_autocert_mkdirat \
+	ngx_autocert_linkat \
 	ngx_autocert_win32_canon_store_path \
 	ngx_autocert_win32_mutex_open_and_wait; do
 	if ! start="$(slice_find_start "$SRC" "$fn")" ||

@@ -86,6 +86,16 @@ Changes unreleased
        must now be the account nginx runs as, Administrators or LocalSystem;
        see "Store permissions" in README for how to correct it.
 
+    *) Security: on Windows a new account key or certificate key file is
+       created with its final owner-only rights. Before, it had the rights
+       its directory hands down until the module narrowed them, so where a
+       directory made by the operator lets other accounts read, one of them
+       could open the account key file in that moment and read the key.
+
+    *) Bugfix: on Windows the status for a link in the way of a store file
+       was compared with the wrong value, so it would have been reported as a
+       general error. Links were and are refused.
+
     *) Bugfix: a write of no bytes of an account key, a short write of a
        runtime name, and a few failed calls followed by a close, could be
        logged with the error code of another call.
