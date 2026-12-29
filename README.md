@@ -85,6 +85,10 @@ A challenge is how the CA checks that you control a name. If you do not set
   `443 ssl` block. That counts.
 - A port-80 listener does not change the choice. `443 quic` alone does not
   count. A server with autocert off does not count.
+- If several servers list the same name, nginx gives it to one of them. Each
+  `443 ssl` listener that lists the name must give it to a server with autocert
+  on and no `ssl_reject_handshake on`. This applies to plain names, not to
+  wildcard or regex names.
 - An IP address counts only if the server that answers it on port 443 has
   `443 ssl`, autocert on and no `ssl_reject_handshake on`. The CA sends the
   reverse name as SNI, so that is the default server, unless a `server_name` on
