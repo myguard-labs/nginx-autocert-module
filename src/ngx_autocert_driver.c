@@ -338,8 +338,32 @@ static int                          ngx_autocert_lock_fd = -1;
 #endif
 
 static ngx_event_t                  ngx_autocert_relock_timer;
+
+#define NGX_AUTOCERT_LOCK_ERRORS  8
+
+/* The step of taking the lock that failed; with its errno it names an error. */
+typedef enum {
+    NGX_AUTOCERT_LOCK_PATH,
+    NGX_AUTOCERT_LOCK_DIR,
+    NGX_AUTOCERT_LOCK_STAT,
+    NGX_AUTOCERT_LOCK_DIR_MODE,
+    NGX_AUTOCERT_LOCK_OWNER,
+    NGX_AUTOCERT_LOCK_MUTEX,
+    NGX_AUTOCERT_LOCK_OPEN,
+    NGX_AUTOCERT_LOCK_FLOCK
+} ngx_autocert_lock_step_e;
+
+typedef struct {
+    ngx_autocert_lock_step_e  step;
+    ngx_err_t                 err;
+    ngx_msec_t                at;       /* when it was last logged */
+} ngx_autocert_lock_error_t;
+
+/* The failure of this attempt, and the ones logged lately. */
+static ngx_autocert_lock_error_t    ngx_autocert_lock_error;
+static ngx_autocert_lock_error_t
+    ngx_autocert_lock_errors[NGX_AUTOCERT_LOCK_ERRORS];
 static ngx_uint_t                   ngx_autocert_lock_error_logged;
-static ngx_msec_t                   ngx_autocert_lock_error_at;
 
 #if (NGX_WIN32)
 /*
@@ -5461,12 +5485,66 @@ ngx_autocert_win32_driver_unlock(ngx_log_t *log)
 #endif /* NGX_WIN32 */
 
 /*
+ * The slot of the logged errors that matches the failure of this attempt, or
+ * NULL. *mute is set while that slot is younger than NGX_AUTOCERT_RELOCK_LOG.
+ */
+static ngx_autocert_lock_error_t *
+ngx_autocert_lock_error_find(ngx_uint_t *mute)
+{
+    ngx_uint_t                  i;
+    ngx_autocert_lock_error_t  *e;
+
+    *mute = 0;
+
+    for (i = 0; i < ngx_autocert_lock_error_logged; i++) {
+        e = &ngx_autocert_lock_errors[i];
+
+        if (e->step == ngx_autocert_lock_error.step
+            && e->err == ngx_autocert_lock_error.err)
+        {
+            *mute = ngx_current_msec - e->at < NGX_AUTOCERT_RELOCK_LOG;
+            return e;
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * Record the step and errno of a failure where it is logged. Returns the log
+ * to write it to: a muted copy of `log` if the same error was logged lately.
+ */
+static ngx_log_t *
+ngx_autocert_lock_log(ngx_log_t *log, ngx_autocert_lock_step_e step,
+    ngx_err_t err)
+{
+    static ngx_log_t  muted;
+    ngx_uint_t        mute;
+
+    ngx_autocert_lock_error.step = step;
+    ngx_autocert_lock_error.err = err;
+
+    (void) ngx_autocert_lock_error_find(&mute);
+
+    if (!mute) {
+        return log;
+    }
+
+    muted = *log;
+    muted.log_level = NGX_LOG_STDERR;
+
+    return &muted;
+}
+
+
+/*
  * Try to acquire the interprocess singleton lock: open (creating) the lock file
  * in the store dir and take a non-blocking exclusive flock. Returns NGX_OK if
  * this process now holds it, NGX_AGAIN if another process holds it (retry
  * later), NGX_DECLINED if nothing is configured, NGX_ERROR on any other failure
  * (can't build path / open failed for a reason other than contention; retry
- * later, more slowly). Failures go to `log`, which the caller may mute.
+ * later, more slowly). Failures go to `log` through ngx_autocert_lock_log().
  *
  * The fd is kept open for the driver's lifetime (the lock lives as long as an
  * open fd holding it); exit_process / a crash closes it and the kernel
@@ -5481,6 +5559,9 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
     u_char               path[NGX_MAX_PATH];
     int                  bfd;
     ngx_err_t            err;
+    ngx_autocert_stat_t  st;
+
+    ngx_autocert_lock_step_e  step;
 
     if (ngx_autocert_lock_fd != -1) {
         return NGX_OK;                      /* already held */
@@ -5491,7 +5572,8 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
     }
 
     if (acf.path.len >= NGX_MAX_PATH) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_PATH, 0), 0,
                       "autocert: store path too long");
         return NGX_ERROR;
     }
@@ -5505,8 +5587,11 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
 
     bfd = ngx_autocert_open_dir_path((char *) path, 1, 0700);
     if (bfd == -1) {
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
-                      "autocert: cannot open/create store dir \"%s\"", path);
+        err = ngx_errno;
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_DIR, err),
+                      err, "autocert: cannot open/create store dir \"%s\"",
+                      path);
         return NGX_ERROR;
     }
 
@@ -5517,7 +5602,20 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
      * would otherwise be adopted silently, letting that user plant or swap
      * certificate material underneath us. Refuse before taking the lock.
      */
-    if (ngx_autocert_check_owner_mode(bfd, log, "store directory", 0)
+    /* The check logs its own refusal, so tell which one it can be first. */
+    err = 0;
+    if (ngx_autocert_fstat(bfd, &st) == -1) {
+        err = ngx_errno;
+        step = NGX_AUTOCERT_LOCK_STAT;
+
+    } else {
+        step = (st.st_mode & (S_IWGRP | S_IWOTH)) ? NGX_AUTOCERT_LOCK_DIR_MODE
+                                                  : NGX_AUTOCERT_LOCK_OWNER;
+    }
+
+    if (ngx_autocert_check_owner_mode(bfd,
+                                      ngx_autocert_lock_log(log, step, err),
+                                      "store directory", 0)
         != NGX_OK)
     {
         (void) ngx_autocert_close(bfd);
@@ -5532,7 +5630,9 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
      * reaches this function). Canonicalize via the already-open store dir
      * handle, not the configured string (case/trailing-slash/8.3 form would
      * otherwise let two spellings of the same store both arm). */
-    switch (ngx_autocert_win32_driver_trylock(bfd, log)) {
+    switch (ngx_autocert_win32_driver_trylock(bfd,
+                ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_MUTEX, 0)))
+    {
 
     case NGX_OK:
         break;                               /* fall through to flock below */
@@ -5553,6 +5653,7 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
     err = (ngx_autocert_lock_fd == -1) ? ngx_errno : 0;
     (void) ngx_autocert_close(bfd);
     if (ngx_autocert_lock_fd == -1) {
+        log = ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_OPEN, err);
         ngx_log_error(NGX_LOG_ERR, log, err,
                       "autocert: open lock file in store \"%s\" failed", path);
 #if (NGX_WIN32)
@@ -5580,7 +5681,9 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
             ngx_autocert_lock_fd = -1;
             return NGX_AGAIN;
         }
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+        err = ngx_errno;
+        log = ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_FLOCK, err);
+        ngx_log_error(NGX_LOG_ERR, log, err,
                       "autocert: flock() lock file \"%s\" failed", path);
         (void) ngx_autocert_close(ngx_autocert_lock_fd);
         ngx_autocert_lock_fd = -1;
@@ -5622,28 +5725,17 @@ ngx_autocert_driver_arm(ngx_cycle_t *cycle)
 
 /*
  * Take the singleton lock and arm the driver, or schedule the next try. A
- * lasting error is logged once per NGX_AUTOCERT_RELOCK_LOG, not on every try.
+ * lasting error is logged once per NGX_AUTOCERT_RELOCK_LOG, not on every try;
+ * a different step or errno is logged at once.
  */
 static ngx_int_t
 ngx_autocert_driver_start(ngx_cycle_t *cycle)
 {
-    ngx_int_t   rc;
-    ngx_log_t   muted, *log;
-    ngx_uint_t  mute;
+    ngx_int_t                   rc;
+    ngx_uint_t                  i, mute;
+    ngx_autocert_lock_error_t  *e;
 
-    mute = ngx_autocert_lock_error_logged
-           && ngx_current_msec - ngx_autocert_lock_error_at
-              < NGX_AUTOCERT_RELOCK_LOG;
-
-    log = cycle->log;
-
-    if (mute) {
-        muted = *log;
-        muted.log_level = NGX_LOG_STDERR;
-        log = &muted;
-    }
-
-    rc = ngx_autocert_driver_trylock(cycle, log);
+    rc = ngx_autocert_driver_trylock(cycle, cycle->log);
 
     switch (rc) {
 
@@ -5666,10 +5758,32 @@ ngx_autocert_driver_start(ngx_cycle_t *cycle)
         break;
 
     case NGX_ERROR:
+        e = ngx_autocert_lock_error_find(&mute);
+
         if (!mute) {
-            ngx_autocert_lock_error_logged = 1;
-            ngx_autocert_lock_error_at = ngx_current_msec;
-            ngx_log_error(NGX_LOG_ERR, log, 0,
+            if (e == NULL) {
+                if (ngx_autocert_lock_error_logged < NGX_AUTOCERT_LOCK_ERRORS) {
+                    e = &ngx_autocert_lock_errors[
+                             ngx_autocert_lock_error_logged++];
+
+                } else {
+                    /* full: replace the one logged longest ago */
+                    e = &ngx_autocert_lock_errors[0];
+
+                    for (i = 1; i < NGX_AUTOCERT_LOCK_ERRORS; i++) {
+                        if (ngx_current_msec - ngx_autocert_lock_errors[i].at
+                            > ngx_current_msec - e->at)
+                        {
+                            e = &ngx_autocert_lock_errors[i];
+                        }
+                    }
+                }
+            }
+
+            *e = ngx_autocert_lock_error;
+            e->at = ngx_current_msec;
+
+            ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                           "autocert: ACME driver not started, retrying every "
                           "%M ms", (ngx_msec_t) NGX_AUTOCERT_RELOCK_ERROR);
         }
@@ -5783,11 +5897,11 @@ ngx_autocert_driver_cancel_timers(void)
         ngx_del_timer(&ngx_autocert_relock_timer);
     }
 
-    /* The A6 seed walk is a timer too, and it additionally owns a live DIR*
-     * (and the store-container fd inside it) between ticks. Cancelling the
-     * timer alone would leak that descriptor for the life of the process, so
-     * route through the stop helper, which cancels AND releases. Covers both
-     * callers of this function: exit_process and the master_process-off
+    /* The A6 seed walk has a posted event, and it additionally owns a live DIR*
+     * (and the store-container fd inside it) between steps. Deleting the event
+     * alone would leak that descriptor for the life of the process, so route
+     * through the stop helper, which removes the event AND releases. Covers
+     * both callers of this function: exit_process and the master_process-off
      * reload. */
     ngx_autocert_runtime_seed_stop();
 
