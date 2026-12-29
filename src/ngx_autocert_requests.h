@@ -283,6 +283,12 @@ NGX_AUTOCERT_REQUESTS_API ngx_int_t
 ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone,
     ngx_str_t *host, ngx_uint_t state, time_t next_eligible);
 
+/* Under the slab mutex, requeue a still-ISSUED host for immediate renewal,
+ * preserving availability, idle age and failure history. Returns NGX_OK if
+ * requeued, NGX_DECLINED if absent or not ISSUED, NGX_ERROR on bad input. */
+NGX_AUTOCERT_REQUESTS_API ngx_int_t
+ngx_autocert_requests_requeue_issued(ngx_shm_zone_t *shm_zone, ngx_str_t *host);
+
 /* Release a claimed host after transient stored-pair validation failure.
  * It becomes REQUESTED with a retry deadline, but keeps its idle-TTL age.
  * An absent host is a no-op, as with set_state(). */
@@ -359,10 +365,10 @@ ngx_autocert_requests_drain_idle_driver(ngx_shm_zone_t *shm_zone,
  * of every ISSUED node to `out`. This is a READ-ONLY walk: it does NOT change
  * any node's state — unlike drain, it makes no claim. The caller decides, per
  * host, whether the on-disk cert is inside its renew window
- * (ngx_autocert_name_due) and only then flips the node back to REQUESTED via
- * set_state, so the next drain re-orders it through the SAME global rate cap as
- * a fresh request. Leaving the walk side-effect-free means a not-yet-due ISSUED
- * node is untouched and a re-scan is idempotent.
+ * and uses requeue_issued to flip a still-ISSUED node back to REQUESTED, so the
+ * next drain re-orders it through the SAME global rate cap as a fresh request.
+ * The walk leaves each not-yet-due ISSUED node untouched, making a re-scan
+ * idempotent.
  *
  * At most `max` hosts are copied per call (0 = no limit); the rest are seen on
  * the next scan. Returns the number of hosts appended to `out`, or -1 on bad

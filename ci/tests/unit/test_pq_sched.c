@@ -73,6 +73,7 @@ static ngx_autocert_ca_state_t    ca_state;
 static ngx_autocert_ca_state_t   *ngx_autocert_ca_states = &ca_state;
 static ngx_uint_t                 ngx_autocert_ca_states_n = 1;
 static ngx_autocert_order_t      *ngx_autocert_pqc_paused;
+static ngx_autocert_order_t      *ngx_autocert_order;
 static ngx_pool_t                *ngx_autocert_ari_pool;
 static ngx_uint_t                 ngx_autocert_ari_starting;
 static ngx_uint_t                 ngx_autocert_pqc_recheck;
@@ -82,6 +83,13 @@ static ngx_uint_t  ngx_autocert_pqc_ca, ngx_autocert_pqc_index,
     ngx_autocert_sched_mark_ca, ngx_autocert_sched_mark_index,
     ngx_autocert_sched_mark_kt, ngx_autocert_sched_replayed;
 static time_t      ngx_autocert_sched_classic_at, ngx_autocert_sched_due_at;
+static time_t      ngx_autocert_sched_classic_ari_wake;
+static time_t      ngx_autocert_sched_classic_ari_hint;
+static ngx_autocert_rt_ari_t       *ngx_autocert_rt_ari;
+static struct {
+    ngx_array_t  *names;
+    ngx_uint_t    index;
+} ngx_autocert_runtime_scan;
 
 /* Modelled store: one snapshot and the result of reading it. */
 static time_t      snapshot_nb, snapshot_na;
@@ -194,6 +202,42 @@ ngx_autocert_acme_header(ngx_autocert_acme_request_t *r, const char *name)
 
 static void ngx_autocert_sched_pump(ngx_cycle_t *cycle);
 
+static time_t       classic_local;
+static const char  *classic_id = "authority.ec";
+
+static ngx_int_t
+ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, time_t *next_at)
+{
+    (void) cycle;
+    (void) acf;
+    (void) name;
+    (void) key_type;
+    *next_at = classic_local;
+    return fake_now >= classic_local;
+}
+
+
+static ngx_int_t
+ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, ngx_uint_t *available,
+    ngx_pool_t *reuse_pool, const ngx_str_t *issuance_anchor,
+    ngx_int_t *read_result, time_t *next_at, ngx_autocert_ari_leaf_t *leaf)
+{
+    const char  *id = key_type == NGX_HTTP_AUTOCERT_KEY_P256
+                      ? classic_id : "authority.rsa";
+
+    (void) available;
+    (void) reuse_pool;
+    (void) issuance_anchor;
+    (void) read_result;
+    leaf->not_before = classic_local - 30 * 86400;
+    leaf->not_after = classic_local + 86400;
+    leaf->len = strlen(id);
+    ngx_memcpy(leaf->id, id, leaf->len);
+    return ngx_autocert_name_due(cycle, acf, name, key_type, next_at);
+}
+
 #include "pq_sched.inc"
 
 static ngx_uint_t  pump_on_done;
@@ -289,8 +333,8 @@ next_fetch(ngx_int_t rc, ngx_uint_t status, const char *ra, time_t start,
     retry_after = ra;
     ctx.cycle = &cycle;
     ctx.state = &ca_state;
-    ctx.attempt = &attempt;
-    ctx.name = &name;
+    ctx.pq = &attempt;
+    ctx.name = name;
     ngx_str_set(&ctx.certid, "key.serialA");
     ctx.not_before = fake_now - 86400;
     ctx.not_after = fake_now + 60 * 86400;
@@ -484,6 +528,271 @@ test_tail_due(ngx_array_t *array)
     start_rc = NGX_ERROR;
 }
 
+static ngx_int_t
+classic_check(ngx_autocert_ca_state_t *ca, ngx_autocert_ari_classic_t *hint,
+    ngx_uint_t key_type, ngx_uint_t runtime, time_t *next_at)
+{
+    ngx_autocert_conf_t  acf;
+
+    ngx_memzero(&acf, sizeof(acf));
+    return ngx_autocert_classic_check(&cycle, &acf, ca, &name, key_type,
+                                      hint, runtime, next_at);
+}
+
+
+static void
+classic_answer(ngx_uint_t status, const char *body)
+{
+    ngx_autocert_acme_request_t  *req = held;
+
+    if (req == NULL) {
+        CHECK(0, "renewalInfo request is in flight before its answer");
+        return;
+    }
+    held = NULL;
+    req->status = status;
+    req->body_out.data = (u_char *) body;
+    req->body_out.len = strlen(body);
+    req->handler(req, NGX_OK);
+}
+
+
+static void
+test_classical_windows(void)
+{
+    const char *early = "{\"suggestedWindow\":{"
+                        "\"start\":\"2027-01-02T00:00:00Z\","
+                        "\"end\":\"2027-01-02T00:00:01Z\"}}";
+    ngx_autocert_ari_classic_t  ec = {0}, rsa = {0}, reloaded = {0};
+    ngx_autocert_ca_state_t     other_ca = ca_state;
+    ngx_autocert_account_t      other_account = *ca_state.account;
+    time_t                      next_at, old_now = fake_now;
+    static ngx_autocert_order_t held_order;
+
+    fake_now = 1798761600;           /* 2027-01-01 */
+    classic_local = fake_now + 10 * 86400;
+    retry_after = NULL;
+    cycle.pool = ngx_create_pool(4096, &test_log);
+
+    CHECK(classic_check(&ca_state, &ec, NGX_HTTP_AUTOCERT_KEY_P256, 0, &next_at)
+          == NGX_AGAIN, "configured EC fetches its own hint");
+    CHECK(held != NULL && held->url.len == sizeof("https://ca.test/ari/authority.ec") - 1
+          && memcmp(held->url.data, "https://ca.test/ari/authority.ec",
+                    held->url.len) == 0, "EC URL uses the stored EC CertID");
+    classic_answer(200, early);
+
+    CHECK(classic_check(&ca_state, &rsa, NGX_HTTP_AUTOCERT_KEY_RSA2048, 0, &next_at)
+          == NGX_AGAIN, "configured RSA independently fetches even with EC hint");
+    CHECK(held != NULL && held->url.len == sizeof("https://ca.test/ari/authority.rsa") - 1
+          && memcmp(held->url.data, "https://ca.test/ari/authority.rsa",
+                    held->url.len) == 0, "RSA URL uses the stored RSA CertID");
+    classic_answer(200, "{\"suggestedWindow\":{}}");
+
+    fake_now += 86400 + 1;
+    CHECK(classic_check(&ca_state, &ec, NGX_HTTP_AUTOCERT_KEY_P256, 0, &next_at)
+          == 1, "valid early EC window triggers renewal before local deadline");
+    CHECK(classic_check(&ca_state, &rsa, NGX_HTTP_AUTOCERT_KEY_RSA2048, 0, &next_at)
+          == NGX_AGAIN, "invalid hint leaves the RSA local deadline and permits bounded refetch");
+    classic_answer(404, "{}");
+    CHECK(classic_check(&ca_state, &rsa, NGX_HTTP_AUTOCERT_KEY_RSA2048, 0, &next_at)
+          == 0 && next_at == classic_local, "absent window leaves local deadline");
+
+    CHECK(classic_check(&ca_state, &reloaded, NGX_HTTP_AUTOCERT_KEY_P256, 0, &next_at)
+          == NGX_AGAIN, "a reloaded scheduler refetches an advisory hint");
+    classic_answer(200, early);
+    CHECK(classic_check(&ca_state, &reloaded, NGX_HTTP_AUTOCERT_KEY_P256, 0, &next_at)
+          == 1, "reloaded scheduler renews on the fetched hint");
+
+    classic_id = "authority.next";
+    CHECK(classic_check(&ca_state, &ec, NGX_HTTP_AUTOCERT_KEY_P256, 0, &next_at)
+          == NGX_AGAIN, "changed leaf with identical validity cannot use old hint");
+    classic_answer(200, "{}");
+    CHECK(classic_check(&ca_state, &ec, NGX_HTTP_AUTOCERT_KEY_P256, 0, &next_at)
+          == 0 && next_at == classic_local, "changed leaf falls back locally");
+
+    ngx_str_null(&other_account.renewal_info_url);
+    other_ca.account = &other_account;
+    CHECK(classic_check(&other_ca, &reloaded, NGX_HTTP_AUTOCERT_KEY_P256, 0, &next_at)
+          == 0 && held == NULL, "a CA without ARI does not check or apply a hint");
+
+    ngx_autocert_sched_classic_ari_wake = fake_now + 3600;
+    ngx_autocert_order = &held_order;
+    CHECK(classic_check(&ca_state, NULL, NGX_HTTP_AUTOCERT_KEY_RSA2048, 1, &next_at)
+          == 0 && held == NULL, "runtime ARI waits for the occupied order slot");
+    CHECK(ngx_autocert_sched_classic_ari_wake == fake_now,
+          "eligible runtime check preserves an earlier refresh wake");
+    ngx_autocert_order = NULL;
+    CHECK(classic_check(&ca_state, NULL, NGX_HTTP_AUTOCERT_KEY_RSA2048, 1, &next_at)
+          == NGX_AGAIN, "issued runtime RSA reaches the same renewalInfo path");
+    CHECK(classic_check(&ca_state, NULL, NGX_HTTP_AUTOCERT_KEY_P256, 1, &next_at)
+          == 0 && held != NULL, "runtime ARI waits for the occupied ARI slot");
+    classic_answer(200, early);
+    CHECK(classic_check(&ca_state, NULL, NGX_HTTP_AUTOCERT_KEY_RSA2048, 1, &next_at)
+          == 1, "runtime RSA renews before its local deadline");
+    ngx_destroy_pool(cycle.pool);
+    cycle.pool = NULL;
+    ngx_autocert_rt_ari = NULL;
+    fake_now = old_now;
+}
+
+
+static void
+test_runtime_shared_leaf(void)
+{
+    const char *window = "{\"suggestedWindow\":{"
+                         "\"start\":\"2027-01-02T00:00:00Z\","
+                         "\"end\":\"2027-01-08T00:00:00Z\"}}";
+    ngx_str_t            first = ngx_string("one.example.test");
+    ngx_str_t            second = ngx_string("two.example.test");
+    ngx_autocert_conf_t  acf;
+    ngx_array_t          saved;
+    ngx_str_t            names[2];
+    ngx_uint_t           i;
+    time_t               first_at, second_at, expected_first, expected_second;
+    time_t               old_now = fake_now;
+
+    ngx_memzero(&acf, sizeof(acf));
+    fake_now = 1798761600;
+    classic_local = fake_now + 10 * 86400;
+    classic_id = "authority.shared";
+    retry_after = "7200";
+    cycle.pool = ngx_create_pool(4096, &test_log);
+    expected_first = ngx_autocert_ari_window_point(fake_now + 86400,
+        fake_now + 7 * 86400,
+        ngx_autocert_pq_jitter_seed(first.data, first.len));
+    expected_second = ngx_autocert_ari_window_point(fake_now + 86400,
+        fake_now + 7 * 86400,
+        ngx_autocert_pq_jitter_seed(second.data, second.len));
+    CHECK(expected_first != expected_second, "fixture name samples differ");
+    CHECK(ngx_autocert_classic_check(&cycle, &acf, &ca_state, &first,
+          NGX_HTTP_AUTOCERT_KEY_P256, NULL, 1, &first_at) == NGX_AGAIN,
+          "first runtime name fetches the shared leaf window");
+    classic_answer(200, window);
+    CHECK(ngx_autocert_classic_check(&cycle, &acf, &ca_state, &first,
+          NGX_HTTP_AUTOCERT_KEY_P256, NULL, 1, &first_at) == 0
+          && first_at == expected_first, "first name uses its own sample");
+    CHECK(ngx_autocert_classic_check(&cycle, &acf, &ca_state, &second,
+          NGX_HTTP_AUTOCERT_KEY_P256, NULL, 1, &second_at) == 0
+          && second_at == expected_second && held == NULL,
+          "second name uses its own sample without another GET");
+
+    names[0] = expected_first < expected_second ? first : second;
+    names[1] = expected_first < expected_second ? second : first;
+    saved.elts = names;
+    saved.nelts = 2;
+    ngx_autocert_runtime_scan.names = &saved;
+    ngx_autocert_runtime_scan.index = 1;
+    ngx_autocert_sched_rescan();
+    for (i = ngx_autocert_runtime_scan.index; i < saved.nelts; i++) {
+        (void) ngx_autocert_classic_check(&cycle, &acf, &ca_state, &names[i],
+                           NGX_HTTP_AUTOCERT_KEY_P256, NULL, 1, &first_at);
+    }
+    CHECK(ngx_autocert_runtime_scan.names == &saved
+          && ngx_autocert_sched_classic_ari_hint
+             == ngx_min(expected_first, expected_second),
+          "rescan revisits the saved runtime prefix and restores its hint");
+    ngx_autocert_runtime_scan.names = NULL;
+    ngx_autocert_runtime_scan.index = 0;
+
+    fake_now += 7200;
+    CHECK(ngx_autocert_classic_check(&cycle, &acf, &ca_state, &first,
+          NGX_HTTP_AUTOCERT_KEY_P256, NULL, 1, &first_at) == NGX_AGAIN,
+          "shared leaf refreshes after Retry-After");
+    classic_answer(404, "{}");
+    CHECK(ngx_autocert_classic_check(&cycle, &acf, &ca_state, &second,
+          NGX_HTTP_AUTOCERT_KEY_P256, NULL, 1, &second_at) == 0
+          && second_at == classic_local && held == NULL,
+          "an absent window clears the shared hint");
+
+    classic_id = "authority.fractional";
+    CHECK(ngx_autocert_classic_check(&cycle, &acf, &ca_state, &first,
+          NGX_HTTP_AUTOCERT_KEY_P256, NULL, 1, &first_at) == NGX_AGAIN,
+          "a changed leaf fetches its own window");
+    classic_answer(200, "{\"suggestedWindow\":{"
+                   "\"start\":\"2027-01-02T00:00:00.1Z\","
+                   "\"end\":\"2027-01-02T00:00:00.9Z\"}}");
+    CHECK(ngx_autocert_classic_check(&cycle, &acf, &ca_state, &second,
+          NGX_HTTP_AUTOCERT_KEY_P256, NULL, 1, &second_at) == 0
+          && second_at == 1798848000 && held == NULL,
+          "a valid same-second window is retained");
+    ngx_destroy_pool(cycle.pool);
+    cycle.pool = NULL;
+    ngx_autocert_rt_ari = NULL;
+    retry_after = NULL;
+    fake_now = old_now;
+}
+
+
+static void
+test_shared_ari_hold(void)
+{
+    ngx_autocert_ari_classic_t  hint = {0};
+    ngx_autocert_conf_t         acf;
+    ngx_array_t                 names;
+    time_t                      next_at, old_now = fake_now;
+
+    ngx_memzero(&acf, sizeof(acf));
+    ngx_str_set(&acf.path, "/store");
+    cycle.pool = ngx_create_pool(4096, &test_log);
+    classic_id = "authority.ec";
+    classic_local = fake_now + 10 * 86400;
+    ca_state.ari_hold = 0;
+    retry_after = "7200";
+    held = NULL;
+    CHECK(classic_check(&ca_state, &hint, NGX_HTTP_AUTOCERT_KEY_P256, 0,
+                        &next_at) == NGX_AGAIN, "classical GET starts");
+    classic_answer(429, "{}");
+
+    ngx_memzero(&attempt, sizeof(attempt));
+    ca_state.pqc = &attempt;
+    names.elts = &name;
+    names.nelts = 1;
+    ca_state.entry->names = &names;
+    snapshot_nb = fake_now - 86400;
+    snapshot_na = fake_now + 60 * 86400;
+    short_na = 0;
+    snapshot_rc = certid_rc = NGX_OK;
+    ngx_autocert_pqc_ca = ngx_autocert_pqc_index = 0;
+    ngx_autocert_sched_pump_pqc(&cycle, &acf);
+    CHECK(held == NULL, "classical 429 holds the PQ GET");
+    if (held != NULL) {
+        classic_answer(404, "{}");
+    }
+    fake_now += 7200;
+    ngx_autocert_pqc_ca = ngx_autocert_pqc_index = 0;
+    ngx_autocert_sched_pump_pqc(&cycle, &acf);
+    CHECK(held != NULL, "PQ GET resumes at the hold deadline");
+    if (held != NULL) {
+        classic_answer(404, "{}");
+    }
+
+    fake_now = old_now;
+    ca_state.ari_hold = 0;
+    next_fetch(NGX_OK, 429, "7200", fake_now + 86400,
+               fake_now + 2 * 86400);
+    ngx_memzero(&hint, sizeof(hint));
+    held = NULL;
+    CHECK(classic_check(&ca_state, &hint, NGX_HTTP_AUTOCERT_KEY_P256, 0,
+                        &next_at) == 0 && held == NULL
+          && next_at == classic_local,
+          "PQ 429 holds classical GET, not local renewal");
+    if (held != NULL) {
+        classic_answer(404, "{}");
+    }
+    fake_now += 7200;
+    CHECK(classic_check(&ca_state, &hint, NGX_HTTP_AUTOCERT_KEY_P256, 0,
+                        &next_at) == NGX_AGAIN && held != NULL,
+          "classical GET resumes at the hold deadline");
+    if (held != NULL) {
+        classic_answer(404, "{}");
+    }
+    ngx_destroy_pool(cycle.pool);
+    cycle.pool = NULL;
+    retry_after = NULL;
+    fake_now = old_now;
+}
+
+
 int
 main(void)
 {
@@ -520,6 +829,9 @@ main(void)
     test_ari_certid();
     test_hint_recheck();
     test_tail_due(&array);
+    test_classical_windows();
+    test_runtime_shared_leaf();
+    test_shared_ari_hold();
 
     if (failures != 0) {
         printf("%u PQ schedule checks failed\n", failures);

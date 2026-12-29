@@ -60,7 +60,8 @@ done >"$build/order_challenges.inc"
 } >"$build/order_lost.inc"
 {
 	grep -E '^#define[[:space:]]+NGX_AUTOCERT_LOG_PROFILE_MAX[[:space:]]+' "$src"
-	for fn in profiles profile_advertised warn_profile new_order directory_done; do
+	for fn in profiles profile_advertised warn_profile member_is new_order \
+		new_order_done get_authz directory_done; do
 		name="ngx_autocert_order_$fn"
 		start=$(slice_find_start "$src" "$name")
 		slice_function "$src" "$start" "$name"

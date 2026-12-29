@@ -4,8 +4,8 @@
 set -euo pipefail
 
 if [[ -z ${STORE_NORENAME:-} ]]; then
-	STORE_NORENAME=0 bash "${BASH_SOURCE[0]}"
-	STORE_NORENAME=1 bash "${BASH_SOURCE[0]}"
+	STORE_NORENAME=0 bash "${BASH_SOURCE[0]}" "$@"
+	STORE_NORENAME=1 bash "${BASH_SOURCE[0]}" "$@"
 	exit 0
 fi
 
@@ -43,9 +43,12 @@ sed -n "${start},$((end - 1))p" "$ORDER" >"$BUILD/runtime_store.inc"
 start=$(awk '/^static ngx_int_t ngx_autocert_order_split_chain\(/ { print NR }' "$ORDER")
 [[ $start =~ ^[0-9]+$ ]]
 slice_function "$ORDER" "$start" 'static ngx_int_t ngx_autocert_order_split_chain' >>"$BUILD/runtime_store.inc"
-start=$(slice_find_start "$CRYPTO" ngx_http_autocert_read_pem)
-slice_function "$CRYPTO" "$start" ngx_http_autocert_read_pem >>"$BUILD/runtime_store.inc"
-for fn in keytype_pem_names order_domain_safe order_open_container \
+for name in ngx_http_autocert_read_pem ngx_http_autocert_leaf_certid; do
+	start=$(slice_find_start "$CRYPTO" "$name")
+	slice_function "$CRYPTO" "$start" "$name" >>"$BUILD/runtime_store.inc"
+done
+for fn in order_provenance_name order_provenance keytype_pem_names \
+	order_load_replaces order_domain_safe order_open_container \
 	order_make_staging order_fill_staging order_commit_first order_store \
 	order_fsync_dirfd \
 	order_known_file order_restore_unknown_at order_rename_aside_at \
@@ -92,4 +95,4 @@ fi
 
 fixtures=$(mktemp -d "$BUILD/fixtures.XXXXXX")
 trap 'rm -rf -- "$fixtures"' EXIT
-"$BUILD/test_runtime_store" "$fixtures"
+"$BUILD/test_runtime_store" "$fixtures" "$@"

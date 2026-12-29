@@ -77,9 +77,11 @@ seconds and at most 12 hours. The next sweep comes earlier when a hold ends
 earlier. The queue of runtime names is checked every 5 seconds, so a new name
 does not wait for a full sweep.
 
-**When an order starts.** A certificate is ordered when it is near its end, or
-when one of its files is missing or unusable. A temporary error while reading
-the stored pair does not start an order; the next sweep looks again.
+**When an order starts.** A certificate is ordered when it is near its end, when
+a [renewal hint](issuance.md#renewal-information-ari) from the CA asks for it
+earlier, or when one of its files is missing or unusable. A temporary error
+while reading the stored pair does not start an order; the next sweep looks
+again.
 
 **After a restart.** A worker that takes over the driver (at start, reload or
 binary upgrade) rebuilds the registry of runtime names from marker files in the

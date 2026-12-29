@@ -91,7 +91,7 @@ runtime; `key_type` is one of `p256`, `p384`, `rsa2048`, `rsa3072`, `rsa4096`.
 | `autocert_renew_before_seconds` | | Configured `autocert_renew_before`. Always present. |
 | `autocert_certificate_status` | `name`, `key_type`, `source`, `status` | One series per stored certificate slot, value `1`. `source` is `config` or `runtime`. `status` is `valid` (present, parseable, covers the name, key family matches the slot), `missing` (no certificate stored yet), `invalid` (stored but unusable: wrong name, wrong key family, unparsable, not readable, refused as a symlink) or `error` (could not be read this time). |
 | `autocert_certificate_expiry_timestamp_seconds` | `name`, `key_type` | `notAfter` of the stored leaf. Only for `status="valid"`. |
-| `autocert_certificate_renewal_timestamp_seconds` | `name`, `key_type` | The time from which renewal of the stored leaf is due: `notAfter` minus the smaller of `autocert_renew_before` and a third of the lifetime. The module starts the order at the next renewal sweep, up to 12 hours later, or later after a retry backoff. Only for `status="valid"`. |
+| `autocert_certificate_renewal_timestamp_seconds` | `name`, `key_type` | The time from which renewal of the stored leaf is due: `notAfter` minus the smaller of `autocert_renew_before` and a third of the lifetime. The module starts the order at the next renewal sweep, up to 12 hours later, or later after a retry backoff. A CA renewal hint (ARI) can start the order earlier; this metric does not show that. Only for `status="valid"`. |
 | `autocert_pq_certificate_status` | `name`, `status` | ML-DSA-65 standalone snapshot slot for names in a CA group with `autocert_pqc_profile` (lab builds only). `status` is `valid`, `unusable` (absent or rejected) or `error` (transient read failure). Only the worker that runs renewals checks the stored chain and key, so while a damaged snapshot waits for its replacement, a scrape answered by another worker can still show `valid`. |
 | `autocert_pq_certificate_expiry_timestamp_seconds` | `name` | The earliest `notAfter` of the stored ML-DSA-65 leaf and its stored intermediates; for a snapshot written by an older module version, the leaf's. Only for `status="valid"`. |
 | `autocert_orders_total` | `name`, `key_type`, `result` | Finished ACME orders per configured name, first issuance and renewals alike. `result` is `success` or `failure`; both start at 0. |
@@ -118,9 +118,10 @@ not. An order cut off by a reload or shutdown is not counted. The counters
 survive a reload. They start again at 0 when the server restarts (a binary
 upgrade included), when a name or key type is removed and added back, and when
 a reload takes away the last `autocert_metrics` location. `increase()` and
-`rate()` handle such resets. The module reads renewal windows for ML-DSA-65
-certificates only; after a reload the window is absent until the driver has
-asked the CA again.
+`rate()` handle such resets. The module reads renewal windows for classical
+(EC and RSA) and ML-DSA-65 certificates, but the exported
+`autocert_pq_renewal_window_*` gauges cover the ML-DSA-65 certificate only;
+after a reload such a gauge is absent until the driver has asked the CA again.
 
 Label values are escaped as the exposition format requires (`\\`, `\"`, `\n`);
 any other control byte or non-ASCII byte is replaced with `?`, so the response

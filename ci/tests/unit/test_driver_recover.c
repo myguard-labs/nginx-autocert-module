@@ -16,6 +16,7 @@
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_account.h"
 #include "ngx_autocert_ident.h"
+#include "ngx_autocert_ari.h"
 #include "ngx_autocert_order.h"
 #include "ngx_autocert_pqdue.h"
 #include "ngx_autocert_requests.h"
@@ -342,7 +343,7 @@ check_name(const char *host, ngx_uint_t key_type)
     next_at = 0;
     recoveries = 0;
     due = ngx_autocert_name_check(&cycle, &acf, &name, key_type, &available,
-                                  NULL, NULL, &read_result, &next_at);
+                                  NULL, NULL, &read_result, &next_at, NULL);
 }
 
 

@@ -18,6 +18,7 @@
 #include "ngx_autocert_alpn.h"
 #include "ngx_autocert_metrics.h"
 #include "ngx_autocert_order.h"
+#include "ngx_autocert_ratecap.h"
 #include "ngx_autocert_requests.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +58,13 @@ static ngx_uint_t  ngx_autocert_sched_runtime, ngx_autocert_sched_cur_ca,
     ngx_autocert_ari_starting, ngx_autocert_pqc_ca, ngx_autocert_pqc_index,
     ngx_autocert_pqc_revisit;
 static time_t      ngx_autocert_sched_window, ngx_autocert_sched_sweep_start;
+
+/* The runtime ARI cache and the issued-name snapshot, which teardown drops. */
+static void       *ngx_autocert_rt_ari;
+static struct {
+    ngx_array_t  *names;
+    ngx_uint_t    index;
+} ngx_autocert_runtime_scan;
 
 /* What the code did since the last reset(). */
 static unsigned    starts, posts, metrics, fail_records, backoffs, sweeps;
@@ -693,6 +701,19 @@ test_start(void)
 static void
 test_exit(void)
 {
+    ngx_pool_t   *pool;
+    ngx_array_t  *names;
+
+    pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, &test_log);
+    names = pool != NULL ? ngx_pcalloc(pool, sizeof(ngx_array_t)) : NULL;
+    if (names == NULL) {
+        abort();
+    }
+    names->pool = pool;
+    ngx_autocert_runtime_scan.names = names;
+    ngx_autocert_runtime_scan.index = 1;
+    ngx_autocert_rt_ari = &cycle;
+
     park(0, "a.example.com", P256, 0);
     park(1, "a.example.com", P256, 0);
     park(0, "b.example.com", P256, 1);
@@ -702,6 +723,10 @@ test_exit(void)
     ngx_autocert_driver_drop_order();
     CHECK(ngx_autocert_order == NULL && tickets() == 0
           && keys_freed == keys_made, "the exit frees every key");
+    CHECK(ngx_autocert_runtime_scan.names == NULL
+          && ngx_autocert_runtime_scan.index == 0
+          && ngx_autocert_rt_ari == NULL,
+          "and drops the runtime scan and the ARI cache");
     ngx_autocert_driver_drop_order();
     CHECK(keys_freed == keys_made, "and only once");
 

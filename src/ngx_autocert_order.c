@@ -14,6 +14,7 @@
 #include <ngx_thread_pool.h>
 #endif
 
+#include "ngx_autocert_ari.h"
 #include "ngx_autocert_order.h"
 #include "ngx_autocert_acme.h"
 #include "ngx_autocert_json.h"
@@ -146,6 +147,8 @@ struct ngx_autocert_pqc_validation_s {
 static void ngx_autocert_order_directory_done(
     ngx_autocert_acme_request_t *req, ngx_int_t rc);
 static ngx_int_t ngx_autocert_order_new_order(ngx_autocert_order_t *order);
+static void ngx_autocert_order_load_replaces(ngx_autocert_order_t *order,
+    ngx_pool_t *scratch);
 static void ngx_autocert_order_new_order_done(
     ngx_autocert_acme_request_t *req, ngx_int_t rc);
 static ngx_int_t ngx_autocert_order_get_authz(ngx_autocert_order_t *order);
@@ -493,6 +496,7 @@ ngx_autocert_order_open(ngx_autocert_order_t *order)
     ngx_str_null(&order->order_url);
     ngx_str_null(&order->finalize_url);
     ngx_str_null(&order->new_order_url);
+    ngx_str_null(&order->replaces);
     ngx_str_null(&order->authz_url);
     ngx_str_null(&order->challenge_url);
     ngx_str_null(&order->token);
@@ -797,18 +801,27 @@ ngx_autocert_order_warn_profile(ngx_autocert_order_t *order, ngx_pool_t *pool,
 }
 
 
+static ngx_uint_t
+ngx_autocert_order_member_is(ngx_autocert_json_value_t *root,
+    const ngx_str_t *name, const ngx_str_t *expected)
+{
+    ngx_autocert_json_value_t  *member;
+
+    member = ngx_autocert_order_unique_member(root, name);
+    return member != NULL && member->type == NGX_AUTOCERT_JSON_STRING
+           && member->u.string.len == expected->len
+           && ngx_memcmp(member->u.string.data, expected->data,
+                         expected->len) == 0;
+}
+
+
 static ngx_int_t
 ngx_autocert_order_pqc_profile_matches(ngx_autocert_json_value_t *root,
     const ngx_str_t *expected)
 {
-    static const ngx_str_t      profile = ngx_string("profile");
-    ngx_autocert_json_value_t  *actual;
+    static const ngx_str_t  profile = ngx_string("profile");
 
-    actual = ngx_autocert_order_unique_member(root, &profile);
-    return actual != NULL && actual->type == NGX_AUTOCERT_JSON_STRING
-           && actual->u.string.len == expected->len
-           && ngx_memcmp(actual->u.string.data, expected->data,
-                         expected->len) == 0;
+    return ngx_autocert_order_member_is(root, &profile, expected);
 }
 
 
@@ -819,6 +832,7 @@ ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
     static const ngx_str_t      shortlived = ngx_string("shortlived");
     ngx_autocert_order_t       *order = req->data;
     ngx_autocert_json_value_t  *root;
+    static const ngx_str_t      renewal_info = ngx_string("renewalInfo");
     ngx_str_t                   no;
     ngx_int_t                   ok = NGX_ERROR;
 
@@ -856,6 +870,15 @@ ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
                               "autocert: the CA offers profile \"%V\", using "
                               "it for IP address \"%V\"", &order->profile,
                               &order->domain);
+            }
+
+            /* The live account already checked the endpoint's origin and
+             * URL shape. Require the current directory to advertise it too. */
+            if (order->allow_replaces && order->account->renewal_info_url.len
+                && ngx_autocert_order_member_is(root, &renewal_info,
+                       &order->account->renewal_info_url))
+            {
+                ngx_autocert_order_load_replaces(order, req->pool);
             }
 
             ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
@@ -925,6 +948,9 @@ ngx_autocert_order_new_order(ngx_autocert_order_t *order)
     if (order->profile.len) {
         size += sizeof("\"profile\":\"\",") - 1 + order->profile.len;
     }
+    if (order->replaces.len != 0) {
+        size += sizeof("\"replaces\":\"\",") - 1 + order->replaces.len;
+    }
 
     payload.data = ngx_pnalloc(order->pool, size);
     if (payload.data == NULL) {
@@ -935,6 +961,11 @@ ngx_autocert_order_new_order(ngx_autocert_order_t *order)
     if (order->profile.len) {
         p = ngx_cpymem(p, "\"profile\":\"", sizeof("\"profile\":\"") - 1);
         p = ngx_cpymem(p, order->profile.data, order->profile.len);
+        p = ngx_cpymem(p, "\",", sizeof("\",") - 1);
+    }
+    if (order->replaces.len != 0) {
+        p = ngx_cpymem(p, "\"replaces\":\"", sizeof("\"replaces\":\"") - 1);
+        p = ngx_cpymem(p, order->replaces.data, order->replaces.len);
         p = ngx_cpymem(p, "\",", sizeof("\",") - 1);
     }
     p = ngx_cpymem(p, "\"identifiers\":[{\"type\":\"",
@@ -954,9 +985,8 @@ ngx_autocert_order_new_order(ngx_autocert_order_t *order)
                                    ngx_autocert_order_new_order_done, order);
 
     /* A3.4: the newOrder POST is now accepted for sending — a real order
-     * against the CA budget. Count it exactly once (runtime orders only;
-     * on_new_order is NULL for config orders). A later per-name/backoff failure
-     * does not un-count it: the CA saw the request. */
+     * against the CA budget. Count both the initial POST and any replacement
+     * fallback; account-level badNonce handling stays within its own POST. */
     if (rc == NGX_OK && on_new_order != NULL) {
         on_new_order(order);
     }
@@ -973,6 +1003,9 @@ ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
     ngx_autocert_json_value_t  *root, *authzs, *a0;
     ngx_str_t                  *loc, fin, az;
     ngx_int_t                   ok = NGX_ERROR;
+    static const ngx_str_t      already_replaced =
+        ngx_string("urn:ietf:params:acme:error:alreadyReplaced");
+    static const ngx_str_t      type_key = ngx_string("type");
 
     if (req == NULL) {
         /*
@@ -1006,6 +1039,22 @@ ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
         && (rc != NGX_OK || req->status < 400 || req->status >= 500))
     {
         order->pqc_created = 1;
+    }
+
+    if (rc == NGX_OK && req->status == 409 && order->replaces.len != 0) {
+        root = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                       req->body_out.len);
+        if (ngx_autocert_order_member_is(root, &type_key, &already_replaced)) {
+            ngx_str_null(&order->replaces);  /* fallback cannot repeat */
+            if (!req->fresh_nonce) {
+                ngx_str_null(&order->account->nonce);
+            }
+            ngx_destroy_pool(req->pool);
+            if (ngx_autocert_order_new_order(order) != NGX_OK) {
+                ngx_autocert_order_finish(order, NGX_ERROR);
+            }
+            return;
+        }
     }
 
     /* newOrder replies 201 Created with the order URL in Location. */
@@ -1044,17 +1093,10 @@ ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
     if (ok != NGX_OK) {
         static const ngx_str_t  invalid_profile =
             ngx_string("urn:ietf:params:acme:error:invalidProfile");
-        static const ngx_str_t      type_key = ngx_string("type");
-        ngx_autocert_json_value_t  *type;
-
         if (order->pqc && req->status == 400 && rc == NGX_OK) {
             root = ngx_autocert_json_parse(req->pool, req->body_out.data,
                                            req->body_out.len);
-            type = ngx_autocert_order_unique_member(root, &type_key);
-            if (type != NULL && type->type == NGX_AUTOCERT_JSON_STRING
-                && type->u.string.len == invalid_profile.len
-                && ngx_memcmp(type->u.string.data, invalid_profile.data,
-                              invalid_profile.len) == 0)
+            if (ngx_autocert_order_member_is(root, &type_key, &invalid_profile))
             {
                 ok = NGX_DECLINED;
             }
@@ -6042,9 +6084,13 @@ static ngx_int_t ngx_autocert_order_split_chain( ngx_str_t *full,
  * Used to tell our own files from others and to sweep a staging dir clean.
  * Order is irrelevant.
  */
+#define NGX_AUTOCERT_ARI_META_EC   ".autocert-ari"
+#define NGX_AUTOCERT_ARI_META_RSA  ".autocert-ari.rsa"
+
 static const char *ngx_autocert_store_files[] = {
     "privkey.pem",      "fullchain.pem",      "cert.pem",      "chain.pem",
     "privkey.rsa.pem",  "fullchain.rsa.pem",  "cert.rsa.pem",  "chain.rsa.pem",
+    NGX_AUTOCERT_ARI_META_EC, NGX_AUTOCERT_ARI_META_RSA,
     NULL
 };
 
@@ -6708,6 +6754,62 @@ done:
 }
 
 
+static const char *
+ngx_autocert_order_provenance_name(ngx_uint_t key_type)
+{
+    return ngx_autocert_keytype_is_rsa(key_type) ? NGX_AUTOCERT_ARI_META_RSA
+                                                : NGX_AUTOCERT_ARI_META_EC;
+}
+
+
+/* An optional record ties the exact published bytes to the ACME directory,
+ * account URL, identifier and key family. URL and DNS/IP fields are NUL-free
+ * by validation; their terminating separators make the tuple unambiguous. */
+static ngx_int_t
+ngx_autocert_order_provenance(ngx_autocert_order_t *order,
+    const ngx_str_t *chain, u_char digest[SHA256_DIGEST_LENGTH])
+{
+    static const u_char  version[] = "autocert ARI 1";
+    const ngx_str_t     *fields[] = {
+        &order->directory_url, &order->account->kid, &order->domain
+    };
+    EVP_MD_CTX          *md;
+    const char          *family;
+    ngx_uint_t           i;
+    ngx_int_t            rc = NGX_ERROR;
+
+    family = ngx_autocert_order_provenance_name(order->key_type);
+    md = EVP_MD_CTX_new();
+    if (md == NULL) {
+        return NGX_ERROR;
+    }
+
+    if (EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1
+        || EVP_DigestUpdate(md, version, sizeof(version)) != 1
+        || EVP_DigestUpdate(md, family, ngx_strlen(family) + 1) != 1)
+    {
+        goto done;
+    }
+    for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        if (EVP_DigestUpdate(md, fields[i]->data, fields[i]->len) != 1
+            || EVP_DigestUpdate(md, "", 1) != 1)
+        {
+            goto done;
+        }
+    }
+    if (EVP_DigestUpdate(md, chain->data, chain->len) == 1
+        && EVP_DigestFinal_ex(md, digest, NULL) == 1)
+    {
+        rc = NGX_OK;
+    }
+
+done:
+
+    EVP_MD_CTX_free(md);
+    return rc;
+}
+
+
 /* Per-keytype PEM leaf names. priv/chain always; leaf/rest are certbot-only. */
 static void
 ngx_autocert_keytype_pem_names(ngx_uint_t kt, const char **priv,
@@ -6724,6 +6826,112 @@ ngx_autocert_keytype_pem_names(ngx_uint_t kt, const char **priv,
         *leaf  = "cert.pem";
         *rest  = "chain.pem";
     }
+}
+
+
+/* Read provenance and chain under one pinned per-name directory. A missing,
+ * inaccessible or stale record makes this a normal newOrder. */
+static void
+ngx_autocert_order_load_replaces(ngx_autocert_order_t *order,
+    ngx_pool_t *scratch)
+{
+    int                  dfd, fd;
+    u_char              *p;
+    const char          *priv, *fullchain, *leaf_name, *rest;
+    ngx_autocert_stat_t  st;
+    ngx_str_t            chain, id;
+    BIO                 *bio;
+    X509                *leaf;
+    size_t               n;
+    u_char               seg[NGX_AUTOCERT_DOMAIN_SEG_MAX], path[NGX_MAX_PATH];
+    u_char               recorded[SHA256_DIGEST_LENGTH];
+    u_char               digest[SHA256_DIGEST_LENGTH];
+    u_char               id_buf[NGX_AUTOCERT_ARI_CERTID_MAX];
+
+    n = ngx_autocert_fs_segment(seg, sizeof(seg), &order->domain);
+    if (n == 0 || order->store_path.len == 0
+        || order->store_path.len + sizeof("/live/") + n > sizeof(path))
+    {
+        return;
+    }
+    p = ngx_cpymem(path, order->store_path.data, order->store_path.len);
+    if (order->store == NGX_HTTP_AUTOCERT_STORE_CERTBOT) {
+        p = ngx_cpymem(p, "/live", sizeof("/live") - 1);
+    }
+    *p++ = '/';
+    p = ngx_cpymem(p, seg, n);
+    *p = '\0';
+
+    dfd = ngx_autocert_open_dir_path((const char *) path, 0, 0);
+    if (dfd == -1) {
+        return;
+    }
+
+    fd = ngx_autocert_openat(dfd,
+             ngx_autocert_order_provenance_name(order->key_type),
+             O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) {
+        (void) ngx_autocert_close(dfd);
+        return;
+    }
+    if (ngx_autocert_fstat(fd, &st) == -1 || !S_ISREG(st.st_mode)
+        || (st.st_mode & (S_IRWXG | S_IRWXO)) != 0
+        || st.st_size != sizeof(recorded)
+        || ngx_autocert_owner_check(fd, &st, order->log) != NGX_OK
+        || ngx_autocert_read(fd, recorded, sizeof(recorded))
+           != sizeof(recorded))
+    {
+        (void) ngx_autocert_close(fd);
+        (void) ngx_autocert_close(dfd);
+        return;
+    }
+    (void) ngx_autocert_close(fd);
+
+    ngx_autocert_keytype_pem_names(order->key_type, &priv, &fullchain,
+                                   &leaf_name, &rest);
+    fd = ngx_autocert_openat(dfd, fullchain,
+                             O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    (void) ngx_autocert_close(dfd);
+    if (fd == -1) {
+        return;
+    }
+    if (ngx_autocert_fstat(fd, &st) == -1 || !S_ISREG(st.st_mode)
+        || ngx_http_autocert_read_pem(scratch, fd, st.st_size, &chain)
+           != NGX_OK)
+    {
+        (void) ngx_autocert_close(fd);
+        return;
+    }
+    (void) ngx_autocert_close(fd);
+
+    if (ngx_autocert_order_provenance(order, &chain, digest) != NGX_OK
+        || ngx_memcmp(recorded, digest, sizeof(digest)) != 0)
+    {
+        return;
+    }
+
+    /* The exact chain passed the ordinary issuance validation before store. */
+    bio = BIO_new_mem_buf(chain.data, (int) chain.len);
+    if (bio == NULL) {
+        return;
+    }
+    leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
+                             NULL);
+    BIO_free(bio);
+    if (leaf == NULL) {
+        ERR_clear_error();
+        return;
+    }
+
+    id.data = id_buf;
+    id.len = sizeof(id_buf);
+    if (ngx_http_autocert_leaf_certid(leaf, &id) == NGX_OK) {
+        order->replaces.data = ngx_pstrdup(order->pool, &id);
+        if (order->replaces.data != NULL) {
+            order->replaces.len = id.len;
+        }
+    }
+    X509_free(leaf);
 }
 
 
@@ -6855,7 +7063,9 @@ static ngx_int_t
 ngx_autocert_order_fill_staging(ngx_autocert_order_t *order, int cfd, int sfd,
     u_char *dir, ngx_uint_t *left_out)
 {
-    ngx_str_t    leaf, rest;
+    ngx_str_t    leaf, rest, provenance;
+    u_char       digest[SHA256_DIGEST_LENGTH];
+    const char  *metadata;
     const char  *priv_name, *chain_name, *leaf_name, *rest_name;
 
     /*
@@ -6909,6 +7119,20 @@ ngx_autocert_order_fill_staging(ngx_autocert_order_t *order, int cfd, int sfd,
                                                0644) != NGX_OK)
         {
             return NGX_ERROR;
+        }
+    }
+
+    if (order->account != NULL && order->account->renewal_info_url.len != 0
+        && ngx_autocert_order_provenance(order, &order->cert_chain, digest)
+           == NGX_OK)
+    {
+        metadata = ngx_autocert_order_provenance_name(order->key_type);
+        provenance.data = digest;
+        provenance.len = sizeof(digest);
+        if (ngx_autocert_order_write_tmp_at(order, sfd, metadata, &provenance,
+                                            0600) != NGX_OK)
+        {
+            (void) ngx_autocert_unlinkat(sfd, metadata, 0);
         }
     }
 
@@ -7527,14 +7751,15 @@ ngx_autocert_order_keep_old_at(ngx_autocert_order_t *order, int cfd,
     const char *leaf, const char *dir, ngx_uint_t flushed)
 {
     int          fd, i;
-    const char  *names[4];
+    const char  *names[5];
 
     fd = ngx_autocert_openat(cfd, leaf,
                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd != -1) {
         ngx_autocert_keytype_pem_names(order->key_type, &names[0], &names[1],
                                        &names[2], &names[3]);
-        for (i = 0; flushed && i < 4; i++) {
+        names[4] = ngx_autocert_order_provenance_name(order->key_type);
+        for (i = 0; flushed && i < 5; i++) {
             (void) ngx_autocert_unlinkat(fd, names[i], 0);
         }
         (void) ngx_autocert_unlinkat(fd, NGX_AUTOCERT_RUNTIME_MARKER, 0);
@@ -7701,15 +7926,16 @@ ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order, int cfd,
     ngx_int_t             rc;
     ngx_autocert_stat_t   st;
     const char           *name, *why = "";
+    ngx_uint_t            other_type;
     const char           *names[4];     /* key, fullchain, cert, chain */
 
     *left_out = 0;
 
     /* Only the OTHER keytype's names; never our own (see CRITICAL above). */
-    ngx_autocert_keytype_pem_names(ngx_autocert_keytype_is_rsa(skip_kt)
-                                   ? NGX_HTTP_AUTOCERT_KEY_P256
-                                   : NGX_HTTP_AUTOCERT_KEY_RSA2048,
-                                   &names[0], &names[1], &names[2], &names[3]);
+    other_type = ngx_autocert_keytype_is_rsa(skip_kt)
+                 ? NGX_HTTP_AUTOCERT_KEY_P256 : NGX_HTTP_AUTOCERT_KEY_RSA2048;
+    ngx_autocert_keytype_pem_names(other_type, &names[0], &names[1], &names[2],
+                                  &names[3]);
 
     lfd = ngx_autocert_openat(
         cfd, dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
@@ -7795,6 +8021,15 @@ ngx_autocert_order_seed_staging_at(ngx_autocert_order_t *order, int cfd,
                           "autocert: hard link refused for \"%s\" of \"%s\", "
                           "copied it", name, dir);
         }
+    }
+
+    /* Provenance is optional; inability to carry it forward does not
+     * invalidate the other family's preserved certificate. */
+    name = ngx_autocert_order_provenance_name(other_type);
+    if (ngx_autocert_fstatat(lfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0
+        && S_ISREG(st.st_mode))
+    {
+        (void) ngx_autocert_linkat(lfd, name, sfd, name, 0);
     }
 
     (void) ngx_autocert_close(lfd);
@@ -8175,7 +8410,7 @@ ngx_autocert_order_publish_files_at(ngx_autocert_order_t *order, int cfd,
     const char  *name;
     const char  *failed = NULL;
     ngx_int_t    rc = NGX_OK;
-    const char  *publish_order[5];
+    const char  *publish_order[6];
     const char  *priv_name, *chain_name, *leaf_name, *rest_name;
 
     ngx_autocert_keytype_pem_names(order->key_type, &priv_name, &chain_name,
@@ -8184,7 +8419,8 @@ ngx_autocert_order_publish_files_at(ngx_autocert_order_t *order, int cfd,
     publish_order[1] = chain_name;
     publish_order[2] = leaf_name;
     publish_order[3] = rest_name;
-    publish_order[4] = NULL;
+    publish_order[4] = ngx_autocert_order_provenance_name(order->key_type);
+    publish_order[5] = NULL;
 
     sfd = ngx_autocert_openat(cfd, staging,
                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -8216,9 +8452,10 @@ ngx_autocert_order_publish_files_at(ngx_autocert_order_t *order, int cfd,
         ngx_autocert_stat_t  st;
         int                  is_mandatory = (name == priv_name ||
                                              name == chain_name);
+        int                  provenance = (i == 4);
 
         if (ngx_autocert_fstatat(sfd, name, &st, AT_SYMLINK_NOFOLLOW) == -1) {
-            if (ngx_errno == NGX_ENOENT) {
+            if (ngx_errno == NGX_ENOENT || provenance) {
                 if (is_mandatory) {
                     ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
                                   "autocert: publish \"%s\" missing from "
@@ -8255,6 +8492,9 @@ ngx_autocert_order_publish_files_at(ngx_autocert_order_t *order, int cfd,
             ngx_log_error(NGX_LOG_ERR, order->log, ngx_errno,
                           "autocert: publish rename(\"%s/%s\" -> \"%s/%s\") "
                           "failed", staging, name, dir, name);
+            if (provenance) {
+                continue;
+            }
             failed = name;
             rc = NGX_ERROR;
             break;

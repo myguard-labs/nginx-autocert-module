@@ -112,6 +112,13 @@ static ngx_uint_t  ngx_autocert_pqc_ca, ngx_autocert_pqc_index,
     ngx_autocert_sched_mark_ca, ngx_autocert_sched_mark_index,
     ngx_autocert_sched_mark_kt, ngx_autocert_sched_replayed;
 static time_t      ngx_autocert_sched_classic_at, ngx_autocert_sched_due_at;
+static time_t      ngx_autocert_sched_classic_ari_wake,
+    ngx_autocert_sched_classic_ari_hint;
+/* sched_rescan() restarts the runtime pass over the issued names. */
+static struct {
+    ngx_array_t  *names;
+    ngx_uint_t    index;
+} ngx_autocert_runtime_scan;
 
 /* Modelled store: one snapshot, and what a leaf comparison says about it. */
 static time_t      snapshot_nb, snapshot_na;
@@ -293,8 +300,10 @@ launch(ngx_int_t rc)
 }
 
 
+/* The answer is for the ML-DSA-65 attempt, or for a classical leaf of the
+ * same name when `classic` is set. */
 static void
-renewal_info(ngx_uint_t status)
+renewal_info(ngx_uint_t status, ngx_autocert_ari_classic_t *classic)
 {
     /* 2023-11-20 and 2023-11-21 UTC */
     static u_char  body[] = "{\"suggestedWindow\":{"
@@ -316,8 +325,9 @@ renewal_info(ngx_uint_t status)
     }
     ctx.cycle = &cycle;
     ctx.state = &ca_state;
-    ctx.attempt = ca_state.pqc;
-    ctx.name = &name;
+    ctx.pq = classic == NULL ? ca_state.pqc : NULL;
+    ctx.classic = classic;
+    ctx.name = name;
     ctx.certid.data = certid;
     ctx.certid.len = sizeof(certid) - 1;
     ctx.not_before = snapshot_nb;
@@ -335,6 +345,7 @@ main(void)
     static ngx_array_t              array;
     static ngx_autocert_ca_entry_t  entry;
     static ngx_autocert_pqc_attempt_t  attempt;
+    static ngx_autocert_ari_classic_t  classic;
     const time_t                    start = 1700438400, end = 1700524800;
     ngx_autocert_conf_t             acf;
 
@@ -353,7 +364,7 @@ main(void)
 
     /* Without a metrics zone the hooks do nothing. */
     complete(NGX_OK);
-    renewal_info(200);
+    renewal_info(200, NULL);
 
     if (ngx_autocert_metrics_table_init(&table) != NGX_OK) {
         return 2;
@@ -381,17 +392,27 @@ main(void)
     CHECK(counts(1, 2, 1), "a started order counts nothing yet");
 
     ngx_memzero(&attempt, sizeof(attempt));
-    renewal_info(200);
+    renewal_info(200, NULL);
     CHECK(window(start, end, snapshot_nb, snapshot_na),
           "an accepted window is stored with its leaf's validity");
-    renewal_info(500);
+    renewal_info(500, NULL);
     CHECK(window(0, 0, snapshot_nb, snapshot_na),
           "a refused answer clears the window");
+
+    /* A classical answer for the same name has no ML-DSA-65 series. */
+    renewal_info(200, NULL);
+    snapshot_na += 86400;       /* the classical leaf has its own validity */
+    renewal_info(200, &classic);
+    snapshot_na -= 86400;
+    CHECK(classic.valid && classic.start == start && classic.end == end,
+          "a classical answer stores its window");
+    CHECK(window(start, end, snapshot_nb, snapshot_na),
+          "and leaves the ML-DSA-65 window alone");
 
     /* A due hint for this leaf renews and keeps the window; one for another
      * leaf of the same validity is dropped with its window. */
     ngx_memzero(&attempt, sizeof(attempt));
-    renewal_info(200);
+    renewal_info(200, NULL);
     ngx_memzero(&acf, sizeof(acf));
     ngx_str_set(&acf.path, "/store");
     attempt.ari_nb = snapshot_nb;

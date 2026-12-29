@@ -1,5 +1,11 @@
 Changes unreleased
 
+    *) Feature: a CA-provided ACME Renewal Information window can bring
+       classical EC and RSA renewal forward. The local renewal window
+       remains the deadline. Replacement orders can identify a stored
+       predecessor from the same CA and account. When the CA replies
+       alreadyReplaced, the order retries once without that identifier.
+
     *) Change: Autocert owns the TLS identity on enabled virtual servers.
        Native server certificate and key loading settings are ignored before
        native validation, including inherited settings. A self-signed

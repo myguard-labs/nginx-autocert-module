@@ -1298,7 +1298,8 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *shm_zone, time_t ttl,
 
 static ngx_int_t
 ngx_autocert_requests_transition(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
-    ngx_uint_t state, time_t next_eligible, ngx_uint_t reset_backoff)
+    ngx_uint_t state, time_t next_eligible, ngx_uint_t reset_backoff,
+    ngx_uint_t expected)
 {
     ngx_slab_pool_t             *shpool;
     ngx_autocert_requests_sh_t  *sh;
@@ -1336,9 +1337,11 @@ ngx_autocert_requests_transition(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     ngx_shmtx_lock(&shpool->mutex);
 
     rn = ngx_autocert_requests_lookup(sh, &norm, hash);
-    if (rn == NULL) {
+    if (rn == NULL
+        || (expected != NGX_AUTOCERT_REQ_UNKNOWN && rn->state != expected))
+    {
         ngx_shmtx_unlock(&shpool->mutex);
-        return NGX_OK;                       /* absent: nothing to update */
+        return expected == NGX_AUTOCERT_REQ_UNKNOWN ? NGX_OK : NGX_DECLINED;
     }
 
     rn->state = state;
@@ -1390,7 +1393,15 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     ngx_uint_t state, time_t next_eligible)
 {
     return ngx_autocert_requests_transition(shm_zone, host, state,
-                                             next_eligible, 0);
+                next_eligible, 0, NGX_AUTOCERT_REQ_UNKNOWN);
+}
+
+
+ngx_int_t
+ngx_autocert_requests_requeue_issued(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
+{
+    return ngx_autocert_requests_transition(shm_zone, host,
+                NGX_AUTOCERT_REQ_REQUESTED, 0, 0, NGX_AUTOCERT_REQ_ISSUED);
 }
 
 
@@ -1399,7 +1410,8 @@ ngx_autocert_requests_defer_reuse(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     time_t next_eligible)
 {
     return ngx_autocert_requests_transition(shm_zone, host,
-                NGX_AUTOCERT_REQ_REQUESTED, next_eligible, 0);
+                NGX_AUTOCERT_REQ_REQUESTED, next_eligible, 0,
+                NGX_AUTOCERT_REQ_UNKNOWN);
 }
 
 
@@ -1408,5 +1420,6 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *shm_zone,
     ngx_str_t *host, time_t next_eligible)
 {
     return ngx_autocert_requests_transition(shm_zone, host,
-                NGX_AUTOCERT_REQ_ISSUED, next_eligible, 1);
+                NGX_AUTOCERT_REQ_ISSUED, next_eligible, 1,
+                NGX_AUTOCERT_REQ_UNKNOWN);
 }

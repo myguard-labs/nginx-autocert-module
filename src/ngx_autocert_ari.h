@@ -2,16 +2,14 @@
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * PQC-11c: RFC 9773 (ACME Renewal Information, ARI) helpers for the stored
- * ML-DSA-65 standalone snapshot. Header-only static-inline so the CertID
+ * RFC 9773 (ACME Renewal Information, ARI) helpers for stored certificates.
+ * Header-only static-inline so the CertID
  * encoding, the CA-controlled suggestedWindow parser and the Retry-After
  * clamp are unit-tested without the driver's event-loop TU
  * (ci/tests/unit/test_ari.c).
  *
- * A hint only moves a PQ renewal earlier: the driver renews at
- * min(hint, 11a local renew time), so a hostile or broken CA can never delay
- * renewal past the local window of ngx_autocert_pqdue.h. Any error falls back
- * to that local window.
+ * A hint only moves a renewal earlier. An unusable response leaves the
+ * local renewal deadline in effect.
  */
 #ifndef NGX_AUTOCERT_ARI_H_INCLUDED
 #define NGX_AUTOCERT_ARI_H_INCLUDED
@@ -243,6 +241,15 @@ ngx_autocert_ari_window(ngx_pool_t *pool, u_char *body, size_t len,
 }
 
 
+/* Deterministic point within an accepted window. */
+static ngx_inline time_t
+ngx_autocert_ari_window_point(time_t start, time_t end, uint32_t seed)
+{
+    /* end - start is inside the lifetime, far below 2^53 / 1000. */
+    return start + (time_t) ((int64_t) (end - start) * (seed % 1001) / 1000);
+}
+
+
 /*
  * Deterministic per-name time inside an accepted window (the 11a jitter seed
  * spreads names), never later than the 11a margin before not_after. The
@@ -254,14 +261,57 @@ ngx_autocert_ari_pick(time_t start, time_t end, time_t not_after,
 {
     time_t  at;
 
-    /* end - start is inside the lifetime, far below 2^53 / 1000. */
-    at = start + (time_t) ((int64_t) (end - start) * (seed % 1001) / 1000);
+    at = ngx_autocert_ari_window_point(start, end, seed);
 
     if (at > not_after - NGX_AUTOCERT_PQ_MARGIN) {
         at = not_after - NGX_AUTOCERT_PQ_MARGIN;
     }
 
     return at;
+}
+
+
+/* Classical hints are advisory and apply only to the same validated leaf. */
+typedef struct {
+    time_t  not_before;
+    time_t  not_after;
+    size_t  len;
+    u_char  id[NGX_AUTOCERT_ARI_CERTID_MAX];
+} ngx_autocert_ari_leaf_t;
+
+
+typedef struct {
+    time_t                   start;
+    time_t                   end;
+    time_t                   next;
+    ngx_uint_t               valid;
+    ngx_autocert_ari_leaf_t  leaf;
+} ngx_autocert_ari_classic_t;
+
+
+static ngx_inline ngx_uint_t
+ngx_autocert_ari_same_leaf(const ngx_autocert_ari_leaf_t *a,
+    const ngx_autocert_ari_leaf_t *b)
+{
+    return a->not_before == b->not_before && a->not_after == b->not_after
+           && ngx_autocert_ari_same_certid(a->id, a->len, b->id, b->len);
+}
+
+
+static ngx_inline time_t
+ngx_autocert_ari_classic_at(const ngx_autocert_ari_classic_t *hint,
+    const ngx_autocert_ari_leaf_t *leaf, time_t local, uint32_t seed)
+{
+    time_t  at;
+
+    if (hint == NULL || !hint->valid
+        || !ngx_autocert_ari_same_leaf(&hint->leaf, leaf))
+    {
+        return local;
+    }
+
+    at = ngx_autocert_ari_window_point(hint->start, hint->end, seed);
+    return at < local ? at : local;
 }
 
 
