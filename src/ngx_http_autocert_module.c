@@ -1791,6 +1791,25 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     url.uri_part = 1;
     url.no_resolve = 1;
 
+    /*
+     * ngx_parse_url() reads "unix:PORT/path" as a socket path and refuses a
+     * long one, although "unix" is a host name here. Only the port and URI
+     * are used, so parse it with the first byte of the host removed.
+     */
+    if (url.url.len > 5
+        && ngx_strncasecmp(url.url.data, (u_char *) "unix:", 5) == 0)
+    {
+        for (n = 5; n < url.url.len && url.url.data[n] != '/'; n++) {
+            /* void */
+        }
+
+        port = ngx_atoi(url.url.data + 5, n - 5);
+        if (port >= 1 && port <= 65535) {
+            url.url.data++;
+            url.url.len--;
+        }
+    }
+
     if (ngx_parse_url(cf->pool, &url) != NGX_OK
         || (url.uri.len != 0 && url.uri.data[0] != '/'))
     {
@@ -3574,18 +3593,90 @@ ngx_http_autocert_ip_tls443(ngx_conf_t *cf, ngx_http_core_main_conf_t *cmcf,
 
 
 /*
+ * Does every "443 ssl" listener that lists this literal DNS name route it to a
+ * server that can answer?  nginx gives a name listed by several servers to one
+ * of them only.  The address that a CA connects to is not known here, so one
+ * listener that routes the name elsewhere is enough to say no.
+ */
+static ngx_int_t
+ngx_http_autocert_name_routed443(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_str_t *name, ngx_pool_t **scratch)
+{
+    size_t                      dot;
+    ngx_int_t                   ok;
+    ngx_uint_t                  p, a, s, n, listed;
+    ngx_http_conf_port_t       *port;
+    ngx_http_conf_addr_t       *addr;
+    ngx_http_server_name_t     *sn;
+    ngx_http_core_srv_conf_t  **cscfp;
+
+    port = cmcf->ports->elts;
+    for (p = 0; p < cmcf->ports->nelts; p++) {
+        if (port[p].port != 443) {
+            continue;
+        }
+
+        addr = port[p].addrs.elts;
+        for (a = 0; a < port[p].addrs.nelts; a++) {
+            if (addr[a].opt.quic || !addr[a].opt.ssl) {
+                continue;
+            }
+
+            listed = 0;
+            cscfp = addr[a].servers.elts;
+            for (s = 0; !listed && s < addr[a].servers.nelts; s++) {
+                sn = cscfp[s]->server_names.elts;
+                for (n = 0; n < cscfp[s]->server_names.nelts; n++) {
+#if (NGX_PCRE)
+                    if (sn[n].regex != NULL) {
+                        continue;
+                    }
+#endif
+                    /* ".name" lists the bare name too */
+                    dot = (sn[n].name.len != 0 && sn[n].name.data[0] == '.');
+
+                    if (sn[n].name.len - dot == name->len
+                        && ngx_strncasecmp(sn[n].name.data + dot, name->data,
+                                           name->len)
+                           == 0)
+                    {
+                        listed = 1;
+                        break;
+                    }
+                }
+            }
+
+            if (!listed) {
+                continue;
+            }
+
+            ok = ngx_http_autocert_listener_answers(cf, &addr[a], name,
+                                                    scratch);
+            if (ok != 1) {
+                return ok;
+            }
+        }
+    }
+
+    return 1;
+}
+
+
+/*
  * Find the first name of an enabled server that tls-alpn-01 cannot validate. A
  * DNS name needs an enabled server with a "443 ssl" listener that also has it
  * (the names in tls). A name may be split over several server blocks, so this
- * is decided per name. An IP address (*ip is set) depends on the server that
- * gets its reverse name instead. The catch-all "_" and "" get no certificate
- * and are ignored.
+ * is decided per name. A literal name that a server which cannot answer also
+ * lists on "443 ssl" (the names in mute) must be routed past that server
+ * (*shadowed is set if not); wildcard and regex names are not routed. An IP
+ * address (*ip is set) depends on the server that gets its reverse name
+ * instead. The catch-all "_" and "" get no certificate and are ignored.
  */
 static ngx_int_t
 ngx_http_autocert_name_without_tls443(ngx_conf_t *cf,
-    ngx_http_core_main_conf_t *cmcf, ngx_array_t *tls,
+    ngx_http_core_main_conf_t *cmcf, ngx_array_t *tls, ngx_array_t *mute,
     ngx_http_server_name_t **lacking, ngx_http_core_srv_conf_t **server,
-    int *ip, ngx_pool_t **scratch)
+    int *ip, ngx_uint_t *shadowed, ngx_pool_t **scratch)
 {
     ngx_uint_t                      n, s;
     ngx_int_t                       covered;
@@ -3596,7 +3687,9 @@ ngx_http_autocert_name_without_tls443(ngx_conf_t *cf,
     ngx_http_autocert_srv_conf_t   *ascf;
 
     *lacking = NULL;
+    *shadowed = 0;
     ngx_qsort(tls->elts, tls->nelts, tls->size, ngx_http_autocert_sn_cmp);
+    ngx_qsort(mute->elts, mute->nelts, mute->size, ngx_http_autocert_sn_cmp);
 
     cscfp = cmcf->servers.elts;
     for (s = 0; s < cmcf->servers.nelts; s++) {
@@ -3626,6 +3719,24 @@ ngx_http_autocert_name_without_tls443(ngx_conf_t *cf,
                           && bsearch(&key, tls->elts, tls->nelts, tls->size,
                                      ngx_http_autocert_sn_cmp)
                              != NULL;
+
+                if (covered && !key.regex && key.name.data[0] != '.'
+                    && mute->nelts != 0
+                    && ngx_strlchr(key.name.data,
+                                   key.name.data + key.name.len, '*')
+                       == NULL
+                    && bsearch(&key, mute->elts, mute->nelts, mute->size,
+                               ngx_http_autocert_sn_cmp)
+                       != NULL)
+                {
+                    covered = ngx_http_autocert_name_routed443(cf, cmcf,
+                                                              &key.name,
+                                                              scratch);
+                    if (covered == NGX_ERROR) {
+                        return NGX_ERROR;
+                    }
+                    *shadowed = !covered;
+                }
             }
 
             if (!covered) {
@@ -3682,20 +3793,54 @@ ngx_http_autocert_challenge_servers(ngx_http_core_main_conf_t *cmcf,
 }
 
 
+/* Add the names of one server to names; with bare, ".name" adds "name" too. */
+static ngx_int_t
+ngx_http_autocert_push_names(ngx_array_t *names,
+    ngx_http_core_srv_conf_t *cscf, ngx_uint_t bare)
+{
+    ngx_uint_t               n;
+    ngx_http_server_name_t  *sn;
+    ngx_http_autocert_sn_t  *key;
+
+    sn = cscf->server_names.elts;
+    for (n = 0; n < cscf->server_names.nelts; n++) {
+        key = ngx_array_push(names);
+        if (key == NULL) {
+            return NGX_ERROR;
+        }
+        *key = ngx_http_autocert_sn(&sn[n]);
+
+        if (bare && !key->regex && key->name.len != 0
+            && key->name.data[0] == '.')
+        {
+            key = ngx_array_push(names);
+            if (key == NULL) {
+                return NGX_ERROR;
+            }
+            *key = ngx_http_autocert_sn(&sn[n]);
+            key->name.data++;
+            key->name.len--;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
 /*
  * What the listeners offer: any plain port 80, one of an enabled server, and
- * a TLS port 443 of one.  The names of those 443 servers go to tls.
+ * a TLS port 443 of one.  The names of those 443 servers go to tls, and the
+ * names of 443 servers that cannot answer a handshake to mute.
  */
 static ngx_int_t
 ngx_http_autocert_challenge_listens(ngx_http_core_main_conf_t *cmcf,
-    ngx_array_t *tls, ngx_uint_t *port80, ngx_uint_t *enabled80,
-    ngx_uint_t *tls443)
+    ngx_array_t *tls, ngx_array_t *mute, ngx_uint_t *port80,
+    ngx_uint_t *enabled80, ngx_uint_t *tls443)
 {
-    ngx_uint_t                      p, a, s, n, plain;
+    ngx_uint_t                      p, a, s, plain;
     ngx_http_conf_port_t           *port;
     ngx_http_conf_addr_t           *addr;
-    ngx_http_server_name_t         *sn;
-    ngx_http_autocert_sn_t         *key;
+    ngx_http_ssl_srv_conf_t        *sscf;
     ngx_http_core_srv_conf_t      **cscfp;
     ngx_http_autocert_srv_conf_t   *ascf;
 
@@ -3718,6 +3863,16 @@ ngx_http_autocert_challenge_listens(ngx_http_core_main_conf_t *cmcf,
             for (s = 0; s < addr[a].servers.nelts; s++) {
                 ascf = cscfp[s]->ctx->srv_conf[
                                            ngx_http_autocert_module.ctx_index];
+                sscf = cscfp[s]->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
+
+                if (addr[a].opt.ssl && port[p].port == 443
+                    && (ascf->enable != 1 || sscf->reject_handshake)
+                    && ngx_http_autocert_push_names(mute, cscfp[s], 1)
+                       != NGX_OK)
+                {
+                    return NGX_ERROR;
+                }
+
                 if (ascf->enable != 1) {
                     continue;
                 }
@@ -3730,13 +3885,10 @@ ngx_http_autocert_challenge_listens(ngx_http_core_main_conf_t *cmcf,
                 } else if (addr[a].opt.ssl && port[p].port == 443) {
                     *tls443 = 1;
 
-                    sn = cscfp[s]->server_names.elts;
-                    for (n = 0; n < cscfp[s]->server_names.nelts; n++) {
-                        key = ngx_array_push(tls);
-                        if (key == NULL) {
-                            return NGX_ERROR;
-                        }
-                        *key = ngx_http_autocert_sn(&sn[n]);
+                    if (ngx_http_autocert_push_names(tls, cscfp[s], 0)
+                        != NGX_OK)
+                    {
+                        return NGX_ERROR;
                     }
                 }
             }
@@ -3764,15 +3916,17 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
 {
     ngx_uint_t                      enabled, wildcard;
     ngx_uint_t                      port80, enabled80, tls443, http01;
+    ngx_uint_t                      shadowed;
     ngx_int_t                       rc;
     int                             ip;
     ngx_pool_t                     *scratch = NULL;
-    ngx_array_t                    *tls;
+    ngx_array_t                    *tls, *mute;
     ngx_http_server_name_t         *lacking;
     ngx_http_core_srv_conf_t       *server, *magnolia;
 
     tls = ngx_array_create(cf->temp_pool, 8, sizeof(ngx_http_autocert_sn_t));
-    if (tls == NULL) {
+    mute = ngx_array_create(cf->temp_pool, 8, sizeof(ngx_http_autocert_sn_t));
+    if (tls == NULL || mute == NULL) {
         return NGX_ERROR;
     }
 
@@ -3780,8 +3934,8 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
 
     ngx_http_autocert_challenge_servers(cmcf, &enabled, &wildcard, &magnolia);
 
-    if (ngx_http_autocert_challenge_listens(cmcf, tls, &port80, &enabled80,
-                                            &tls443)
+    if (ngx_http_autocert_challenge_listens(cmcf, tls, mute, &port80,
+                                            &enabled80, &tls443)
         != NGX_OK)
     {
         return NGX_ERROR;
@@ -3792,8 +3946,9 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
              : NGX_AUTOCERT_HTTP01_PORT80_NONE;
 
     if (amcf->challenge == NGX_CONF_UNSET_UINT) {
-        rc = ngx_http_autocert_name_without_tls443(cf, cmcf, tls, &lacking,
-                                                  &server, &ip, &scratch);
+        rc = ngx_http_autocert_name_without_tls443(cf, cmcf, tls, mute,
+                                                  &lacking, &server, &ip,
+                                                  &shadowed, &scratch);
         if (scratch != NULL) {
             ngx_destroy_pool(scratch);
         }
@@ -3825,6 +3980,17 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
                     "autocert: using http-01 because the server that answers "
                     "on port 443 for IP address \"%V\" is not known to have "
                     "\"listen 443 ssl\" and autocert on without "
+                    "\"ssl_reject_handshake on\"; set \"autocert_challenge\" "
+                    "to choose another challenge (server in %s:%ui)",
+                    &lacking->name,
+                    server->file_name ? server->file_name
+                                      : (u_char *) "(unknown)",
+                    server->line);
+
+            } else if (lacking != NULL && shadowed) {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                    "autocert: using http-01 because server name \"%V\" is "
+                    "routed on port 443 to a server with autocert off or "
                     "\"ssl_reject_handshake on\"; set \"autocert_challenge\" "
                     "to choose another challenge (server in %s:%ui)",
                     &lacking->name,
