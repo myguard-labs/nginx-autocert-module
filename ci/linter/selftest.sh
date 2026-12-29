@@ -570,6 +570,12 @@ policy_ 0 member-with-push cadence
 policy_ 0 member-with-push-ok cadence
 policy_ 1 member-with-pull-request cadence
 
+# A scheduled workflow is watched by the notifier or listed with a reason, and
+# a watched name that no workflow has is silently ignored by GitHub.
+policy_ 0 schedules-ok schedules
+policy_msg_ schedules-unwatched schedules '"Weekly" is not watched'
+policy_msg_ schedules-unknown-name schedules 'watches "Nightyl", which no workflow'
+
 # The three ways a secret goes missing between a caller and a member, none of
 # which fails anything at the time it is introduced. `inherit` is green and
 # merely over-broad; an untyped declaration starts the call with an empty
