@@ -2325,7 +2325,8 @@ ngx_http_autocert_shared_read_password(ngx_conf_t *cf, ngx_str_t *path,
         len += (size_t) n;
     }
 
-    if (len == sizeof(buf)) {
+    /* len never exceeds sizeof(buf); ">=" states that bound for analyzers */
+    if (len >= sizeof(buf)) {
         goto too_long;
     }
 
@@ -2481,6 +2482,7 @@ ngx_http_autocert_shared_read_certificate(ngx_conf_t *cf,
         return NGX_ERROR;
     }
 
+    ngx_str_null(&pem);  /* set below only on NGX_OK; MSVC C4701 */
     rc = NGX_ERROR;
     if (ngx_autocert_fstat(fd, &st) != -1 && S_ISREG(st.st_mode)) {
         rc = ngx_http_autocert_read_pem(cf->temp_pool, fd, st.st_size, &pem);
