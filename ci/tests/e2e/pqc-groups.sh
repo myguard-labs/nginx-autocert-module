@@ -76,12 +76,20 @@ system_default = server_defaults
 [server_defaults]
 Groups = P-256
 EOF
+server_cnf=$prefix/openssl.cnf
 
 mkdir -m 0700 "$prefix/store"
 for name in auto off unmanaged override tls12; do
-    OPENSSL_CONF=/dev/null openssl req -x509 -newkey rsa:2048 -nodes \
-        -keyout "$prefix/$name.key" -out "$prefix/$name.pem" -days 1 \
-        -subj "/CN=$name.example.test" > "$prefix/openssl.log" 2>&1
+    OPENSSL_CONF=/dev/null openssl req -x509 -newkey ec \
+        -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "$prefix/$name.key" -out "$prefix/$name.pem" -days 30 \
+        -subj "/CN=$name.example.test" -addext "subjectAltName=DNS:$name.example.test" \
+        > "$prefix/openssl.log" 2>&1
+    # A managed server ignores ssl_certificate and serves the leaf in the store,
+    # or its bootstrap certificate to a client without SNI.
+    mkdir -m 0700 "$prefix/store/$name.example.test"
+    install -m 0600 "$prefix/$name.key" "$prefix/store/$name.example.test/privkey.pem"
+    install -m 0644 "$prefix/$name.pem" "$prefix/store/$name.example.test/fullchain.pem"
 done
 "${CC:-cc}" -std=c99 -Wall -Wextra -Werror "$here/pqc-groups-client.c" \
     -o "$prefix/client" -lssl -lcrypto
@@ -149,11 +157,11 @@ mixed_config() {
 probe() {
     local port=$1 sni=$2 version=$3 offers=$4 group=$5 leaf=$6 alpn=${7:--}
     local -a keyauth_arg=()
-    if [[ $leaf != challenge ]]; then
-        leaf=$prefix/$leaf.pem
-    else
-        keyauth_arg=("${8:?expected synthetic key authorization}")
-    fi
+    case $leaf in
+        challenge) keyauth_arg=("${8:?expected synthetic key authorization}") ;;
+        bootstrap) ;;
+        *) leaf=$prefix/$leaf.pem ;;
+    esac
     OPENSSL_CONF=/dev/null timeout 5 "$prefix/client" "$port" "$sni" "$version" \
         "$offers" "$group" "$leaf" "$alpn" "${keyauth_arg[@]}" > "$probe_log" 2>&1
 }
@@ -169,7 +177,7 @@ start() {
     local bin=$1 ready_leaf=$2 ready_group=$3 version=${4:-13} preload=${5:-}
     local rc attempts
     : > "$log"
-    OPENSSL_CONF="$prefix/openssl.cnf" LD_PRELOAD="$preload" \
+    OPENSSL_CONF="$server_cnf" LD_PRELOAD="$preload" \
         "$bin" -p "$prefix/" -c "$conf" > "$prefix/server.out" 2>&1 &
     pid=$!
     for ((attempts=0; attempts<50; attempts++)); do
@@ -250,9 +258,34 @@ for policy in '' 'autocert_pqc auto;'; do
     check "candidate ${policy:-implicit auto} keeps OpenSSL groups with SNI" \
         "$port_a" auto.example.test 13 "$both" "$classical" auto
     check "candidate ${policy:-implicit auto} keeps OpenSSL groups without SNI" \
-        "$port_b" - 13 "$both" "$classical" auto
+        "$port_b" - 13 "$both" "$classical" bootstrap
+    grep -Fq 'mode=auto tls=unchanged(openssl-conf-groups)' "$log" "$prefix/server.out" \
+        || fail "candidate ${policy:-implicit auto} openssl.cnf status"
     stop
 done
+
+# Without groups in openssl.cnf the default prefers the hybrid. The built-in
+# list of OpenSSL 3.5+ does so too, so the baseline differs in its status only.
+server_cnf=/dev/null
+mixed_config "$baseline_so" ''
+start "$baseline" unmanaged "$classical"
+if grep -Fq 'mode=auto tls=hybrid-groups-configured' "$log" "$prefix/server.out"; then
+    fail 'baseline already configures hybrid groups by default'
+fi
+stop
+for policy in '' 'autocert_pqc auto;'; do
+    label="candidate ${policy:-implicit auto} without openssl.cnf groups"
+    mixed_config "$candidate_so" '' "$policy"
+    start "$candidate" unmanaged "$classical"
+    grep -Fq 'mode=auto tls=hybrid-groups-configured' "$log" "$prefix/server.out" \
+        || fail "$label status"
+    check "$label, SNI" "$port_a" auto.example.test 13 "$both" "$hybrid" auto
+    check "$label, no SNI" "$port_b" - 13 "$both" "$hybrid" bootstrap
+    check "$label, classical-only client" "$port_a" auto.example.test 13 P-256 "$classical" auto
+    check "$label, TLS 1.2 client" "$port_a" auto.example.test 12 P-256 "$classical" auto
+    stop
+done
+server_cnf=$prefix/openssl.cnf
 
 opt_in='autocert_pqc hybrid;'
 mixed_config "$candidate_so" "$opt_in $seed" '' 'autocert_pqc auto;'
@@ -260,7 +293,7 @@ start "$candidate" unmanaged "$classical"
 grep -Fq 'mode=hybrid tls=hybrid-groups-configured' "$log" "$prefix/server.out" || fail "candidate hybrid status"
 preferred || fail "candidate hybrid SNI on unmanaged-default listener"
 printf 'PASS candidate hybrid SNI on unmanaged-default listener (%s)\n' "$(<"$probe_log")"
-check 'candidate hybrid default without SNI' "$port_b" - 13 "$both" "$hybrid" auto
+check 'candidate hybrid default without SNI' "$port_b" - 13 "$both" "$hybrid" bootstrap
 check 'candidate hybrid SNI on auto-default listener' \
     "$port_b" auto.example.test 13 "$both" "$hybrid" auto
 check 'candidate server auto on hybrid default listener' \
@@ -274,7 +307,7 @@ check 'candidate disjoint groups fail at TLS' \
 grep -Fq 'no suitable key share' "$log" || fail "candidate failure was not group negotiation"
 compare_classical candidate
 check 'candidate TLS 1.2 on auto default without SNI' \
-    "$port_b" - 12 X25519:P-256 "$classical" auto
+    "$port_b" - 12 X25519:P-256 "$classical" bootstrap
 if [[ -n $seed ]]; then
     check 'seeded ACME ALPN through auto SNI' \
         "$port_a" auto.example.test 13 P-256 "$classical" challenge acme-tls/1 "$keyauth"
@@ -314,7 +347,7 @@ for directive in 'ssl_ecdh_curve secp384r1;' 'ssl_conf_command Groups P-384;' \
             vhost override "listen 127.0.0.1:$port_a ssl;" "$directive"
         fi
         printf '}\n' >> "$conf"
-        start "$candidate" override secp384r1
+        start "$candidate" bootstrap secp384r1
         check "$scope $directive" \
             "$port_a" override.example.test 13 "P-384:$hybrid" secp384r1 override
         grep -Fq 'tls=unchanged(operator-groups)' "$log" "$prefix/server.out" || fail "$scope $directive status"
@@ -325,7 +358,7 @@ done
 begin_config "$candidate_so" "$opt_in"
 vhost tls12 "listen 127.0.0.1:$port_a ssl;" 'ssl_protocols TLSv1.2;'
 printf '}\n' >> "$conf"
-start "$candidate" tls12 "$classical" 12
+start "$candidate" bootstrap "$classical" 12
 check 'TLS 1.2-only auto server' "$port_a" tls12.example.test 12 X25519:P-256 "$classical" tls12
 grep -Fq 'tls=unchanged(tls13-disabled)' "$log" "$prefix/server.out" || fail "TLS 1.2-only policy status"
 stop
@@ -340,11 +373,17 @@ grep -Fq '"autocert_pqc require" cannot be enforced for server "auto.example.tes
 printf 'PASS strict require rejected at config time\n'
 
 unsupported() {
-    local run=$1
-    grep -Fq 'mode=hybrid tls=unchanged(backend-algorithms-unavailable)' "$log" "$prefix/server.out" \
+    local run=$1 mode=${2:-hybrid}
+    grep -Fq "mode=$mode tls=unchanged(backend-algorithms-unavailable)" "$log" "$prefix/server.out" \
         || fail "$run did not report hybrid group unavailable"
+    # Only an explicit "hybrid" warns; the default stays at notice.
+    if grep -Fq '"autocert_pqc hybrid" has no effect' "$log" "$prefix/server.out"; then
+        [[ $mode = hybrid ]] || fail "$run warned for mode=$mode"
+    else
+        [[ $mode = auto ]] || fail "$run did not warn for mode=$mode"
+    fi
     check "$run auto falls back" "$port_a" auto.example.test 13 "$both" "$classical" auto
-    check "$run auto default without SNI falls back" "$port_b" - 13 "$both" "$classical" auto
+    check "$run auto default without SNI falls back" "$port_b" - 13 "$both" "$classical" bootstrap
     check "$run hybrid-only fails at TLS" "$port_a" auto.example.test 13 "$hybrid" alert auto
     grep -Fq 'no suitable key share' "$log" || fail "$run failure was not group negotiation"
 }
@@ -354,6 +393,11 @@ start "$candidate" unmanaged "$classical" 13 "$prefix/no-hybrid.so"
 grep -Fq 'PQC fixture: backend rejected requested hybrid group list' "$prefix/server.out" \
     || fail "simulated unsupported backend did not intercept the candidate probe"
 unsupported 'simulated unsupported backend'
+stop
+
+mixed_config "$candidate_so" ''
+start "$candidate" unmanaged "$classical" 13 "$prefix/no-hybrid.so"
+unsupported 'simulated unsupported backend, default policy' auto
 stop
 
 # Key-exchange-only require needs a build configured with AUTOCERT_TEST=1 and
@@ -390,7 +434,7 @@ if [[ -n $require_bin ]]; then
         fail 'HRR assertion accepted a handshake without a retry'
     fi
     printf 'PASS HRR assertion negative control\n'
-    check 'require default without SNI' "$port_b" - 13 "$both" "$hybrid" auto
+    check 'require default without SNI' "$port_b" - 13 "$both" "$hybrid" bootstrap
     check 'require SNI on require-default listener' \
         "$port_b" auto.example.test 13 "$both" "$hybrid" auto
     check 'require hybrid-only client' "$port_a" auto.example.test 13 "$hybrid" "$hybrid" auto
@@ -457,7 +501,7 @@ if [[ -n $require_bin ]]; then
                 listen 127.0.0.1:$port_b ssl default_server;" \
         "$strict ssl_session_tickets on; ssl_early_data on;"
     printf '}\n' >> "$conf"
-    start "$require_bin" off "$classical"
+    start "$require_bin" bootstrap "$classical"
     PQC_GROUPS_NO_TICKET=1 check 'require default issues no ticket' \
         "$port_b" auto.example.test 13 "$hybrid:P-256" "$hybrid" auto
     PQC_GROUPS_NO_TICKET=1 check 'require SNI behind off default issues no ticket' \
@@ -492,6 +536,10 @@ if [[ -n $legacy ]]; then
     mixed_config "$legacy_so" "$opt_in"
     start "$legacy" unmanaged "$classical"
     unsupported 'real legacy backend'
+    stop
+    mixed_config "$legacy_so" ''
+    start "$legacy" unmanaged "$classical"
+    unsupported 'real legacy backend, default policy' auto
     stop
 else
     printf 'NOT RUN optional real legacy backend (no exact legacy binary supplied)\n'

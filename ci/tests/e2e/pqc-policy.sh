@@ -65,13 +65,16 @@ EOF
 
 static="ssl_certificate $PREFIX/cert.pem; ssl_certificate_key $PREFIX/key.pem;"
 managed="listen $PORT ssl; server_name managed.example.test;"
+kept_status='unchanged\((openssl-conf-groups|backend-algorithms-unavailable|early-sni-hook-unavailable)\)'
 tls_status='(hybrid-groups-configured|unchanged\((backend-algorithms-unavailable|early-sni-hook-unavailable)\))'
 acme_fallback='classic('
 if [ "${PQC_POLICY_LEGACY:-0}" = 1 ]; then
     tls_status='unchanged\(backend-algorithms-unavailable\)'
+    kept_status=$tls_status
     acme_fallback='classic(backend-algorithms-unavailable)'
 elif [ "${PQC_POLICY_HYBRID:-0}" = 1 ]; then
     tls_status='hybrid-groups-configured'
+    kept_status='unchanged\(openssl-conf-groups\)'
 fi
 
 check_count() {
@@ -235,10 +238,26 @@ if [ "${PQC_POLICY_EXPERIMENTAL:-0}" = 1 ] && [ "${PQC_POLICY_MTC:-0}" != 1 ]; t
 fi
 
 check default-auto accept "$static server { $managed }" \
-    'pqc server "managed.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme=' \
+    "regex:pqc server \"managed[.]example[.]test\" mode=auto tls=$tls_status acme=" \
     "pqc CA group 1 mode=auto acme=$acme_fallback"
 check explicit-auto accept "$static server { $managed autocert_pqc auto; }" \
-    'pqc server "managed.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme='
+    "regex:pqc server \"managed[.]example[.]test\" mode=auto tls=$tls_status acme="
+# Groups set in openssl.cnf stay with "auto"; an explicit "hybrid" replaces them.
+cat > "$PREFIX/groups.cnf" <<'EOF'
+openssl_conf = fixture
+[fixture]
+ssl_conf = ssl_fixture
+[ssl_fixture]
+system_default = server_defaults
+[server_defaults]
+Groups = X25519:X25519MLKEM768
+EOF
+OPENSSL_CONF="$PREFIX/groups.cnf" check openssl-conf-groups-auto accept \
+    "$static server { $managed }" \
+    "regex:pqc server \"managed[.]example[.]test\" mode=auto tls=$kept_status acme="
+OPENSSL_CONF="$PREFIX/groups.cnf" check openssl-conf-groups-hybrid accept \
+    "$static server { $managed autocert_pqc hybrid; }" \
+    "regex:pqc server \"managed[.]example[.]test\" mode=hybrid tls=$tls_status acme="
 check server-hybrid accept "$static autocert_pqc auto;
     server { $managed autocert_pqc hybrid; }" \
     "regex:pqc server \"managed[.]example[.]test\" mode=hybrid tls=$tls_status acme=" \
@@ -251,7 +270,7 @@ check inherited-hybrid accept "$static autocert_pqc hybrid;
     server { listen $PORT ssl; server_name native.example.test; autocert_pqc auto; }
     server { listen $PORT ssl; server_name off.example.test; autocert_pqc off; }" \
     "regex:pqc server \"managed[.]example[.]test\" mode=hybrid tls=$tls_status acme=" \
-    'pqc server "native.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme=' \
+    "regex:pqc server \"native[.]example[.]test\" mode=auto tls=$tls_status acme=" \
     'pqc server "off.example.test" mode=off tls=disabled acme=disabled' \
     'pqc CA group 1 mode=auto+off acme=classic('
 
@@ -276,7 +295,7 @@ check mixed-vhosts-and-cas accept "$static
     server { listen $PORT ssl; server_name static.example.test; autocert off;
              autocert_pqc require; }" \
     'pqc server "inherited.example.test" mode=off tls=disabled acme=disabled' \
-    'pqc server "override.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme=' \
+    "regex:pqc server \"override[.]example[.]test\" mode=auto tls=$tls_status acme=" \
     'acme=classic(custom-ca-unqualified)' \
     'pqc CA group 1 mode=auto+off acme=classic(' \
     'pqc CA group 2 mode=auto acme=classic(custom-ca-unqualified)' \
