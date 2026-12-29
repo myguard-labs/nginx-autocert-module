@@ -307,7 +307,7 @@ Details: [ci.md](ci.md).
 | Challenges | One type for the whole instance; no other type after a failed validation | [Challenges](issuance.md#challenges) |
 | Challenges | Wildcards only with `dns-01`; `tls-alpn-01` not behind a proxy that ends TLS | [Challenges](issuance.md#challenges) |
 | DNS hooks | Fixed propagation delay; the record is not checked | [DNS hooks](issuance.md#dns-hooks) |
-| Renewal hints (ARI) | Not used for classical certificates | [ARI](issuance.md#renewal-information-ari) |
+| Renewal hints (ARI) | Can only bring a renewal forward, never past the local renewal window | [ARI](issuance.md#renewal-information-ari) |
 | OCSP, revocation | Not supported | [OCSP and revocation](issuance.md#ocsp-and-revocation) |
 | PQC certificates | Experimental builds only, ML-DSA-65 only; no preset CA is known to issue them (December 2026) | [PQC](issuance.md#post-quantum-cryptography-pqc) |
 | Key exchange | Hybrid needs nginx 1.29.2 or Angie 1.12.0, and TLS 1.3 | [PQC](issuance.md#post-quantum-cryptography-pqc) |
