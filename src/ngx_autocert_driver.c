@@ -4961,20 +4961,21 @@ ngx_autocert_seed_walk_chunk(ngx_autocert_dir_t *dh, int cfd,
  */
 static ngx_autocert_dir_t          *ngx_autocert_seed_dh;
 static int                          ngx_autocert_seed_cfd = -1;
-static ngx_event_t                  ngx_autocert_seed_timer;
+static ngx_event_t                  ngx_autocert_seed_event;
 static ngx_uint_t                   ngx_autocert_seed_key_type;
 
 
 /*
  * Release the walk. Idempotent, and safe to call when no walk is in flight.
- * Cancels the resume timer first so a stop from inside teardown cannot leave
- * a timer pointing at a freed cycle, then drops the DIR* (which closes cfd).
+ * Removes the posted resume event first so a stop from inside teardown cannot
+ * leave an event pointing at a freed cycle, then drops the DIR* (which closes
+ * cfd).
  */
 static void
 ngx_autocert_runtime_seed_stop(void)
 {
-    if (ngx_autocert_seed_timer.timer_set) {
-        ngx_del_timer(&ngx_autocert_seed_timer);
+    if (ngx_autocert_seed_event.posted) {
+        ngx_delete_posted_event(&ngx_autocert_seed_event);
     }
 
     if (ngx_autocert_seed_dh != NULL) {
@@ -5020,7 +5021,12 @@ ngx_autocert_runtime_seed_stop(void)
  * synchronously, inline on worker 0's event loop, from BOTH callers. On a
  * large multi-tenant store that stalls worker 0 at exactly the moment an
  * operator reloads. It now processes at most NGX_AUTOCERT_SEED_CHUNK entries
- * per tick and yields with a 0 ms timer, resuming from the live DIR* cursor.
+ * per event-loop iteration and yields with a posted-next event, resuming from
+ * the live DIR* cursor. A 0 ms timer does not yield: a handler that re-adds one
+ * is expired again in the same ngx_event_expire_timers() pass. The posted-next
+ * queue runs after the next poll, without the delay a 1 ms timer would add to
+ * every chunk and without depending on the cached clock. A posted event does
+ * not keep an exiting worker alive; the teardown paths remove it.
  * Per-entry decisions, their ordering-independence and their logging are
  * byte-identical to the one-shot walk — only WHEN each entry is visited
  * changes.
@@ -5103,21 +5109,19 @@ ngx_autocert_runtime_seed(ngx_cycle_t *cycle)
       ? ((ngx_uint_t *) acf.cert_key_types->elts)[0]
       : NGX_HTTP_AUTOCERT_KEY_P256;
 
-    ngx_memzero(&ngx_autocert_seed_timer, sizeof(ngx_event_t));
-    ngx_autocert_seed_timer.handler = ngx_autocert_runtime_seed_step;
-    ngx_autocert_seed_timer.data = cycle;
-    ngx_autocert_seed_timer.log = cycle->log;
-    /* never pin a shutting-down worker */
-    ngx_autocert_seed_timer.cancelable = 1;
+    ngx_memzero(&ngx_autocert_seed_event, sizeof(ngx_event_t));
+    ngx_autocert_seed_event.handler = ngx_autocert_runtime_seed_step;
+    ngx_autocert_seed_event.data = cycle;
+    ngx_autocert_seed_event.log = cycle->log;
 
     /*
-     * Run the first chunk inline rather than only arming the timer. On a small
+     * Run the first chunk inline rather than only posting the event. On a small
      * store (the overwhelmingly common case) the whole walk then completes
      * before this function returns, exactly as the one-shot version did — no
-     * behavioural change and no wasted timer dispatch. Only a store larger
+     * behavioural change and no wasted event dispatch. Only a store larger
      * than one chunk pays for a yield.
      */
-    ngx_autocert_runtime_seed_step(&ngx_autocert_seed_timer);
+    ngx_autocert_runtime_seed_step(&ngx_autocert_seed_event);
 }
 
 
@@ -5187,8 +5191,9 @@ ngx_autocert_seed_restore_entry(void *data, ngx_str_t *host)
 
 /*
  * One chunk of the A6 seed walk. Processes up to NGX_AUTOCERT_SEED_CHUNK
- * entries from the live DIR* cursor, then either re-arms at 0 ms (more
- * entries pending) or stops and releases the walk (enumeration exhausted).
+ * entries from the live DIR* cursor, then either posts itself for the next
+ * event-loop iteration (more entries pending) or stops and releases the walk
+ * (enumeration exhausted).
  */
 static void
 ngx_autocert_runtime_seed_step(ngx_event_t *ev)
@@ -5199,7 +5204,7 @@ ngx_autocert_runtime_seed_step(ngx_event_t *ev)
     u_char                   hostbuf[NGX_AUTOCERT_REQUEST_NAME_MAX];
 
     if (ngx_autocert_seed_dh == NULL) {
-        return;                          /* no walk in flight (stale timer) */
+        return;                          /* no walk in flight (stale event) */
     }
 
     /*
@@ -5263,11 +5268,10 @@ ngx_autocert_runtime_seed_step(ngx_event_t *ev)
 
     /*
      * Chunk budget spent with entries still pending: yield to the event loop
-     * and resume from the DIR* cursor on the next tick. 0 ms (not 1) so the
-     * walk continues on the very next loop iteration — this is a fairness
-     * yield, not a delay.
+     * and resume from the DIR* cursor on the next loop iteration, after I/O
+     * has been polled and timers expired.
      */
-    ngx_add_timer(&ngx_autocert_seed_timer, 0);
+    ngx_post_event(&ngx_autocert_seed_event, &ngx_posted_next_events);
 }
 
 
