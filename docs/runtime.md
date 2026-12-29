@@ -120,7 +120,7 @@ still serves long connections it keeps the lock and the new worker cannot issue;
 `worker_shutdown_timeout` bounds that wait. An error other
 than "somebody else has the lock" is retried every 30 seconds. The same error
 (same step and error code) is logged at most once an hour, a different one at
-once.
+once. The last eight different errors are remembered.
 
 Rules:
 

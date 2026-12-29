@@ -348,7 +348,11 @@ typedef enum {
     NGX_AUTOCERT_LOCK_STAT,
     NGX_AUTOCERT_LOCK_DIR_MODE,
     NGX_AUTOCERT_LOCK_OWNER,
-    NGX_AUTOCERT_LOCK_MUTEX,
+    NGX_AUTOCERT_LOCK_MUTEX_PATH,       /* win32 mutex, one per failure */
+    NGX_AUTOCERT_LOCK_MUTEX_NAME,
+    NGX_AUTOCERT_LOCK_MUTEX_UTF16,
+    NGX_AUTOCERT_LOCK_MUTEX_CREATE,
+    NGX_AUTOCERT_LOCK_MUTEX_WAIT,
     NGX_AUTOCERT_LOCK_OPEN,
     NGX_AUTOCERT_LOCK_FLOCK
 } ngx_autocert_lock_step_e;
@@ -373,6 +377,9 @@ static ngx_uint_t                   ngx_autocert_lock_error_logged;
  * that would open a window where two workers could both hold it briefly.
  */
 static HANDLE                       ngx_autocert_win32_mutex = NULL;
+
+static ngx_log_t *ngx_autocert_lock_log(ngx_log_t *log,
+    ngx_autocert_lock_step_e step, ngx_err_t err);
 #endif
 
 
@@ -5333,7 +5340,10 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
 
     canon = ngx_autocert_win32_canon_store_path(dfd, log);
     if (canon == NULL) {
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+        err = ngx_errno;
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_PATH, err), err,
                       "autocert: could not canonicalize store dir path "
                       "for singleton mutex name");
         return NGX_ERROR;
@@ -5344,7 +5354,9 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
     ngx_free(canon);
 
     if (rc != 0) {
-        ngx_log_error(NGX_LOG_ERR, log, err,
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_NAME, err), err,
                       "autocert: could not build singleton mutex name");
         return NGX_ERROR;
     }
@@ -5352,16 +5364,22 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
     n = MultiByteToWideChar(CP_UTF8, 0, name, -1, wname,
                              (int) (sizeof(wname) / sizeof(wname[0])));
     if (n <= 0) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        err = GetLastError();
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_UTF16, err), 0,
                       "autocert: could not convert singleton mutex name "
                       "\"%s\" to UTF-16, GetLastError=%ui",
-                      name, (ngx_uint_t) GetLastError());
+                      name, (ngx_uint_t) err);
         return NGX_ERROR;
     }
 
     h = ngx_autocert_win32_mutex_open_and_wait(wname, &wait_rc);
     if (h == NULL) {
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+        err = ngx_errno;
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_CREATE, err), err,
                       "autocert: CreateMutexW(\"%s\") failed", name);
         return NGX_ERROR;
     }
@@ -5380,7 +5398,9 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
                                * overwrite the thread's last-error */
 
         CloseHandle(h);
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_WAIT, err), 0,
                       "autocert: WaitForSingleObject on singleton mutex "
                       "\"%s\" failed, GetLastError=%ui",
                       name, (ngx_uint_t) err);
@@ -5630,9 +5650,7 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
      * reaches this function). Canonicalize via the already-open store dir
      * handle, not the configured string (case/trailing-slash/8.3 form would
      * otherwise let two spellings of the same store both arm). */
-    switch (ngx_autocert_win32_driver_trylock(bfd,
-                ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_MUTEX, 0)))
-    {
+    switch (ngx_autocert_win32_driver_trylock(bfd, log)) {
 
     case NGX_OK:
         break;                               /* fall through to flock below */

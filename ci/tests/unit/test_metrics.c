@@ -919,6 +919,7 @@ enum {
 static void                       *allocs[4];
 static size_t                      alloc_sizes[4];
 static ngx_uint_t                  nallocs;
+static ngx_uint_t                  alloc_limit = 4;  /* then NULL */
 static ngx_autocert_metrics_rt_t  *registry;
 static ngx_uint_t                  registry_n;
 
@@ -926,7 +927,7 @@ void *
 ngx_palloc(ngx_pool_t *pool, size_t size)
 {
     (void) pool;
-    if (nallocs == 4) {
+    if (nallocs == alloc_limit) {
         return NULL;
     }
     alloc_sizes[nallocs] = size;
@@ -988,8 +989,8 @@ ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
 #include "generated_metrics_sync.inc"
 
 
-static void
-collect(ngx_http_autocert_main_conf_t *amcf,
+static ngx_int_t
+collect_rc(ngx_http_autocert_main_conf_t *amcf,
     ngx_autocert_metrics_snapshot_t *s)
 {
     ngx_log_t           log;
@@ -1006,7 +1007,15 @@ collect(ngx_http_autocert_main_conf_t *amcf,
         free(allocs[--nallocs]);
     }
 
-    CHECK(ngx_autocert_metrics_collect(&r, amcf, s) == NGX_OK, "collect: ok");
+    return ngx_autocert_metrics_collect(&r, amcf, s);
+}
+
+
+static void
+collect(ngx_http_autocert_main_conf_t *amcf,
+    ngx_autocert_metrics_snapshot_t *s)
+{
+    CHECK(collect_rc(amcf, s) == NGX_OK, "collect: ok");
 }
 
 
@@ -1087,6 +1096,15 @@ test_collect_size(void)
     CHECK(body != NULL && strstr(body, "r.example") != NULL
           && strstr(body, "b.example") != NULL, "collect: mixed PQ renders");
     free(body);
+
+    /* The certificate array is refused: an error, and nothing written. */
+    alloc_limit = 0;
+    CHECK(collect_rc(&amcf, &s) == NGX_ERROR,
+          "collect: a refused certificate array is an error");
+    CHECK(nallocs == 0 && s.certs == NULL && s.ncerts == 0
+          && s.pq == NULL && s.npq == 0 && s.omitted == 0,
+          "collect: a refused certificate array leaves nothing");
+    alloc_limit = 4;
 
     /* Over the limit: the array and the omission count stop at the cap. */
     for (i = 0; i < 1500; i++) {
