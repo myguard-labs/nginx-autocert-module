@@ -24,7 +24,8 @@
 # Detected in this repo:
 #   C source dirs : src
 #   Python dirs   : ci
-#   fuzz corpora  : ci/fuzz/corpus, ci/fuzz/corpus_b64, ci/fuzz/corpus_http
+#   fuzz corpora  : ci/fuzz/corpus, ci/fuzz/corpus_b64, ci/fuzz/corpus_http,
+#                  ci/fuzz/corpus_seal
 #
 # What is NOT here, and why:
 #   clang-tidy   -- needs ngx_auto_config.h, which only exists after nginx is
@@ -71,7 +72,7 @@
 # Skipped" as probe.pem and "Private key found" as probe.txt. They are excluded
 # per-hook on the three fixers below instead, which is the only reason they were
 # ever in this list.
-exclude: '^ci/fuzz/corpus/|^ci/fuzz/corpus_b64/|^ci/fuzz/corpus_http/|\.traefik-ref/|\.claude/worktrees/|\.build/|(^|/)objs/|(^|/)vendor/|(^|/)node_modules/|(^|/)\.venv/|\.(bin|gz|zip|png|ico|so|o|a)$'
+exclude: '^ci/fuzz/corpus/|^ci/fuzz/corpus_b64/|^ci/fuzz/corpus_http/|^ci/fuzz/corpus_seal/|\.traefik-ref/|\.claude/worktrees/|\.build/|(^|/)objs/|(^|/)vendor/|(^|/)node_modules/|(^|/)\.venv/|\.(bin|gz|zip|png|ico|so|o|a)$'
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks

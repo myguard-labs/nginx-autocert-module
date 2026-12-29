@@ -1,4 +1,4 @@
-# sync-sha: a5dd855f05a53d51a86bff85d9b699073378b66fe4ee66d26e5178a3bcc729b2
+# sync-sha: 46d5df8841a6d1d1273cc8e0a6f22a297273d5d7cab7fb8b7c60b583d54252c5
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -469,7 +469,7 @@ jobs:
           BIN=objs/nginx
           test -x "$BIN"
           PREFIX=/tmp/guard; mkdir -p "$PREFIX/conf" "$PREFIX/logs"
-          for dir in autocert_test_challenge autocert_test_alpn autocert_test_resolv_conf; do
+          for dir in autocert_test_challenge autocert_test_alpn autocert_test_resolv_conf autocert_test_kv; do
             cat > "$PREFIX/conf/nginx.conf" <<EOF
           load_module $PWD/objs/ngx_http_autocert_module.so;
           events {}
@@ -716,11 +716,11 @@ jobs:
         with:
           packages: libpcre2-8-0
 
-      - name: Install python cryptography for the mock CAs
+      - name: Install python cryptography for the mock CAs and redis-server
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y python3-cryptography
+          sudo apt-get install -y python3-cryptography redis-server
 
       - name: Test mock CA readiness with runner proxy settings
         run: python3 ci/tests/e2e/test-mock-ca-readiness.py

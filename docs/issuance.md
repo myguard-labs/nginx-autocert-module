@@ -254,8 +254,10 @@ How it works (`ngx_autocert_ari_fetch` and `ngx_autocert_ari_done` in
 For a classical replacement order, the module includes `replaces` when the CA
 advertises ARI and the stored predecessor was issued by the same CA and account
 for that name and key family. The module checks this against its publication
-record for the stored chain. First issuance, an unavailable or mismatched
-record, or insufficient runtime order budget uses an ordinary `newOrder`.
+record for the stored chain. A certificate taken over from the shared store has
+no such record, because another account may have ordered it. First issuance, an
+unavailable or mismatched record, or insufficient runtime order budget uses an
+ordinary `newOrder`.
 On ACME `409 alreadyReplaced`, the module sends one more `newOrder` without
 `replaces`. Both POSTs count against the runtime order budget when it applies.
 

@@ -30,6 +30,9 @@
  * pulling <ngx_http.h>. */
 #include "ngx_autocert_ident.h"
 
+/* ngx_autocert_shared_store.h */
+struct ngx_autocert_shared_conf_s;
+
 /* Use the native early SNI dispatcher on versions with its delegate slot.
  * Earlier cores retain their original TLS settings. */
 #if defined(SSL_CLIENT_HELLO_SUCCESS)                                         \
@@ -252,6 +255,17 @@ typedef struct {
     ngx_uint_t   store;             /* ngx_http_autocert_store_e */
     ngx_str_t    path;              /* cert store directory */
     ngx_uint_t   path_default;      /* autocert_store_path is not set */
+
+    /* autocert_shared_store and its options as written; data is NULL for
+     * a directive that is not set. */
+    ngx_str_t    shared_url;
+    ngx_str_t    shared_key_file;
+    ngx_str_t    shared_password_file;
+    ngx_str_t    shared_client_cert;
+    ngx_str_t    shared_client_key;
+    ngx_str_t    shared_ca;
+    ngx_str_t    shared_prefix;
+    struct ngx_autocert_shared_conf_s  *shared; /* NULL: no shared store */
     ngx_uint_t   challenge;         /* ngx_http_autocert_challenge_e */
     ngx_uint_t   http01_fallback;   /* NGX_AUTOCERT_HTTP01_* */
 
@@ -351,6 +365,10 @@ typedef struct {
     /* test-only: autocert_test_resolv_conf <path>, read instead of
      * /etc/resolv.conf. len == 0 when unset. */
     ngx_str_t        test_resolv_conf;
+
+#if (NGX_AUTOCERT_TEST)
+    struct ngx_http_autocert_test_kv_conf_s  *test_kv;
+#endif
 
     /* autolabel GC: idle TTL for runtime registry nodes. The registry is a
      * bounded table (NGX_AUTOCERT_REQUESTS_MAX); without eviction a gateway

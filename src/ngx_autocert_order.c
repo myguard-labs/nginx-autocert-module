@@ -98,6 +98,7 @@
 #define NGX_AUTOCERT_MTC_CA_EXT_OID     "1.3.6.1.4.1.44363.47.4"
 #define NGX_AUTOCERT_MTC_CA_EXT_ID_PE   "1.3.6.1.5.5.7.1.38"
 #define NGX_AUTOCERT_ORDER_RESUME_DELAY 100     /* ms */
+#define NGX_AUTOCERT_ORDER_SHARE_DELAY  5000    /* ms */
 #define NGX_AUTOCERT_ORDER_PROFILE_MEMBERS  64
 #define NGX_AUTOCERT_LOG_PROFILE_MAX    64
 
@@ -231,7 +232,6 @@ static ngx_int_t ngx_autocert_order_publish_files_at(
     ngx_autocert_order_t *order, int cfd, const char *staging,
     const char *dir);
 #endif
-static ngx_int_t ngx_autocert_order_publish_alpn(ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_publish_dns(ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_order_dns_hook(ngx_autocert_order_t *order,
     ngx_keyval_t *conf, ngx_uint_t is_add);
@@ -239,7 +239,9 @@ static void ngx_autocert_order_dns_hook_timer(ngx_event_t *ev);
 static void ngx_autocert_order_dns_hook_deadline(ngx_event_t *ev);
 static void ngx_autocert_order_dns_hook_done(ngx_autocert_order_t *order,
     ngx_int_t rc);
-static void ngx_autocert_order_dns_delay_timer(ngx_event_t *ev);
+static void ngx_autocert_order_delay_timer(ngx_event_t *ev);
+static void ngx_autocert_order_delay(ngx_autocert_order_t *order,
+    ngx_msec_t delay);
 static void ngx_autocert_order_dns_delay_start(ngx_autocert_order_t *order);
 static void ngx_autocert_order_unpublish(ngx_autocert_order_t *order);
 static void ngx_autocert_order_finish(ngx_autocert_order_t *order,
@@ -476,6 +478,7 @@ ngx_autocert_order_open(ngx_autocert_order_t *order)
 {
     order->done = 0;
     order->challenge_set = 0;
+    order->answer_shared = 0;
     order->alpn_publication = 0;
     order->dns_set = 0;
     order->dns_hook_timed_out = 0;
@@ -491,6 +494,7 @@ ngx_autocert_order_open(ngx_autocert_order_t *order)
     order->key_step = 0;
     order->download_retried = 0;
     order->retry_after = 0;
+    order->refused = 0;
     order->alt_n = 0;
     order->alt_cur = 0;
     ngx_str_null(&order->order_url);
@@ -917,6 +921,23 @@ ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
 }
 
 
+/* Ask the caller before a request that commits to a new certificate. */
+static ngx_int_t
+ngx_autocert_order_gate(ngx_autocert_order_t *order)
+{
+    if (order->may_commit == NULL || order->may_commit(order) == NGX_OK) {
+        return NGX_OK;
+    }
+
+    order->refused = 1;
+    ngx_log_error(NGX_LOG_INFO, order->log, 0,
+                  "autocert: order for \"%V\" stopped before it was committed",
+                  &order->domain);
+
+    return NGX_ERROR;
+}
+
+
 /* Step 2: POST newOrder with the single dns identifier. */
 static ngx_int_t
 ngx_autocert_order_new_order(ngx_autocert_order_t *order)
@@ -927,6 +948,10 @@ ngx_autocert_order_new_order(ngx_autocert_order_t *order)
     ngx_str_t  type;
     ngx_int_t  rc;
     void       (*on_new_order)(ngx_autocert_order_t *) = order->on_new_order;
+
+    if (ngx_autocert_order_gate(order) != NGX_OK) {
+        return NGX_ERROR;
+    }
 
     /* An IP-address identifier (LE IP certs, RFC 8738) uses type "ip"; a dns
      * name uses "dns". The value is the literal in both cases. */
@@ -1313,6 +1338,8 @@ ngx_autocert_order_build_keyauth(ngx_autocert_order_t *order,
 static ngx_int_t
 ngx_autocert_order_publish_challenge(ngx_autocert_order_t *order)
 {
+    ngx_int_t  rc;
+
     /*
      * Publish the challenge answer where the worker can serve it:
      *  - tls-alpn-01: a self-signed challenge cert (SAN + acmeIdentifier) in
@@ -1320,7 +1347,13 @@ ngx_autocert_order_publish_challenge(ngx_autocert_order_t *order)
      *  - http-01: token->keyauth in the token store, served by the :80 handler.
      */
     if (order->challenge == NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01) {
-        if (ngx_autocert_order_publish_alpn(order) != NGX_OK) {
+        rc = ngx_autocert_alpn_publish_answer(order->alpn_zone, &order->domain,
+                                    &order->keyauth, order->log,
+                                    &order->alpn_publication);
+        if (rc != NGX_OK) {
+            if (rc == NGX_BUSY && order->on_publish != NULL) {
+                order->refused = 1;
+            }
             return NGX_ERROR;
         }
     } else if (order->challenge == NGX_AUTOCERT_CHALLENGE_DNS_01) {
@@ -1472,6 +1505,14 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     }
 
     rc = ngx_autocert_order_publish_challenge(order);
+    if (rc == NGX_OK && order->on_publish != NULL) {
+        order->answer_shared = 1;
+        rc = order->on_publish(order);
+        if (rc != NGX_OK && rc != NGX_AGAIN) {
+            order->refused = 1;
+        }
+    }
+
     if (rc == NGX_AGAIN) {
         return;
     }
@@ -1480,100 +1521,31 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     }
 }
 
-/*
- * M10c: build the tls-alpn-01 challenge certificate for this order's domain and
- * key authorization (RFC 8737) and publish it into the shared ALPN store, where
- * the worker handshake serves it on ALPN "acme-tls/1" (M10b). The challenge
- * cert uses a throwaway key independent of the issuance cert key; both PEMs are
- * copied into the slab store and the local OpenSSL objects freed here.
- */
-static ngx_int_t
-ngx_autocert_order_publish_alpn(ngx_autocert_order_t *order)
+void
+ngx_autocert_order_answered(ngx_autocert_order_t *order, ngx_int_t rc)
 {
-    EVP_PKEY    *key;
-    X509        *cert;
-    ngx_pool_t  *tmp;
-    ngx_str_t    name, cert_pem, key_pem;
-    ngx_int_t    rc = NGX_ERROR;
-    u_char       reverse[NGX_AUTOCERT_ALPN_REVERSE_MAX];
-
-    /* Null so the cleanse at `done:` is safe on the paths that jump there
-     * before key_to_pem has filled it in. */
-    ngx_str_null(&key_pem);
-
-    if (order->alpn_zone == NULL) {
-        ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: tls-alpn-01 selected but no ALPN store");
-        return NGX_ERROR;
-    }
-
-    ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: publishing tls-alpn-01 challenge for \"%V\"",
-                   &order->domain);
-
-    tmp = ngx_create_pool(4096, order->log);
-    if (tmp == NULL) {
-        return NGX_ERROR;
-    }
-
-    /* Ephemeral tls-alpn-01 challenge cert: always EC, independent of the
-     * certificate key type the order will request. */
-    key = ngx_http_autocert_key_generate(NGX_HTTP_AUTOCERT_KEY_P384);
-    if (key == NULL) {
-        ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: tls-alpn-01 challenge key generation failed");
-        goto done;
-    }
-
-    cert =
-        ngx_http_autocert_acme_tls_cert( key, &order->domain, &order->keyauth );
-    if (cert == NULL) {
-        ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: tls-alpn-01 challenge cert build failed");
-        goto done_key;
-    }
-
-    if (ngx_http_autocert_cert_to_pem(tmp, cert, &cert_pem) != NGX_OK
-        || ngx_http_autocert_key_to_pem(tmp, key, &key_pem) != NGX_OK)
-    {
-        ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: could not encode tls-alpn-01 challenge cert");
-        X509_free(cert);
-        goto done_key;
-    }
-
-    name = ngx_autocert_alpn_name(&order->domain, reverse);
-    rc = ngx_autocert_alpn_publish(order->alpn_zone, &name, &cert_pem, &key_pem,
-                                   &order->alpn_publication);
     if (rc == NGX_OK) {
-        ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                       "autocert: published tls-alpn-01 challenge for \"%V\"",
-                       &order->domain);
-    } else if (rc == NGX_BUSY) {
         ngx_log_error(NGX_LOG_INFO, order->log, 0,
-                      "autocert: tls-alpn-01 challenge for \"%V\" already live",
-                      &order->domain);
-    } else {
-        ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                      "autocert: could not publish tls-alpn-01 challenge cert");
+                      "autocert: challenge answer for \"%V\" shared, "
+                      "waiting %M ms for the other hosts", &order->domain,
+                      (ngx_msec_t) NGX_AUTOCERT_ORDER_SHARE_DELAY);
+        ngx_autocert_order_delay(order, NGX_AUTOCERT_ORDER_SHARE_DELAY);
+        return;
     }
 
-    X509_free(cert);
+    if (rc == NGX_DONE) {
+        if (ngx_autocert_order_gate(order) != NGX_OK
+            || ngx_autocert_order_respond(order) != NGX_OK)
+        {
+            ngx_autocert_order_finish(order, NGX_ERROR);
+        }
+        return;
+    }
 
-done_key:
-
-    ngx_http_autocert_key_free(key);
-
-done:
-
-    /* The throwaway challenge key PEM: the slab store now owns its own copy
-     * (or publication failed), so this scratch copy is dead on every path.
-     * ngx_destroy_pool() would return it unwiped. cert_pem is public. */
-    ngx_http_autocert_cleanse(&key_pem);
-
-    ngx_destroy_pool(tmp);
-    return rc;
+    order->refused = 1;
+    ngx_autocert_order_finish(order, NGX_ERROR);
 }
+
 
 /*
  * M16 (D3): run a dns-01 operator hook (publish or remove the TXT record) by
@@ -2396,12 +2368,16 @@ ngx_autocert_order_publish_dns(ngx_autocert_order_t *order)
 static void
 ngx_autocert_order_dns_delay_start(ngx_autocert_order_t *order)
 {
-    ngx_msec_t  delay;
+    ngx_autocert_order_delay(order, ngx_autocert_sec_to_msec_clamped(
+                                         order->dns_propagation_delay));
+}
 
-    delay = ngx_autocert_sec_to_msec_clamped(order->dns_propagation_delay);
 
+static void
+ngx_autocert_order_delay(ngx_autocert_order_t *order, ngx_msec_t delay)
+{
     ngx_memzero(&order->dns_delay_timer, sizeof(ngx_event_t));
-    order->dns_delay_timer.handler = ngx_autocert_order_dns_delay_timer;
+    order->dns_delay_timer.handler = ngx_autocert_order_delay_timer;
     order->dns_delay_timer.data = order;
     order->dns_delay_timer.log = order->log;
     /* cancelable: a pending ACME timer must not pin a gracefully-exiting worker
@@ -2414,9 +2390,8 @@ ngx_autocert_order_dns_delay_start(ngx_autocert_order_t *order)
 }
 
 
-/* M16: propagation delay elapsed — POST the challenge response to the CA. */
 static void
-ngx_autocert_order_dns_delay_timer(ngx_event_t *ev)
+ngx_autocert_order_delay_timer(ngx_event_t *ev)
 {
     ngx_autocert_order_t  *order = ev->data;
 
@@ -2424,8 +2399,17 @@ ngx_autocert_order_dns_delay_timer(ngx_event_t *ev)
         return;
     }
 
+    if (order->answer_shared && order->on_share_ready != NULL) {
+        if (ngx_autocert_order_gate(order) != NGX_OK) {
+            ngx_autocert_order_finish(order, NGX_ERROR);
+        } else {
+            order->on_share_ready(order);
+        }
+        return;
+    }
+
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
-                   "autocert: dns-01 propagation wait elapsed for \"%V\", "
+                   "autocert: challenge wait elapsed for \"%V\", "
                    "responding", &order->domain);
 
     if (ngx_autocert_order_respond(order) != NGX_OK) {
@@ -3168,6 +3152,10 @@ ngx_autocert_order_finalize_csr(ngx_autocert_order_t *order)
     ngx_log_debug3(NGX_LOG_DEBUG_CORE, order->log, 0,
                    "autocert: finalize \"%V\" csr_der:%uz csr_b64:%uz",
                    &order->domain, csr_der.len, csr_b64.len);
+
+    if (ngx_autocert_order_gate(order) != NGX_OK) {
+        return NGX_ERROR;
+    }
 
     return ngx_autocert_account_post(order->account, &order->finalize_url,
                                      &payload,
@@ -7122,7 +7110,10 @@ ngx_autocert_order_fill_staging(ngx_autocert_order_t *order, int cfd, int sfd,
         }
     }
 
-    if (order->account != NULL && order->account->renewal_info_url.len != 0
+    /* An imported certificate may be of another account: a CA may refuse an
+     * order that names it as the predecessor. */
+    if (!order->imported
+        && order->account != NULL && order->account->renewal_info_url.len != 0
         && ngx_autocert_order_provenance(order, &order->cert_chain, digest)
            == NGX_OK)
     {
@@ -7425,6 +7416,83 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
                   "lacks RENAME_EXCHANGE); keeping the existing cert and "
                   "deferring renewal", dir);
     return NGX_ERROR;
+}
+
+
+ngx_int_t
+ngx_autocert_order_import(ngx_autocert_order_t *order, ngx_str_t *key,
+    ngx_str_t *chain)
+{
+    BIO         *bio = NULL;
+    EVP_PKEY    *pkey = NULL;
+    ngx_int_t    rc = NGX_ERROR;
+    ngx_uint_t   own_pool;
+
+    own_pool = (order->pool == NULL);
+    ngx_str_null(&order->cert_key_pem);
+    ngx_str_null(&order->cert_chain);
+
+    if (own_pool) {
+        order->pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, order->log);
+        if (order->pool == NULL) {
+            goto done;
+        }
+    }
+
+    if (ngx_autocert_order_dup(order, &order->cert_key_pem, key) != NGX_OK
+        || ngx_autocert_order_dup(order, &order->cert_chain, chain) != NGX_OK)
+    {
+        goto done;
+    }
+
+    bio = BIO_new_mem_buf(order->cert_key_pem.data,
+                          (int) order->cert_key_pem.len);
+    if (bio == NULL) {
+        goto done;
+    }
+
+    rc = NGX_DECLINED;
+
+    pkey = PEM_read_bio_PrivateKey(bio, NULL,
+                                   ngx_http_autocert_no_passphrase_cb, NULL);
+    if (pkey == NULL || order->pqc
+        || !EVP_PKEY_is_a(pkey, ngx_autocert_keytype_is_rsa(order->key_type)
+                                ? "RSA" : "EC"))
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: imported key for \"%V\" is not a key of this "
+                      "certificate slot", &order->domain);
+        goto done;
+    }
+
+    if (ngx_autocert_order_validate_cert(order, &order->cert_chain,
+                                         &order->cert_url, NULL)
+        != NGX_OK)
+    {
+        goto done;
+    }
+
+    /* Only for this call: the order can still be started afterwards. */
+    order->imported = 1;
+    rc = ngx_autocert_order_store(order) == NGX_OK ? NGX_OK : NGX_ERROR;
+    order->imported = 0;
+
+done:
+    ERR_clear_error();
+    EVP_PKEY_free(pkey);
+    BIO_free(bio);
+
+    ngx_http_autocert_cleanse(&order->cert_key_pem);
+    ngx_http_autocert_cleanse(key);
+
+    if (own_pool && order->pool != NULL) {
+        ngx_destroy_pool(order->pool);
+        order->pool = NULL;
+        ngx_str_null(&order->cert_key_pem);
+        ngx_str_null(&order->cert_chain);
+    }
+
+    return rc;
 }
 
 
@@ -8709,6 +8777,13 @@ ngx_autocert_order_unpublish(ngx_autocert_order_t *order)
         order->alpn_publication = 0;
     }
 
+    if (order->answer_shared) {
+        order->answer_shared = 0;
+        if (order->on_unpublish != NULL) {
+            order->on_unpublish(order);
+        }
+    }
+
     /* The terminal path below owns asynchronous remove-hook launch and waits
      * for its callback before invoking the order handler.  This helper is also
      * called by order_free(), where launching work against a dying pool would
@@ -9069,7 +9144,6 @@ ngx_autocert_order_free(ngx_autocert_order_t *order)
     if (order->dns_hook_deadline_timer.timer_set) {
         ngx_del_timer(&order->dns_hook_deadline_timer);
     }
-    ngx_autocert_order_unpublish(order);
     if (order->poll_timer.timer_set) {
         ngx_del_timer(&order->poll_timer);
     }
@@ -9079,6 +9153,7 @@ ngx_autocert_order_free(ngx_autocert_order_t *order)
     if (order->dns_delay_timer.timer_set) {
         ngx_del_timer(&order->dns_delay_timer);
     }
+    ngx_autocert_order_unpublish(order);
 #if (NGX_THREADS)
     /*
      * A posted keygen task cannot be cancelled and its completion handler runs

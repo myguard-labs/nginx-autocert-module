@@ -123,6 +123,7 @@ static ngx_cycle_t             *ngx_autocert_cycle;
 static ngx_event_t              ngx_autocert_kick_timer;
 static ngx_event_t              ngx_autocert_sched_timer;
 static time_t                   ngx_autocert_sched_due_at;
+static ngx_uint_t               ngx_autocert_sched_waiting;
 static ngx_autocert_order_t    *ngx_autocert_pqc_paused;
 static ngx_autocert_account_t  *ngx_autocert_pqc_account;
 static ngx_pool_t              *ngx_autocert_pqc_account_pool;

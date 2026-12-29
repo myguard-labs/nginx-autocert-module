@@ -35,6 +35,15 @@ for fn in dup token_safe select_challenge build_keyauth publish_challenge \
 	slice_function "$src" "$start" "$name"
 done >"$build/order_challenges.inc"
 {
+	grep -E '^#define NGX_AUTOCERT_ORDER_SHARE_DELAY ' "$src"
+	for fn in pause unpublish finish free respond delay_timer delay \
+		dns_delay_start answered; do
+		name="ngx_autocert_order_$fn"
+		start=$(slice_find_start "$src" "$name")
+		slice_function "$src" "$start" "$name"
+	done
+} >"$build/order_challenge_lifecycle.inc"
+{
 	grep -E '^#define NGX_AUTOCERT_(ORDER_(FIN_(POLL_MAX|DELAY)|POLL_(DELAY|MAX)|RESUME_DELAY|PROFILE_MEMBERS)|LOG_(TYPE|DETAIL)_MAX) ' "$src"
 	for fn in url_target alt_url_normal url_escapes cert_url_usable \
 		date_shape http_date retry_delay note_retry_after poll_delay \
@@ -60,7 +69,7 @@ done >"$build/order_challenges.inc"
 } >"$build/order_lost.inc"
 {
 	grep -E '^#define[[:space:]]+NGX_AUTOCERT_LOG_PROFILE_MAX[[:space:]]+' "$src"
-	for fn in profiles profile_advertised warn_profile member_is new_order \
+	for fn in profiles profile_advertised warn_profile member_is gate new_order \
 		new_order_done get_authz directory_done; do
 		name="ngx_autocert_order_$fn"
 		start=$(slice_find_start "$src" "$name")

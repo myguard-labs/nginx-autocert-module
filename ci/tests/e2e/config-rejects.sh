@@ -1080,4 +1080,290 @@ if [ "${AC_EXPERIMENTAL:-0}" != 1 ]; then
     done
 fi
 
+# Shared certificate store: the address and its options. Nothing is contacted,
+# so the hosts need not exist. Configured credentials are checked locally.
+store_conf() {
+    write_catchall "autocert on; $1" \
+        "    server { listen $PORT; server_name n.example.com; }"
+    run_catchall
+}
+
+store_accept() {
+    store_conf "$2"
+    [ "$CATCHALL_RC" -eq 0 ] || catchall_fail "$1: rejected"
+}
+
+# $1 label, $2 lines of http{}, $3 part of the expected message.
+store_reject() {
+    store_conf "$2"
+    [ "$CATCHALL_RC" -ne 0 ] || catchall_fail "$1: accepted"
+    grep -qF -- "$3" <<<"$CATCHALL_LOG" \
+        || catchall_fail "$1: not rejected for: $3"
+}
+
+store="autocert_shared_store"
+pass="${store}_password_file pw"
+client="${store}_certificate"
+key_line=$(printf '%032d' 1 | base64)
+mkdir "$PREFIX/conf/keys"
+(umask 077; echo secret >"$PREFIX/conf/pw"
+    echo "$key_line" >"$PREFIX/conf/keys/shared.key")
+for url in redis://127.0.0.1 redis://127.1.2.3:6380/5 "redis://[::1]" \
+    "redis://[::1]:65535/65535" unix:/run/redis/redis.sock; do
+    store_accept "$url" "$store $url;"
+done
+for url in rediss://127.0.0.1 "rediss://[2001:db8::1]:6380/0" \
+    rediss://192.0.2.1:1; do
+    store_accept "$url" "$store $url; $pass;"
+done
+long=abcdefghijklmnopqrstuvwxyzABCD_-
+store_accept "all shared store options" "$store rediss://127.0.0.1;
+    ${store}_key_file keys/shared.key; $pass;
+    ${store}_trusted_certificate ca.pem; ${store}_prefix ${long};"
+store_accept "a store host name with a resolver" \
+    "autocert_resolver 127.0.0.1; $store rediss://redis.example.com; $pass;"
+echo "✓ shared store addresses and options accepted"
+
+invalid="\"$store\" has an invalid address: "
+for spec in '""|expected rediss://' 'http://127.0.0.1|expected rediss://' \
+    'REDIS://127.0.0.1|expected rediss://' '127.0.0.1:6379|expected rediss://' \
+    'memcached://127.0.0.1|memcached is not supported' \
+    'memcacheds://cache|memcached is not supported' \
+    'redis://|no host' 'redis://:6379|no host' 'redis://::1|no host' \
+    'redis://[::1|invalid IPv6 address' 'redis://[zz]|invalid IPv6 address' \
+    'redis://127.0.0.1:0|invalid port' 'redis://127.0.0.1:65536|invalid port' \
+    'redis://127.0.0.1:|invalid port' 'redis://127.0.0.1:6379x|invalid port' \
+    'redis://127.0.0.1/|invalid database number' \
+    'redis://127.0.0.1/65536|invalid database number' \
+    'redis://127.0.0.1/1/2|invalid database number' \
+    'redis://[::1]x|unexpected text after the host' \
+    'redis://127.0.0.1%0|unexpected text after the host' \
+    'redis://127.0.0.1?db=1|"?" and "#" are not allowed' \
+    'redis://127.0.0.1#1|"?" and "#" are not allowed' \
+    'unix:|expected unix:/path' 'unix:run/redis.sock|expected unix:/path' \
+    "unix:/$(printf '%0200d' 0)|the socket path is too long"; do
+    store_reject "address ${spec%%|*}" "$store ${spec%%|*};" \
+        "$invalid${spec#*|}"
+done
+echo "✓ invalid shared store addresses rejected"
+
+# A password in the address is refused, and no message repeats it.
+secret=s3cretPassw0rd
+for url in "redis://user:$secret@127.0.0.1" "rediss://:$secret@redis" \
+    "http://u:$secret@h" "redis://u:$secret@h?x#y" "unix:/tmp/$secret@s"; do
+    store_reject "a password in the address" "$store $url;" \
+        "$invalid\"@\" is not allowed"
+    if grep -qF -- "$secret" "$PREFIX/logs/t.out" "$PREFIX/logs/error.log"; then
+        catchall_fail "a password in the address: it was printed"
+    fi
+done
+echo "✓ a password in the shared store address is refused, not printed"
+
+for url in redis://10.0.0.1 redis://localhost redis://127.0.0.1.example.com \
+    redis://126.255.255.255 redis://128.0.0.1 "redis://[::2]" \
+    "redis://[::ffff:127.0.0.1]"; do
+    store_reject "plain text to $url" "$store $url; $pass;" \
+        "\"$store\" must use rediss:// for a remote host"
+done
+for url in rediss://redis.example.com rediss://127.0.0.1; do
+    store_reject "$url without credentials" "$store $url;" \
+        "\"$store\" with rediss:// needs \"${store}_password_file\" or \"$client\""
+done
+for url in redis://127.0.0.1 'redis://[::1]' unix:/run/redis/redis.sock; do
+    store_reject "trust bundle with $url" \
+        "$store $url; ${store}_trusted_certificate ca.pem;" \
+        "\"${store}_trusted_certificate\" requires rediss://"
+done
+for bad in '""' "${long}x" a:b '"a b"' 'a*'; do
+    store_reject "prefix $bad" \
+        "$store redis://127.0.0.1; ${store}_prefix $bad;" \
+        "\"${store}_prefix\" must be 1 to 32 of"
+done
+for opt in key_file password_file trusted_certificate; do
+    store_reject "empty ${store}_$opt" \
+        "$store redis://127.0.0.1; ${store}_$opt \"\";" \
+        "\"${store}_$opt\" must not be empty"
+done
+for line in "key_file k" "password_file p" "trusted_certificate c" "prefix a"; do
+    store_reject "${store}_${line%% *} alone" "${store}_$line;" \
+        "\"${store}_${line%% *}\" needs \"$store\""
+done
+for line in " unix:/s" "_key_file k" "_password_file p" \
+    "_trusted_certificate c" "_prefix a"; do
+    store_reject "$store${line%% *} twice" \
+        "$store redis://127.0.0.1; $store$line; $store$line;" "is duplicate"
+done
+# Also with no server that uses it.
+write_catchall "$store redis://10.0.0.1;" \
+    "    server { listen $PORT; server_name n.example.com; }"
+run_catchall
+grep -qF "must use rediss:// for a remote host" <<<"$CATCHALL_LOG" \
+    || catchall_fail "shared store without autocert on: not checked"
+echo "✓ shared store directives checked"
+
+# The two files, under the rules for private keys.
+# try_file key|password <function> <label> <content for printf %b> [message]: a
+# file of that kind with this content, mode 0600.
+try_file() {
+    rm -rf "$PREFIX/conf/$1"
+    (umask 077; printf '%b' "$4" >"$PREFIX/conf/$1")
+    "$2" "$1 file: $3" "$store redis://127.0.0.1; ${store}_$1_file $1;" \
+        ${5+"$5"}
+    # No message quotes the file.
+    if grep -qF -- S3cret "$PREFIX/logs/t.out" "$PREFIX/logs/error.log"; then
+        catchall_fail "$1 file: $3: its content was printed"
+    fi
+}
+
+other_line=$(printf '%032d' 2 | base64)
+try_file key store_accept "one line" "$key_line\n"
+try_file key store_accept "two lines" "$key_line\n$other_line\n"
+invalid="shared store key file \"$PREFIX/conf/key\" is not valid"
+try_file key store_reject "empty" "" "$invalid"
+try_file key store_reject "not a key" "S3cret\n" "$invalid"
+try_file key store_reject "three lines" "$key_line\n$other_line\n$key_line\n" \
+    "shared store key file \"$PREFIX/conf/key\" is too long"
+
+long=$(printf '%01024d' 0)
+for text in S3cret 'S3cret\n' 'S3cret\r\n' 'user:S3cret\n' ':S3:cret' \
+    "$long"; do
+    try_file password store_accept "${text:0:20}" "$text"
+done
+invalid="shared store password file \"$PREFIX/conf/password\" is not valid: "
+for text in '' '\n' ':' 'user:\n'; do
+    try_file password store_reject "\"$text\"" "$text" \
+        "${invalid}the password is empty"
+done
+for text in 'S3cret\nS3cret\nS3cret\n' 'S3cret\n\n'; do
+    try_file password store_reject "\"$text\"" "$text" \
+        "${invalid}more than one line"
+done
+try_file password store_accept "1024 bytes including CRLF" "${long:2}\r\n"
+try_file password store_reject "1025 bytes" "${long}0" \
+    "is longer than 1024 bytes"
+try_file password store_reject "1025 bytes including newline" "${long}\n" \
+    "is longer than 1024 bytes"
+
+for kind in key password; do
+    line="$store redis://127.0.0.1; ${store}_${kind}_file $kind;"
+    file="$PREFIX/conf/$kind"
+    cannot="cannot open shared store $kind file \"$file\""
+    text="$key_line\n"
+
+    try_file "$kind" store_accept "mode 0600" "$text"
+    chmod 0640 "$file"
+    store_reject "$kind file: mode 0640" "$line" \
+        "shared store $kind file is accessible by group/other"
+    chmod 0600 "$file"
+    if [ "$(id -u)" -eq 0 ]; then
+        chown nobody "$file"
+        store_reject "$kind file of another user" "$line" \
+            "shared store $kind file is not owned by"
+    fi
+    mv "$file" "$file.real"
+    store_reject "$kind file: missing" "$line" "$cannot"
+    [ ! -e "$file" ] || catchall_fail "$kind file: missing: it was made"
+    ln -s "$file.real" "$file"
+    store_reject "$kind file: a symlink" "$line" "$cannot"
+    rm "$file"
+    mkdir -m 0700 "$file"
+    store_reject "$kind file: a directory" "$line" "is not a regular file"
+    rmdir "$file"
+    mkfifo -m 0600 "$file"
+    store_reject "$kind file: a FIFO" "$line" "is not a regular file"
+    rm "$file"
+    # Without a server that uses the store nothing is read.
+    write_catchall "$line" \
+        "    server { listen $PORT; server_name n.example.com; }"
+    run_catchall
+    [ "$CATCHALL_RC" -eq 0 ] \
+        || catchall_fail "$kind file: read without autocert on"
+done
+echo "✓ shared store key and password files checked"
+
+(cd "$PREFIX/conf"
+    umask 077
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -nodes -days 1 -subj /CN=redis-client -out client.pem -keyout client.key \
+        >/dev/null 2>&1
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 \
+        -out other.key)
+tls="$store rediss://127.0.0.1;"
+creds="$client client.pem client.key;"
+store_accept "certificate only" "$tls $creds"
+store_accept "certificate and password" "$tls $creds $pass;"
+store_reject "certificate without a store" "$creds" "\"$client\" needs \"$store\""
+store_reject "certificate twice" "$tls $creds $creds" "is duplicate"
+store_reject "empty certificate path" "$tls $client \"\" client.key;" \
+    "requires non-empty certificate and key paths"
+store_reject "empty client key path" "$tls $client client.pem \"\";" \
+    "requires non-empty certificate and key paths"
+for url in redis://127.0.0.1 unix:/tmp/shared-store.sock; do
+    store_reject "certificate over $url" "$store $url; $creds" \
+        "\"$client\" requires rediss://"
+done
+store_reject "mismatched client key" "$tls $client client.pem other.key;" \
+    "does not match the client certificate"
+chmod 0640 "$PREFIX/conf/client.key"
+store_reject "client key mode 0640" "$tls $creds" \
+    "serving key is accessible by group/other"
+chmod 0600 "$PREFIX/conf/client.key"
+if [ "$(id -u)" -eq 0 ]; then
+    chown nobody "$PREFIX/conf/other.key"
+    store_reject "client key of another user" "$tls $client client.pem other.key;" \
+        "serving key is not owned by"
+fi
+ln -s client.key "$PREFIX/conf/link.key"
+store_reject "symlinked client key" "$tls $client client.pem link.key;" \
+    "cannot read shared store client key"
+store_reject "missing client certificate" "$tls $client missing.pem client.key;" \
+    "cannot open shared store client certificate"
+cat "$PREFIX/conf/client.pem" >"$PREFIX/conf/broken.pem"
+printf '\n-----BEGIN CERTIFICATE-----\nbroken\n-----END CERTIFICATE-----\n' \
+    >>"$PREFIX/conf/broken.pem"
+store_reject "malformed intermediate" "$tls $client broken.pem client.key;" \
+    "invalid shared store client certificate chain"
+echo "✓ shared store client certificate and key checked"
+
+# The default key file may be missing: the start makes it, never -t.
+file="$PREFIX/store/shared-store.key"
+store_accept "no default key file" "$store redis://127.0.0.1;"
+grep -qF "[notice] autocert: shared store key file \"$file\" does not exist yet" \
+    <<<"$CATCHALL_LOG" || catchall_fail "no default key file: not said"
+[ ! -e "$file" ] || catchall_fail "no default key file: -t made it"
+(umask 077; echo S3cret >"$file")
+store_reject "a bad default key file" "$store redis://127.0.0.1;" "is not valid"
+rm "$file"
+ln -s "$PREFIX/conf/keys/shared.key" "$file"
+store_reject "a symlink as default key file" "$store redis://127.0.0.1;" \
+    "cannot open shared store key file \"$file\""
+rm "$file"
+echo "✓ default shared store key file checked"
+
+# The test directive makes a host without name servers.
+if [ "${AC_PRODUCTION:-0}" != 1 ]; then
+    bare="autocert_test_resolv_conf $PREFIX/no-resolv.conf;"
+    # Angie 1.12+ reads resolv.conf itself, unless http{} has a resolver.
+    none=$bare
+    version=$("$SERVER_BIN" -v 2>&1)
+    if [[ $version =~ Angie/([0-9]+)\.([0-9]+) ]] \
+        && ((BASH_REMATCH[1] * 100 + BASH_REMATCH[2] >= 112)); then
+        none="$bare resolver off;"
+    fi
+    want='no resolver for the shared store host "redis.example.com"'
+    store_reject "a store host name without a resolver" \
+        "$none $store rediss://redis.example.com; $pass;" "$want"
+    store_reject "the same with a CA that needs no resolver" \
+        "$none autocert_ca https://127.0.0.1:1/dir;
+    $store rediss://redis.example.com; $pass;" "$want"
+    for url in redis://127.0.0.1 unix:/s; do
+        store_accept "$url without a resolver" "$none $store $url;"
+    done
+    store_accept "a store address without a resolver" \
+        "$none $store rediss://192.0.2.1; $pass;"
+    store_accept "the resolver of http{}" \
+        "$bare resolver 127.0.0.1; $store rediss://redis.example.com; $pass;"
+    echo "✓ a store host name needs a resolver"
+fi
+
 echo "✓✓ config-time rejection checks verified"
