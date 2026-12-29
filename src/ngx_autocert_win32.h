@@ -698,6 +698,54 @@ ngx_autocert_win32_set_owner_dacl(HANDLE h, DWORD mask, DWORD inherit)
 }
 
 
+/*
+ * Fill `sd` with a descriptor for a new object that gives full access to the
+ * token's default owner, which the kernel stamps on the object, and to the
+ * token user, and nothing to anyone else. Applied by the kernel at creation,
+ * so no other account can open the object first and keep that handle.
+ * `sd` points to *dacl, which the caller LocalFree()s after the create call.
+ * Returns ERROR_SUCCESS, or the raw Win32 error with nothing to free.
+ */
+static ngx_inline DWORD
+ngx_autocert_win32_owner_only_sd(SECURITY_DESCRIPTOR *sd, DWORD inherit,
+    PACL *dacl)
+{
+    BYTE   owner_buf[SECURITY_MAX_SID_SIZE];
+    DWORD  err;
+
+    *dacl = NULL;
+
+    err = ngx_autocert_win32_token_sid(TokenOwner, owner_buf,
+                                       sizeof(owner_buf));
+    if (err != ERROR_SUCCESS) {
+        return err;
+    }
+
+    err = ngx_autocert_win32_build_owner_dacl((PSID) owner_buf,
+                                              FILE_ALL_ACCESS, inherit, dacl);
+    if (err != ERROR_SUCCESS) {
+        return err;
+    }
+
+    /* SE_DACL_PROTECTED is what stops the kernel from ADDING the parent's
+     * inheritable ACEs to the explicit DACL during creation; without it the
+     * descriptor is merged, not applied, and the parent's grants are right
+     * back. */
+    if (!InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION)
+        || !SetSecurityDescriptorDacl(sd, TRUE, *dacl, FALSE)
+        || !SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED,
+                                         SE_DACL_PROTECTED))
+    {
+        err = GetLastError();
+        LocalFree(*dacl);
+        *dacl = NULL;
+        return err;
+    }
+
+    return ERROR_SUCCESS;
+}
+
+
 static ngx_inline int
 ngx_autocert_fchmod(int fd, ngx_autocert_mode_t mode)
 {
@@ -852,7 +900,7 @@ typedef LONG  NTSTATUS;
 #define STATUS_TOO_MANY_LINKS            ((NTSTATUS) 0xC0000265L)
 #endif
 #ifndef STATUS_REPARSE_POINT_ENCOUNTERED
-#define STATUS_REPARSE_POINT_ENCOUNTERED ((NTSTATUS) 0xC0000280L)
+#define STATUS_REPARSE_POINT_ENCOUNTERED ((NTSTATUS) 0xC000050BL)
 #endif
 #ifndef STATUS_NOT_IMPLEMENTED
 #define STATUS_NOT_IMPLEMENTED           ((NTSTATUS) 0xC0000002L)
@@ -1269,9 +1317,10 @@ ngx_autocert_win32_ntopen_sd(int dfd, const char *name, ULONG desired_access,
     }
 
     /* A caller-supplied security descriptor is applied by the kernel AT
-     * creation, so a new directory never exists for a moment with the
-     * parent's inherited DACL (ngx_autocert_mkdirat below). NULL keeps the
-     * default: inherit from the parent. */
+     * creation, so a new directory or key file never exists for a moment
+     * with the parent's inherited DACL (ngx_autocert_mkdirat and
+     * ngx_autocert_openat_mode below). NULL keeps the default: inherit from
+     * the parent. An existing file that is only opened keeps its own. */
     oa.SecurityDescriptor = sd;
 
     ngx_memzero(&iosb, sizeof(iosb));
@@ -1413,38 +1462,42 @@ ngx_autocert_openat(int dfd, const char *name, int flags)
 
 
 /*
- * O_CREAT variant used for leaf opens (ngx_autocert_open_file_path()'s
- * openat(dfd, leaf, flags|O_NOFOLLOW|O_CLOEXEC) call, and any other
- * create-capable call site). O_EXCL maps to FILE_CREATE (atomic
- * create-or-fail, matching the POSIX O_CREAT|O_EXCL contract); otherwise
- * FILE_OPEN_IF (create-or-open, matching plain O_CREAT).
+ * O_CREAT variant: always creates a missing file, so an open that must not
+ * create goes through ngx_autocert_openat(). O_EXCL maps to FILE_CREATE
+ * (atomic create-or-fail, matching the POSIX O_CREAT|O_EXCL contract);
+ * otherwise FILE_OPEN_IF (create-or-open, matching plain O_CREAT).
  */
 static ngx_inline int
 ngx_autocert_openat_mode(int dfd, const char *name, int flags,
     ngx_autocert_mode_t mode)
 {
-    ULONG    desired_access, options, disposition;
-    int      fd, crt_flags;
-    HANDLE   h;
+    SECURITY_DESCRIPTOR   sd;
+    PSECURITY_DESCRIPTOR  psd;
+    PACL                  dacl;
+    ULONG                 desired_access, options, disposition;
+    DWORD                 err;
+    int                   fd, crt_flags;
+    HANDLE                h;
 
     /*
-     * `mode` is not applied at creation time: NtCreateFile takes a security
-     * descriptor, not a POSIX bitmask, and the file is created with the
-     * parent's inherited DACL. ngx_autocert_fchmod() is what translates the
-     * bitmask into an owner-only DACL, and every caller here that passes a
-     * mode calls it immediately after (the POSIX side does the same, because
-     * O_CREAT honours umask and so cannot be trusted either).
+     * NtCreateFile takes a security descriptor, not a POSIX bitmask. A mode
+     * without group/other bits (a private key) creates the file with the
+     * owner-only one, as ngx_autocert_mkdirat() does. With the DACL a store
+     * directory hands down, which may let others read, another account could
+     * open the empty file before ngx_autocert_fchmod() narrows it and read
+     * the key through that handle later. Any other mode keeps the inherited
+     * DACL. The key writers still call ngx_autocert_fchmod(): O_CREAT may
+     * have opened an existing file.
      *
      * WRITE_DAC is therefore requested on any writable open: SetSecurityInfo()
      * inside ngx_autocert_fchmod() needs it on THIS handle, and without it
      * that call fails ERROR_ACCESS_DENIED at runtime with no compile-time
-     * symptom — the key would be left with the parent's inherited DACL while
-     * the write path unlinks the file and reports failure. READ_CONTROL is
-     * what GetSecurityInfo() needs there and in ngx_autocert_fstat().
-     * Read-only opens do not ask for WRITE_DAC: they never chmod, and
-     * requesting DAC-write privilege they cannot use would fail on a key the
-     * worker is only allowed to read. A write-only open gets no read access
-     * to the data, as on POSIX.
+     * symptom, and the write path unlinks the file and reports failure.
+     * READ_CONTROL is what GetSecurityInfo() needs there and in
+     * ngx_autocert_fstat(). Read-only opens do not ask for WRITE_DAC: they
+     * never chmod, and requesting DAC-write privilege they cannot use would
+     * fail on a key the worker is only allowed to read. A write-only open
+     * gets no read access to the data, as on POSIX.
      */
     desired_access = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE
            | (flags & O_WRONLY ? 0 : GENERIC_READ)
@@ -1460,16 +1513,37 @@ ngx_autocert_openat_mode(int dfd, const char *name, int flags,
                   ? NGX_AUTOCERT_FILE_CREATE
                   : NGX_AUTOCERT_FILE_OPEN_IF;
 
-    fd = ngx_autocert_win32_ntopen( dfd, name, desired_access, disposition,
-                                    options, crt_flags );
+    psd = NULL;
+    dacl = NULL;
+
+    if ((mode & (S_IRWXG | S_IRWXO)) == 0) {
+        err = ngx_autocert_win32_owner_only_sd(&sd, NO_INHERITANCE, &dacl);
+        if (err != ERROR_SUCCESS) {
+            SetLastError(err);
+            errno = ngx_autocert_win32_errno(err);
+            return -1;
+        }
+
+        psd = &sd;
+    }
+
+    fd = ngx_autocert_win32_ntopen_sd(dfd, name, desired_access, disposition,
+                                      options, crt_flags, psd);
+
+    err = GetLastError();
+    if (dacl != NULL) {
+        LocalFree(dacl);
+    }
+
     if (fd == -1) {
+        SetLastError(err);
         return -1;
     }
 
     if (flags & O_NOFOLLOW) {
         h = ngx_autocert_fd_handle(fd);
         if (ngx_autocert_win32_check_reparse(h) != NGX_OK) {
-            DWORD  err = GetLastError();
+            err = GetLastError();
             _close(fd);
             SetLastError(err);
             errno = ngx_autocert_win32_errno(err);
@@ -1494,7 +1568,6 @@ ngx_autocert_mkdirat(int dfd, const char *name, ngx_autocert_mode_t mode)
     SECURITY_DESCRIPTOR   sd;
     PSECURITY_DESCRIPTOR  psd;
     PACL                  dacl;
-    BYTE                  owner_buf[SECURITY_MAX_SID_SIZE];
     DWORD                 err;
     int                   fd;
 
@@ -1518,34 +1591,9 @@ ngx_autocert_mkdirat(int dfd, const char *name, ngx_autocert_mode_t mode)
      * `live` dir) keep the inherited DACL, which inside a 0700 store is
      * already the owner-only one. */
     if ((mode & (S_IRWXG | S_IRWXO)) == 0) {
-        err = ngx_autocert_win32_token_sid(TokenOwner, owner_buf,
-                                           sizeof(owner_buf));
+        err = ngx_autocert_win32_owner_only_sd(&sd,
+                  SUB_CONTAINERS_AND_OBJECTS_INHERIT, &dacl);
         if (err != ERROR_SUCCESS) {
-            SetLastError(err);
-            errno = ngx_autocert_win32_errno(err);
-            return -1;
-        }
-
-        err = ngx_autocert_win32_build_owner_dacl((PSID) owner_buf,
-                  FILE_ALL_ACCESS, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                  &dacl);
-        if (err != ERROR_SUCCESS) {
-            SetLastError(err);
-            errno = ngx_autocert_win32_errno(err);
-            return -1;
-        }
-
-        /* SE_DACL_PROTECTED is what stops the kernel from ADDING the
-         * parent's inheritable ACEs to the explicit DACL during creation;
-         * without it the descriptor is merged, not applied, and the
-         * Authenticated Users grant is right back. */
-        if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION)
-            || !SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE)
-            || !SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED,
-                                             SE_DACL_PROTECTED))
-        {
-            err = GetLastError();
-            LocalFree(dacl);
             SetLastError(err);
             errno = ngx_autocert_win32_errno(err);
             return -1;

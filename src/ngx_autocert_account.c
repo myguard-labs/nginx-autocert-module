@@ -1011,13 +1011,9 @@ ngx_autocert_account_save_key(ngx_autocert_account_t *acct, int dfd,
     /*
      * Force the perms rather than trusting the create mode. On POSIX a umask
      * only removes bits: this restores owner bits under a restrictive one. On
-     * win32 the mode argument is not applied at creation at all (NtCreateFile
-     * takes a security descriptor, and the file lands with the parent
-     * directory's inherited DACL) and ngx_autocert_fchmod() is the ONLY thing
-     * that narrows it to the owner. Without this the account key would be
-     * readable by whatever the store directory grants, and the load path's own
-     * group/other guard would then reject the key this function just wrote.
-     * Same reasoning and same placement as ngx_autocert_order_write_tmp_at().
+     * win32 mode 0600 already creates the file with an owner-only DACL;
+     * ngx_autocert_fchmod() sets the final one, whose rights follow the mode.
+     * Same placement as ngx_autocert_order_write_tmp_at().
      */
     if (ngx_autocert_fchmod(fd, 0600) == -1) {
         ngx_log_error(NGX_LOG_ERR, acct->log, ngx_errno,
