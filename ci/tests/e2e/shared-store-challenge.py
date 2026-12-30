@@ -484,6 +484,8 @@ http {{
         terminate(self.proc)
 
     def reload(self):
+        # No separate wait for the old worker: it holds the driver lock until
+        # exit_process, after its listeners closed. Armed means it has left.
         marker = self.log().count("ACME driver armed on worker 0")
         self.proc.send_signal(signal.SIGHUP)
         wait_for(
