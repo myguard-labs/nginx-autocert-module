@@ -1743,19 +1743,22 @@ typedef struct {
 
 
 /* A NULL issuer makes a self-signed certificate with its own key, unrelated to
- * the certificates of the chain but for its name. */
+ * the certificates of the chain but for its name. A subject that starts with
+ * '*' has its own key too: an issuer of that name which did not sign. */
 static X509 *
 make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
 {
-    const char *issuer_cn = c->issuer != NULL ? c->issuer : c->subject;
-    EVP_PKEY   *own = c->issuer != NULL ? NULL : gen_ec_key();
-    int         ca = strcmp(c->subject, "leaf") != 0;
+    int         other = c->subject[0] == '*';
+    const char *cn = c->subject + other;
+    const char *issuer_cn = c->issuer != NULL ? c->issuer : cn;
+    EVP_PKEY   *own = c->issuer != NULL && !other ? NULL : gen_ec_key();
+    int         ca = strcmp(cn, "leaf") != 0;
     X509       *x = X509_new();
     X509_NAME  *subject = X509_NAME_new(), *issuer = X509_NAME_new();
 
     if (x == NULL || subject == NULL || issuer == NULL
         || X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
-                                      (const unsigned char *) c->subject, -1,
+                                      (const unsigned char *) cn, -1,
                                       -1, 0) != 1
         || X509_NAME_add_entry_by_txt(issuer, "CN", MBSTRING_ASC,
                                       (const unsigned char *) issuer_cn, -1,
@@ -1782,7 +1785,7 @@ make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
         X509_EXTENSION_free(ext);
     }
 
-    if (X509_sign(x, own != NULL ? own : key, EVP_sha256()) == 0) {
+    if (X509_sign(x, c->issuer != NULL ? key : own, EVP_sha256()) == 0) {
         abort();
     }
     EVP_PKEY_free(own);
@@ -1849,9 +1852,8 @@ done:
 }
 
 
-/* Fail each OpenSSL allocation of one read of the stored chain in turn, with
- * and without an entry on the error queue. With a key path a refusal is left
- * alone: a private key that fails to decode is another matter. */
+/* Fail each OpenSSL allocation of one read of the stored chain and key in turn,
+ * with and without an entry on the error queue. */
 static void
 check_read_alloc_failure(const char *name, const char *cert_path,
     const char *key_path, time_t want)
@@ -1888,7 +1890,7 @@ check_read_alloc_failure(const char *name, const char *cert_path,
                 break;                  /* the read makes fewer than n */
             }
             retried += (rc == NGX_ERROR);
-            if ((rc == NGX_ABORT && key_path == NULL)
+            if (rc == NGX_ABORT
                 || (rc == NGX_OK
                     && (out != want || info.key_id != good.key_id)))
             {
@@ -2042,7 +2044,22 @@ test_cert_chain_end(void)
             { "I", "S", 5 * DAYS, 60 * DAYS } }, 60 * DAYS },
         { "unrelated self-signed certificate with the issuer name",
           { { "I", "R", -99 * DAYS, -1 * DAYS },
-            { "I", NULL, -99 * DAYS, 200 * DAYS } }, -1 * DAYS }
+            { "I", NULL, -99 * DAYS, 200 * DAYS } }, -1 * DAYS },
+        { "issuer of another key ends later, first",
+          { { "*I", "R", -99 * DAYS, 200 * DAYS },
+            { "I", "R", -99 * DAYS, 20 * DAYS } }, 20 * DAYS },
+        { "issuer of another key ends later, last",
+          { { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 200 * DAYS } }, 20 * DAYS },
+        { "issuer of another key between two that signed",
+          { { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 200 * DAYS },
+            { "I", "S", -99 * DAYS, 30 * DAYS } }, 30 * DAYS },
+        { "two issuers of other keys, none signed",
+          { { "*I", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 60 * DAYS } }, 60 * DAYS },
+        { "lone issuer of another key is taken on its name",
+          { { "*I", "R", -99 * DAYS, 20 * DAYS } }, 20 * DAYS }
     };
     static const chain_cert_t  leaf = { "leaf", "I", -10 * DAYS, 80 * DAYS };
     static const chain_cert_t  root = { "S", "S", -99 * DAYS, 300 * DAYS };
@@ -2076,7 +2093,9 @@ test_cert_chain_end(void)
         CHECK(fclose(f) == 0, "closed the chain fixture");
 
         /* A failed allocation in the walk is retried, never an answer. */
-        if (strstr(cases[i].name, "self-signed") != NULL) {
+        if (strstr(cases[i].name, "self-signed") != NULL
+            || strstr(cases[i].name, "another key") != NULL)
+        {
             check_walk_alloc_failure(cert);
         }
 
@@ -2132,6 +2151,32 @@ test_cert_chain_end(void)
                                               &test_log);
         CHECK(rc == NGX_OK && out == now + 64 * DAYS,
               "of many issuers the longest one valid now is used");
+    }
+
+    /* The signature checks of one walk are bounded: a signer behind more
+     * issuers of its name than that ranks by its path alone. */
+    f = fopen(cert, "wb");
+    if (f != NULL) {
+        x = make_chain_cert(&leaf, now, key, 1);
+        CHECK(PEM_write_X509(f, x) == 1, "wrote the leaf");
+        X509_free(x);
+        for (j = 0; j <= NGX_AUTOCERT_PATH_CHECKS; j++) {
+            chain_cert_t  c = { "*I", "R", -99 * DAYS, 60 * DAYS };
+
+            if (j == NGX_AUTOCERT_PATH_CHECKS) {
+                c.subject = "I";
+                c.end = 20 * DAYS;
+            }
+            x = make_chain_cert(&c, now, key, 2 + (long) j);
+            CHECK(PEM_write_X509(f, x) == 1, "wrote an intermediate");
+            X509_free(x);
+        }
+        CHECK(fclose(f) == 0, "closed the chain fixture");
+        out = 0;
+        rc = ngx_http_autocert_cert_not_after(cert, &out, NULL, NULL, NULL,
+                                              &test_log);
+        CHECK(rc == NGX_OK && out == now + 60 * DAYS,
+              "signature checks stop at their limit");
     }
 
     /* Serving refuses such a file, also when no key is asked for. */
