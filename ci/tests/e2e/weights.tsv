@@ -1,6 +1,7 @@
 # Measured seconds per e2e task on a CI runner, 2026-12-30. Divides the suite over
-# shards (shard.py). Replace with the timings artifact of a recent run when a shard
-# lags. A task without a line counts as an average one.
+# shards (shard.py). When one shard lags, replace the lines with the
+# e2e-timings.tsv of all shards of a recent run, put together. A task without a
+# line counts as an average one.
 530	mock-dns-fake-peer.sh
 351	runtime-renewal-serving.sh
 138	mock-account-lost.sh
