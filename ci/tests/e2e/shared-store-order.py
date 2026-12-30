@@ -49,6 +49,7 @@ DAY = datetime.timedelta(days=1)
 
 TAKEN = 'certificate for "{}" taken from the shared store'
 PUBLISHED = 'certificate for "{}" published to the shared store'
+ISSUED = 'certificate issued and stored for "{}"'
 BUSY = 'another host has the claim of "{}", looking again at'
 NOCERT = (
     '"{}" has no certificate and is not ordered while the shared store cannot be used'
@@ -361,7 +362,9 @@ class Redis:
 class Host:
     """One nginx with its own prefix and certificate store."""
 
-    def __init__(self, case, label, names, key=None, extra="", main="", tls=False):
+    def __init__(
+        self, case, label, names, key=None, extra="", main="", tls=False, ca=None
+    ):
         self.case = case
         self.dir = f"{case.dir}/{label}"
         self.store = f"{self.dir}/autocert"
@@ -375,6 +378,7 @@ class Host:
             f"server_name {name}; autocert on; }}\n"
             for name in names
         )
+        ca = ca or f"https://127.0.0.1:{PORT}/{case.name}/dir"
         if key:
             extra += f"\n    autocert_shared_store_key_file {key};"
         with open(self.conf, "w", encoding="ascii") as f:
@@ -393,7 +397,7 @@ http {{
     fastcgi_temp_path {self.dir}/t3;
     uwsgi_temp_path {self.dir}/t4;
     scgi_temp_path {self.dir}/t5;
-    autocert_ca https://127.0.0.1:{PORT}/{case.name}/dir;
+    autocert_ca {ca};
     autocert_ca_trusted_certificate {TOP}/ca.pem;
     autocert_contact a@example.com;
     autocert_shared_store unix:{case.redis.path};
@@ -441,6 +445,15 @@ http {{
 
         wait_for(f"{self.dir}: {message}", ready)
 
+    def wait_order(self, name):
+        """Its first order is stored and published. A refill also publishes."""
+        issued = ISSUED.format(name)
+        self.wait_log(issued)
+        wait_for(
+            f"{self.dir}: the publish of the order",
+            lambda: PUBLISHED.format(name) in self.log().partition(issued)[2],
+        )
+
     def serial(self, name):
         with open(f"{self.store}/{name}/fullchain.pem", "rb") as f:
             return x509.load_pem_x509_certificate(f.read()).serial_number
@@ -462,6 +475,15 @@ http {{
                 return x509.load_der_x509_certificate(
                     tls.getpeercert(binary_form=True)
                 ).serial_number
+
+    def wait_serving(self, name, serial):
+        def ready():
+            # Until its certificate is loaded, a name has the bootstrap one.
+            with contextlib.suppress(ssl.SSLCertVerificationError):
+                return self.handshake(name) == serial
+            return False
+
+        wait_for(f"{self.dir}: serving the expected certificate", ready)
 
     def stop(self, *, allow_connection_alert=False):
         """Expect a graceful shutdown with no unexpected alerts."""
@@ -721,6 +743,10 @@ def redis_stopped(ca, c):
     wait_for("the finalize of the holder", lambda: c.orders.finalizes)
     a = Host(c, "a", [name], key=key).start()
     a.wait_log(BUSY.format(name))
+    # A also reads the answers and the records. Such a request times out after 5 s
+    # and then the retry is not sent, so stop Redis shortly before the retry.
+    retry = int(re.findall(re.escape(BUSY.format(name)) + r" (\d+)", a.log())[-1])
+    wait_for("the time of the retry", lambda: time.time() > retry - 2)
     c.redis.pause()
     queued = f'autocert: shared store claim of "{name}" queued'
     expect(a.count(queued) == 1, "the retry queued before Redis was stopped")
@@ -938,7 +964,8 @@ def damaged_record(ca, c, kind):
         "record rejection displaced the local certificate",
     )
     c.orders.finalize_open.set()
-    b.wait_log(PUBLISHED.format(name))
+    # Before its order, B may replace the record with its own valid certificate.
+    b.wait_order(name)
     expect(
         c.orders.count(name) == 2,
         "rejected record did not cause exactly one replacement order",
@@ -1055,6 +1082,119 @@ def runtime_name(ca, c):
             os.path.isfile(f"{host.store}/{name}/.autocert-runtime"),
             "runtime marker is missing",
         )
+        host.stop()
+
+
+@case
+def early_replacement(ca, c):
+    """B takes a replacement that A ordered long before B would order one."""
+    name = "early.example.com"
+    key = c.key_file("shared")
+    short = "autocert_renew_before 60s;"
+    extra = f"autocert_challenge http-01; {short}"
+    c.orders.validity = (-80 * HOUR, 20 * HOUR)
+    a = Host(c, "a", [name], key=key, extra=extra).start()
+    a.wait_log(PUBLISHED.format(name))
+    b = Host(c, "b", [name], key=key, extra=extra, tls=True).start()
+    b.wait_log(TAKEN.format(name))
+    first = a.serial(name)
+    b.wait_serving(name, first)
+
+    # Now only A is within its renewal window.
+    c.orders.validity = (-HOUR, 90 * DAY)
+    a.reload(short, "")
+    a.wait_log(PUBLISHED.format(name), 2)
+    expect(a.serial(name) != first, "A has no replacement")
+    b.wait_log(TAKEN.format(name), 2)
+    expect(b.serial(name) == a.serial(name), "another serial on B")
+    b.wait_serving(name, a.serial(name))
+    expect(c.orders.count() == 2, f"{c.orders.count()} newOrder, not 2")
+    expect(b.count(ISSUED.format(name)) == 0, "B ordered a certificate")
+    a.stop()
+    b.stop()
+
+
+@case
+def older_record(ca, c):
+    """B keeps its newer certificate and replaces the older record with it."""
+    name = "older.example.com"
+    key = c.key_file("shared")
+    c.orders.validity = (-2 * DAY, 90 * DAY)
+    a = Host(c, "a", [name], key=key).start()
+    a.wait_log(PUBLISHED.format(name))
+    target = only_key(c.redis, "*:cert:*")
+    older = c.redis.bulk(target)
+    a.stop()
+
+    b = Host(c, "b", [name], key=key)
+    seed(ca, b, [(name, -1, 2000)])
+    local = b.serial(name)
+    b.start()
+    b.wait_log(PUBLISHED.format(name))
+    expect(c.redis.bulk(target) != older, "the older record is still in the store")
+    # As after a restore of the store from a backup.
+    c.redis.command("SET", target, older, "PX", "600000")
+    b.wait_log(PUBLISHED.format(name), 2)
+    expect(c.redis.bulk(target) != older, "the restored record is still in the store")
+    expect(b.serial(name) == local, "the older certificate replaced the local one")
+    expect(b.count(TAKEN.format(name)) == 0, "the older record was taken")
+
+    # A has the older certificate on its disk and takes the one of B.
+    a.start()
+    a.wait_log(TAKEN.format(name))
+    expect(a.serial(name) == local, "A did not get the certificate of B")
+    expect(c.orders.count() == 1, f"{c.orders.count()} newOrder, not 1")
+    a.stop()
+    b.stop()
+
+
+@case
+def emptied_store(ca, c):
+    """A fills an emptied store from its files, and B needs no order either."""
+    name = "emptied.example.com"
+    key = c.key_file("shared")
+    a = Host(c, "a", [name], key=key).start()
+    a.wait_log(PUBLISHED.format(name))
+    target = only_key(c.redis, "*:cert:*")
+    serial = a.serial(name)
+    # Redis 8 gives no reply to a FLUSHALL without ASYNC on a half-closed socket.
+    c.redis.command("FLUSHALL", "ASYNC")
+    a.wait_log(PUBLISHED.format(name), 2)
+    expect(only_key(c.redis, "*:cert:*") == target, "the record has another key")
+    b = Host(c, "b", [name], key=key).start()
+    b.wait_log(TAKEN.format(name))
+    expect(b.serial(name) == serial, "another serial on B")
+    expect(a.serial(name) == serial, "the files of A changed")
+    expect(c.orders.count() == 1, f"{c.orders.count()} newOrder, not 1")
+    a.stop()
+    b.stop()
+
+
+@case
+def no_ca(ca, c):
+    """Without a CA that answers, A still fills the store and B still takes it."""
+    name = "alone.example.com"
+    key = c.key_file("shared")
+    nobody = "https://127.0.0.1:1/dir"
+    a = Host(c, "a", [name], key=key, ca=nobody)
+    seed(ca, a, [(name, -1, 2000)])
+    a.start()
+    a.wait_log(PUBLISHED.format(name))
+    b = Host(
+        c,
+        "b",
+        [name],
+        key=key,
+        ca=nobody,
+        tls=True,
+        extra="autocert_challenge http-01;",
+    ).start()
+    b.wait_log(TAKEN.format(name))
+    expect(b.serial(name) == a.serial(name), "another serial on B")
+    b.wait_serving(name, a.serial(name))
+    for host in (a, b):
+        host.wait_log("127.0.0.1:1")
+        expect(host.count("ACME account registered") == 0, "a CA answered")
         host.stop()
 
 

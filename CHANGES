@@ -20,7 +20,11 @@ Changes unreleased
 
     *) Feature: a shared Redis store coordinates classical certificate renewal
        and distributes encrypted certificate records and HTTP-01 and
-       TLS-ALPN-01 challenge answers across hosts.
+       TLS-ALPN-01 challenge answers across hosts. At start, every ten
+       minutes and when the store is back after an outage, each host takes
+       newer certificates from the store and replaces records that are
+       missing, older or damaged with its own valid certificates. This needs
+       no order and no reachable CA.
 
     *) Feature: one start-up line at "notice" shows the OpenSSL version and
        whether it offers X25519MLKEM768, ML-DSA-65 and P-384; "nginx -t" now

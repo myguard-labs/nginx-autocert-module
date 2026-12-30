@@ -14,6 +14,7 @@ at the CA, and how post-quantum certificates are added. It is part of the
 - [Retries, holds and Retry-After](#retries-holds-and-retry-after)
 - [Kept orders: a long wait at the CA](#kept-orders-a-long-wait-at-the-ca)
 - [Renewal information (ARI)](#renewal-information-ari)
+- [Certificates in the shared store](#certificates-in-the-shared-store)
 - [Certificate keys when a CA refuses one](#certificate-keys-when-a-ca-refuses-one)
 - [Account keys](#account-keys)
 - [Account key rollover to ML-DSA-65](#account-key-rollover-to-ml-dsa-65)
@@ -260,6 +261,22 @@ unavailable or mismatched record, or insufficient runtime order budget uses an
 ordinary `newOrder`.
 On ACME `409 alreadyReplaced`, the module sends one more `newOrder` without
 `replaces`. Both POSTs count against the runtime order budget when it applies.
+
+## Certificates in the shared store
+
+An order looks in the shared store before it contacts the CA, and publishes its
+certificate there. Apart from orders, each host compares its classical
+certificates with the store at start, every ten minutes and when the store is back
+after an outage. It takes a certificate that is newer than its own at once, also
+when its own is not due yet. When a record is missing, older or damaged, the host
+replaces it with its own valid certificate after a random wait of at most 30
+seconds. None of this needs an order or a reachable CA.
+
+Limit: the files of a certificate do not tell which CA it came from. After you
+change `autocert_ca`, a host shares its still valid certificate of the old CA
+under the new one, and other hosts can take it from there. To prevent this, set
+`autocert_ca_issuance_certificate` to the anchor of the new CA. A certificate that
+does not verify against it is then neither shared nor taken.
 
 ## Certificate keys when a CA refuses one
 
