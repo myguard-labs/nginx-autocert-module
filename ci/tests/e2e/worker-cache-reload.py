@@ -66,12 +66,12 @@ http {{
 access_log off;
 autocert_store_path {root}/store;
 autocert_ca https://127.0.0.1:1/directory;
-server {{
-    listen 127.0.0.1:{port} ssl;
-    server_name cache.example.com;
-    autocert on;
-    location / {{ return 200 'cache alive'; }}
-}}
+    server {{
+        listen 127.0.0.1:{port} ssl;
+        server_name cache.example.com;
+        autocert on;
+        location / {{ return 200 'cache alive'; }}
+    }}
 }}
 """)
     return config

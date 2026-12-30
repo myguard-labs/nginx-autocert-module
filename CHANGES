@@ -70,7 +70,9 @@ Changes unreleased
 
     *) Bugfix: with "autocert_challenge" unset, a server name that nginx
        routes on port 443 to a server with autocert off no longer selects
-       tls-alpn-01.
+       tls-alpn-01. The check stays fast with thousands of names listed
+       twice, except names whose every entry nginx ignores as conflicting
+       with a wildcard name.
 
     *) Bugfix: "autocert_pqc_profile" rejected a directory URL on a host named
        "unix" with a port and a long path.
