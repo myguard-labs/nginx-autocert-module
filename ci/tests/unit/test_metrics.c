@@ -1702,6 +1702,9 @@ test_label_values(void)
             }
             q = strchr(strchr(q, '"') + 1, '"') + 1;
         }
+        if (*q != '}') {
+            bad = 1;
+        }
     }
     CHECK(!bad, "labels: every value comes from its fixed list or the names");
 
