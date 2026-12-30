@@ -6,6 +6,9 @@
 #   * every container and network a script creates carries the owner label
 #     e2e-reap.sh relies on.
 # Per-server CA selection inside one http{} block is not checked.
+# The end of a block is found by its shape, not by counting braces, so a
+# one-line http block is refused, and so is a "}" in column 0 that is not the
+# last line of the config.
 #
 # Usage: e2e-guard.sh [dir]
 set -euo pipefail
@@ -26,6 +29,18 @@ check_dir() {
                 }
                 start = 0; block = ""
             }
+            # The opening line must not close anything: "}" outside quotes,
+            # a comment and "${name}" or "{name}" substitutions.
+            function one_line(line) {
+                line = hide(line, "[{}#]", "")
+                if (match(line, /(^|[[:space:];{}])#/))
+                    line = substr(line, 1, RSTART + RLENGTH - 2)
+                gsub(/[$]?[{][A-Za-z_0-9.]+[}]/, "", line)
+                if (line ~ /[}]/) {
+                    printf "%s:%d: one-line http block; write it over several lines\n", file, NR
+                    bad = 1
+                }
+            }
             function scan(line) {
                 line = hide(line, "[;{}#[:space:]]", "")
                 if (match(line, /(^|[[:space:];{}])#/))
@@ -44,18 +59,30 @@ check_dir() {
                 }
                 return out text
             }
+            # After the "}" of an http block only the end of the text may come.
+            closed && !/^[[:space:]]*(#.*)?$/ {
+                if ($0 !~ /^[[:space:]]*([A-Z_]+|""".*)[[:space:]]*$/) {
+                    printf "%s:%d: unindented } inside an http block; indent inner blocks\n", file, closed
+                    bad = 1
+                }
+                closed = 0
+            }
             /^[[:space:]]*http[[:space:]]*\{/ || (head && /^[[:space:]]*\{/) {
                 done_unit()
                 start = /http/ ? NR : head
                 named = (note $0) ~ /ca-guard: -t only/
                 head = 0; note = ""
+                one_line($0)
                 scan($0)
                 next
             }
             # The brace may follow on a later line.
             /^[[:space:]]*http[[:space:]]*(#.*)?$/ { head = NR; note = $0 }
             !/^[[:space:]]*(http[[:space:]]*)?(#.*)?$/ { head = 0; note = "" }
-            start && /^(\}\}?|[A-Z_]+|.*""".*)[[:space:]]*$/ { done_unit() }
+            start && /^(\}\}?|[A-Z_]+|.*""".*)[[:space:]]*$/ {
+                if (/^\}/) closed = NR
+                done_unit()
+            }
             start { scan($0) }
             # A docker command may continue over several lines.
             {
@@ -96,7 +123,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/ca" "$tmp/space" "$tmp/env" "$tmp/note" "$tmp/comment" "$tmp/label" "$tmp/create" "$tmp/split" "$tmp/inline"
 printf 'http {\n    autocert on;\n}\nEOF\n' > "$tmp/ca/bad.sh"
 printf 'http {\n    autocert on; # no autocert_ca here\n}\nEOF\n' > "$tmp/comment/bad.sh"
-printf 'http { autocert on; }\nEOF\n' > "$tmp/inline/bad.sh"
+printf 'http { autocert on;\n}\nEOF\n' > "$tmp/inline/bad.sh"
 printf 'docker %s -d x\n' run > "$tmp/label/bad.sh"
 printf 'http\t{\n    autocert on;\n}\nEOF\n' > "$tmp/space/bad.sh"
 printf 'docker %s -d --env AC_E2E_OWNER=x x\n' run > "$tmp/env/bad.sh"
@@ -118,6 +145,20 @@ reject() {   # reject <name> <file content>
         exit 1
     fi
 }
+# The two shapes the guard cannot read are refused and named, CA or not.
+refused() {   # refused <name> <message> <file content>
+    reject "$1" "$3"
+    if ! grep -qF -- "$2" <<<"$(check_dir "$tmp/$1" || true)"; then
+        echo "e2e-guard: the $1 fixture was not refused with: $2" >&2
+        exit 1
+    fi
+}
+one='one-line http block'
+refused one-line "$one" $'http { autocert on; autocert_ca magnolia; }\nEOF'
+refused one-line-head "$one" $'http\n{ autocert on; autocert_ca magnolia; }\nEOF'
+refused one-line-python "$one" 'http {{ autocert_ca magnolia; }}'
+refused unindented 'unindented }' $'http {\n    autocert_ca magnolia;\n    server {\n}\n    autocert on;\n}\nEOF'
+refused unindented-python 'unindented }' $'http {{\nautocert_ca magnolia;\nserver {{\n}}\n}}\n"""'
 reject staging $'http {\n    autocert on;\n    autocert_staging on;\n}\nEOF'
 reject brace-next-line $'http\n{\n    autocert on;\n}\nEOF'
 reject brace-after-comment $'http # main\n\n    # block\n{\n    autocert on;\n}\nEOF'
@@ -141,13 +182,14 @@ reject quoted-second "docker run -d --env 'A=a;b' x; docker run -d $label x"
 reject quoted-command "docker run -d $label x; sh -c 'docker run -d x'"
 # and accept configs that name a CA, and labelled docker commands.
 mkdir "$tmp/ok"
-printf 'http { autocert on; autocert_ca https://127.0.0.1:1/dir; }\nEOF\n' > "$tmp/ok/good.sh"
-printf 'http {\n    autocert on;\n    autocert_ca magnolia;\n}\nEOF\n' > "$tmp/ok/preset.sh"
-printf 'http {\n    autocert on;\n    autocert_ca "magnolia";\n}\nEOF\n' > "$tmp/ok/quoted.sh"
+printf 'http { autocert on; autocert_ca https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/good.sh"
+# shellcheck disable=SC2016
+printf 'http { # } ${A}\n    autocert on;\n    autocert_ca magnolia;\n}\nEOF\n' > "$tmp/ok/preset.sh"
+printf 'http {{  access_log {log};\n    autocert on;\n    autocert_ca "magnolia";\n}}\n"""\n' > "$tmp/ok/quoted.sh"
 printf 'http {\n    autocert on;\n    autocert_ca\n        https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/ca-lines.sh"
 printf 'http\n{\n    autocert on;\n    autocert_ca https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/brace.sh"
 printf 'http {# main\n    autocert on;# x\n    log_format x "a #b";\n    autocert_ca https://127.0.0.1:1/dir;\n}\nEOF\n' > "$tmp/ok/comment.sh"
-printf 'http { autocert on; log_format x "a #b"; autocert_ca https://127.0.0.1:1/dir; }\nEOF\n' > "$tmp/ok/hash.sh"
+printf 'http { autocert on; log_format x "a #b}"; autocert_ca https://127.0.0.1:1/dir;\n}\n\n# done\nEOF\n' > "$tmp/ok/hash.sh"
 printf 'http # ca-guard: -t only\n{\n    autocert on;\n}\nEOF\n' > "$tmp/ok/note.sh"
 printf 'docker run -d --env "A=a;b" --env '"'c&&d|e'"' %s x\n' "$label" > "$tmp/ok/env.sh"
 printf 'docker run -d --env "A=\\"b\\"" %s x\n' "$label" > "$tmp/ok/escaped.sh"
