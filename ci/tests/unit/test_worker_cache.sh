@@ -8,10 +8,13 @@ mkdir -p "$OUT"
 # shellcheck source=ci/tests/unit/lib/slice.sh
 source "$ROOT/ci/tests/unit/lib/slice.sh"
 # The scheduler and metrics readers of a stored leaf are static in their
-# files: slice them, do not copy them.
+# files, and the MTC test of a leaf needs none of the order code: slice them,
+# do not copy them.
 grep -E '^#define NGX_AUTOCERT_(PQC_UNKNOWN_RETRY|CHAIN_HOLD_TELL)[[:space:]]' \
 	"$ROOT/src/ngx_autocert_driver.c" >"$OUT/stored_leaf.inc"
-for spec in driver:cert_read_due driver:name_paths driver:key_type_count driver:name_check metrics:metrics_read_cert; do
+grep -E '^#define NGX_AUTOCERT_MTC_PROOF_(EXP_)?OID[[:space:]]' \
+	"$ROOT/src/ngx_autocert_order.c" >>"$OUT/stored_leaf.inc"
+for spec in driver:cert_read_due driver:name_paths driver:key_type_count driver:name_check metrics:metrics_read_cert order:order_leaf_is_mtc; do
 	src="$ROOT/src/ngx_autocert_${spec%%:*}.c"
 	fn="ngx_autocert_${spec#*:}"
 	start=$(slice_find_start "$src" "$fn")
