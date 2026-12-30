@@ -1,4 +1,4 @@
-# sync-sha: 60cc2aa2cd2f70ed30c7312b09bb63c96fecd194c02c0654a0e58fdb0bcff35a
+# sync-sha: 650d00bb48099436ead91d820252148d7b6cb92b43ee092095ac33537279322a
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
@@ -25,7 +25,7 @@ name: CI
 # delay results while conserving nothing -- the constraint is the 471s e2e
 # job, not slot count.
 #
-# Since then the suite grew to 34 minutes and e2e became three shards, about 12
+# Since then the suite grew to 34 minutes and e2e became four shards, about 13
 # minutes of tests each, so the numbers below describe the old shape.
 #
 # Headroom, honestly stated: the fullest self-hosted chain is
