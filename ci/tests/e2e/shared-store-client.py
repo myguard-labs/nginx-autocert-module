@@ -645,12 +645,27 @@ def publish_preserves_foreign_record(run):
         expect(redis.command("GET", "owned:claim") == "another-owner", "owner changed")
         expect(redis.command("GET", "owned:fails") == "7", "failure count changed")
 
-    redis.command("DEL", key)
-    expect(redis.command("RPUSH", key, "opaque") == ":1", "wrong-type setup")
-    error = redis.command("EVAL", script, "1", key, "", replacement, "1000", "1", "")
-    expect(error.startswith("-WRONGTYPE"), f"wrong-type error hidden: {error}")
-    expect(redis.command("TYPE", key) == "+list", "wrong-type value replaced")
-    expect(redis.command("LLEN", key) == ":1", "wrong-type value changed")
+    # No version of the module stores a list. One that was read, and so observed as
+    # empty, is damage and is replaced. One that came later is not.
+    for name, seen, present, prefix, published in (
+        ("list-after-missing", "", "0", "", False),
+        ("list-after-record", "x" * 16, "1", current[:11], False),
+        ("list-after-short-bad", "", "1", "AC1", False),
+        ("observed-list", "", "1", "", True),
+    ):
+        redis.command("DEL", key)
+        expect(redis.command("RPUSH", key, "opaque") == ":1", "wrong-type setup")
+        result = redis.command(
+            "EVAL", script, "1", key, seen, replacement, "1000", present, prefix
+        )
+        expect(result == (":1" if published else ":0"), f"{name}: result={result}")
+        if published:
+            expect(redis.command("GET", key) == replacement, f"{name}: list kept")
+            ttl = int(redis.command("PTTL", key)[1:])
+            expect(0 < ttl <= 1000, f"{name}: retention {ttl}")
+        else:
+            expect(redis.command("TYPE", key) == "+list", f"{name}: list replaced")
+            expect(redis.command("LLEN", key) == ":1", f"{name}: list changed")
 
 
 def check_ops(run, redis, **conf):
