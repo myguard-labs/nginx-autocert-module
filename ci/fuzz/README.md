@@ -198,8 +198,10 @@ CC=clang CFLAGS='-g -O1' bash ci/fuzz/build.sh
 ```
 
 A crash leaves its input as `ci/fuzz/crash-<target>-<id>`;
-`ci/fuzz/fuzz_json ci/fuzz/crash-fuzz_json-<id>` repeats it, with the target that crashed. Add that file to the corpus of the target as `regress_<what>`, so that it
-is replayed from then on.
+`ci/fuzz/fuzz_json ci/fuzz/crash-fuzz_json-<id>` repeats it, with the target that crashed. Add that
+file to the corpus of the target as `regress_<what>`, so that it is replayed from then
+on: `ci/fuzz/corpus` for `fuzz_json`, `ci/fuzz/corpus_<name>` for every other
+`fuzz_<name>`.
 
 ## Corpus
 
