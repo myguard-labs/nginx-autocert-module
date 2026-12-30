@@ -250,6 +250,31 @@ challenge "unset, rejecting wildcard default does not take a listed name" \
 	tls-alpn-01 none \
 	"server { listen 443 ssl default_server; server_name *.example.com; ssl_reject_handshake on; }
 	$on443 $dot"
+# An enabled ".name" stands for the name and its subdomains, as in nginx.
+wide="server { listen 443 ssl; server_name .example.com; autocert on; }"
+bare="server { listen 443 ssl; server_name example.com; $own }"
+sub="server { listen 80; server_name a.example.com; autocert on; }"
+challenge "unset, .name alone" tls-alpn-01 none "$wide"
+challenge "unset, .name whose bare name a server with autocert off took" http-01 \
+	routed=.example.com+no80 "$bare $wide"
+challenge "unset, .name before a server with autocert off on the bare name" \
+	tls-alpn-01 none "$wide $bare"
+challenge "unset, .name covers its name and a subdomain on port 80" \
+	tls-alpn-01 none \
+	"server { listen 80; server_name example.com a.example.com; autocert on; } $wide"
+challenge "unset, .name does not cover a name that only ends alike" http-01 \
+	fallback=notexample.com \
+	"server { listen 80; server_name notexample.com; autocert on; } $wide"
+challenge "unset, subdomain of a .name listed by a server with autocert off" \
+	http-01 routed=a.example.com "$sub $wide $quiet"
+challenge "unset, subdomain of a .name under a longer wildcard" http-01 \
+	routed=b.a.example.com \
+	"server { listen 80; server_name b.a.example.com; autocert on; } $wide
+	server { listen 443 ssl; server_name *.a.example.com; $own }"
+challenge "unset, subdomain of a .name that nginx ignores as conflicting" \
+	http-01 routed=a.example.com \
+	"$sub server { listen 443 ssl default_server; server_name b.test; $own }
+	server { listen 443 ssl; server_name example.com; autocert on; } $wide"
 challenge "unset, default_server with autocert off does not shadow" tls-alpn-01 none \
 	"$on443 server { listen 443 ssl default_server; server_name b.example.com; $own }"
 challenge "unset, name shadowed on one of two 443 listeners" http-01 \
