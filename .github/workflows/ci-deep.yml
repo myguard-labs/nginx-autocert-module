@@ -1,4 +1,4 @@
-# sync-sha: d7e15194df590bc7dc488ef0413af3e3aa15dd0f2ce44e4ecf654560e8f75d13
+# sync-sha: 244fff0d36fc9800b098e4e47f99564cd7dd2defa281b581ff657e9748568b0f
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron, release, and on-demand only,
@@ -476,7 +476,7 @@ jobs:
           # kernel's own outbound allocations and fails a RANDOM test with
           # "port is already allocated" (exit 125). Keep run_offset small enough
           # that max(PORT_BASES) + run_offset + 775 + max_slot*100 < 32768.
-          run_offset=$(( (GITHUB_RUN_ID % 6) * 1448 ))
+          run_offset=$(( (GITHUB_RUN_ID % 6) * 1400 ))
           port_offset=$(( run_offset + 775 ))
           echo "e2e port offset: run_offset=${run_offset} flavor_offset=775 port_offset=${port_offset}"
 

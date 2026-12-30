@@ -25,8 +25,10 @@ SAN_FLAGS=()
 if [[ -n ${SANITIZE:-} ]]; then
 	SAN_FLAGS=("-fsanitize=address,undefined" -fno-sanitize-recover=all)
 fi
+# Ubuntu's gcc turns on _FORTIFY_SOURCE with -O2. It then calls __read_chk
+# instead of read, and --wrap=read never sees the call.
 # shellcheck disable=SC2086
-"${CC:-gcc}" -O2 ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -D_GNU_SOURCE -Wall -Wextra \
+"${CC:-gcc}" -O2 -U_FORTIFY_SOURCE ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -D_GNU_SOURCE -Wall -Wextra \
 	-Werror "${INC[@]}" "$DIR/test_seal.c" "$ROOT/src/ngx_autocert_seal.c" \
 	"$NGX/objs/src/core/ngx_string.o" "${WRAP[@]}" -lcrypto \
 	-o "$BUILD/test_seal"

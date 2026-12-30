@@ -1,4 +1,4 @@
-# sync-sha: ba5e6c97e98f89cabc51d508ed6ba5713b8fec017368d86eec4f77a0e6680ff3
+# sync-sha: 7df1eaf33ac678339ed7c4eef130ae43ee59551584f8d6634e50f14f5022aefa
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -489,6 +489,37 @@ jobs:
             bash "$GITHUB_WORKSPACE/ci/tests/e2e/config-rejects.sh"
           ccache -s || true
 
+      # config-rejects.sh runs its experimental directive cases only with
+      # AC_EXPERIMENTAL=1, and they need a build with the lab directives.
+      - name: Experimental directive config checks
+        env:
+          ANGIE_VERSION: ${{ needs.resolve.outputs.angie_version }}
+          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
+        run: |
+          set -euo pipefail
+          run_experimental() {
+            local flavor="$1" version="$2" dir="experimental-$1" bin
+            rm -rf "$dir" && mkdir "$dir"
+            tar -xzf "$HOME/.cache/src-tarballs/${flavor}-${version}.tar.gz" \
+              -C "$dir" --strip-components=1
+            cd "$dir"
+            AUTOCERT_TEST=1 AUTOCERT_EXPERIMENTAL=1 ./configure \
+              --with-compat --with-threads --with-http_ssl_module \
+              --with-cc="ccache cc" --with-cc-opt="-Wall -Wextra -Werror" \
+              --add-dynamic-module="$GITHUB_WORKSPACE" > configure.log 2>&1 \
+              || { tail -40 configure.log; exit 1; }
+            make -j"$(nproc)" > make.log 2>&1 || { tail -40 make.log; exit 1; }
+            bin="objs/${flavor}"; [ -x "$bin" ] || bin=objs/nginx
+            AC_EXPERIMENTAL=1 SERVER_BIN="$PWD/$bin" NGX_BUILD_DIR="$PWD" \
+              bash "$GITHUB_WORKSPACE/ci/tests/e2e/config-rejects.sh" 2>&1 \
+              | tee config-rejects.log
+            grep -qxF 'experimental pqc directory cases ran' config-rejects.log ||
+              { echo "::error::${flavor}: experimental cases were skipped"; exit 1; }
+            cd "$GITHUB_WORKSPACE"
+          }
+          run_experimental nginx "$NGINX_VERSION"
+          run_experimental angie "$ANGIE_VERSION"
+
       - name: Slow-drip total-read budget (#37)
         env:
           ANGIE_VERSION: ${{ needs.resolve.outputs.angie_version }}
@@ -626,6 +657,20 @@ jobs:
           # Run the Lua scripts of the shared store against a real Redis.
           SHARED_STORE_REDIS: "1"
         run: bash ci/tests/unit/run.sh
+
+      - name: Run the seal unit test as root
+        env:
+          NGX_BUILD_DIR: ${{ github.workspace }}/${{ needs.resolve.outputs.nginx_dir }}
+          UNIT_BUILD_DIR: ${{ runner.temp }}/seal-root-build
+        run: |
+          # The wrong-owner check in test_seal.c runs only as root. Its build
+          # dir is outside the workspace and is removed here, so no root-owned
+          # file stays where later steps or checkouts look.
+          rc=0
+          sudo env NGX_BUILD_DIR="$NGX_BUILD_DIR" UNIT_BUILD_DIR="$UNIT_BUILD_DIR" \
+            bash ci/tests/unit/test_seal.sh || rc=$?
+          sudo rm -rf "$UNIT_BUILD_DIR"
+          exit "$rc"
 
   # Same 12-binary unit suite as `unit-tests` above, rebuilt and relinked
   # under ASan+UBSan (SANITIZE=1, ci/tests/unit/run.sh) so a heap/UB defect
