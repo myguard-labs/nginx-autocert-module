@@ -2429,10 +2429,45 @@ ngx_http_autocert_shared_find_key(ngx_conf_t *cf, ngx_str_t *dir,
 }
 
 
+/*
+ * One spelling for the paths that open the same file:
+ * ngx_autocert_walk_dir_path() skips empty and "." components, refuses ".."
+ * and follows no symlink.
+ */
+static ngx_int_t
+ngx_http_autocert_path_spelling(ngx_str_t *path, char *out, size_t cap)
+{
+    char  *r, *w;
+
+    /* path->data is NUL terminated */
+    if (ngx_autocert_normalize_seps((char *) path->data, out, cap) != 0) {
+        return NGX_ERROR;
+    }
+
+    for (r = w = out; *r != '\0'; r++) {
+        if (*r == '/' && r[1] == '/') {
+            continue;
+        }
+
+        if (*r == '/' && r[1] == '.' && r[2] == '/') {
+            r++;
+            continue;
+        }
+
+        *w++ = *r;
+    }
+
+    *w = '\0';
+
+    return NGX_OK;
+}
+
+
 /* A same-path reload must keep using the default key it already loaded. */
 static ngx_uint_t
 ngx_http_autocert_shared_has_old_key(ngx_cycle_t *cycle, ngx_str_t *file)
 {
+    char                            was[NGX_MAX_PATH], now[NGX_MAX_PATH];
     ngx_uint_t                      i;
     ngx_autocert_shared_conf_t     *old;
     ngx_http_autocert_main_conf_t  *amcf;
@@ -2452,9 +2487,11 @@ ngx_http_autocert_shared_has_old_key(ngx_cycle_t *cycle, ngx_str_t *file)
 
             old = amcf->shared;
             return old->key_default && old->keys.n != 0
-                   && old->key_file.len == file->len
-                   && ngx_memcmp(old->key_file.data, file->data, file->len)
-                      == 0;
+                   && ngx_http_autocert_path_spelling(&old->key_file, was,
+                                                      sizeof(was)) == NGX_OK
+                   && ngx_http_autocert_path_spelling(file, now, sizeof(now))
+                      == NGX_OK
+                   && ngx_strcmp(was, now) == 0;
         }
     }
 
