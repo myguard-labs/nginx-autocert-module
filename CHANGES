@@ -54,6 +54,10 @@ Changes unreleased
        "<store>/.autocert-refused/<name>" (".autocert-refused.rsa" for
        RSA); the error log says how to end it early.
 
+    *) Bugfix: a certificate path that is valid now is preferred over one
+       with an issuer that is not valid yet; a chain read that runs out of
+       memory is retried.
+
     *) Bugfix: with an EC and an RSA certificate for a name, one whose chain
        had expired could be served although the other was valid. If no chain
        is valid, or the client can use only the certificate with the expired
