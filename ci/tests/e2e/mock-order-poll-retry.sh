@@ -55,7 +55,7 @@ PREFIX="${PREFIX:-/tmp/ac-orderpoll-retry}"
 ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14014:-14014}}"
-DNS_NAME="ac-orderpoll-dns-$$"
+DNS_NAME="ac-orderpoll-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15466:-15466}}"
 NAME="orderpoll.example.com"
 

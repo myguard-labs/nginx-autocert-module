@@ -54,7 +54,7 @@ PREFIX="${PREFIX:-/tmp/ac-dl-400-retry}"
 ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14013:-14013}}"
-DNS_NAME="ac-dl-400-dns-$$"
+DNS_NAME="ac-dl-400-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15465:-15465}}"
 NAME="dl400.example.com"
 

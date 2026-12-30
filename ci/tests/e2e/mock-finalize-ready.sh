@@ -45,7 +45,7 @@ PREFIX="${PREFIX:-/tmp/ac-fin-ready}"
 ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14031:-14031}}"
-DNS_NAME="ac-fin-dns-$$"
+DNS_NAME="ac-fin-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15483:-15483}}"
 NAME="finready.example.com"
 

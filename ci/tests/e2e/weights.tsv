@@ -1,0 +1,65 @@
+# Measured seconds per e2e task on a CI runner, 2026-12-30. Divides the suite over
+# shards (shard.py). Replace with the timings artifact of a recent run when a shard
+# lags. A task without a line counts as an average one.
+530	mock-dns-fake-peer.sh
+351	runtime-renewal-serving.sh
+138	mock-account-lost.sh
+118	renewal.sh
+116	acme-connect-af-fallback.sh
+107	mock-account-backoff.sh
+91	backoff.sh
+51	runtime-scheduler.sh
+37	metrics-endpoint.sh
+33	reload-inflight-overlap.sh
+30	ipv4-issue.sh
+23	key-type-fallback.sh
+20	runtime-ttl-gc.sh
+20	retry-after.sh
+18	challenge-fallback.sh
+17	zero-config.sh
+16	dns01-exec-hook.sh
+15	tls-alpn-issue.sh
+14	runtime-pending-recovery.sh
+14	dual-cert-issue.sh
+13	rsa-issue.sh
+13	acme-directory.sh
+12	multi-ca.sh
+12	mock-dns-hook-timeout-reset.sh
+12	cert-validate-reject.sh [expired]
+11	reload-inflight.sh
+11	mock-freshness-wrong-domain.sh
+11	cert-validate-reject.sh [key-mismatch]
+10	store-symlink-swap.sh
+10	runtime-issue.sh
+9	mock-account-key.sh
+9	eab-account.sh
+9	cert-validate-reject.sh [untrusted-chain]
+9	cert-validate-reject.sh [future]
+8	wildcard-shared.sh
+8	wildcard-issue.sh
+8	runtime-zero-static-names.sh
+8	multi-ca-contact.sh
+7	runtime-reload-path.sh
+7	order-authz.sh
+6	store-certbot.sh
+6	mock-order-poll-retry.sh
+6	mock-finalize-ready.sh
+6	mock-download-400-retry.sh
+6	dns01-order.sh
+5	mock-400-repoll.sh
+5	cert-validate-reject.sh [wrong-san]
+5	cert-validate-reject.sh [intermediate-anchor]
+4	dual-cert-serve.sh
+3	single-process-reload.sh
+3	mock-origin-pin.sh
+2	config-rejects.sh
+2	account-migration.sh
+1	worker-cache-reload.sh
+1	multi-ca-srv-scope.sh
+1	ipv6-directory.sh
+1	ipv4-directory.sh
+1	callback-cycle.sh
+0	quic-seed.sh
+0	pqc-policy.sh
+0	multi-ca-grouping.sh
+0	coexist-native-acme.sh

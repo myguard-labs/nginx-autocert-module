@@ -44,9 +44,9 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 
 PREFIX="${PREFIX:-/tmp/ac-runtime-ttl-gc}"
 ac_prefix_require "$PREFIX"
-NET_NAME="ac-gc-net-$$"
-PEBBLE_NAME="ac-gc-pebble-$$"
-DNS_NAME="ac-gc-dns-$$"
+NET_NAME="ac-gc-net-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+PEBBLE_NAME="ac-gc-pebble-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+DNS_NAME="ac-gc-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 
 CONFIG_DOMAIN="cfg.example.com"        # ordinary config name (creates requests_zone)
 RUNTIME_HOST="gcme.example.com"        # seeded ONLY via the test directive

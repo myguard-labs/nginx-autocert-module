@@ -2,23 +2,29 @@
 #
 # run-all.sh — batched Pebble e2e runner for ONE flavor.
 #
-# CI used to spawn one job per (script × flavor): 33 scripts × 2 flavors = 66
-# jobs, each paying the full checkout + download-artifact + apt boilerplate
-# before running a single ~60-90s test. With only ~2 self-hosted runner lanes
-# that serialized into a very long queue. This driver runs the whole e2e suite
-# for one flavor in a SINGLE job: the build artifact is downloaded once, then
-# every script runs sequentially against it. Two jobs (nginx + angie) then run
-# in parallel on the two lanes.
+# The build artifact is downloaded once, then the scripts run one after another
+# against it. CI divides the suite over a few jobs ("shards"); without a shard
+# this runs everything.
 #
 # Each e2e script owns its own /tmp/ac-<name> prefix with a `trap cleanup EXIT`,
 # so sequential execution is safe — no shared state, no cross-test leakage.
+#
+# Usage: run-all.sh          run the suite
+#        run-all.sh --list   print the name of every task, one per line
 #
 # Env (same contract as .github/actions/run-e2e):
 #   SERVER_BIN     path to the built nginx/angie binary (required)
 #   NGX_BUILD_DIR  unpacked build dir (required; scripts read it too)
 #   FLAVOR         nginx | angie (default: basename of SERVER_BIN)
-#   AC_PORT_OFFSET optional integer added to host-bound test ports; defaults by
-#                  FLAVOR (nginx=0, angie=1000) so flavor jobs can run in parallel.
+#   AC_E2E_SHARD   INDEX/COUNT, run only that part of the tasks (default 1/1).
+#                  shard.py divides them by the seconds in weights.tsv.
+#   AC_E2E_RECORD  file that receives the verdict of each task, for
+#                  `shard.py check`
+#   AC_E2E_TIMINGS file that receives the seconds of each task
+#   AC_E2E_JOBS    tasks at a time (default 1, at most 4)
+#
+# Several runs can share a host: every run takes its own block of ports (see
+# PORT_START below), and names its containers after the run and the shard.
 #
 # Exit non-zero if ANY script fails; runs them all first (fail-fast off, matching
 # the old matrix `fail-fast: false`) and prints a summary table at the end.
@@ -37,19 +43,22 @@ set -uo pipefail
 # chmod that directory explicitly rather than rely on the umask.
 umask 0022
 
+LIST_ONLY=
+case "$#:${1:-}" in
+    0:) ;;
+    1:--list) LIST_ONLY=1; SERVER_BIN=none; NGX_BUILD_DIR=none ;;
+    *) [ -n "${AC_E2E_MAX_PORT_ONLY:-}" ] || {
+           echo "usage: run-all.sh [--list]" >&2; exit 2; } ;;
+esac
+
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:?set NGX_BUILD_DIR to the unpacked build dir}"
 FLAVOR="${FLAVOR:-$(basename "$SERVER_BIN")}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [ -z "${AC_PORT_OFFSET:-}" ]; then
-    case "$FLAVOR" in
-        angie) AC_PORT_OFFSET=1000 ;;
-        *)     AC_PORT_OFFSET=0 ;;
-    esac
-fi
-
+# The ports the scripts ask for, by the name AC_PORT_<base>. The number is only a
+# name: set_ports maps all of them into the block of ports this run holds.
 PORT_BASES=(
     5001 5002 5021 5998 5999
     8055 8056 8057 8080 8081 8082 8083 8084 8085 8086 8087 8088 8089
@@ -59,12 +68,7 @@ PORT_BASES=(
     15000 15001 15353 15354 15355 15356 15357 15358
     15453 15455 15456 15463 15465 15466 15473 15475 15483 15487 15489
     15493 15571 15581
-    16000    # shared-store-client.sh: counts up from here, a few hundred at most
     18089 18090 18185 18190 18191
-    # http01-authority.sh runs from action.yml and build-test.yml, not from
-    # SCRIPTS below; its ports are listed here only so max-port.sh's budget
-    # ceiling covers them.
-    18396 18397 18398 18399
     14090 15590
     14092 15592 18092
     14093 14094 18093
@@ -72,32 +76,65 @@ PORT_BASES=(
     14096 18094
 )
 
-set_port() {
-    local base="$1"
-    export "AC_PORT_${base}=$((base + AC_EFFECTIVE_PORT_OFFSET))"
-}
+# shared-store-client.sh counts up from this one, a few hundred at most, so it
+# gets the rest of the block instead of a single port.
+PORT_COUNTING_BASE=16000
 
-set_ports() {
-    local extra_offset="$1"
-    AC_EFFECTIVE_PORT_OFFSET=$((AC_PORT_OFFSET + extra_offset))
-    export AC_EFFECTIVE_PORT_OFFSET
-    local base
+# One run holds one block of PORT_SIZE ports, out of PORT_LANES blocks from
+# PORT_START up. All of them are below 32768, where the kernel starts handing out
+# ports to outgoing connections: docker cannot publish a port that such a
+# connection happens to use, and then a random test fails.
+#
+# In a block: PORT_TABLES tables of PORT_TABLE_SIZE ports, each with room for all
+# of PORT_BASES, then the counting range, then the port that marks the block as
+# taken (port-lane.py). Tasks use the tables in turn, so a port that the previous
+# task is still releasing does not bother the next one.
+PORT_START=20000
+PORT_SIZE=1000
+PORT_LANES=12
+PORT_TABLES=4
+PORT_TABLE_SIZE=125
+PORT_BLOCK=$PORT_START
+
+# Bases that follow each other stay together, and one port stays free after each
+# such group, because many scripts also use the port after their DNS port.
+declare -A PORT_INDEX=()
+index_ports() {
+    local base previous='' next=0
+    while read -r base; do
+        [ -z "$previous" ] || [ "$base" -eq $((previous + 1)) ] || next=$((next + 1))
+        PORT_INDEX[$base]=$next
+        next=$((next + 1)); previous=$base
+    done < <(printf '%s\n' "${PORT_BASES[@]}" | sort -nu)
+    if [ "$next" -ge "$PORT_TABLE_SIZE" ]; then
+        echo "::error::PORT_BASES needs $((next + 1)) ports, a table has $PORT_TABLE_SIZE" >&2
+        return 1
+    fi
+}
+index_ports || exit 1
+
+set_ports() {   # set_ports <slot>
+    local base table=$((PORT_BLOCK + $1 % PORT_TABLES * PORT_TABLE_SIZE))
     for base in "${PORT_BASES[@]}"; do
-        set_port "$base"
+        export "AC_PORT_${base}=$((table + PORT_INDEX[$base]))"
     done
+    export "AC_PORT_${PORT_COUNTING_BASE}=$((PORT_BLOCK + PORT_TABLES * PORT_TABLE_SIZE))"
 }
-
-export AC_PORT_OFFSET
 
 # Run tag: identifies this job to distinguish it from concurrent sibling jobs
 # sharing a self-hosted runner. Used in container/network names to prevent one
 # job's cleanup from killing another job's live resources. Format: GITHUB_RUN_ID
-# (set by GitHub Actions) or local+PID for local test runs.
-AC_E2E_RUN_TAG="${GITHUB_RUN_ID:-local$$}"
+# (set by GitHub Actions) or local+PID for local test runs, then the shard.
+AC_E2E_SHARD="${AC_E2E_SHARD:-1/1}"
+if ! [[ "$AC_E2E_SHARD" =~ ^([1-9][0-9]?)/([1-9][0-9]?)$ ]] ||
+   [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+    echo "::error::AC_E2E_SHARD must be INDEX/COUNT such as 1/3, not '$AC_E2E_SHARD'" >&2
+    exit 2
+fi
+SHARD_INDEX="${BASH_REMATCH[1]}"
+SHARD_COUNT="${BASH_REMATCH[2]}"
+AC_E2E_RUN_TAG="${GITHUB_RUN_ID:-local$$}-s${SHARD_INDEX}"
 export AC_E2E_RUN_TAG
-
-set_ports 0
-echo "e2e ${FLAVOR}: AC_PORT_OFFSET=${AC_PORT_OFFSET} AC_PORT_14000=${AC_PORT_14000} AC_PORT_15000=${AC_PORT_15000}"
 
 # The Pebble e2e suite, in a sensible order (cheap config/lint first, heavy
 # issuance later). Keep in sync with build-test.yml's e2e set: a script here but
@@ -112,7 +149,7 @@ SCRIPTS=(
   challenge-fallback.sh:sudo
   quic-seed.sh                    # http_v3 builds only; else skips
   pqc-policy.sh
-  coexist-native-acme.sh:sudo     # angie-only; self-detects + skips on nginx; binds :80
+  coexist-native-acme.sh:sudo     # angie-only; self-detects + skips on nginx
   acme-directory.sh
   eab-account.sh
   mock-account-key.sh
@@ -168,13 +205,28 @@ SCRIPTS=(
   shared-store-challenge.sh:sudo
 )
 
+# These use the real ports 80 or 443 of the host, so only one of them can run on a
+# host at a time. port-lane.py makes the others wait.
+REAL_PORT_SCRIPTS=(zero-config.sh challenge-fallback.sh shared-store-challenge.sh)
+REAL_PORT_LOCK=19999
+
 # cert-validate-reject.sh exercises one rejection fixture per CERT_CASE; run all
-# four (matches the old per-case matrix). Always sudo (root-owned store).
+# of them. Always sudo (root-owned store).
 CERT_CASES=(key-mismatch expired future wrong-san untrusted-chain intermediate-anchor)
 
-# max-port.sh sources this file purely to reuse PORT_BASES/SCRIPTS/CERT_CASES so
-# its port-budget ceiling can never drift from the real suite. Hand control back
-# before we touch docker or run a single test.
+# Every task the suite declares. The shards divide this list, before anything
+# looks at the disk, so that a missing script fails in the shard that has it.
+list_tasks() {
+    printf '%s\n' "${SCRIPTS[@]%%:*}"
+    printf 'cert-validate-reject.sh [%s]\n' "${CERT_CASES[@]}"
+}
+if [ -n "$LIST_ONLY" ]; then
+    list_tasks
+    exit 0
+fi
+
+# max-port.sh and shard-selftest.sh source this file to use the port data above.
+# Hand control back before we touch docker or run a single test.
 if [ -n "${AC_E2E_MAX_PORT_ONLY:-}" ]; then
     return 0
 fi
@@ -186,8 +238,9 @@ bash "$HERE/prefix-guard-selftest.sh" >/dev/null || {
     exit 1
 }
 
-# Likewise the static guard and the Docker cleanup's ownership rules.
-for check in e2e-guard.sh e2e-reap-selftest.sh; do
+# Likewise the static guard, the Docker cleanup's ownership rules, and the
+# division over shards and ports.
+for check in e2e-guard.sh e2e-reap-selftest.sh shard-selftest.sh; do
     out="$(bash "$HERE/$check" 2>&1)" || {
         printf '%s\n' "$out" >&2
         echo "$check failed; refusing to run the suite" >&2
@@ -196,6 +249,8 @@ for check in e2e-guard.sh e2e-reap-selftest.sh; do
 done
 
 PASS=(); FAIL=(); SKIP=()
+# "<verdict>\t<seconds>\t<label>" for AC_E2E_RECORD.
+RESULTS=()
 
 # Per-script wall-clock, as "<seconds>\t<label>" rows. Recorded for every script
 # including failures: a script that fails slowly is exactly the one worth seeing.
@@ -207,10 +262,10 @@ run_one() {
     local label="$1"; shift
     local slot="$1"; shift
     local safe_label="${label//[^A-Za-z0-9_.-]/-}"
-    set_ports "$((slot * 100))"
-    AC_E2E_PREFIX="/tmp/ac-${FLAVOR}-${GITHUB_RUN_ID:-local}-$(printf '%02d' "$slot")-${safe_label}"
+    set_ports "$slot"
+    AC_E2E_PREFIX="/tmp/ac-${FLAVOR}-${AC_E2E_RUN_TAG}-$(printf '%02d' "$slot")-${safe_label}"
     export AC_E2E_PREFIX
-    echo "e2e ${FLAVOR}: ${label}: AC_EFFECTIVE_PORT_OFFSET=${AC_EFFECTIVE_PORT_OFFSET} AC_PORT_8080=${AC_PORT_8080} AC_PORT_14000=${AC_PORT_14000} AC_PORT_15000=${AC_PORT_15000}"
+    echo "e2e ${FLAVOR}: ${label}: AC_PORT_8080=${AC_PORT_8080} AC_PORT_14000=${AC_PORT_14000} AC_PORT_15000=${AC_PORT_15000}"
     echo "e2e ${FLAVOR}: ${label}: PREFIX=${AC_E2E_PREFIX}"
     echo "::group::e2e ${FLAVOR}: ${label}"
     local rc=0 started=$SECONDS
@@ -220,7 +275,7 @@ run_one() {
     DURATIONS+=("${elapsed}	${label}")
     if [ "$rc" -eq 0 ]; then
         echo "✓ ${label} (${elapsed}s)"
-        PASS+=("$label")
+        PASS+=("$label"); RESULTS+=("pass	${elapsed}	${label}")
     elif [ "$rc" -eq 77 ]; then
         # 77 = the automake convention for "this test does not apply here"
         # (a capability the build genuinely lacks), as opposed to 0 "it
@@ -228,18 +283,16 @@ run_one() {
         # opt out is indistinguishable from one that ran and passed, which
         # is how a suite silently stops testing what it claims to.
         echo "- ${label} skipped (${elapsed}s)"
-        SKIP+=("$label (not applicable)")
+        SKIP+=("$label (not applicable)"); RESULTS+=("skip	${elapsed}	${label}")
     else
         echo "::error::e2e ${FLAVOR}: ${label} failed (exit ${rc}, ${elapsed}s)"
-        FAIL+=("$label")
+        FAIL+=("$label"); RESULTS+=("fail	${elapsed}	${label}")
     fi
 }
 
 invoke() {   # invoke <use_sudo> <script-abs> [extra env KEY=VAL ...]
     local use_sudo="$1" script="$2"; shift 2
     local env_kv=("SERVER_BIN=$SERVER_BIN" "NGX_BUILD_DIR=$NGX_BUILD_DIR" \
-                  "AC_PORT_OFFSET=$AC_PORT_OFFSET" \
-                  "AC_EFFECTIVE_PORT_OFFSET=$AC_EFFECTIVE_PORT_OFFSET" \
                   "AC_E2E_RUN_TAG=$AC_E2E_RUN_TAG" \
                   "AC_E2E_OWNER=${AC_E2E_OWNER:-}" \
                   "PREFIX=$AC_E2E_PREFIX" "$@")
@@ -249,11 +302,14 @@ invoke() {   # invoke <use_sudo> <script-abs> [extra env KEY=VAL ...]
             AC_PORT_*) env_kv+=("$name=${!name}") ;;
         esac
     done < <(env)
-    if [ "$use_sudo" = sudo ]; then
-        sudo env "${env_kv[@]}" bash "$script"
-    else
-        env "${env_kv[@]}" bash "$script"
-    fi
+    local command=(env "${env_kv[@]}" bash "$script")
+    [ "$use_sudo" != sudo ] || command=(sudo "${command[@]}")
+    case " ${REAL_PORT_SCRIPTS[*]} " in
+        *" ${script##*/} "*)
+            python3 "$HERE/port-lane.py" exclusive --port "$REAL_PORT_LOCK" \
+                -- "${command[@]}" ;;
+        *) "${command[@]}" ;;
+    esac
 }
 
 # Self-hosted runners persist Docker state across job runs, and several jobs
@@ -274,10 +330,17 @@ chmod +x "$SERVER_BIN" 2>/dev/null || true
 TASK_LABEL=(); TASK_MODE=(); TASK_PATH=(); TASK_ENV=()
 MISSING=()
 
+MINE="$(list_tasks | python3 "$HERE/shard.py" plan "$AC_E2E_SHARD" "$HERE/weights.tsv")" || {
+    echo "cannot divide the suite; refusing to run it" >&2
+    exit 1
+}
+mine() { grep -qxF -e "$1" <<< "$MINE"; }
+
 for entry in "${SCRIPTS[@]}"; do
     script="${entry%%:*}"
     mode="${entry#"$script"}"; mode="${mode#:}"   # "sudo" or ""
     path="$HERE/$script"
+    mine "$script" || continue
     if [ ! -f "$path" ]; then
         # A script named in SCRIPTS that is not on disk is a BUG in the suite
         # (renamed, deleted, or a typo), not a condition to skip past: the
@@ -294,47 +357,26 @@ done
 
 # cert-validate-reject: one run per fixture case.
 cvr="$HERE/cert-validate-reject.sh"
-if [ -f "$cvr" ]; then
-    for case in "${CERT_CASES[@]}"; do
-        TASK_LABEL+=("cert-validate-reject.sh [$case]"); TASK_MODE+=("sudo")
-        TASK_PATH+=("$cvr");                             TASK_ENV+=("CERT_CASE=$case")
-    done
-else
-    echo "::error::e2e script declared but not found: cert-validate-reject.sh"
-    MISSING+=("cert-validate-reject.sh")
-fi
+for case in "${CERT_CASES[@]}"; do
+    label="cert-validate-reject.sh [$case]"
+    mine "$label" || continue
+    if [ ! -f "$cvr" ]; then
+        echo "::error::e2e script declared but not found: $label"
+        MISSING+=("$label")
+        continue
+    fi
+    TASK_LABEL+=("$label"); TASK_MODE+=("sudo")
+    TASK_PATH+=("$cvr");    TASK_ENV+=("CERT_CASE=$case")
+done
+for label in "${MISSING[@]}"; do RESULTS+=("missing	0	$label"); done
 
-# Concurrency. Default 1 = the historical sequential behaviour, so this is inert
-# until a caller opts in.
-#
-# !! NOT SAFE ABOVE 1 YET - the port scheme has to be fixed first. !!
-#
-# AC_E2E_PREFIX and the $$-named containers/networks (acip4-pebble-$$,
-# ac-wc-net-$$) really are per-task. Ports are NOT:
-#
-#   - set_ports strides 100 per slot, but PORT_BASES spans 5001..18191 = 13190
-#     ports, so slot N's high bases land on slot N+1's low bases. AC_PORT_15353
-#     at slot 1 IS AC_PORT_15453 at slot 0.
-#   - Bases are shared across scripts by design (21 scripts use AC_PORT_5002,
-#     17 use AC_PORT_14000). Harmless sequentially, a collision when they
-#     overlap: tls-alpn-issue.sh and retry-after.sh both take AC_PORT_15453.
-#
-# Observed in CI at AC_E2E_JOBS=4: "Bind for 0.0.0.0:17053 failed: port is
-# already allocated", plus backoff.sh (nginx) and tls-alpn-issue.sh +
-# retry-after.sh (angie) failing together.
-#
-# A stride wider than the span would have to exceed 13189 per slot, which blows
-# past the ephemeral floor at 4 slots. The fix is dynamic port allocation per
-# task (or a container-network-only scheme with no host publishing), not a
-# bigger stride. Until then this stays at 1.
-#
-# Slots are RECYCLED from a free list of size AC_E2E_JOBS rather than handed out
-# one per task. The port ceiling is max(PORT_BASES) + offset + slot*100 and it
-# has to stay under the ephemeral floor (max-port.sh enforces this); consuming a
-# fresh slot per task would make that ceiling grow with the suite instead of with
-# the concurrency.
+# Tasks at a time. More than one is possible because each slot has its own table
+# of ports, but CI stays at 1: several tests assert on timing, and nobody has
+# measured them next to each other. Slots come from a free list, so AC_E2E_JOBS
+# can be at most PORT_TABLES.
 JOBS="${AC_E2E_JOBS:-1}"
 case "$JOBS" in ''|*[!0-9]*|0) JOBS=1 ;; esac
+[ "$JOBS" -gt "$PORT_TABLES" ] && JOBS=$PORT_TABLES
 [ "$JOBS" -gt "${#TASK_LABEL[@]}" ] && JOBS="${#TASK_LABEL[@]}"
 
 # PASS/FAIL/DURATIONS are appended by run_one. Under `&` that runs in a subshell,
@@ -344,7 +386,22 @@ case "$JOBS" in ''|*[!0-9]*|0) JOBS=1 ;; esac
 RESULT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ac-e2e-results-XXXXXX")"
 trap 'rm -rf "$RESULT_DIR"; e2e_reap_own' EXIT
 
-echo "e2e ${FLAVOR}: ${#TASK_LABEL[@]} tasks, AC_E2E_JOBS=${JOBS}"
+# Take a block of ports, and keep it until this shell ends. The shards of one run
+# start at neighbouring blocks. A block that another run holds, or in which
+# anything else listens, is passed over here, before the first test.
+exec {lane_fd}< <(exec python3 "$HERE/port-lane.py" claim --owner $$ \
+    --first "$(( ${GITHUB_RUN_ID:-$$} * SHARD_COUNT + SHARD_INDEX - 1 ))" \
+    --start "$PORT_START" --size "$PORT_SIZE" --lanes "$PORT_LANES")
+PORT_BLOCK=
+read -r PORT_BLOCK <&"$lane_fd"
+exec {lane_fd}<&-
+if [ -z "$PORT_BLOCK" ]; then
+    echo "::error::e2e ${FLAVOR}: no free block of ports; refusing to run the suite"
+    exit 1
+fi
+
+echo "e2e ${FLAVOR}: shard ${AC_E2E_SHARD}, ${#TASK_LABEL[@]} tasks, AC_E2E_JOBS=${JOBS}," \
+     "ports ${PORT_BLOCK}-$((PORT_BLOCK + PORT_SIZE - 1))"
 
 if [ "$JOBS" -eq 1 ]; then
     # Sequential: no subshell, so run_one's arrays are the real ones. Kept as a
@@ -397,10 +454,12 @@ else
     # result file is missing (killed, disk full, subshell died before the write)
     # counts as a FAILURE, never as a pass - silence must not read as success.
     PASS=(); FAIL=(); SKIP=(); DURATIONS=()
+    # RESULTS holds only the missing scripts here: run_one ran in subshells.
     for i in "${!TASK_LABEL[@]}"; do
         if [ ! -s "$RESULT_DIR/$i" ]; then
             echo "::error::e2e ${FLAVOR}: ${TASK_LABEL[$i]} produced no result (worker died?)"
             FAIL+=("${TASK_LABEL[$i]} (no result)")
+            RESULTS+=("fail	0	${TASK_LABEL[$i]}")
             continue
         fi
         extra=
@@ -419,6 +478,7 @@ else
         then
             echo "::error::e2e ${FLAVOR}: ${TASK_LABEL[$i]} wrote an incomplete result record"
             FAIL+=("${TASK_LABEL[$i]} (incomplete result)")
+            RESULTS+=("fail	0	${TASK_LABEL[$i]}")
             continue
         fi
         DURATIONS+=("${secs}	${label}")
@@ -428,8 +488,9 @@ else
             pass) PASS+=("$label") ;;
             skip) SKIP+=("$label (not applicable)") ;;
             fail) FAIL+=("$label") ;;
-            *)    FAIL+=("$label (unreadable result)") ;;
+            *)    FAIL+=("$label (unreadable result)"); verdict=fail ;;
         esac
+        RESULTS+=("${verdict}	${secs}	${label}")
     done
 fi
 
@@ -464,6 +525,18 @@ if [ "${#DURATIONS[@]}" -gt 0 ]; then
     fi
 fi
 echo "================================================================"
+
+# Written last and in one move: a run that was cut short leaves no record, and
+# `shard.py check` then fails.
+if [ -n "${AC_E2E_RECORD:-}" ]; then
+    if ! {
+        printf 'shard\t%d\t%d\n' "$SHARD_INDEX" "$SHARD_COUNT"
+        [ "${#RESULTS[@]}" -eq 0 ] || printf '%s\n' "${RESULTS[@]}"
+    } > "$AC_E2E_RECORD.tmp" || ! mv "$AC_E2E_RECORD.tmp" "$AC_E2E_RECORD"; then
+        echo "::error::cannot write $AC_E2E_RECORD"
+        exit 1
+    fi
+fi
 
 # A declared-but-absent script fails the suite just like a failing one: it
 # means the suite ran less than it says it runs.

@@ -1,4 +1,4 @@
-# sync-sha: 7df1eaf33ac678339ed7c4eef130ae43ee59551584f8d6634e50f14f5022aefa
+# sync-sha: cef4fa04c12d152a68dbc86f82bc0051608d9ac6079ee26bd7b58856095595f3
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -574,8 +574,11 @@ jobs:
             || { tail -40 configure.log; exit 1; }
           make -j"$(nproc)" > make.log 2>&1 || { tail -40 make.log; exit 1; }
           BIN="$PWD/objs/nginx"
-          # zero-config binds 80 and 443; its skip must not pass unnoticed.
-          sudo env SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" \
+          # zero-config binds 80 and 443; its skip must not pass unnoticed. Port
+          # 19999 is the lock that e2e/run-all.sh takes for the same reason.
+          python3 "$GITHUB_WORKSPACE/ci/tests/e2e/port-lane.py" \
+            exclusive --port 19999 -- \
+            sudo env SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" \
             bash "$GITHUB_WORKSPACE/ci/tests/e2e/zero-config.sh" 2>&1 | tee zero.log
           if grep -q '^SKIP 443 quic' zero.log; then
             echo "::error::zero-config.sh skipped the quic cases"; exit 1
@@ -711,8 +714,7 @@ jobs:
         run: bash ci/tests/unit/run.sh
 
   # ------------------------------------------------------------------ nginx e2e
-  # The full Pebble issuance/renewal suite against nginx. Kept as a matrix (with
-  # fail-fast:false) even at one leg so re-adding a flavor is a list entry.
+  # The full Pebble issuance/renewal suite against nginx.
   #
   # The angie leg used to run here too. At ~11.5 minutes per flavor it WAS the
   # wall-clock of every PR on this repo, and the two legs cover the same module
@@ -721,39 +723,23 @@ jobs:
   # The angie Pebble e2e now runs monthly in ci-deep.yml (+ workflow_dispatch),
   # so the flavor is still fully tested, just not on the per-PR path.
 
-  # Batched Pebble e2e: the whole ci/tests/e2e suite for one flavor runs in a
-  # SINGLE job via ci/tests/e2e/run-all.sh, so the build artifact is downloaded
-  # once and the scripts run against it AC_E2E_JOBS at a time. Flavor jobs run
-  # in parallel because run-all.sh exports flavor-scoped host ports. This
-  # replaced ~33 per-script x 2-flavor matrix jobs (66 total), each of which had
-  # re-paid the checkout + download-artifact + apt boilerplate before a single
-  # test. run-all.sh carries the per-script sudo policy + the
-  # cert-validate-reject case fan-out and fails the job if ANY script fails
-  # (fail-fast off, summary at the end).
+  # ci/tests/e2e/run-all.sh runs the suite. One job took 34 minutes, so three jobs
+  # share it: run-all.sh gives each task to exactly one shard, by the measured
+  # seconds in ci/tests/e2e/weights.tsv, and e2e-check below proves that every task
+  # ran. To change the number of shards, edit the matrix and the names in
+  # ci/tools/dependabot_automerge.py; shard-selftest.sh compares the two.
   #
-  # Measured 2026-08-08, sequential: 41 scripts in 11m03s (nginx) / 11m58s
-  # (angie), so ~17s each rather than the ~90s an earlier version of this
-  # comment claimed. e2e is the critical path of the whole workflow (16m24s).
-  # The per-script timings artifact below is what to read before tuning further.
-  #
-  # Keep max-parallel above the current two-flavor matrix so future flavor/case
-  # expansion does not accidentally serialize after the port namespacing work.
-  # The org has 15 self-hosted runners; [self-hosted, builder02, docker] matches
-  # 3 of them (builder02-docker-01/02, builder03-docker-01), so a third shard
-  # has somewhere to land if the timings justify splitting the suite.
+  # Shards of one run, and of several pull requests, can land on the same host.
+  # Each takes its own block of ports before its first test (port-lane.py).
   e2e:
-    name: e2e suite (Pebble) [${{ matrix.flavor }}]
+    name: e2e suite (Pebble) [nginx ${{ matrix.shard }}/${{ strategy.job-total }}]
     needs: [resolve, build-nginx]
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","docker"]') }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix:
-        include:
-          - flavor: nginx
-            dir: ${{ needs.resolve.outputs.nginx_dir }}
-            port_offset: 0
+        shard: [1, 2, 3]
     steps:
       - name: Checkout module
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -774,71 +760,69 @@ jobs:
       - name: Test mock CA readiness with runner proxy settings
         run: python3 ci/tests/e2e/test-mock-ca-readiness.py
 
-      - name: Download ${{ matrix.flavor }} build
+      - name: Download nginx build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build-${{ matrix.flavor }}
-          path: ${{ matrix.dir }}
+          name: build-nginx
+          path: ${{ needs.resolve.outputs.nginx_dir }}
 
-      - name: Run the full e2e suite against ${{ matrix.flavor }}
+      - name: Run this shard of the e2e suite
         env:
-          MATRIX_DIR: ${{ matrix.dir }}
-          MATRIX_FLAVOR: ${{ matrix.flavor }}
-          MATRIX_PORT_OFFSET: ${{ matrix.port_offset }}
+          NGINX_DIR: ${{ needs.resolve.outputs.nginx_dir }}
+          AC_E2E_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          AC_E2E_TIMINGS: ${{ github.workspace }}/e2e-timings.tsv
+          AC_E2E_RECORD: ${{ github.workspace }}/e2e-record.tsv
         run: |
           set -uo pipefail
-          NGX="$GITHUB_WORKSPACE/$MATRIX_DIR"
-          # Artifacts don't preserve the exec bit; test EXISTENCE then chmod.
-          # nginx ships objs/nginx, angie ships objs/angie.
-          BIN="$NGX/objs/$MATRIX_FLAVOR"
-          [ -f "$BIN" ] || BIN="$NGX/objs/nginx"
-          chmod +x "$BIN"
-          # Every published host port MUST stay below the ephemeral range
-          # (/proc/sys/net/ipv4/ip_local_port_range, 32768 by default). The old
-          # scheme spread run_offset over 2000..40000, which pushed ports up into
-          # that range, where they raced the kernel's own outbound allocations:
-          # docker then failed the container with "port is already allocated" on a
-          # RANDOM test (exit 125), and a rerun "fixed" it only because a new run
-          # id yielded a new offset. Keep run_offset small enough that
-          #   max(PORT_BASES) + run_offset + flavor_offset + max_slot*100 < 32768.
-          run_offset=$(( (GITHUB_RUN_ID % 6) * 1500 ))
-          port_offset=$(( run_offset + MATRIX_PORT_OFFSET ))
-          echo "e2e port offset: run_offset=${run_offset} flavor_offset=${MATRIX_PORT_OFFSET} port_offset=${port_offset}"
-
-          # Fail LOUDLY if the budget is ever blown — a silent overflow back into
-          # the ephemeral range is exactly the failure this guard exists to stop.
-          ephemeral_lo=$(cut -f1 < /proc/sys/net/ipv4/ip_local_port_range)
-          max_port=$(AC_PORT_OFFSET="$port_offset" \
-            bash ci/tests/e2e/max-port.sh)
-          echo "e2e highest published port: ${max_port} (ephemeral floor ${ephemeral_lo})"
-          if [ "$max_port" -ge "$ephemeral_lo" ]; then
-              echo "::error::e2e port budget blown: highest published port ${max_port}" \
-                   ">= ephemeral floor ${ephemeral_lo}; shrink run_offset in build-test.yml"
-              exit 1
-          fi
-
-          # Deliberately sequential (AC_E2E_JOBS unset = 1). run-all.sh supports
-          # concurrency, but the suite's PORT_BASES are not disjoint per slot:
-          # the bases span 13189 ports while a slot only strides 100, so slot N's
-          # high ports land on slot N+1's low ports. Turning it on failed exactly
-          # there ("Bind for 0.0.0.0:17053 failed: port is already allocated",
-          # and tls-alpn-issue.sh/retry-after.sh, which share AC_PORT_15453).
-          # A stride wider than the span would need >13189 per slot and blow the
-          # ephemeral ceiling, so the port scheme has to change first.
-          SERVER_BIN="$BIN" NGX_BUILD_DIR="$NGX" FLAVOR="$MATRIX_FLAVOR" AC_PORT_OFFSET="$port_offset" \
-            AC_E2E_TIMINGS="$GITHUB_WORKSPACE/e2e-timings-${MATRIX_FLAVOR}.tsv" \
+          NGX="$GITHUB_WORKSPACE/$NGINX_DIR"
+          # Artifacts don't preserve the exec bit.
+          chmod +x "$NGX/objs/nginx"
+          SERVER_BIN="$NGX/objs/nginx" NGX_BUILD_DIR="$NGX" FLAVOR=nginx \
             bash ci/tests/e2e/run-all.sh
 
-      # Per-script wall-clock, slowest first. Kept as an artifact so shard
-      # balancing reads measured numbers instead of re-deriving them from a log
-      # (job logs expire well before anyone gets round to the sharding work).
-      # if: always() — a failing suite still produces useful timings, and the
-      # slow script is often the one that failed.
-      - name: Upload e2e timings
+      # The record says which tasks ran and how they ended, for e2e-check. The
+      # timings are the source for weights.tsv. A failing shard uploads both too;
+      # overwrite lets a rerun of one shard replace its own.
+      - name: Upload the record and the timings
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-timings-${{ matrix.flavor }}
-          path: e2e-timings-${{ matrix.flavor }}.tsv
-          if-no-files-found: warn
+          name: e2e-shard-${{ matrix.shard }}
+          path: |
+            e2e-record.tsv
+            e2e-timings.tsv
+          if-no-files-found: error
+          overwrite: true
           retention-days: 30
+
+  # A shard can only report on the tasks it was given. This job compares the
+  # records of all shards with the list run-all.sh declares: a task that is missing,
+  # ran twice or failed, or a shard without a record, makes it red. always(),
+  # because a skipped job would count as a success. The scheduled runs have no e2e.
+  e2e-check:
+    name: e2e shards complete
+    needs: [e2e]
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout module
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the shard records
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: e2e-shard-*
+          path: e2e-records
+
+      - name: Compare the records with the declared tasks
+        env:
+          SHARDS: ${{ needs.e2e.result }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bash ci/tests/e2e/run-all.sh --list \
+            | python3 ci/tests/e2e/shard.py check e2e-records/*/e2e-record.tsv
+          [ "$SHARDS" = success ] || { echo "::error::e2e ended as $SHARDS"; exit 1; }

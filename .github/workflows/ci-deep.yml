@@ -1,4 +1,4 @@
-# sync-sha: 244fff0d36fc9800b098e4e47f99564cd7dd2defa281b581ff657e9748568b0f
+# sync-sha: 97869e326ec76ae2ce79324e161112a69190f7ea54ce50df33c773a1b19177b0
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron, release, and on-demand only,
@@ -471,25 +471,7 @@ jobs:
           BIN="$NGX/objs/angie"
           [ -f "$BIN" ] || BIN="$NGX/objs/nginx"
           chmod +x "$BIN"
-          # Same port-budget rule as build-test.yml's e2e job: every published
-          # host port MUST stay below the ephemeral range, or docker races the
-          # kernel's own outbound allocations and fails a RANDOM test with
-          # "port is already allocated" (exit 125). Keep run_offset small enough
-          # that max(PORT_BASES) + run_offset + 775 + max_slot*100 < 32768.
-          run_offset=$(( (GITHUB_RUN_ID % 6) * 1400 ))
-          port_offset=$(( run_offset + 775 ))
-          echo "e2e port offset: run_offset=${run_offset} flavor_offset=775 port_offset=${port_offset}"
-
-          ephemeral_lo=$(cut -f1 < /proc/sys/net/ipv4/ip_local_port_range)
-          max_port=$(AC_PORT_OFFSET="$port_offset" bash ci/tests/e2e/max-port.sh)
-          echo "e2e highest published port: ${max_port} (ephemeral floor ${ephemeral_lo})"
-          if [ "$max_port" -ge "$ephemeral_lo" ]; then
-              echo "::error::e2e port budget blown: highest published port ${max_port}" \
-                   ">= ephemeral floor ${ephemeral_lo}; shrink run_offset in ci-deep.yml"
-              exit 1
-          fi
-
-          SERVER_BIN="$BIN" NGX_BUILD_DIR="$NGX" FLAVOR="angie" AC_PORT_OFFSET="$port_offset" \
+          SERVER_BIN="$BIN" NGX_BUILD_DIR="$NGX" FLAVOR="angie" \
             bash ci/tests/e2e/run-all.sh
 
       - name: Notify Discord on failure
@@ -676,7 +658,7 @@ jobs:
 
   # ------------------------------------------------------------------ clang e2e
   # The same Pebble suite on the clang build of nginx from build-clang. It waits
-  # for e2e-angie only to keep the published ports apart.
+  # for e2e-angie so that one run does not load the host with two suites.
   e2e-clang:
     name: e2e suite (Pebble) [clang]
     needs: [build-clang, e2e-angie]
@@ -722,33 +704,7 @@ jobs:
           BIN="$NGX/objs/$MATRIX_FLAVOR"
           [ -f "$BIN" ] || BIN="$NGX/objs/nginx"
           chmod +x "$BIN"
-          # Same port-budget rule as e2e-angie above: every published host port
-          # MUST stay below the ephemeral range. This job starts after e2e-angie,
-          # so the two never publish ports at the same time.
-          port_offset=$(( (GITHUB_RUN_ID % 6) * 1500 ))
-          echo "e2e port offset: port_offset=${port_offset}"
-
-          # Fail LOUDLY if the budget is ever blown — a silent overflow back into
-          # the ephemeral range is exactly the failure this guard exists to stop.
-          ephemeral_lo=$(cut -f1 < /proc/sys/net/ipv4/ip_local_port_range)
-          max_port=$(AC_PORT_OFFSET="$port_offset" \
-            bash ci/tests/e2e/max-port.sh)
-          echo "e2e highest published port: ${max_port} (ephemeral floor ${ephemeral_lo})"
-          if [ "$max_port" -ge "$ephemeral_lo" ]; then
-              echo "::error::e2e port budget blown: highest published port ${max_port}" \
-                   ">= ephemeral floor ${ephemeral_lo}; shrink port_offset in ci-deep.yml"
-              exit 1
-          fi
-
-          # Deliberately sequential (AC_E2E_JOBS unset = 1). run-all.sh supports
-          # concurrency, but the suite's PORT_BASES are not disjoint per slot:
-          # the bases span 13189 ports while a slot only strides 100, so slot N's
-          # high ports land on slot N+1's low ports. Turning it on failed exactly
-          # there ("Bind for 0.0.0.0:17053 failed: port is already allocated",
-          # and tls-alpn-issue.sh/retry-after.sh, which share AC_PORT_15453).
-          # A stride wider than the span would need >13189 per slot and blow the
-          # ephemeral ceiling, so the port scheme has to change first.
-          SERVER_BIN="$BIN" NGX_BUILD_DIR="$NGX" FLAVOR="$MATRIX_FLAVOR" AC_PORT_OFFSET="$port_offset" \
+          SERVER_BIN="$BIN" NGX_BUILD_DIR="$NGX" FLAVOR="$MATRIX_FLAVOR" \
             AC_E2E_TIMINGS="$GITHUB_WORKSPACE/e2e-timings-${MATRIX_FLAVOR}.tsv" \
             bash ci/tests/e2e/run-all.sh
 

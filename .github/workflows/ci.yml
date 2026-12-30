@@ -1,4 +1,4 @@
-# sync-sha: 50431f0adb0a2777c02ca6d8e36af582be334abf20d139570eb759e7914e30c5
+# sync-sha: c8adcfded45973c8b26d63c0885c649b00a723cef3335a2eb72c797abfca5be7
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
@@ -24,6 +24,9 @@ name: CI
 # fits without one. Adding `needs:` between ci.yml's four members would only
 # delay results while conserving nothing -- the constraint is the 471s e2e
 # job, not slot count.
+#
+# Since then the suite grew to 34 minutes and e2e became three shards, about 12
+# minutes of tests each, so the numbers below describe the old shape.
 #
 # Headroom, honestly stated: the fullest self-hosted chain is
 # validation/resolve (59s) -> build-nginx (76s) -> e2e (471s) = 606s against
