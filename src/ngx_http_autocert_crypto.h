@@ -270,6 +270,11 @@ ngx_int_t ngx_http_autocert_path_validity(X509 *leaf, STACK_OF(X509) *chain,
 /* NGX_ABORT for a time that is malformed or does not fit. */
 ngx_int_t ngx_http_autocert_asn1_time(const ASN1_TIME *in, time_t *out);
 
+/* As cert_not_after(), of a PEM chain in memory, and only its dates and key
+ * family: neither the name nor the private key is compared. */
+ngx_int_t ngx_http_autocert_chain_not_after(const ngx_str_t *pem, time_t *out,
+    ngx_http_autocert_leaf_info_t *info);
+
 
 /*
  * Read the time at which the first certificate on the leaf's path ends (see

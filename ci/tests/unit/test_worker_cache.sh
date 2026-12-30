@@ -17,8 +17,22 @@ for spec in driver:cert_read_due driver:name_paths driver:key_type_count driver:
 	start=$(slice_find_start "$src" "$fn")
 	slice_function "$src" "$start" "$fn" >>"$OUT/stored_leaf.inc"
 done
+# The walk through the shared store, for its verdict on a refused pair.
+driver="$ROOT/src/ngx_autocert_driver.c"
+{
+	grep -E '^#define NGX_AUTOCERT_SHARED_TELL[[:space:]]' "$driver"
+	awk '/^(typedef|static) struct \{$/{block=""} {block=block $0 "\n"}
+		/^} ngx_autocert_(walk_name_t|shared_told);/{printf "%s", block}' "$driver"
+	start=$(slice_find_start "$ROOT/src/ngx_autocert_seal.c" ngx_autocert_seal_newer)
+	slice_function "$ROOT/src/ngx_autocert_seal.c" "$start" ngx_autocert_seal_newer
+	for fn in shared_dates shared_tell shared_local walk_may walk_check walk_ask \
+		walk_presentable walk_read walk_servable walk_local walk_import walk_load; do
+		start=$(slice_find_start "$driver" "ngx_autocert_$fn")
+		slice_function "$driver" "$start" "ngx_autocert_$fn"
+	done
+} >"$OUT/walk.inc"
 INC=()
-for path in core event event/modules event/quic os/unix http http/modules http/v2; do
+for path in core event event/modules event/quic os/unix http http/modules http/v2 http/v3; do
 	INC+=("-I$NGX/src/$path")
 done
 INC+=("-I$NGX/objs" "-I$OUT")

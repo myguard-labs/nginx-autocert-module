@@ -299,9 +299,10 @@ typedef struct {
                                       ngx_uint_t *n);
 
     /*
-     * Judge our own files. NGX_OK: they can be used now; set the validity.
-     * NGX_DECLINED: no usable certificate. Anything else: leave the name alone
-     * in this walk, for example because an order for it is under way.
+     * Judge our own files. NGX_OK: they can be served now; set the validity.
+     * NGX_DECLINED: no usable certificate, or the servers refuse it. Anything
+     * else: leave the name alone in this walk, for example because an order for
+     * it is under way.
      */
     ngx_int_t                   (*local)(void *data,
                                       ngx_autocert_shared_item_t *item);
