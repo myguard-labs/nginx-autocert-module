@@ -679,6 +679,14 @@ Changes unreleased
        files are still read, but an older module version refuses new ones,
        serves the classical certificate and orders again.
 
+    *) Bugfix: a new certificate that the TLS library refuses to present, for
+       example one with a signature algorithm it does not know, replaced the
+       working one, and every handshake for the name failed. The working
+       certificate now stays until it expires, and the error log gives the
+       library's reason. When only the EC or only the RSA certificate is
+       refused, the other one is served. A restarted server has only the
+       stored certificate, so there the handshake still fails.
+
 
 Changes with the nginx-autocert-module 1.3.0                     10 Aug 2026
 

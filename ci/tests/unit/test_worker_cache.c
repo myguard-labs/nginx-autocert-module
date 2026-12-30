@@ -583,6 +583,19 @@ cache_set1_chain(SSL *ssl, STACK_OF(X509) *chain)
     return SSL_ctrl(ssl, SSL_CTRL_CHAIN, 1, chain);
 }
 
+/* The connections serve.c opens to ask the library about a certificate. */
+static unsigned library_checks, fail_ssl_new;
+
+static SSL *
+cache_ssl_new(SSL_CTX *ssl_context)
+{
+    library_checks++;
+    if (fail_ssl_new) {
+        return NULL;
+    }
+    return SSL_new(ssl_context);
+}
+
 static int
 cache_ssl_version(const SSL *ssl)
 {
@@ -702,10 +715,12 @@ cache_signature_info(X509 *x, int *md, int *pk, int *bits, uint32_t *flags)
 #define ngx_autocert_close cache_close
 /* Keep the read fault and descriptor probes on the shared PEM reader. */
 #include "../../../src/ngx_http_autocert_crypto.c"
+#define SSL_new cache_ssl_new
 /* Exercise strict selection in this private copy of the serve callback. */
 #define NGX_AUTOCERT_REQUIRE_STANDALONE_TEST 1
 #include "../../../src/ngx_autocert_serve.c"
 _Static_assert(PQ_HEAD == NGX_AUTOCERT_PQ_PREFIX_LEN, "PQ_HEAD is stale");
+#undef SSL_new
 #undef SSL_get_sigalgs
 #undef SSL_client_hello_get0_ext
 #undef X509_get_signature_info
@@ -801,8 +816,9 @@ leaf_with_san(const char *san)
 /* When set, serve() builds its SSL from this context instead of ssl_ctx. */
 static SSL_CTX *serve_ctx;
 
+/* A handshake up to the certificate callback, whose verdict must be `rc`. */
 static SSL *
-serve(const char *host, int installed)
+serve_rc(const char *host, int rc)
 {
     ngx_connection_t connection;
     SSL *ssl = SSL_new(serve_ctx != NULL ? serve_ctx : ssl_ctx);
@@ -816,9 +832,17 @@ serve(const char *host, int installed)
         CHECK(ngx_http_autocert_record_client_hello(ssl, &alert, NULL)
               == SSL_CLIENT_HELLO_SUCCESS);
     }
-    CHECK(ngx_http_autocert_cert_cb(ssl, &vhost) == 1);
-    CHECK((SSL_get_certificate(ssl) != NULL) == installed);
+    CHECK(ngx_http_autocert_cert_cb(ssl, &vhost) == rc);
     CHECK(SSL_set_ex_data(ssl, ngx_ssl_connection_index, NULL) == 1);
+    return ssl;
+}
+
+static SSL *
+serve(const char *host, int installed)
+{
+    SSL *ssl = serve_rc(host, 1);
+
+    CHECK((SSL_get_certificate(ssl) != NULL) == installed);
     return ssl;
 }
 
@@ -5333,6 +5357,373 @@ check_slot_drop(void)
          "dropped");
 }
 
+#define REFUSED_HOST "refused.example.com"
+
+/*
+ * A leaf for *.example.com from another issuer: a self-signed one is exempt
+ * from the library's signature check. `refused` gives it a signature algorithm
+ * no library knows (2.999.1.1.1.1.1.1), as an MTC proof is to OpenSSL 3.5.
+ */
+static X509 *
+issued_leaf(EVP_PKEY *key, long serial, int refused)
+{
+    static const u_char ecdsa[] = { 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+                                    0x04, 0x03, 0x02 };
+    static const u_char unknown[] = { 0x06, 0x08, 0x88, 0x37, 0x01, 0x01, 0x01,
+                                      0x01, 0x01, 0x01 };
+    X509 *cert = X509_dup(leaf);
+    X509_NAME *issuer = X509_NAME_new();
+    const u_char *in;
+    u_char *der = NULL;
+    int i, len, changed = 0;
+
+    CHECK(cert != NULL && issuer != NULL);
+    CHECK(X509_NAME_add_entry_by_txt(issuer, "CN", MBSTRING_ASC,
+                                     (u_char *) "Unit CA", -1, -1, 0) == 1);
+    CHECK(X509_set_issuer_name(cert, issuer) == 1);
+    X509_NAME_free(issuer);
+    CHECK(ASN1_INTEGER_set(X509_get_serialNumber(cert), serial) == 1);
+    CHECK(X509_set_pubkey(cert, key) == 1);
+    CHECK(X509_sign(cert, leaf_key, EVP_sha256()) > 0);
+    if (!refused) {
+        return cert;
+    }
+
+    len = i2d_X509(cert, &der);
+    CHECK(len > 0);
+    X509_free(cert);
+    for (i = 0; i + (int) sizeof(ecdsa) <= len; i++) {
+        if (memcmp(der + i, ecdsa, sizeof(ecdsa)) == 0) {
+            memcpy(der + i, unknown, sizeof(unknown));
+            changed++;
+        }
+    }
+    CHECK(changed == 2);    /* inside and outside the signed part */
+    in = der;
+    cert = d2i_X509(NULL, &in, len);
+    CHECK(cert != NULL);
+    OPENSSL_free(der);
+    return cert;
+}
+
+/* Store a pair as the module does, by rename, and let the next handshake look
+ * at the store. */
+static void
+store_pair(unsigned slot, EVP_PKEY *key, long serial, int refused)
+{
+    static const char *names[2][2] = { { "privkey.pem", "fullchain.pem" },
+                                       { "privkey.rsa.pem",
+                                         "fullchain.rsa.pem" } };
+    X509 *cert = issued_leaf(key, serial, refused);
+    char path[512], stage[512];
+    FILE *file;
+    unsigned i;
+
+    snprintf(path, sizeof(path), "%s/%s", root, REFUSED_HOST);
+    CHECK(mkdir(path, 0700) == 0 || errno == EEXIST);
+    for (i = 0; i < 2; i++) {
+        snprintf(path, sizeof(path), "%s/%s/%s", root, REFUSED_HOST,
+                 names[slot][i]);
+        snprintf(stage, sizeof(stage), "%s/%s/stage", root, REFUSED_HOST);
+        file = fopen(stage, "w");
+        CHECK(file != NULL && fchmod(fileno(file), 0600) == 0);
+        CHECK((i == 0 ? PEM_write_PrivateKey(file, key, NULL, NULL, 0, NULL,
+                                             NULL)
+                      : PEM_write_X509(file, cert)) == 1);
+        CHECK(fclose(file) == 0 && rename(stage, path) == 0);
+    }
+    X509_free(cert);
+    ngx_cached_time->sec += 1;
+}
+
+/*
+ * One handshake: the callback answers `rc`, and the connection then holds the
+ * EC and RSA leaves with these serials (0: none) and no other certificate.
+ */
+static void
+presents(int rc, long ec, long rsa)
+{
+    SSL *ssl;
+    long found[2] = { 0, 0 };
+    X509 *cert;
+    int more;
+
+    last_error[0] = '\0';
+    log_lines = 0;
+    library_checks = 0;
+    ERR_clear_error();
+    ssl = serve_rc(REFUSED_HOST, rc);
+    if (rc == 1) {
+        CHECK(ERR_peek_error() == 0);   /* else the handshake would fail */
+        for (more = SSL_set_current_cert(ssl, SSL_CERT_SET_FIRST); more == 1;
+             more = SSL_set_current_cert(ssl, SSL_CERT_SET_NEXT))
+        {
+            cert = SSL_get_certificate(ssl);
+            CHECK(X509_check_private_key(cert, SSL_get_privatekey(ssl)) == 1);
+            found[EVP_PKEY_base_id(X509_get0_pubkey(cert)) == EVP_PKEY_RSA] =
+                ASN1_INTEGER_get(X509_get0_serialNumber(cert));
+        }
+        if (found[0] != ec || found[1] != rsa) {
+            fprintf(stderr, "presents EC %ld RSA %ld, expected %ld %ld\n",
+                    found[0], found[1], ec, rsa);
+        }
+        CHECK(found[0] == ec && found[1] == rsa);
+    } else {
+        /* The reason stays queued for the handshake's own error line. */
+        CHECK(ERR_GET_REASON(ERR_peek_error()) == SSL_R_CA_MD_TOO_WEAK);
+        ERR_clear_error();
+    }
+    SSL_free(ssl);
+}
+
+/* Which call refuses, and that the good leaf passes all three. */
+static void
+check_refusing_call(SSL_CTX *strict)
+{
+    X509 *good = issued_leaf(leaf_key, 1, 0), *bad = issued_leaf(leaf_key, 2, 1);
+    STACK_OF(X509) *none = sk_X509_new_null();
+    SSL *ssl = SSL_new(strict);
+
+    CHECK(ssl != NULL && none != NULL);
+    CHECK(SSL_use_certificate(ssl, good) == 1);
+    CHECK(SSL_use_PrivateKey(ssl, leaf_key) == 1);
+    CHECK(SSL_set1_chain(ssl, none) == 1);
+    ERR_clear_error();
+    CHECK(SSL_use_certificate(ssl, bad) == 0);
+    CHECK(ERR_GET_REASON(ERR_peek_error()) == SSL_R_CA_MD_TOO_WEAK);
+    ERR_clear_error();
+    CHECK(SSL_use_PrivateKey(ssl, leaf_key) == 1);
+    CHECK(SSL_set1_chain(ssl, none) == 1);
+    SSL_free(ssl);
+    sk_X509_free(none);
+    X509_free(good);
+    X509_free(bad);
+}
+
+/* Record a managed server as the configuration does; `names`: up to two. */
+static void
+serve_context(ngx_conf_t *cf, SSL_CTX *context, const char *first,
+    const char *second)
+{
+    ngx_http_core_srv_conf_t cscf;
+    ngx_http_server_name_t names[2];
+
+    ngx_memzero(&cscf, sizeof(cscf));
+    ngx_memzero(names, sizeof(names));
+    names[0].name = str(first);
+    if (second != NULL) {
+        names[1].name = str(second);
+    }
+    cscf.server_names.elts = names;
+    cscf.server_names.nelts = second != NULL ? 2 : 1;
+    CHECK(ngx_http_autocert_serve_context(cf, &ctx, &cscf, context) == NGX_OK);
+    ngx_memset(names, 0xff, sizeof(names));     /* the array is temporary */
+}
+
+/*
+ * MAGNOLIA-LEAF-NOT-SERVED: a stored certificate the TLS library refuses never
+ * replaces one that works, nor takes down the other key type. The contexts
+ * decide by their own level: `strict` as distributions set it, `lax` none.
+ */
+static void
+check_refused_leaf(void)
+{
+    ngx_str_t configured = ngx_string(REFUSED_HOST), id;
+    ngx_array_t *names = ctx.names, own = { .elts = &configured, .nelts = 1 };
+    SSL_CTX *strict = SSL_CTX_new(TLS_method()), *lax = SSL_CTX_new(TLS_method());
+    EVP_PKEY *rsa = ngx_http_autocert_key_generate(NGX_HTTP_AUTOCERT_KEY_RSA2048);
+    ngx_autocert_serve_context_t *sc;
+    ngx_autocert_cert_t *cert;
+    ngx_conf_t cf;
+    char path[512];
+
+    CHECK(strict != NULL && lax != NULL && rsa != NULL);
+    SSL_CTX_set_security_level(strict, 2);
+    SSL_CTX_set_security_level(lax, 0);
+    check_refusing_call(strict);
+
+    ngx_memzero(&cf, sizeof(cf));
+    cf.pool = ngx_create_pool(4096, &log_object);
+    CHECK(cf.pool != NULL);
+    ctx.contexts = ngx_array_create(cf.pool, 1,
+                                    sizeof(ngx_autocert_serve_context_t));
+    CHECK(ctx.contexts != NULL);
+    serve_context(&cf, strict, REFUSED_HOST, NULL);
+
+    ngx_autocert_serve_reload();
+    ctx.names = &own;
+    serve_ctx = strict;
+    connection_log.log_level = NGX_LOG_ERR;
+
+    check_step = "working, then refused";
+    /* A working certificate, then a refused one: the working one stays. */
+    store_pair(0, leaf_key, 101, 0);
+    presents(1, 101, 0);
+    CHECK(library_checks == 0 && log_lines == 0);   /* nothing to protect */
+    store_pair(0, leaf_key, 102, 1);
+    presents(1, 101, 0);
+    CHECK(library_checks == 2 && log_lines == 1);
+    CHECK(strstr(last_error, "refuses the new certificate for \"" REFUSED_HOST
+                             "\" (slot 0): ca md too weak; keeping") != NULL);
+
+    check_step = "refused, unchanged file";
+    /* Asked and said once per file: not per handshake, not per second. */
+    presents(1, 101, 0);
+    CHECK(library_checks == 0 && log_lines == 0);
+    ngx_cached_time->sec += 1;
+    track_chain = 1;
+    chain_reads = 0;
+    presents(1, 101, 0);
+    track_chain = 0;
+    CHECK(library_checks == 0 && log_lines == 0 && chain_reads == 0);
+
+    check_step = "normal renewal";
+    /* Normal renewal. */
+    store_pair(0, leaf_key, 103, 0);
+    presents(1, 103, 0);
+    CHECK(library_checks == 1 && log_lines == 0);
+
+    check_step = "library out of memory";
+    /* No answer for lack of memory: keep the old one, ask again. */
+    fail_ssl_new = 1;
+    store_pair(0, leaf_key, 104, 0);
+    presents(1, 103, 0);
+    fail_ssl_new = 0;
+    ngx_cached_time->sec += 1;
+    presents(1, 104, 0);
+
+    check_step = "kept one expires";
+    /* The kept one expires: nothing works any more, so the failure shows. */
+    store_pair(0, leaf_key, 105, 1);
+    presents(1, 104, 0);
+    cert = lookup(REFUSED_HOST);
+    CHECK(cert != NULL);
+    cert->slots[0].not_after = ngx_time() + 1;
+    ngx_cached_time->sec += 1;
+    ngx_cached_time->sec += 61;     /* past the log limit */
+    presents(0, 0, 0);
+    CHECK(library_checks == 0 && log_lines == 1);
+    CHECK(strstr(last_error, "(slot 0) failed: ca md too weak") != NULL
+          && strstr(last_error, "serving") == NULL);
+
+    check_step = "successor of a refused one";
+    /* A refused one is no reason to refuse its successor. */
+    store_pair(0, leaf_key, 106, 0);
+    presents(1, 106, 0);
+
+    check_step = "refused beside expired";
+    /* A refused one beside an expired one: never the bootstrap. */
+    cert->slots[0].not_after = ngx_time();
+    store_pair(0, leaf_key, 107, 1);
+    presents(0, 0, 0);
+
+    check_step = "only refused";
+    /* Only a refused one, in a new worker. */
+    ngx_autocert_serve_reload();
+    ngx_cached_time->sec += 1;
+    presents(0, 0, 0);
+
+    check_step = "one key type refused";
+    /* EC refused beside a working RSA, then the other way round: the second
+     * finds the first slot installed already. */
+    ctx.slot_mask = 3;
+    ctx.slot_count = 2;
+    store_pair(1, rsa, 201, 0);
+    ngx_cached_time->sec += 61;     /* past the log limit */
+    presents(1, 0, 201);
+    CHECK(log_lines == 1 && library_checks == 0);
+    CHECK(strstr(last_error, "(slot 0) failed: ca md too weak; serving the "
+                             "other key type") != NULL);
+    ngx_autocert_serve_reload();
+    store_pair(0, leaf_key, 108, 0);
+    store_pair(1, rsa, 202, 1);
+    ngx_cached_time->sec += 61;     /* past the log limit */
+    presents(1, 108, 0);
+    CHECK(log_lines == 1 && strstr(last_error, "(slot 1) failed") != NULL);
+
+    check_step = "chain not installed";
+    /* Half set: the certificate went in, its chain did not. */
+    store_pair(1, rsa, 203, 0);
+    presents(1, 108, 203);
+    fail_set1_chain = 1;
+    presents(1, 0, 203);
+    ctx.slot_mask = 1;
+    ctx.slot_count = 1;
+
+    check_step = "servers of one name";
+    /* Each server is asked in its own context. One that takes neither
+     * certificate loses nothing. */
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, lax, REFUSED_HOST, NULL);
+    store_pair(0, leaf_key, 109, 1);
+    serve_ctx = lax;
+    presents(1, 109, 0);
+    serve_context(&cf, strict, "other.example.com", REFUSED_HOST);
+    store_pair(0, leaf_key, 110, 1);
+    presents(1, 110, 0);
+    store_pair(0, leaf_key, 111, 0);
+    presents(1, 111, 0);
+    store_pair(0, leaf_key, 112, 1);        /* the second server had 111 */
+    presents(1, 111, 0);
+
+    check_step = "servers of other names";
+    /* A strict server for other names has no say; without any server of this
+     * name all of them do. */
+    ctx.contexts->nelts = 1;
+    serve_context(&cf, strict, "other.example.com", NULL);
+    store_pair(0, leaf_key, 113, 1);
+    presents(1, 113, 0);
+    store_pair(0, leaf_key, 114, 0);
+    presents(1, 114, 0);
+    sc = ctx.contexts->elts;
+    sc[0].names.nelts = 0;
+    store_pair(0, leaf_key, 115, 1);
+    presents(1, 114, 0);
+
+    check_step = "names of a server";
+    /* Which names a server answers to. */
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, strict, ".example.com", "");
+    sc = ctx.contexts->elts;
+    id = str("example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
+    id = str("*.example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
+    id = str("www.example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 0);
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, strict, "www.example.com", "*.example.net");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
+    id = str("*.example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
+    id = str("*.example.net");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
+    id = str("example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 0);
+    id = str("*.ample.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 0);
+
+    check_step = NULL;
+    connection_log.log_level = 0;
+    ngx_cached_time->sec += 61;     /* past the log limit */
+    serve_ctx = NULL;
+    ngx_autocert_serve_reload();
+    ctx.names = names;
+    ctx.contexts = NULL;
+    ngx_destroy_pool(cf.pool);
+    SSL_CTX_free(strict);
+    SSL_CTX_free(lax);
+    EVP_PKEY_free(rsa);
+    snprintf(path, sizeof(path), "%s/%s/fullchain.rsa.pem", root,
+             REFUSED_HOST);
+    CHECK(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/%s/privkey.rsa.pem", root, REFUSED_HOST);
+    CHECK(unlink(path) == 0);
+    remove_leaf(REFUSED_HOST);
+    puts("PASS refused leaf: keeps the working one, other key type, only "
+         "refused, expired, renewal, server names");
+}
+
 int main(void)
 {
     ngx_shm_zone_t zone;
@@ -5486,6 +5877,7 @@ int main(void)
     check_pq_variants();
     check_pq_select();
     check_slot_drop();
+    check_refused_leaf();
     ngx_autocert_serve_reload();
     SSL_CTX_free(pqs_seed_ctx);
     SSL_CTX_free(ssl_ctx);
