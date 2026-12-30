@@ -38,7 +38,14 @@ static unsigned  failures;
 #undef ngx_time
 #define ngx_time() fake_now
 #undef ngx_log_error
-#define ngx_log_error(...)
+#define ngx_log_error(...) log_ignored(__VA_ARGS__)
+
+static void
+log_ignored(ngx_uint_t level, ...)
+{
+    (void) level;
+}
+
 #undef ngx_log_debug1
 #define ngx_log_debug1(...)
 #undef ngx_log_debug2
@@ -202,11 +209,40 @@ ngx_autocert_backoff_update(ngx_autocert_backoff_t *backoff, ngx_uint_t index,
     backoff->next_eligible = fake_now + 3600;
 }
 
+static ngx_int_t  conf_result = NGX_OK;
+
 ngx_int_t
 ngx_autocert_get_conf(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
 {
     (void) cycle;
     ngx_str_set(&acf->path, "/store");
+    acf->serve = &conf_result;      /* only its address is used */
+    return conf_result;
+}
+
+/* What the serving side answers about an issued pair, and what it was asked. */
+static ngx_int_t   replaceable;
+static ngx_uint_t  replaceable_asked, replaceable_pqc, published;
+
+ngx_int_t
+ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id, ngx_uint_t key_type,
+    ngx_uint_t pqc, const ngx_str_t *chain_pem, EVP_PKEY *key, ngx_log_t *log)
+{
+    (void) key_type; (void) key; (void) log;
+    CHECK(serve == &conf_result && id->len == 2 && chain_pem->len == 5,
+          "asks the serving side about the order's name and chain");
+    CHECK(published == 0, "asks before it publishes");
+    replaceable_asked++;
+    replaceable_pqc = pqc;
+    return replaceable;
+}
+
+ngx_int_t
+ngx_autocert_order_publish_pq(ngx_autocert_order_t *order, ngx_uint_t variant,
+    const ngx_autocert_pqc_validation_t *validation)
+{
+    (void) order; (void) variant; (void) validation;
+    published++;
     return NGX_OK;
 }
 
@@ -346,6 +382,40 @@ renewal_info(ngx_uint_t status, ngx_autocert_ari_classic_t *classic)
 }
 
 
+/* One candidate: its result, and whether it was asked about and published. */
+static void
+candidate(ngx_autocert_order_t *order, ngx_uint_t variant, ngx_int_t answer,
+    ngx_int_t want, ngx_uint_t asked, ngx_uint_t publishes, const char *what)
+{
+    replaceable = answer;
+    replaceable_asked = replaceable_pqc = published = 0;
+    CHECK(ngx_autocert_pqc_candidate(order, variant, NULL) == want
+          && replaceable_asked == asked && published == publishes
+          && replaceable_pqc == asked, what);
+}
+
+/* A snapshot the TLS library refuses does not replace one that works. */
+static void
+check_candidates(const ngx_autocert_mldsa_t *alg)
+{
+    ngx_autocert_order_t  order;
+
+    ngx_memzero(&order, sizeof(order));
+    order.data = &cycle;
+    order.pqc = 1;
+    order.pqc_alg = alg;
+    ngx_str_set(&order.domain, "pq");
+    ngx_str_set(&order.cert_chain, "chain");
+
+    candidate(&order, 0, NGX_OK, NGX_OK, 1, 1, "accepted: published");
+    candidate(&order, 0, NGX_DECLINED, NGX_ERROR, 1, 0, "refused: kept back");
+    candidate(&order, 0, NGX_ERROR, NGX_ERROR, 1, 0, "no answer: kept back");
+    candidate(&order, 1, NGX_DECLINED, NGX_OK, 0, 1, "alternate: not asked");
+    conf_result = NGX_ERROR;
+    candidate(&order, 0, NGX_OK, NGX_ERROR, 0, 0, "no configuration: kept back");
+    conf_result = NGX_OK;
+}
+
 int
 main(void)
 {
@@ -447,6 +517,8 @@ main(void)
           == NGX_AUTOCERT_PQC_NOT_DUE, "another leaf is not due");
     CHECK(window(0, 0, 0, 0), "a dropped hint clears the window");
     CHECK(counts(1, 2, 1), "window hooks leave the counters alone");
+
+    check_candidates(entry.pqc_alg);
 
     if (failures != 0) {
         printf("%u PQ metric hook checks failed\n", failures);

@@ -684,8 +684,11 @@ Changes unreleased
        working one, and every handshake for the name failed. The working
        certificate now stays until it expires, and the error log gives the
        library's reason. When only the EC or only the RSA certificate is
-       refused, the other one is served. A restarted server has only the
-       stored certificate, so there the handshake still fails.
+       refused, the other one is served. Such a certificate is not stored
+       either while the stored one works: the order fails and is tried again
+       later, so a restarted server still has the working one. The same
+       holds for the standalone ML-DSA certificate, except on builds with
+       per-connection TLS credentials, where it is not checked.
 
 
 Changes with the nginx-autocert-module 1.3.0                     10 Aug 2026

@@ -373,6 +373,9 @@ typedef struct {
      * ngx_autocert_loadcap.h. */
     ngx_uint_t       handshake_load_limit;
 
+    void            *serve;         /* serve.c's context, set by serve_init;
+                                     * the order asks it before it stores */
+
     ngx_flag_t       pqc_groups;    /* any vhost opts into hybrid TLS */
     ngx_flag_t       pqc_require;   /* any vhost enforces PQ key exchange */
 

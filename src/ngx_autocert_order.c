@@ -5041,7 +5041,9 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     ngx_destroy_pool(req->pool);
 
     /* M6b step 10: persist to disk. */
-    if (ngx_autocert_order_store(order) != NGX_OK) {
+    if ((order->on_store != NULL && order->on_store(order) != NGX_OK)
+        || ngx_autocert_order_store(order) != NGX_OK)
+    {
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
     }

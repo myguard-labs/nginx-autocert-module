@@ -35,7 +35,7 @@ for fn in pool pq_order_done pq_window; do
 	emit "$METRICS" "ngx_autocert_metrics_$fn"
 done
 for fn in sched_rescan pqc_has_names pqc_due ari_enabled ari_next_at ari_done \
-	pqc_first_due sched_pump_pqc pqc_complete; do
+	pqc_first_due sched_pump_pqc pqc_complete order_storable pqc_candidate; do
 	emit "$DRIVER" "ngx_autocert_$fn"
 done
 

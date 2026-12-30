@@ -419,13 +419,18 @@ check_cert_urls(void)
 }
 
 
-/* Reached only past a successful download, which no case here has. */
+/* Reached only past a successful download, which only check_store() has. */
+static unsigned  downloaded, stores;
+
 static ngx_int_t
 ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
     ngx_str_t *url, ngx_autocert_pqc_validation_t *validation)
 {
     (void) order; (void) chain; (void) url; (void) validation;
-    abort();
+    if (!downloaded) {
+        abort();
+    }
+    return NGX_OK;
 }
 
 
@@ -442,7 +447,11 @@ static ngx_int_t
 ngx_autocert_order_store(ngx_autocert_order_t *order)
 {
     (void) order;
-    abort();
+    if (!downloaded) {
+        abort();
+    }
+    stores++;
+    return NGX_OK;
 }
 
 
@@ -560,6 +569,69 @@ check_lost_alternates(const char *name, ngx_uint_t lost, ngx_msec_t want_timer)
     printf("%s %s (actions=%u timer=%lu)\n", ok ? "PASS" : "FAIL", name,
            actions, (unsigned long) timer);
     return !ok;
+}
+
+
+/* What the driver answers about the downloaded pair, asked before the store. */
+static ngx_int_t  storable;
+static unsigned   asked;
+
+static ngx_int_t
+order_storable(ngx_autocert_order_t *order)
+{
+    asked++;
+    assert(stores == 0 && order->cert_chain.len != 0);
+    return storable;
+}
+
+
+/* Only NGX_OK lets a validated pair replace the stored files. */
+static int
+check_store(const char *name, ngx_uint_t hook, ngx_int_t answer,
+    unsigned want_stores, unsigned want_actions)
+{
+    int                          ok;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.on_store = hook ? order_storable : NULL;
+    ngx_str_set(&order.domain, "a.example.com");
+    order.pool = ngx_create_pool(4096, &test_log);
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(order.pool != NULL && req.pool != NULL);
+    req.data = &order;
+    req.status = 200;
+    ngx_str_set(&req.body_out, "chain");
+    retry_after_header.len = 0;
+    actions = stores = asked = 0;
+    storable = answer;
+    downloaded = 1;
+
+    ngx_autocert_order_download_done(&req, NGX_OK);
+
+    downloaded = 0;
+    ngx_destroy_pool(order.pool);
+    ok = asked == hook && stores == want_stores && actions == want_actions;
+    printf("%s %s (asked=%u stores=%u actions=%u)\n", ok ? "PASS" : "FAIL",
+           name, asked, stores, actions);
+    return !ok;
+}
+
+
+static int
+check_stores(void)
+{
+    int  failed;
+
+    failed = check_store("accepted pair is stored", 1, NGX_OK, 1, SETTLED);
+    failed |= check_store("refused pair is not stored", 1, NGX_DECLINED, 0,
+                          FAILED);
+    failed |= check_store("no answer: not stored", 1, NGX_ERROR, 0, FAILED);
+    failed |= check_store("nobody to ask: stored", 0, NGX_ERROR, 1, SETTLED);
+    return failed;
 }
 
 
@@ -1685,7 +1757,7 @@ main(void)
     failed |= check("valid authorization", "{\"status\":\"valid\",\"challenges\":[]}",
                     0, 0, FINALIZED, 0, NULL);
     return failed | check_offers() | check_poll_holds() | check_cert_urls()
-           | check_lost_account() | check_holds() | check_waits()
+           | check_lost_account() | check_stores() | check_holds() | check_waits()
            | check_wait_cap() | check_budgets() | check_resumes()
            | check_refinalize() | check_profiles() | check_replacement_orders();
 }

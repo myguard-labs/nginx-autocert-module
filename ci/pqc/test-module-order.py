@@ -257,6 +257,9 @@ ALT_EXPECT = {
 # ecdsa-with-SHA256 and the MTC proof OID 1.3.6.1.5.5.7.6.67 share a length.
 ECDSA_SHA256_OID = bytes.fromhex("06082a8648ce3d040302")
 MTC_PROOF_OID = bytes.fromhex("06082b06010505070643")
+# Same length as ECDSA_SHA256_OID and known to no library.
+UNKNOWN_SIGNATURE_OID = bytes.fromhex("06088837010101010101")
+CLASSIC_REFUSED = ("classical-refused", "classical-refused-first")
 # The same proof under the experimental arc, 1.3.6.1.4.1.44363.47.0, which
 # the pinned backend also accepts and a backend without MTC support has no
 # name for.
@@ -1051,6 +1054,12 @@ class CA(HTTPServer):
             der = pem_der(leaf)
             assert der.count(ECDSA_SHA256_OID) == 2, der.hex()
             leaf = der_pem(der.replace(ECDSA_SHA256_OID, MTC_PROOF_OID))
+        if not pq and self.scenario in CLASSIC_REFUSED:
+            # A signature algorithm no TLS library knows: loading the leaf
+            # into a server context fails, everything else is as ordered.
+            der = pem_der(leaf)
+            assert der.count(ECDSA_SHA256_OID) == 2, der.hex()
+            leaf = der_pem(der.replace(ECDSA_SHA256_OID, UNKNOWN_SIGNATURE_OID))
         chain = leaf + issuer.read_bytes()
         if pq and scenario in ARI_CASES:
             self.pq_leaves.append(leaf)
@@ -11347,6 +11356,105 @@ def wait_for(predicate, proc, ca, log, explanation, timeout=14):
     raise AssertionError(f"{explanation}: {events[-14:]}")
 
 
+def plant_working_classical(path, ca):
+    """Store a working pair that is inside the renewal window."""
+    leaf, key = path / "working.pem", path / "working.key"
+    request, extensions = path / "working.csr", path / "working.ext"
+    openssl(
+        "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384",
+        "-nodes", "-subj", f"/CN={NAME}", "-keyout", key, "-out", request,
+    )  # fmt: skip
+    extensions.write_text(f"subjectAltName=DNS:{NAME}\n", encoding="ascii")
+    now = int(time.time())
+    openssl(
+        "x509", "-req", "-in", request, "-CA", ca.cert, "-CAkey", ca.key,
+        "-set_serial", 1000, "-extfile", extensions, "-out", leaf,
+        "-not_before", time.strftime("%Y%m%d%H%M%SZ", time.gmtime(now - 2 * 86400)),
+        "-not_after", time.strftime("%Y%m%d%H%M%SZ", time.gmtime(now + 1800)),
+    )  # fmt: skip
+    plant_classical_certificate(path, [NAME], leaf, key)
+
+
+def check_classical_refused(path, ca, nginx_args, proc, cleanup):
+    """The CA issues a certificate the TLS library refuses. A working stored
+    pair stays and is served; with none stored the refused one is kept."""
+    log = path / "error.log"
+    stored = path / "store" / NAME
+    files = (stored / "fullchain.pem", stored / "privkey.pem")
+    if ca.scenario == "classical-refused-first":
+        wait_for(
+            lambda: f'certificate issued and stored for "{NAME}"' in log.read_text(),
+            proc,
+            ca,
+            log,
+            "the only certificate was not stored",
+        )
+        assert "storing it, as no stored one works" in log.read_text()
+        der = pem_der(files[0].read_bytes())
+        assert der.count(UNKNOWN_SIGNATURE_OID) == 2, der.hex()
+        time.sleep(3)
+        assert len(ca.classic_orders) == 1, ca.classic_orders
+        print("PASS classical-refused-first: stored with a warning")
+        return
+    before = [file.read_bytes() for file in files]
+    refusal = "not storing it, the stored one works"
+
+    def unchanged(when):
+        assert [file.read_bytes() for file in files] == before, (
+            f"stored pair changed {when}",
+            [line for line in log.read_text().splitlines() if "autocert:" in line][-6:],
+        )
+        classical_tls(path / "nginx.sock", ca, before[0])
+
+    wait_for(
+        (path / "nginx.sock").exists, proc, ca, log, "nginx did not start listening"
+    )
+    # Test backoff: 5 s, then 10 s.
+    wait_for(
+        lambda: len(ca.classic_orders) >= 1 and len(ca.downloads) >= 1,
+        proc,
+        ca,
+        log,
+        "the renewal was not ordered",
+    )
+    wait_for(
+        lambda: refusal in log.read_text() or files[0].read_bytes() != before[0],
+        proc,
+        ca,
+        log,
+        "the refused certificate was neither rejected nor stored",
+    )
+    unchanged("by the refused order")
+    wait_for(
+        lambda: log.read_text().count(refusal) >= 3,
+        proc,
+        ca,
+        log,
+        "the refused order was not retried",
+        timeout=30,
+    )
+    times = [at for _, at in ca.classic_orders]
+    assert len(times) == 3, ("order loop", times)
+    first, second = times[1] - times[0], times[2] - times[1]
+    # The deadline is in whole seconds: up to one is lost.
+    assert first >= 4 and second >= 9, ("order loop", first, second)
+    unchanged("after three refused orders")
+    stop_nginx(proc)
+    ca.account_again = True
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    wait_for(
+        lambda: log.read_text().count(refusal) >= 4,
+        proc,
+        ca,
+        log,
+        "no renewal after the restart",
+    )
+    unchanged("after the restart")
+    assert f'certificate issued and stored for "{NAME}"' not in log.read_text()
+    print(f"PASS classical-refused: stored pair kept, gaps {first:.1f}s {second:.1f}s")
+
+
 def check_classical_hold(path, ca, other, proc, log):
     """The CA has the CSR and asks for a wait. Another CA renews meanwhile; the
     same order goes on afterwards, or a new one after a reload."""
@@ -11536,7 +11644,11 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         if classic and scenario != "mtc-ca-without-profile"
         else ""
     )
-    mode = "autocert_pqc off;" if scenario in {"off", *CLASSIC_HOLDS} else ""
+    mode = (
+        "autocert_pqc off;"
+        if scenario in {"off", *CLASSIC_HOLDS, *CLASSIC_REFUSED}
+        else ""
+    )
     # Hold regressions must wake on the PQ deadline, not the short test TTL.
     ttl = (
         "0"
@@ -11553,9 +11665,12 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         else "1s"
     )
     # An MTC proof is not an X.509 signature, so a chain anchor cannot pass it.
-    unanchored = {"pq-mtc", "pq-store-unanchored", *MTC_EXPECT} - {
-        "pq-mtc-good-issuance"
-    }
+    unanchored = {
+        "pq-mtc",
+        "pq-store-unanchored",
+        *MTC_EXPECT,
+        *CLASSIC_REFUSED,
+    } - {"pq-mtc-good-issuance"}
     issuance = (
         "" if scenario in unanchored else f"autocert_ca_issuance_certificate {cert};"
     )
@@ -11652,6 +11767,8 @@ http {{
         target = path / "reserved-target"
         target.write_bytes(b"fixture data")
         reserved.symlink_to(target)
+    if scenario == "classical-refused":
+        plant_working_classical(path, ca)
     initial_env = None
     if scenario == "pq-store-first-crash" or scenario.startswith("pq-store-noreplace"):
         interposer = path / "standalone-crash.so"
@@ -11682,6 +11799,9 @@ http {{
         }
     proc = subprocess.Popen(nginx_args, env=initial_env, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
+    if scenario in CLASSIC_REFUSED:
+        check_classical_refused(path, ca, nginx_args, proc, cleanup)
+        return
     if scenario == "pq-store-first-crash":
         check_pq_first_crash(path, ca, nginx_args, proc, cleanup)
         return
@@ -12043,6 +12163,7 @@ def expand_scenarios(selected):
 # Every scenario a run without scenario arguments covers, in run order. This is
 # the only list: the CI shards are computed from it.
 DEFAULT_SCENARIOS = (
+    *CLASSIC_REFUSED,
     "baseline",
     "bad-nonce",
     "bad-nonce-refresh-failure",
@@ -12152,6 +12273,7 @@ SCENARIO_WEIGHTS = {
     **{name: 20 for name in DEFAULT_SCENARIOS if name.startswith("pq-store-no")},
     **dict.fromkeys(("pq-store-recovery", "pq-store-first-crash"), 20),
     "pq-store-damaged": 35,
+    "classical-refused": 25,
 }
 # Shard 1 of run.sh also runs the other fixtures and builds.
 FIRST_SHARD_EXTRA = 120

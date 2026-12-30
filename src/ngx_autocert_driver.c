@@ -1422,6 +1422,7 @@ static void ngx_autocert_sched_pump_pqc(ngx_cycle_t *cycle,
 static void ngx_autocert_pqc_complete(ngx_autocert_order_t *order,
     ngx_int_t rc);
 static void ngx_autocert_pqc_pause(ngx_autocert_order_t *order);
+static ngx_int_t ngx_autocert_order_storable(ngx_autocert_order_t *order);
 static ngx_int_t ngx_autocert_pqc_candidate(ngx_autocert_order_t *order,
     ngx_uint_t variant, const ngx_autocert_pqc_validation_t *validation);
 static ngx_int_t ngx_autocert_pqc_resume(ngx_autocert_order_t *order);
@@ -3071,6 +3072,7 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     order->on_pause = pqc ? ngx_autocert_pqc_pause : NULL;
     order->on_resume = pqc ? ngx_autocert_pqc_resume : NULL;
     order->on_candidate = pqc ? ngx_autocert_pqc_candidate : NULL;
+    order->on_store = pqc ? NULL : ngx_autocert_order_storable;
 
     ngx_autocert_order = order;
     ngx_autocert_order_pool = pool;
@@ -4473,6 +4475,24 @@ ngx_autocert_order_issued(ngx_autocert_order_t *order, ngx_int_t rc)
 }
 
 
+/* A pair the TLS library refuses must not replace a stored one that works.
+ * Asks about cert_chain, which is also the PQ standalone candidate. */
+static ngx_int_t
+ngx_autocert_order_storable(ngx_autocert_order_t *order)
+{
+    ngx_autocert_conf_t  acf;
+
+    if (ngx_autocert_get_conf(order->data, &acf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    return ngx_autocert_serve_replaceable(acf.serve, &order->domain,
+                                          order->key_type, order->pqc,
+                                          &order->cert_chain, order->cert_key,
+                                          order->log);
+}
+
+
 /* Publish standalone before polling alternates. An alternate's publication
  * result does not affect the completed standalone transaction. */
 static ngx_int_t
@@ -4482,6 +4502,11 @@ ngx_autocert_pqc_candidate(ngx_autocert_order_t *order, ngx_uint_t variant,
     ngx_int_t    rc;
     ngx_uint_t   level;
     const char  *result;
+
+    /* The answer is logged. Alternates are served as credentials only. */
+    if (variant == 0 && ngx_autocert_order_storable(order) != NGX_OK) {
+        return NGX_ERROR;
+    }
 
     rc = ngx_autocert_order_publish_pq(order, variant, validation);
     level = rc == NGX_OK ? NGX_LOG_NOTICE : NGX_LOG_ERR;

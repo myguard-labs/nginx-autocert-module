@@ -184,6 +184,11 @@ struct ngx_autocert_order_s {
     ngx_int_t                      (*on_candidate)(ngx_autocert_order_t *order,
         ngx_uint_t variant, const ngx_autocert_pqc_validation_t *validation);
 
+    /* Classical orders: called with the validated pair (cert_chain, cert_key)
+     * before it replaces the stored one. Any result but NGX_OK keeps the
+     * stored pair and fails the order. */
+    ngx_int_t                      (*on_store)(ngx_autocert_order_t *order);
+
     /* outputs (valid on handler NGX_OK) */
     ngx_str_t                        order_url;      /* order resource URL */
     ngx_str_t                        finalize_url;   /* finalize endpoint */
