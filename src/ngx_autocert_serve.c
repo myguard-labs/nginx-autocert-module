@@ -133,6 +133,8 @@ typedef struct {
     time_t              path_not_after;  /* intermediate; classical: those a
                                           * client needs (slot_path) */
     ngx_uint_t          path_logged;     /* served with an ended path */
+    unsigned            proof:1;         /* the leaf carries a verified MTC
+                                          * proof instead of a signature */
 } ngx_autocert_slot_t;
 
 /*
@@ -2976,10 +2978,62 @@ ngx_autocert_context_serves(ngx_autocert_serve_context_t *sc, ngx_str_t *id)
 
 
 /*
- * Ask the TLS library whether a connection of `ctx` takes this certificate.
- * SSL_new() copies the context's own security level, so the answer is the one
- * a handshake gets. NGX_DECLINED: refused, *reason says why; NGX_ERROR: out
- * of memory, no answer.
+ * Whether the security level of `ssl` rules out the algorithm `cert` is signed
+ * with. An algorithm the library does not know has no strength, so every level
+ * above 0 does. A self-signed certificate is exempt: no client checks that
+ * signature.
+ */
+static ngx_uint_t
+ngx_autocert_signature_weak(SSL *ssl, X509 *cert)
+{
+    int  bits = -1, hash = NID_undef, sign = NID_undef;
+
+    if (X509_get_extension_flags(cert) & EXFLAG_SS) {
+        return 0;
+    }
+
+    if (!X509_get_signature_info(cert, &hash, &sign, &bits, NULL)) {
+        bits = -1;
+    }
+
+    return !SSL_get_security_callback(ssl)(ssl, NULL, SSL_SECOP_CA_MD, bits,
+                                           hash != NID_undef ? hash : sign,
+                                           cert,
+                                           SSL_get0_security_ex_data(ssl));
+}
+
+
+/*
+ * OpenSSL up to 3.5 judges the signatures of a certificate and its chain when
+ * they are put on a connection; 4.2 only judges their keys. Judge them here as
+ * 3.5 does, so the choice does not depend on the library: no client can verify
+ * such a certificate. A leaf with a verified MTC proof has no signature.
+ */
+static ngx_uint_t
+ngx_autocert_slot_signatures_weak(SSL *ssl, ngx_autocert_slot_t *sl)
+{
+    int  i;
+
+    if (!sl->proof && ngx_autocert_signature_weak(ssl, sl->cert)) {
+        return 1;
+    }
+
+    for (i = 0; i < sk_X509_num(sl->chain); i++) {
+        if (ngx_autocert_signature_weak(ssl, sk_X509_value(sl->chain, i))) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * Ask the TLS library whether a connection of `ctx` takes this certificate,
+ * and judge its signatures by the same security level. SSL_new() copies the
+ * context's own level, so the library's answer is the one a handshake gets.
+ * NGX_DECLINED: refused, *reason says why; NGX_ERROR: out of memory, no
+ * answer.
  */
 static ngx_int_t
 ngx_autocert_context_accepts(SSL_CTX *ctx, ngx_autocert_slot_t *sl,
@@ -2994,13 +3048,21 @@ ngx_autocert_context_accepts(SSL_CTX *ctx, ngx_autocert_slot_t *sl,
     if (ssl != NULL) {
         SSL_certs_clear(ssl);
 
-        if (ngx_autocert_slot_install(ssl, sl)) {
-            rc = NGX_OK;
-
-        } else {
+        if (!ngx_autocert_slot_install(ssl, sl)) {
             *reason = ngx_autocert_ssl_reason();
             rc = ngx_http_autocert_openssl_error_transient(0) ? NGX_ERROR
                                                               : NGX_DECLINED;
+
+        } else {
+            ERR_clear_error();
+            errno = 0;
+            rc = NGX_OK;
+
+            if (ngx_autocert_slot_signatures_weak(ssl, sl)) {
+                *reason = "ca md too weak";    /* as OpenSSL 3.5 names it */
+                rc = ngx_autocert_openssl_transient(errno) ? NGX_ERROR
+                                                           : NGX_DECLINED;
+            }
         }
 
         SSL_free(ssl);
@@ -4452,6 +4514,8 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         }
     }
 
+    sl.proof = h.mtc != 0;
+
     /* A working generation stays when a server's TLS library refuses the new
      * one. That verdict is final for the file, so it is not read again. */
     if (reason == NULL && v == 0 && ngx_autocert_pq_judged()
@@ -5571,6 +5635,24 @@ ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
 }
 
 
+/* Whether the order that issued the PQ leaf `cert` verified an MTC proof in
+ * it: without a verifier it takes such a leaf unverified. */
+static ngx_uint_t
+ngx_autocert_leaf_proven(X509 *cert)
+{
+    ngx_autocert_tls_caps_t  caps;
+
+    if (!ngx_autocert_order_leaf_is_mtc(cert)) {
+        return 0;
+    }
+
+    ngx_autocert_tls_probe(NULL, NULL, &caps);
+
+    return ngx_autocert_tls_mtc_policy(caps.available_apis)
+           == NGX_AUTOCERT_TLS_MTC_VERIFY;
+}
+
+
 /*
  * An issued pair is about to replace the stored one of `id`. After a restart
  * only the store is left, so ask first whether the servers can present it.
@@ -5626,6 +5708,7 @@ ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id, ngx_uint_t key_type,
     }
 
     new.key = key;                        /* borrowed */
+    new.proof = pqc && ngx_autocert_leaf_proven(new.cert);
 
     rc = ngx_autocert_slot_refused(sctx, id, NULL, &new, &reason);
     if (rc != NGX_DECLINED) {

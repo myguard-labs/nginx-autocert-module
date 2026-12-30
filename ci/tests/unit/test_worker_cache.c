@@ -1324,17 +1324,13 @@ static int pq_v1;
  * pq_signer, and an issuer name other than the subject. */
 static int pq_refused;
 
-/*
- * `cert`, signed with ecdsa-with-SHA256, under a signature algorithm no
- * library knows (2.999.1.1.1.1.1.1), as an MTC proof is to OpenSSL 3.5.
- */
+/* `cert`, signed with ecdsa-with-SHA256, under the signature algorithm `oid`,
+ * a DER object identifier of the same length. */
 static X509 *
-unknown_signature(X509 *cert)
+signature_oid(X509 *cert, const u_char oid[10])
 {
     static const u_char ecdsa[] = { 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
                                     0x04, 0x03, 0x02 };
-    static const u_char unknown[] = { 0x06, 0x08, 0x88, 0x37, 0x01, 0x01, 0x01,
-                                      0x01, 0x01, 0x01 };
     const u_char *in;
     u_char *der = NULL;
     int i, len, changed = 0;
@@ -1344,7 +1340,7 @@ unknown_signature(X509 *cert)
     X509_free(cert);
     for (i = 0; i + (int) sizeof(ecdsa) <= len; i++) {
         if (memcmp(der + i, ecdsa, sizeof(ecdsa)) == 0) {
-            memcpy(der + i, unknown, sizeof(unknown));
+            memcpy(der + i, oid, sizeof(ecdsa));
             changed++;
         }
     }
@@ -1354,6 +1350,17 @@ unknown_signature(X509 *cert)
     CHECK(cert != NULL);
     OPENSSL_free(der);
     return cert;
+}
+
+/* `cert` under a signature algorithm no library knows (2.999.1.1.1.1.1.1), as
+ * an MTC proof is to OpenSSL 3.5. */
+static X509 *
+unknown_signature(X509 *cert)
+{
+    static const u_char unknown[] = { 0x06, 0x08, 0x88, 0x37, 0x01, 0x01, 0x01,
+                                      0x01, 0x01, 0x01 };
+
+    return signature_oid(cert, unknown);
 }
 
 static void
@@ -3282,7 +3289,9 @@ pq_cn_leaf(EVP_PKEY *key, const char *cn, int dup)
     CHECK(X509_gmtime_adj(X509_getm_notBefore(cert), -60) != NULL);
     CHECK(X509_gmtime_adj(X509_getm_notAfter(cert), 86400) != NULL);
     CHECK(X509_set_pubkey(cert, key) == 1);
-    CHECK(X509_NAME_add_entry_by_txt(X509_get_subject_name(cert), "CN",
+    /* OpenSSL 4 hands the name out as const. */
+    CHECK(X509_NAME_add_entry_by_txt((X509_NAME *) X509_get_subject_name(cert),
+                                     "CN",
                                      MBSTRING_ASC, (const u_char *) cn, -1,
                                      -1, 0) == 1);
     for (n = 0; n < (dup ? 2 : 0); n++) {
@@ -6145,6 +6154,11 @@ presents(int rc, long ec, long rsa)
     SSL_free(ssl);
 }
 
+/* Whether the library judges the signature of a certificate it is to present.
+ * OpenSSL up to 3.5 does, 4.2 leaves that to the module: a handshake then
+ * presents a stored one that nothing better could replace. */
+static int library_judges;
+
 /* Which call refuses, and that the good leaf passes all three. */
 static void
 check_refusing_call(SSL_CTX *strict)
@@ -6158,8 +6172,10 @@ check_refusing_call(SSL_CTX *strict)
     CHECK(SSL_use_PrivateKey(ssl, leaf_key) == 1);
     CHECK(SSL_set1_chain(ssl, none) == 1);
     ERR_clear_error();
-    CHECK(SSL_use_certificate(ssl, bad) == 0);
-    CHECK(ERR_GET_REASON(ERR_peek_error()) == SSL_R_CA_MD_TOO_WEAK);
+    library_judges = SSL_use_certificate(ssl, bad) == 0;
+    CHECK(library_judges
+          ? ERR_GET_REASON(ERR_peek_error()) == SSL_R_CA_MD_TOO_WEAK
+          : OPENSSL_version_major() >= 4);
     ERR_clear_error();
     CHECK(SSL_use_PrivateKey(ssl, leaf_key) == 1);
     CHECK(SSL_set1_chain(ssl, none) == 1);
@@ -6325,6 +6341,12 @@ check_refused_leaf(void)
     ngx_cached_time->sec += 1;
     presents(1, 104, 0);
 
+    /* The next steps need a handshake that fails on the refused one. */
+    if (!library_judges) {
+        store_pair(1, rsa, 203, 0);
+        goto servers;
+    }
+
     check_step = "kept one expires";
     /* The kept one expires: nothing works any more, so the failure shows. */
     store_pair(0, leaf_key, 105, 1);
@@ -6384,6 +6406,8 @@ check_refused_leaf(void)
     check_refused_beside_ended(rsa);
     ctx.slot_mask = 1;
     ctx.slot_count = 1;
+
+servers:
 
     check_step = "servers of one name";
     /* Each server is asked in its own context. One that takes neither
@@ -6546,6 +6570,103 @@ replaceable_faults(issued_t *issued, unsigned *fault, unsigned least)
     }
 }
 
+/* A leaf of "Unit CA" signed by `signer` with `md`. */
+static X509 *
+signed_leaf(EVP_PKEY *signer, const EVP_MD *md)
+{
+    X509 *cert = issued_leaf(leaf_key, 320, 0);
+
+    CHECK(X509_sign(cert, signer, md) > 0);
+    return cert;
+}
+
+/* Judge `cert`, with `inter` as its chain unless NULL, as an issued pair of
+ * leaf_key. Frees both. */
+static void
+judged(X509 *cert, X509 *inter, ngx_uint_t pqc, ngx_int_t want,
+    const char *said)
+{
+    issued_t issued;
+    char *data;
+
+    issued_pem(&issued, cert, leaf_key, NGX_HTTP_AUTOCERT_KEY_P256);
+    issued.pqc = pqc;
+    if (inter != NULL) {
+        CHECK(PEM_write_bio_X509(issued.bio, inter) == 1);
+        issued.chain.len = BIO_get_mem_data(issued.bio, &data);
+        issued.chain.data = (u_char *) data;
+        X509_free(inter);
+    }
+    replaceable(REFUSED_HOST, &issued, want, said);
+    BIO_free(issued.bio);
+    X509_free(cert);
+}
+
+/* id-alg-mtcProof (1.3.6.1.5.5.7.6.67) */
+static const u_char mtc_oid[] = { 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05,
+                                  0x07, 0x06, 0x43 };
+
+/*
+ * PQC-42DEV-UNVERIFIABLE-SIGNATURE: the same choice with each library.
+ * `stored`: a working pair is, else none.
+ */
+static void
+check_judged_signatures(unsigned stored)
+{
+    ngx_int_t want = stored ? NGX_DECLINED : NGX_DONE;
+    const char *said = stored ? "(ca md too weak)" NOT_STORED
+                              : "(ca md too weak)" NONE_WORKS;
+    EVP_PKEY *mldsa;
+    X509 *cert;
+
+    check_step = stored ? "signature, one stored: unknown algorithm"
+                        : "signature, none stored: unknown algorithm";
+    judged(issued_leaf(leaf_key, 321, 1), NULL, 0, want, said);
+    check_step = "signature: weak digest";
+    judged(signed_leaf(leaf_key, EVP_sha1()), NULL, 0, want, said);
+    check_step = "signature: weak digest in the chain";
+    judged(signed_leaf(leaf_key, EVP_sha256()),
+           signed_leaf(leaf_key, EVP_sha1()), 0, want, said);
+    check_step = "signature: unverified proof";
+    judged(signature_oid(issued_leaf(leaf_key, 322, 0), mtc_oid), NULL, 0,
+           want, said);
+
+    check_step = "signature: strong digest in the chain";
+    judged(signed_leaf(leaf_key, EVP_sha256()),
+           signed_leaf(leaf_key, EVP_sha384()), 0, NGX_OK, NULL);
+    check_step = "signature: self-signed, weak digest";
+    cert = X509_dup(leaf);
+    CHECK(cert != NULL && X509_sign(cert, leaf_key, EVP_sha1()) > 0);
+    judged(cert, NULL, 0, NGX_OK, NULL);
+
+    if (pq_supported("ML-DSA signature")) {
+        check_step = "signature: ML-DSA";
+        mldsa = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-44");
+        CHECK(mldsa != NULL);
+        judged(signed_leaf(mldsa, NULL), NULL, 0, NGX_OK, NULL);
+        EVP_PKEY_free(mldsa);
+    }
+}
+
+/* Whether the library presents an MTC leaf and can verify its proof. */
+static int
+library_takes_mtc(void)
+{
+    ngx_autocert_tls_caps_t caps;
+    X509 *cert = signature_oid(issued_leaf(leaf_key, 323, 0), mtc_oid);
+    SSL *ssl = SSL_new(serve_ctx);
+    int taken;
+
+    CHECK(ssl != NULL);
+    taken = SSL_use_certificate(ssl, cert) == 1;
+    SSL_free(ssl);
+    X509_free(cert);
+    ERR_clear_error();
+    ngx_autocert_tls_probe(NULL, NULL, &caps);
+    return taken && ngx_autocert_tls_mtc_policy(caps.available_apis)
+                    == NGX_AUTOCERT_TLS_MTC_VERIFY;
+}
+
 /* The standalone snapshot of REFUSED_HOST: signed by "Unit CA". */
 static void
 store_pq(int refused, time_t not_after)
@@ -6568,6 +6689,7 @@ check_replaceable_pq(void)
     off_t bytes;
     X509 *held;
     char path[512], next[512];
+    int mtc;
 
     if (!pq_supported("refused PQ snapshot")) {
         return;
@@ -6616,6 +6738,14 @@ check_replaceable_pq(void)
     pq_step("PQ: refused, unchanged file", REFUSED_HOST);
     CHECK(io_reads() == 0 && pv->slot.cert == held && log_lines == 0);
 
+    /* A verified proof is no signature: only the library's word counts. */
+    pq_hdr_trust = "mtc";
+    pq_hdr_proof = "verified";
+    store_pq(1, 0);
+    pq_step("PQ: working, then a proof", REFUSED_HOST);
+    CHECK((pv->slot.cert == held) == library_judges);
+    held = pv->slot.cert;
+
     /* No memory for the check: keep the held one, read the file again. */
     store_pq(0, 0);
     fail_ssl_new = 1;
@@ -6638,6 +6768,11 @@ check_replaceable_pq(void)
     replaceable(REFUSED_HOST, &good, NGX_OK, NULL);
     CHECK(library_checks == 1);
     BIO_free(good.bio);
+
+    check_step = "PQ order: a proof";
+    mtc = library_takes_mtc();
+    judged(signature_oid(issued_leaf(leaf_key, 324, 0), mtc_oid), NULL, 1,
+           mtc ? NGX_OK : NGX_DECLINED, mtc ? NULL : NOT_STORED);
 
     check_step = "PQ order: no answer";
     fail_ssl_new = 1;
@@ -6747,6 +6882,7 @@ check_replaceable(void)
                 "refuses the new certificate for \"" REFUSED_HOST
                 "\" (ca md too weak)" NONE_WORKS);
     CHECK(log_lines == 1 && library_checks == 1);
+    check_judged_signatures(0);
 
     check_step = "order: stored one works";
     store_pair(0, leaf_key, 304, 0);
@@ -6754,6 +6890,8 @@ check_replaceable(void)
                 "refuses the new certificate for \"" REFUSED_HOST
                 "\" (ca md too weak)" NOT_STORED);
     CHECK(log_lines == 1);
+
+    check_judged_signatures(1);
 
     /* One the library takes: no line, and the store is not looked at. */
     check_step = "order: accepted";
@@ -6778,6 +6916,9 @@ check_replaceable(void)
                 "\" can replace the stored one (out of memory); not storing");
     CHECK(log_lines == 1);
     fail_ssl_new = 0;
+    fail_signature_info = 1;
+    replaceable(REFUSED_HOST, &good, NGX_ERROR, "cannot check whether");
+    CHECK(fail_signature_info == 0);
     fail_bio_at = 1;
     replaceable(REFUSED_HOST, &bad, NGX_ERROR, "cannot check whether");
     fail_sk_at = 1;
@@ -7362,7 +7503,7 @@ int main(void)
     CHECK(X509_gmtime_adj(X509_getm_notBefore(leaf), -60) != NULL);
     CHECK(X509_gmtime_adj(X509_getm_notAfter(leaf), 86400) != NULL);
     CHECK(X509_set_pubkey(leaf, leaf_key) == 1);
-    subject = X509_get_subject_name(leaf);
+    subject = (X509_NAME *) X509_get_subject_name(leaf);
     CHECK(X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
            (u_char *) "*.example.com", -1, -1, 0) == 1);
     CHECK(X509_set_issuer_name(leaf, subject) == 1);
