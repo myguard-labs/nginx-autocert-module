@@ -335,8 +335,10 @@ test_fstat(int fd, ngx_autocert_stat_t *st)
 #define ngx_autocert_open_file_path test_open_file_path
 #define ngx_autocert_fstat          test_fstat
 
-/* Count the signature checks. */
+/* Count the signature checks, and limit them as the module does or less. */
 static ngx_uint_t  test_verify_calls;
+static ngx_uint_t  test_path_checks = 1024;
+#define NGX_AUTOCERT_PATH_CHECKS  test_path_checks
 
 static int
 test_x509_verify(X509 *cert, EVP_PKEY *key)
@@ -2053,172 +2055,613 @@ check_chain_verifies(const char *cert_path, const chain_cert_t *root,
 }
 
 
-/* Keep the key bits of `x` and name another curve for them. */
-static void
-set_other_key_params(X509 *x)
+/* Walk the chain with a limit of signature checks. Where it ends, in seconds
+ * from now, and in *start where it starts. */
+static long
+walk_end(X509 *leaf, STACK_OF(X509) *chain, ngx_uint_t limit, time_t now,
+    long *start, ngx_int_t *rc)
 {
-    int                   len;
-    X509_PUBKEY          *pub = X509_get_X509_PUBKEY(x);
-    unsigned char        *copy;
-    const unsigned char  *bits;
+    time_t            from = 0, to = 0;
+    ngx_uint_t        saved = test_path_checks;
+    const ASN1_TIME  *before, *after;
 
-    if (X509_PUBKEY_get0_param(NULL, &bits, &len, NULL, pub) != 1
-        || (copy = OPENSSL_memdup(bits, len)) == NULL
-        || X509_PUBKEY_set0_param(pub,
-               OBJ_nid2obj(NID_X9_62_id_ecPublicKey), V_ASN1_OBJECT,
-               OBJ_nid2obj(NID_secp521r1), copy, len) != 1)
+    test_path_checks = limit;
+    test_verify_calls = 0;
+    *rc = ngx_http_autocert_path_validity(leaf, chain, &before, &after);
+    test_path_checks = saved;
+
+    if (*rc == NGX_OK
+        && (ngx_http_autocert_asn1_time(before, &from) != NGX_OK
+            || ngx_http_autocert_asn1_time(after, &to) != NGX_OK))
     {
+        *rc = NGX_ABORT;
+    }
+    *start = (long) (from - now);
+
+    return (long) (to - now);
+}
+
+
+static void
+push_cert(STACK_OF(X509) *chain, X509 *x)
+{
+    if (chain == NULL || x == NULL || sk_X509_push(chain, x) == 0) {
         abort();
     }
 }
 
 
-/* The issuer of the leaf when the checks run out before a proven root. */
+/* The checks run out while the issuer of the leaf is looked up, the last one
+ * that the walk asks for. `child` has the same issuers, so a root among them is
+ * proven by then. */
 static void
 check_root_without_checks(time_t now, EVP_PKEY *key)
 {
-    X509                      *leaf, *other;
-    ASN1_TIME                 *bad;
-    size_t                     i;
-    int                        j, best;
-    ngx_int_t                  rc;
-    ngx_uint_t                 checks;
-    STACK_OF(X509)            *chain;
-    ngx_http_autocert_path_t   path[3];
+    X509            *leaf, *other, *apart, *x;
+    char             msg[200];
+    long             end, start;
+    size_t           i;
+    int              j;
+    ngx_int_t        rc, last_rc;
+    ngx_uint_t       before, all;
+    STACK_OF(X509)  *chain;
 
     static const chain_cert_t  below = { "leaf", "I", -10 * DAYS, 80 * DAYS };
-    static const chain_cert_t  apart = { "+leaf", "I", -10 * DAYS, 80 * DAYS };
+    static const chain_cert_t  unsign = { "+leaf", "I", -10 * DAYS, 80 * DAYS };
+    static const chain_cert_t  alone = { "leaf", "Z", -10 * DAYS, 80 * DAYS };
+    static const chain_cert_t  child = { "K", "I", -99 * DAYS, 60 * DAYS };
     static const struct {
         const char    *name;
         chain_cert_t   chain[3];
-        ngx_uint_t     checks;
-        int            best;
+        ngx_uint_t     checks;          /* left for the issuer of the leaf */
+        long           end;
         ngx_uint_t     unsigned_leaf;   /* no key of the chain signed it */
-        /* the proven root has the key bits under other parameters */
-        ngx_uint_t      other_params;
     } cases[] = {
         { "an unchecked issuer that ends first goes before a proven root",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 0, 0, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 20 * DAYS, 0 },
         { "the order of the unchecked issuers does not matter",
           { { "*I", "R", -99 * DAYS, 60 * DAYS },
             { "I", "R", -99 * DAYS, 20 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 20 * DAYS, 0 },
         { "a proven root with another key does not hide an early issuer",
           { { "*I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 0, 0, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 20 * DAYS, 0 },
         { "one that ended before counts too",
           { { "*I", "R", -99 * DAYS, 60 * DAYS },
             { "*I", "R", -99 * DAYS, -1 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, -1 * DAYS, 0 },
         { "a lone issuer with another key counts beside a proven root",
           { { "J", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0, 0 },
-        { "a proven root ends the path if all have its key",
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 60 * DAYS, 0 },
+        { "only a check ends the path at a proven root, not its key",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, -1, 0, 0 },
-        { "a key that was checked and did not sign cannot end the path",
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 20 * DAYS, 0 },
+        { "a refuted issuer stays while no signer is known",
           { { "*I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 1, 0, 0, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 1, 20 * DAYS, 0 },
         { "of a refuted and an unchecked issuer the first to end counts",
           { { "*I", "R", -99 * DAYS, 20 * DAYS },
             { "I", "R", -99 * DAYS, 60 * DAYS },
-            { "J", "J", -99 * DAYS, 5 * DAYS } }, 1, 0, 0, 0 },
-        { "the last check that finds the signer decides",
+            { "J", "J", -99 * DAYS, 5 * DAYS } }, 1, 20 * DAYS, 0 },
+        { "an unchecked issuer counts beside a known signer",
           { { "I", "R", -99 * DAYS, 60 * DAYS },
             { "*I", "R", -99 * DAYS, 20 * DAYS },
-            { "J", "J", -99 * DAYS, 5 * DAYS } }, 1, 0, 0, 0 },
+            { "J", "J", -99 * DAYS, 5 * DAYS } }, 1, 20 * DAYS, 0 },
         { "with the checks left the longest of the refuted counts",
           { { "*I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "J", "J", -99 * DAYS, 5 * DAYS } }, 2, 1, 0, 0 },
-        { "a proven root with the key of a known signer ends the path",
+            { "J", "J", -99 * DAYS, 5 * DAYS } }, 2, 60 * DAYS, 0 },
+        { "a proven root beside a known signer needs its own check",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, -1, 0, 0 },
-        { "a proven root with another key than a known signer is no issuer",
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, 20 * DAYS, 0 },
+        { "the last check still finds the root that signed",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 2, 0, 0, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 3, 80 * DAYS, 0 },
+        { "an issuer refuted beside a known signer does not count",
+          { { "I", "R", -99 * DAYS, 60 * DAYS },
+            { "*I", "R", -99 * DAYS, 20 * DAYS },
+            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 2, 60 * DAYS, 0 },
         { "the last check still refutes a proven root",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 3, 0, 0, 0 },
-        { "a root that did not sign speaks for others with its key",
+            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 3, 20 * DAYS, 0 },
+        { "a root that did not sign says nothing about another one",
           { { "I", "I", -99 * DAYS, 5 * DAYS },
             { "I", "R", -99 * DAYS, 20 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, 1, 1, 0 },
-        { "a proven root with other key parameters does not end the path",
-          { { "I", "R", -99 * DAYS, 20 * DAYS },
-            { "I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 0, 0, 1 },
-        { "nor beside a known signer with the same key bits",
-          { { "I", "R", -99 * DAYS, 20 * DAYS },
-            { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, 0, 0, 1 }
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 1, 20 * DAYS, 1 }
     };
 
     leaf = make_chain_cert(&below, now, key, 1);
-    other = make_chain_cert(&apart, now, key, 1);
+    other = make_chain_cert(&unsign, now, key, 1);
+    apart = make_chain_cert(&alone, now, key, 1);
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         chain = sk_X509_new_null();
+        push_cert(chain, make_chain_cert(&child, now, key, 2));
         for (j = 0; j < 3; j++) {
-            X509  *x = make_chain_cert(&cases[i].chain[j], now, key, 2 + j);
-
-            if (chain == NULL || sk_X509_push(chain, x) == 0) {
-                abort();
-            }
-            if (cases[i].other_params && j == 2) {
-                set_other_key_params(x);
-            }
-            path[j].end = path[j].valid_end = X509_get0_notAfter(x);
-            path[j].self = NGX_AUTOCERT_SELF_UNKNOWN;
+            push_cert(chain, make_chain_cert(&cases[i].chain[j], now, key,
+                                             3 + j));
         }
-        path[2].self = NGX_AUTOCERT_SELF_PROVEN;
 
-        checks = cases[i].checks;
-        test_verify_calls = 0;
-        rc = ngx_http_autocert_path_issuer(cases[i].unsigned_leaf ? other : leaf,
-                                           chain, path, 1, &checks, &best);
-        CHECK(rc == NGX_OK && best == cases[i].best
-              && test_verify_calls == cases[i].checks, cases[i].name);
+        /* A leaf without an issuer shows what the chain alone takes. */
+        (void) walk_end(apart, chain, 1024, now, &start, &rc);
+        before = test_verify_calls;
+        x = cases[i].unsigned_leaf ? other : leaf;
+        (void) walk_end(x, chain, 1024, now, &start, &last_rc);
+        all = test_verify_calls - before;
+
+        end = walk_end(x, chain, before + cases[i].checks, now, &start,
+                       &last_rc);
+        snprintf(msg, sizeof(msg), "%s: %ld, want %ld", cases[i].name, end,
+                 cases[i].end);
+        CHECK(rc == NGX_OK && last_rc == NGX_OK && end == cases[i].end
+              && cases[i].checks <= all
+              && test_verify_calls == before + cases[i].checks, msg);
         sk_X509_pop_free(chain, X509_free);
     }
 
-    /* A malformed end of an unchecked issuer has no order. */
-    bad = ASN1_TIME_new();
+    /* A malformed end matters if the certificate could be in the path. */
     chain = sk_X509_new_null();
-    if (bad == NULL || chain == NULL || ASN1_STRING_set(bad, "x", 1) != 1) {
+    push_cert(chain, make_chain_cert(&child, now, key, 2));
+    for (j = 0; j < 3; j++) {
+        push_cert(chain, make_chain_cert(&cases[0].chain[j], now, key, 3 + j));
+    }
+    if (ASN1_STRING_set(X509_getm_notAfter(sk_X509_value(chain, 2)), "x", 1)
+        != 1)
+    {
         abort();
     }
-    for (j = 0; j < 3; j++) {
-        X509  *x = make_chain_cert(&cases[0].chain[j], now, key, 2 + j);
-
-        if (sk_X509_push(chain, x) == 0) {
-            abort();
-        }
-        path[j].end = path[j].valid_end = j == 1 ? bad : X509_get0_notAfter(x);
-        path[j].self = NGX_AUTOCERT_SELF_UNKNOWN;
-    }
-    checks = 0;
-    CHECK(ngx_http_autocert_path_issuer(leaf, chain, path, 1, &checks, &best)
-          == NGX_ABORT, "a malformed end among unchecked issuers is refused");
-    path[2].self = NGX_AUTOCERT_SELF_PROVEN;
-    checks = 2;
-    CHECK(ngx_http_autocert_path_issuer(leaf, chain, path, 1, &checks, &best)
-          == NGX_OK && best == -1,
-          "a malformed end beside a known signer does not matter");
+    (void) walk_end(apart, chain, 1024, now, &start, &rc);
+    before = test_verify_calls;
+    (void) walk_end(leaf, chain, before, now, &start, &last_rc);
+    CHECK(rc == NGX_OK && last_rc == NGX_ABORT,
+          "a malformed end among unchecked issuers is refused");
+    end = walk_end(leaf, chain, before + 2, now, &start, &rc);
+    CHECK(rc == NGX_OK && end == 20 * DAYS,
+          "a malformed end that is refuted beside a signer does not matter");
     sk_X509_pop_free(chain, X509_free);
-    ASN1_TIME_free(bad);
 
+    X509_free(apart);
     X509_free(other);
     X509_free(leaf);
+}
+
+
+/* Links that no check decides although there are checks left, and the walk that
+ * went round in a circle past an early end. */
+static void
+check_undecided_paths(time_t now, EVP_PKEY *key)
+{
+    X509                *leaf;
+    char                 names[2][16];
+    long                 end, start;
+    int                  i;
+    ngx_int_t            rc;
+    STACK_OF(X509)      *chain;
+    chain_cert_t         c;
+    ASN1_BIT_STRING     *sig;
+
+    const ASN1_BIT_STRING  *csig;
+
+    static const chain_cert_t  below = { "leaf", "A", -10 * DAYS, 90 * DAYS };
+    static const chain_cert_t  stranger = { "J", NULL, -99 * DAYS, 60 * DAYS };
+    static const chain_cert_t  circle[] = {
+        { "A", "N", -99 * DAYS, 90 * DAYS },
+        { "N", "R", -99 * DAYS, 60 * DAYS },
+        { "N", "A", -99 * DAYS, 90 * DAYS },
+        { "*N", "R", -99 * DAYS, 5 * DAYS }
+    };
+    static const chain_cert_t  ended[] = {
+        { "A", "S", -99 * DAYS, 60 * DAYS },
+        { "S", "S", -99 * DAYS, 20 * DAYS },
+        { "S", "R", -99 * DAYS, 10 * DAYS }
+    };
+    static const chain_cert_t  two[] = {
+        { "A", "R", -99 * DAYS, 20 * DAYS },
+        { "A", "S", -9 * DAYS, 60 * DAYS }
+    };
+
+    leaf = make_chain_cert(&below, now, key, 1);
+
+    chain = sk_X509_new_null();
+    for (i = 0; i < 40; i++) {
+        push_cert(chain, make_chain_cert(&stranger, now, key, 2 + i));
+    }
+    for (i = 0; i < 4; i++) {
+        push_cert(chain, make_chain_cert(&circle[i], now, key, 50 + i));
+    }
+    end = walk_end(leaf, chain, 1024, now, &start, &rc);
+    CHECK(rc == NGX_OK && test_verify_calls == 1024 && end == 5 * DAYS,
+          "a circle past the limit of checks does not hide an early end");
+    sk_X509_pop_free(chain, X509_free);
+
+    /* What was checked before the limit stays known. */
+    chain = sk_X509_new_null();
+    for (i = 0; i < 3; i++) {
+        push_cert(chain, make_chain_cert(&ended[i], now, key, 2 + i));
+    }
+    for (i = 0; i < 40; i++) {
+        push_cert(chain, make_chain_cert(&stranger, now, key, 5 + i));
+    }
+    end = walk_end(leaf, chain, 1024, now, &start, &rc);
+    CHECK(rc == NGX_OK && test_verify_calls == 1024 && end == 60 * DAYS,
+          "a root checked before the limit still ends the path");
+    sk_X509_pop_free(chain, X509_free);
+
+    /* Neither issuer is refuted when the signature cannot be read. */
+    chain = sk_X509_new_null();
+    push_cert(chain, make_chain_cert(&two[0], now, key, 2));
+    end = walk_end(leaf, chain, 1024, now, &start, &rc);
+    CHECK(rc == NGX_OK && end == 20 * DAYS && test_verify_calls == 0,
+          "a lone issuer is taken without a check");
+    push_cert(chain, make_chain_cert(&two[1], now, key, 3));
+    end = walk_end(leaf, chain, 1024, now, &start, &rc);
+    CHECK(rc == NGX_OK && end == 60 * DAYS && start == -9 * DAYS,
+          "of two signers the longer one counts");
+    X509_get0_signature(&csig, NULL, leaf);
+    sig = (ASN1_BIT_STRING *) (uintptr_t) csig;
+    if (ASN1_STRING_set(sig, "x", 1) != 1) {
+        abort();
+    }
+    end = walk_end(leaf, chain, 1024, now, &start, &rc);
+    CHECK(rc == NGX_OK && end == 20 * DAYS && start == -9 * DAYS,
+          "with a signature that no key can check the first end counts");
+    sk_X509_pop_free(chain, X509_free);
+    X509_free(leaf);
+
+    /* The end of a path that is longer than the walk looks ahead: its last
+     * certificate is not valid yet, so the other issuer is the one to use. */
+    leaf = make_chain_cert(&below, now, key, 1);
+    chain = sk_X509_new_null();
+    for (i = 0; i < 40; i++) {
+        snprintf(names[0], sizeof(names[0]), "L%d", i);
+        snprintf(names[1], sizeof(names[1]), "L%d", i + 1);
+        c.subject = i == 0 ? "A" : names[0];
+        c.issuer = names[1];
+        c.start = i == 39 ? 5 * DAYS : -99 * DAYS;
+        c.end = 80 * DAYS;
+        push_cert(chain, make_chain_cert(&c, now, key, 2 + i));
+    }
+    push_cert(chain, make_chain_cert(&two[1], now, key, 50));
+    end = walk_end(leaf, chain, 1024, now, &start, &rc);
+    CHECK(rc == NGX_OK && end == 60 * DAYS,
+          "a path too long to look through is not taken for a valid one");
+    sk_X509_pop_free(chain, X509_free);
+    X509_free(leaf);
+}
+
+
+/* Small random chains against a slow reference. Certificate 0 is the leaf. */
+#define MODEL_CHAINS  1200
+#define MODEL_CERTS   8
+#define MODEL_NAMES   4                 /* the last one has no certificate */
+#define MODEL_KEYS    4
+
+typedef struct {
+    int   subject, issuer;              /* names */
+    int   key, signer;                  /* keys */
+    long  start, end;                   /* days from now */
+} model_cert_t;
+
+typedef struct {
+    int           n;                    /* with the leaf */
+    model_cert_t  cert[MODEL_CERTS];
+    int           on_path[MODEL_CERTS];
+    int           cycle;
+    long          valid_end, any_end;   /* 0: no path that is valid, or none */
+} model_t;
+
+
+static unsigned int  model_state;
+
+static int
+model_random(int n)
+{
+    model_state = model_state * 1103515245u + 12345u;
+    return (int) ((model_state >> 16) % (unsigned int) n);
+}
+
+
+static X509 *
+make_model_cert(const model_cert_t *m, int serial, time_t now, EVP_PKEY **keys)
+{
+    int              i;
+    char             cn[2][16];
+    X509            *x = X509_new();
+    X509_NAME       *name;
+    X509_EXTENSION  *ext = X509V3_EXT_conf_nid(NULL, NULL,
+                                               NID_basic_constraints,
+                                               "critical,CA:TRUE");
+
+    snprintf(cn[0], sizeof(cn[0]), "N%d", m->subject);
+    snprintf(cn[1], sizeof(cn[1]), "N%d", m->issuer);
+
+    if (x == NULL || ext == NULL || X509_set_version(x, 2) != 1
+        || ASN1_INTEGER_set(X509_get_serialNumber(x), serial + 1) != 1
+        || ASN1_TIME_set(X509_getm_notBefore(x), now + m->start * DAYS) == NULL
+        || ASN1_TIME_set(X509_getm_notAfter(x), now + m->end * DAYS) == NULL
+        || X509_set_pubkey(x, keys[m->key]) != 1
+        || X509_add_ext(x, ext, -1) != 1)
+    {
+        abort();
+    }
+    for (i = 0; i < 2; i++) {
+        name = X509_NAME_new();
+        if (name == NULL
+            || X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                          (const unsigned char *) cn[i], -1,
+                                          -1, 0) != 1
+            || (i == 0 ? X509_set_subject_name(x, name)
+                       : X509_set_issuer_name(x, name)) != 1)
+        {
+            abort();
+        }
+        X509_NAME_free(name);
+    }
+    if (X509_sign(x, keys[m->signer], EVP_sha256()) == 0) {
+        abort();
+    }
+    X509_EXTENSION_free(ext);
+
+    return x;
+}
+
+
+/* Few dates, so that paths often tie. */
+static void
+model_make(model_t *m)
+{
+    int            i, j;
+    model_cert_t  *c;
+
+    static const long  ends[] = { 5, 20, 40, 60, 60, 90, 90, 120, -2 };
+
+    memset(m, 0, sizeof(*m));
+    m->n = 3 + model_random(MODEL_CERTS - 2);
+
+    for (i = 0; i < m->n; i++) {
+        c = &m->cert[i];
+        c->subject = i == 0 ? MODEL_NAMES : model_random(MODEL_NAMES - 1);
+        c->issuer = model_random(i == 0 ? MODEL_NAMES - 1 : MODEL_NAMES);
+        c->key = model_random(3) ? c->subject % MODEL_KEYS
+                                 : model_random(MODEL_KEYS);
+        c->start = model_random(10) ? -99 : 3;
+        c->end = i == 0 ? 80 : ends[model_random(9)];
+    }
+
+    /* Mostly signed by a certificate with the name of the issuer. */
+    for (i = 0; i < m->n; i++) {
+        c = &m->cert[i];
+        c->signer = model_random(MODEL_KEYS);
+        j = 1 + model_random(m->n - 1);
+        if (m->cert[j].subject == c->issuer || model_random(3)) {
+            c->signer = m->cert[j].subject == c->issuer ? m->cert[j].key
+                                                        : c->issuer;
+        }
+        if (c->subject == c->issuer && model_random(2)) {
+            c->signer = c->key;
+        }
+    }
+}
+
+
+/* Who comes after `c` in a path when every signature is known: nobody below a
+ * root that signed it, else those that signed it, else all of the name. */
+static int
+model_next(const model_t *m, int c, int *next)
+{
+    int                  i, n = 0, signers = 0;
+    const model_cert_t  *x, *cert = &m->cert[c];
+
+    for (i = 1; i < m->n; i++) {
+        x = &m->cert[i];
+        if (i == c || x->subject != cert->issuer) {
+            continue;
+        }
+        if (x->issuer == x->subject && x->signer == x->key) {
+            if (x->key == cert->signer) {
+                return 0;
+            }
+            continue;
+        }
+        signers += (x->key == cert->signer);
+        next[n++] = i;
+    }
+
+    if (signers > 0) {
+        for (i = n = 0; i < m->n; i++) {
+            x = &m->cert[i];
+            if (i > 0 && i != c && x->subject == cert->issuer
+                && x->key == cert->signer)
+            {
+                next[n++] = i;
+            }
+        }
+    }
+
+    return n;
+}
+
+
+/* Try every path from `c` that does not meet a certificate twice. */
+static void
+model_paths(model_t *m, int c, long end, int valid)
+{
+    int                  i, n, next[MODEL_CERTS];
+    const model_cert_t  *cert = &m->cert[c];
+
+    end = cert->end < end ? cert->end : end;
+    valid = valid && cert->start < 0 && cert->end > 0;
+
+    n = model_next(m, c, next);
+    if (n == 0) {
+        if (m->any_end == 0 || end > m->any_end) {
+            m->any_end = end;
+        }
+        if (valid && end > m->valid_end) {
+            m->valid_end = end;
+        }
+        return;
+    }
+
+    m->on_path[c] = 1;
+    for (i = 0; i < n; i++) {
+        if (m->on_path[next[i]]) {
+            m->cycle = 1;
+        } else {
+            model_paths(m, next[i], end, valid);
+        }
+    }
+    m->on_path[c] = 0;
+}
+
+
+/* The earliest end that can be reached from the leaf: over model_next(), or
+ * with `named` over the names alone. */
+static long
+model_reach(const model_t *m, int named)
+{
+    int   i, c, n, again, next[MODEL_CERTS], seen[MODEL_CERTS] = { 1 };
+    long  end = m->cert[0].end;
+
+    do {
+        again = 0;
+        for (c = 0; c < m->n; c++) {
+            if (!seen[c]) {
+                continue;
+            }
+            n = 0;
+            if (!named) {
+                n = model_next(m, c, next);
+            } else {
+                for (i = 1; i < m->n; i++) {
+                    if (m->cert[i].subject == m->cert[c].issuer) {
+                        next[n++] = i;
+                    }
+                }
+            }
+            for (i = 0; i < n; i++) {
+                if (!seen[next[i]]) {
+                    seen[next[i]] = again = 1;
+                    end = m->cert[next[i]].end < end ? m->cert[next[i]].end
+                                                     : end;
+                }
+            }
+        }
+    } while (again);
+
+    return end;
+}
+
+
+static void
+model_show(const model_t *m, const char *what, ngx_uint_t limit, long end,
+    long want)
+{
+    int                  i;
+    const model_cert_t  *c;
+
+    fprintf(stderr, "%s with %lu checks: %ld, want %ld\n", what,
+            (unsigned long) limit, end, want);
+    for (i = 0; i < m->n; i++) {
+        c = &m->cert[i];
+        fprintf(stderr, "  %d: N%d by N%d, key %d by %d, %ld to %ld\n", i,
+                c->subject, c->issuer, c->key, c->signer, c->start, c->end);
+    }
+}
+
+
+static void
+check_random_chains(time_t now)
+{
+    int              i, j, wrong = 0, late = 0, early = 0, start_wrong = 0;
+    int              circles = 0, cut = 0, bounded = 0;
+    long             end, exact, reach, named, start, full, full_start;
+    X509            *leaf;
+    model_t          m;
+    EVP_PKEY        *keys[MODEL_KEYS];
+    ngx_int_t        rc;
+    ngx_uint_t       limit, all;
+    STACK_OF(X509)  *chain;
+
+    for (i = 0; i < MODEL_KEYS; i++) {
+        keys[i] = gen_ec_key();
+        if (keys[i] == NULL) {
+            abort();
+        }
+    }
+
+    for (i = 0; i < MODEL_CHAINS; i++) {
+        model_state = 20261230u + (unsigned int) i * 7919u;
+        model_make(&m);
+        leaf = make_model_cert(&m.cert[0], 0, now, keys);
+        chain = sk_X509_new_null();
+        for (j = 1; j < m.n; j++) {
+            push_cert(chain, make_model_cert(&m.cert[j], j, now, keys));
+        }
+
+        model_paths(&m, 0, m.cert[0].end, 1);
+        exact = (m.valid_end != 0 ? m.valid_end : m.any_end) * DAYS;
+        reach = model_reach(&m, 0) * DAYS;
+        named = model_reach(&m, 1) * DAYS;
+
+        /* A walk past a circle is exact, and one that met it takes the first
+         * end. */
+        full = walk_end(leaf, chain, 1024, now, &full_start, &rc);
+        all = test_verify_calls;
+        if (rc != NGX_OK
+            || !((m.any_end != 0 && full == exact)
+                 || (m.cycle && full == reach)))
+        {
+            if (wrong++ == 0) {
+                model_show(&m, "not exact", 1024, full,
+                           m.any_end != 0 ? exact : reach);
+            }
+        }
+        circles += m.cycle;
+
+        for (limit = 0; limit < all; limit += 1 + all / 12) {
+            end = walk_end(leaf, chain, limit, now, &start, &rc);
+            cut++;
+            bounded += (end < full);
+            if ((rc != NGX_OK || end > full || end > m.cert[0].end * DAYS)
+                && late++ == 0)
+            {
+                model_show(&m, "too late", limit, end, full);
+            }
+            if (end < named && early++ == 0) {
+                model_show(&m, "too early", limit, end, named);
+            }
+            start_wrong += (start < full_start);
+        }
+
+        sk_X509_pop_free(chain, X509_free);
+        X509_free(leaf);
+    }
+
+    fprintf(stderr, "%d chains, %d with a circle, %d walks cut short, %d of "
+            "them earlier; %d wrong, %d late, %d early, %d started\n",
+            MODEL_CHAINS, circles, cut, bounded, wrong, late, early,
+            start_wrong);
+    CHECK(circles > MODEL_CHAINS / 20 && cut > MODEL_CHAINS
+          && bounded > cut / 20, "the random chains reach the limits");
+    CHECK(wrong == 0, "random chains with enough checks end as the reference");
+    CHECK(late == 0, "a walk without checks left never ends too late");
+    CHECK(early == 0, "nor before all that the names can reach");
+    CHECK(start_wrong == 0, "nor does it start too early");
+    CHECK(ERR_peek_error() == 0, "the random walks leave no error");
+
+    for (i = 0; i < MODEL_KEYS; i++) {
+        EVP_PKEY_free(keys[i]);
+    }
 }
 
 
@@ -2601,7 +3044,8 @@ test_cert_chain_end(void)
     }
 
     /* The leaf is issued by a root proven for `child`, which stands beside a
-     * cross-signed certificate of the same key that ends earlier. */
+     * cross-signed certificate of the same key that ends earlier. No check is
+     * left to show that the path ends below the root. */
     for (first = 0; first < 2; first++) {
         f = fopen(cert, "wb");
         CHECK(f != NULL, "opened the cross-signed limit fixture");
@@ -2621,14 +3065,16 @@ test_cert_chain_end(void)
         rc = ngx_http_autocert_cert_not_after(cert, &out, NULL, NULL, NULL,
                                               &test_log);
         snprintf(msg, sizeof(msg), "without a check left a proven root %s a "
-                 "cross-signed one ends the path: ends at %ld, want %ld",
-                 first ? "before" : "after", (long) (out - now), 80 * DAYS);
-        CHECK(rc == NGX_OK && out == now + 80 * DAYS, msg);
+                 "cross-signed one does not hide it: ends at %ld, want %ld",
+                 first ? "before" : "after", (long) (out - now), 20 * DAYS);
+        CHECK(rc == NGX_OK && out == now + 20 * DAYS, msg);
         CHECK(test_verify_calls == NGX_AUTOCERT_PATH_CHECKS,
               "a proven root buys no check above the limit");
     }
 
     check_root_without_checks(now, key);
+    check_undecided_paths(now, key);
+    check_random_chains(now);
     check_unknown_chain_end(cert, now, key);
 
     /* The other answer is kept too. */
