@@ -1,4 +1,4 @@
-# sync-sha: a361197a064df6cbd9f8480838f39699c47c568c710a280e0c84971e37f9f637
+# sync-sha: 244fff0d36fc9800b098e4e47f99564cd7dd2defa281b581ff657e9748568b0f
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron, release, and on-demand only,
@@ -35,7 +35,7 @@ on:
   workflow_dispatch:
     inputs:
       fuzz_seconds:
-        description: "Per-target fuzz duration (seconds)"
+        description: "Per-target fuzz duration in seconds (1 to 6000)"
         required: false
         default: "3600"
 
@@ -48,7 +48,7 @@ permissions:
 
 jobs:
   fuzz:
-    name: Fuzz (JSON + HTTP + base64url, long)
+    name: Fuzz (JSON + HTTP + base64url + seal + store replies, long)
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
     timeout-minutes: 600
     steps:
@@ -60,7 +60,7 @@ jobs:
       - name: Install clang + libFuzzer
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang libssl-dev
 
       - name: Select fuzz duration
         # Workflow-dispatch inputs are untrusted.  Keep the expression out of
@@ -70,13 +70,17 @@ jobs:
           FUZZ_SECONDS_INPUT: ${{ github.event.inputs.fuzz_seconds }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            case "$FUZZ_SECONDS_INPUT" in
-              ''|*[!0-9]*)
-                echo "fuzz_seconds must be a non-negative integer" >&2
-                exit 1
-                ;;
-            esac
-            echo "FUZZ_SECS=$FUZZ_SECONDS_INPUT" >> "$GITHUB_ENV"
+            # Five targets at 6000 s leave 100 minutes for setup and merges.
+            if [[ ! "$FUZZ_SECONDS_INPUT" =~ ^0*([0-9]{1,4})$ ]]; then
+              echo "fuzz_seconds must be an integer from 1 to 6000" >&2
+              exit 1
+            fi
+            seconds=$((10#${BASH_REMATCH[1]}))
+            if (( seconds < 1 || seconds > 6000 )); then
+              echo "fuzz_seconds must be an integer from 1 to 6000" >&2
+              exit 1
+            fi
+            echo "FUZZ_SECS=$seconds" >> "$GITHUB_ENV"
           else
             echo "FUZZ_SECS=3600" >> "$GITHUB_ENV"
           fi
@@ -94,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           cd ci/fuzz
-          for t in json:corpus http:corpus_http b64:corpus_b64; do
+          for t in json:corpus http:corpus_http b64:corpus_b64 seal:corpus_seal kv_reply:corpus_kv_reply; do
             name=${t%%:*}; corp=${t##*:}
             echo "== fuzz_${name} (${FUZZ_SECS}s) =="
             set +e
@@ -132,6 +136,8 @@ jobs:
             ${{ github.workspace }}/ci/fuzz/corpus-min
             ${{ github.workspace }}/ci/fuzz/corpus_http-min
             ${{ github.workspace }}/ci/fuzz/corpus_b64-min
+            ${{ github.workspace }}/ci/fuzz/corpus_seal-min
+            ${{ github.workspace }}/ci/fuzz/corpus_kv_reply-min
           retention-days: 30
 
       - name: Notify Discord on failure
@@ -447,11 +453,11 @@ jobs:
           dir: ${{ steps.v.outputs.angie_dir }}
           sha256: ${{ steps.v.outputs.angie_sha256 }}
 
-      - name: Install python cryptography for the mock CAs
+      - name: Install python cryptography for the mock CAs and redis-server
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y python3-cryptography
+          sudo apt-get install -y python3-cryptography redis-server
 
       - name: Test mock CA readiness with runner proxy settings
         run: python3 ci/tests/e2e/test-mock-ca-readiness.py
@@ -470,7 +476,7 @@ jobs:
           # kernel's own outbound allocations and fails a RANDOM test with
           # "port is already allocated" (exit 125). Keep run_offset small enough
           # that max(PORT_BASES) + run_offset + 775 + max_slot*100 < 32768.
-          run_offset=$(( (GITHUB_RUN_ID % 6) * 1477 ))
+          run_offset=$(( (GITHUB_RUN_ID % 6) * 1400 ))
           port_offset=$(( run_offset + 775 ))
           echo "e2e port offset: run_offset=${run_offset} flavor_offset=775 port_offset=${port_offset}"
 
@@ -689,11 +695,11 @@ jobs:
         with:
           packages: libpcre2-8-0
 
-      - name: Install python cryptography for the mock CAs
+      - name: Install python cryptography for the mock CAs and redis-server
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y python3-cryptography
+          sudo apt-get install -y python3-cryptography redis-server
 
       - name: Test mock CA readiness with runner proxy settings
         run: python3 ci/tests/e2e/test-mock-ca-readiness.py

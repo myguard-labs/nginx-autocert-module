@@ -411,6 +411,94 @@ ngx_autocert_alpn_publish(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
 }
 
 
+ngx_int_t
+ngx_autocert_alpn_publish_answer(ngx_shm_zone_t *zone, ngx_str_t *identifier,
+    ngx_str_t *keyauth, ngx_log_t *log, uint64_t *publication)
+{
+    EVP_PKEY    *key;
+    X509        *cert;
+    ngx_pool_t  *tmp;
+    ngx_str_t    name, cert_pem, key_pem;
+    ngx_int_t    rc = NGX_ERROR;
+    u_char       reverse[NGX_AUTOCERT_ALPN_REVERSE_MAX];
+
+    /* Null so the cleanse at `done:` is safe on the paths that jump there
+     * before key_to_pem has filled it in. */
+    ngx_str_null(&key_pem);
+
+    if (zone == NULL) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: tls-alpn-01 selected but no ALPN store");
+        return NGX_ERROR;
+    }
+
+    ngx_log_debug1(NGX_LOG_DEBUG_CORE, log, 0,
+                   "autocert: publishing tls-alpn-01 challenge for \"%V\"",
+                   identifier);
+
+    tmp = ngx_create_pool(4096, log);
+    if (tmp == NULL) {
+        return NGX_ERROR;
+    }
+
+    /* Ephemeral tls-alpn-01 challenge cert: always EC, independent of the
+     * certificate key type the order will request. */
+    key = ngx_http_autocert_key_generate(NGX_HTTP_AUTOCERT_CRYPTO_P384);
+    if (key == NULL) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: tls-alpn-01 challenge key generation failed");
+        goto done;
+    }
+
+    cert = ngx_http_autocert_acme_tls_cert(key, identifier, keyauth);
+    if (cert == NULL) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: tls-alpn-01 challenge cert build failed");
+        goto done_key;
+    }
+
+    if (ngx_http_autocert_cert_to_pem(tmp, cert, &cert_pem) != NGX_OK
+        || ngx_http_autocert_key_to_pem(tmp, key, &key_pem) != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: could not encode tls-alpn-01 challenge cert");
+        X509_free(cert);
+        goto done_key;
+    }
+
+    name = ngx_autocert_alpn_name(identifier, reverse);
+    rc = ngx_autocert_alpn_publish(zone, &name, &cert_pem, &key_pem,
+                                   publication);
+    if (rc == NGX_OK) {
+        ngx_log_debug1(NGX_LOG_DEBUG_CORE, log, 0,
+                       "autocert: published tls-alpn-01 challenge for \"%V\"",
+                       identifier);
+    } else if (rc == NGX_BUSY) {
+        ngx_log_error(NGX_LOG_INFO, log, 0,
+                      "autocert: tls-alpn-01 challenge for \"%V\" already live",
+                      identifier);
+    } else {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: could not publish tls-alpn-01 challenge cert");
+    }
+
+    X509_free(cert);
+
+done_key:
+
+    ngx_http_autocert_key_free(key);
+
+done:
+
+    /* The throwaway challenge key PEM: the slab store now owns its own copy
+     * (or publication failed), so this scratch copy is dead on every path.
+     * ngx_destroy_pool() would return it unwiped. cert_pem is public. */
+    ngx_http_autocert_cleanse(&key_pem);
+
+    ngx_destroy_pool(tmp);
+    return rc;
+}
+
 static ngx_int_t
 ngx_autocert_alpn_delete(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
     uint64_t publication)

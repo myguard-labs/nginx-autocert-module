@@ -194,15 +194,11 @@ IPIDENT_OBJS="$NGX/objs/src/core/ngx_string.o $NGX/objs/src/core/ngx_inet.o \
 	$IPIDENT_OBJS -lssl -lcrypto
 ./test_ipident
 
-# The same name check where the order calls it: ngx_autocert_order_validate_cert()
-# is sliced from the shipped order source, so dropping the call fails here.
-bash "$WORKSPACE/ci/tests/unit/extract_validate_cert.sh"
-# shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $HTTP_INC \
-	-I"$WORKSPACE/ci/tests/unit" -o test_validate_cert \
-	"$WORKSPACE/ci/tests/unit/test_validate_cert.c" \
-	$IPIDENT_OBJS -lssl -lcrypto
-./test_validate_cert
+# Validate downloaded certificates and prove fixture cleanup owns its paths.
+# The private-prefix runner retains the validation assertions and adds setup faults.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+    EXTRA_CFLAGS="$EXTRA_CFLAGS" \
+    bash "$WORKSPACE/ci/tests/unit/test_validate_cert.sh"
 
 # resolv.conf parsing for the default resolver (ngx_autocert_resolvconf.h).
 # shellcheck disable=SC2086
@@ -391,6 +387,31 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 # finalize requests, and every key freed and wiped.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_key_fallback.sh"
+
+# Sealed records of a shared certificate store, as an untrusted store could
+# hand them back, and the operator key file.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_seal.sh"
+
+# Replies of a shared certificate store, whole, cut at every byte, malformed
+# and above the limits.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_kv_reply.sh"
+
+# The claim of a renewal in a shared certificate store, and publishing under
+# it, with a store that answers as it likes.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_shared_store.sh"
+
+# Publish and expire other hosts' authenticated HTTP and ALPN answers locally.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" ANSWERS_TEST_BUILD_DIR="$PWD/answers" \
+	bash "$WORKSPACE/ci/tests/unit/test_answers.sh"
+
+# What the driver does with the answers of that store: who may order, whose
+# certificate is taken over, and how each order ends its claim.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_shared_gate.sh"
 
 # Store cert retrieval: ngx_autocert_open_file_path (ngx_autocert_shared.h)
 # is the fd-pinned open the serve path uses to read a leaf out of the

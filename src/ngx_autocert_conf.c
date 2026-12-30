@@ -101,6 +101,7 @@ ngx_autocert_get_conf(ngx_cycle_t *cycle, ngx_autocert_conf_t *out)
     out->key_type_default = amcf->key_type_default;
     out->store = amcf->store;
     out->path = amcf->path;
+    out->shared = amcf->shared;
     out->renew_before = amcf->renew_before;
     out->challenge = amcf->challenge;
     out->http01_fallback = amcf->http01_fallback;

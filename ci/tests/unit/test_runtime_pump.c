@@ -16,6 +16,7 @@
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_requests.h"
 #include "ngx_autocert_ari.h"
+#include "ngx_autocert_shared_store.h"
 #include <stdio.h>
 
 #define TTL  100
@@ -80,6 +81,10 @@ static ngx_uint_t   markers_removed;
 static ngx_uint_t   notices;
 static ngx_int_t    start_result;
 static time_t       node_hold;
+
+/* The shared store takes the certificate of the last order. */
+static ngx_uint_t              publishing;
+static ngx_autocert_shared_t  *ngx_autocert_shared;
 
 /* The configured name that covers the host, and its stored pair. */
 static ngx_str_t   *config_name;
@@ -188,9 +193,9 @@ ngx_int_t
 ngx_autocert_requests_defer_reuse(ngx_shm_zone_t *zone, ngx_str_t *host,
     time_t next_eligible)
 {
-    (void) next_eligible;
     return ngx_autocert_requests_set_state(zone, host,
-                                           NGX_AUTOCERT_REQ_FAILED, 0);
+                                           NGX_AUTOCERT_REQ_REQUESTED,
+                                           next_eligible);
 }
 
 static ngx_uint_t
@@ -333,6 +338,13 @@ ngx_autocert_runtime_marker_remove(ngx_cycle_t *cycle,
     (void) acf;
     CHECK(host->data == node_host.data, "the marker of the removed host");
     markers_removed++;
+}
+
+ngx_uint_t
+ngx_autocert_shared_publishing(ngx_autocert_shared_t *sh)
+{
+    CHECK(sh != NULL, "a session to ask");
+    return publishing;
 }
 
 #include "runtime_pump.inc"
@@ -489,6 +501,24 @@ main(void)
           "a due renewal is immediately eligible and logged");
     pump(NGX_AUTOCERT_REQ_ISSUED, TTL + 1, TTL, 1, NGX_OK, 0,
          "an expired host is not renewed");
+
+    /* The shared store is down: not a failure of the host. */
+    pump(NGX_AUTOCERT_REQ_REQUESTED, TTL, TTL, 1, NGX_DECLINED,
+         NGX_AUTOCERT_REQ_REQUESTED, "a launch that has to wait");
+    CHECK(node_hold >= ngx_time() + NGX_AUTOCERT_SHARED_WAIT,
+          "looked at again later");
+
+    ngx_autocert_shared = (ngx_autocert_shared_t *) &test_pool;
+    pump(NGX_AUTOCERT_REQ_REQUESTED, TTL, TTL, 1, NGX_DECLINED,
+         NGX_AUTOCERT_REQ_REQUESTED, "a launch while the store is down");
+    CHECK(node_hold >= ngx_time() + NGX_AUTOCERT_SHARED_WAIT,
+          "a session that does not publish changes nothing");
+    publishing = 1;
+    pump(NGX_AUTOCERT_REQ_REQUESTED, TTL, TTL, 1, NGX_DECLINED,
+         NGX_AUTOCERT_REQ_REQUESTED, "a launch during a publish");
+    CHECK(node_hold == ngx_time() + 1, "looked at again after a second");
+    publishing = 0;
+    ngx_autocert_shared = NULL;
 
     capped(1, 0, "the cap on new orders");
     capped(0, 1, "the cap on failures of the host");

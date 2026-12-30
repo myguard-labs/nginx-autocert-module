@@ -1,5 +1,9 @@
 Changes unreleased
 
+    *) Bugfix: a CA that answers a newOrder carrying "replaces" with a
+       server error no longer blocks renewal for good. The next scheduled
+       attempt is sent without the field.
+
     *) Feature: a CA-provided ACME Renewal Information window can bring
        classical EC and RSA renewal forward. The local renewal window
        remains the deadline. Replacement orders can identify a stored
@@ -17,6 +21,10 @@ Changes unreleased
        manage, so that several hosts use one account. The file is only read.
        With External Account Binding the module first looks for the account
        of the key and spends the credential only when there is none.
+
+    *) Feature: a shared Redis store coordinates classical certificate renewal
+       and distributes encrypted certificate records and HTTP-01 and
+       TLS-ALPN-01 challenge answers across hosts.
 
     *) Feature: one start-up line at "notice" shows the OpenSSL version and
        whether it offers X25519MLKEM768, ML-DSA-65 and P-384; "nginx -t" now

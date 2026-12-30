@@ -16,10 +16,12 @@ DRIVER="$ROOT/src/ngx_autocert_driver.c"
 # The production floor and ceiling (the second FLOOR is the non-test one).
 sed -n '/^#define NGX_AUTOCERT_SCHED_INTERVAL[[:space:]]/,+1p' "$DRIVER" >"$BUILD/sched_rearm.inc"
 sed -n '/^#define NGX_AUTOCERT_SCHED_FLOOR[[:space:]].*60 \* 1000/p;
+	/^#define NGX_AUTOCERT_SHARED_WAIT[[:space:]].*30 /p;
+	/^#define NGX_AUTOCERT_SHARED_PUBLISH_WAIT[[:space:]]/p;
 	/^#define NGX_AUTOCERT_PQC_UNKNOWN_RETRY[[:space:]]/p' "$DRIVER" >>"$BUILD/sched_rearm.inc"
 sed -n 's/^\(#define NGX_AUTOCERT_KICK_RETRY[A-Z_]*[[:space:]]*[0-9(][0-9 *)]*\).*/\1/p' \
 	"$DRIVER" >>"$BUILD/sched_rearm.inc"
-for fn in sched_classic_note sched_rescan sched_past_mark sched_recheck sweep_interval sched_tighten \
+for fn in shared_later order_publishing backoff_hold sched_classic_note sched_rescan sched_past_mark sched_turn_done sched_recheck sweep_interval sched_tighten \
 	sched_ca_live sched_handler sched_try_variant sched_pump_ca sched_base_interval \
 	sched_pqc_wake sched_soonest sched_rearm sched_pump order_issued bootstrap_delay \
 	account_done; do
@@ -27,9 +29,13 @@ for fn in sched_classic_note sched_rescan sched_past_mark sched_recheck sweep_in
 	start=$(slice_find_start "$DRIVER" "$name")
 	slice_function "$DRIVER" "$start" "$name" >>"$BUILD/sched_rearm.inc"
 done
-name=ngx_autocert_sched_pump_runtime
-start=$(slice_find_start "$DRIVER" "$name")
-slice_function "$DRIVER" "$start" "$name" >"$BUILD/runtime_pump.inc"
+sed -n '/^#define NGX_AUTOCERT_SHARED_WAIT[[:space:]].*30 /p;
+	/^#define NGX_AUTOCERT_SHARED_PUBLISH_WAIT[[:space:]]/p' "$DRIVER" >"$BUILD/runtime_pump.inc"
+for fn in shared_later order_publishing sched_pump_runtime; do
+	name="ngx_autocert_$fn"
+	start=$(slice_find_start "$DRIVER" "$name")
+	slice_function "$DRIVER" "$start" "$name" >>"$BUILD/runtime_pump.inc"
+done
 
 INC=(-I"$ROOT/src" -I"$BUILD")
 for path in src/core src/event src/event/modules src/os/unix src/http \

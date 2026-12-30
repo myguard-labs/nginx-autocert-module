@@ -1,8 +1,9 @@
-# sync-sha: f5963d4ac387b1032eca0ef3101b4f5f69e6a5f5fbafad37965946d8219b059e
+# sync-sha: 00aa9f308dc5fdcd6901b6ef1cac1c43921de434ed56195d49907e8e75a2d922
 name: Fuzzing
 
 # Fast fuzz regression — 30s/target on the JSON + HTTP + base64url ACME parsers
-# (+ fuzz.dict). Called by ci.yml on every PR, and dispatchable standalone.
+# and on the sealed records and the replies of a shared store (+ fuzz.dict).
+# Called by ci.yml on every PR, and dispatchable standalone.
 #
 # Deep coverage (FUZZ_SECS, 3600s default) lives in ci-deep.yml, on the
 # path only. This member carries no `needs:`, so it runs in the first wave beside
@@ -29,7 +30,7 @@ permissions:
   contents: read
 
 jobs:
-  # ── Short fuzz regression — all three parser targets, 30s each ────────────
+  # ── Short fuzz regression — all five targets, 30s each ────────────
   fuzz-regression:
     name: Fuzz regression (30s/target)
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
@@ -46,7 +47,7 @@ jobs:
       - name: Install clang + libFuzzer
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang libssl-dev
 
       - name: Build fuzz targets
         run: bash ci/fuzz/build.sh "$GITHUB_WORKSPACE/fuzz"
@@ -75,7 +76,7 @@ jobs:
           BIN="$GITHUB_WORKSPACE/fuzz"
           DATA="$GITHUB_WORKSPACE/ci/fuzz"
           cd "$DATA"
-          for t in json:corpus http:corpus_http b64:corpus_b64; do
+          for t in json:corpus http:corpus_http b64:corpus_b64 seal:corpus_seal kv_reply:corpus_kv_reply; do
             name=${t%%:*}; corp=${t##*:}
             [ -d "$DATA/${corp}" ] || { echo "❌ corpus $DATA/${corp} missing"; exit 1; }
             echo "== fuzz_${name} (30s) =="

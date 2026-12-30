@@ -1,4 +1,4 @@
-# sync-sha: 330dde676c7a9ad8382682b9d878c0ac6cc9a10f43c25421692f677c5836b67c
+# sync-sha: 7df1eaf33ac678339ed7c4eef130ae43ee59551584f8d6634e50f14f5022aefa
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -469,7 +469,7 @@ jobs:
           BIN=objs/nginx
           test -x "$BIN"
           PREFIX=/tmp/guard; mkdir -p "$PREFIX/conf" "$PREFIX/logs"
-          for dir in autocert_test_challenge autocert_test_alpn autocert_test_resolv_conf; do
+          for dir in autocert_test_challenge autocert_test_alpn autocert_test_resolv_conf autocert_test_kv; do
             cat > "$PREFIX/conf/nginx.conf" <<EOF
           load_module $PWD/objs/ngx_http_autocert_module.so;
           events {}
@@ -639,7 +639,7 @@ jobs:
       - name: Setup build deps
         uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
         with:
-          packages: build-essential libssl-dev
+          packages: build-essential libssl-dev redis-server redis-tools
 
       - name: Test coverage workload paths and failures
         run: python3 ci/tests/unit/test_coverage_workload.py
@@ -654,7 +654,23 @@ jobs:
         env:
           NGX_BUILD_DIR: ${{ github.workspace }}/${{ needs.resolve.outputs.nginx_dir }}
           WORKER_CACHE_STRICT: ${{ github.event.pull_request.head.repo.fork && '0' || '1' }}
+          # Run the Lua scripts of the shared store against a real Redis.
+          SHARED_STORE_REDIS: "1"
         run: bash ci/tests/unit/run.sh
+
+      - name: Run the seal unit test as root
+        env:
+          NGX_BUILD_DIR: ${{ github.workspace }}/${{ needs.resolve.outputs.nginx_dir }}
+          UNIT_BUILD_DIR: ${{ runner.temp }}/seal-root-build
+        run: |
+          # The wrong-owner check in test_seal.c runs only as root. Its build
+          # dir is outside the workspace and is removed here, so no root-owned
+          # file stays where later steps or checkouts look.
+          rc=0
+          sudo env NGX_BUILD_DIR="$NGX_BUILD_DIR" UNIT_BUILD_DIR="$UNIT_BUILD_DIR" \
+            bash ci/tests/unit/test_seal.sh || rc=$?
+          sudo rm -rf "$UNIT_BUILD_DIR"
+          exit "$rc"
 
   # Same 12-binary unit suite as `unit-tests` above, rebuilt and relinked
   # under ASan+UBSan (SANITIZE=1, ci/tests/unit/run.sh) so a heap/UB defect
@@ -677,7 +693,7 @@ jobs:
       - name: Setup build deps
         uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
         with:
-          packages: build-essential libssl-dev
+          packages: build-essential libssl-dev redis-server redis-tools
 
       - name: Download nginx build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -689,6 +705,8 @@ jobs:
         env:
           NGX_BUILD_DIR: ${{ github.workspace }}/${{ needs.resolve.outputs.nginx_dir }}
           WORKER_CACHE_STRICT: ${{ github.event.pull_request.head.repo.fork && '0' || '1' }}
+          # Run the Lua scripts of the shared store against a real Redis.
+          SHARED_STORE_REDIS: "1"
           SANITIZE: "1"
         run: bash ci/tests/unit/run.sh
 
@@ -747,11 +765,11 @@ jobs:
         with:
           packages: libpcre2-8-0
 
-      - name: Install python cryptography for the mock CAs
+      - name: Install python cryptography for the mock CAs and redis-server
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y python3-cryptography
+          sudo apt-get install -y python3-cryptography redis-server
 
       - name: Test mock CA readiness with runner proxy settings
         run: python3 ci/tests/e2e/test-mock-ca-readiness.py

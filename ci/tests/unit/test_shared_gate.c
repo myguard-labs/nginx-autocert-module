@@ -1,0 +1,2228 @@
+/*
+ * Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Execute the shipped code between the scheduler and the shared store: who may
+ * order, what a record of another host does, and how each order ends its claim.
+ * The session, the requests to the CA, the registry and the files are modelled.
+ */
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_event.h>
+#include "ngx_http_autocert_conf.h"
+#include "ngx_http_autocert_crypto.h"
+#include "ngx_autocert_shared.h"
+#include "ngx_autocert_account.h"
+#include "ngx_autocert_alpn.h"
+#include "ngx_autocert_answers.h"
+#include "ngx_autocert_ari.h"
+#include "ngx_autocert_challenge.h"
+#include "ngx_autocert_metrics.h"
+#include "ngx_autocert_order.h"
+#include "ngx_autocert_pqdue.h"
+#include "ngx_autocert_ratecap.h"
+#include "ngx_autocert_requests.h"
+#include "ngx_autocert_shared_store.h"
+#include "ngx_autocert_json.h"
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define T0      1700000000
+#define DAY     86400
+#define P256    NGX_HTTP_AUTOCERT_KEY_P256
+#define WINDOW  (28 * DAY)      /* renew_before; a pair lives 90 days */
+#define JITTER  7
+#define NEW_KEY    "NEW KEY"
+#define NEW_CHAIN  "NEW CHAIN"
+
+typedef struct {
+    time_t                       next_eligible;
+    ngx_uint_t                   fails;
+} ngx_autocert_backoff_t;
+
+typedef struct ngx_autocert_ca_state_s ngx_autocert_ca_state_t;
+
+#include "shared_gate_defs.inc"
+
+struct ngx_autocert_ca_state_s {
+    ngx_autocert_ca_entry_t     *entry;
+    ngx_autocert_account_t      *account;
+    time_t                       pqc_retry_after;
+    ngx_autocert_backoff_t      *backoff;
+    ngx_uint_t                   backoff_n, backoff_nkt;
+    ngx_autocert_ari_classic_t  *classic_ari;
+    ngx_autocert_pqc_attempt_t  *pqc;
+};
+
+typedef struct {
+    void        (*done)(void *data, ngx_int_t rc);
+    void         *data;
+    ngx_uint_t    id;
+    ngx_uint_t    refresh;      /* a declined refresh keeps its id */
+} test_publication_t;
+
+/* The session of the shared store: claimed is 1 while it renews a claim. */
+struct ngx_autocert_shared_s {
+    ngx_autocert_shared_job_t   *job;
+    ngx_uint_t                   claimed;
+    ngx_uint_t                   lost;
+    ngx_uint_t                   publishing, answer_id;
+    test_publication_t           answers[2];
+    ngx_autocert_shared_answers_pt watch;
+    void                        *watch_data;
+};
+
+struct ngx_autocert_answers_s {
+    ngx_uint_t   (*own_token)(ngx_str_t *token);
+};
+
+volatile ngx_time_t          *ngx_cached_time;
+volatile ngx_msec_t           ngx_current_msec;
+volatile ngx_cycle_t         *ngx_cycle;
+static ngx_time_t             clock_now;
+static ngx_log_t              test_log;
+static ngx_cycle_t            cycle;
+static ngx_autocert_conf_t    conf;
+static ngx_int_t              conf_rc;
+
+static ngx_autocert_ca_entry_t   entry;
+static ngx_autocert_account_t    account;
+static ngx_autocert_backoff_t    backoff[3];
+static ngx_autocert_pqc_attempt_t attempt;
+static ngx_autocert_ca_state_t   states[1];
+static ngx_autocert_ca_state_t  *ngx_autocert_ca_states = states;
+static ngx_autocert_order_t     *ngx_autocert_order, *ngx_autocert_pqc_paused;
+static ngx_pool_t  *ngx_autocert_order_pool, *ngx_autocert_pqc_paused_pool;
+static ngx_pool_t  *ngx_autocert_ari_pool, *ngx_autocert_pqc_account_pool;
+static ngx_autocert_account_t   *ngx_autocert_pqc_account;
+static ngx_uint_t  ngx_autocert_sched_runtime, ngx_autocert_sched_cur_ca,
+    ngx_autocert_sched_cur, ngx_autocert_sched_ca, ngx_autocert_sched_index,
+    ngx_autocert_sched_kt, ngx_autocert_sched_mark_ca,
+    ngx_autocert_sched_mark_index, ngx_autocert_sched_mark_kt,
+    ngx_autocert_sched_replayed, ngx_autocert_ari_starting,
+    ngx_autocert_order_claimed, ngx_autocert_sched_waiting,
+    ngx_autocert_pqc_ca, ngx_autocert_pqc_index,
+    ngx_autocert_runtime_poll_order, ngx_autocert_test_seeded,
+    ngx_autocert_test_alpn_seeded, ngx_autocert_test_runtime_seeded;
+static time_t  ngx_autocert_sched_classic_at, ngx_autocert_sched_due_at;
+static ngx_autocert_shared_t      *ngx_autocert_shared;
+static ngx_autocert_shared_job_t   ngx_autocert_order_job;
+static ngx_autocert_answers_t     *ngx_autocert_answers, copier;
+static ngx_autocert_order_answer_t ngx_autocert_order_answers[2];
+static ngx_autocert_order_t       *ngx_autocert_answer_full;
+static ngx_event_t ngx_autocert_kick_timer, ngx_autocert_sched_timer,
+    ngx_autocert_runtime_timer;
+static ngx_cycle_t               *ngx_autocert_cycle;
+static time_t                     ngx_autocert_sched_window;
+static int                        ngx_autocert_lock_fd = -1;
+ngx_pid_t                         ngx_pid;
+
+/* The stored pair, and how it reads. */
+static struct {
+    time_t      not_before, not_after;
+    ngx_int_t   read_rc, path_rc;
+    int         key_id;
+} pair;
+
+/* How the parts around the driver answer. */
+static struct {
+    ngx_int_t   claim, start, import, issuance, publish, add_answer;
+    ngx_uint_t  no_session, no_copier, alpn_busy;
+    ngx_uint_t  end_inline, parked, park_fails, native_ca;
+    ngx_uint_t  quit, terminate, exiting;
+} does;
+
+/* What the driver did since the last reset(). */
+static struct {
+    unsigned    claims, releases, holds, starts, resumes, imports, metrics;
+    unsigned    fail_records, markers, turns, parks, tightens;
+    unsigned    publishes, wiped, settles, pq_metrics;
+    unsigned    copies, watches, drops, locks, adds, removes, delays, posts;
+    unsigned    told_busy, told_full;
+    time_t      not_before, not_after;      /* as published */
+    ngx_msec_t  hold_ms;
+    ngx_int_t   settle_rc;
+    ngx_uint_t  hold_fails, node_state;
+    time_t      node_hold;
+    unsigned    told_warn, told_err, told_none, told_foreign, told_lost;
+    unsigned    told_warn_foreign;
+    unsigned    told_large, told_unpublished;
+} did;
+
+static ngx_autocert_shared_t   session;
+static unsigned                checks, failures;
+static const char             *at = "";
+
+#define CHECK(cond, message)                                                \
+    do {                                                                    \
+        checks++;                                                           \
+        if (!(cond)) {                                                      \
+            printf("FAIL: %s: %s (line %d)\n", at, message, __LINE__);      \
+            failures++;                                                     \
+        }                                                                   \
+    } while (0)
+
+/* For what the next lines use: a CHECK that fails does not stop. */
+#define REQUIRE(cond, message)                                              \
+    do {                                                                    \
+        unsigned  before = failures;                                        \
+        CHECK(cond, message);                                               \
+        if (failures != before) {                                           \
+            exit(1);                                                        \
+        }                                                                   \
+    } while (0)
+
+#define ngx_quit       does.quit
+#define ngx_terminate  does.terminate
+#define ngx_exiting    does.exiting
+#undef ngx_random
+#define ngx_random()   JITTER   /* below the most, SHARED_WAIT / 3 */
+
+
+void
+ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
+    const char *fmt, ...)
+{
+    (void) log; (void) err;
+
+    if (strstr(fmt, "shared store is down, ordering \"%V\" without a claim")) {
+        did.told_warn++;
+        CHECK(level == NGX_LOG_WARN, "an order without a claim is a warning");
+    }
+    if (strstr(fmt, "record in the shared store cannot be opened, ordering "
+                    "\"%V\" without a claim"))
+    {
+        did.told_warn_foreign++;
+        CHECK(level == NGX_LOG_WARN, "an order without a claim is a warning");
+    }
+    if (strstr(fmt, "has no certificate")) {
+        did.told_none++;
+        CHECK(level == NGX_LOG_ERR, "no certificate, no order: an error");
+    }
+    if (strstr(fmt, "sealed with another key")) {
+        did.told_foreign++;
+        CHECK(level == NGX_LOG_ERR, "a key we lack is an error");
+    }
+    if (strstr(fmt, "lost the claim")) {
+        did.told_lost++;
+        CHECK(level == NGX_LOG_WARN, "a lost claim is a warning");
+    }
+    if (strstr(fmt, "another host is validating")) {
+        did.told_busy++;
+        CHECK(level == NGX_LOG_INFO, "busy is informational");
+    }
+    if (strstr(fmt, "has no room for a challenge answer")) {
+        did.told_full++;
+        CHECK(level == NGX_LOG_WARN, "a full answer list is a warning");
+    }
+    if (strstr(fmt, "is too large for the shared store")) {
+        did.told_large++;
+        CHECK(level == NGX_LOG_INFO, "a certificate that is too large is no "
+              "trouble");
+    }
+    if (strstr(fmt, "could not be published to the shared store")) {
+        did.told_unpublished++;
+        CHECK(level == NGX_LOG_WARN, "a publish that fails is a warning");
+    }
+    did.told_err += level == NGX_LOG_ERR;
+}
+
+
+/* The session. */
+
+static void
+wipe(ngx_autocert_seal_record_t *rec)
+{
+    if (rec->plain.data != NULL) {
+        memset(rec->plain.data, 0, rec->plain.len);
+    }
+    ngx_memzero(rec, sizeof(ngx_autocert_seal_record_t));
+}
+
+
+void
+ngx_autocert_seal_wipe(ngx_autocert_seal_record_t *rec)
+{
+    wipe(rec);
+}
+
+
+/* As the real one: the record is wiped, so the job must still be there. */
+static void
+end_job(ngx_autocert_shared_t *sh)
+{
+    if (sh->job != NULL) {
+        wipe(&sh->job->rec);
+    }
+    sh->job = NULL;
+    sh->claimed = 0;
+}
+
+
+ngx_int_t
+ngx_autocert_shared_claim(ngx_autocert_shared_t *sh,
+    ngx_autocert_shared_job_t *job, ngx_str_t *ca, ngx_uint_t rsa,
+    ngx_str_t *name)
+{
+    did.claims++;
+    CHECK(sh->job == NULL, "one job at a time");
+    CHECK(job->pool == ngx_autocert_order_pool && job->pool != NULL
+          && job->handler != NULL && job->data == ngx_autocert_order,
+          "a complete job");
+    CHECK(ca->data == entry.ca_conf.ca.data && !rsa
+          && name->len == sizeof("a.example.com") - 1
+          && memcmp(name->data, "a.example.com", name->len) == 0,
+          "the CA, key type and name of the order");
+
+    if (sh->publishing) {
+        return NGX_BUSY;
+    }
+    if (does.claim == NGX_OK) {
+        job->pending = 2;
+        sh->job = job;
+    }
+    return does.claim;
+}
+
+
+ngx_uint_t
+ngx_autocert_shared_held(ngx_autocert_shared_t *sh)
+{
+    return sh->claimed && !sh->lost;
+}
+
+
+void
+ngx_autocert_shared_release(ngx_autocert_shared_t *sh)
+{
+    REQUIRE(sh != NULL && sh->job != NULL && sh->claimed, "a claim to release");
+    did.releases++;
+    end_job(sh);
+}
+
+
+void
+ngx_autocert_shared_hold(ngx_autocert_shared_t *sh, ngx_msec_t ms,
+    ngx_uint_t fails)
+{
+    REQUIRE(sh != NULL && sh->job != NULL && sh->claimed, "a claim to hold");
+    did.holds++;
+    did.hold_ms = ms;
+    did.hold_fails = fails;
+    end_job(sh);
+}
+
+
+ngx_uint_t
+ngx_autocert_shared_publishing(ngx_autocert_shared_t *sh)
+{
+    return sh->publishing;
+}
+
+
+/* As the real one: the key is read here and not later, the job ends in every
+ * case, and without a validity there is nothing to send. */
+ngx_int_t
+ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
+    ngx_autocert_shared_job_t *job, ngx_str_t *key_pem, ngx_str_t *chain,
+    time_t not_before, time_t not_after)
+{
+    REQUIRE(sh != NULL && job == &ngx_autocert_order_job && sh->job == job
+            && sh->claimed, "a claim to publish under");
+    if (does.native_ca) {
+        BIO       *kb = BIO_new_mem_buf(key_pem->data, (int) key_pem->len);
+        BIO       *cb = BIO_new_mem_buf(chain->data, (int) chain->len);
+        EVP_PKEY  *key = kb == NULL ? NULL : PEM_read_bio_PrivateKey(kb, NULL,
+                                                                  NULL, NULL);
+        X509      *cert = cb == NULL ? NULL : PEM_read_bio_X509(cb, NULL,
+                                                             NULL, NULL);
+
+        CHECK(key != NULL && cert != NULL
+              && X509_check_private_key(cert, key) == 1,
+              "publication copies the completed native pair before pool free");
+        EVP_PKEY_free(key);
+        X509_free(cert);
+        BIO_free(kb);
+        BIO_free(cb);
+    } else {
+        CHECK(key_pem->len == sizeof(NEW_KEY) - 1
+              && memcmp(key_pem->data, NEW_KEY, sizeof(NEW_KEY) - 1) == 0,
+              "the key of the order, before it is wiped");
+        CHECK(chain->len == sizeof(NEW_CHAIN) - 1
+              && memcmp(chain->data, NEW_CHAIN, sizeof(NEW_CHAIN) - 1) == 0,
+              "the chain of the order");
+    }
+    did.publishes++;
+    did.not_before = not_before;
+    did.not_after = not_after;
+    end_job(sh);
+    if (not_after == 0) {
+        return NGX_ERROR;
+    }
+    sh->publishing = does.publish == NGX_OK;
+    return does.publish;
+}
+
+
+ngx_autocert_shared_t *
+ngx_autocert_shared_create(ngx_cycle_t *c, ngx_autocert_shared_conf_t *config,
+    ngx_resolver_t *resolver)
+{
+    CHECK(c == &cycle && config == conf.shared && resolver == conf.resolver,
+          "session uses the active config");
+    return does.no_session ? NULL : &session;
+}
+
+
+void
+ngx_autocert_shared_watch(ngx_autocert_shared_t *sh,
+    ngx_autocert_shared_answers_pt cb, void *data)
+{
+    CHECK(sh == &session, "the live shared session watches");
+    sh->watch = cb;
+    sh->watch_data = data;
+    did.watches += cb != NULL;
+}
+
+
+ngx_autocert_answers_t *
+ngx_autocert_answers_create(ngx_log_t *log, ngx_shm_zone_t *http,
+    ngx_shm_zone_t *alpn, ngx_uint_t (*own_token)(ngx_str_t *token))
+{
+    CHECK(log == &test_log && http == conf.challenge_zone
+          && alpn == conf.alpn_zone, "copier uses the configured local zones");
+    did.copies++;
+    copier.own_token = own_token;
+    return does.no_copier ? NULL : &copier;
+}
+
+
+void
+ngx_autocert_answers_apply(void *data, ngx_uint_t n,
+    ngx_autocert_shared_answer_t *answers)
+{
+    (void) n; (void) answers;
+    CHECK(data == &copier && did.drops == 0, "watcher applies to a live copier");
+}
+
+
+void
+ngx_autocert_answers_destroy(ngx_autocert_answers_t *copied)
+{
+    CHECK(copied == &copier && session.watch == NULL && did.locks == 0,
+          "the watcher is detached and the lock is held while removing copies");
+    did.drops++;
+}
+
+
+ngx_int_t
+ngx_autocert_shared_answer_add(ngx_autocert_shared_t *sh,
+    ngx_autocert_shared_answer_t *answer,
+    void (*done)(void *data, ngx_int_t rc), void *data, ngx_uint_t *id)
+{
+    ngx_autocert_order_t  *order = data;
+    test_publication_t    *publication = &sh->answers[order->pqc != 0];
+
+    CHECK(sh == &session && publication->id == 0
+          && answer->name.data == order->domain.data
+          && answer->challenge == order->challenge
+          && answer->keyauth.data == order->keyauth.data,
+          "answer submitted with its owning order and active challenge");
+    did.adds++;
+    if (does.add_answer != NGX_OK) {
+        return does.add_answer;
+    }
+    *id = ++sh->answer_id;
+    publication->id = *id;
+    publication->done = done;
+    publication->data = data;
+    return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_autocert_shared_answer_refresh(ngx_autocert_shared_t *sh, ngx_uint_t id,
+    void (*done)(void *data, ngx_int_t rc), void *data)
+{
+    test_publication_t *publication = &session.answers[0];
+
+    CHECK(sh == &session && publication->id == id && id != 0
+          && publication->done == NULL && publication->data == data,
+          "confirmation addresses the accepted claimed answer");
+    if (does.add_answer != NGX_OK) {
+        return does.add_answer;
+    }
+    publication->done = done;
+    publication->refresh = 1;
+    return NGX_OK;
+}
+
+
+void
+ngx_autocert_shared_answer_remove(ngx_autocert_shared_t *sh, ngx_uint_t id)
+{
+    ngx_uint_t  i;
+
+    CHECK(sh == &session && id != 0, "remove from the owning session");
+    for (i = 0; i < 2; i++) {
+        if (sh->answers[i].id == id) {
+            did.removes++;
+            ngx_memzero(&sh->answers[i], sizeof(sh->answers[i]));
+            return;
+        }
+    }
+    CHECK(0, "remove only a live id");
+}
+
+
+static ngx_uint_t
+complete_share(ngx_uint_t pqc, ngx_uint_t id, ngx_int_t rc)
+{
+    test_publication_t  *publication = &session.answers[pqc];
+    test_publication_t   pending = *publication;
+
+    if (id == 0 || pending.id != id || pending.done == NULL) {
+        return 0;
+    }
+    publication->done = NULL;
+
+    if (!pending.refresh && (rc == NGX_BUSY || rc == NGX_DECLINED)) {
+        ngx_memzero(publication, sizeof(*publication));
+    }
+
+    pending.done(pending.data, rc);
+    return 1;
+}
+
+
+void
+ngx_autocert_shared_destroy(ngx_autocert_shared_t *sh)
+{
+    if (sh != NULL) {
+        CHECK(sh->watch == NULL && ngx_autocert_answers == NULL
+              && did.locks == 0, "copies are gone before session and lock");
+        ngx_memzero(sh->answers, sizeof(sh->answers));
+        end_job(sh);
+        sh->publishing = 0;
+    }
+}
+
+
+/* The order. */
+
+static void ngx_autocert_order_issued(ngx_autocert_order_t *order,
+    ngx_int_t rc);
+static ngx_int_t ngx_autocert_order_launch(ngx_autocert_order_t *order);
+static void ngx_autocert_order_unpublish(ngx_autocert_order_t *order);
+static void ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc);
+static void ngx_autocert_pqc_pause(ngx_autocert_order_t *order);
+static ngx_int_t ngx_autocert_pqc_resume(ngx_autocert_order_t *order);
+static ngx_int_t ngx_autocert_start_order_for(ngx_cycle_t *c,
+    ngx_autocert_conf_t *acf, ngx_autocert_ca_state_t *state, ngx_str_t *name,
+    ngx_uint_t key_type, ngx_uint_t runtime, ngx_uint_t pqc);
+
+
+static void
+ngx_autocert_order_delay(ngx_autocert_order_t *order, ngx_msec_t delay)
+{
+    CHECK(order->answer_shared && delay == 5000,
+          "a confirmed answer defers the challenge response");
+    did.delays++;
+}
+
+
+static ngx_int_t
+ngx_autocert_order_respond(ngx_autocert_order_t *order)
+{
+    CHECK(order->answer_shared, "an uncertain unclaimed answer may continue");
+    did.posts++;
+    return NGX_OK;
+}
+static ngx_int_t ngx_autocert_order_may_commit(ngx_autocert_order_t *order);
+static ngx_int_t native_resume(ngx_autocert_order_t *order, ngx_str_t *url,
+    EVP_PKEY *key, time_t parked_at);
+static void ngx_autocert_shared_claimed(void *data,
+    ngx_autocert_shared_rc_e rc);
+
+
+static ngx_int_t
+started(ngx_autocert_order_t *order)
+{
+    CHECK(ngx_autocert_order_job.rec.plain.data == NULL,
+          "no key of a record is left in memory");
+
+    if (does.start != NGX_OK) {
+        return does.start;
+    }
+    if (does.end_inline) {
+        ngx_autocert_order_issued(order, NGX_ERROR);
+        return NGX_OK;
+    }
+    order->pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, order->log);
+    if (order->pool == NULL) {
+        abort();
+    }
+    order->cert_key_pem.len = sizeof(NEW_KEY) - 1;
+    order->cert_key_pem.data = ngx_palloc(order->pool, sizeof(NEW_KEY) - 1);
+    ngx_memcpy(order->cert_key_pem.data, NEW_KEY, sizeof(NEW_KEY) - 1);
+    ngx_str_set(&order->cert_chain, NEW_CHAIN);
+    return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_autocert_order_start(ngx_autocert_order_t *order)
+{
+    did.starts++;
+    return started(order);
+}
+
+
+ngx_int_t
+ngx_autocert_order_resume(ngx_autocert_order_t *order, ngx_str_t *url,
+    EVP_PKEY *key, time_t parked_at)
+{
+    (void) url; (void) key; (void) parked_at;
+    did.resumes++;
+    if (does.native_ca) {
+        return native_resume(order, url, key, parked_at);
+    }
+    return started(order);
+}
+
+
+ngx_int_t
+ngx_autocert_order_import(ngx_autocert_order_t *order, ngx_str_t *key,
+    ngx_str_t *chain)
+{
+    ngx_autocert_seal_header_t  *header = &ngx_autocert_order_job.rec.header;
+
+    (void) order;
+    did.imports++;
+    CHECK(key->len == 3 && memcmp(key->data, "KEY", 3) == 0
+          && chain->len == 5 && memcmp(chain->data, "CHAIN", 5) == 0,
+          "the key and chain of the record");
+    if (does.import == NGX_OK) {
+        pair.read_rc = NGX_OK;
+        pair.key_id = EVP_PKEY_EC;
+        pair.not_before = header->not_before;
+        pair.not_after = header->not_after;
+    }
+    return does.import;
+}
+
+
+void
+ngx_autocert_order_free(ngx_autocert_order_t *order)
+{
+    CHECK(order->pqc || session.job == NULL, "the claim ends before its order");
+    ngx_autocert_order_unpublish(order);
+    if (order->pool != NULL) {
+        if (does.native_ca) {
+            EVP_PKEY_free(order->cert_key);
+            order->cert_key = NULL;
+        }
+        ngx_memzero(order->cert_key_pem.data, order->cert_key_pem.len);
+        did.wiped++;
+        ngx_destroy_pool(order->pool);
+        order->pool = NULL;
+    }
+}
+
+
+/* The files. */
+
+static ngx_int_t
+ngx_autocert_name_paths(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, u_char *path, u_char *key_path)
+{
+    (void) c; (void) acf; (void) name; (void) key_type;
+    path[0] = key_path[0] = '\0';
+    return pair.path_rc;
+}
+
+
+ngx_int_t
+ngx_http_autocert_cert_not_after(const char *path, time_t *out,
+    ngx_http_autocert_leaf_info_t *info, const ngx_str_t *verify_name,
+    const char *key_path, ngx_log_t *log)
+{
+    (void) path; (void) key_path; (void) log;
+    CHECK(verify_name != NULL, "the pair must be for this name");
+    if (pair.read_rc != NGX_OK) {
+        return pair.read_rc;
+    }
+    ngx_memzero(info, sizeof(ngx_http_autocert_leaf_info_t));
+    info->key_id = pair.key_id;
+    info->not_before = pair.not_before;
+    *out = pair.not_after;
+    return NGX_OK;
+}
+
+
+static ngx_uint_t
+ngx_autocert_name_due(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, time_t *next_at)
+{
+    time_t  due = pair.not_after
+                  - ngx_autocert_renew_window(acf->renew_before,
+                                              pair.not_before, pair.not_after);
+
+    (void) c; (void) name; (void) key_type;
+    if (pair.read_rc != NGX_OK || due <= ngx_time()) {
+        return 1;
+    }
+    *next_at = due;
+    return 0;
+}
+
+
+/* The accounts here have no renewalInfo: as the real one without a hint. */
+static ngx_int_t
+ngx_autocert_classic_check(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_autocert_ca_state_t *state, ngx_str_t *name, ngx_uint_t key_type,
+    ngx_autocert_ari_classic_t *hint, ngx_uint_t runtime, time_t *next_at)
+{
+    CHECK(state->account->renewal_info_url.len == 0 && hint == NULL
+          && !runtime, "no renewal information to ask for");
+    return ngx_autocert_name_due(c, acf, name, key_type, next_at);
+}
+
+
+/* The registry and the rest of the driver. */
+
+ngx_int_t
+ngx_autocert_get_conf(ngx_cycle_t *c, ngx_autocert_conf_t *out)
+{
+    (void) c;
+    *out = conf;
+    return conf_rc;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_set_state(ngx_shm_zone_t *zone, ngx_str_t *host,
+    ngx_uint_t state, time_t next_eligible)
+{
+    (void) zone; (void) host;
+    did.node_state = state;
+    did.node_hold = next_eligible;
+    return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_defer_reuse(ngx_shm_zone_t *zone, ngx_str_t *host,
+    time_t next_eligible)
+{
+    return ngx_autocert_requests_set_state(zone, host,
+               NGX_AUTOCERT_REQ_REQUESTED, next_eligible);
+}
+
+
+ngx_int_t
+ngx_autocert_requests_record_issuance(ngx_shm_zone_t *zone, ngx_str_t *host,
+    time_t next_eligible)
+{
+    if (does.issuance != NGX_OK) {
+        return does.issuance;
+    }
+    return ngx_autocert_requests_set_state(zone, host, NGX_AUTOCERT_REQ_ISSUED,
+                                           next_eligible);
+}
+
+
+void
+ngx_autocert_metrics_order_done(ngx_cycle_t *c, ngx_str_t *name,
+    ngx_uint_t key_type, ngx_int_t rc)
+{
+    (void) c; (void) name; (void) key_type; (void) rc;
+    did.metrics++;
+}
+
+
+static void
+ngx_autocert_runtime_marker_write(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_str_t *host)
+{
+    (void) c; (void) acf; (void) host;
+    did.markers++;
+}
+
+
+static void
+ngx_autocert_rt_fail_record(ngx_str_t *host, time_t now)
+{
+    (void) host; (void) now;
+    did.fail_records++;
+}
+
+
+static void
+ngx_autocert_rt_order_accounted(ngx_autocert_order_t *order)
+{
+    (void) order;
+}
+
+
+static void
+ngx_autocert_account_settle(ngx_autocert_account_t *acct, ngx_int_t rc)
+{
+    CHECK(acct == &account, "the account of the order");
+    did.settles++;
+    did.settle_rc = rc;
+}
+
+
+void
+ngx_autocert_account_free(ngx_autocert_account_t *acct)
+{
+    (void) acct;
+}
+
+
+ngx_str_t
+ngx_autocert_alpn_name(const ngx_str_t *identifier, u_char *buf)
+{
+    (void) buf;
+    return *identifier;
+}
+
+
+ngx_uint_t
+ngx_autocert_alpn_busy(ngx_shm_zone_t *zone, ngx_str_t *domain)
+{
+    (void) zone; (void) domain;
+    return does.alpn_busy;
+}
+
+
+ngx_int_t
+ngx_autocert_alpn_release(ngx_shm_zone_t *zone, ngx_str_t *domain, uint64_t id)
+{
+    (void) zone; (void) domain; (void) id;
+    return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_autocert_challenge_remove(ngx_shm_zone_t *zone, ngx_str_t *token)
+{
+    (void) zone; (void) token;
+    return NGX_OK;
+}
+
+
+static ngx_uint_t
+ngx_autocert_pqc_alpn_busy(const ngx_autocert_conf_t *acf, const ngx_str_t *name)
+{
+    (void) acf; (void) name;
+    return 0;
+}
+
+
+static void
+ngx_autocert_sched_order_done(ngx_cycle_t *c)
+{
+    CHECK(c == &cycle && ngx_autocert_order == NULL
+          && ngx_autocert_order_pool == NULL && !ngx_autocert_order_claimed,
+          "the slot is free for the next name");
+    did.turns++;
+}
+
+
+static void
+ngx_autocert_sched_tighten(void)
+{
+    did.tightens++;
+}
+
+
+void
+ngx_autocert_metrics_pq_order_done(ngx_cycle_t *c, ngx_str_t *name, ngx_int_t rc)
+{
+    (void) c; (void) name; (void) rc;
+    did.pq_metrics++;
+}
+
+
+static ngx_uint_t
+ngx_autocert_pqc_due(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_autocert_pqc_attempt_t *try)
+{
+    (void) c; (void) acf; (void) name; (void) try;
+    return NGX_AUTOCERT_PQC_NOT_DUE;
+}
+
+
+static void
+ngx_autocert_sched_rescan(void)
+{
+}
+
+
+static void
+ngx_autocert_sched_pump(ngx_cycle_t *c)
+{
+    (void) c;
+}
+
+
+static ngx_int_t
+ngx_autocert_pqc_candidate(ngx_autocert_order_t *order, ngx_uint_t variant,
+    const ngx_autocert_pqc_validation_t *validation)
+{
+    (void) order; (void) variant; (void) validation;
+    return NGX_OK;
+}
+
+
+static ngx_autocert_parked_t  *parked_slot;
+static ngx_autocert_parked_t  *ngx_autocert_parked[NGX_AUTOCERT_PARKED_MAX];
+static ngx_int_t native_parked_add(ngx_autocert_order_t *order);
+static ngx_autocert_parked_t **native_parked_find(ngx_autocert_ca_state_t *state,
+    ngx_str_t *name, ngx_uint_t key_type);
+static void native_parked_drop(time_t age);
+
+
+static ngx_int_t
+ngx_autocert_parked_add(ngx_autocert_order_t *order)
+{
+    (void) order;
+    did.parks++;
+    if (does.native_ca) {
+        return native_parked_add(order);
+    }
+    return does.park_fails ? NGX_ERROR : NGX_OK;
+}
+
+
+static ngx_autocert_parked_t **
+ngx_autocert_parked_find(ngx_autocert_ca_state_t *state, ngx_str_t *name,
+    ngx_uint_t key_type)
+{
+    (void) name; (void) key_type;
+    if (does.native_ca) {
+        return native_parked_find(state, name, key_type);
+    }
+    CHECK(state == &states[0], "the CA of the order");
+    if (!does.parked) {
+        return NULL;
+    }
+    parked_slot = calloc(1, sizeof(ngx_autocert_parked_t));
+    return &parked_slot;
+}
+
+
+static void
+ngx_autocert_parked_drop(time_t age)
+{
+    (void) age;
+    if (does.native_ca) {
+        native_parked_drop(age);
+    }
+}
+
+
+static void
+ngx_autocert_kick_handler(ngx_event_t *ev)
+{
+    (void) ev;
+    abort();
+}
+
+
+void
+ngx_autocert_metrics_sync(ngx_cycle_t *c)
+{
+    CHECK(c == &cycle, "metrics sync belongs to the active cycle");
+}
+
+
+static void
+ngx_autocert_driver_drop_ca_states(void)
+{
+}
+
+
+static void
+ngx_autocert_driver_cancel_timers(void)
+{
+    ngx_autocert_kick_timer.timer_set = 0;
+}
+
+
+void
+ngx_autocert_acme_cancel_inflight(void)
+{
+}
+
+
+void
+ngx_autocert_driver_init_process(ngx_cycle_t *c)
+{
+    CHECK(c == &cycle && ngx_autocert_lock_fd == -1,
+          "reloaded driver starts after releasing its old lock");
+}
+
+
+static int
+close_driver_lock(int fd)
+{
+    CHECK(fd == 42 && ngx_autocert_answers == NULL
+          && ngx_autocert_shared == NULL && ngx_autocert_order == NULL
+          && ngx_autocert_pqc_paused == NULL, "teardown precedes lock handover");
+    did.locks++;
+    return 0;
+}
+
+
+#undef ngx_autocert_close
+#define ngx_autocert_close close_driver_lock
+#undef ngx_add_timer
+#define ngx_add_timer(ev, delay) ((ev)->timer_set = 1, (void) (delay))
+
+#include "shared_gate.inc"
+#undef ngx_autocert_close
+#define ngx_autocert_close close
+#include "shared_gate_parked_ca.inc"
+
+
+/* Forget what happened, and start with an empty slot and a claim to get. */
+static void
+reset(void)
+{
+    ngx_memzero(&did, sizeof(did));
+    ngx_memzero(&does, sizeof(does));
+    ngx_memzero(&session, sizeof(session));
+    ngx_memzero(backoff, sizeof(backoff));
+    ngx_memzero(&attempt, sizeof(attempt));
+    ngx_memzero(&ngx_autocert_shared_told, sizeof(ngx_autocert_shared_told));
+    states[0].pqc_retry_after = 0;
+    ngx_autocert_shared = &session;
+    ngx_autocert_sched_cur = 1;
+    ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
+    ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
+    conf_rc = NGX_OK;
+}
+
+
+/* A pair of 90 days that has `left` seconds to go. */
+static void
+have_pair(time_t left)
+{
+    pair.path_rc = pair.read_rc = NGX_OK;
+    pair.key_id = EVP_PKEY_EC;
+    pair.not_after = T0 + left;
+    pair.not_before = pair.not_after - 90 * DAY;
+}
+
+
+static ngx_int_t
+launch(ngx_uint_t runtime)
+{
+    ngx_str_t  host = ngx_string("a.example.com");
+
+    return ngx_autocert_start_order_for(&cycle, &conf, &states[0], &host, P256,
+                                        runtime, 0);
+}
+
+
+/* The order that runs, which must be there. */
+static ngx_autocert_order_t *
+running_order(void)
+{
+    REQUIRE(ngx_autocert_order != NULL, "an order runs");
+    return ngx_autocert_order;
+}
+
+
+/* The store answers for the job that waits. */
+static void
+answer(ngx_autocert_shared_rc_e rc, ngx_msec_t wait, ngx_uint_t fails)
+{
+    ngx_autocert_shared_job_t  *job = session.job;
+
+    REQUIRE(job == &ngx_autocert_order_job, "an order waits for its claim");
+    job->pending = 0;
+    job->wait = wait;
+    job->fails = fails;
+    session.claimed = rc == NGX_AUTOCERT_SHARED_ORDER
+                      || rc == NGX_AUTOCERT_SHARED_RECORD;
+    if (!session.claimed) {
+        end_job(&session);
+    }
+    job->handler(job->data, rc);
+}
+
+
+/* End what is left, so that the next case has an empty slot. */
+static void
+clean(void)
+{
+    ngx_autocert_driver_drop_shared();
+    ngx_autocert_driver_drop_order();
+}
+
+
+/* The name is looked at again at `until`, and nobody was asked to order it. */
+static void
+is_held(ngx_uint_t runtime, time_t until)
+{
+    CHECK(ngx_autocert_order == NULL && did.turns == 1, "the turn is over");
+    CHECK(did.starts == 0 && did.resumes == 0, "no order");
+    CHECK(did.metrics == 0 && did.fail_records == 0, "not a failure");
+    CHECK(did.holds == 0, "other hosts are not held");
+    if (runtime) {
+        CHECK(did.node_state == NGX_AUTOCERT_REQ_REQUESTED
+              && did.node_hold == until, "the node waits until then");
+        CHECK(backoff[1].next_eligible == 0, "no configured name is held");
+    } else {
+        CHECK(backoff[1].next_eligible == until && backoff[1].fails == 0,
+              "the name waits until then");
+        CHECK(ngx_autocert_sched_classic_at == until, "a scan comes then");
+        CHECK(did.node_state == 0, "no node changes");
+    }
+}
+
+
+/* What the stored pair is, and whether it lets a host order without a claim. */
+static const struct {
+    const char  *name;
+    time_t       left;
+    ngx_int_t    read_rc, path_rc;
+    int          key_id;
+    ngx_uint_t   usable, urgent;
+} pairs[] = {
+    { "no pair", 0, NGX_DECLINED, NGX_OK, EVP_PKEY_EC, 0, 0 },
+    { "unreadable", 0, NGX_ERROR, NGX_OK, EVP_PKEY_EC, 0, 0 },
+    { "bad pair", 0, NGX_ABORT, NGX_OK, EVP_PKEY_EC, 0, 0 },
+    { "no path", 0, NGX_OK, NGX_DECLINED, EVP_PKEY_EC, 0, 0 },
+    { "RSA pair in the EC slot", 0, NGX_OK, NGX_OK, EVP_PKEY_RSA, 0, 0 },
+    { "just due", WINDOW, NGX_OK, NGX_OK, EVP_PKEY_EC, 1, 0 },
+    { "half", WINDOW / 2, NGX_OK, NGX_OK, EVP_PKEY_EC, 1, 0 },
+    { "above a quarter", WINDOW / 4 + 1, NGX_OK, NGX_OK, EVP_PKEY_EC, 1, 0 },
+    { "a quarter", WINDOW / 4, NGX_OK, NGX_OK, EVP_PKEY_EC, 1, 1 },
+    { "last second", 1, NGX_OK, NGX_OK, EVP_PKEY_EC, 1, 1 },
+    { "expired", -DAY, NGX_OK, NGX_OK, EVP_PKEY_EC, 1, 1 }
+};
+
+/* How the store says no. The last three answer within the launch. */
+static const struct {
+    const char                *name;
+    ngx_int_t                  claim;
+    ngx_uint_t                 session;
+    ngx_autocert_shared_rc_e   rc;
+} nos[] = {
+    { "busy", NGX_OK, 1, NGX_AUTOCERT_SHARED_BUSY },
+    { "down", NGX_OK, 1, NGX_AUTOCERT_SHARED_DOWN },
+    { "foreign", NGX_OK, 1, NGX_AUTOCERT_SHARED_FOREIGN },
+    { "known to be down", NGX_DECLINED, 1, NGX_AUTOCERT_SHARED_DOWN },
+    { "no session", NGX_DECLINED, 0, NGX_AUTOCERT_SHARED_DOWN },
+    { "session at work", NGX_BUSY, 1, NGX_AUTOCERT_SHARED_BUSY }
+};
+
+
+static void
+test_gate(void)
+{
+    char        where[128];
+    time_t      wait;
+    ngx_int_t   rc;
+    ngx_uint_t  p, n, runtime, orders;
+
+    for (p = 0; p < sizeof(pairs) / sizeof(pairs[0]); p++) {
+    for (n = 0; n < sizeof(nos) / sizeof(nos[0]); n++) {
+    for (runtime = 0; runtime < 2; runtime++) {
+        snprintf(where, sizeof(where), "%s, %s%s", pairs[p].name, nos[n].name,
+                 runtime ? ", runtime" : "");
+        at = where;
+        reset();
+        have_pair(pairs[p].left);
+        pair.read_rc = pairs[p].read_rc;
+        pair.path_rc = pairs[p].path_rc;
+        pair.key_id = pairs[p].key_id;
+        does.claim = nos[n].claim;
+        ngx_autocert_shared = nos[n].session ? &session : NULL;
+        orders = pairs[p].urgent && nos[n].rc != NGX_AUTOCERT_SHARED_BUSY;
+
+        rc = launch(runtime);
+        CHECK(did.claims == nos[n].session, "the store is asked first");
+
+        if (nos[n].claim == NGX_OK) {
+            CHECK(rc == NGX_OK && did.starts == 0, "no order before the answer");
+            CHECK(launch(runtime) == NGX_ERROR, "one order at a time");
+            answer(nos[n].rc, 3600 * 1000, 0);
+        }
+
+        CHECK(did.told_none == (!pairs[p].usable
+                                && nos[n].rc != NGX_AUTOCERT_SHARED_BUSY),
+              "a name without a certificate is reported");
+        CHECK(did.told_warn
+              == (orders && nos[n].rc != NGX_AUTOCERT_SHARED_FOREIGN),
+              "an order without a claim is reported for a store that is down");
+        CHECK(did.told_warn_foreign
+              == (orders && nos[n].rc == NGX_AUTOCERT_SHARED_FOREIGN),
+              "and for a record that cannot be opened by its own cause");
+        CHECK(did.told_foreign == (nos[n].rc == NGX_AUTOCERT_SHARED_FOREIGN),
+              "a key we lack is reported");
+        CHECK(did.releases == 0 && did.holds == 0, "there is no claim to end");
+
+        if (orders) {
+            CHECK(ngx_autocert_order != NULL && did.starts == 1,
+                  "ordered without a claim");
+            CHECK(ngx_autocert_order != NULL
+                  && ngx_autocert_order->may_commit == NULL,
+                  "which nobody can refuse");
+        } else if (nos[n].claim == NGX_OK) {
+            wait = nos[n].rc == NGX_AUTOCERT_SHARED_FOREIGN ? 600 : 30;
+            is_held(runtime, T0 + wait + JITTER);
+        } else {
+            CHECK(rc == NGX_DECLINED && ngx_autocert_order == NULL
+                  && ngx_autocert_order_pool == NULL && did.starts == 0,
+                  "the caller holds the name");
+        }
+        clean();
+    }
+    }
+    }
+}
+
+
+/* Behind a claim: as long as it lasts, at most 30 s and at least 1 s. */
+static void
+test_busy_wait(void)
+{
+    ngx_uint_t  i;
+
+    static const struct {
+        ngx_msec_t  wait;
+        time_t      seconds;
+    } waits[] = {
+        { 0, 1 }, { 1, 1 }, { 1000, 1 }, { 1001, 2 }, { 12000, 12 },
+        { 29000, 29 }, { 29001, 30 }, { 30000, 30 }, { 30001, 30 },
+        { 90000, 30 }, { 86400000, 30 }, { (ngx_msec_t) -1, 30 }
+    };
+
+    for (i = 0; i < sizeof(waits) / sizeof(waits[0]); i++) {
+        at = "busy wait";
+        reset();
+        have_pair(-DAY);
+        CHECK(launch(i % 2) == NGX_OK, "a claim is asked");
+        answer(NGX_AUTOCERT_SHARED_BUSY, waits[i].wait, 0);
+        is_held(i % 2, T0 + waits[i].seconds + JITTER);
+        clean();
+    }
+}
+
+
+/* The window of a short certificate is a third of its life. */
+static void
+test_short_pair(void)
+{
+    at = "certificate of 6 days";
+    reset();
+    have_pair(DAY / 2 + 1);
+    pair.not_before = pair.not_after - 6 * DAY;
+    does.claim = NGX_DECLINED;
+    CHECK(launch(0) == NGX_DECLINED, "above a quarter of 2 days");
+    pair.not_before--;
+    pair.not_after--;
+    CHECK(launch(0) == NGX_OK && did.starts == 1, "a quarter of 2 days");
+    clean();
+}
+
+
+/* Each kind of trouble is logged once an hour, for all names together. */
+static void
+test_tell(void)
+{
+    ngx_uint_t  i;
+
+    at = "once an hour";
+    reset();
+    does.claim = NGX_DECLINED;
+    for (i = 0; i < 3; i++) {
+        clock_now.sec = T0 + (i == 0 ? 0 : i == 1 ? 3599 : 3600);
+        pair.read_rc = NGX_DECLINED;
+        CHECK(launch(i % 2) == NGX_DECLINED, "no certificate, no order");
+        have_pair(1);
+        CHECK(launch(0) == NGX_OK, "nearly expired");
+        ngx_autocert_order_issued(running_order(), NGX_OK);
+        CHECK(did.told_none == 1 + i / 2 && did.told_warn == 1 + i / 2,
+              "again after an hour, not before");
+    }
+
+    does.claim = NGX_OK;
+    for (i = 0; i < 2; i++) {
+        CHECK(launch(0) == NGX_OK, "a claim is asked");
+        answer(NGX_AUTOCERT_SHARED_FOREIGN, 0, 0);
+        ngx_autocert_order_issued(running_order(), NGX_OK);
+    }
+    CHECK(did.told_foreign == 1 && did.told_warn == 2
+          && did.told_warn_foreign == 0,
+          "an unknown key has its own hour, the order has not");
+    clock_now.sec = T0;
+    clean();
+}
+
+
+/* An order that has its claim, after `fails` failures of all hosts. */
+static ngx_autocert_order_t *
+claimed(ngx_uint_t runtime, ngx_uint_t fails)
+{
+    reset();
+    CHECK(launch(runtime) == NGX_OK, "a claim is asked");
+    answer(NGX_AUTOCERT_SHARED_ORDER, 0, fails);
+    CHECK(did.starts == 1, "the order starts");
+    return running_order();
+}
+
+
+static void
+is_ended(unsigned releases, unsigned holds)
+{
+    CHECK(ngx_autocert_order == NULL && did.turns == 1, "the turn is over");
+    CHECK(did.releases == releases && did.holds == holds
+          && did.publishes == 0, "the claim ends in the right way");
+}
+
+
+/* The new certificate went to the shared store, which ends the claim. */
+static void
+is_published(void)
+{
+    CHECK(ngx_autocert_order == NULL && did.turns == 1, "the turn is over");
+    CHECK(did.publishes == 1 && did.releases == 0 && did.holds == 0,
+          "published once, and nothing else ends the claim");
+    CHECK(did.not_before == pair.not_before && did.not_after == pair.not_after,
+          "with the validity of the stored pair");
+    CHECK(did.wiped == 1, "the key of the order is wiped");
+}
+
+
+static void
+test_may_commit(void)
+{
+    ngx_autocert_order_t  *order;
+
+    at = "may commit";
+    order = claimed(0, 0);
+    REQUIRE(order->may_commit != NULL, "a claimed order asks before it commits");
+    CHECK(order->may_commit(order) == NGX_OK, "with the claim");
+    session.lost = 1;
+    CHECK(order->may_commit(order) != NGX_OK, "not after it was lost");
+    session.lost = 0;
+    ngx_autocert_order_claimed = 0;
+    CHECK(order->may_commit(order) != NGX_OK, "not without a claim");
+    ngx_autocert_order_claimed = 1;
+    ngx_autocert_shared = NULL;
+    CHECK(order->may_commit(order) != NGX_OK, "not without a session");
+    ngx_autocert_shared = &session;
+    clean();
+}
+
+
+static void
+test_success(void)
+{
+    ngx_uint_t             runtime;
+    ngx_autocert_order_t  *order;
+
+    for (runtime = 0; runtime < 2; runtime++) {
+        at = runtime ? "issued, runtime" : "issued";
+        order = claimed(runtime, 3);
+        backoff[1].fails = 2;
+        have_pair(90 * DAY);
+        ngx_autocert_order_issued(order, NGX_OK);
+        is_published();
+        CHECK(did.told_large == 0 && did.told_unpublished == 0,
+              "the session tells how it ends");
+        CHECK(did.settles == 1 && did.settle_rc == NGX_OK,
+              "the account settles once successfully");
+        if (runtime) {
+            CHECK(did.node_state == NGX_AUTOCERT_REQ_ISSUED
+                  && did.markers == 1, "the node is issued");
+        } else {
+            CHECK(backoff[1].fails == 0 && did.metrics == 1, "counts end");
+        }
+    }
+}
+
+
+/* The certificate is stored here, whatever comes of its publishing. */
+static void
+test_publish(void)
+{
+    ngx_uint_t             i, runtime;
+    ngx_autocert_order_t  *order;
+
+    static const struct {
+        const char  *name;
+        ngx_int_t    publish, conf;
+        unsigned     large, unpublished;
+    } cases[] = {
+        { "publish", NGX_OK, NGX_OK, 0, 0 },
+        { "too large to publish", NGX_DECLINED, NGX_OK, 1, 0 },
+        { "cannot be sealed", NGX_ERROR, NGX_OK, 0, 1 },
+        { "publish without a configuration", NGX_OK, NGX_ERROR, 0, 1 }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    for (runtime = 0; runtime < 2; runtime++) {
+        at = cases[i].name;
+        order = claimed(runtime, 0);
+        have_pair(90 * DAY);
+        does.publish = cases[i].publish;
+        conf_rc = cases[i].conf;
+        ngx_autocert_order_issued(order, NGX_OK);
+        if (conf_rc == NGX_OK) {
+            is_published();
+        }
+        CHECK(did.publishes == 1 && did.releases == 0 && did.holds == 0,
+              "the claim ends in the publish");
+        CHECK(did.told_large == cases[i].large
+              && did.told_unpublished == cases[i].unpublished
+              && did.told_err == 0, "one line says why not");
+        CHECK(did.settles == 1 && did.settle_rc == NGX_OK,
+              "the account settles once successfully");
+        CHECK(did.fail_records == 0
+              && backoff[1].fails == 0 && backoff[1].next_eligible == 0,
+              "the order has worked");
+
+        /* The next name waits, also one that may do without a claim. */
+        conf_rc = NGX_OK;
+        have_pair(1);
+        CHECK(ngx_autocert_order_publishing()
+              == (cases[i].publish == NGX_OK && cases[i].conf == NGX_OK),
+              "whether a publish runs");
+        if (ngx_autocert_order_publishing()) {
+            CHECK(launch(runtime) == NGX_DECLINED && did.claims == 2
+                  && ngx_autocert_order == NULL && did.starts == 1
+                  && did.told_warn == 0, "no order during a publish");
+            session.publishing = 0;
+        }
+        CHECK(launch(runtime) == NGX_OK && ngx_autocert_order != NULL,
+              "a claim is asked after it");
+        clean();
+        CHECK(!ngx_autocert_order_publishing(), "no session, no publish");
+    }
+    }
+
+    for (runtime = 0; runtime < 2; runtime++) {
+        at = "the claim is lost after the last step at the CA";
+        order = claimed(runtime, 0);
+        session.lost = 1;
+        have_pair(90 * DAY);
+        ngx_autocert_order_issued(order, NGX_OK);
+        is_published();
+
+        at = "issued without a claim";
+        reset();
+        have_pair(1);
+        CHECK(launch(runtime) == NGX_OK, "a claim is asked");
+        answer(runtime ? NGX_AUTOCERT_SHARED_FOREIGN
+                       : NGX_AUTOCERT_SHARED_DOWN, 0, 0);
+        CHECK(did.starts == 1, "ordered all the same");
+        have_pair(90 * DAY);
+        ngx_autocert_order_issued(running_order(), NGX_OK);
+        is_ended(0, 0);
+    }
+}
+
+
+/* The hosts count failures together; the CA's own wait goes first. */
+static void
+test_failure(void)
+{
+    ngx_uint_t             i, runtime;
+    ngx_autocert_order_t  *order;
+
+    static const struct {
+        ngx_uint_t  local, shared;
+        time_t      retry_after;
+        ngx_uint_t  local_after;
+        time_t      held, node_held;    /* a node has its own count */
+    } cases[] = {
+        { 0, 0, 0, 1, 60, 60 },
+        { 0, 4, 0, 5, 960, 960 },
+        { 6, 1, 0, 7, 3600, 120 },
+        { 0, 20, 0, 21, 3600, 3600 },
+        { 0, 0, 30, 1, 60, 60 },
+        { 0, 1, 1800, 2, 1800, 1800 },
+        { 0, 0, DAY, 1, DAY, DAY },
+        { 0, 0, 30 * DAY, 1, 30 * DAY, 30 * DAY }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    for (runtime = 0; runtime < 2; runtime++) {
+        at = runtime ? "failed, runtime" : "failed";
+        order = claimed(runtime, cases[i].shared);
+        backoff[1].fails = cases[i].local;
+        if (cases[i].retry_after != 0) {
+            order->retry_after = T0 + cases[i].retry_after;
+        }
+        ngx_autocert_order_issued(order, NGX_ERROR);
+        is_ended(0, 1);
+        CHECK(did.hold_fails == cases[i].shared + 1, "one more failure");
+        if (runtime) {
+            CHECK(did.hold_ms == (ngx_msec_t) cases[i].node_held * 1000,
+                  "the other hosts wait as long");
+            CHECK(did.node_state == NGX_AUTOCERT_REQ_FAILED
+                  && did.node_hold == T0 + cases[i].node_held
+                  && did.fail_records == 1, "the node waits");
+        } else {
+            CHECK(did.hold_ms == (ngx_msec_t) cases[i].held * 1000,
+                  "the other hosts wait as long");
+            CHECK(backoff[1].fails == cases[i].local_after
+                  && backoff[1].next_eligible == T0 + cases[i].held
+                  && did.metrics == 1, "the name waits");
+        }
+    }
+    }
+}
+
+
+static void
+test_parked(void)
+{
+    ngx_uint_t             runtime, fails;
+    ngx_autocert_order_t  *order;
+
+    for (runtime = 0; runtime < 2; runtime++) {
+    for (fails = 0; fails < 2; fails++) {
+        at = fails ? "no place to wait for the CA" : "waits for the CA";
+        order = claimed(runtime, 2);
+        does.park_fails = fails;
+        order->retry_after = T0 + 7200;
+        ngx_autocert_order_issued(order, NGX_AGAIN);
+        is_ended(0, 1);
+        CHECK(did.parks == 1 && did.hold_fails == 2 + fails
+              && did.hold_ms == 7200 * 1000, "the hosts wait for the CA");
+        CHECK(did.metrics + did.fail_records == fails,
+              "waiting is no failure");
+    }
+
+        at = "goes on after the CA's wait";
+        reset();
+        does.parked = 1;
+        CHECK(launch(runtime) == NGX_OK, "a claim is asked");
+        answer(NGX_AUTOCERT_SHARED_ORDER, 0, 0);
+        CHECK(did.resumes == 1 && did.starts == 0 && ngx_autocert_order != NULL
+              && ngx_autocert_order->may_commit != NULL
+              && ngx_autocert_order->may_commit(ngx_autocert_order) == NGX_OK,
+              "the CA has its CSR; a fresh commitment still needs the claim");
+        have_pair(90 * DAY);
+        ngx_autocert_order_issued(running_order(), NGX_OK);
+        is_published();
+    }
+}
+
+
+/* A claim that was lost ends the order; nobody has failed. */
+static void
+test_refused(void)
+{
+    ngx_uint_t             runtime;
+    ngx_autocert_order_t  *order;
+
+    for (runtime = 0; runtime < 2; runtime++) {
+        at = runtime ? "refused, runtime" : "refused";
+        order = claimed(runtime, 2);
+        session.lost = 1;
+        REQUIRE(order->may_commit != NULL, "a claimed order asks first");
+        order->refused = order->may_commit(order) != NGX_OK;
+        did.starts = 0;
+        ngx_autocert_order_issued(order, NGX_ERROR);
+        is_held(runtime, T0 + 30 + JITTER);
+        is_ended(1, 0);
+        CHECK(did.told_lost == 1 && did.told_err == 0, "a warning");
+        CHECK(did.settles == 1 && did.settle_rc == NGX_ERROR,
+              "the account settles without a CA result");
+    }
+}
+
+
+/* An order that does not start, or that ends before the launch returns. */
+static void
+test_launch(void)
+{
+    ngx_uint_t  runtime, i, fails;
+
+    for (runtime = 0; runtime < 2; runtime++) {
+    for (i = 0; i < 4; i++) {
+        at = i < 2 ? "with a claim" : "without a claim";
+        reset();
+        have_pair(1);
+        does.start = i % 2 ? NGX_OK : NGX_ERROR;
+        does.end_inline = i % 2;
+        CHECK(launch(runtime) == NGX_OK, "a claim is asked");
+        answer(i < 2 ? NGX_AUTOCERT_SHARED_ORDER : NGX_AUTOCERT_SHARED_DOWN,
+               0, 1);
+        is_ended(0, i < 2);
+        fails = i < 2 ? 2 : 1;
+        CHECK(did.starts == 1 && did.metrics + did.fail_records == 1,
+              "one failure");
+        CHECK(i >= 2 || did.hold_fails == fails, "for all hosts");
+        CHECK(runtime || backoff[1].fails == fails, "and for this one");
+    }
+
+        /* The store is known to be down: the caller counts the failure. */
+        at = "without a claim";
+        reset();
+        have_pair(1);
+        does.claim = NGX_DECLINED;
+        does.start = NGX_ERROR;
+        CHECK(launch(runtime) == NGX_ERROR && ngx_autocert_order == NULL
+              && ngx_autocert_order_pool == NULL && did.turns == 0,
+              "the slot is free");
+
+        at = "no memory for a claim";
+        reset();
+        have_pair(1);
+        does.claim = NGX_ERROR;
+        CHECK(launch(runtime) == NGX_ERROR && ngx_autocert_order == NULL
+              && ngx_autocert_order_pool == NULL && did.starts == 0,
+              "no order");
+    }
+}
+
+
+/* ML-DSA-65 orders and hosts without a store do not ask. */
+static void
+test_no_store(void)
+{
+    ngx_str_t                    host = ngx_string("a.example.com");
+    ngx_autocert_shared_conf_t  *shared = conf.shared;
+
+    at = "no store";
+    reset();
+    CHECK(ngx_autocert_start_order_for(&cycle, &conf, &states[0], &host, P256,
+                                       0, 1)
+          == NGX_OK && did.claims == 0 && did.starts == 1
+          && running_order()->handler == ngx_autocert_pqc_complete,
+          "an ML-DSA-65 order has no claim, and an end of its own");
+    clean();
+    reset();
+    conf.shared = NULL;
+    CHECK(launch(0) == NGX_OK && did.claims == 0 && did.starts == 1
+          && running_order()->may_commit == NULL
+          && ngx_autocert_order->on_publish == NULL
+          && ngx_autocert_order->on_unpublish == NULL, "no shared store hooks");
+    ngx_autocert_order_issued(running_order(), NGX_ERROR);
+    is_ended(0, 0);
+    conf.shared = shared;
+}
+
+
+/* The record in the store: a pair of 90 days that has `left` seconds to go. In
+ * the pool of the job, as the session opens it. */
+static void
+read_record(time_t left)
+{
+    u_char                      *p;
+    ngx_autocert_shared_job_t   *job = session.job;
+    ngx_autocert_seal_record_t  *rec;
+
+    REQUIRE(job != NULL, "a job waits for the record");
+    rec = &job->rec;
+    p = ngx_pnalloc(job->pool, 8);
+    if (p == NULL) {
+        abort();
+    }
+    ngx_memcpy(p, "KEYCHAIN", 8);
+    rec->plain.data = rec->key.data = p;
+    rec->plain.len = 8;
+    rec->key.len = 3;
+    rec->chain.data = p + 3;
+    rec->chain.len = 5;
+    rec->header.not_after = T0 + left;
+    rec->header.not_before = rec->header.not_after - 90 * DAY;
+}
+
+
+static void
+test_import(void)
+{
+    ngx_uint_t  i, runtime;
+
+    static const struct {
+        const char  *name;
+        time_t       ours, theirs;      /* seconds left, ours 0: no pair */
+        ngx_int_t    import;
+        unsigned     imports, orders;
+    } cases[] = {
+        { "newer", DAY, 80 * DAY, NGX_OK, 1, 0 },
+        { "we have none", 0, 80 * DAY, NGX_OK, 1, 0 },
+        { "one second newer", DAY, WINDOW + 1, NGX_OK, 1, 0 },
+        { "newer, but due", DAY, WINDOW, NGX_OK, 1, 1 },
+        { "older", 2 * DAY, DAY, NGX_OK, 0, 1 },
+        { "our own", DAY, DAY, NGX_OK, 0, 1 },
+        { "cannot be used", DAY, 80 * DAY, NGX_DECLINED, 1, 1 },
+        { "cannot be stored", DAY, 80 * DAY, NGX_ERROR, 1, 0 }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    for (runtime = 0; runtime < 2; runtime++) {
+        at = cases[i].name;
+        reset();
+        have_pair(cases[i].ours);
+        pair.read_rc = cases[i].ours == 0 ? NGX_DECLINED : NGX_OK;
+        does.import = cases[i].import;
+        backoff[1].fails = 2;
+
+        CHECK(launch(runtime) == NGX_OK, "a claim is asked");
+        read_record(cases[i].theirs);
+        answer(NGX_AUTOCERT_SHARED_RECORD, 0, 2);
+        CHECK(did.imports == cases[i].imports && did.starts == cases[i].orders,
+              "stored or ordered");
+
+        if (cases[i].orders) {
+            CHECK(did.releases == 0 && did.holds == 0
+                  && ngx_autocert_order != NULL
+                  && ngx_autocert_order->may_commit != NULL
+                  && ngx_autocert_order->may_commit(ngx_autocert_order)
+                     == NGX_OK, "ordered with the claim");
+            CHECK(did.told_err == (cases[i].import == NGX_DECLINED),
+                  "only a record that cannot be used is an error");
+            have_pair(90 * DAY);
+            ngx_autocert_order_issued(running_order(), NGX_OK);
+            is_published();
+            continue;
+        }
+
+        is_ended(1, 0);
+        CHECK(did.metrics == 0 && did.fail_records == 0,
+              "the CA had no part in it");
+        CHECK(did.settles == 1 && did.settle_rc == NGX_ERROR,
+              "the account settles without a CA result");
+
+        if (cases[i].import == NGX_ERROR) {
+            if (runtime) {
+                CHECK(did.node_state == NGX_AUTOCERT_REQ_FAILED
+                      && did.node_hold == 0 && did.markers == 0,
+                      "the node counts the failure");
+            } else {
+                CHECK(backoff[1].fails == 3
+                      && backoff[1].next_eligible == T0 + 240
+                      && ngx_autocert_sched_classic_at == T0 + 240,
+                      "the name counts the failure");
+            }
+            continue;
+        }
+
+        CHECK(did.tightens == 1, "the next sweep may come sooner");
+        if (runtime) {
+            CHECK(did.node_state == NGX_AUTOCERT_REQ_ISSUED
+                  && did.markers == 1, "the node is issued");
+        } else {
+            CHECK(backoff[1].fails == 0 && backoff[1].next_eligible == 0
+                  && ngx_autocert_sched_due_at
+                     == T0 + cases[i].theirs - WINDOW,
+                  "the name is due with its new certificate");
+        }
+    }
+    }
+
+    at = "a node that cannot be issued";
+    reset();
+    have_pair(DAY);
+    does.issuance = NGX_ERROR;
+    CHECK(launch(1) == NGX_OK, "a claim is asked");
+    read_record(80 * DAY);
+    answer(NGX_AUTOCERT_SHARED_RECORD, 0, 0);
+    is_ended(1, 0);
+    CHECK(did.node_state == NGX_AUTOCERT_REQ_REQUESTED && did.node_hold == 0,
+          "is not left pending");
+}
+
+
+/* A worker that ends does not keep a claim, and starts nothing. */
+static void
+test_retiring(void)
+{
+    ngx_uint_t  how, rc, runtime, has_claim;
+
+    for (how = 0; how < 4; how++) {
+    for (rc = NGX_AUTOCERT_SHARED_ORDER; rc <= NGX_AUTOCERT_SHARED_FOREIGN;
+         rc++)
+    {
+    for (runtime = 0; runtime < 2; runtime++) {
+        at = "retiring";
+        reset();
+        have_pair(1);
+        CHECK(launch(runtime) == NGX_OK, "a claim is asked");
+        if (rc == NGX_AUTOCERT_SHARED_RECORD) {
+            read_record(80 * DAY);
+        }
+        does.quit = how == 0;
+        does.terminate = how == 1;
+        does.exiting = how == 2;
+        conf_rc = how == 3 ? NGX_ERROR : NGX_OK;
+        answer(rc, 1000, 0);
+        has_claim = rc == NGX_AUTOCERT_SHARED_ORDER
+                    || rc == NGX_AUTOCERT_SHARED_RECORD;
+        is_ended(has_claim, 0);
+        CHECK(did.imports == 0, "no import");
+        if (how == 3 && runtime) {
+            CHECK(did.starts == 0 && did.node_state == 0, "no registry");
+        } else {
+            is_held(runtime, T0);
+        }
+    }
+    }
+    }
+}
+
+
+static ngx_autocert_order_t *
+start_answer_order(ngx_uint_t kind, ngx_uint_t runtime)
+{
+    ngx_str_t  host = ngx_string("pq.example.com");
+
+    if (kind == 2) {
+        ngx_autocert_pqc_index = 1;
+        CHECK(ngx_autocert_start_order_for(&cycle, &conf, &states[0], &host,
+                                          P256, 0, 1) == NGX_OK, "PQ starts");
+    } else {
+        have_pair(1);
+        CHECK(launch(runtime) == NGX_OK, "a claim is requested");
+        answer(kind == 0 ? NGX_AUTOCERT_SHARED_ORDER
+                         : NGX_AUTOCERT_SHARED_DOWN, 0, 0);
+    }
+
+    REQUIRE(ngx_autocert_order != NULL
+            && ngx_autocert_order->on_publish != NULL
+            && ngx_autocert_order->on_unpublish != NULL,
+            "all orders under a shared configuration get hooks");
+    REQUIRE((ngx_autocert_order->on_share_ready != NULL) == (kind == 0),
+            "only a claimed order checks Redis after the propagation delay");
+    return ngx_autocert_order;
+}
+
+
+static ngx_int_t
+publish_answer(ngx_autocert_order_t *order, const char *token)
+{
+    order->token.data = (u_char *) token;
+    order->token.len = strlen(token);
+    ngx_str_set(&order->keyauth, "token.thumbprint");
+    order->challenge_set = order->challenge == NGX_AUTOCERT_CHALLENGE_HTTP_01;
+    order->alpn_publication =
+        order->challenge == NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01;
+    order->answer_shared = 1;
+    return order->on_publish(order);
+}
+
+
+static void
+test_share_outcomes(void)
+{
+    static const ngx_int_t  outcomes[] = { NGX_OK, NGX_ERROR, NGX_BUSY,
+                                            NGX_DECLINED };
+    ngx_uint_t             kind, i, runtime, pqc, refused, id;
+    ngx_int_t              rc;
+    time_t                 delay;
+    ngx_autocert_order_t  *order;
+
+    for (kind = 0; kind < 3; kind++) {
+    for (i = 0; i < sizeof(outcomes) / sizeof(outcomes[0]); i++) {
+        at = "shared answer completion";
+        reset();
+        pqc = kind == 2;
+        runtime = kind == 0 && i % 2;
+        order = start_answer_order(kind, runtime);
+        attempt.backoff.fails = 2;
+        backoff[1].fails = 2;
+        CHECK(publish_answer(order, "answer-token") == NGX_AGAIN,
+              "an accepted submission waits for its store result");
+        CHECK(did.posts == 0 && did.delays == 0, "no CA response yet");
+        rc = outcomes[i];
+        id = session.answers[pqc].id;
+        CHECK(complete_share(pqc, id, rc), "the store delivers once");
+        refused = rc == NGX_BUSY || rc == NGX_DECLINED
+                  || (rc == NGX_ERROR && kind == 0);
+        CHECK(did.posts == (unsigned) (rc == NGX_ERROR && kind != 0)
+              && did.delays == (unsigned) (rc == NGX_OK),
+              "only success waits; an unclaimed uncertain result goes local");
+        CHECK(did.told_busy == (unsigned) (rc == NGX_BUSY)
+              && did.told_full == (unsigned) (rc == NGX_DECLINED),
+              "busy and full have different diagnostics");
+        CHECK(!complete_share(pqc, id, NGX_OK), "no repeated completion");
+        if (refused) {
+            delay = rc == NGX_DECLINED ? 90 : 30;
+            CHECK(ngx_autocert_order == NULL && did.metrics == 0
+                  && did.fail_records == 0 && did.pq_metrics == 0
+                  && backoff[1].fails == 2 && attempt.backoff.fails == 2,
+                  "a refused answer leaves counters and failure steps alone");
+            CHECK(pqc ? attempt.backoff.next_eligible == T0 + delay
+                      : runtime ? did.node_hold == T0 + delay + JITTER
+                                : backoff[1].next_eligible
+                                  == T0 + delay + JITTER,
+                  "a full list is held longer than busy or unavailable");
+            CHECK(did.releases == (unsigned) (kind == 0)
+                  && did.removes == (unsigned) (rc == NGX_ERROR),
+                  "release our claim and remove only a still-live id");
+        } else {
+            REQUIRE(ngx_autocert_order == order, "the order can still validate");
+            ngx_autocert_order_unpublish(order);
+            CHECK(did.removes == 1, "unpublish removes the submitted id");
+        }
+        clean();
+    }
+    }
+
+    for (kind = 0; kind < 3; kind++) {
+    for (i = 1; i <= sizeof(outcomes) / sizeof(outcomes[0]); i++) {
+        at = "shared answer submission refused";
+        reset();
+        order = start_answer_order(kind, 0);
+        if (i == sizeof(outcomes) / sizeof(outcomes[0])) {
+            ngx_autocert_shared = NULL;
+        } else {
+            does.add_answer = outcomes[i];
+        }
+        CHECK(publish_answer(order, "answer-token")
+              == (kind == 0 ? NGX_DECLINED : NGX_OK),
+              "unsubmitted answers hold claims and let other orders continue");
+        ngx_autocert_shared = &session;
+        ngx_autocert_order_unpublish(order);
+        CHECK(did.removes == 0, "an unsubmitted answer has no id");
+        clean();
+    }
+    }
+}
+
+
+static void
+test_share_confirmation(void)
+{
+    static const struct {
+        ngx_int_t   rc;
+        ngx_uint_t  at_once;    /* the refresh call itself returns rc */
+    } cases[] = {
+        { NGX_OK, 0 }, { NGX_ERROR, 0 }, { NGX_DECLINED, 1 },
+        { NGX_DECLINED, 0 }
+    };
+    ngx_uint_t               i, id;
+    ngx_autocert_order_t    *order;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        at = "claimed answer confirmation";
+        reset();
+        order = start_answer_order(0, 0);
+        CHECK(publish_answer(order, "answer-token") == NGX_AGAIN,
+              "initial publication queued");
+        id = session.answers[0].id;
+        CHECK(complete_share(0, id, NGX_OK), "initial publication confirmed");
+
+        if (cases[i].at_once) {
+            does.add_answer = cases[i].rc;
+        }
+        order->on_share_ready(order);
+        CHECK(did.posts == 0, "no CA notification before Redis confirms");
+        if (!cases[i].at_once) {
+            CHECK(complete_share(0, id, cases[i].rc), "refresh completion runs");
+        }
+
+        if (cases[i].rc == NGX_OK) {
+            CHECK(did.posts == 1 && ngx_autocert_order == order,
+                  "confirmation sends the challenge notification once");
+        } else {
+            CHECK(ngx_autocert_order == NULL && did.posts == 0
+                  && did.releases == 1 && did.removes == 1
+                  && did.metrics == 0 && did.fail_records == 0
+                  && backoff[1].next_eligible == T0 + 30 + JITTER,
+                  "unavailable Redis holds without recording an order failure");
+        }
+        clean();
+    }
+}
+
+
+static void
+test_share_owners(void)
+{
+    ngx_autocert_order_t  *paused, *running;
+    ngx_pool_t            *running_pool;
+    ngx_str_t              other = ngx_string("answer");
+    ngx_str_t              same_len = ngx_string("ANSWER-TOKEN");
+    ngx_str_t              first = ngx_string("answer-token");
+    ngx_str_t              second = ngx_string("classic");
+    ngx_uint_t             id, running_id;
+
+    at = "paused and running answer owners";
+    reset();
+    ngx_autocert_shared = NULL;
+    ngx_autocert_driver_arm(&cycle);
+    paused = start_answer_order(2, 0);
+    CHECK(publish_answer(paused, "answer-token") == NGX_AGAIN, "PQ publication");
+    id = session.answers[1].id;
+    CHECK(complete_share(1, id, NGX_OK), "PQ publication is confirmed");
+    paused->on_pause(paused);
+    REQUIRE(ngx_autocert_pqc_paused == paused && ngx_autocert_order == NULL
+            && copier.own_token != NULL, "PQ pauses for the challenge timer");
+    CHECK(copier.own_token(&paused->token) && !copier.own_token(&other)
+          && !copier.own_token(&same_len), "the paused token compares exactly");
+
+    running = start_answer_order(0, 1);
+    running_pool = ngx_autocert_order_pool;
+    CHECK(publish_answer(running, "classic") == NGX_AGAIN, "runtime publication");
+    running_id = session.answers[0].id;
+    CHECK(copier.own_token(&running->token) && copier.own_token(&paused->token),
+          "both locally published HTTP tokens are protected");
+    REQUIRE(paused->on_resume(paused) == NGX_AGAIN,
+            "a running order owns the slot");
+
+    ngx_autocert_order_finish(paused, NGX_ERROR);
+    REQUIRE(did.removes == 1 && session.answers[1].id == 0
+            && session.answers[0].id == running_id
+            && ngx_autocert_order_pool == running_pool
+            && ngx_autocert_order == running && session.claimed,
+            "retiring paused PQ removes its own id and keeps running state");
+    ngx_autocert_order_finish(running, NGX_ERROR);
+    CHECK(did.removes == 2 && !complete_share(0, running_id, NGX_OK)
+          && did.delays == 1,
+          "unpublish cancels a late store completion before order free");
+    CHECK(!copier.own_token(&first) && !copier.own_token(&second),
+          "no token is owned after both orders end");
+    clean();
+}
+
+
+static void
+test_shared_watch(void)
+{
+    static const struct {
+        ngx_uint_t  challenge, runtime, shared, session, copier, watches;
+    } cases[] = {
+        { NGX_AUTOCERT_CHALLENGE_HTTP_01, 0, 1, 1, 1, 1 },
+        { NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01, 0, 1, 1, 1, 1 },
+        { NGX_AUTOCERT_CHALLENGE_DNS_01, 0, 1, 1, 0, 0 },
+        { NGX_AUTOCERT_CHALLENGE_DNS_01, 1, 1, 1, 1, 1 },
+        { NGX_AUTOCERT_CHALLENGE_HTTP_01, 1, 0, 0, 0, 0 },
+        { NGX_AUTOCERT_CHALLENGE_HTTP_01, 1, 1, 0, 0, 0 },
+        { NGX_AUTOCERT_CHALLENGE_HTTP_01, 1, 1, 1, 1, 0 }
+    };
+    ngx_autocert_conf_t  original = conf;
+    ngx_uint_t           i;
+
+    at = "watch startup";
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset();
+        ngx_autocert_shared = NULL;
+        conf.challenge = cases[i].challenge;
+        conf.requests_zone = cases[i].runtime ? original.requests_zone : NULL;
+        conf.shared = cases[i].shared ? original.shared : NULL;
+        does.no_session = !cases[i].session;
+        does.no_copier = !cases[i].watches;
+        ngx_autocert_driver_arm(&cycle);
+        CHECK(did.copies == cases[i].copier && did.watches == cases[i].watches
+              && ngx_autocert_kick_timer.timer_set && !did.starts,
+              "copying is armed before account bootstrap when HTTP/ALPN is used");
+        if (session.watch != NULL) {
+            session.watch(session.watch_data, 0, NULL);
+        }
+        clean();
+        CHECK(did.drops == cases[i].watches, "copier is destroyed once");
+    }
+    conf = original;
+}
+
+
+static void
+test_copied_name_busy(void)
+{
+    ngx_autocert_conf_t   original = conf;
+    ngx_str_t             host = ngx_string("a.example.com");
+    ngx_array_t           names = { .elts = &host, .nelts = 1 };
+    ngx_uint_t            key = P256;
+    ngx_array_t           keys = { .elts = &key, .nelts = 1 };
+    ngx_shm_zone_t        alpn = {0};
+
+    at = "copied ALPN name busy";
+    reset();
+    conf.challenge = NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01;
+    conf.alpn_zone = &alpn;
+    conf.cert_key_types = &keys;
+    entry.names = &names;
+    have_pair(1);
+    does.alpn_busy = 1;
+    CHECK(!ngx_autocert_sched_try_variant(&cycle, &conf, &states[0], 0, 0)
+          && did.claims == 0 && did.starts == 0, "busy name gets no claim");
+    CHECK(backoff[0].fails == 0 && did.metrics == 0,
+          "copied name busy counts no failure");
+    CHECK(backoff[0].next_eligible == T0 + 30 + JITTER,
+          "the shared name is held until the normal retry");
+    clean();
+
+    at = "local ALPN name busy";
+    reset();
+    does.alpn_busy = 1;
+    conf.shared = NULL;
+    CHECK(launch(0) == NGX_BUSY, "local busy keeps its launch result");
+    CHECK(!ngx_autocert_sched_try_variant(&cycle, &conf, &states[0], 0, 0)
+          && backoff[0].fails == 1 && did.metrics == 0,
+          "the local scheduler keeps its existing backoff");
+    clean();
+    entry.names = NULL;
+    conf = original;
+}
+
+
+/* The calls of the driver, in its order. */
+static void
+teardown(ngx_uint_t reload)
+{
+    if (reload) {
+        ngx_autocert_driver_reload(&cycle);
+    } else {
+        ngx_autocert_driver_exit_process(&cycle);
+    }
+}
+
+
+static void
+test_answer_teardown(void)
+{
+    ngx_autocert_order_t  *paused, *running;
+    ngx_uint_t             ids[2], reload;
+
+    for (reload = 0; reload < 2; reload++) {
+        at = reload ? "reload with shared answers" : "exit with shared answers";
+        reset();
+        ngx_autocert_shared = NULL;
+        ngx_autocert_lock_fd = 42;
+        ngx_autocert_driver_arm(&cycle);
+        paused = start_answer_order(2, 0);
+        CHECK(publish_answer(paused, "pq-token") == NGX_AGAIN, "PQ submit");
+        ids[1] = session.answers[1].id;
+        CHECK(complete_share(1, ids[1], NGX_OK), "PQ confirmation");
+        paused->on_pause(paused);
+
+        running = start_answer_order(0, 1);
+        CHECK(publish_answer(running, "classic-token") == NGX_AGAIN,
+              "classical answer is still in flight");
+        ids[0] = session.answers[0].id;
+
+        teardown(reload);
+
+        CHECK(did.locks == 1 && did.drops == 1
+              && ngx_autocert_order_pool == NULL
+              && ngx_autocert_pqc_paused_pool == NULL,
+              "teardown drops copies and both orders before releasing lock");
+        CHECK(!complete_share(0, ids[0], NGX_OK)
+              && !complete_share(1, ids[1], NGX_ERROR)
+              && did.delays == 1 && did.posts == 0,
+              "no store completion or CA response survives handover");
+    }
+}
+
+
+/* The worker ends or reloads, at each point of a claim and during a publish.
+ * The job has memory of the order's pool, so the session goes first. */
+static void
+test_teardown(void)
+{
+    ngx_uint_t  i, runtime, reload;
+
+    for (reload = 0; reload < 2; reload++) {
+    for (runtime = 0; runtime < 2; runtime++) {
+    for (i = 0; i < 5; i++) {
+        at = reload ? "reload" : "exit";
+        reset();
+        have_pair(1);
+        if (i > 0) {
+            CHECK(launch(runtime) == NGX_OK, "a claim is asked");
+        }
+        if (i == 2) {
+            read_record(80 * DAY);   /* the other answer is still to come */
+        }
+        if (i >= 3) {
+            answer(NGX_AUTOCERT_SHARED_ORDER, 0, 0);
+        }
+        if (i == 4) {
+            have_pair(90 * DAY);
+            ngx_autocert_order_issued(running_order(), NGX_OK);
+            is_published();
+            CHECK(ngx_autocert_order_publishing(), "a publish runs");
+        }
+        ngx_autocert_sched_waiting = 1;
+        ngx_autocert_lock_fd = 42;
+        teardown(reload);
+        CHECK(did.locks == 1, "lock closes once");
+        CHECK(ngx_autocert_sched_waiting == !reload, "a reload drops the wait");
+        CHECK(!session.publishing, "nothing waits for the network");
+        CHECK(ngx_autocert_shared == NULL && ngx_autocert_order == NULL
+              && ngx_autocert_order_pool == NULL
+              && !ngx_autocert_order_claimed, "nothing is left");
+        CHECK(session.job == NULL
+              && ngx_autocert_order_job.rec.plain.data == NULL,
+              "the key of a record is wiped");
+        CHECK(did.node_state == (!runtime || i == 0 ? 0
+                                 : i == 4 ? NGX_AUTOCERT_REQ_ISSUED
+                                          : NGX_AUTOCERT_REQ_REQUESTED),
+              "the node can be ordered again, or has its certificate");
+        CHECK(did.turns == (i == 4), "no other name follows");
+        CHECK(did.settles == (i == 4), "only a completed order settles");
+        teardown(reload);
+    }
+    }
+    }
+}
+
+
+int
+main(void)
+{
+    setbuf(stdout, NULL);       /* the leak check ends without a flush */
+    ngx_pagesize = 4096;
+    clock_now.sec = T0;
+    ngx_cached_time = &clock_now;
+    test_log.log_level = NGX_LOG_INFO;
+    cycle.log = &test_log;
+    ngx_cycle = &cycle;
+    conf.requests_zone = (ngx_shm_zone_t *) &conf;
+    conf.challenge_zone = (ngx_shm_zone_t *) &conf;
+    conf.shared = (ngx_autocert_shared_conf_t *) &conf;
+    conf.challenge = NGX_AUTOCERT_CHALLENGE_HTTP_01;
+    ngx_str_set(&conf.path, "/store");
+    conf.renew_before = WINDOW;
+    ngx_str_set(&entry.ca_conf.ca, "https://ca.example/dir");
+    states[0].entry = &entry;
+    states[0].account = &account;
+    states[0].backoff = backoff;
+    states[0].backoff_n = 3;
+    states[0].backoff_nkt = 1;
+    states[0].pqc = &attempt;
+    account.data = &states[0];
+
+    test_gate();
+    test_busy_wait();
+    test_short_pair();
+    test_tell();
+    test_may_commit();
+    test_success();
+    test_publish();
+    test_failure();
+    test_parked();
+    test_refused();
+    test_launch();
+    test_no_store();
+    test_import();
+    test_retiring();
+    test_teardown();
+    test_parked_ca();
+    test_share_outcomes();
+    test_share_confirmation();
+    test_share_owners();
+    test_shared_watch();
+    test_answer_teardown();
+    test_copied_name_busy();
+
+    printf("shared gate: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

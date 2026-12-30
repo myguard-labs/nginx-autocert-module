@@ -133,3 +133,10 @@
 "192.0.2.1"
 "https://["
 "]:443/"
+
+# --- Shared-store URL prefixes ---
+"memcached://"
+"memcacheds://"
+"redis://"
+"rediss://"
+"unix:"

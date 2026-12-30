@@ -102,6 +102,7 @@ static ngx_autocert_ca_state_t   *ngx_autocert_ca_states = &ca_state;
 static ngx_uint_t                 ngx_autocert_ca_states_n = 1;
 static ngx_autocert_order_t      *ngx_autocert_order;
 static ngx_autocert_order_t      *ngx_autocert_pqc_paused;
+static ngx_autocert_order_t      *ngx_autocert_answer_full;
 static ngx_pool_t                *ngx_autocert_order_pool;
 static ngx_pool_t                *ngx_autocert_pqc_paused_pool;
 static ngx_pool_t                *ngx_autocert_ari_pool;
@@ -388,6 +389,10 @@ main(void)
     CHECK(counts(1, 2, 1), "a failed start counts one failure");
     launch(NGX_BUSY);
     CHECK(counts(1, 2, 1), "a busy start counts nothing");
+    launch(NGX_DECLINED);
+    CHECK(counts(1, 2, 1) && attempt.backoff.fails == 0
+          && attempt.backoff.next_eligible == fake_now + 30,
+          "a shared hold delays without a failure or a backoff step");
     launch(NGX_OK);
     CHECK(counts(1, 2, 1), "a started order counts nothing yet");
 
