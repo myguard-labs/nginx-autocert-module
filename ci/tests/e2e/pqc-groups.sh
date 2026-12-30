@@ -307,6 +307,9 @@ handshakes() {
     awk -v want="$line" 'index($0, want) == 1 { print $2; found = 1 } END { exit !found }' \
         "$prefix/metrics.txt" || fail "no handshake series $1/$2"
 }
+all_handshakes() {
+    awk '/^autocert_tls_handshakes_total[{]/ { sum += $2 } END { print sum + 0 }' "$prefix/metrics.txt"
+}
 mixed_config "$candidate_so" "server {
         listen 127.0.0.1:$port_c;
         autocert off;
@@ -320,8 +323,13 @@ classical_before=$(handshakes classical ecdsa)
 check 'metrics: hybrid handshake' "$port_a" auto.example.test 13 "$both" "$hybrid" auto
 check 'metrics: classical TLS 1.3 fallback' "$port_a" auto.example.test 13 P-256 "$classical" auto
 check 'metrics: classical TLS 1.2 fallback' "$port_a" auto.example.test 12 P-256 "$classical" auto
-check 'metrics: unmanaged handshake' "$port_a" - 13 "$both" "$hybrid" unmanaged
 scrape
+managed=$(all_handshakes)
+check 'metrics: unmanaged handshake' "$port_a" - 13 "$both" "$hybrid" unmanaged
+check 'metrics: unmanaged server behind a managed default' \
+    "$port_b" unmanaged.example.test 13 "$both" "$hybrid" unmanaged
+scrape
+(( $(all_handshakes) == managed )) || fail 'an unmanaged handshake was counted'
 hybrid_after=$(handshakes hybrid ecdsa)
 classical_after=$(handshakes classical ecdsa)
 (( hybrid_after - hybrid_before == 1 && classical_after - classical_before == 2 )) \
@@ -330,9 +338,6 @@ classical_after=$(handshakes classical ecdsa)
 # only when nginx closes after answering that data. Each still counts once.
 printf 'GET / HTTP/1.0\r\nHost: auto.example.test\r\n\r\n' > "$prefix/closing"
 printf 'GET / HTTP/1.1\r\nHost: auto.example.test\r\n\r\n' > "$prefix/keepalive"
-all_handshakes() {
-    awk '/^autocert_tls_handshakes_total[{]/ { sum += $2 } END { print sum + 0 }' "$prefix/metrics.txt"
-}
 # counts_once LABEL AUTHENTICATION EXPECTED_CLIENT_OUTPUT INPUT [s_client arguments]
 counts_once() {
     local label="metrics: $1" authentication=$2 expected=$3 input=$4 series total
