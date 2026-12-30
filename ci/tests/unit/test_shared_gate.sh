@@ -29,7 +29,7 @@ driver="$root/src/ngx_autocert_driver.c"
 		/^#define NGX_AUTOCERT_KICK[[:space:]]/p
 		/^#define NGX_AUTOCERT_PQC_\(DECLINED_HOLD\|UNKNOWN_RETRY\)[[:space:]]/p' "$driver"
 	awk '/^typedef struct \{$/{block=""} {block=block $0 "\n"}
-		/^} ngx_autocert_(pqc_attempt|order_answer)_t;/{printf "%s", block}' "$driver"
+		/^} ngx_autocert_(pqc_attempt|order_answer|walk_name)_t;/{printf "%s", block}' "$driver"
 	sed -n '/^#define NGX_AUTOCERT_BACKOFF_MAXSHIFT/,/^#define NGX_AUTOCERT_SHARED_TELL/p' "$driver"
 	sed -n '/^#define NGX_AUTOCERT_PARKED_MAX[[:space:]]/,/^} ngx_autocert_parked_t;/p' "$driver"
 	# The new-order window of runtime names.
@@ -38,7 +38,7 @@ driver="$root/src/ngx_autocert_driver.c"
 	awk '/^static struct \{$/{block=""} {block=block $0 "\n"}
 		/^} ngx_autocert_(runtime_scan|shared_told);/{printf "%s", block}' "$driver"
 } >"$build/shared_gate_defs.inc"
-for want in 'BACKOFF_BASE ' 'SHARED_TELL ' ' ngx_autocert_parked_t;' ' ngx_autocert_shared_told;' \
+for want in 'BACKOFF_BASE ' 'SHARED_TELL ' ' ngx_autocert_parked_t;' ' ngx_autocert_walk_name_t;' ' ngx_autocert_shared_told;' \
 	'RT_ORDER_WINDOW' ' ngx_autocert_runtime_scan;' '\*ngx_autocert_rt_ari;'; do
 	grep -q "$want" "$build/shared_gate_defs.inc"
 done
@@ -54,6 +54,9 @@ done
 		pqc_pause pqc_resume pqc_complete order_publish order_drop_slot order_end_claim \
 		order_complete order_held \
 		order_imported order_issued shared_import shared_claimed \
+		walk_names walk_may walk_check walk_local walk_import walk_load
+	sed -n '/^static ngx_autocert_shared_walk_cb_t /,/^};/p' "$driver"
+	slice "$driver" \
 		driver_arm driver_drop_shared driver_drop_order \
 		driver_exit_process driver_reload
 } >"$build/shared_gate.inc"
@@ -98,6 +101,6 @@ fi
 	-I"$ngx/src/http/v2" -I"$ngx/src/http/v3" \
 	"$dir/test_shared_gate.c" "$root/src/ngx_autocert_json.c" \
 	"$ngx/objs/src/core/ngx_palloc.o" "$ngx/objs/src/core/ngx_string.o" \
-	"$ngx/objs/src/core/ngx_inet.o" \
+	"$ngx/objs/src/core/ngx_inet.o" "$ngx/objs/src/core/ngx_array.o" \
 	"$ngx/objs/src/os/unix/ngx_alloc.o" -lcrypto -o "$build/test_shared_gate"
 "$build/test_shared_gate"

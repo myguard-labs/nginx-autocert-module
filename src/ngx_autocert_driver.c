@@ -3302,7 +3302,7 @@ ngx_autocert_order_refusal_wait(ngx_autocert_order_t *order)
  * can be served for this name. */
 static void
 ngx_autocert_shared_local(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
-    ngx_autocert_order_t *order, ngx_autocert_seal_header_t *local)
+    ngx_str_t *name, ngx_uint_t key_type, ngx_autocert_seal_header_t *local)
 {
     u_char                         path[NGX_MAX_PATH];
     u_char                         key_path[NGX_MAX_PATH];
@@ -3312,14 +3312,13 @@ ngx_autocert_shared_local(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_memzero(local, sizeof(ngx_autocert_seal_header_t));
 
     if (acf->path.len == 0
-        || ngx_autocert_name_paths(cycle, acf, &order->domain, order->key_type,
-                                   path, key_path)
+        || ngx_autocert_name_paths(cycle, acf, name, key_type, path, key_path)
            != NGX_OK
         || ngx_http_autocert_cert_not_after((char *) path, &not_after, &info,
-                                            &order->domain, (char *) key_path,
+                                            name, (char *) key_path,
                                             cycle->log)
            != NGX_OK
-        || info.key_id != (ngx_http_autocert_keytype_is_rsa(order->key_type)
+        || info.key_id != (ngx_http_autocert_keytype_is_rsa(key_type)
                            ? EVP_PKEY_RSA : EVP_PKEY_EC))
     {
         return;
@@ -3395,7 +3394,8 @@ ngx_autocert_shared_gate(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         *until = ngx_autocert_shared_later(NGX_AUTOCERT_SHARED_WAIT);
     }
 
-    ngx_autocert_shared_local(cycle, acf, order, &local);
+    ngx_autocert_shared_local(cycle, acf, &order->domain, order->key_type,
+                              &local);
 
     if (local.not_after == 0) {
         if (ngx_autocert_shared_tell(&ngx_autocert_shared_told.wait)) {
@@ -4873,7 +4873,8 @@ ngx_autocert_order_publish(ngx_autocert_order_t *order)
     ngx_memzero(&local, sizeof(ngx_autocert_seal_header_t));
 
     if (ngx_autocert_get_conf(cycle, &acf) == NGX_OK) {
-        ngx_autocert_shared_local(cycle, &acf, order, &local);
+        ngx_autocert_shared_local(cycle, &acf, &order->domain, order->key_type,
+                                  &local);
     }
 
     /* Without a validity this fails, and still gives the claim back. */
@@ -5199,7 +5200,8 @@ ngx_autocert_shared_import(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_autocert_seal_header_t  local;
     ngx_autocert_seal_record_t *rec = &job->rec;
 
-    ngx_autocert_shared_local(cycle, acf, order, &local);
+    ngx_autocert_shared_local(cycle, acf, &order->domain, order->key_type,
+                              &local);
 
     /* With the same validity it is the one we have. */
     if ((rec->header.not_before == local.not_before
@@ -5287,6 +5289,378 @@ ngx_autocert_shared_claimed(void *data, ngx_autocert_shared_rc_e rc)
         ngx_autocert_order_issued(order, NGX_ERROR);
     }
 }
+
+
+/* What a name of the walk through the shared store is for. */
+typedef struct {
+    ngx_autocert_ca_entry_t  *ca;
+    ngx_uint_t                ca_index;
+    ngx_uint_t                key_type;
+    ngx_uint_t                slot;     /* in the backoff array of the CA */
+    ngx_uint_t                runtime;
+} ngx_autocert_walk_name_t;
+
+
+/* Every configured name with each key type, then the issued runtime names that
+ * no configured one covers. */
+static ngx_int_t
+ngx_autocert_walk_names(void *data, ngx_pool_t *pool,
+    ngx_autocert_shared_item_t **items, ngx_uint_t *n)
+{
+    ngx_cycle_t                 *cycle = data;
+
+    ngx_str_t                   *names;
+    ngx_uint_t                   c, i, j, k, nkt, configured, first, *key_types;
+    ngx_array_t                  issued;
+    ngx_autocert_conf_t          acf;
+    ngx_autocert_ca_entry_t     *ca;
+    ngx_autocert_walk_name_t    *wn;
+    ngx_autocert_shared_item_t  *item;
+
+    *items = NULL;
+    *n = 0;
+
+    if (ngx_autocert_get_conf(cycle, &acf) != NGX_OK
+        || ngx_array_init(&issued, pool, 4, sizeof(ngx_str_t)) != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    if (acf.ca_list == NULL || acf.ca_list->nelts == 0) {
+        return NGX_OK;
+    }
+
+    first = NGX_HTTP_AUTOCERT_KEY_P256;
+    key_types = &first;
+    nkt = 1;
+
+    if (acf.cert_key_types != NULL && acf.cert_key_types->nelts > 0) {
+        key_types = acf.cert_key_types->elts;
+        nkt = acf.cert_key_types->nelts;
+    }
+
+    if (acf.requests_zone != NULL) {
+        /* What it cannot list waits for the next walk. */
+        (void) ngx_autocert_requests_list_issued(acf.requests_zone, pool,
+                                                 &issued, 0);
+    }
+
+    ca = acf.ca_list->elts;
+    configured = 0;
+
+    for (c = 0; c < acf.ca_list->nelts; c++) {
+        configured += ca[c].names != NULL ? ca[c].names->nelts : 0;
+    }
+
+    configured *= nkt;
+
+    if (configured + issued.nelts == 0) {
+        return NGX_OK;
+    }
+
+    item = ngx_pcalloc(pool, (configured + issued.nelts)
+                             * sizeof(ngx_autocert_shared_item_t));
+    wn = ngx_pcalloc(pool, (configured + issued.nelts)
+                           * sizeof(ngx_autocert_walk_name_t));
+    if (item == NULL || wn == NULL) {
+        return NGX_ERROR;
+    }
+
+    *items = item;
+
+    for (c = 0; c < acf.ca_list->nelts; c++) {
+        if (ca[c].names == NULL) {
+            continue;
+        }
+
+        names = ca[c].names->elts;
+
+        for (i = 0; i < ca[c].names->nelts; i++) {
+            for (k = 0; k < nkt; k++) {
+                wn->ca = &ca[c];
+                wn->ca_index = c;
+                wn->key_type = key_types[k];
+                wn->slot = i * nkt + k;
+                item->name = names[i];
+                item->data = wn++;
+                item++;
+            }
+        }
+    }
+
+    names = issued.elts;
+
+    for (i = 0; i < issued.nelts; i++) {
+        for (j = 0; j < configured; j++) {
+            if (ngx_autocert_name_covers((*items)[j].name.data,
+                                         (*items)[j].name.len,
+                                         names[i].data, names[i].len))
+            {
+                break;
+            }
+        }
+
+        if (j < configured) {
+            continue;
+        }
+
+        wn->ca = &ca[0];                /* the issuer of runtime names */
+        wn->key_type = key_types[0];
+        wn->runtime = 1;
+        item->name = names[i];
+        item->data = wn++;
+        item++;
+    }
+
+    *n = item - *items;
+
+    for (i = 0, item = *items; i < *n; i++) {
+        wn = item[i].data;
+        item[i].ca = wn->ca->ca_conf.ca;
+        item[i].rsa = ngx_http_autocert_keytype_is_rsa(wn->key_type);
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Whether the walk may touch the files of a name now. An order compares with
+ * the store itself: a certificate that comes in under it would look like the
+ * one it has to replace. The same goes for a runtime name that waits for its
+ * order. One that was evicted since the walk began must not come back.
+ */
+static ngx_uint_t
+ngx_autocert_walk_may(ngx_autocert_conf_t *acf,
+    ngx_autocert_shared_item_t *item)
+{
+    ngx_autocert_order_t      *order = ngx_autocert_order;
+    ngx_autocert_walk_name_t  *wn = item->data;
+
+    if (order != NULL && !order->pqc && order->domain.len == item->name.len
+        && ngx_strncasecmp(order->domain.data, item->name.data,
+                           item->name.len)
+           == 0)
+    {
+        return 0;
+    }
+
+    return !wn->runtime
+           || ngx_autocert_requests_state(acf->requests_zone, &item->name)
+              == NGX_AUTOCERT_REQ_ISSUED;
+}
+
+
+/* Judge the stored pair as serving does. NGX_OK sets the validity.
+ * NGX_DECLINED: it cannot be used. NGX_ERROR: it could not be read. */
+static ngx_int_t
+ngx_autocert_walk_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_shared_item_t *item, u_char *path, u_char *key_path,
+    time_t *not_before, time_t *not_after)
+{
+    ngx_int_t                      rc;
+    ngx_pool_t                    *pool;
+    ngx_autocert_walk_name_t      *wn = item->data;
+    ngx_http_autocert_leaf_info_t  info;
+
+    if (acf->path.len == 0
+        || ngx_autocert_name_paths(cycle, acf, &item->name, wn->key_type, path,
+                                   key_path)
+           != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, cycle->log);
+    if (pool == NULL) {
+        return NGX_ERROR;
+    }
+
+    rc = ngx_http_autocert_reuse_cert_not_after(pool, (char *) path, not_after,
+             &info, &item->name, (char *) key_path,
+             &wn->ca->ca_conf.issuance_certificate, cycle->log);
+
+    ngx_destroy_pool(pool);
+
+    if (rc != NGX_OK) {
+        return rc == NGX_ABORT ? NGX_DECLINED : rc;
+    }
+
+    if (info.key_id != (item->rsa ? EVP_PKEY_RSA : EVP_PKEY_EC)
+        || !info.started || info.not_before <= 0 || *not_after <= ngx_time())
+    {
+        return NGX_DECLINED;
+    }
+
+    *not_before = info.not_before;
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_autocert_walk_local(void *data, ngx_autocert_shared_item_t *item)
+{
+    u_char               path[NGX_MAX_PATH];
+    u_char               key_path[NGX_MAX_PATH];
+    ngx_cycle_t         *cycle = data;
+    ngx_autocert_conf_t  acf;
+
+    if (ngx_autocert_get_conf(cycle, &acf) != NGX_OK
+        || !ngx_autocert_walk_may(&acf, item))
+    {
+        return NGX_BUSY;
+    }
+
+    return ngx_autocert_walk_check(cycle, &acf, item, path, key_path,
+                                   &item->not_before, &item->not_after);
+}
+
+
+/* Store the certificate of another host. Without an order: the account may not
+ * exist yet, and the slot may be in use for another name. */
+static void
+ngx_autocert_walk_import(void *data, ngx_autocert_shared_item_t *item,
+    ngx_autocert_seal_record_t *rec)
+{
+    time_t                       next_at = NGX_MAX_TIME_T_VALUE;
+    ngx_int_t                    rc;
+    ngx_pool_t                  *pool;
+    ngx_cycle_t                 *cycle = data;
+    ngx_autocert_conf_t          acf;
+    ngx_autocert_order_t        *order;
+    ngx_autocert_walk_name_t    *wn = item->data;
+    ngx_autocert_seal_header_t   local;
+
+    if (ngx_autocert_get_conf(cycle, &acf) != NGX_OK
+        || !ngx_autocert_walk_may(&acf, item))
+    {
+        return;
+    }
+
+    ngx_autocert_shared_local(cycle, &acf, &item->name, wn->key_type, &local);
+
+    /* With the same validity it is the one we have. */
+    if ((rec->header.not_before == local.not_before
+         && rec->header.not_after == local.not_after)
+        || !ngx_autocert_seal_newer(&rec->header, &local))
+    {
+        return;
+    }
+
+    pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, cycle->log);
+    if (pool == NULL) {
+        return;
+    }
+
+    /* Only what the checks and the store step read. */
+    order = ngx_pcalloc(pool, sizeof(ngx_autocert_order_t));
+    if (order == NULL) {
+        ngx_destroy_pool(pool);
+        return;
+    }
+
+    order->log = cycle->log;
+    order->domain = item->name;
+    order->key_type = wn->key_type;
+    order->issuance_certificate = wn->ca->ca_conf.issuance_certificate;
+    order->store = acf.store;
+    order->store_path = acf.path;
+
+    rc = ngx_autocert_order_import(order, &rec->key, &rec->chain);
+
+    ngx_destroy_pool(pool);
+
+    if (rc == NGX_DECLINED) {
+        ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                      "autocert: the certificate for \"%V\" in the shared "
+                      "store cannot be used", &item->name);
+    }
+
+    if (rc != NGX_OK) {
+        return;
+    }
+
+    ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                  "autocert: certificate for \"%V\" taken from the shared "
+                  "store", &item->name);
+
+    if (wn->runtime) {
+        /* The new directory has no marker. The node stays as it is: this does
+         * not show that anyone here still wants the name. */
+        ngx_autocert_runtime_marker_write(cycle, &acf, &item->name);
+    }
+
+    if (!ngx_autocert_name_due(cycle, &acf, &item->name, wn->key_type,
+                               &next_at)
+        && !wn->runtime)
+    {
+        if (wn->ca_index < ngx_autocert_ca_states_n) {
+            ngx_autocert_backoff_record(&ngx_autocert_ca_states[wn->ca_index],
+                                        wn->slot, 1);
+        }
+
+        ngx_autocert_sched_due_at = ngx_min(ngx_autocert_sched_due_at, next_at);
+    }
+
+    ngx_autocert_sched_tighten();
+}
+
+
+/* Read our own pair for an upload. */
+static ngx_int_t
+ngx_autocert_walk_load(void *data, ngx_autocert_shared_item_t *item,
+    ngx_pool_t *pool, ngx_autocert_seal_record_t *rec)
+{
+    int                   fd;
+    u_char                path[NGX_MAX_PATH];
+    u_char                key_path[NGX_MAX_PATH];
+    ngx_int_t             rc;
+    ngx_cycle_t          *cycle = data;
+    ngx_autocert_stat_t   st;
+    ngx_autocert_conf_t   acf;
+
+    if (ngx_autocert_get_conf(cycle, &acf) != NGX_OK
+        || !ngx_autocert_walk_may(&acf, item))
+    {
+        return NGX_DECLINED;
+    }
+
+    rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path,
+                                 &rec->header.not_before,
+                                 &rec->header.not_after);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    fd = ngx_autocert_open_file_path((char *) path, O_RDONLY | O_NONBLOCK);
+    if (fd == -1) {
+        return NGX_ERROR;
+    }
+
+    rc = NGX_ERROR;
+
+    if (ngx_autocert_fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        rc = ngx_http_autocert_read_pem(pool, fd, st.st_size, &rec->chain);
+    }
+
+    (void) ngx_autocert_close(fd);
+
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    /* Last, because nobody would wipe it after an error. */
+    return ngx_http_autocert_read_key(pool, (char *) key_path, &rec->key,
+                                      cycle->log);
+}
+
+
+static ngx_autocert_shared_walk_cb_t  ngx_autocert_walk_callbacks = {
+    ngx_autocert_walk_names,
+    ngx_autocert_walk_local,
+    ngx_autocert_walk_import,
+    ngx_autocert_walk_load
+};
 
 
 /* Publish standalone before polling alternates. An alternate's publication
@@ -6566,6 +6940,11 @@ ngx_autocert_driver_arm(ngx_cycle_t *cycle)
                                            ngx_autocert_answers_apply,
                                            ngx_autocert_answers);
             }
+        }
+
+        if (ngx_autocert_shared != NULL) {
+            ngx_autocert_shared_walk(ngx_autocert_shared,
+                                     &ngx_autocert_walk_callbacks, cycle);
         }
     }
 
