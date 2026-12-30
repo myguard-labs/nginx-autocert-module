@@ -257,6 +257,9 @@ ALT_EXPECT = {
 # ecdsa-with-SHA256 and the MTC proof OID 1.3.6.1.5.5.7.6.67 share a length.
 ECDSA_SHA256_OID = bytes.fromhex("06082a8648ce3d040302")
 MTC_PROOF_OID = bytes.fromhex("06082b06010505070643")
+CLASSIC_REFUSED = ("classical-refused", "classical-refused-first")
+# NGX_AUTOCERT_CHAIN_HOLD of src/ngx_autocert_pqdue.h, for one key type.
+REFUSED_HOLD = 2 * 86400
 # The same proof under the experimental arc, 1.3.6.1.4.1.44363.47.0, which
 # the pinned backend also accepts and a backend without MTC support has no
 # name for.
@@ -645,6 +648,31 @@ def openssl(*args, data=None):
 class CA(HTTPServer):
     timeout = 0.1
 
+    def weak_issuer(self):
+        """An intermediate with a 1024-bit key. The leaf is as ordered, but
+        SSL_set1_chain() refuses the chain at the default security level.
+
+        OpenSSL 4.2 no longer looks at the signature of a certificate there,
+        so a weak or unknown one is refused by older libraries only."""
+        issuer, key = self.path / "weak-issuer.pem", self.path / "weak-issuer.key"
+        if not issuer.is_file():
+            request, extensions = self.path / "weak.csr", self.path / "weak.ext"
+            extensions.write_text(
+                "basicConstraints=critical,CA:TRUE\n"
+                "keyUsage=critical,keyCertSign,cRLSign\n",
+                encoding="ascii",
+            )
+            openssl(
+                "req", "-new", "-newkey", "rsa:1024", "-nodes",
+                "-subj", "/CN=Weak intermediate", "-keyout", key, "-out", request,
+            )  # fmt: skip
+            openssl(
+                "x509", "-req", "-in", request, "-CA", self.cert, "-CAkey", self.key,
+                "-set_serial", 9002, "-days", 2, "-extfile", extensions,
+                "-out", issuer,
+            )  # fmt: skip
+        return issuer, key
+
     def handle_timeout(self):
         # handle_request() found no connection to accept within its timeout.
         self.idle += 1
@@ -860,6 +888,9 @@ class CA(HTTPServer):
             and (scenario != "ari-fresh-ahead-due" or name == NAME)
             # ari-tail-due: only NAME, the first name, is short.
             and (scenario != "ari-tail-due" or name == NAME)
+            # ari-chain-due-first: only NAME is short, and it is issued last
+            # (check_ari_chain adds it once the other two are stored).
+            and (scenario != "ari-chain-due-first" or name == NAME)
         ):
             # PQC-11a: a 600s lifetime. Its renewal time is the 300s margin
             # before notAfter: 15s from now (pq-renew), ARI_LEAD for PQC-11c.
@@ -1002,6 +1033,8 @@ class CA(HTTPServer):
                     "-out",
                     issuer,
                 )
+        if not pq and self.scenario in CLASSIC_REFUSED:
+            issuer, issuer_key = self.weak_issuer()
         if scenario == "pq-anchor-mismatch":
             issuer, issuer_key = self.path / "wrong-ca.pem", self.path / "wrong-ca.key"
             openssl(
@@ -1228,11 +1261,11 @@ class Handler(BaseHTTPRequestHandler):
         if mode in {"ari-chain-due-first", "ari-fresh-ahead-due"}:
             # One GET is held past NAME's local renewal time (its leaf's
             # notAfter - 300), so NAME becomes due while the scan is on
-            # another name: the second name's GET in the chain case, the
-            # first name's in the fresh-ahead case. Every GET answers 404: no
-            # hint, so only the scan order decides what runs next.
-            held = 1 if mode == "ari-chain-due-first" else 0
-            second = "/renewal-info/" + ari_cert_id(ca.pq_leaves[held])
+            # another name: OTHER's GET, the first leaf issued in both cases
+            # (the scan's second name in the chain case, its first in the
+            # fresh-ahead case). Every GET answers 404: no hint, so only the
+            # scan order decides what runs next.
+            second = "/renewal-info/" + ari_cert_id(ca.pq_leaves[0])
             if self.path == second:
                 while time.time() < ca.renew_not_after - 300 + 3:
                     time.sleep(0.1)
@@ -1254,6 +1287,12 @@ class Handler(BaseHTTPRequestHandler):
             # the 30s transport timeout.
             ca.ari_release.wait(timeout=25)
             ca.ari_hold_end = time.time()
+        if mode == "ari-classical-due" and self.path == (
+            "/renewal-info/" + ari_cert_id(ca.pq_leaves[1])
+        ):
+            # Hold the second name's GET too: no sweep scans while it is
+            # open, so the test takes its counts before the GET ends.
+            ca.ari_step[1].wait(timeout=25)
         if mode == "ari-bootstrap-overlap":
             # The test releases each GET; the cap stays under the 30s
             # transport timeout.
@@ -2690,8 +2729,13 @@ def check_pq_cache(path, ca, nginx_args, proc):
         ),
         (
             "algorithm",
-            pq_snapshot_rebuild(valid, algorithm="ML-DSA-44"),
+            pq_snapshot_rebuild(valid, algorithm="ML-DSA-45"),
             "unsupported algorithm",
+        ),
+        (
+            "algorithm-key",
+            pq_snapshot_rebuild(valid, algorithm="ML-DSA-44"),
+            "private key does not match the header algorithm",
         ),
         (
             "identifier",
@@ -5597,16 +5641,37 @@ def check_ari_chain(path, ca, nginx_args, proc, cleanup):
     def text():
         return log.read_text()
 
+    # NAME's short leaf is issued last, so no other order runs inside its
+    # ARI_LEAD seconds: order OTHER and THIRD first, then add NAME.
     wait_for(
-        lambda: text().count(PQ_VALIDATED) == 3,
+        lambda: text().count(PQ_VALIDATED) == 2,
         proc,
         ca,
         log,
         "first PQ orders not validated",
         timeout=60,
     )
-    assert ca.pq_names == [NAME, OTHER, THIRD], ca.pq_names
-    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
+    assert ca.pq_names == [OTHER, THIRD], ca.pq_names
+    stop_nginx_checked(proc, ca)
+    config = path / "nginx.conf"
+    conf = config.read_text()
+    names = f"server_name {OTHER} {THIRD};"
+    assert conf.count(names) == 1, conf
+    config.write_text(conf.replace(names, f"server_name {NAME} {OTHER} {THIRD};"))
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 3,
+        proc,
+        ca,
+        log,
+        "short-lived PQ order not validated",
+        timeout=60,
+    )
+    assert ca.pq_names == [OTHER, THIRD, NAME], ca.pq_names
+    # Scan order: NAME, OTHER, THIRD.
+    leaves = [ca.pq_leaves[2], *ca.pq_leaves[:2]]
+    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in leaves]
     assert len(ids) == 3 and len(set(ids)) == 3, ids
     stop_nginx_checked(proc, ca)
     ca.ari_open = True
@@ -5809,6 +5874,7 @@ def check_ari_classical(path, ca, nginx_args, proc, cleanup):
         return log.read_text()
 
     cleanup.callback(ca.ari_release.set)
+    cleanup.callback(ca.ari_step[1].set)
     wait_for(
         lambda: text().count(PQ_VALIDATED) == 2,
         proc,
@@ -5901,7 +5967,7 @@ def check_ari_classical(path, ca, nginx_args, proc, cleanup):
         log,
         "classical order not stored",
     )
-    time.sleep(3)
+    # THIRD's GET is still held, so no sweep scans and the counts cannot move.
     assert len(ca.classic_orders) == 3 and len(ca.pq_names) == 2, (
         ca.classic_orders,
         ca.pq_names,
@@ -5910,8 +5976,28 @@ def check_ari_classical(path, ca, nginx_args, proc, cleanup):
     # one rescan after its GET, whose deadline had passed. THIRD's GET ends
     # inside the retry noted for the order the rescan launched, so it reads
     # nothing again (a rescan after every GET reads it a third time).
-    reads = text()[start:].count(f'cert for "{OTHER}" fresh until')
+    seen = f'cert for "{OTHER}" fresh until'
+    reads = text()[start:].count(seen)
     assert reads == 2, ("classical rescans", reads)
+    # What THIRD's GET end does is logged before the sweep completes; a later
+    # sweep, which reads again, is not counted.
+    ended = len(text())
+    ca.ari_step[1].set()
+    done = "scheduler sweep completed"
+    wait_for(
+        lambda: done in text()[ended:],
+        proc,
+        ca,
+        log,
+        "the sweep did not complete after the second GET",
+        timeout=20,
+    )
+    after = text()[ended:].split(done, 1)[0].count(seen)
+    assert after == 0, ("classical rescan after the second GET", after)
+    assert len(ca.classic_orders) == 3 and len(ca.pq_names) == 2, (
+        ca.classic_orders,
+        ca.pq_names,
+    )
     assert not ca.failures, ca.failures
     print(
         "PASS ari-classical-due: classical order ahead of the next GET, "
@@ -9397,6 +9483,13 @@ ROLLOVER_HELD = {
     "roll-hold-serves": "account rollover keygen thread unavailable",
     "roll-hold-other-ca": "account rollover keygen thread unavailable",
 }
+# A library without ML-DSA-65: nginx refuses the named directive. These hide the
+# algorithm with a preload, so the server must load libcrypto dynamically:
+# run-distro.sh runs them, run.sh (static OpenSSL) cannot.
+NO_MLDSA = {
+    "unavailable": "autocert_pqc_profile",
+    "roll-no-provider": "autocert_pqc_account_rollover",
+}
 ROLLOVER_CONFIG_ERRORS = {
     "roll-no-profile": "autocert_pqc_account_rollover requires autocert_pqc_profile",
     "roll-require": '"autocert_pqc require" cannot be enforced',
@@ -10178,6 +10271,54 @@ def check_rollover_config_refused(case):
     print(f"PASS {scenario}: nginx configuration refused")
 
 
+def check_no_mldsa(scenario, args, path, config):
+    """nginx -t and a start both refuse a PQ setting without ML-DSA-65."""
+    log = path / "error.log"
+    preload = path / "hide-mldsa.so"
+    source = Path(__file__).with_name("hide-mldsa.c")
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-o", preload]
+        + [source, "-ldl"],
+        check=True,
+        timeout=15,
+    )
+    env = os.environ | {
+        "LD_PRELOAD": str(preload),
+        "ASAN_OPTIONS": os.environ.get("ASAN_OPTIONS", "")
+        + ":verify_asan_link_order=0",
+    }
+
+    def run(*extra):
+        log.write_text("")
+        done = subprocess.run(
+            [*args, *extra], capture_output=True, timeout=10, check=False, env=env
+        )
+        return done.returncode, done.stderr.decode() + log.read_text()
+
+    original = config.read_text()
+    # Precondition: without the PQ settings the same server loads and reports
+    # that ML-DSA-65 is missing.
+    config.write_text(
+        re.sub(r"autocert_pqc_(profile|account_rollover) [^;]*;", "", original)
+    )
+    status, notes = run("-t")
+    assert status == 0 and "ML-DSA-65 not available" in notes, (
+        "precondition not met: ML-DSA-65 is not hidden from this server "
+        f"(a static libcrypto ignores LD_PRELOAD): {notes}"
+    )
+    directive = NO_MLDSA[scenario]
+    if directive == "autocert_pqc_account_rollover":
+        # An ML-DSA-44 profile is usable; the account key is still ML-DSA-65.
+        assert " ML-DSA-65;" in original
+        original = original.replace(" ML-DSA-65;", " ML-DSA-44;")
+    config.write_text(original)
+    for extra in (("-t",), ()):
+        status, notes = run(*extra)
+        refusal = f'"{directive}" needs ML-DSA-65, which '
+        assert status != 0 and refusal in notes, notes
+    print(f"PASS {scenario}: {directive} refused without ML-DSA-65")
+
+
 def check_publish_collision(case):
     """An existing pending file blocks the bootstrap."""
     ca = case.ca
@@ -10934,12 +11075,7 @@ def check_rollover_account(case, expected):
         assert stage.read_bytes() == b"incomplete pending key"
     assert public_spki(ca.key_file) == ca.account[2]
     assert ca.key_authorizations, "no verified HTTP-01 key authorization"
-    changes = (
-        0
-        if scenario in ROLLOVER_DISABLED
-        or scenario in {"roll-no-provider", "roll-no-threads"}
-        else 1
-    )
+    changes = 0 if scenario in ROLLOVER_DISABLED or scenario == "roll-no-threads" else 1
     if scenario in {
         "roll-bad-nonce",
         "roll-error",
@@ -11021,8 +11157,6 @@ def check_rollover_failure_log(scenario, notes):
         assert "open or sync key dir component failed" not in notes
     if scenario == "roll-no-algorithms":
         assert "badSignatureAlgorithm, CA algorithms: (none usable)" in notes
-    if scenario == "roll-no-provider":
-        assert "as the OpenSSL library lacks ML-KEM or ML-DSA" in notes
     if scenario == "roll-no-threads":
         assert "autocert_pqc_account_rollover needs nginx threads" in notes
         assert "as post-quantum orders need a server built with threads" in notes
@@ -11128,6 +11262,9 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             )
         config = rollover_config(path, cert, ca, case.other)
         case.args = [nginx, "-p", path, "-c", config, "-e", log]
+        if scenario in NO_MLDSA:
+            check_no_mldsa(scenario, case.args, path, config)
+            return
         if scenario in ROLLOVER_CONFIG_ERRORS:
             check_rollover_config_refused(case)
             return
@@ -11243,6 +11380,140 @@ def wait_for(predicate, proc, ca, log, explanation, timeout=14):
         time.sleep(0.05)
     events = [line for line in log.read_text().splitlines() if "autocert:" in line]
     raise AssertionError(f"{explanation}: {events[-14:]}")
+
+
+def plant_working_classical(path, ca):
+    """Store a working pair that is inside the renewal window."""
+    leaf, key = path / "working.pem", path / "working.key"
+    request, extensions = path / "working.csr", path / "working.ext"
+    openssl(
+        "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384",
+        "-nodes", "-subj", f"/CN={NAME}", "-keyout", key, "-out", request,
+    )  # fmt: skip
+    extensions.write_text(f"subjectAltName=DNS:{NAME}\n", encoding="ascii")
+    now = int(time.time())
+    openssl(
+        "x509", "-req", "-in", request, "-CA", ca.cert, "-CAkey", ca.key,
+        "-set_serial", 1000, "-extfile", extensions, "-out", leaf,
+        "-not_before", time.strftime("%Y%m%d%H%M%SZ", time.gmtime(now - 2 * 86400)),
+        "-not_after", time.strftime("%Y%m%d%H%M%SZ", time.gmtime(now + 1800)),
+    )  # fmt: skip
+    plant_classical_certificate(path, [NAME], leaf, key)
+
+
+def check_classical_refused(path, ca, nginx_args, proc, cleanup):
+    """The CA issues a certificate the TLS library refuses. A working stored
+    pair stays and is served, and the next order waits for the hold; with none
+    stored the refused one is kept."""
+    log = path / "error.log"
+    stored = path / "store" / NAME
+    files = (stored / "fullchain.pem", stored / "privkey.pem")
+    record = path / "store" / ".autocert-refused" / NAME
+    reason = "(ca key too small)"
+
+    def no_order_in(sweeps, orders, when):
+        """That many more sweeps start, so all but the last are complete."""
+        start = "autocert: scheduler sweep starting"
+        seen = log.read_text().count(start)
+
+        def swept():
+            assert len(ca.classic_orders) == orders, (
+                f"another order {when}",
+                ca.classic_orders,
+            )
+            return log.read_text().count(start) >= seen + sweeps
+
+        wait_for(swept, proc, ca, log, f"no sweeps {when}", timeout=30)
+
+    if ca.scenario == "classical-refused-first":
+        wait_for(
+            lambda: f'certificate issued and stored for "{NAME}"' in log.read_text(),
+            proc,
+            ca,
+            log,
+            "the only certificate was not stored",
+        )
+        assert f"{reason}; storing it, as no stored one works" in log.read_text()
+        chain = files[0].read_bytes()
+        assert chain.endswith((path / "weak-issuer.pem").read_bytes()), chain
+        no_order_in(3, 1, "after the refused certificate was stored")
+        assert not record.exists(), "a stored certificate left a refusal record"
+        print("PASS classical-refused-first: stored with a warning, one order")
+        return
+    before = [file.read_bytes() for file in files]
+    refusal = f"{reason}; not storing it, the stored one works"
+
+    def unchanged(when):
+        assert [file.read_bytes() for file in files] == before, (
+            f"stored pair changed {when}",
+            [line for line in log.read_text().splitlines() if "autocert:" in line][-6:],
+        )
+        classical_tls(path / "nginx.sock", ca, before[0])
+
+    def refused(count, when):
+        wait_for(
+            lambda: (
+                log.read_text().count(refusal) >= count
+                or files[0].read_bytes() != before[0]
+            ),
+            proc,
+            ca,
+            log,
+            f"no certificate was refused {when}",
+        )
+        unchanged(when)
+        # The record follows the message.
+        ordered = int(ca.classic_orders[-1][1])
+        wait_for(
+            lambda: record.is_file() and int(record.read_bytes()) >= ordered,
+            proc,
+            ca,
+            log,
+            f"the refusal was not recorded {when}",
+        )
+        assert int(record.read_bytes()) <= time.time(), record.read_bytes()
+
+    wait_for(
+        (path / "nginx.sock").exists, proc, ca, log, "nginx did not start listening"
+    )
+    refused(1, "by the first order")
+    # The test backoff alone would allow the next order after 5 s.
+    no_order_in(3, 1, "during the hold")
+    unchanged("during the hold")
+
+    stop_nginx(proc)
+    ca.account_again = True
+    kept = record.read_bytes()
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    no_order_in(2, 1, "after the restart")
+    unchanged("after the restart")
+    assert record.read_bytes() == kept, "the restart changed the refusal record"
+
+    # The same refusal, but its hold ends soon after this restart.
+    stop_nginx(proc)
+    ends = int(time.time()) + 8
+    record.write_text(str(ends - REFUSED_HOLD), encoding="ascii")
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    wait_for(
+        lambda: len(ca.classic_orders) >= 2,
+        proc,
+        ca,
+        log,
+        "no order after the hold",
+        timeout=30,
+    )
+    late = ca.classic_orders[1][1] - ends
+    assert late >= 0, ("ordered before the hold ended", late)
+    refused(2, "by the order after the hold")
+    no_order_in(2, 2, "during the second hold")
+    assert log.read_text().count(refusal) == 2, "a refusal without an order"
+    assert f'certificate issued and stored for "{NAME}"' not in log.read_text()
+    print(
+        "PASS classical-refused: stored pair kept, one order per hold, "
+        f"the next {late:.1f}s after its end"
+    )
 
 
 def check_classical_hold(path, ca, other, proc, log):
@@ -11434,7 +11705,11 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         if classic and scenario != "mtc-ca-without-profile"
         else ""
     )
-    mode = "autocert_pqc off;" if scenario in {"off", *CLASSIC_HOLDS} else ""
+    mode = (
+        "autocert_pqc off;"
+        if scenario in {"off", *CLASSIC_HOLDS, *CLASSIC_REFUSED}
+        else ""
+    )
     # Hold regressions must wake on the PQ deadline, not the short test TTL.
     ttl = (
         "0"
@@ -11451,9 +11726,12 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         else "1s"
     )
     # An MTC proof is not an X.509 signature, so a chain anchor cannot pass it.
-    unanchored = {"pq-mtc", "pq-store-unanchored", *MTC_EXPECT} - {
-        "pq-mtc-good-issuance"
-    }
+    unanchored = {
+        "pq-mtc",
+        "pq-store-unanchored",
+        *MTC_EXPECT,
+        *CLASSIC_REFUSED,
+    } - {"pq-mtc-good-issuance"}
     issuance = (
         "" if scenario in unanchored else f"autocert_ca_issuance_certificate {cert};"
     )
@@ -11495,6 +11773,8 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         else ""
     )
     primary_names = NAME if scenario == "mixed-policy" else " ".join(ca.names)
+    if scenario == "ari-chain-due-first":
+        primary_names = f"{OTHER} {THIRD}"  # check_ari_chain adds NAME
     config.write_text(
         f"""
 daemon off;
@@ -11538,12 +11818,9 @@ http {{
     ):
         check_mtc_config(scenario, nginx_args, log, anchor)
         return
-    if scenario == "unavailable":
-        checked = subprocess.run(
-            [*nginx_args, "-t"], capture_output=True, timeout=10, check=True
-        )
-        notes = checked.stderr.decode() + log.read_text()
-        assert "as the OpenSSL library lacks ML-KEM or ML-DSA" in notes, notes
+    if scenario in NO_MLDSA:
+        check_no_mldsa(scenario, nginx_args, path, config)
+        return
     if scenario == "pq-alt-publish-fail":
         reserved = pq_snapshot(path).with_name("standalone.tmp")
         reserved.parent.parent.mkdir(mode=0o700)
@@ -11551,6 +11828,8 @@ http {{
         target = path / "reserved-target"
         target.write_bytes(b"fixture data")
         reserved.symlink_to(target)
+    if scenario == "classical-refused":
+        plant_working_classical(path, ca)
     initial_env = None
     if scenario == "pq-store-first-crash" or scenario.startswith("pq-store-noreplace"):
         interposer = path / "standalone-crash.so"
@@ -11581,6 +11860,9 @@ http {{
         }
     proc = subprocess.Popen(nginx_args, env=initial_env, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
+    if scenario in CLASSIC_REFUSED:
+        check_classical_refused(path, ca, nginx_args, proc, cleanup)
+        return
     if scenario == "pq-store-first-crash":
         check_pq_first_crash(path, ca, nginx_args, proc, cleanup)
         return
@@ -11942,6 +12224,7 @@ def expand_scenarios(selected):
 # Every scenario a run without scenario arguments covers, in run order. This is
 # the only list: the CI shards are computed from it.
 DEFAULT_SCENARIOS = (
+    *CLASSIC_REFUSED,
     "baseline",
     "bad-nonce",
     "bad-nonce-refresh-failure",
@@ -12051,6 +12334,8 @@ SCENARIO_WEIGHTS = {
     **{name: 20 for name in DEFAULT_SCENARIOS if name.startswith("pq-store-no")},
     **dict.fromkeys(("pq-store-recovery", "pq-store-first-crash"), 20),
     "pq-store-damaged": 35,
+    "classical-refused": 50,
+    "classical-refused-first": 20,
 }
 # Shard 1 of run.sh also runs the other fixtures and builds.
 FIRST_SHARD_EXTRA = 120

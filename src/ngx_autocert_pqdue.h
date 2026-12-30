@@ -284,7 +284,7 @@ ngx_autocert_renew_window(time_t renew_before, time_t not_before,
  * before NGX_AUTOCERT_CHAIN_HOLD for each of the `types` key types of the name
  * has passed since notBefore. That date is in the stored file, so a restart
  * does not end the hold. The leaf is due by its own window as always.
- * The scheduler and autocert_metrics share this too.
+ * The scheduler, the shared store and autocert_metrics share this.
  */
 static ngx_inline time_t
 ngx_autocert_renew_at(time_t renew_before, time_t not_before, time_t leaf_ends,

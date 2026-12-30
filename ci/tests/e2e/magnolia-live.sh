@@ -5,6 +5,13 @@
 # outbound HTTPS, with no public address, DNS records or port 80.
 # The local certificate checks use Python 3 with the cryptography package.
 #
+# Each issued certificate then gets a real TLS handshake. What it must do
+# depends on the TLS library, which is asked first (Python's ssl module, which
+# must use the same libssl as the server; a mismatch fails the run):
+#   accepts the MTC leaf - the server presents exactly that leaf
+#   refuses it ("ca md too weak", OpenSSL without MTC support) - the handshake
+#   ends in a TLS alert; reported as issued and NOT served, with a warning
+#
 # The service is best effort, so this script is not in run-all.sh. It skips
 # (exit 0) when the directory is unreachable unless MAGNOLIA_STRICT=1.
 #
@@ -19,6 +26,10 @@ set -euo pipefail
 
 # shellcheck source=ci/tests/e2e/prefix-guard.sh
 . "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+# shellcheck source=ci/tests/e2e/magnolia-origin.sh
+. "$(dirname "${BASH_SOURCE[0]}")/magnolia-origin.sh"
+# shellcheck source=ci/tests/e2e/magnolia-handshake.sh
+. "$(dirname "${BASH_SOURCE[0]}")/magnolia-handshake.sh"
 
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
@@ -29,7 +40,7 @@ DIRECTORY="https://acme.insecure.exp.magnolia-ca.dev/directory"
 ISSUE_TIMEOUT="${ISSUE_TIMEOUT:-180}"
 PORT="${PORT:-${AC_PORT_8443:-8443}}"
 
-if ! curl -fsS -m 15 -o /dev/null "$DIRECTORY"; then
+if ! directory_json=$(curl -fsS -m 15 "$DIRECTORY"); then
     if [ "${MAGNOLIA_STRICT:-0}" = 1 ]; then
         echo "::error::Magnolia directory unreachable: $DIRECTORY"
         exit 1
@@ -103,6 +114,24 @@ sys.exit(0 if profile_matches and sys.argv[2] in
 PYTHON
 }
 
+# Prints "accepts" or "refuses" for this pair, at the library's own level.
+library_verdict() {
+    python3 - "$1" "$2" <<'PYTHON'
+import ssl
+import sys
+
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+try:
+    context.load_cert_chain(sys.argv[1], sys.argv[2])
+except ssl.SSLError as error:
+    if error.reason != "CA_MD_TOO_WEAK":
+        sys.exit(f"::error::TLS library cannot load {sys.argv[1]}: {error}")
+    print("refuses")
+else:
+    print("accepts")
+PYTHON
+}
+
 PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/ac-magnolia.XXXXXX")
 stop_server() {
     if [ -f "$PREFIX/logs/nginx.pid" ]; then
@@ -122,6 +151,8 @@ cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 user root;
 error_log $PREFIX/logs/error.log info;
+# Only the debug level names the certificate URL (second-origin check below).
+error_log $PREFIX/logs/debug.log debug;
 pid $PREFIX/logs/nginx.pid;
 events {}
 http {
@@ -132,7 +163,7 @@ http {
     autocert_store_path $PREFIX/store;
     autocert_key_type p256 rsa2048;
     server {
-        listen $PORT;
+        listen $PORT ssl;
         server_name $NAME;
         autocert on;
     }
@@ -179,3 +210,36 @@ for kt in "" ".rsa"; do
 done
 
 echo "✓✓ Magnolia live issuance (EC + RSA) verified"
+
+not_served=0
+for kt in "" ".rsa"; do
+    sigalgs=ECDSA+SHA256
+    [ "$kt" = ".rsa" ] && sigalgs=rsa_pss_rsae_sha256
+    check_handshake "$PORT" "$NAME" "$dir/fullchain$kt.pem" \
+        "$dir/privkey$kt.pem" "$sigalgs" || {
+        tail -n 40 "$PREFIX/logs/error.log"; exit 1; }
+    if [ "$HANDSHAKE" = served ]; then
+        echo "✓ fullchain$kt.pem: served in a TLS handshake"
+    else
+        grep -q 'ca md too weak' "$PREFIX/logs/error.log" || {
+            echo "::error::handshake refused without the reason in the log"
+            tail -n 40 "$PREFIX/logs/error.log"; exit 1; }
+        echo "::warning::fullchain$kt.pem: issued but NOT served; this TLS" \
+            "library refuses the MTC leaf (ca md too weak)"
+        not_served=$((not_served + 1))
+    fi
+done
+echo "Magnolia handshakes: $((2 - not_served)) served, $not_served refused" \
+    "by the TLS library"
+
+# Report a needless second-origin allowance; never fail the issuance for it.
+if renewal_info=$(python3 -c \
+    'import json,sys; print(json.load(sys.stdin).get("renewalInfo", ""))' \
+    <<<"$directory_json") &&
+    sed -n 's/.*order valid, certificate URL "\([^"]*\)".*/\1/p' \
+        "$PREFIX/logs/debug.log" >"$PREFIX/logs/cert-urls"; then
+    mapfile -t cert_urls <"$PREFIX/logs/cert-urls"
+    magnolia_origin_check "$DIRECTORY" "$renewal_info" "${cert_urls[@]}"
+else
+    echo "::warning::second-origin allowance not checked: unreadable directory or log"
+fi

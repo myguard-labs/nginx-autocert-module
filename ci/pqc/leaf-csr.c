@@ -53,7 +53,8 @@ wrap_pnalloc(ngx_pool_t *pool, size_t size)
 
 static void
 check_failures(ngx_pool_t *pool, OSSL_LIB_CTX *ctx,
-    const ngx_autocert_tls_caps_t *caps, EVP_PKEY *key)
+    const ngx_autocert_tls_caps_t *caps, const ngx_autocert_mldsa_t *alg,
+    EVP_PKEY *key)
 {
     static const char absent[] = "provider=autocert_fixture_absent";
     ngx_autocert_tls_caps_t  unavailable = { 0 };
@@ -74,13 +75,13 @@ check_failures(ngx_pool_t *pool, OSSL_LIB_CTX *ctx,
     };
     size_t                  der_size;
 
-    REQUIRE(ngx_http_autocert_mldsa65_key_generate(ctx, NULL, &unavailable)
+    REQUIRE(ngx_http_autocert_mldsa_key_generate(ctx, NULL, &unavailable, alg)
             == NULL, "missing ML-DSA capability must reject keygen");
     ERR_clear_error();
-    REQUIRE(ngx_http_autocert_mldsa65_key_generate(ctx, absent, caps) == NULL
+    REQUIRE(ngx_http_autocert_mldsa_key_generate(ctx, absent, caps, alg) == NULL
             && ERR_peek_error() != 0, "live provider keygen failure");
     ERR_clear_error();
-    REQUIRE(ngx_http_autocert_mldsa65_csr_der(pool, ctx, absent, key,
+    REQUIRE(ngx_http_autocert_mldsa_csr_der(pool, ctx, absent, key,
                 &domain, &out) == NGX_ERROR && ERR_peek_error() != 0,
             "live provider CSR failure");
     REQUIRE(out.data == sentinel.data && out.len == sentinel.len,
@@ -89,22 +90,22 @@ check_failures(ngx_pool_t *pool, OSSL_LIB_CTX *ctx,
 
     wrong_key = ngx_http_autocert_key_generate(NGX_HTTP_AUTOCERT_CRYPTO_P256);
     REQUIRE(wrong_key != NULL, "generate a classical leaf key");
-    REQUIRE(ngx_http_autocert_mldsa65_csr_der(pool, ctx, NULL, wrong_key,
+    REQUIRE(ngx_http_autocert_mldsa_csr_der(pool, ctx, NULL, wrong_key,
                 &domain, &out) == NGX_ERROR, "reject a classical CSR key");
     ngx_http_autocert_key_free(wrong_key);
-    wrong_key = EVP_PKEY_Q_keygen(ctx, NULL, "ML-DSA-44");
-    REQUIRE(wrong_key != NULL, "generate an ML-DSA-44 control key");
-    REQUIRE(ngx_http_autocert_mldsa65_csr_der(pool, ctx, NULL, wrong_key,
+    wrong_key = EVP_PKEY_Q_keygen(ctx, NULL, "ML-DSA-87");
+    REQUIRE(wrong_key != NULL, "generate an ML-DSA-87 control key");
+    REQUIRE(ngx_http_autocert_mldsa_csr_der(pool, ctx, NULL, wrong_key,
                 &domain, &out) == NGX_ERROR, "reject the wrong ML-DSA variant");
     EVP_PKEY_free(wrong_key);
-    REQUIRE(ngx_http_autocert_mldsa65_csr_der(pool, ctx, NULL, key,
+    REQUIRE(ngx_http_autocert_mldsa_csr_der(pool, ctx, NULL, key,
                 &empty, &out) == NGX_ERROR, "reject an empty SAN");
-    REQUIRE(ngx_http_autocert_mldsa65_csr_der(pool, ctx, NULL, key,
+    REQUIRE(ngx_http_autocert_mldsa_csr_der(pool, ctx, NULL, key,
                 &too_long, &out) == NGX_ERROR, "reject 254-byte SAN before read");
     REQUIRE(out.data == sentinel.data && out.len == sentinel.len,
             "invalid input must not publish output");
 
-    REQUIRE(ngx_http_autocert_mldsa65_csr_der(pool, ctx, NULL, key,
+    REQUIRE(ngx_http_autocert_mldsa_csr_der(pool, ctx, NULL, key,
                 &domain, &out) == NGX_OK, "build a pool-owned DER CSR");
     der_size = out.len;
     REQUIRE(der_size > pool->max && pool->large != NULL
@@ -113,7 +114,7 @@ check_failures(ngx_pool_t *pool, OSSL_LIB_CTX *ctx,
     fail_allocation = 1;
     allocation = 0;
     out = sentinel;
-    REQUIRE(ngx_http_autocert_mldsa65_csr_der(pool, ctx, NULL, key,
+    REQUIRE(ngx_http_autocert_mldsa_csr_der(pool, ctx, NULL, key,
                 &domain, &out) == NGX_ERROR && allocation == der_size,
             "DER output allocation failure must return NGX_ERROR");
     REQUIRE(out.data == sentinel.data && out.len == sentinel.len,
@@ -130,8 +131,8 @@ check_failures(ngx_pool_t *pool, OSSL_LIB_CTX *ctx,
     REQUIRE(unavailable.mldsa & NGX_AUTOCERT_MLDSA_65,
             "ML-DSA still fetches in the RNG-failure context");
     ERR_clear_error();
-    REQUIRE(ngx_http_autocert_mldsa65_key_generate(broken_rng, NULL,
-                &unavailable) == NULL,
+    REQUIRE(ngx_http_autocert_mldsa_key_generate(broken_rng, NULL,
+                &unavailable, alg) == NULL,
             "real ML-DSA keygen must fail with an empty private DRBG");
     error = ERR_get_error();
     REQUIRE(ERR_GET_LIB(error) == ERR_LIB_EVP
@@ -144,10 +145,10 @@ check_failures(ngx_pool_t *pool, OSSL_LIB_CTX *ctx,
     REQUIRE(private_rng != NULL
             && EVP_RAND_CTX_set_params(private_rng, entropy) == 1,
             "supply one seed to the fixture private DRBG");
-    rng_key = ngx_http_autocert_mldsa65_key_generate(broken_rng, NULL,
-                                                     &unavailable);
+    rng_key = ngx_http_autocert_mldsa_key_generate(broken_rng, NULL,
+                                                   &unavailable, alg);
     REQUIRE(rng_key != NULL, "ML-DSA keygen succeeds with exactly one seed");
-    REQUIRE(ngx_http_autocert_mldsa65_csr_der(pool, broken_rng, NULL, rng_key,
+    REQUIRE(ngx_http_autocert_mldsa_csr_der(pool, broken_rng, NULL, rng_key,
                 &domain, &out) == NGX_ERROR,
             "CSR signing must fail after the private DRBG is exhausted");
     error = ERR_get_error();
@@ -167,19 +168,24 @@ int
 main(int argc, char **argv)
 {
     ngx_autocert_tls_caps_t  caps;
+    const ngx_autocert_mldsa_t  *alg;
     OSSL_LIB_CTX            *ctx;
     EVP_PKEY                *key;
     ngx_pool_t              *pool;
     ngx_str_t                domain, out;
 
     REQUIRE(argc <= 2, "usage: leaf-csr [identifier | --legacy]");
+    alg = ngx_autocert_mldsa_by_name((const u_char *) "ML-DSA-65",
+                                     sizeof("ML-DSA-65") - 1);
+    REQUIRE(alg != NULL, "ML-DSA-65 is a leaf algorithm");
     ctx = OSSL_LIB_CTX_new();
     REQUIRE(ctx != NULL, "create a fixture library context");
     ngx_autocert_tls_probe(ctx, NULL, &caps);
     if (argc == 2 && strcmp(argv[1], "--legacy") == 0) {
         REQUIRE(!(caps.mldsa & NGX_AUTOCERT_MLDSA_65),
                 "legacy backend must not advertise ML-DSA-65");
-        REQUIRE(ngx_http_autocert_mldsa65_key_generate(ctx, NULL, &caps) == NULL,
+        REQUIRE(ngx_http_autocert_mldsa_key_generate(ctx, NULL, &caps, alg)
+                == NULL,
                 "legacy backend must not generate an ML-DSA leaf");
         OSSL_LIB_CTX_free(ctx);
         (void) fputs("PASS old OpenSSL fails closed for PQ leaves\n", stderr);
@@ -189,7 +195,7 @@ main(int argc, char **argv)
     ngx_pagesize = 4096;
     pool = ngx_create_pool(4096, &log_stub);
     REQUIRE(pool != NULL, "allocate fixture output pool");
-    key = ngx_http_autocert_mldsa65_key_generate(ctx, NULL, &caps);
+    key = ngx_http_autocert_mldsa_key_generate(ctx, NULL, &caps, alg);
     REQUIRE(key != NULL, "module ML-DSA-65 key generation");
     {
         const char *jws_alg = ngx_http_autocert_jws_alg(key);
@@ -200,12 +206,12 @@ main(int argc, char **argv)
     }
 
     if (argc == 1) {
-        check_failures(pool, ctx, &caps, key);
+        check_failures(pool, ctx, &caps, alg, key);
         ngx_http_autocert_key_free(key);
     } else {
         domain.data = (u_char *) argv[1];
         domain.len = strlen(argv[1]);
-        REQUIRE(ngx_http_autocert_mldsa65_csr_der(pool, ctx, NULL, key,
+        REQUIRE(ngx_http_autocert_mldsa_csr_der(pool, ctx, NULL, key,
                     &domain, &out) == NGX_OK, "generate a module PKCS#10 CSR");
         ngx_http_autocert_key_free(key);
         REQUIRE(fwrite(out.data, 1, out.len, stdout) == out.len

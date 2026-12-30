@@ -131,26 +131,36 @@ static EVP_PKEY  *freed_keys[8];
 static int        freed_n;
 static int        pqc_csr_fail;
 
+static const ngx_autocert_mldsa_t   alg44 = {
+    "ML-DSA-44", NGX_AUTOCERT_MLDSA_44, 0x0904
+};
+static const ngx_autocert_mldsa_t   alg65 = {
+    "ML-DSA-65", NGX_AUTOCERT_MLDSA_65, 0x0905
+};
+static const ngx_autocert_mldsa_t  *generated_alg;
+
 void
 ngx_autocert_tls_probe(OSSL_LIB_CTX *libctx, const char *propq,
     ngx_autocert_tls_caps_t *caps)
 {
     (void) libctx; (void) propq;
     ngx_memzero(caps, sizeof(*caps));
-    caps->mldsa = NGX_AUTOCERT_MLDSA_65;
+    caps->mldsa = NGX_AUTOCERT_MLDSA_44 | NGX_AUTOCERT_MLDSA_65;
 }
 
 EVP_PKEY *
-ngx_http_autocert_mldsa65_key_generate(OSSL_LIB_CTX *libctx,
-    const char *propq, const ngx_autocert_tls_caps_t *caps)
+ngx_http_autocert_mldsa_key_generate(OSSL_LIB_CTX *libctx,
+    const char *propq, const ngx_autocert_tls_caps_t *caps,
+    const ngx_autocert_mldsa_t *alg)
 {
     (void) libctx; (void) propq;
+    generated_alg = alg;
     /* Test ownership even on older libcrypto. The loopback CA tests real DER. */
-    return caps->mldsa == NGX_AUTOCERT_MLDSA_65 ? EVP_PKEY_new() : NULL;
+    return alg != NULL && (caps->mldsa & alg->bit) ? EVP_PKEY_new() : NULL;
 }
 
 ngx_int_t
-ngx_http_autocert_mldsa65_csr_der(ngx_pool_t *pool, OSSL_LIB_CTX *libctx,
+ngx_http_autocert_mldsa_csr_der(ngx_pool_t *pool, OSSL_LIB_CTX *libctx,
     const char *propq, EVP_PKEY *key, ngx_str_t *domain, ngx_str_t *out)
 {
     (void) libctx; (void) propq; (void) key;
@@ -349,6 +359,7 @@ reset_state(void)
     csr_calls = 0;
     new_order_calls = 0;
     pqc_csr_fail = 0;
+    generated_alg = NULL;
     csr_rc = NGX_OK;
     pool_get_result = &fake_pool;
     task_post_result = NGX_OK;
@@ -840,6 +851,7 @@ main(void)
     reset_state();
     ngx_memzero(&order, sizeof(order));
     order.pqc = 1;
+    order.pqc_alg = &alg44;
     order.log = &test_log;
     order.domain.data = identifier;
     order.domain.len = sizeof(identifier) - 1;
@@ -858,6 +870,7 @@ main(void)
        "PQ crypto posts to the thread pool");
     ngx_memset(identifier, 'x', sizeof(identifier) - 1);
     ngx_str_set(&order.domain, "order storage replaced");
+    order.pqc_alg = &alg65;
     ngx_autocert_keygen_thread(&ngx_autocert_keygen, &test_log);
     run_completion();
     OK(new_order_calls == 1 && csr_calls == 0 && finish_calls == 0,
@@ -866,12 +879,15 @@ main(void)
        && ngx_memcmp(order.pqc_csr.data, "fixture.example.test",
                      order.pqc_csr.len) == 0,
        "worker used a copy of the order identifier");
+    OK(generated_alg == &alg44,
+       "worker used the algorithm of the order at posting time");
     ngx_http_autocert_key_free(order.cert_key);
     ngx_destroy_pool(order.pqc_csr_pool);
 
     reset_state();
     ngx_memzero(&order, sizeof(order));
     order.pqc = 1;
+    order.pqc_alg = &alg65;
     order.log = &test_log;
     ngx_str_set(&order.domain, "fixture.example.test");
     OK(ngx_autocert_keygen_post(&order, 0) == NGX_AGAIN,
@@ -879,6 +895,7 @@ main(void)
     pqc_csr_fail = 1;
     ngx_autocert_keygen_thread(&ngx_autocert_keygen, &test_log);
     run_completion();
+    OK(generated_alg == &alg65, "the reused task takes the next algorithm");
     OK(new_order_calls == 0 && finish_calls == 1 && finish_rc_seen == NGX_ERROR
        && freed_n == 1 && ngx_autocert_keygen.pqc_pool == NULL,
        "failed PQ CSR frees task resources without starting an order");

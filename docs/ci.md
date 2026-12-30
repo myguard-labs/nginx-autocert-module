@@ -196,6 +196,11 @@ is set. The test CA validates nothing, so this does not prove that validation
 works. Local equivalent: `bash ci/tests/e2e/magnolia-live.sh` with
 `SERVER_BIN` set.
 
+After issuance it compares the directory, certificate and renewalInfo origins.
+A warning says when the preset's second origin is no longer needed; the job
+still passes. The certificate URL comes from the debug log, so the server needs
+`--with-debug`.
+
 ## `windows-build.yml`
 
 Builds on Windows with MSVC and with MinGW. It runs on GitHub-hosted runners

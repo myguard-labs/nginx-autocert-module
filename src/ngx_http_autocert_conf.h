@@ -29,6 +29,7 @@
  * Split out so the crypto/cert-expiry unit builds can reach them without
  * pulling <ngx_http.h>. */
 #include "ngx_autocert_ident.h"
+#include "ngx_autocert_tls_caps.h"
 
 /* ngx_autocert_shared_store.h */
 struct ngx_autocert_shared_conf_s;
@@ -209,7 +210,8 @@ typedef struct {
     ngx_str_t               email;
     ngx_uint_t              pqc_modes; /* bitwise union of AUTO and OFF */
     ngx_autocert_pqc_status_e pqc_acme;
-    ngx_str_t               pqc_profile; /* qualified ML-DSA-65 order profile */
+    ngx_str_t               pqc_profile; /* qualified ML-DSA order profile */
+    const ngx_autocert_mldsa_t  *pqc_alg; /* leaf algorithm of that profile */
     ngx_flag_t              pqc_account_rollover;
     ngx_str_t               pqc_mtc_ca;  /* MTC CA anchor file, "" = none */
     ngx_str_t               pqc_mtc_landmarks;
@@ -289,6 +291,7 @@ typedef struct {
     ngx_str_t    pqc_directory;
     ngx_array_t *pqc_notices;   /* ngx_str_t, start-up lines already logged */
     ngx_str_t    pqc_profile;
+    const ngx_autocert_mldsa_t  *pqc_alg;  /* set with pqc_profile */
     ngx_flag_t   pqc_account_rollover;
     /* autocert_pqc_mtc_ca: PEM MTC CA anchors that verify the MTC proof of
      * a PQ certificate. "" = none (fail closed on a verifying backend). */
@@ -400,6 +403,9 @@ typedef struct {
      * (autocert_handshake_load_limit; 0 = unlimited). See
      * ngx_autocert_loadcap.h. */
     ngx_uint_t       handshake_load_limit;
+
+    void            *serve;         /* serve.c's context, set by serve_init;
+                                     * the order asks it before it stores */
 
     ngx_flag_t       pqc_groups;    /* any vhost opts into hybrid TLS */
     ngx_flag_t       pqc_require;   /* any vhost enforces PQ key exchange */

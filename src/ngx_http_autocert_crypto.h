@@ -190,10 +190,11 @@ ngx_int_t ngx_http_autocert_csr_der(ngx_pool_t *pool, EVP_PKEY *pkey,
     ngx_str_t *domain, ngx_str_t *out);
 
 /*
- * ML-DSA-65 leaf operations for the fixture profile. These do not generate
- * or persist account keys; the JWK and JWS primitives above only sign with
- * an ML-DSA-65 key the caller already holds. Run off the event loop. Key
- * generation requires the ML-DSA-65 signature capability from
+ * ML-DSA leaf operations for the parameter sets of ngx_autocert_mldsa_t. The
+ * CSR call does not make account keys; the JWK and JWS primitives above only
+ * sign with an ML-DSA-65 key the caller already holds, and account rollover
+ * generates that key with the ML-DSA-65 row. Run off the event loop. Key
+ * generation requires the signature capability of the row from
  * ngx_autocert_tls_probe() for this libctx/propq. Both
  * operations can still fail if the backend cannot perform the operation.
  * The caller keeps libctx alive until it frees the returned key with
@@ -204,10 +205,11 @@ ngx_int_t ngx_http_autocert_csr_der(ngx_pool_t *pool, EVP_PKEY *pkey,
  * key types. On NGX_OK, out holds pool-owned DER. On NGX_ERROR, out is
  * unchanged. No private-key serialization occurs in either operation.
  */
-EVP_PKEY *ngx_http_autocert_mldsa65_key_generate(OSSL_LIB_CTX *libctx,
-    const char *propq, const ngx_autocert_tls_caps_t *caps);
+EVP_PKEY *ngx_http_autocert_mldsa_key_generate(OSSL_LIB_CTX *libctx,
+    const char *propq, const ngx_autocert_tls_caps_t *caps,
+    const ngx_autocert_mldsa_t *alg);
 
-ngx_int_t ngx_http_autocert_mldsa65_csr_der(ngx_pool_t *pool,
+ngx_int_t ngx_http_autocert_mldsa_csr_der(ngx_pool_t *pool,
     OSSL_LIB_CTX *libctx, const char *propq, EVP_PKEY *pkey, ngx_str_t *domain,
     ngx_str_t *out);
 

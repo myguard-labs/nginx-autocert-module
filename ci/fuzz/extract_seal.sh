@@ -41,7 +41,7 @@ done
 } >"$OUT"
 
 for name in put get get_time wipe_keys wipe derive parse_keys limit newer \
-    read_header crypt '' unpack open; do
+    dates_ok read_header crypt '' unpack open; do
     fn="ngx_autocert_seal${name:+_$name}"
     start=$(slice_find_start "$SRC" "$fn") || fail "no definition of $fn()"
     body=$(slice_function "$SRC" "$start" "$fn") || fail "cannot slice $fn()"

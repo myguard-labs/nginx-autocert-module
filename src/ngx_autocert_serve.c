@@ -157,7 +157,8 @@ typedef struct {
 /* One PQ snapshot variant. Each is validated, adopted, kept, removed, purged
  * and backed off on its own: one variant's state never changes another's. */
 typedef struct {
-    ngx_autocert_slot_t slot;    /* ML-DSA-65 generation and file identity */
+    ngx_autocert_slot_t slot;    /* ML-DSA generation and file identity */
+    const ngx_autocert_mldsa_t *alg; /* of this generation's leaf key */
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     SSL_CREDENTIAL     *credential; /* same generation, with TAI properties */
 #endif
@@ -184,6 +185,9 @@ typedef struct {
     ngx_queue_t         queue;       /* runtime LRU; configured names pinned */
     ngx_queue_t         pq_queue;    /* sweep queue link while pq_queued */
     ngx_autocert_slot_t slots[NGX_AUTOCERT_NSLOTS];   /* EC, RSA */
+    ngx_autocert_slot_t refused[NGX_AUTOCERT_NSLOTS];
+                                 /* file identity only: the stored pair the
+                                  * TLS library refused while slots[] worked */
     ngx_autocert_pq_variant_t  pq[NGX_AUTOCERT_PQ_NVARIANTS];  /* PQC-10c */
     u_char              pq_order[NGX_AUTOCERT_PQ_NVARIANTS];
                                  /* order of the next PQ scan: denied
@@ -214,6 +218,9 @@ typedef struct {
                                      * retry reserve, which a flood of
                                      * first-attempt names cannot touch. See
                                      * ngx_autocert_loadcap.h (FAIRNESS). */
+    unsigned            no_answer:1; /* a stored pair could not be judged: a
+                                      * read or an allocation failed. Never
+                                      * cleared, for a one-time load. */
 } ngx_autocert_cert_t;
 
 
@@ -224,6 +231,13 @@ static const char *ngx_autocert_slot_chain_name[NGX_AUTOCERT_NSLOTS] = {
 static const char *ngx_autocert_slot_key_name[NGX_AUTOCERT_NSLOTS] = {
     "/privkey.pem", "/privkey.rsa.pem"
 };
+
+
+/* A managed server: the context it serves with and the names it answers to. */
+typedef struct {
+    SSL_CTX            *ctx;
+    ngx_array_t         names;       /* ngx_str_t, no regex names */
+} ngx_autocert_serve_context_t;
 
 
 /* cert_cb argument: the store config the worker reads certs from. */
@@ -250,6 +264,9 @@ typedef struct {
                                      * "drop cached material" path below and
                                      * never call
                                      * ngx_http_autocert_cache_reload. */
+    ngx_array_t        *contexts;   /* ngx_autocert_serve_context_t: every
+                                     * managed server; asked whether it can
+                                     * serve a changed certificate */
 } ngx_autocert_serve_ctx_t;
 
 
@@ -388,13 +405,8 @@ static ngx_uint_t ngx_autocert_prefer_valid_path(SSL *ssl_conn,
     ngx_log_t *log);
 static const char *ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key,
     ngx_uint_t *final);
-/*
- * PQC-13a: the TLS 1.3 SignatureScheme of ML-DSA-65 (draft-ietf-tls-mldsa),
- * as SSL_get_shared_sigalgs() reports it in rhash << 8 | rsig. OpenSSL keeps
- * its codepoint table internal.
- */
-#define NGX_AUTOCERT_TLS_SIGALG_MLDSA65  0x0905
-static ngx_uint_t ngx_autocert_pq_client_mldsa(SSL *ssl_conn);
+static ngx_uint_t ngx_autocert_pq_client_shares(SSL *ssl_conn,
+    const ngx_autocert_mldsa_t *alg);
 static ngx_uint_t ngx_autocert_pq_client_trusts(SSL *ssl_conn,
     ngx_autocert_slot_t *sl);
 static ngx_uint_t ngx_autocert_pq_selectable(ngx_autocert_slot_t *sl,
@@ -427,7 +439,7 @@ static const struct {
 #ifdef NID_ML_DSA_65   /* OpenSSL 3.5 */
     ,
     { NID_ML_DSA_44, NID_undef, NID_undef, 0x0904 },
-    { NID_ML_DSA_65, NID_undef, NID_undef, NGX_AUTOCERT_TLS_SIGALG_MLDSA65 },
+    { NID_ML_DSA_65, NID_undef, NID_undef, 0x0905 },
     { NID_ML_DSA_87, NID_undef, NID_undef, 0x0906 }
 #endif
 };
@@ -846,6 +858,48 @@ ngx_http_autocert_serve_vhost(ngx_conf_t *cf, ngx_http_core_srv_conf_t *cscf,
 }
 
 
+/* Remember a managed server's context and names: the core module keeps the
+ * server_name array in the temporary configuration pool. */
+static ngx_int_t
+ngx_http_autocert_serve_context(ngx_conf_t *cf, ngx_autocert_serve_ctx_t *sctx,
+    ngx_http_core_srv_conf_t *cscf, SSL_CTX *ctx)
+{
+    ngx_str_t                     *name;
+    ngx_uint_t                     i;
+    ngx_http_server_name_t        *names;
+    ngx_autocert_serve_context_t  *sc;
+
+    sc = ngx_array_push(sctx->contexts);
+    if (sc == NULL) {
+        return NGX_ERROR;
+    }
+
+    sc->ctx = ctx;
+    if (ngx_array_init(&sc->names, cf->pool,
+                       ngx_max(cscf->server_names.nelts, 1), sizeof(ngx_str_t))
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    names = cscf->server_names.elts;
+    for (i = 0; i < cscf->server_names.nelts; i++) {
+#if (NGX_PCRE)
+        if (names[i].regex != NULL) {
+            continue;
+        }
+#endif
+        name = ngx_array_push(&sc->names);
+        if (name == NULL) {
+            return NGX_ERROR;
+        }
+        *name = names[i].name;
+    }
+
+    return NGX_OK;
+}
+
+
 /*
  * Whether to record signature_algorithms_cert on a build without the native
  * dispatcher. SSL_CTX_set_client_hello_cb() replaces a callback another module
@@ -889,6 +943,12 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     sctx->requests_zone =
         amcf->requests_zone; /* A4: NULL unless autolabel wired */
     sctx->load_limit = amcf->handshake_load_limit;
+    amcf->serve = sctx;
+    sctx->contexts = ngx_array_create(cf->pool, 4,
+                                      sizeof(ngx_autocert_serve_context_t));
+    if (sctx->contexts == NULL) {
+        return NGX_ERROR;
+    }
 
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     ngx_autocert_tls_credential_api(&ngx_autocert_credential_api);
@@ -1097,7 +1157,10 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
         }
 #endif
         vhost = ngx_http_autocert_serve_vhost(cf, cscf, &shared[policy]);
-        if (vhost == NULL) {
+        if (vhost == NULL
+            || ngx_http_autocert_serve_context(cf, sctx, cscf, sscf->ssl.ctx)
+               != NGX_OK)
+        {
             return NGX_ERROR;
         }
 
@@ -1167,6 +1230,30 @@ done:
     ngx_http_autocert_key_free(key);
 
     return rc;
+}
+
+
+/*
+ * Put one certificate, its key and its chain on `ssl`. The order matters:
+ * SSL_set1_chain() acts on the certificate SSL_use_certificate() just set.
+ * On 0 the SSL may be half set, and the reason is in the error queue.
+ */
+static ngx_uint_t
+ngx_autocert_slot_install(SSL *ssl, ngx_autocert_slot_t *sl)
+{
+    return SSL_use_certificate(ssl, sl->cert) == 1
+           && SSL_use_PrivateKey(ssl, sl->key) == 1
+           && SSL_set1_chain(ssl, sl->chain) == 1;
+}
+
+
+/* The library's reason for a failed call; the error queue stays as it is. */
+static const char *
+ngx_autocert_ssl_reason(void)
+{
+    const char  *reason = ERR_reason_error_string(ERR_peek_error());
+
+    return reason != NULL ? reason : "no reason given";
 }
 
 
@@ -1260,6 +1347,7 @@ ngx_autocert_cache_pq_drop(ngx_autocert_pq_variant_t *pv)
         ngx_autocert_cache_pq_bytes -= pv->slot.size;
     }
     ngx_autocert_slot_release(&pv->slot);
+    pv->alg = NULL;
     pv->slot.mtime = -1;
     pv->slot.size = 0;
     pv->slot.uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
@@ -1283,6 +1371,29 @@ ngx_autocert_cache_pq_release(ngx_autocert_cert_t *c)
 }
 
 
+/* Nothing loaded yet: no file matches any recorded identity. */
+static void
+ngx_autocert_cert_unloaded(ngx_autocert_cert_t *c)
+{
+    ngx_uint_t  s, v;
+
+    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+        c->slots[s].mtime = -1;
+        c->slots[s].uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
+        c->refused[s].mtime = -1;
+        c->refused[s].uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
+    }
+
+    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+        c->pq[v].slot.mtime = -1;
+        c->pq[v].slot.uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
+        c->pq[v].seen_mtime = -1;
+        c->pq[v].seen_uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
+        c->pq_order[v] = (u_char) v;
+    }
+}
+
+
 /*
  * Runtime registry GC does not notify workers. Bound cumulative churn here,
  * independent of registry membership, using O(1) LRU maintenance and one
@@ -1295,7 +1406,6 @@ static ngx_autocert_cert_t *
 ngx_autocert_cache_get(ngx_str_t *store, uint32_t hash, ngx_uint_t runtime)
 {
     ngx_autocert_cert_t  *c, *old;
-    ngx_uint_t           s, v;
 
     c = (ngx_autocert_cert_t *)
             ngx_str_rbtree_lookup(&ngx_autocert_cache_rbtree, store, hash);
@@ -1320,17 +1430,7 @@ ngx_autocert_cache_get(ngx_str_t *store, uint32_t hash, ngx_uint_t runtime)
     ngx_memcpy(c->sn.str.data, store->data, store->len);
     c->sn.str.len = store->len;
     c->sn.node.key = hash;
-    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
-        c->slots[s].mtime = -1;
-        c->slots[s].uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
-    }
-    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
-        c->pq[v].slot.mtime = -1;
-        c->pq[v].slot.uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
-        c->pq[v].seen_mtime = -1;
-        c->pq[v].seen_uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
-        c->pq_order[v] = (u_char) v;
-    }
+    ngx_autocert_cert_unloaded(c);
 
     if (runtime) {
         if (ngx_autocert_cache_runtime_count >= NGX_AUTOCERT_REQUESTS_MAX) {
@@ -1904,6 +2004,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      */
     {
         ngx_uint_t  s, pq = 0, usable = 0, installed = 0, pq_failed = 0;
+        ngx_uint_t  rest;
         time_t      now = ngx_time();
 
         /*
@@ -2034,16 +2135,17 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 
         /*
          * PQC-13a: the held standalone chain replaces every classical slot
-         * only for a TLS 1.3 client that shares ML-DSA-65 AND names an issuer
-         * of that chain in certificate_authorities. An offer alone is not
-         * trust: a client with no such CA name may not anchor the PQ chain,
-         * so it cannot use the standalone. The generation must be valid and its
-         * leaf cover the concrete name, as the classical slots are checked.
+         * only for a TLS 1.3 client that shares its leaf's ML-DSA parameter
+         * set AND names an issuer of that chain in certificate_authorities. An
+         * offer alone is not trust: a client with no such CA name may not
+         * anchor the PQ chain, so it cannot use the standalone. The generation
+         * must be valid and its leaf cover the concrete name, as the classical
+         * slots are checked.
          * A policy-off server or a name with no standalone pays the first
          * test alone, before any OpenSSL query.
          */
         if (vhost->pq_load && cert->pq[0].slot.cert != NULL
-            && ngx_autocert_pq_client_mldsa(ssl_conn)
+            && ngx_autocert_pq_client_shares(ssl_conn, cert->pq[0].alg)
             && ngx_autocert_pq_client_trusts(ssl_conn, &cert->pq[0].slot)
             && ngx_autocert_pq_selectable(&cert->pq[0].slot, &host,
                                           servername != NULL, now)
@@ -2058,10 +2160,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
              */
             SSL_certs_clear(ssl_conn);
 
-            if (SSL_use_certificate(ssl_conn, sl->cert) == 1
-                && SSL_use_PrivateKey(ssl_conn, sl->key) == 1
-                && SSL_set1_chain(ssl_conn, sl->chain) == 1)
-            {
+            if (ngx_autocert_slot_install(ssl_conn, sl)) {
                 ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
                                "autocert: PQ standalone certificate for "
                                "\"%V\"", &host);
@@ -2116,8 +2215,10 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
             return 1;                     /* no usable leaf -> bootstrap */
         }
 
+        rest = usable;
         usable = ngx_autocert_prefer_valid_path(ssl_conn, cert, usable, &host,
                                                 now, c->log);
+        rest &= ~usable;
 
         /*
          * Install EVERY selected slot (EC and/or RSA) on this connection so the
@@ -2128,9 +2229,11 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
          * call use_certificate -> use_PrivateKey -> set1_chain in that order,
          * before moving to the next slot — otherwise the second slot's chain
          * would overwrite the first slot's. A partial bind would hand the
-         * client a key not matching its cert, so any per-slot failure fails the
-         * handshake. The empty chain is set explicitly so a stale ctx
-         * intermediate never ships with a fresh leaf.
+         * client a key not matching its cert, so after a failure the SSL is
+         * cleared and the other slot installed alone, also one that was left
+         * out for its path (`rest`); with no other slot the handshake fails.
+         * The empty chain is set explicitly so a stale ctx intermediate never
+         * ships with a fresh leaf.
          *
          * Clear the inherited certs first: nginx seeds the listener's SSL_CTX
          * with a bootstrap self-signed (EC) cert so the socket can come up
@@ -2152,16 +2255,35 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
                 continue;
             }
 
-            if (SSL_use_certificate(ssl_conn, sl->cert) != 1
-                || SSL_use_PrivateKey(ssl_conn, sl->key) != 1
-                || SSL_set1_chain(ssl_conn, sl->chain) != 1)
-            {
+            if (!ngx_autocert_slot_install(ssl_conn, sl)) {
+                usable &= ~((ngx_uint_t) 1U << s);
                 level = ngx_autocert_log_level(&slot_install_logged, 0,
                                                NGX_LOG_ERR);
                 ngx_log_error(level, c->log, 0,
                               "autocert: installing certificate for \"%V\" "
-                              "(slot %ui) failed", &host, s);
-                return 0;
+                              "(slot %ui) failed: %s%s", &host, s,
+                              ngx_autocert_ssl_reason(),
+                              (usable | rest) ? "; serving the other key type"
+                                              : "");
+                if ((usable | rest) == 0) {
+                    return 0;       /* nginx logs the queued reason */
+                }
+
+                /* A queued error would fail the handshake that continues. */
+                ERR_clear_error();
+
+                if (usable == 0) {
+                    /* Asked again, so that an ended path is logged. */
+                    usable = ngx_autocert_prefer_valid_path(ssl_conn, cert,
+                                                            rest, &host, now,
+                                                            c->log);
+                    rest &= ~usable;
+                }
+
+                SSL_certs_clear(ssl_conn);
+                installed = 0;
+                s = (ngx_uint_t) -1;    /* start again without this slot */
+                continue;
             }
             installed++;
         }
@@ -2478,18 +2600,21 @@ ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now)
 
 
 /*
- * PQC-13a: does this TLS 1.3 handshake share ML-DSA-65 with us? OpenSSL fills
+ * PQC-13a: does this TLS 1.3 handshake share the signature scheme of a leaf
+ * with algorithm `alg`? A snapshot can hold another parameter set than its
+ * neighbours or the configured one, so each is asked for its own.
+ * SSL_get_shared_sigalgs() reports a scheme as rhash << 8 | rsig. OpenSSL fills
  * the shared list from the ClientHello before cert_cb runs
  * (tls1_set_server_sigalgs() in tls_early_post_process_client_hello()). An
  * index past the list returns 0, which ends the scan.
  */
 static ngx_uint_t
-ngx_autocert_pq_client_mldsa(SSL *ssl_conn)
+ngx_autocert_pq_client_shares(SSL *ssl_conn, const ngx_autocert_mldsa_t *alg)
 {
     int            i;
     unsigned char  rsig, rhash;
 
-    if (SSL_version(ssl_conn) != TLS1_3_VERSION) {
+    if (alg == NULL || SSL_version(ssl_conn) != TLS1_3_VERSION) {
         return 0;
     }
 
@@ -2498,9 +2623,7 @@ ngx_autocert_pq_client_mldsa(SSL *ssl_conn)
                                     &rhash);
          i++)
     {
-        if ((((unsigned) rhash << 8) | rsig)
-            == NGX_AUTOCERT_TLS_SIGALG_MLDSA65)
-        {
+        if ((((unsigned) rhash << 8) | rsig) == alg->scheme) {
             return 1;
         }
     }
@@ -2706,7 +2829,7 @@ static ngx_uint_t
 ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
     ngx_str_t *host, ngx_uint_t sni, time_t now, ngx_log_t *log)
 {
-    ngx_uint_t                  i, v, shared = 0, attached = 0;
+    ngx_uint_t                  i, v, attached = 0;
     ngx_autocert_pq_variant_t  *pv;
 
     /* A matching alternate takes precedence over a matching standalone. */
@@ -2714,15 +2837,10 @@ ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
         v = (i == NGX_AUTOCERT_PQ_NVARIANTS) ? 0 : i;
         pv = &cert->pq[v];
 
-        if (pv->credential == NULL) {
+        if (pv->credential == NULL
+            || !ngx_autocert_pq_client_shares(ssl_conn, pv->alg))
+        {
             continue;
-        }
-
-        if (!shared) {
-            shared = ngx_autocert_pq_client_mldsa(ssl_conn);
-            if (!shared) {
-                return 0;
-            }
         }
 
         if (!ngx_autocert_pq_selectable(&pv->slot, host, sni, now)
@@ -2782,6 +2900,170 @@ ngx_autocert_slot_fresh(ngx_autocert_slot_t *sl, ngx_autocert_stat_t *st)
 }
 
 
+/* Record the file identity ngx_autocert_slot_fresh() compares. */
+static void
+ngx_autocert_slot_stamp(ngx_autocert_slot_t *sl, ngx_autocert_stat_t *st)
+{
+    sl->mtime = st->st_mtime;
+    sl->size = st->st_size;
+    sl->uniq = st->st_ino;
+#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
+    sl->mtime_ns = st->st_mtim.tv_nsec;
+    sl->ctim = st->st_ctim;
+#endif
+}
+
+
+/* Whether server `sc` answers to the identifier `id`: the same name, ".rest"
+ * for "rest", or a name one label under "rest" for "*.rest". A server named
+ * ".b.rest" also takes "b.rest", and one named ".rest" every such name. */
+static ngx_uint_t
+ngx_autocert_context_serves(ngx_autocert_serve_context_t *sc, ngx_str_t *id)
+{
+    u_char      *p, *last;
+    ngx_str_t   *name = sc->names.elts;
+    ngx_uint_t   i;
+
+    for (i = 0; i < sc->names.nelts; i++) {
+        if (name[i].len == id->len
+            && ngx_memcmp(name[i].data, id->data, id->len) == 0)
+        {
+            return 1;
+        }
+
+        if (name[i].len == id->len + 1 && name[i].data[0] == '.'
+            && ngx_memcmp(name[i].data + 1, id->data, id->len) == 0)
+        {
+            return 1;
+        }
+
+        if (id->data[0] == '*' && name[i].len >= id->len - 1
+            && ngx_memcmp(name[i].data + name[i].len - (id->len - 1),
+                          id->data + 1, id->len - 1) == 0)
+        {
+            p = name[i].data;
+            last = p + name[i].len - (id->len - 1);
+
+            if (p == last) {
+                return 1;
+            }
+
+            if (*p == '.') {
+                p++;
+            }
+
+            if (p < last && ngx_strlchr(p, last, '.') == NULL) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * Ask the TLS library whether a connection of `ctx` takes this certificate.
+ * SSL_new() copies the context's own security level, so the answer is the one
+ * a handshake gets. NGX_DECLINED: refused, *reason says why; NGX_ERROR: out
+ * of memory, no answer.
+ */
+static ngx_int_t
+ngx_autocert_context_accepts(SSL_CTX *ctx, ngx_autocert_slot_t *sl,
+    const char **reason)
+{
+    SSL        *ssl;
+    ngx_int_t   rc = NGX_ERROR;
+
+    ERR_clear_error();
+
+    ssl = SSL_new(ctx);
+    if (ssl != NULL) {
+        SSL_certs_clear(ssl);
+
+        if (ngx_autocert_slot_install(ssl, sl)) {
+            rc = NGX_OK;
+
+        } else {
+            *reason = ngx_autocert_ssl_reason();
+            rc = ngx_http_autocert_openssl_error_transient(0) ? NGX_ERROR
+                                                              : NGX_DECLINED;
+        }
+
+        SSL_free(ssl);
+    }
+
+    ERR_clear_error();
+
+    return rc;
+}
+
+
+/*
+ * Whether ngx_autocert_slot_refused() speaks for a PQ standalone pair. With
+ * per-connection credentials such a pair can also be served as a credential,
+ * which that check does not try.
+ */
+static ngx_uint_t
+ngx_autocert_pq_judged(void)
+{
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+    return ngx_autocert_credential_api.add == NULL;
+#else
+    return 1;
+#endif
+}
+
+
+/*
+ * Whether replacing `old` by `new` breaks a server: NGX_DECLINED when a
+ * context that takes the old certificate refuses the new one, or, with no
+ * `old`, when any context refuses it. *reason is set only then. Only the
+ * servers of this identifier count, or a strict server for other names could
+ * hold up its renewal; an identifier no server_name lists (issued at run
+ * time) may reach any of them. NGX_ERROR: out of memory, no answer.
+ */
+static ngx_int_t
+ngx_autocert_slot_refused(ngx_autocert_serve_ctx_t *sctx, ngx_str_t *id,
+    ngx_autocert_slot_t *old, ngx_autocert_slot_t *new, const char **reason)
+{
+    ngx_int_t                      rc;
+    ngx_uint_t                     i, any, found = 0;
+    const char                    *why, *ignored;
+    ngx_autocert_serve_context_t  *sc;
+
+    if (sctx->contexts == NULL) {
+        return NGX_OK;
+    }
+
+    sc = sctx->contexts->elts;
+
+    for (any = 0; any < 2 && !found; any++) {
+        for (i = 0; i < sctx->contexts->nelts; i++) {
+            if (!any && !ngx_autocert_context_serves(&sc[i], id)) {
+                continue;
+            }
+            found = 1;
+
+            rc = ngx_autocert_context_accepts(sc[i].ctx, new, &why);
+            if (rc == NGX_DECLINED) {
+                rc = old == NULL ? NGX_OK
+                     : ngx_autocert_context_accepts(sc[i].ctx, old, &ignored);
+                if (rc == NGX_OK) {
+                    *reason = why;
+                    return NGX_DECLINED;
+                }
+            }
+            if (rc == NGX_ERROR) {
+                return NGX_ERROR;
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+
 /*
  * Reload the cert files for `host` into `c` when the fullchain mtime, size,
  * or inode/file-id changes. The stat is cheap; we do it at most once per second
@@ -2814,6 +3096,7 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     ngx_int_t           rc = NGX_ERROR;
     ngx_pool_t         *tmp;
     ngx_uint_t          level, said;
+    const char         *reason = "";
     ngx_autocert_log_stamp_t  stamp;
 
     /* Null so the cleanse at `done:` is safe if a PEM read fails. */
@@ -2878,12 +3161,14 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     fd = ngx_autocert_open_file_path((const char *) chain_path,
                                      O_RDONLY | O_NONBLOCK);
     if (fd == -1) {
+        c->no_answer |= errno != ENOENT && errno != ENOTDIR;
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, ngx_errno,
                        "autocert: no stored fullchain for \"%V\" (slot %ui)",
                        host, slot);
         return NGX_ERROR;                 /* this variant not on disk -> skip */
     }
     if (ngx_autocert_fstat(fd, &st) == -1) {
+        c->no_answer = 1;
         ngx_autocert_close(fd);
         return NGX_ERROR;
     }
@@ -2911,6 +3196,14 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         return NGX_OK;                    /* unchanged */
     }
 
+    /* Refused before: asked once per file, until the kept one expires. */
+    if (ngx_autocert_slot_fresh(&c->refused[slot], &st)
+        && ngx_autocert_slot_usable(sl, ngx_time()))
+    {
+        ngx_autocert_close(fd);
+        return NGX_OK;
+    }
+
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, 0,
                    "autocert: reloading stored cert for \"%V\" mtime:%T",
                    host, st.st_mtime);
@@ -2918,6 +3211,7 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     /* Read both PEMs into a scratch pool we destroy before returning. */
     tmp = ngx_create_pool(4096, log);
     if (tmp == NULL) {
+        c->no_answer = 1;
         ngx_autocert_close(fd);
         return NGX_ERROR;
     }
@@ -2926,6 +3220,7 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     ngx_autocert_close(fd);
 
     if (chain_rc != NGX_OK) {
+        c->no_answer |= chain_rc == NGX_ERROR;
         goto done;
     }
 
@@ -2939,6 +3234,7 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         c->logged[slot] = stamp;
     }
     if (chain_rc != NGX_OK) {
+        c->no_answer |= chain_rc == NGX_ERROR;
         goto done;
     }
 
@@ -2970,6 +3266,7 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
                           "autocert: malformed certificate chain in \"%s\"",
                           chain_path);
         }
+        c->no_answer |= chain_rc == NGX_ERROR;
         goto done;
     }
 
@@ -2991,11 +3288,11 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     /* A public key OpenSSL did not decode may be an allocation failure, not
      * a mismatch: judge it by its stored bytes, as the PQ loader does. */
     if (X509_get0_pubkey(leaf) == NULL) {
-        ngx_uint_t   final = 1;
-        const char  *reason;
+        ngx_uint_t  final = 1;
 
         reason = ngx_autocert_pq_keyless_leaf(leaf, key, &final);
         if (!final) {
+            c->no_answer = 1;
             level = ngx_autocert_log_level(&c->logged[slot], 5, NGX_LOG_ERR);
             ngx_log_error(level, log, 0, "autocert: %s for \"%V\"",
                           reason, host);
@@ -3066,14 +3363,34 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     ngx_memzero(&next, sizeof(ngx_autocert_slot_t));
     next.cert = leaf;
     next.chain = chain;
+    next.key = key;
 
     if (ngx_autocert_slot_validity(&next) != NGX_OK
         || ngx_autocert_slot_path(&next) != NGX_OK)
     {
+        c->no_answer = 1;
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "autocert: out of memory reading the validity period "
                       "for \"%V\"", host);
         goto done;
+    }
+
+    /* Never replace a working certificate by one the TLS library will not
+     * present. Without a working one the new one is adopted: its handshake
+     * fails with the reason, where an empty slot would serve the bootstrap
+     * certificate and hide it. */
+    if (ngx_autocert_slot_usable(sl, ngx_time())) {
+        chain_rc = ngx_autocert_slot_refused(sctx, verify, sl, &next, &reason);
+        if (chain_rc == NGX_DECLINED) {
+            ngx_autocert_slot_stamp(&c->refused[slot], &st);
+            ngx_log_error(NGX_LOG_ERR, log, 0,
+                          "autocert: the TLS library refuses the new "
+                          "certificate for \"%V\" (slot %ui): %s; keeping the "
+                          "working one", host, slot, reason);
+        }
+        if (chain_rc != NGX_OK) {
+            goto done;
+        }
     }
 
     /* Commit: free this slot's previous generation, adopt the new one. */
@@ -3095,13 +3412,7 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     sl->path_not_before = next.path_not_before;
     sl->path_not_after = next.path_not_after;
     sl->path_logged = 0;
-    sl->mtime = st.st_mtime;
-    sl->size = st.st_size;
-    sl->uniq = st.st_ino;
-#if (NGX_AUTOCERT_HAVE_STAT_NSEC)
-    sl->mtime_ns = st.st_mtim.tv_nsec;
-    sl->ctim = st.st_ctim;
-#endif
+    ngx_autocert_slot_stamp(sl, &st);
 
     c->logged[slot].at = 0;   /* the next rejection is news again */
 
@@ -3118,7 +3429,7 @@ done:
     /* A rejected pair leaves its reason queued. The certificate callback still
      * succeeds, and SSL_get_error() would then fail the handshake. No caller
      * reads the queue. */
-    ERR_clear_error();
+    c->no_answer |= ngx_http_autocert_openssl_error_transient(0) != 0;
 
     if (bio != NULL) {
         BIO_free(bio);
@@ -3227,6 +3538,7 @@ typedef struct {
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     ngx_uint_t  x509;
 #endif
+    const ngx_autocert_mldsa_t  *alg;   /* never NULL once parsed */
 } ngx_autocert_pq_header_t;
 
 
@@ -3370,9 +3682,10 @@ ngx_autocert_pq_check_header(ngx_str_t *value, size_t len,
         return "variant does not match the file name";
     }
 
-    if (!ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_ALGORITHM],
-                                  "ML-DSA-65"))
-    {
+    h->alg = ngx_autocert_mldsa_by_name(
+                 value[NGX_AUTOCERT_PQ_F_ALGORITHM].data,
+                 value[NGX_AUTOCERT_PQ_F_ALGORITHM].len);
+    if (h->alg == NULL) {
         return "unsupported algorithm";
     }
 
@@ -3726,8 +4039,9 @@ ngx_autocert_pq_payload(u_char *data, ngx_autocert_pq_header_t *h,
         goto done;
     }
 
-    if (!EVP_PKEY_is_a(key, "ML-DSA-65")) {
-        reason = "private key is not ML-DSA-65";
+    /* The leaf is held to this key below: header, key and leaf agree. */
+    if (ngx_autocert_mldsa_by_key(key) != h->alg) {
+        reason = "private key does not match the header algorithm";
         goto done;
     }
 
@@ -4014,9 +4328,11 @@ ngx_autocert_pq_read_path_schemes(ngx_autocert_slot_t *sl)
  */
 static const char *
 ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
-    int fd, ngx_autocert_stat_t *st, ngx_str_t *store, time_t now,
-    ngx_uint_t *final, u_char *buf, size_t have, ngx_log_t *log)
+    int fd, ngx_autocert_stat_t *st, ngx_str_t *store,
+    ngx_autocert_serve_ctx_t *sctx, time_t now, ngx_uint_t *final, u_char *buf,
+    size_t have, ngx_log_t *log)
 {
+    ngx_int_t                 rc;
     u_char                   *generation;
     const char               *reason;
     ngx_str_t                 data;
@@ -4109,6 +4425,22 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         }
     }
 
+    /* A working generation stays when a server's TLS library refuses the new
+     * one. That verdict is final for the file, so it is not read again. */
+    if (reason == NULL && v == 0 && ngx_autocert_pq_judged()
+        && ngx_autocert_slot_usable(&pv->slot, now))
+    {
+        rc = ngx_autocert_slot_refused(sctx, &h.identifier, &pv->slot, &sl,
+                                       &reason);
+        if (rc != NGX_OK) {
+            ngx_autocert_slot_release(&sl);
+        }
+        if (rc == NGX_ERROR) {
+            *final = 0;
+            reason = "out of memory";
+        }
+    }
+
     if (reason == NULL) {
         /* Generation swap: the previous one is released only now. */
         ngx_autocert_cache_pq_drop(pv);
@@ -4119,6 +4451,7 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
         pv->credential = credential;
 #endif
+        pv->alg = ngx_autocert_mldsa_by_key(sl.key);
         pv->cert_schemes = cert_schemes;
         pv->mtc = h.mtc != 0;
         ngx_autocert_cache_pq_bytes += st->st_size;
@@ -4490,8 +4823,9 @@ ngx_autocert_pq_snapshot_content(u_char *path, int fd,
  * same open, file policy, strict header parser and identifier check. Worker
  * 0, which runs the scheduler, also checks once per file that the chain and
  * key would load, unless the dates alone make the name due: a read error must
- * not hold up that renewal. NGX_OK fills *not_before and *not_after, the
- * earliest expiry in the stored chain; NGX_DECLINED
+ * not hold up that renewal. NGX_OK fills *not_before, *not_after, the
+ * earliest expiry in the stored chain, and, unless NULL, *alg, the algorithm
+ * that the header names; NGX_DECLINED
  * means there is no usable snapshot (absent, refused by policy including a
  * leaf symlink, a socket or EACCES/EPERM open, malformed, damaged), so an
  * order is due, bounded by the order backoff; NGX_AGAIN is a transient failure
@@ -4502,7 +4836,8 @@ ngx_autocert_pq_snapshot_content(u_char *path, int fd,
  */
 ngx_int_t
 ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
-    time_t *not_before, time_t *not_after, ngx_log_t *log)
+    time_t *not_before, time_t *not_after, const ngx_autocert_mldsa_t **alg,
+    ngx_log_t *log)
 {
     int                        fd, err;
     size_t                     want;
@@ -4590,6 +4925,9 @@ ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
     }
     if (reason == NULL) {
         reason = ngx_autocert_pq_header_validity(&h, not_before, not_after);
+    }
+    if (reason == NULL && alg != NULL) {
+        *alg = h.alg;
     }
 
     rc = reason == NULL ? NGX_OK : NGX_DECLINED;
@@ -4907,8 +5245,8 @@ ngx_autocert_cache_pq_load(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 
     /* Read the pinned fd: the recorded identity and the bytes describe one
      * file even while a publisher renames a new one into place. */
-    *reason = ngx_autocert_cache_pq_read(pv, v, fd, &st, store, now, &final,
-                                         buf, have, log);
+    *reason = ngx_autocert_cache_pq_read(pv, v, fd, &st, store, sctx, now,
+                                         &final, buf, have, log);
     ngx_destroy_pool(tmp);
     ngx_autocert_close(fd);
 
@@ -5190,12 +5528,151 @@ ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
      * it again: owed always names a read some later window can perform. */
     c->pq_owed = owed != 0;
 
-    for (v = 0; v < NGX_AUTOCERT_PQ_NVARIANTS; v++) {
+    /* pq_order holds every variant exactly once, so the denied ones above and
+     * the rest here fill order exactly: the owed bound only states that. */
+    for (v = 0;
+         v < NGX_AUTOCERT_PQ_NVARIANTS && owed < NGX_AUTOCERT_PQ_NVARIANTS;
+         v++)
+    {
         if (!(denied & ((ngx_uint_t) 1 << v))) {
             order[owed++] = (u_char) v;
         }
     }
     ngx_memcpy(c->pq_order, order, sizeof(order));
+}
+
+
+/*
+ * An issued pair is about to replace the stored one of `id`. After a restart
+ * only the store is left, so ask first whether the servers can present it.
+ * NGX_DECLINED: the TLS library refuses the new pair and takes the stored one,
+ * which has to stay; NGX_ERROR: no answer. NGX_DONE: refused, but no stored one
+ * works either, so store it: its handshake then shows the reason. All three are
+ * logged.
+ * Uses the servers' SSL contexts: event loop thread of a worker only.
+ */
+ngx_int_t
+ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id, ngx_uint_t key_type,
+    ngx_uint_t pqc, const ngx_str_t *chain_pem, EVP_PKEY *key, ngx_log_t *log)
+{
+    BIO                       *bio;
+    ngx_int_t                  rc = NGX_ERROR;
+    ngx_str_t                  seg;
+    ngx_uint_t                 slot, paid = 1;
+    const char                *reason = NULL, *failed = "out of memory";
+    const char                *kind = pqc ? "PQ standalone " : "";
+    ngx_log_t                  quiet = *log;
+    ngx_autocert_cert_t        held;
+    ngx_autocert_slot_t        new, *old;
+    ngx_autocert_serve_ctx_t  *sctx = serve;
+    u_char                     buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
+
+    if (sctx == NULL || (pqc && !ngx_autocert_pq_judged())) {
+        return NGX_OK;
+    }
+
+    ngx_memzero(&held, sizeof(ngx_autocert_cert_t));
+    ngx_autocert_cert_unloaded(&held);
+    slot = ngx_http_autocert_keytype_is_rsa(key_type) ? NGX_AUTOCERT_SLOT_RSA
+                                                      : NGX_AUTOCERT_SLOT_EC;
+    old = pqc ? &held.pq[0].slot : &held.slots[slot];
+
+    ngx_memzero(&new, sizeof(ngx_autocert_slot_t));
+    ERR_clear_error();
+
+    bio = BIO_new_mem_buf(chain_pem->data, (int) chain_pem->len);
+    if (bio == NULL) {
+        goto done;
+    }
+
+    new.cert = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
+                                 NULL);
+    new.chain = sk_X509_new_null();
+
+    /* The order validated the chain already: only memory can fail here. */
+    if (new.cert == NULL || new.chain == NULL
+        || ngx_http_autocert_read_intermediates(bio, new.chain) != NGX_OK)
+    {
+        goto done;
+    }
+
+    new.key = key;                        /* borrowed */
+
+    rc = ngx_autocert_slot_refused(sctx, id, NULL, &new, &reason);
+    if (rc != NGX_DECLINED) {
+        goto done;
+    }
+
+    /* Load the stored pair as a restarted worker does, but without its notice
+     * and its load budget. */
+    quiet.log_level = ngx_min(quiet.log_level, NGX_LOG_WARN);
+    rc = NGX_OK;
+
+    seg.data = buf;
+    seg.len = ngx_autocert_fs_segment(buf, sizeof(buf), id);
+
+    if (seg.len != 0 && pqc) {
+        failed = NULL;
+        rc = ngx_autocert_cache_pq_load(&held.pq[0], 0, &seg, sctx, ngx_time(),
+                                        &paid, &failed, &quiet);
+        if (rc == NGX_OK && old->cert == NULL) {
+            /* Absent, or replaced while it was opened: look once more. */
+            rc = ngx_autocert_cache_pq_load(&held.pq[0], 0, &seg, sctx,
+                                            ngx_time(), &paid, &failed,
+                                            &quiet);
+        }
+        if (rc == NGX_AGAIN) {
+            rc = NGX_ERROR;
+            goto done;
+        }
+        rc = NGX_OK;
+        failed = "out of memory";
+
+    } else if (seg.len != 0) {
+        (void) ngx_http_autocert_cache_reload(&held, slot, &seg, id, sctx,
+                                              &quiet);
+        if (old->cert == NULL && held.no_answer) {
+            rc = NGX_ERROR;
+            failed = "the stored one could not be read";
+            goto done;
+        }
+    }
+
+    if (ngx_autocert_slot_usable(old, ngx_time())) {
+        rc = ngx_autocert_slot_refused(sctx, id, old, &new, &reason);
+    }
+
+    if (rc == NGX_OK) {
+        rc = NGX_DONE;
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+                      "autocert: the TLS library refuses the new %scertificate "
+                      "for \"%V\" (%s); storing it, as no stored one works",
+                      kind, id, reason);
+
+    } else if (rc == NGX_DECLINED) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: the TLS library refuses the new %scertificate "
+                      "for \"%V\" (%s); not storing it, the stored one works",
+                      kind, id, reason);
+    }
+
+done:
+
+    if (rc == NGX_ERROR) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: cannot check whether the new %scertificate "
+                      "for \"%V\" can replace the stored one (%s); not storing "
+                      "it", kind, id, failed);
+    }
+
+    new.key = NULL;
+    ngx_autocert_slot_release(&new);
+    ngx_autocert_slot_release(&held.slots[slot]);
+    ngx_autocert_cache_pq_drop(&held.pq[0]);
+    BIO_free(bio);
+    ERR_clear_error();
+
+    return rc;
 }
 
 

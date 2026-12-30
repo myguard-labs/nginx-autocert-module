@@ -251,6 +251,9 @@ typedef struct {
     /* autolabel GC: idle TTL (seconds) for runtime registry nodes; the sched
      * tick evicts nodes idle past it. 0 = GC off. */
     time_t           runtime_ttl;
+
+    /* For ngx_autocert_serve_replaceable(). */
+    void            *serve;
 } ngx_autocert_conf_t;
 
 

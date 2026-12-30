@@ -291,7 +291,7 @@ Longer notes follow the table.
 | `autocert_dns_propagation_delay <time>` | http | `10s` | Wait after the add-hook. `0` = none. Longer than `3600s` is cut to `3600s`. | Your DNS provider is slow to publish. |
 | `autocert_dns_hook_timeout <time>` | http | `30s` | Time limit per hook. Above `0`. Longer than `3600s` is cut to `3600s`. | Your provider API is slow. |
 | `autocert_metrics` | location | (off) | Prometheus metrics at this location. No arguments. [Metrics](#metrics). | You monitor expiry. Restrict it with `allow`/`deny`: it lists every name. |
-| `autocert_pqc_profile <url> <profile> ML-DSA-65` | http | (none) | Lab only, needs `AUTOCERT_EXPERIMENTAL=1`. [Details](#post-quantum-pqc). | You test ML-DSA-65 certificates. |
+| `autocert_pqc_profile <url> <profile> ML-DSA-44\|ML-DSA-65` | http | (none) | Lab only, needs `AUTOCERT_EXPERIMENTAL=1`. [Details](#post-quantum-pqc). | You test ML-DSA certificates. |
 | `autocert_pqc_account_rollover on\|off` | http | `off` | Lab only, needs `AUTOCERT_EXPERIMENTAL=1`. | You test an ML-DSA-65 account key. |
 | `autocert_pqc_mtc_ca <file> [landmarks=<file> subtrees=<file>]` | http | (none) | Lab only, needs `AUTOCERT_EXPERIMENTAL=1` and `autocert_pqc_profile`. | You test Merkle Tree Certificates. |
 
@@ -434,10 +434,15 @@ because they may be in use as named key files. A host with a different key
 reports records it cannot open and preserves them.
 
 The driver claims a name before ordering, imports a usable newer record when
-present, and publishes successful orders to Redis. TLS handshakes use the
-local files. While Redis is unavailable, the driver defers a name with no
-certificate or with more than a quarter of its renewal window left. A
-certificate nearer expiry can be renewed without a claim. With
+present, and publishes successful orders to Redis. Without an order, each host
+also compares its certificates with Redis at start, every ten minutes and after
+an outage. It takes newer ones and replaces missing, older or damaged records
+with its own valid certificates ([details](docs/issuance.md#certificates-in-the-shared-store)).
+A certificate that the TLS library refuses to present is not published, and a
+refused record of another host does not replace a working certificate. TLS
+handshakes use the local files. While Redis is unavailable, the driver
+defers a name with no certificate or with more than a quarter of its renewal
+window left. A certificate nearer expiry can be renewed without a claim. With
 `master_process off`, reload releases the old claim so another host can renew.
 Restart nginx to resume local issuance after that reload.
 
@@ -497,6 +502,9 @@ is served until then, and the server logs a warning that names the file.
 
 To repair the chain sooner, put a valid issuer in the stored `fullchain.pem`
 (`fullchain.rsa.pem` for an RSA certificate next to an EC one) and reload.
+With a shared store, repairing one host is enough: the other hosts take the
+repaired chain at their next comparison with the store.
+
 Removing the file also makes the name due, but costs one of the CA's orders and
 leaves the bootstrap certificate in use meanwhile; with a shared store the same
 certificate can come back from it.
@@ -516,7 +524,7 @@ ended still gets that one, and the server logs the error. If no chain is valid, 
 still serves them and logs one error for each certificate it loaded.
 
 If the CA advertises ACME Renewal Information (ARI), its suggested window can
-bring renewal forward for EC, RSA and separately issued ML-DSA-65 certificates.
+bring renewal forward for EC, RSA and separately issued ML-DSA certificates.
 The scheduler takes the earlier date and uses the local window on its own when
 the hint is unavailable.
 See [Renewal information](docs/issuance.md#renewal-information-ari).
@@ -1226,7 +1234,7 @@ This module exposes **no nginx variables**. Apart from
 ## Metrics
 
 `autocert_metrics;` in a `location` serves Prometheus text metrics (format
-0.0.4): certificate expiry and state per name and key type, ML-DSA-65 snapshot
+0.0.4): certificate expiry and state per name and key type, ML-DSA snapshot
 expiry, ACME order results and the runtime request registry. It is off unless you
 set it. The output names every managed host, so put it on a restricted listener.
 The `key_type` label comes from the configuration, not from the stored
@@ -1338,8 +1346,8 @@ OpenSSL version and whether it offers X25519MLKEM768, ML-DSA-65 and P-384.
 `nginx -t` fails if the library lacks what a setting needs. An
 `autocert_key_type` with `p384` needs P-384, and the `landmarks=` of
 `autocert_pqc_mtc_ca` needs the MTC proof and landmark APIs. Both are checked
-whenever they are set. `autocert_pqc_profile` needs ML-DSA-65, checked only when
-a server with `autocert on` uses the CA of that profile. `autocert_pqc hybrid`
+whenever they are set. `autocert_pqc_profile` needs its ML-DSA algorithm,
+checked only when a server with `autocert on` uses the CA of that profile. `autocert_pqc hybrid`
 without X25519MLKEM768 only warns and keeps the library's groups. `auto` does the
 same with a notice instead of a warning.
 
@@ -1390,11 +1398,11 @@ enables it. Other servers on the listener keep their settings.
 The three `autocert_pqc_*` directives are experimental. Only a module configured
 with `AUTOCERT_EXPERIMENTAL=1` has them.
 
-`autocert_pqc_profile <directory-url> <profile> ML-DSA-65;` in `http` opts one
+`autocert_pqc_profile <directory-url> <profile> ML-DSA-44|ML-DSA-65;` in `http` opts one
 exact HTTPS ACME directory into a separate leaf order. Set it only after you know
 the CA accepts that algorithm for the profile, account and identifiers. The
 profile must differ from any explicit `autocert_profile`. The module needs a
-threaded build, a working ML-DSA-65 provider and an advertisement from the
+threaded build, a working provider for that algorithm and an advertisement from the
 authenticated directory. It uses the `default` thread pool for PQ key and CSR
 generation and does not fetch the profile description. CA groups shared by `auto`
 and `off` servers, and runtime names, stay classical.
@@ -1428,7 +1436,7 @@ out while reading links, the order skips alternates and keeps the standalone
 certificate. Each valid alternate gets its own snapshot. The order releases the shared slot between polls, so classical
 renewals keep running. Configure the CA mapping explicitly.
 
-**Serving.** With `auto` or `hybrid`, a TLS 1.3 client can get a current ML-DSA-65
+**Serving.** With `auto` or `hybrid`, a TLS 1.3 client can get a current ML-DSA
 credential if it supports that signature algorithm and signals trust in the path.
 Annotated X.509 paths need compatible algorithms for every signature the client
 checks. The module checks ECDSA using the issuer keys in the stored path. An ECDSA

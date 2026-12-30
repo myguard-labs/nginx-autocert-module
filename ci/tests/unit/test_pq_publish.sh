@@ -22,11 +22,12 @@ fi
 	-ffunction-sections -fdata-sections "${INC[@]}" \
 	"$ROOT/ci/tests/unit/test_pq_publish.c" \
 	"$ROOT/src/ngx_http_autocert_crypto.c" \
+	"$ROOT/src/ngx_autocert_tls_caps.c" \
 	"$NGX/src/core/ngx_string.c" "$NGX/src/core/ngx_palloc.c" \
 	"$NGX/src/core/ngx_times.c" "$NGX/src/os/unix/ngx_time.c" \
 	"$NGX/src/os/unix/ngx_alloc.c" \
 	"$NGX/src/core/ngx_inet.c" \
-	-Wl,--gc-sections -lssl -lcrypto -o "$OUT/test_pq_publish"
+	-Wl,--gc-sections -Wl,--wrap=ngx_autocert_mldsa_by_key -lssl -lcrypto -o "$OUT/test_pq_publish"
 
 fixtures=$(mktemp -d "$OUT/fixtures.XXXXXX")
 trap 'rm -rf -- "$fixtures"' EXIT

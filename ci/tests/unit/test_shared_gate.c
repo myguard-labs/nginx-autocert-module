@@ -23,6 +23,7 @@
 #include "ngx_autocert_pqdue.h"
 #include "ngx_autocert_ratecap.h"
 #include "ngx_autocert_requests.h"
+#include "ngx_autocert_serve.h"
 #include "ngx_autocert_shared_store.h"
 #include "ngx_autocert_json.h"
 #include <openssl/pem.h>
@@ -78,6 +79,8 @@ struct ngx_autocert_shared_s {
     test_publication_t           answers[2];
     ngx_autocert_shared_answers_pt watch;
     void                        *watch_data;
+    ngx_autocert_shared_walk_cb_t *walk;
+    void                        *walk_data;
 };
 
 struct ngx_autocert_answers_s {
@@ -94,6 +97,7 @@ static ngx_autocert_conf_t    conf;
 static ngx_int_t              conf_rc;
 
 static ngx_autocert_ca_entry_t   entry;
+static ngx_autocert_mldsa_t      mldsa = { .name = "ML-DSA-65" };
 static ngx_autocert_account_t    account;
 static ngx_autocert_backoff_t    backoff[3];
 static ngx_autocert_pqc_attempt_t attempt;
@@ -133,11 +137,34 @@ static struct {
     time_t      chain_ends;                 /* 0: with the leaf */
     ngx_int_t   read_rc, path_rc;
     int         key_id;
+    ngx_uint_t  not_started;
 } pair;
+
+/* A regular file; what it holds comes from the read functions below. */
+static char                       chain_file[NGX_MAX_PATH];
+
+/* The registry of runtime names, as the walk sees it. */
+static struct {
+    ngx_str_t   names[3];
+    ngx_uint_t  n;
+    ngx_int_t   state;
+} registry;
+
+/* The record that an import stores, and the order it is stored with. */
+static ngx_autocert_seal_header_t *import_header;
+static ngx_autocert_order_t        import_order;
+
+/* What a key file holds, and where the last one was read to. */
+static ngx_str_t                   key_pem;
+static u_char                     *key_read;
 
 /* How the parts around the driver answer. */
 static struct {
     ngx_int_t   claim, start, import, issuance, publish, add_answer;
+    ngx_int_t   read_chain, read_key, present;
+    time_t      renew;          /* while the key is read */
+    ngx_uint_t  torn;
+    ngx_uint_t  broken_key;
     ngx_uint_t  no_session, no_copier, alpn_busy;
     ngx_uint_t  end_inline, parked, park_fails, native_ca;
     ngx_uint_t  quit, terminate, exiting;
@@ -151,13 +178,15 @@ static struct {
     unsigned    copies, watches, drops, locks, adds, removes, delays, posts;
     unsigned    told_busy, told_full;
     time_t      not_before, not_after;      /* as published */
+    time_t      leaf_after;
     ngx_msec_t  hold_ms;
     ngx_int_t   settle_rc;
     ngx_uint_t  hold_fails, node_state;
     time_t      node_hold;
     unsigned    told_warn, told_refusals, told_err, told_none, told_foreign, told_lost;
     unsigned    told_warn_foreign;
-    unsigned    told_large, told_unpublished;
+    unsigned    told_large, told_unpublished, told_unservable;
+    unsigned    walks, told_taken, told_unusable, presents;
 } did;
 
 static char                    told_refused[1024];   /* the last such line */
@@ -217,6 +246,14 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
         did.told_warn_foreign++;
         CHECK(level == NGX_LOG_WARN, "an order without a claim is a warning");
     }
+    if (strstr(fmt, "taken from the shared store")) {
+        did.told_taken++;
+        CHECK(level == NGX_LOG_NOTICE, "a certificate that came in is news");
+    }
+    if (strstr(fmt, "in the shared store cannot be used")) {
+        did.told_unusable++;
+        CHECK(level == NGX_LOG_ERR, "a record we refuse is an error");
+    }
     if (strstr(fmt, "has no certificate")) {
         did.told_none++;
         CHECK(level == NGX_LOG_ERR, "no certificate, no order: an error");
@@ -245,6 +282,10 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     if (strstr(fmt, "could not be published to the shared store")) {
         did.told_unpublished++;
         CHECK(level == NGX_LOG_WARN, "a publish that fails is a warning");
+    }
+    if (strstr(fmt, "as the TLS library refuses it")) {
+        did.told_unservable++;
+        CHECK(level == NGX_LOG_WARN, "a refused certificate is a warning");
     }
     did.told_err += level == NGX_LOG_ERR;
 }
@@ -347,7 +388,7 @@ ngx_autocert_shared_publishing(ngx_autocert_shared_t *sh)
 ngx_int_t
 ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
     ngx_autocert_shared_job_t *job, ngx_str_t *key_pem, ngx_str_t *chain,
-    time_t not_before, time_t not_after)
+    ngx_autocert_seal_header_t *dates)
 {
     REQUIRE(sh != NULL && job == &ngx_autocert_order_job && sh->job == job
             && sh->claimed, "a claim to publish under");
@@ -375,10 +416,11 @@ ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
               "the chain of the order");
     }
     did.publishes++;
-    did.not_before = not_before;
-    did.not_after = not_after;
+    did.not_before = dates->not_before;
+    did.not_after = dates->not_after;
+    did.leaf_after = dates->leaf_after;
     end_job(sh);
-    if (not_after == 0) {
+    if (dates->not_after == 0) {
         return NGX_ERROR;
     }
     sh->publishing = does.publish == NGX_OK;
@@ -388,9 +430,10 @@ ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
 
 ngx_autocert_shared_t *
 ngx_autocert_shared_create(ngx_cycle_t *c, ngx_autocert_shared_conf_t *config,
-    ngx_resolver_t *resolver)
+    ngx_resolver_t *resolver, time_t renew_before, ngx_uint_t types)
 {
-    CHECK(c == &cycle && config == conf.shared && resolver == conf.resolver,
+    CHECK(c == &cycle && config == conf.shared && resolver == conf.resolver
+          && renew_before == conf.renew_before && types == 1,
           "session uses the active config");
     return does.no_session ? NULL : &session;
 }
@@ -404,6 +447,17 @@ ngx_autocert_shared_watch(ngx_autocert_shared_t *sh,
     sh->watch = cb;
     sh->watch_data = data;
     did.watches += cb != NULL;
+}
+
+
+void
+ngx_autocert_shared_walk(ngx_autocert_shared_t *sh,
+    ngx_autocert_shared_walk_cb_t *callbacks, void *data)
+{
+    CHECK(sh == &session, "the live shared session walks");
+    sh->walk = callbacks;
+    sh->walk_data = data;
+    did.walks++;
 }
 
 
@@ -535,6 +589,7 @@ ngx_autocert_shared_destroy(ngx_autocert_shared_t *sh)
 static void ngx_autocert_order_issued(ngx_autocert_order_t *order,
     ngx_int_t rc);
 static ngx_int_t ngx_autocert_order_launch(ngx_autocert_order_t *order);
+static ngx_int_t ngx_autocert_order_storable(ngx_autocert_order_t *order);
 static void ngx_autocert_order_unpublish(ngx_autocert_order_t *order);
 static void ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc);
 static void ngx_autocert_pqc_pause(ngx_autocert_order_t *order);
@@ -617,9 +672,13 @@ ngx_int_t
 ngx_autocert_order_import(ngx_autocert_order_t *order, ngx_str_t *key,
     ngx_str_t *chain)
 {
-    ngx_autocert_seal_header_t  *header = &ngx_autocert_order_job.rec.header;
+    ngx_autocert_seal_header_t  *header = import_header != NULL
+                                 ? import_header
+                                 : &ngx_autocert_order_job.rec.header;
 
-    (void) order;
+    import_order = *order;
+    CHECK(order->on_store == ngx_autocert_order_storable
+          && order->data == &cycle, "the TLS library is asked about the pair");
     did.imports++;
     CHECK(key->len == 3 && memcmp(key->data, "KEY", 3) == 0
           && chain->len == 5 && memcmp(chain->data, "CHAIN", 5) == 0,
@@ -628,8 +687,9 @@ ngx_autocert_order_import(ngx_autocert_order_t *order, ngx_str_t *key,
         pair.read_rc = NGX_OK;
         pair.key_id = EVP_PKEY_EC;
         pair.not_before = header->not_before;
-        pair.not_after = header->not_after;
-        pair.chain_ends = 0;
+        pair.not_after = header->leaf_after != 0 ? header->leaf_after
+                                                 : header->not_after;
+        pair.chain_ends = header->leaf_after != 0 ? header->not_after : 0;
     }
     return does.import;
 }
@@ -660,7 +720,8 @@ ngx_autocert_name_paths(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
     ngx_str_t *name, ngx_uint_t key_type, u_char *path, u_char *key_path)
 {
     (void) c; (void) acf; (void) name; (void) key_type;
-    path[0] = key_path[0] = '\0';
+    ngx_cpystrn(path, (u_char *) chain_file, NGX_MAX_PATH);
+    key_path[0] = '\0';
     return pair.path_rc;
 }
 
@@ -677,10 +738,79 @@ ngx_http_autocert_cert_not_after(const char *path, time_t *out,
     }
     ngx_memzero(info, sizeof(ngx_http_autocert_leaf_info_t));
     info->key_id = pair.key_id;
+    info->started = !pair.not_started;
     info->not_before = pair.not_before;
     info->not_after = pair.not_after;
     *out = pair.chain_ends != 0 ? pair.chain_ends : pair.not_after;
     return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_http_autocert_reuse_cert_not_after(ngx_pool_t *pool, const char *path,
+    time_t *out, ngx_http_autocert_leaf_info_t *info,
+    const ngx_str_t *verify_name, const char *key_path,
+    const ngx_str_t *anchor, ngx_log_t *log)
+{
+    CHECK(pool != NULL && anchor == &entry.ca_conf.issuance_certificate,
+          "the whole chain is checked, with the issuance certificate");
+    return ngx_http_autocert_cert_not_after(path, out, info, verify_name,
+                                            key_path, log);
+}
+
+
+ngx_int_t
+ngx_http_autocert_read_pem(ngx_pool_t *pool, int fd, off_t fsize,
+    ngx_str_t *out)
+{
+    CHECK(pool != NULL && fd != -1 && fsize > 0, "the chain file is open");
+    ngx_str_set(out, "CHAIN");
+    return does.read_chain;
+}
+
+
+ngx_int_t
+ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path, ngx_str_t *out,
+    ngx_log_t *log)
+{
+    (void) path; (void) log;
+    if (does.renew != 0) {      /* the files are replaced right now */
+        pair.not_before += does.renew;
+        pair.not_after += does.renew;
+    }
+    if (does.torn) {
+        pair.read_rc = NGX_ABORT;
+    }
+    if (does.read_key == NGX_OK) {
+        out->len = does.broken_key ? 3 : key_pem.len;
+        out->data = ngx_pnalloc(pool, out->len);
+        REQUIRE(out->data != NULL, "memory for the key");
+        ngx_memcpy(out->data, key_pem.data, out->len);
+        key_read = out->data;
+    }
+    return does.read_key;
+}
+
+
+int
+ngx_http_autocert_no_passphrase_cb(char *buf, int size, int rwflag, void *u)
+{
+    (void) buf; (void) size; (void) rwflag; (void) u;
+    return -1;
+}
+
+
+ngx_int_t
+ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id, ngx_uint_t key_type,
+    ngx_uint_t pqc, const ngx_str_t *chain_pem, EVP_PKEY *key, ngx_log_t *log)
+{
+    did.presents++;
+    CHECK(serve == conf.serve && id->len == sizeof("a.example.com") - 1
+          && key_type == P256 && !pqc && chain_pem->len == 5
+          && EVP_PKEY_is_a(key, "EC"), "about our own classical pair");
+    CHECK(log->log_level == 0 && test_log.log_level != 0,
+          "without the messages for a new pair");
+    return does.present;
 }
 
 
@@ -732,6 +862,30 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *zone, ngx_str_t *host,
     did.node_state = state;
     did.node_hold = next_eligible;
     return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_state(ngx_shm_zone_t *zone, ngx_str_t *host)
+{
+    CHECK(zone == conf.requests_zone && zone != NULL && host->len != 0,
+          "a runtime name is in the registry");
+    return registry.state;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_list_issued(ngx_shm_zone_t *zone, ngx_pool_t *pool,
+    ngx_array_t *out, ngx_uint_t max)
+{
+    ngx_uint_t  i;
+
+    CHECK(zone == conf.requests_zone && zone != NULL && pool != NULL
+          && max == 0, "all issued names are listed");
+    for (i = 0; i < registry.n; i++) {
+        *(ngx_str_t *) ngx_array_push(out) = registry.names[i];
+    }
+    return registry.n == 0 ? -1 : (ngx_int_t) registry.n;
 }
 
 
@@ -872,10 +1026,19 @@ ngx_autocert_metrics_pq_order_done(ngx_cycle_t *c, ngx_str_t *name, ngx_int_t rc
 
 static ngx_uint_t
 ngx_autocert_pqc_due(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
-    ngx_str_t *name, ngx_autocert_pqc_attempt_t *try)
+    ngx_str_t *name, const ngx_autocert_mldsa_t *alg,
+    ngx_autocert_pqc_attempt_t *try)
 {
-    (void) c; (void) acf; (void) name; (void) try;
+    (void) c; (void) acf; (void) name; (void) alg; (void) try;
     return NGX_AUTOCERT_PQC_NOT_DUE;
+}
+
+
+static ngx_int_t
+ngx_autocert_order_storable(ngx_autocert_order_t *order)
+{
+    (void) order;
+    return NGX_OK;
 }
 
 
@@ -1023,15 +1186,6 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *zone, time_t ttl, ngx_pool_t *pool,
 
 
 ngx_int_t
-ngx_autocert_requests_list_issued(ngx_shm_zone_t *zone, ngx_pool_t *pool,
-    ngx_array_t *out, ngx_uint_t max)
-{
-    (void) zone; (void) pool; (void) out; (void) max;
-    return 0;
-}
-
-
-ngx_int_t
 ngx_autocert_requests_requeue_issued(ngx_shm_zone_t *zone, ngx_str_t *host)
 {
     (void) zone; (void) host;
@@ -1165,7 +1319,11 @@ record_renameat(int from_fd, const char *from, int to_fd, const char *to)
 static int
 close_driver_lock(int fd)
 {
-    CHECK(fd == 42 && ngx_autocert_answers == NULL
+    if (fd != 42) {
+        return close(fd);       /* a file that the walk has read */
+    }
+
+    CHECK(ngx_autocert_answers == NULL
           && ngx_autocert_shared == NULL && ngx_autocert_order == NULL
           && ngx_autocert_pqc_paused == NULL, "teardown precedes lock handover");
     did.locks++;
@@ -1200,6 +1358,17 @@ reset(void)
     ngx_autocert_sched_classic_at = NGX_MAX_TIME_T_VALUE;
     ngx_autocert_sched_due_at = NGX_MAX_TIME_T_VALUE;
     conf_rc = NGX_OK;
+    pair.not_started = 0;
+    import_header = NULL;
+    ngx_memzero(&registry, sizeof(registry));
+}
+
+
+/* The first end on the path of the pair. */
+static time_t
+path_ends(void)
+{
+    return pair.chain_ends != 0 ? pair.chain_ends : pair.not_after;
 }
 
 
@@ -1510,7 +1679,9 @@ is_published(void)
     CHECK(ngx_autocert_order == NULL && did.turns == 1, "the turn is over");
     CHECK(did.publishes == 1 && did.releases == 0 && did.holds == 0,
           "published once, and nothing else ends the claim");
-    CHECK(did.not_before == pair.not_before && did.not_after == pair.not_after,
+    CHECK(did.not_before == pair.not_before
+          && did.not_after == path_ends()
+          && did.leaf_after == (pair.chain_ends != 0 ? pair.not_after : 0),
           "with the validity of the stored pair");
     CHECK(did.wiped == 1, "the key of the order is wiped");
 }
@@ -1561,6 +1732,52 @@ test_success(void)
         } else {
             CHECK(backoff[1].fails == 0 && did.metrics == 1, "counts end");
         }
+    }
+}
+
+
+/* A certificate our TLS library refuses was stored, as none here works. It
+ * stays on this host, and the others wait as after a failure. */
+static void
+test_unservable(void)
+{
+    ngx_uint_t             runtime;
+    ngx_autocert_order_t  *order;
+
+    for (runtime = 0; runtime < 2; runtime++) {
+        at = runtime ? "unservable, runtime" : "unservable";
+        order = claimed(runtime, 3);
+        backoff[1].fails = 2;
+        have_pair(90 * DAY);
+        order->unservable = 1;
+        ngx_autocert_order_issued(order, NGX_OK);
+        is_ended(0, 1);
+        CHECK(did.hold_fails == 4 && did.hold_ms == 480 * 1000,
+              "the other hosts wait");
+        CHECK(did.told_unservable == 1 && did.told_err == 0, "the log says it");
+        CHECK(did.settles == 1 && did.settle_rc == NGX_OK,
+              "the CA did its part");
+        if (runtime) {
+            CHECK(did.node_state == NGX_AUTOCERT_REQ_ISSUED,
+                  "the node is issued");
+        } else {
+            CHECK(backoff[1].fails == 0, "no failure of this host");
+        }
+
+        /* It must also be renewed at once: held back here and there. */
+        at = runtime ? "unservable and due, runtime" : "unservable and due";
+        order = claimed(runtime, 3);
+        backoff[1].fails = 2;
+        have_pair(DAY);
+        order->unservable = 1;
+        ngx_autocert_order_issued(order, NGX_OK);
+        is_ended(0, 1);
+        CHECK(did.hold_fails == 4 && did.told_unservable == 1,
+              "the other hosts wait");
+        CHECK(runtime ? did.fail_records == 1
+                      : backoff[1].fails == 3
+                        && backoff[1].next_eligible == T0 + 240,
+              "and this host waits longer");
     }
 }
 
@@ -1984,6 +2201,22 @@ test_import(void)
     }
     }
 
+    /* A due record that starts later is no replacement; a fresh one that
+     * starts earlier is, and saves the order. */
+    for (i = 0; i < 2; i++) {
+        at = i ? "a fresh record that starts before ours"
+               : "a due record that starts after ours";
+        reset();
+        have_pair(i ? DAY : 60 * DAY);
+        CHECK(launch(0) == NGX_OK, "a claim is asked");
+        read_record(i ? 70 * DAY : 2 * DAY);
+        session.job->rec.header.not_before = pair.not_before
+                                             + (i ? -DAY : 25 * DAY);
+        answer(NGX_AUTOCERT_SHARED_RECORD, 0, 0);
+        CHECK(did.imports == i && did.starts == !i, "stored or ordered");
+        clean();
+    }
+
     at = "a node that cannot be issued";
     reset();
     have_pair(DAY);
@@ -2280,6 +2513,10 @@ test_shared_watch(void)
         CHECK(did.copies == cases[i].copier && did.watches == cases[i].watches
               && ngx_autocert_kick_timer.timer_set && !did.starts,
               "copying is armed before account bootstrap when HTTP/ALPN is used");
+        CHECK(did.walks == cases[i].session
+              && (session.walk != NULL) == cases[i].session
+              && (!cases[i].session || session.walk_data == &cycle),
+              "the walk starts with the session, whatever the challenge is");
         if (session.watch != NULL) {
             session.watch(session.watch_data, 0, NULL);
         }
@@ -2287,6 +2524,529 @@ test_shared_watch(void)
         CHECK(did.drops == cases[i].watches, "copier is destroyed once");
     }
     conf = original;
+}
+
+
+static ngx_autocert_walk_name_t    walk_name;
+static ngx_autocert_shared_item_t  walk_item;
+
+
+static void
+make_key(void)
+{
+    BIO       *bio = BIO_new(BIO_s_mem());
+    char      *data;
+    EVP_PKEY  *key = EVP_EC_gen("P-256");
+
+    REQUIRE(bio != NULL && key != NULL
+            && PEM_write_bio_PrivateKey(bio, key, NULL, NULL, 0, NULL, NULL)
+               == 1, "a key");
+    key_pem.len = BIO_get_mem_data(bio, &data);
+    key_pem.data = malloc(key_pem.len);
+    REQUIRE(key_pem.data != NULL, "memory for the key");
+    memcpy(key_pem.data, data, key_pem.len);
+    EVP_PKEY_free(key);
+    BIO_free(bio);
+}
+
+
+/* The walk has come to a name; `runtime` as registry.state, 0: configured. */
+static void
+walk_to(ngx_uint_t runtime)
+{
+    reset();
+    registry.state = runtime;
+    ngx_memzero(&walk_item, sizeof(walk_item));
+    ngx_memzero(&walk_name, sizeof(walk_name));
+    walk_name.ca = &entry;
+    walk_name.key_type = P256;
+    walk_name.slot = 1;
+    walk_name.runtime = runtime != 0;
+    walk_item.ca = entry.ca_conf.ca;
+    ngx_str_set(&walk_item.name, "a.example.com");
+    walk_item.data = &walk_name;
+    backoff[1].fails = 3;
+    backoff[1].next_eligible = T0 + 900;
+}
+
+
+static void
+test_walk_names(void)
+{
+    static ngx_autocert_ca_entry_t  list[3];
+
+    ngx_str_t                    first[] = { ngx_string("a.example.com"),
+                                             ngx_string("*.b.example.com") };
+    ngx_str_t                    last[] = { ngx_string("192.0.2.1") };
+    ngx_uint_t                   keys[] = { P256, NGX_HTTP_AUTOCERT_KEY_RSA2048 };
+    ngx_array_t                  first_names = { .elts = first, .nelts = 2 };
+    ngx_array_t                  last_names = { .elts = last, .nelts = 1 };
+    ngx_array_t                  key_types = { .elts = keys, .nelts = 2 };
+    ngx_array_t                  cas = { .elts = list, .nelts = 3 };
+    ngx_uint_t                   n;
+    ngx_pool_t                  *pool;
+    ngx_autocert_conf_t          original = conf;
+    ngx_autocert_walk_name_t    *wn;
+    ngx_autocert_shared_item_t  *items;
+
+    at = "names of the walk";
+    reset();
+    pool = ngx_create_pool(4096, &test_log);
+    REQUIRE(pool != NULL, "a pool");
+    ngx_str_set(&list[0].ca_conf.ca, "https://one.example/dir");
+    ngx_str_set(&list[1].ca_conf.ca, "https://two.example/dir");
+    ngx_str_set(&list[2].ca_conf.ca, "https://three.example/dir");
+    list[0].names = &first_names;
+    list[2].names = &last_names;
+    ngx_str_set(&registry.names[0], "c.example.com");
+    ngx_str_set(&registry.names[1], "x.b.example.com");
+    ngx_str_set(&registry.names[2], "a.example.com");
+    registry.n = 3;
+
+    CHECK(ngx_autocert_walk_callbacks.names(&cycle, pool, &items, &n) == NGX_OK
+          && n == 0, "no CA, no names");
+
+    conf.ca_list = &cas;
+    conf.cert_key_types = &key_types;
+    REQUIRE(ngx_autocert_walk_callbacks.names(&cycle, pool, &items, &n)
+            == NGX_OK && n == 7, "each name and key type, and one runtime name");
+
+    wn = items[3].data;
+    CHECK(items[3].name.data == first[1].data && items[3].rsa
+          && items[3].ca.data == list[0].ca_conf.ca.data
+          && wn->ca == &list[0] && wn->ca_index == 0 && wn->slot == 3
+          && wn->key_type == keys[1] && !wn->runtime,
+          "the second key type of the second name");
+    wn = items[4].data;
+    CHECK(items[4].name.data == last[0].data && !items[4].rsa
+          && items[4].ca.data == list[2].ca_conf.ca.data
+          && wn->ca_index == 2 && wn->slot == 0,
+          "a name of another CA has the slot of that CA");
+    wn = items[6].data;
+    CHECK(items[6].name.data == registry.names[0].data && !items[6].rsa
+          && items[6].ca.data == list[0].ca_conf.ca.data && wn->runtime
+          && wn->key_type == P256,
+          "a runtime name is of the first CA and key type");
+
+    conf.cert_key_types = NULL;
+    REQUIRE(ngx_autocert_walk_callbacks.names(&cycle, pool, &items, &n)
+            == NGX_OK && n == 4, "one key type without a list");
+
+    conf.requests_zone = NULL;
+    first_names.nelts = last_names.nelts = 0;
+    CHECK(ngx_autocert_walk_callbacks.names(&cycle, pool, &items, &n) == NGX_OK
+          && n == 0, "no names at all");
+
+    conf_rc = NGX_ERROR;
+    CHECK(ngx_autocert_walk_callbacks.names(&cycle, pool, &items, &n)
+          == NGX_ERROR, "no configuration");
+
+    ngx_destroy_pool(pool);
+    conf = original;
+}
+
+
+/* Our own files, and what else may keep the walk from a name. */
+static const struct {
+    const char  *name;
+    time_t       left;
+    ngx_int_t    read_rc, path_rc;
+    int          key_id;
+    ngx_uint_t   not_started, runtime;
+    ngx_int_t    rc;
+} walk_files[] = {
+    { "good pair", DAY, NGX_OK, NGX_OK, EVP_PKEY_EC, 0, 0, NGX_OK },
+    { "no files", DAY, NGX_DECLINED, NGX_OK, EVP_PKEY_EC, 0, 0, NGX_DECLINED },
+    { "refused pair", DAY, NGX_ABORT, NGX_OK, EVP_PKEY_EC, 0, 0,
+      NGX_DECLINED },
+    { "read error", DAY, NGX_ERROR, NGX_OK, EVP_PKEY_EC, 0, 0, NGX_ERROR },
+    { "no path", DAY, NGX_OK, NGX_DECLINED, EVP_PKEY_EC, 0, 0, NGX_ERROR },
+    { "other key family", DAY, NGX_OK, NGX_OK, EVP_PKEY_RSA, 0, 0,
+      NGX_DECLINED },
+    { "not valid yet", DAY, NGX_OK, NGX_OK, EVP_PKEY_EC, 1, 0, NGX_DECLINED },
+    { "ends now", 0, NGX_OK, NGX_OK, EVP_PKEY_EC, 0, 0, NGX_DECLINED },
+    { "issued runtime name", DAY, NGX_OK, NGX_OK, EVP_PKEY_EC, 0,
+      NGX_AUTOCERT_REQ_ISSUED, NGX_OK },
+    { "runtime name that waits for its order", DAY, NGX_OK, NGX_OK,
+      EVP_PKEY_EC, 0, NGX_AUTOCERT_REQ_REQUESTED, NGX_BUSY }
+};
+
+
+/* A usable pair that may not go to the store. */
+static const struct {
+    const char  *name;
+    ngx_int_t    present;
+    ngx_uint_t   broken_key;
+    ngx_int_t    rc;
+} presents[] = {
+    { "a pair the TLS library refuses", NGX_DONE, 0, NGX_DECLINED },
+    { "a pair replaced by one that works", NGX_DECLINED, 0, NGX_DECLINED },
+    { "no answer of the TLS library", NGX_ERROR, 0, NGX_ERROR },
+    { "a key that does not parse", NGX_OK, 1, NGX_ERROR }
+};
+
+
+static void
+test_walk_files(void)
+{
+    ngx_int_t                    rc;
+    ngx_uint_t                   i, j;
+    ngx_pool_t                  *pool;
+    ngx_autocert_conf_t          original = conf;
+    ngx_autocert_seal_record_t   rec;
+
+    pool = ngx_create_pool(4096, &test_log);
+    REQUIRE(pool != NULL, "a pool");
+
+    for (i = 0; i < sizeof(walk_files) / sizeof(walk_files[0]); i++) {
+        at = walk_files[i].name;
+        walk_to(walk_files[i].runtime);
+        have_pair(walk_files[i].left);
+        pair.read_rc = walk_files[i].read_rc;
+        pair.path_rc = walk_files[i].path_rc;
+        pair.key_id = walk_files[i].key_id;
+        pair.not_started = walk_files[i].not_started;
+
+        rc = ngx_autocert_walk_callbacks.local(&cycle, &walk_item);
+        CHECK(rc == walk_files[i].rc, "the verdict on our files");
+        CHECK(rc != NGX_OK || (walk_item.not_before == pair.not_before
+                               && walk_item.not_after == pair.not_after),
+              "with their validity");
+
+        ngx_memzero(&rec, sizeof(rec));
+        rc = ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec);
+        CHECK((rc == NGX_OK) == (walk_files[i].rc == NGX_OK),
+              "only a usable pair is uploaded");
+        CHECK(rc == NGX_OK
+              ? rec.header.not_before == pair.not_before
+                && rec.header.not_after == pair.not_after
+                && rec.key.len == key_pem.len && rec.chain.len == 5
+              : rec.key.len == 0, "with its validity, or no key is read");
+        CHECK(did.presents == (rc == NGX_OK), "that the servers can present");
+    }
+
+    for (i = 0; i < 2; i++) {
+        at = i ? "a chain that has ended" : "a chain that ends early";
+        walk_to(0);
+        have_pair(89 * DAY);
+        pair.chain_ends = T0 + (i ? -3600 : 3 * DAY);
+        CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item) == NGX_OK
+              && walk_item.not_before == pair.not_before
+              && walk_item.not_after == pair.chain_ends
+              && walk_item.leaf_after == pair.not_after,
+              "is judged by both ends");
+        ngx_memzero(&rec, sizeof(rec));
+        CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
+              == NGX_OK
+              && rec.header.not_after == pair.chain_ends
+              && rec.header.leaf_after == pair.not_after,
+              "and read with them");
+    }
+
+    at = "a runtime name evicted since the walk began";
+    walk_to(NGX_AUTOCERT_REQ_ISSUED);
+    have_pair(DAY);
+    registry.state = NGX_AUTOCERT_REQ_UNKNOWN;
+    CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item) == NGX_BUSY,
+          "is left alone");
+    CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
+          != NGX_OK, "and not uploaded");
+
+    at = "files that change under an upload";
+    walk_to(0);
+    does.read_chain = NGX_ABORT;
+    ngx_memzero(&rec, sizeof(rec));
+    CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
+          != NGX_OK && rec.key.len == 0, "no key without a chain");
+    does.read_chain = NGX_OK;
+    does.read_key = NGX_ABORT;
+    CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
+          != NGX_OK && rec.key.len == 0, "a refused key");
+
+    for (i = 0; i < 2; i++) {
+        at = i ? "a key and a chain of two renewals"
+               : "a renewal while the pair is read";
+        walk_to(0);
+        have_pair(DAY);
+        does.renew = i ? 0 : 3600;
+        does.torn = i;
+        key_read = NULL;
+        ngx_memzero(&rec, sizeof(rec));
+        CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
+              == NGX_DECLINED && rec.key.len == 0, "is not uploaded");
+        CHECK(did.presents == 0 && key_read != NULL && key_read[0] == 0,
+              "and its key is wiped");
+        does.renew = 0;
+        does.torn = 0;
+        pair.read_rc = NGX_OK;
+        ngx_memzero(&rec, sizeof(rec));
+        CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
+              == NGX_OK && rec.header.not_after == pair.not_after,
+              "until the next round");
+    }
+
+    for (i = 0; i < sizeof(presents) / sizeof(presents[0]); i++) {
+        at = presents[i].name;
+        walk_to(0);
+        have_pair(DAY);
+        does.present = presents[i].present;
+        does.broken_key = presents[i].broken_key;
+
+        /* Twice: the log has one line an hour. */
+        for (j = 0; j < 2; j++) {
+            ngx_memzero(&rec, sizeof(rec));
+            key_read = NULL;
+            CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item)
+                  == NGX_OK, "is still the certificate of this host");
+            CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool,
+                                                   &rec)
+                  == presents[i].rc && rec.key.len == 0, "is not uploaded");
+            CHECK(key_read != NULL && key_read[0] == 0 && key_read[2] == 0,
+                  "and its key is wiped");
+        }
+
+        CHECK(did.told_unservable == (presents[i].rc == NGX_DECLINED),
+              "the log says it once");
+    }
+
+    at = "no store path";
+    walk_to(0);
+    conf.path.len = 0;
+    CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item) == NGX_ERROR,
+          "nothing to judge");
+    conf = original;
+
+    at = "an order has the name";
+    walk_to(0);
+    CHECK(launch(0) == NGX_OK, "an order waits for its claim");
+    CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item) == NGX_BUSY,
+          "the order compares itself");
+    ngx_str_set(&walk_item.name, "b.example.com");
+    CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item) == NGX_OK,
+          "another name does not wait for it");
+    clean();
+
+    ngx_destroy_pool(pool);
+}
+
+
+/* The store has a certificate that starts `age` after ours. Its path ends in
+ * `left` seconds, the leaf in `leaf` seconds if that is not 0. */
+static void
+walk_import_path(time_t age, time_t left, time_t leaf)
+{
+    ngx_str_t                   key = ngx_string("KEY");
+    ngx_str_t                   chain = ngx_string("CHAIN");
+    ngx_autocert_seal_record_t  rec;
+
+    ngx_memzero(&rec, sizeof(rec));
+    rec.header.not_before = pair.not_before + age;
+    rec.header.not_after = T0 + left;
+    rec.header.leaf_after = leaf != 0 ? T0 + leaf : 0;
+    ngx_memset(rec.header.generation, 'g', sizeof(rec.header.generation));
+    rec.key = key;
+    rec.chain = chain;
+    import_header = &rec.header;
+    ngx_autocert_walk_callbacks.import(&cycle, &walk_item, &rec);
+    import_header = NULL;
+}
+
+
+static void
+walk_import(time_t age, time_t left)
+{
+    walk_import_path(age, left, 0);
+}
+
+
+/* Pairs and records with a chain that ends before the leaf. */
+static void
+test_walk_import_path(void)
+{
+    ngx_uint_t  i;
+
+    static const struct {
+        const char  *name;
+        time_t       age;               /* of our pair, which lives 90 days */
+        time_t       ours;              /* our path; 0: ends with the leaf */
+        time_t       newer, theirs, leaf;
+        unsigned     imports;
+    } cases[] = {
+        { "ours ended and held, a newer one is due", DAY, -3600,
+          DAY / 2, 4 * 3600, 0, 0 },
+        { "ours ended and held, a newer one is not due", DAY, -3600,
+          DAY / 2, 89 * DAY, 0, 1 },
+        { "ours ended and held, a newer one is held", DAY, -3600,
+          DAY / 2, 3 * DAY, 89 * DAY, 1 },
+        { "ours ended and held, an older one is not due", DAY, -3600,
+          -DAY, 70 * DAY, 0, 0 },
+        { "ours ended, one second of hold left", 2 * DAY - 1, -3600,
+          -DAY, 70 * DAY, 0, 0 },
+        { "ours ended, the hold is over", 2 * DAY, -3600,
+          -DAY, 70 * DAY, 0, 1 },
+        { "the record has ended", 3 * DAY, -3600,
+          DAY, 0, 88 * DAY, 0 },
+        { "the same leaf, repaired in the store", DAY, 3 * DAY,
+          0, 89 * DAY, 0, 1 },
+        { "the same leaf, repaired here", DAY, 0,
+          0, 3 * DAY, 89 * DAY, 0 }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        at = cases[i].name;
+        walk_to(0);
+        have_pair(90 * DAY - cases[i].age);
+        pair.chain_ends = cases[i].ours != 0 ? T0 + cases[i].ours : 0;
+        walk_import_path(cases[i].newer, cases[i].theirs, cases[i].leaf);
+        CHECK(did.imports == cases[i].imports
+              && did.told_taken == cases[i].imports, "taken or left");
+        if (cases[i].imports) {
+            CHECK(path_ends() == T0 + cases[i].theirs, "with its path");
+            walk_import_path(0, cases[i].theirs, cases[i].leaf);
+            CHECK(did.imports == 1, "once");
+        }
+    }
+}
+
+
+static void
+test_walk_import(void)
+{
+    ngx_uint_t  i;
+    time_t      due;
+
+    at = "early replacement of a configured name";
+    walk_to(0);
+    have_pair(60 * DAY);
+    walk_import(5 * DAY, 65 * DAY);
+    due = pair.not_after - ngx_autocert_renew_window(WINDOW, pair.not_before,
+                                                     pair.not_after);
+    CHECK(did.imports == 1 && did.told_taken == 1
+          && pair.not_after == T0 + 65 * DAY, "it is stored");
+    CHECK(import_order.account == NULL && import_order.pool == NULL
+          && import_order.key_type == P256 && !import_order.pqc
+          && import_order.domain.len == walk_item.name.len
+          && import_order.store_path.data == conf.path.data
+          && import_order.log == &test_log, "without an account");
+    CHECK(ngx_autocert_order == NULL && did.claims == 0 && did.releases == 0
+          && did.turns == 0 && did.metrics == 0 && did.settles == 0,
+          "without the slot, a claim or a turn of the scheduler");
+    CHECK(backoff[1].fails == 0 && backoff[1].next_eligible == 0,
+          "earlier failures of the name are over");
+    CHECK(ngx_autocert_sched_due_at == due && did.tightens == 1,
+          "the scheduler knows when it is due");
+    CHECK(did.markers == 0 && did.node_state == 0, "no runtime name");
+
+    at = "a new certificate that is due as well";
+    walk_to(0);
+    have_pair(DAY);
+    walk_import(DAY, 2 * DAY);
+    CHECK(did.imports == 1 && backoff[1].fails == 3
+          && ngx_autocert_sched_due_at == NGX_MAX_TIME_T_VALUE,
+          "is stored, and the name keeps its wait");
+
+    at = "early replacement of a runtime name";
+    walk_to(NGX_AUTOCERT_REQ_ISSUED);
+    have_pair(60 * DAY);
+    walk_import(5 * DAY, 65 * DAY);
+    CHECK(did.imports == 1 && did.markers == 1,
+          "the marker is written again, for the new directory has none");
+    CHECK(did.node_state == 0 && backoff[1].fails == 3
+          && ngx_autocert_sched_due_at == NGX_MAX_TIME_T_VALUE,
+          "the node keeps its idle age, and no configured name changes");
+
+    for (i = 0; i < 2; i++) {
+        at = i ? "a runtime name that waits for its order"
+               : "a runtime name evicted since the walk began";
+        walk_to(NGX_AUTOCERT_REQ_ISSUED);
+        have_pair(60 * DAY);
+        registry.state = i ? NGX_AUTOCERT_REQ_REQUESTED
+                           : NGX_AUTOCERT_REQ_UNKNOWN;
+        walk_import(5 * DAY, 65 * DAY);
+        CHECK(did.imports == 0 && did.markers == 0 && did.told_taken == 0,
+              "gets no files and no marker");
+    }
+
+    at = "an order started since the comparison";
+    walk_to(0);
+    have_pair(60 * DAY);
+    CHECK(launch(0) == NGX_OK, "an order waits for its claim");
+    walk_import(5 * DAY, 65 * DAY);
+    CHECK(did.imports == 0, "the order takes the record itself");
+    clean();
+
+    at = "the certificate we have";
+    walk_to(0);
+    have_pair(60 * DAY);
+    walk_import(0, 60 * DAY);
+    CHECK(did.imports == 0, "is not stored again");
+
+    at = "an older certificate";
+    walk_import(-DAY, 70 * DAY);
+    CHECK(did.imports == 0 && did.told_taken == 0, "is never stored");
+
+    at = "a later certificate that is due, while ours is not";
+    walk_to(0);
+    have_pair(60 * DAY);
+    walk_import(25 * DAY, 2 * DAY);
+    CHECK(did.imports == 0 && did.told_taken == 0, "does not come back");
+
+    at = "an earlier certificate that is not due, while ours is";
+    walk_to(0);
+    have_pair(DAY);
+    walk_import(-DAY, 70 * DAY);
+    CHECK(did.imports == 1 && did.told_taken == 1, "is stored");
+
+    at = "a pair that cannot be read now";
+    walk_to(0);
+    have_pair(60 * DAY);
+    pair.read_rc = NGX_ERROR;
+    walk_import(5 * DAY, 65 * DAY);
+    CHECK(did.imports == 0 && did.told_taken == 0, "stays");
+
+    at = "no usable pair here, and a record that is due";
+    walk_to(0);
+    have_pair(60 * DAY);
+    pair.read_rc = NGX_DECLINED;
+    walk_import(25 * DAY, 2 * DAY);
+    CHECK(did.imports == 1 && did.told_taken == 1, "is filled");
+
+    at = "no usable pair here";
+    walk_to(0);
+    have_pair(60 * DAY);
+    pair.read_rc = NGX_DECLINED;
+    walk_import(0, 60 * DAY);
+    CHECK(did.imports == 1 && did.told_taken == 1, "is filled");
+
+    at = "no usable pair here, though it starts later than the record";
+    walk_to(0);
+    have_pair(60 * DAY);
+    pair.not_started = 1;
+    walk_import(-DAY, 70 * DAY);
+    CHECK(did.imports == 1 && did.told_taken == 1, "is replaced");
+
+    at = "an unusable pair with the validity of the record";
+    walk_to(0);
+    have_pair(60 * DAY);
+    pair.not_started = 1;
+    walk_import(0, 60 * DAY);
+    CHECK(did.imports == 0, "is not stored again");
+
+    at = "a record that is refused";
+    walk_to(0);
+    have_pair(60 * DAY);
+    does.import = NGX_DECLINED;
+    walk_import(5 * DAY, 65 * DAY);
+    CHECK(did.imports == 1 && did.told_unusable == 1 && did.told_taken == 0
+          && backoff[1].fails == 3 && did.tightens == 0, "changes nothing");
+
+    at = "a store that cannot be written";
+    walk_to(NGX_AUTOCERT_REQ_ISSUED);
+    have_pair(60 * DAY);
+    does.import = NGX_ERROR;
+    walk_import(5 * DAY, 65 * DAY);
+    CHECK(did.told_unusable == 0 && did.told_taken == 0 && did.markers == 0,
+          "is not blamed on the record");
 }
 
 
@@ -2794,9 +3554,12 @@ test_teardown(void)
 
 
 int
-main(void)
+main(int argc, char **argv)
 {
     setbuf(stdout, NULL);       /* the leak check ends without a flush */
+    if (argc != 1 || realpath(argv[0], chain_file) == NULL) {
+        return 2;
+    }
     ngx_pagesize = 4096;
     clock_now.sec = T0;
     ngx_cached_time = &clock_now;
@@ -2810,6 +3573,7 @@ main(void)
     ngx_str_set(&conf.path, "/store");
     conf.renew_before = WINDOW;
     ngx_str_set(&entry.ca_conf.ca, "https://ca.example/dir");
+    entry.pqc_alg = &mldsa;
     states[0].entry = &entry;
     states[0].account = &account;
     states[0].backoff = backoff;
@@ -2825,6 +3589,7 @@ main(void)
     test_tell();
     test_may_commit();
     test_success();
+    test_unservable();
     test_success_still_due();
     test_publish();
     test_failure();
@@ -2840,6 +3605,12 @@ main(void)
     test_share_confirmation();
     test_share_owners();
     test_shared_watch();
+    test_walk_names();
+    make_key();
+    test_walk_files();
+    free(key_pem.data);
+    test_walk_import();
+    test_walk_import_path();
     test_answer_teardown();
     test_copied_name_busy();
     test_refused_pace();

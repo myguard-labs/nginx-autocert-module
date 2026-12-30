@@ -11,7 +11,7 @@ source "$ROOT/ci/tests/unit/lib/slice.sh"
 # files: slice them, do not copy them.
 grep -E '^#define NGX_AUTOCERT_(PQC_UNKNOWN_RETRY|CHAIN_HOLD_TELL)[[:space:]]' \
 	"$ROOT/src/ngx_autocert_driver.c" >"$OUT/stored_leaf.inc"
-for spec in driver:cert_read_due driver:name_paths driver:name_check metrics:metrics_read_cert; do
+for spec in driver:cert_read_due driver:name_paths driver:key_type_count driver:name_check metrics:metrics_read_cert; do
 	src="$ROOT/src/ngx_autocert_${spec%%:*}.c"
 	fn="ngx_autocert_${spec#*:}"
 	start=$(slice_find_start "$src" "$fn")
@@ -35,6 +35,7 @@ done
 	-ffunction-sections -fdata-sections "${INC[@]}" \
 	"$ROOT/ci/tests/unit/test_worker_cache.c" \
 	"$ROOT/src/ngx_autocert_requests.c" "$ROOT/src/ngx_autocert_alpn.c" \
+	"$ROOT/src/ngx_autocert_tls_caps.c" \
 	"${OBJS[@]}" \
 	-Wl,--gc-sections -lssl -lcrypto -o "$OUT/test_worker_cache"
 "$OUT/test_worker_cache"

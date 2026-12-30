@@ -57,7 +57,8 @@ fi
 # shellcheck disable=SC2086
 "${CC:-gcc}" -O2 ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -Wall -Wextra -Werror \
 	"${INC[@]}" "$DIR/test_account_key.c" \
-	"$ROOT/src/ngx_http_autocert_crypto.c" "${OBJS[@]}" -lssl -lcrypto \
+	"$ROOT/src/ngx_http_autocert_crypto.c" \
+	"$ROOT/src/ngx_autocert_tls_caps.c" "${OBJS[@]}" -lssl -lcrypto \
 	-o "$BUILD/test_account_key"
 
 STORE="$(mktemp -d "$BUILD/store.XXXXXX")"

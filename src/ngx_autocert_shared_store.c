@@ -26,11 +26,22 @@
 #define NGX_AUTOCERT_SHARED_TTL        12000
 #define NGX_AUTOCERT_SHARED_LIMIT      9000
 #define NGX_AUTOCERT_SHARED_EXTEND     3000
+#define NGX_AUTOCERT_SHARED_PERIOD     5000
+#define NGX_AUTOCERT_SHARED_RETRY      2000
+#define NGX_AUTOCERT_SHARED_JITTER     2000
+#define NGX_AUTOCERT_SHARED_TICK       250
 #else
 #define NGX_AUTOCERT_SHARED_TTL        90000
 #define NGX_AUTOCERT_SHARED_LIMIT      75000
 #define NGX_AUTOCERT_SHARED_EXTEND     20000
+#define NGX_AUTOCERT_SHARED_PERIOD     600000   /* between two walks */
+#define NGX_AUTOCERT_SHARED_RETRY      60000    /* after an error reply */
+#define NGX_AUTOCERT_SHARED_JITTER     30000    /* most time before uploads */
+#define NGX_AUTOCERT_SHARED_TICK       1000     /* between looks at the store */
 #endif
+
+#define NGX_AUTOCERT_SHARED_TURN       1        /* ms between two names */
+#define NGX_AUTOCERT_SHARED_BATCH      64       /* headers per request */
 
 #define NGX_AUTOCERT_SHARED_HOUR       3600000  /* ms */
 #define NGX_AUTOCERT_SHARED_FAILS_MAX  9999     /* four bytes in the store */
@@ -38,7 +49,8 @@
 #define NGX_AUTOCERT_SHARED_TRIES      4        /* without an answer */
 #define NGX_AUTOCERT_SHARED_DAY        86400    /* s, a record outlives this */
 
-#define NGX_AUTOCERT_SHARED_TOKEN_LEN  32
+#define NGX_AUTOCERT_SHARED_OWNER_LEN  32       /* hex digits of a session */
+#define NGX_AUTOCERT_SHARED_TOKEN_LEN  48       /* and 16 of its claim */
 #define NGX_AUTOCERT_SHARED_CODES      8
 #define NGX_AUTOCERT_SHARED_CODE_LEN   32
 #define NGX_AUTOCERT_SHARED_LOG_PERIOD 3600     /* s between equal errors */
@@ -93,13 +105,42 @@ typedef struct {
 } ngx_autocert_shared_answer_slot_t;
 
 
+typedef enum {
+    NGX_AUTOCERT_SHARED_READ = 0,   /* compare headers, a batch at a time */
+    NGX_AUTOCERT_SHARED_FETCH,      /* take the newer records of the batch */
+    NGX_AUTOCERT_SHARED_UPLOAD      /* what is missing, after a random wait */
+} ngx_autocert_shared_phase_e;
+
+
+/* Its timer runs in every state, except while a request is under way. */
+typedef struct {
+    ngx_pool_t                     *pool;       /* NULL between two walks */
+    ngx_autocert_shared_item_t     *items;
+    ngx_uint_t                      n;
+    ngx_uint_t                      first;      /* of the batch */
+    ngx_uint_t                      next;
+    ngx_uint_t                      asked;      /* headers in the request */
+    ngx_autocert_shared_item_t     *item;       /* of the request */
+    ngx_autocert_shared_phase_e     phase;
+    ngx_msec_t                      since;      /* start of the wait */
+    ngx_msec_t                      wait;
+    ngx_event_t                     timer;
+    ngx_autocert_shared_walk_cb_t  *cb;
+    void                           *data;
+    unsigned                        again:1;    /* as soon as the store is up */
+} ngx_autocert_shared_walk_t;
+
+
 struct ngx_autocert_shared_s {
     ngx_pool_t                     *pool;
     ngx_log_t                      *log;
     ngx_autocert_kv_t              *kv;
     ngx_autocert_seal_keys_t        keys;
     ngx_str_t                       prefix;
-    ngx_str_t                       token;
+    time_t                          renew_before;
+    ngx_uint_t                      types;
+    ngx_str_t                       token;          /* of the last claim */
+    uint64_t                        claims;
     ngx_uint_t                      seen_present;
     ngx_str_t                       seen_prefix;
     u_char                          prefix_data[NGX_AUTOCERT_SHARED_SEEN];
@@ -136,6 +177,8 @@ struct ngx_autocert_shared_s {
     time_t                          answer_clock;
     unsigned                        reading:1;
     unsigned                        watch_stale:1;
+
+    ngx_autocert_shared_walk_t      walk;
 };
 
 
@@ -157,16 +200,21 @@ static void ngx_autocert_shared_reread_handler(void *data, ngx_int_t rc,
     ngx_autocert_kv_reply_t *reply);
 static void ngx_autocert_shared_watch_timer(ngx_event_t *ev);
 static void ngx_autocert_shared_stop_answers(ngx_autocert_shared_t *sh);
+static void ngx_autocert_shared_walk_timer(ngx_event_t *ev);
 
 
 /*
- * The same token takes the claim again, so a lost answer does no harm. A value
- * without an expiry is taken over: nothing else would ever end it.
+ * A token is the session, then the number of its claim. A session takes over
+ * its own earlier claim, so a lost answer does no harm. The other scripts want
+ * the exact token: a late request of an earlier claim changes nothing, also
+ * when it is the claim itself. A value without an expiry is taken over: nothing
+ * else would ever end it.
  */
 static ngx_str_t  ngx_autocert_shared_claim_script = ngx_string(
     "local v=redis.call('get',KEYS[1]) "
-    "if v==ARGV[1] then redis.call('pexpire',KEYS[1],ARGV[2]) return {1,0} end "
-    "if v then local t=redis.call('pttl',KEYS[1]) "
+    "if v and (v:sub(1,32)~=ARGV[1]:sub(1,32) "
+    "or tonumber(v:sub(33),16)>tonumber(ARGV[1]:sub(33),16)) then "
+    "local t=redis.call('pttl',KEYS[1]) "
     "if t>=0 then return {0,t} end end "
     "redis.call('set',KEYS[1],ARGV[1],'PX',ARGV[2]) return {1,0}");
 
@@ -197,6 +245,17 @@ static ngx_str_t  ngx_autocert_shared_publish_script = ngx_string(
     "if redis.call('getrange',KEYS[1],0,10)~=ARGV[5] then return 0 end "
     "if redis.call('getrange',KEYS[1],11,26)~=ARGV[1] then return 0 end "
     "redis.call('set',KEYS[1],ARGV[2],'PX',ARGV[3]) return 1");
+
+/* A header is 51 bytes. "": no record, or a value that is not a string. */
+static ngx_str_t  ngx_autocert_shared_headers_script = ngx_string(
+    "local r={} for i=1,#KEYS do "
+    "local v=redis.pcall('getrange',KEYS[i],0,50) "
+    "r[i]=type(v)=='string' and v or '' end return r");
+
+/* As GET, but a huge value does not reach the client's limit for a reply. */
+static ngx_str_t  ngx_autocert_shared_look_script = ngx_string(
+    "if redis.call('exists',KEYS[1])==0 then return false end "
+    "return redis.call('getrange',KEYS[1],0,ARGV[1])");
 
 static ngx_str_t  ngx_autocert_shared_ttl =
     ngx_string(ngx_value(NGX_AUTOCERT_SHARED_TTL));
@@ -235,9 +294,9 @@ static ngx_str_t  ngx_autocert_shared_alpn_type = ngx_string("tls-alpn-01");
 
 ngx_autocert_shared_t *
 ngx_autocert_shared_create(ngx_cycle_t *cycle, ngx_autocert_shared_conf_t *conf,
-    ngx_resolver_t *resolver)
+    ngx_resolver_t *resolver, time_t renew_before, ngx_uint_t types)
 {
-    u_char                   random[NGX_AUTOCERT_SHARED_TOKEN_LEN / 2];
+    u_char                   random[NGX_AUTOCERT_SHARED_OWNER_LEN / 2];
     ngx_pool_t              *pool;
     ngx_autocert_shared_t   *sh;
     ngx_autocert_kv_conf_t   kv;
@@ -263,6 +322,8 @@ ngx_autocert_shared_create(ngx_cycle_t *cycle, ngx_autocert_shared_conf_t *conf,
 
     sh->pool = pool;
     sh->log = cycle->log;
+    sh->renew_before = renew_before;
+    sh->types = types;
 
     sh->prefix.len = conf->prefix.len;
     sh->prefix.data = ngx_pstrdup(pool, &conf->prefix);
@@ -294,6 +355,11 @@ ngx_autocert_shared_create(ngx_cycle_t *cycle, ngx_autocert_shared_conf_t *conf,
     sh->watch_timer.data = sh;
     sh->watch_timer.log = sh->log;
     sh->watch_timer.cancelable = 1;
+
+    sh->walk.timer.handler = ngx_autocert_shared_walk_timer;
+    sh->walk.timer.data = sh;
+    sh->walk.timer.log = sh->log;
+    sh->walk.timer.cancelable = 1;
 
     kv = conf->kv;
     kv.resolver = resolver;
@@ -531,8 +597,16 @@ ngx_autocert_shared_destroy(ngx_autocert_shared_t *sh)
     ngx_autocert_shared_let_go(sh);
     ngx_autocert_shared_forget_job(sh);
 
+    if (sh->walk.timer.timer_set) {
+        ngx_del_timer(&sh->walk.timer);
+    }
+
     /* Runs the handlers that are left. */
     ngx_autocert_kv_destroy(sh->kv);
+
+    if (sh->walk.pool != NULL) {
+        ngx_destroy_pool(sh->walk.pool);
+    }
 
     if (sh->publish != NULL) {
         ngx_destroy_pool(sh->publish->pool);
@@ -589,6 +663,9 @@ ngx_autocert_shared_claim(ngx_autocert_shared_t *sh,
     job->fails = 0;
     job->wait = 0;
     job->sent = ngx_current_msec;
+
+    (void) ngx_sprintf(sh->token_data + NGX_AUTOCERT_SHARED_OWNER_LEN,
+                       "%016xL", (int64_t) ++sh->claims);
 
     args[0] = sh->token;
     args[1] = ngx_autocert_shared_ttl;
@@ -798,6 +875,8 @@ ngx_autocert_shared_record_handler(void *data, ngx_int_t rc,
 
         if (job->rc == NGX_AUTOCERT_SHARED_RECORD) {
             job->seen_since = job->rec.header.not_before;
+            job->seen_until = job->rec.header.not_after;
+            job->seen_leaf = job->rec.header.leaf_after;
             job->seen_usable = 1;
         }
     }
@@ -1026,7 +1105,7 @@ ngx_autocert_shared_hold(ngx_autocert_shared_t *sh, ngx_msec_t ms,
 ngx_int_t
 ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
     ngx_autocert_shared_job_t *job, ngx_str_t *key_pem, ngx_str_t *chain,
-    time_t not_before, time_t not_after)
+    ngx_autocert_seal_header_t *dates)
 {
     ngx_pool_t                     *pool;
     ngx_autocert_seal_rc_e          rc;
@@ -1041,7 +1120,9 @@ ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
     rc = NGX_AUTOCERT_SEAL_ERROR;
     pool = NULL;
 
-    if ((int64_t) not_after <= (int64_t) ngx_time() - NGX_AUTOCERT_SHARED_DAY) {
+    if ((int64_t) dates->not_after
+        <= (int64_t) ngx_time() - NGX_AUTOCERT_SHARED_DAY)
+    {
         goto failed;
     }
 
@@ -1082,8 +1163,9 @@ ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
     rec.name = p->name;
     rec.key = *key_pem;
     rec.chain = *chain;
-    rec.header.not_before = not_before;
-    rec.header.not_after = not_after;
+    rec.header.not_before = dates->not_before;
+    rec.header.not_after = dates->not_after;
+    rec.header.leaf_after = dates->leaf_after;
 
     rc = ngx_autocert_seal(pool, &sh->keys, NGX_AUTOCERT_SEAL_CERT,
                            &p->cert_key, &rec, &p->record);
@@ -1093,9 +1175,13 @@ ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
 
     if (job->seen_usable) {
         seen.not_before = job->seen_since;
+        seen.not_after = job->seen_until;
+        seen.leaf_after = job->seen_leaf;
         ngx_memcpy(seen.generation, job->seen.data, sizeof(seen.generation));
 
-        if (!ngx_autocert_seal_newer(&rec.header, &seen)) {
+        if (!ngx_autocert_shared_better(sh->renew_before, sh->types,
+                                        &rec.header, &seen))
+        {
             ngx_log_error(NGX_LOG_INFO, sh->log, 0,
                           "autocert: the shared store has a newer certificate "
                           "for \"%V\"", &job->name);
@@ -1142,13 +1228,36 @@ ngx_autocert_shared_publish_failed(ngx_autocert_shared_t *sh)
 }
 
 
+/* Replace the record that was seen by this one, which stays for ttl s. */
+static ngx_int_t
+ngx_autocert_shared_send(ngx_autocert_shared_t *sh, ngx_str_t *cert_key,
+    ngx_str_t *seen, ngx_uint_t seen_present, ngx_str_t *seen_prefix,
+    ngx_str_t *record, int64_t ttl, ngx_autocert_kv_handler_pt handler)
+{
+    u_char     buf[NGX_INT64_LEN];
+    ngx_str_t  args[5];
+
+    args[0] = *seen;
+    args[1] = *record;
+    args[2].data = buf;
+    args[2].len = (size_t) (ngx_sprintf(buf, "%L", ttl * 1000) - buf);
+    if (seen_present) {
+        ngx_str_set(&args[3], "1");
+    } else {
+        ngx_str_set(&args[3], "0");
+    }
+    args[4] = *seen_prefix;
+
+    return ngx_autocert_shared_eval(sh, &ngx_autocert_shared_publish_script,
+                                    cert_key, 5, args, handler, sh);
+}
+
+
 static void
 ngx_autocert_shared_publish_next(ngx_autocert_shared_t *sh)
 {
     int64_t                         ttl;
-    u_char                          buf[NGX_INT64_LEN];
     ngx_int_t                       rc;
-    ngx_str_t                       args[5];
     ngx_autocert_shared_publish_t  *p = sh->publish;
 
     ttl = (int64_t) p->header.not_after
@@ -1163,20 +1272,10 @@ ngx_autocert_shared_publish_next(ngx_autocert_shared_t *sh)
                                      ngx_autocert_shared_reread_handler);
 
     } else {
-        args[0] = p->seen;
-        args[1] = p->record;
-        args[2].data = buf;
-        args[2].len = (size_t) (ngx_sprintf(buf, "%L", ttl * 1000) - buf);
-        if (p->seen_present) {
-            ngx_str_set(&args[3], "1");
-        } else {
-            ngx_str_set(&args[3], "0");
-        }
-        args[4] = p->seen_prefix;
-
-        rc = ngx_autocert_shared_eval(sh, &ngx_autocert_shared_publish_script,
-                                      &p->cert_key, 5, args,
-                                      ngx_autocert_shared_publish_handler, sh);
+        rc = ngx_autocert_shared_send(sh, &p->cert_key, &p->seen,
+                                      p->seen_present, &p->seen_prefix,
+                                      &p->record, ttl,
+                                      ngx_autocert_shared_publish_handler);
     }
 
     if (rc == NGX_OK) {
@@ -1248,7 +1347,7 @@ ngx_autocert_shared_publish_handler(void *data, ngx_int_t rc,
 }
 
 
-/* The record was not the one that we had read. Keep the newer certificate. */
+/* The record was not the one that we had read. Keep the better certificate. */
 static void
 ngx_autocert_shared_reread_handler(void *data, ngx_int_t rc,
     ngx_autocert_kv_reply_t *reply)
@@ -1256,7 +1355,7 @@ ngx_autocert_shared_reread_handler(void *data, ngx_int_t rc,
     ngx_autocert_shared_t          *sh = data;
 
     ngx_pool_t                     *pool;
-    ngx_uint_t                      ours, newer;
+    ngx_uint_t                      ours, better;
     ngx_autocert_kv_value_t        *value;
     ngx_autocert_shared_rc_e        verdict;
     ngx_autocert_seal_record_t      rec;
@@ -1270,7 +1369,7 @@ ngx_autocert_shared_reread_handler(void *data, ngx_int_t rc,
     p->busy = 0;
 
     ours = 0;
-    newer = 0;
+    better = 0;
     verdict = NGX_AUTOCERT_SHARED_DOWN;
 
     value = ngx_autocert_shared_answer(sh, rc, reply);
@@ -1285,9 +1384,12 @@ ngx_autocert_shared_reread_handler(void *data, ngx_int_t rc,
                                                &p->seen_prefix, &rec);
 
             if (verdict == NGX_AUTOCERT_SHARED_RECORD) {
-                newer = ngx_autocert_seal_newer(&p->header, &rec.header);
-                ours = !newer
-                       && !ngx_autocert_seal_newer(&rec.header, &p->header);
+                better = ngx_autocert_shared_better(sh->renew_before, sh->types,
+                                                    &p->header, &rec.header);
+                ours = !better
+                       && !ngx_autocert_shared_better(sh->renew_before,
+                                                      sh->types,
+                                                      &rec.header, &p->header);
                 ngx_autocert_seal_wipe(&rec);
             }
 
@@ -1301,7 +1403,7 @@ ngx_autocert_shared_reread_handler(void *data, ngx_int_t rc,
         break;
 
     case NGX_AUTOCERT_SHARED_RECORD:
-        if (newer) {
+        if (better) {
             break;
         }
 
@@ -2077,5 +2179,584 @@ ngx_autocert_shared_watch_timer(ngx_event_t *ev)
 
     if (notify) {
         sh->watcher(sh->watch_data, 0, NULL);
+    }
+}
+
+
+void
+ngx_autocert_shared_walk(ngx_autocert_shared_t *sh,
+    ngx_autocert_shared_walk_cb_t *callbacks, void *data)
+{
+    sh->walk.cb = callbacks;
+    sh->walk.data = data;
+    sh->walk.again = 1;
+
+    ngx_add_timer(&sh->walk.timer, NGX_AUTOCERT_SHARED_TURN);
+}
+
+
+static void
+ngx_autocert_shared_walk_next(ngx_autocert_shared_t *sh)
+{
+    ngx_add_timer(&sh->walk.timer, NGX_AUTOCERT_SHARED_TURN);
+}
+
+
+/*
+ * End a walk. NGX_OK: the next one is due after the period. NGX_DECLINED: the
+ * store did not answer, so walk when it is back. NGX_ERROR: it refuses, or this
+ * host lacks something; wait before the next attempt.
+ */
+static void
+ngx_autocert_shared_walk_end(ngx_autocert_shared_t *sh, ngx_int_t rc)
+{
+    ngx_autocert_shared_walk_t  *w = &sh->walk;
+
+    if (w->pool != NULL) {
+        ngx_destroy_pool(w->pool);
+        w->pool = NULL;
+    }
+
+    w->items = NULL;
+    w->item = NULL;
+    w->n = 0;
+
+    w->again = (rc == NGX_DECLINED);
+    w->since = ngx_current_msec;
+    w->wait = (rc == NGX_OK) ? NGX_AUTOCERT_SHARED_PERIOD
+                             : NGX_AUTOCERT_SHARED_RETRY;
+
+    ngx_add_timer(&w->timer, NGX_AUTOCERT_SHARED_TICK);
+}
+
+
+static void
+ngx_autocert_shared_walk_begin(ngx_autocert_shared_t *sh)
+{
+    ngx_autocert_shared_walk_t  *w = &sh->walk;
+
+    w->again = 0;
+    w->phase = NGX_AUTOCERT_SHARED_READ;
+    w->first = 0;
+    w->next = 0;
+    w->asked = 0;
+
+    w->pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, sh->log);
+
+    if (w->pool == NULL
+        || w->cb->names(w->data, w->pool, &w->items, &w->n) != NGX_OK)
+    {
+        ngx_autocert_shared_walk_end(sh, NGX_ERROR);
+        return;
+    }
+
+    ngx_autocert_shared_walk_next(sh);
+}
+
+
+/* Whether our own pair may go to the store. One whose chain has ended is of no
+ * use to other hosts. */
+static ngx_uint_t
+ngx_autocert_shared_walk_ours(ngx_autocert_shared_item_t *item)
+{
+    return item->valid && item->not_after > ngx_time();
+}
+
+
+/* What to do about a name, from the validity of its record in the store. */
+static ngx_uint_t
+ngx_autocert_shared_walk_judge(ngx_autocert_shared_t *sh,
+    ngx_autocert_shared_item_t *item, ngx_autocert_seal_header_t *header)
+{
+    ngx_autocert_seal_header_t  local;
+
+    if (item->valid) {
+        ngx_memzero(&local, sizeof(ngx_autocert_seal_header_t));
+        local.not_before = item->not_before;
+        local.not_after = item->not_after;
+        local.leaf_after = item->leaf_after;
+
+        if (ngx_autocert_shared_same(header, &local)) {
+            return 0;
+        }
+
+        if (!ngx_autocert_shared_take(sh->renew_before, sh->types, header,
+                                      &local))
+        {
+            return ngx_autocert_shared_walk_ours(item)
+                   ? NGX_AUTOCERT_SHARED_UPLOAD : 0;
+        }
+    }
+
+    return header->not_after > ngx_time() ? NGX_AUTOCERT_SHARED_FETCH : 0;
+}
+
+
+/* Ask our own files. 0: leave this name alone. */
+static ngx_uint_t
+ngx_autocert_shared_walk_local(ngx_autocert_shared_t *sh,
+    ngx_autocert_shared_item_t *item)
+{
+    ngx_int_t  rc;
+
+    rc = sh->walk.cb->local(sh->walk.data, item);
+
+    item->valid = (rc == NGX_OK);
+
+    return rc == NGX_OK || rc == NGX_DECLINED;
+}
+
+
+static void
+ngx_autocert_shared_headers_handler(void *data, ngx_int_t rc,
+    ngx_autocert_kv_reply_t *reply)
+{
+    ngx_autocert_shared_t       *sh = data;
+
+    ngx_uint_t                   i, n, whole;
+    ngx_autocert_kv_value_t     *value;
+    ngx_autocert_seal_header_t   header;
+    ngx_autocert_shared_item_t  *item;
+    ngx_autocert_shared_walk_t  *w;
+
+    if (rc == NGX_ABORT) {
+        return;
+    }
+
+    w = &sh->walk;
+
+    if (rc != NGX_OK) {
+        ngx_autocert_shared_walk_end(sh, NGX_DECLINED);
+        return;
+    }
+
+    value = ngx_autocert_shared_answer(sh, rc, reply);
+
+    if (value == NULL || value->type != NGX_AUTOCERT_KV_ARRAY || value->nil
+        || reply->nelts != w->asked)
+    {
+        ngx_autocert_shared_walk_end(sh, NGX_ERROR);
+        return;
+    }
+
+    /*
+     * A header does not show damage behind it. Of each batch, open one record
+     * that seems to be ours as well.
+     */
+    whole = w->first + (ngx_uint_t) ngx_random() % (w->next - w->first);
+
+    for (i = w->first, n = 0; i < w->next; i++) {
+        item = &w->items[i];
+
+        if (!item->asked) {
+            continue;
+        }
+
+        value = &reply->elts[n++];
+
+        if (value->type != NGX_AUTOCERT_KV_BULK) {
+            continue;
+        }
+
+        switch (ngx_autocert_seal_read_header(&value->str, &header)) {
+
+        case NGX_AUTOCERT_SEAL_OK:
+            item->todo = ngx_autocert_shared_walk_judge(sh, item, &header);
+            if (item->todo == 0 && ngx_autocert_shared_walk_ours(item)
+                && i == whole)
+            {
+                item->todo = NGX_AUTOCERT_SHARED_FETCH;
+            }
+            break;
+
+        case NGX_AUTOCERT_SEAL_BAD:
+            item->todo = ngx_autocert_shared_walk_ours(item)
+                         ? NGX_AUTOCERT_SHARED_UPLOAD : 0;
+            break;
+
+        default:                        /* a later format */
+            break;
+        }
+    }
+
+    w->phase = NGX_AUTOCERT_SHARED_FETCH;
+    w->next = w->first;
+
+    ngx_autocert_shared_walk_next(sh);
+}
+
+
+/* One name per turn; the last one of a batch sends the request. */
+static void
+ngx_autocert_shared_walk_read(ngx_autocert_shared_t *sh)
+{
+    ngx_int_t                    rc;
+    ngx_str_t                    argv[3 + NGX_AUTOCERT_SHARED_BATCH];
+    ngx_uint_t                   i, n;
+    u_char                       buf[NGX_INT_T_LEN];
+    ngx_autocert_shared_walk_t  *w = &sh->walk;
+    ngx_autocert_shared_item_t  *item;
+
+    if (w->next < w->n) {
+        item = &w->items[w->next++];
+
+        if (ngx_autocert_shared_walk_local(sh, item)
+            && ngx_autocert_seal_store_key(w->pool, &sh->prefix,
+                                           NGX_AUTOCERT_SEAL_CERT, &item->ca,
+                                           item->rsa, &item->name,
+                                           &item->cert_key)
+               == NGX_OK)
+        {
+            item->asked = 1;
+            w->asked++;
+        }
+
+        if (w->next < w->n && w->next - w->first < NGX_AUTOCERT_SHARED_BATCH) {
+            ngx_autocert_shared_walk_next(sh);
+            return;
+        }
+    }
+
+    if (w->asked == 0) {
+        w->phase = NGX_AUTOCERT_SHARED_FETCH;
+        w->next = w->first;
+        ngx_autocert_shared_walk_next(sh);
+        return;
+    }
+
+    ngx_str_set(&argv[0], "EVAL");
+    argv[1] = ngx_autocert_shared_headers_script;
+    argv[2].data = buf;
+    argv[2].len = (size_t) (ngx_sprintf(buf, "%ui", w->asked) - buf);
+
+    for (i = w->first, n = 3; i < w->next; i++) {
+        if (w->items[i].asked) {
+            argv[n++] = w->items[i].cert_key;
+        }
+    }
+
+    rc = ngx_autocert_kv_request(sh->kv, n, argv,
+                                 ngx_autocert_shared_headers_handler, sh);
+    if (rc != NGX_OK) {
+        ngx_autocert_shared_walk_end(sh, rc);
+    }
+}
+
+
+static void
+ngx_autocert_shared_upload_handler(void *data, ngx_int_t rc,
+    ngx_autocert_kv_reply_t *reply)
+{
+    ngx_autocert_shared_t  *sh = data;
+
+    if (rc == NGX_ABORT) {
+        return;
+    }
+
+    if (rc != NGX_OK) {
+        /* It may have arrived. The next walk sees that. */
+        ngx_autocert_shared_walk_end(sh, NGX_DECLINED);
+        return;
+    }
+
+    switch (ngx_autocert_shared_verdict(sh, rc, reply)) {
+
+    case 1:
+        ngx_log_error(NGX_LOG_NOTICE, sh->log, 0,
+                      "autocert: certificate for \"%V\" published to the "
+                      "shared store", &sh->walk.item->name);
+        break;
+
+    case 0:                             /* another host was faster */
+        break;
+
+    default:
+        ngx_autocert_shared_walk_end(sh, NGX_ERROR);
+        return;
+    }
+
+    ngx_autocert_shared_walk_next(sh);
+}
+
+
+/* NGX_OK: the request is on its way. NGX_ABORT: nothing to send. */
+static ngx_int_t
+ngx_autocert_shared_walk_upload(ngx_autocert_shared_t *sh, ngx_pool_t *pool,
+    ngx_str_t *seen, ngx_uint_t seen_present, ngx_str_t *seen_prefix)
+{
+    ngx_str_t                    out;
+    ngx_autocert_seal_rc_e       rc;
+    ngx_autocert_seal_record_t   rec;
+    ngx_autocert_shared_item_t  *item = sh->walk.item;
+
+    ngx_memzero(&rec, sizeof(ngx_autocert_seal_record_t));
+
+    if (sh->walk.cb->load(sh->walk.data, item, pool, &rec) != NGX_OK) {
+        return NGX_ABORT;
+    }
+
+    rec.name = item->name;
+
+    if (rec.header.not_before == item->not_before
+        && rec.header.not_after == item->not_after
+        && rec.header.not_after > ngx_time())
+    {
+        rc = ngx_autocert_seal(pool, &sh->keys, NGX_AUTOCERT_SEAL_CERT,
+                               &item->cert_key, &rec, &out);
+
+    } else {
+        rc = NGX_AUTOCERT_SEAL_ERROR;   /* new files since the comparison */
+    }
+
+    ngx_explicit_memzero(rec.key.data, rec.key.len);
+
+    if (rc != NGX_AUTOCERT_SEAL_OK) {
+        if (rc == NGX_AUTOCERT_SEAL_SIZE) {
+            ngx_log_error(NGX_LOG_WARN, sh->log, 0,
+                          "autocert: certificate for \"%V\" is too large for "
+                          "the shared store", &item->name);
+        }
+
+        return NGX_ABORT;
+    }
+
+    return ngx_autocert_shared_send(sh, &item->cert_key, seen, seen_present,
+                                    seen_prefix, &out,
+                                    (int64_t) rec.header.not_after - ngx_time()
+                                    + NGX_AUTOCERT_SHARED_DAY,
+                                    ngx_autocert_shared_upload_handler);
+}
+
+
+/*
+ * The whole record of one name. While fetching, a name whose record is missing,
+ * older or damaged is only marked. The upload comes after the random wait and
+ * this second look, so that of many hosts normally one sends it.
+ */
+static void
+ngx_autocert_shared_look_handler(void *data, ngx_int_t rc,
+    ngx_autocert_kv_reply_t *reply)
+{
+    ngx_autocert_shared_t       *sh = data;
+
+    u_char                       prefix[NGX_AUTOCERT_SHARED_SEEN];
+    u_char                       generation[NGX_AUTOCERT_SEAL_GENERATION_LEN];
+    ngx_str_t                    seen, seen_prefix;
+    ngx_uint_t                   todo, present;
+    ngx_pool_t                  *pool;
+    ngx_autocert_kv_value_t     *value;
+    ngx_autocert_seal_record_t   rec;
+    ngx_autocert_shared_item_t  *item;
+    ngx_autocert_shared_walk_t  *w;
+
+    if (rc == NGX_ABORT) {
+        return;
+    }
+
+    w = &sh->walk;
+    item = w->item;
+
+    if (rc != NGX_OK) {
+        ngx_autocert_shared_walk_end(sh, NGX_DECLINED);
+        return;
+    }
+
+    value = ngx_autocert_shared_answer(sh, rc, reply);
+    if (value == NULL) {
+        /* perhaps only this value; the other names go on */
+        ngx_autocert_shared_walk_next(sh);
+        return;
+    }
+
+    pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, sh->log);
+    if (pool == NULL) {
+        ngx_autocert_shared_walk_end(sh, NGX_ERROR);
+        return;
+    }
+
+    seen.data = generation;
+    seen_prefix.data = prefix;
+    todo = 0;
+
+    switch (ngx_autocert_shared_open(sh, pool, &item->cert_key, &item->name,
+                                     value, &seen, &present, &seen_prefix,
+                                     &rec))
+    {
+    case NGX_AUTOCERT_SHARED_RECORD:
+        todo = ngx_autocert_shared_walk_judge(sh, item, &rec.header);
+
+        if (todo == NGX_AUTOCERT_SHARED_FETCH) {
+            w->cb->import(w->data, item, &rec);
+        }
+
+        ngx_autocert_seal_wipe(&rec);
+        break;
+
+    case NGX_AUTOCERT_SHARED_ORDER:
+        todo = ngx_autocert_shared_walk_ours(item)
+               ? NGX_AUTOCERT_SHARED_UPLOAD : 0;
+        break;
+
+    default:
+        break;
+    }
+
+    rc = NGX_ABORT;
+
+    if (todo == NGX_AUTOCERT_SHARED_UPLOAD) {
+        if (w->phase == NGX_AUTOCERT_SHARED_UPLOAD) {
+            rc = ngx_autocert_shared_walk_upload(sh, pool, &seen, present,
+                                                 &seen_prefix);
+        } else {
+            item->todo = todo;
+        }
+    }
+
+    ngx_destroy_pool(pool);
+
+    if (rc == NGX_ABORT) {
+        ngx_autocert_shared_walk_next(sh);
+
+    } else if (rc != NGX_OK) {
+        ngx_autocert_shared_walk_end(sh, rc);
+    }
+}
+
+
+/* Look at the next name of [next, end) that this phase is for. 0: no more. */
+static ngx_uint_t
+ngx_autocert_shared_walk_look(ngx_autocert_shared_t *sh, ngx_uint_t end)
+{
+    u_char                       buf[NGX_SIZE_T_LEN];
+    ngx_int_t                    rc;
+    ngx_str_t                    limit;
+    ngx_autocert_shared_walk_t  *w = &sh->walk;
+    ngx_autocert_shared_item_t  *item;
+
+    while (w->next < end && w->items[w->next].todo != w->phase) {
+        w->next++;
+    }
+
+    if (w->next == end) {
+        return 0;
+    }
+
+    item = &w->items[w->next++];
+    item->todo = 0;
+
+    /* Time has passed since the first comparison. */
+    if (!ngx_autocert_shared_walk_local(sh, item)) {
+        ngx_autocert_shared_walk_next(sh);
+        return 1;
+    }
+
+    /* one byte more than a record may have */
+    limit.data = buf;
+    limit.len = (size_t)
+                (ngx_sprintf(buf, "%uz",
+                             ngx_autocert_seal_limit(NGX_AUTOCERT_SEAL_CERT))
+                 - buf);
+
+    w->item = item;
+
+    rc = ngx_autocert_shared_eval(sh, &ngx_autocert_shared_look_script,
+                                  &item->cert_key, 1, &limit,
+                                  ngx_autocert_shared_look_handler, sh);
+    if (rc != NGX_OK) {
+        ngx_autocert_shared_walk_end(sh, rc);
+    }
+
+    return 1;
+}
+
+
+/* After a batch: the next one, or the uploads when all names were compared. */
+static void
+ngx_autocert_shared_walk_batch(ngx_autocert_shared_t *sh)
+{
+    ngx_uint_t                   i;
+    ngx_autocert_shared_walk_t  *w = &sh->walk;
+
+    w->first = ngx_min(w->first + NGX_AUTOCERT_SHARED_BATCH, w->n);
+    w->next = w->first;
+    w->asked = 0;
+
+    if (w->first < w->n) {
+        w->phase = NGX_AUTOCERT_SHARED_READ;
+        ngx_autocert_shared_walk_next(sh);
+        return;
+    }
+
+    for (i = 0; i < w->n; i++) {
+        if (w->items[i].todo == NGX_AUTOCERT_SHARED_UPLOAD) {
+            w->phase = NGX_AUTOCERT_SHARED_UPLOAD;
+            w->next = i;
+            w->since = ngx_current_msec;
+            w->wait = (ngx_msec_t) ngx_random()
+                      % (NGX_AUTOCERT_SHARED_JITTER + 1);
+            ngx_autocert_shared_walk_next(sh);
+            return;
+        }
+    }
+
+    ngx_autocert_shared_walk_end(sh, NGX_OK);
+}
+
+
+static void
+ngx_autocert_shared_walk_timer(ngx_event_t *ev)
+{
+    ngx_msec_t                   passed;
+    ngx_autocert_shared_t       *sh = ev->data;
+    ngx_autocert_shared_walk_t  *w = &sh->walk;
+
+    passed = ngx_current_msec - w->since;
+
+    if (w->pool == NULL) {
+        if (ngx_autocert_kv_down(sh->kv)) {
+            w->again = 1;
+
+        } else if (w->again || passed >= w->wait) {
+            ngx_autocert_shared_walk_begin(sh);
+            return;
+        }
+
+        ngx_add_timer(&w->timer, NGX_AUTOCERT_SHARED_TICK);
+        return;
+    }
+
+    switch (w->phase) {
+
+    case NGX_AUTOCERT_SHARED_READ:
+        ngx_autocert_shared_walk_read(sh);
+        return;
+
+    case NGX_AUTOCERT_SHARED_FETCH:
+        if (!ngx_autocert_shared_walk_look(sh,
+                          ngx_min(w->first + NGX_AUTOCERT_SHARED_BATCH, w->n)))
+        {
+            ngx_autocert_shared_walk_batch(sh);
+        }
+
+        return;
+
+    case NGX_AUTOCERT_SHARED_UPLOAD:
+    default:
+        /* What we compared with may be gone after an outage. */
+        if (ngx_autocert_kv_down(sh->kv)) {
+            ngx_autocert_shared_walk_end(sh, NGX_DECLINED);
+            return;
+        }
+
+        if (passed < w->wait) {
+            ngx_add_timer(&w->timer, ngx_min(w->wait - passed,
+                                             NGX_AUTOCERT_SHARED_TICK));
+            return;
+        }
+
+        /* since + wait stays in the past for the rest of the walk */
+        if (!ngx_autocert_shared_walk_look(sh, w->n)) {
+            ngx_autocert_shared_walk_end(sh, NGX_OK);
+        }
     }
 }

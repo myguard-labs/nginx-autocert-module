@@ -57,7 +57,7 @@ metrics handler, so a refused client gets `403` and no metrics text.
 appear once per location. Any worker can answer a scrape: every value comes
 from the certificate store on disk, the shared runtime request registry or the
 shared order table the ACME driver fills, never from a single worker's memory.
-The one exception is a damaged ML-DSA-65 snapshot, see
+The one exception is a damaged ML-DSA snapshot, see
 `autocert_pq_certificate_status`.
 
 ## Prometheus scrape config
@@ -92,13 +92,13 @@ runtime; `key_type` is one of `p256`, `p384`, `rsa2048`, `rsa3072`, `rsa4096`.
 | `autocert_certificate_status` | `name`, `key_type`, `source`, `status` | One series per stored certificate slot, value `1`. `source` is `config` or `runtime`. `status` is `valid` (present, parseable, covers the name, key family matches the slot), `missing` (no certificate stored yet), `invalid` (stored but unusable: wrong name, wrong key family, unparsable, not readable, refused as a symlink) or `error` (could not be read this time). |
 | `autocert_certificate_expiry_timestamp_seconds` | `name`, `key_type` | `notAfter` of the stored leaf. Only for `status="valid"`. |
 | `autocert_certificate_renewal_timestamp_seconds` | `name`, `key_type` | The time from which renewal of the stored certificate is due: the earliest `notAfter` of the leaf and the issuers above it in the stored chain (without a self-signed root), minus the smaller of `autocert_renew_before` and a third of the time from the start of the leaf to that moment. If an issuer ends before the leaf, the time is not earlier than two days per key type of the name after the start of the leaf, unless the leaf itself is due before that. The module starts the order at the next renewal sweep, up to 12 hours later, or later after a retry backoff. A CA renewal hint (ARI) can start the order earlier; this metric does not show that. Only for `status="valid"`. |
-| `autocert_pq_certificate_status` | `name`, `status` | ML-DSA-65 standalone snapshot slot for names in a CA group with `autocert_pqc_profile` (lab builds only). `status` is `valid`, `unusable` (absent or rejected) or `error` (transient read failure). Only the worker that runs renewals checks the stored chain and key, so while a damaged snapshot waits for its replacement, a scrape answered by another worker can still show `valid`. |
-| `autocert_pq_certificate_expiry_timestamp_seconds` | `name` | The earliest `notAfter` of the stored ML-DSA-65 leaf and its stored intermediates; for a snapshot written by an older module version, the leaf's. Only for `status="valid"`. |
+| `autocert_pq_certificate_status` | `name`, `status` | ML-DSA standalone snapshot slot for names in a CA group with `autocert_pqc_profile` (lab builds only). `status` is `valid`, `unusable` (absent or rejected) or `error` (transient read failure). Only the worker that runs renewals checks the stored chain and key, so while a damaged snapshot waits for its replacement, a scrape answered by another worker can still show `valid`. |
+| `autocert_pq_certificate_expiry_timestamp_seconds` | `name` | The earliest `notAfter` of the stored ML-DSA leaf and its stored intermediates; for a snapshot written by an older module version, the leaf's. Only for `status="valid"`. |
 | `autocert_orders_total` | `name`, `key_type`, `result` | Finished ACME orders per configured name, first issuance and renewals alike. `result` is `success` or `failure`; both start at 0. |
 | `autocert_last_order_timestamp_seconds` | `name`, `key_type` | When the last order finished, whatever its result. Absent before the first one. |
-| `autocert_pq_orders_total` | `name`, `result` | Finished ML-DSA-65 orders for names in a CA group with `autocert_pqc_profile` (lab builds only). `result` is `success`, `failure` or `declined`: the CA does not offer the profile, which is neither a success nor a failure. |
-| `autocert_pq_last_order_timestamp_seconds` | `name` | When the last ML-DSA-65 order finished, whatever its result. Absent before the first one. |
-| `autocert_pq_renewal_window_start_timestamp_seconds` | `name` | Start of the renewal window the CA suggests for the stored ML-DSA-65 certificate (ACME Renewal Information, RFC 9773). Absent when the CA gave no usable window, and when the stored snapshot is unusable, unreadable or not the certificate the window was given for. |
+| `autocert_pq_orders_total` | `name`, `result` | Finished ML-DSA orders for names in a CA group with `autocert_pqc_profile` (lab builds only). `result` is `success`, `failure` or `declined`: the CA does not offer the profile, which is neither a success nor a failure. |
+| `autocert_pq_last_order_timestamp_seconds` | `name` | When the last ML-DSA order finished, whatever its result. Absent before the first one. |
+| `autocert_pq_renewal_window_start_timestamp_seconds` | `name` | Start of the renewal window the CA suggests for the stored ML-DSA certificate (ACME Renewal Information, RFC 9773). Absent when the CA gave no usable window, and when the stored snapshot is unusable, unreadable or not the certificate the window was given for. |
 | `autocert_pq_renewal_window_end_timestamp_seconds` | `name` | End of that window. |
 | `autocert_runtime_requests` | `state` | Runtime registry size by state: `requested`, `pending`, `issued`, `failed`, `denied`. Present while the registry is active. |
 | `autocert_runtime_request_state` | `name`, `state` | One series per runtime name, value `1`. |
@@ -119,8 +119,8 @@ survive a reload. They start again at 0 when the server restarts (a binary
 upgrade included), when a name or key type is removed and added back, and when
 a reload takes away the last `autocert_metrics` location. `increase()` and
 `rate()` handle such resets. The module reads renewal windows for classical
-(EC and RSA) and ML-DSA-65 certificates, but the exported
-`autocert_pq_renewal_window_*` gauges cover the ML-DSA-65 certificate only;
+(EC and RSA) and ML-DSA certificates, but the exported
+`autocert_pq_renewal_window_*` gauges cover the ML-DSA certificate only;
 after a reload such a gauge is absent until the driver has asked the CA again.
 
 Label values are escaped as the exposition format requires (`\\`, `\"`, `\n`);
@@ -167,7 +167,7 @@ groups:
 ready dashboard: import it (Dashboards, New, Import) and pick the Prometheus
 data source. It shows days until expiry per name, slots that are not valid,
 certificates past their renewal point, the runtime registry by state, runtime
-failures with their next retry, and ML-DSA-65 snapshot expiry.
+failures with their next retry, and ML-DSA snapshot expiry.
 
 ## Cost and bounds
 
