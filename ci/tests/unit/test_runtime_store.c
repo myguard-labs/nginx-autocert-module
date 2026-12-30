@@ -717,7 +717,7 @@ complete(ngx_autocert_order_t *order, ngx_int_t rc)
     unsigned issuances = issuance_calls, metrics = metrics_calls;
     time_t hold = ca_state.pqc_retry_after;
     time_t expected = order->retry_after > hold ? order->retry_after : hold;
-    ngx_autocert_order_complete(order, rc);
+    ngx_autocert_order_complete(order, rc, 0);
     CHECK(ca_state.pqc_retry_after == expected,
           "completion retains the longest CA Retry-After hold");
     CHECK(marker_calls - before

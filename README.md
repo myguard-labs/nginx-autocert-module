@@ -474,6 +474,13 @@ lifetime if that is less. It must be above `0` and at most `89d`, or the load
 fails. Public certificates live about 90 days at most, so a larger value is a
 mistake.
 
+The window counts back from the first `notAfter` on the stored chain: that of
+the certificate itself, or of an intermediate that ends before it. A self-signed
+root in the file does not count, and neither does a certificate outside the
+chain. If a new certificate is due at once, for example because the CA still
+sends an intermediate that has ended, the next order waits as after a failed
+one.
+
 If the CA advertises ACME Renewal Information (ARI), its suggested window can
 bring renewal forward for EC, RSA and separately issued ML-DSA-65 certificates.
 The scheduler takes the earlier date and uses the local window on its own when

@@ -285,7 +285,8 @@ put_pair(const char *dir, const char *name)
         || !X509_gmtime_adj(X509_getm_notAfter(x), 90 * 86400L)
         || !X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN",
                MBSTRING_ASC, (const unsigned char *) "t", -1, -1, 0)
-        || !X509_set_issuer_name(x, X509_get_subject_name(x))
+        || !X509_NAME_add_entry_by_txt(X509_get_issuer_name(x), "CN",
+               MBSTRING_ASC, (const unsigned char *) "i", -1, -1, 0)
         || !X509_set_pubkey(x, key) || !X509_add_ext(x, ext, -1)
         || !X509_sign(x, key, EVP_sha256()))
     {
@@ -309,6 +310,56 @@ put_pair(const char *dir, const char *name)
     put(path, data, len, 0644);
     BIO_free(bio);
 
+    X509_EXTENSION_free(ext);
+    X509_free(x);
+    EVP_PKEY_free(key);
+}
+
+
+/* Store the issuer of the pair in `dir`, which ends in `left` seconds. */
+static void
+put_issuer(const char *dir, long left)
+{
+    BIO             *bio = BIO_new(BIO_s_mem());
+    char             path[256];
+    char            *data;
+    long             len;
+    X509            *x = X509_new();
+    EVP_PKEY        *key = EVP_EC_gen("P-256");
+    X509_EXTENSION  *ext;
+
+    ext = X509V3_EXT_conf_nid(NULL, NULL, NID_basic_constraints,
+                              "critical,CA:TRUE");
+    if (key == NULL || x == NULL || ext == NULL || bio == NULL
+        || !X509_set_version(x, 2)
+        || !ASN1_INTEGER_set(X509_get_serialNumber(x), 2)
+        || !X509_gmtime_adj(X509_getm_notBefore(x), -86400)
+        || !X509_gmtime_adj(X509_getm_notAfter(x), left)
+        || !X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN",
+               MBSTRING_ASC, (const unsigned char *) "i", -1, -1, 0)
+        || !X509_NAME_add_entry_by_txt(X509_get_issuer_name(x), "CN",
+               MBSTRING_ASC, (const unsigned char *) "r", -1, -1, 0)
+        || !X509_set_pubkey(x, key) || !X509_add_ext(x, ext, -1)
+        || !X509_sign(x, key, EVP_sha256()) || !PEM_write_bio_X509(bio, x))
+    {
+        fprintf(stderr, "cannot make an issuer\n");
+        exit(2);
+    }
+
+    len = BIO_get_mem_data(bio, &data);
+    snprintf(path, sizeof(path), "%s/%s/fullchain.pem", store, dir);
+    {
+        FILE  *f = fopen(path, "ab");
+
+        if (f == NULL || fwrite(data, 1, len, f) != (size_t) len
+            || fclose(f) != 0)
+        {
+            perror(path);
+            exit(2);
+        }
+    }
+
+    BIO_free(bio);
     X509_EXTENSION_free(ext);
     X509_free(x);
     EVP_PKEY_free(key);
@@ -408,6 +459,57 @@ test_name_check(void)
         CHECK(due == 0 && read_result == NGX_ERROR && next_at >= before + 60,
               "layout %d, file as old name: due=%d rc=%d next=%ld",
               (int) certbot, due, (int) read_result, (long) next_at);
+    }
+}
+
+
+/* An intermediate that ends before the leaf brings the renewal forward. The
+ * bounds for the hint of the CA stay those of the leaf. */
+static void
+test_chain_end(void)
+{
+    ngx_str_t                name = ngx_string("a.example");
+    ngx_uint_t               i;
+    ngx_autocert_ari_leaf_t  leaf;
+
+    static const struct {
+        const char  *name;
+        long         left;              /* of the issuer, 0: none */
+        int          due;
+        long         next;              /* from now, unless due */
+    } cases[] = {
+        /* The window is 30 days, or a third of the time since the start. */
+        { "no intermediate", 0, 0, 60 * 86400L },
+        { "longer intermediate", 200 * 86400L, 0, 60 * 86400L },
+        { "shorter intermediate", 20 * 86400L, 0, 13 * 86400L },
+        { "intermediate that is about to end", 21600, 1, 0 },
+        { "expired intermediate", -1, 1, 0 }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        fresh();
+        use_store(NGX_HTTP_AUTOCERT_STORE_SECURE);
+        put_pair("a.example", "a.example");
+        if (cases[i].left != 0) {
+            put_issuer("a.example", cases[i].left);
+        }
+
+        check_name("a.example", NGX_HTTP_AUTOCERT_KEY_P256);
+        CHECK(due == cases[i].due && read_result == NGX_OK && available == 1,
+              "%s: due=%d rc=%d available=%d", cases[i].name, due,
+              (int) read_result, (int) available);
+        CHECK(cases[i].due
+              || labs((long) (next_at - ngx_time()) - cases[i].next) <= 60,
+              "%s: due in %ld s", cases[i].name,
+              (long) (next_at - ngx_time()));
+
+        ngx_memzero(&leaf, sizeof(leaf));
+        (void) ngx_autocert_name_check(&cycle, &acf, &name,
+                                       NGX_HTTP_AUTOCERT_KEY_P256, NULL, NULL,
+                                       NULL, NULL, NULL, &leaf);
+        CHECK(labs((long) (leaf.not_after - ngx_time()) - 90 * 86400L) <= 60
+              && labs((long) (leaf.not_before - ngx_time()) + 86400L) <= 60,
+              "%s: bounds for the hint", cases[i].name);
     }
 }
 
@@ -616,6 +718,7 @@ main(int argc, char **argv)
     ngx_time_init();
 
     test_name_check();
+    test_chain_end();
     test_seed();
     test_account_key_move();
 

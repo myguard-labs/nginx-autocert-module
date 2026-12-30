@@ -248,12 +248,6 @@ test_bio_wrap(BIO *inner)
 }
 
 static BIO *
-test_bio_new_fd(int fd, int close_flag)
-{
-    return test_bio_wrap(BIO_new_fd(fd, close_flag));
-}
-
-static BIO *
 test_bio_new_mem_buf(const void *buf, int len)
 {
     return test_bio_wrap(BIO_new_mem_buf(buf, len));
@@ -342,7 +336,6 @@ test_fstat(int fd, ngx_autocert_stat_t *st)
 
 /* Include-shim: pulls in the static ngx_autocert_timegm + the public
  * ngx_http_autocert_cert_not_after, compiled exactly as shipped. */
-#define BIO_new_fd         test_bio_new_fd
 #define BIO_new_mem_buf    test_bio_new_mem_buf
 #define PEM_read_bio_X509  test_pem_read_bio_x509
 #define X509_check_purpose test_x509_check_purpose
@@ -352,7 +345,6 @@ test_fstat(int fd, ngx_autocert_stat_t *st)
 #undef X509_check_purpose
 #undef PEM_read_bio_X509
 #undef BIO_new_mem_buf
-#undef BIO_new_fd
 
 #include <stdio.h>
 #include <string.h>
@@ -1141,8 +1133,8 @@ test_cert_reuse(const char *cert_path, const char *key_path, X509 *leaf,
                   == NGX_ABORT,
               "renewal replaces a chain with a malformed intermediate");
         CHECK(ngx_http_autocert_cert_not_after(cert_path, &out, NULL, NULL,
-                                               NULL, &test_log) == NGX_OK,
-              "a read without a key path looks at the leaf only");
+                                               NULL, &test_log) == NGX_ABORT,
+              "a read without a key path sees it too");
     }
 cleanup:
     X509_EXTENSION_free(eku);
@@ -1325,8 +1317,8 @@ check_chain_policy(const char *cert_path, const char *key_path)
               "padded the chain beyond the cap");
         CHECK(CHAIN_CHECK(cert_path, key_path) == NGX_ABORT,
               "renewal replaces a chain exceeding the serving size cap");
-        CHECK(CHAIN_CHECK(cert_path, NULL) == NGX_OK,
-              "a read without a key path has no size cap");
+        CHECK(CHAIN_CHECK(cert_path, NULL) == NGX_ABORT,
+              "a read without a key path has the same size cap");
         CHECK(ftruncate(fd, size) == 0, "restored the chain size");
         close(fd);
     }
@@ -1741,6 +1733,183 @@ cleanup:
 }
 
 
+/* One certificate of a stored chain. The times are seconds from now. */
+typedef struct {
+    const char  *subject;               /* NULL: no more */
+    const char  *issuer;
+    long         start, end;
+} chain_cert_t;
+
+
+static X509 *
+make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
+{
+    int         ca = strcmp(c->subject, "leaf") != 0;
+    X509       *x = X509_new();
+    X509_NAME  *subject = X509_NAME_new(), *issuer = X509_NAME_new();
+
+    if (x == NULL || subject == NULL || issuer == NULL
+        || X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                                      (const unsigned char *) c->subject, -1,
+                                      -1, 0) != 1
+        || X509_NAME_add_entry_by_txt(issuer, "CN", MBSTRING_ASC,
+                                      (const unsigned char *) c->issuer, -1,
+                                      -1, 0) != 1
+        || X509_set_version(x, 2) != 1
+        || ASN1_INTEGER_set(X509_get_serialNumber(x), serial) != 1
+        || X509_set_subject_name(x, subject) != 1
+        || X509_set_issuer_name(x, issuer) != 1
+        || ASN1_TIME_set(X509_getm_notBefore(x), now + c->start) == NULL
+        || ASN1_TIME_set(X509_getm_notAfter(x), now + c->end) == NULL
+        || X509_set_pubkey(x, key) != 1)
+    {
+        abort();
+    }
+
+    if (ca) {
+        X509_EXTENSION  *ext = X509V3_EXT_conf_nid(NULL, NULL,
+                                                   NID_basic_constraints,
+                                                   "critical,CA:TRUE");
+
+        if (ext == NULL || X509_add_ext(x, ext, -1) != 1) {
+            abort();
+        }
+        X509_EXTENSION_free(ext);
+    }
+
+    if (X509_sign(x, key, EVP_sha256()) == 0) {
+        abort();
+    }
+    X509_NAME_free(subject);
+    X509_NAME_free(issuer);
+    return x;
+}
+
+
+#define DAYS  86400L
+
+/* The stored chain ends with the first certificate that clients need. */
+static void
+test_cert_chain_end(void)
+{
+    char                           dir[] = "/tmp/autocert-chain.XXXXXX";
+    char                           cert[64], key_path[64], msg[160];
+    FILE                          *f;
+    X509                          *x;
+    time_t                         now, out;
+    size_t                         i, j;
+    ngx_int_t                      rc;
+    ngx_uint_t                     with_key;
+    EVP_PKEY                      *key;
+    ngx_http_autocert_leaf_info_t  info;
+
+    static const struct {
+        const char    *name;
+        chain_cert_t   chain[4];        /* above the leaf */
+        long           end;
+    } cases[] = {
+        { "no intermediate", { { NULL, NULL, 0, 0 } }, 80 * DAYS },
+        { "longer intermediate",
+          { { "I", "R", -99 * DAYS, 200 * DAYS } }, 80 * DAYS },
+        { "intermediate that ends with the leaf",
+          { { "I", "R", -99 * DAYS, 80 * DAYS } }, 80 * DAYS },
+        { "intermediate one second shorter",
+          { { "I", "R", -99 * DAYS, 80 * DAYS - 1 } }, 80 * DAYS - 1 },
+        { "shorter intermediate",
+          { { "I", "R", -99 * DAYS, 20 * DAYS } }, 20 * DAYS },
+        { "expired intermediate",
+          { { "I", "R", -99 * DAYS, -1 * DAYS } }, -1 * DAYS },
+        { "shorter certificate above the intermediate",
+          { { "I", "R", -99 * DAYS, 200 * DAYS },
+            { "R", "S", -99 * DAYS, 30 * DAYS } }, 30 * DAYS },
+        { "certificates in another order",
+          { { "R", "S", -99 * DAYS, 30 * DAYS },
+            { "I", "R", -99 * DAYS, 200 * DAYS } }, 30 * DAYS },
+        { "certificate outside the chain",
+          { { "I", "R", -99 * DAYS, 200 * DAYS },
+            { "X", "Y", -99 * DAYS, 5 * DAYS } }, 80 * DAYS },
+        { "self-signed root",
+          { { "I", "R", -99 * DAYS, 200 * DAYS },
+            { "R", "R", -99 * DAYS, 5 * DAYS } }, 80 * DAYS },
+        { "self-signed root beside a cross-signed one",
+          { { "I", "R", -99 * DAYS, 200 * DAYS },
+            { "R", "S", -99 * DAYS, 4 * DAYS },
+            { "R", "R", -99 * DAYS, 5 * DAYS } }, 80 * DAYS },
+        { "two issuers, the longer one last",
+          { { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "I", "S", -99 * DAYS, 60 * DAYS } }, 60 * DAYS },
+        { "two issuers, the longer one first",
+          { { "I", "S", -99 * DAYS, 60 * DAYS },
+            { "I", "R", -99 * DAYS, 20 * DAYS } }, 60 * DAYS },
+        { "issuers of each other",
+          { { "I", "J", -99 * DAYS, 50 * DAYS },
+            { "J", "I", -99 * DAYS, 40 * DAYS } }, 40 * DAYS }
+    };
+    static const chain_cert_t  leaf = { "leaf", "I", -10 * DAYS, 80 * DAYS };
+
+    key = gen_ec_key();
+    if (key == NULL || mkdtemp(dir) == NULL) {
+        CHECK(0, "chain fixture setup");
+        EVP_PKEY_free(key);
+        return;
+    }
+    snprintf(cert, sizeof(cert), "%s/fullchain.pem", dir);
+    snprintf(key_path, sizeof(key_path), "%s/privkey.pem", dir);
+    CHECK(write_pem_key(key_path, key) && chmod(key_path, 0600) == 0,
+          "wrote the key of the chain");
+    now = time(NULL);
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        f = fopen(cert, "wb");
+        if (f == NULL) {
+            CHECK(0, "opened the chain fixture");
+            break;
+        }
+        x = make_chain_cert(&leaf, now, key, 1);
+        CHECK(PEM_write_X509(f, x) == 1, "wrote the leaf");
+        X509_free(x);
+        for (j = 0; j < 4 && cases[i].chain[j].subject != NULL; j++) {
+            x = make_chain_cert(&cases[i].chain[j], now, key, 2 + (long) j);
+            CHECK(PEM_write_X509(f, x) == 1, "wrote an intermediate");
+            X509_free(x);
+        }
+        CHECK(fclose(f) == 0, "closed the chain fixture");
+
+        for (with_key = 0; with_key < 2; with_key++) {
+            out = 0;
+            ngx_memzero(&info, sizeof(info));
+            rc = ngx_http_autocert_cert_not_after(cert, &out, &info, NULL,
+                                                  with_key ? key_path : NULL,
+                                                  &test_log);
+            snprintf(msg, sizeof(msg), "%s%s: ends at %ld, want %ld",
+                     cases[i].name, with_key ? ", with key" : "",
+                     (long) (out - now), cases[i].end);
+            CHECK(rc == NGX_OK && out == now + cases[i].end, msg);
+            CHECK(info.not_after == now + leaf.end
+                  && info.not_before == now + leaf.start && info.started,
+                  "the validity of the leaf stays its own");
+        }
+    }
+
+    /* Serving refuses such a file, also when no key is asked for. */
+    f = fopen(cert, "ab");
+    if (f != NULL) {
+        CHECK(fputs("-----BEGIN CERTIFICATE-----\nAAAA\n"
+                    "-----END CERTIFICATE-----\n", f) >= 0,
+              "wrote a malformed tail");
+        CHECK(fclose(f) == 0, "closed the malformed chain");
+    }
+    CHECK(ngx_http_autocert_cert_not_after(cert, &out, NULL, NULL, NULL,
+                                           &test_log) == NGX_ABORT,
+          "a malformed intermediate makes the chain invalid");
+
+    unlink(cert);
+    unlink(key_path);
+    rmdir(dir);
+    EVP_PKEY_free(key);
+}
+
+
 int
 main(void)
 {
@@ -1758,6 +1927,7 @@ main(void)
     test_cert_not_after();
     test_cmp_current_time_zero_is_rejected();
     test_cert_pair_check();
+    test_cert_chain_end();
 
     if (failures) {
         fprintf(stderr, "\n%d test(s) FAILED\n", failures);

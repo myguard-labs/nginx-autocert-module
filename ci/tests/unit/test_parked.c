@@ -172,7 +172,7 @@ ngx_autocert_order_poll_order_done(ngx_autocert_acme_request_t *req,
 
 
 static void ngx_autocert_order_complete(ngx_autocert_order_t *order,
-    ngx_int_t rc);
+    ngx_int_t rc, ngx_uint_t due);
 
 
 ngx_int_t
@@ -194,7 +194,7 @@ ngx_autocert_account_post(ngx_autocert_account_t *acct, ngx_str_t *url,
     }
     if (end_inline) {
         order->retry_after = ngx_time() + HOUR;
-        ngx_autocert_order_complete(order, NGX_AGAIN);
+        ngx_autocert_order_complete(order, NGX_AGAIN, 0);
     }
     return NGX_OK;
 }
@@ -526,7 +526,7 @@ wait_long(const char *url, time_t wait)
         order->order_url = str(url);
     }
     order->retry_after = ngx_time() + wait;
-    ngx_autocert_order_complete(order, NGX_AGAIN);
+    ngx_autocert_order_complete(order, NGX_AGAIN, 0);
 }
 
 
@@ -543,7 +543,7 @@ static void
 finish(ngx_int_t rc)
 {
     if (ngx_autocert_order != NULL) {
-        ngx_autocert_order_complete(ngx_autocert_order, rc);
+        ngx_autocert_order_complete(ngx_autocert_order, rc, 0);
     }
     CHECK(keys_made - keys_freed == tickets(), "one owner for every key");
 }
