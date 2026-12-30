@@ -3416,8 +3416,11 @@ ngx_autocert_shared_gate(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
     if (ngx_autocert_shared_tell(&ngx_autocert_shared_told.order)) {
         ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
-                      "autocert: shared store is down, ordering \"%V\" "
-                      "without a claim", &order->domain);
+                      rc == NGX_AUTOCERT_SHARED_FOREIGN
+                      ? "autocert: the record in the shared store cannot be "
+                        "opened, ordering \"%V\" without a claim"
+                      : "autocert: shared store is down, ordering \"%V\" "
+                        "without a claim", &order->domain);
     }
 
     return NGX_DONE;

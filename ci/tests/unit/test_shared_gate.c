@@ -148,6 +148,7 @@ static struct {
     ngx_uint_t  hold_fails, node_state;
     time_t      node_hold;
     unsigned    told_warn, told_err, told_none, told_foreign, told_lost;
+    unsigned    told_warn_foreign;
     unsigned    told_large, told_unpublished;
 } did;
 
@@ -189,6 +190,12 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
 
     if (strstr(fmt, "shared store is down, ordering \"%V\" without a claim")) {
         did.told_warn++;
+        CHECK(level == NGX_LOG_WARN, "an order without a claim is a warning");
+    }
+    if (strstr(fmt, "record in the shared store cannot be opened, ordering "
+                    "\"%V\" without a claim"))
+    {
+        did.told_warn_foreign++;
         CHECK(level == NGX_LOG_WARN, "an order without a claim is a warning");
     }
     if (strstr(fmt, "has no certificate")) {
@@ -1154,7 +1161,12 @@ test_gate(void)
         CHECK(did.told_none == (!pairs[p].usable
                                 && nos[n].rc != NGX_AUTOCERT_SHARED_BUSY),
               "a name without a certificate is reported");
-        CHECK(did.told_warn == orders, "an order without a claim is reported");
+        CHECK(did.told_warn
+              == (orders && nos[n].rc != NGX_AUTOCERT_SHARED_FOREIGN),
+              "an order without a claim is reported for a store that is down");
+        CHECK(did.told_warn_foreign
+              == (orders && nos[n].rc == NGX_AUTOCERT_SHARED_FOREIGN),
+              "and for a record that cannot be opened by its own cause");
         CHECK(did.told_foreign == (nos[n].rc == NGX_AUTOCERT_SHARED_FOREIGN),
               "a key we lack is reported");
         CHECK(did.releases == 0 && did.holds == 0, "there is no claim to end");
@@ -1250,7 +1262,8 @@ test_tell(void)
         answer(NGX_AUTOCERT_SHARED_FOREIGN, 0, 0);
         ngx_autocert_order_issued(running_order(), NGX_OK);
     }
-    CHECK(did.told_foreign == 1 && did.told_warn == 2,
+    CHECK(did.told_foreign == 1 && did.told_warn == 2
+          && did.told_warn_foreign == 0,
           "an unknown key has its own hour, the order has not");
     clock_now.sec = T0;
     clean();
