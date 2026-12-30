@@ -5,6 +5,13 @@
 # outbound HTTPS, with no public address, DNS records or port 80.
 # The local certificate checks use Python 3 with the cryptography package.
 #
+# Each issued certificate then gets a real TLS handshake. What it must do
+# depends on the TLS library, which is asked first (Python's ssl module, which
+# must use the same libssl as the server; a mismatch fails the run):
+#   accepts the MTC leaf - the server presents exactly that leaf
+#   refuses it ("ca md too weak", OpenSSL without MTC support) - the handshake
+#   ends in a TLS alert; reported as issued and NOT served, with a warning
+#
 # The service is best effort, so this script is not in run-all.sh. It skips
 # (exit 0) when the directory is unreachable unless MAGNOLIA_STRICT=1.
 #
@@ -105,6 +112,53 @@ sys.exit(0 if profile_matches and sys.argv[2] in
 PYTHON
 }
 
+# Prints "accepts" or "refuses" for this pair, at the library's own level.
+library_verdict() {
+    python3 - "$1" "$2" <<'PYTHON'
+import ssl
+import sys
+
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+try:
+    context.load_cert_chain(sys.argv[1], sys.argv[2])
+except ssl.SSLError as error:
+    if error.reason != "CA_MD_TOO_WEAK":
+        sys.exit(f"::error::TLS library cannot load {sys.argv[1]}: {error}")
+    print("refuses")
+else:
+    print("accepts")
+PYTHON
+}
+
+# check_handshake <port> <name> <chain> <key> <sigalgs>
+# Sets HANDSHAKE to "served" or "refused"; fails when the server does not do
+# what its library allows. The server may need a moment to load a new file.
+check_handshake() {
+    local verdict want got out try
+    verdict=$(library_verdict "$3" "$4") || return 1
+    want=$(openssl x509 -in "$3" -noout -fingerprint -sha256)
+    for try in 1 2 3 4 5 6 7 8 9 10; do
+        out=$(timeout 15 openssl s_client -connect "127.0.0.1:$1" \
+            -servername "$2" -sigalgs "$5" </dev/null 2>&1) || true
+        got=$(printf '%s\n' "$out" |
+            openssl x509 -noout -fingerprint -sha256 2>/dev/null) || got=""
+        if [ "$verdict" = accepts ] && [ "$got" = "$want" ]; then
+            HANDSHAKE=served
+            return 0
+        fi
+        if [ "$verdict" = refuses ] && [ -z "$got" ] &&
+            grep -q 'alert' <<<"$out"; then
+            HANDSHAKE=refused
+            return 0
+        fi
+        sleep 2
+    done
+    echo "::error::$3: the library $verdict this certificate, but after" \
+        "$try handshakes the server sent ${got:-no certificate}"
+    tail -n 15 <<<"$out"
+    return 1
+}
+
 PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/ac-magnolia.XXXXXX")
 stop_server() {
     if [ -f "$PREFIX/logs/nginx.pid" ]; then
@@ -136,7 +190,7 @@ http {
     autocert_store_path $PREFIX/store;
     autocert_key_type p256 rsa2048;
     server {
-        listen $PORT;
+        listen $PORT ssl;
         server_name $NAME;
         autocert on;
     }
@@ -183,6 +237,27 @@ for kt in "" ".rsa"; do
 done
 
 echo "✓✓ Magnolia live issuance (EC + RSA) verified"
+
+not_served=0
+for kt in "" ".rsa"; do
+    sigalgs=ECDSA+SHA256
+    [ "$kt" = ".rsa" ] && sigalgs=rsa_pss_rsae_sha256
+    check_handshake "$PORT" "$NAME" "$dir/fullchain$kt.pem" \
+        "$dir/privkey$kt.pem" "$sigalgs" || {
+        tail -n 40 "$PREFIX/logs/error.log"; exit 1; }
+    if [ "$HANDSHAKE" = served ]; then
+        echo "✓ fullchain$kt.pem: served in a TLS handshake"
+    else
+        grep -q 'ca md too weak' "$PREFIX/logs/error.log" || {
+            echo "::error::handshake refused without the reason in the log"
+            tail -n 40 "$PREFIX/logs/error.log"; exit 1; }
+        echo "::warning::fullchain$kt.pem: issued but NOT served; this TLS" \
+            "library refuses the MTC leaf (ca md too weak)"
+        not_served=$((not_served + 1))
+    fi
+done
+echo "Magnolia handshakes: $((2 - not_served)) served, $not_served refused" \
+    "by the TLS library"
 
 # Report a needless second-origin allowance; never fail the issuance for it.
 if renewal_info=$(python3 -c \
