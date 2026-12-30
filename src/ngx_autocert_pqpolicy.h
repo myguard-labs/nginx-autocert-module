@@ -23,6 +23,10 @@
 #include "ngx_autocert_alpn.h"
 
 
+/* The "validator" value of a snapshot from a proven strict order. */
+#define NGX_AUTOCERT_PQPOLICY_VALIDATOR  "pq-tls-alpn-01"
+
+
 /*
  * Why a CA group with an "autocert_pqc require" server cannot make strict
  * orders, or NULL if it can. all_require: every server of the group uses
