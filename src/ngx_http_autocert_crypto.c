@@ -1826,7 +1826,8 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
         }
 
         if (X509_get_extension_flags(x) & EXFLAG_SS) {
-            /* EXFLAG_SS comes from names and extensions only. */
+            /* EXFLAG_SS comes from names and extensions only. With no check
+             * left it stays an issuer, ranked like any other unchecked one. */
             if (ngx_http_autocert_signed_by(x, x, checks, &by) != NGX_OK) {
                 return NGX_ERROR;
             }

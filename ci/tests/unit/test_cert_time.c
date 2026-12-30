@@ -2297,6 +2297,7 @@ test_cert_chain_end(void)
 
     /* The same for self-signed certificates, each with two checks. */
     f = fopen(cert, "wb");
+    CHECK(f != NULL, "opened the self-signed limit fixture");
     if (f != NULL) {
         x = make_chain_cert(&leaf, now, key, 1);
         CHECK(PEM_write_X509(f, x) == 1, "wrote the leaf");
@@ -2310,12 +2311,17 @@ test_cert_chain_end(void)
         }
         CHECK(fclose(f) == 0, "closed the chain fixture");
         test_verify_calls = 0;
+        out = 0;
         rc = ngx_http_autocert_cert_not_after(cert, &out, NULL, NULL, NULL,
                                               &test_log);
         snprintf(msg, sizeof(msg), "checks of self-signed certificates count "
                  "against the limit (%lu)", (unsigned long) test_verify_calls);
         CHECK(rc == NGX_OK && test_verify_calls == NGX_AUTOCERT_PATH_CHECKS,
               msg);
+        /* It may be a rollover certificate or the root: the end of the
+         * leaf alone could be too late. */
+        CHECK(out == now + 60 * DAYS,
+              "an unchecked self-signed certificate stays an issuer");
     }
 
     /* Serving refuses such a file, also when no key is asked for. */
