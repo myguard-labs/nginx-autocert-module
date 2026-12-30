@@ -2429,6 +2429,7 @@ test_refused_file(void)
     REQUIRE(unlink(refused_file) == 0, "the second name goes");
 
     REQUIRE(rmdir(dir) == 0 && symlink(".", dir) == 0, "a linked directory");
+    told_refused[0] = '\0';
     (void) ngx_autocert_refused_record(&cycle, &conf, &host, P256);
     CHECK(strstr(told_refused, "cannot be stored") != NULL,
           "a linked directory is not used");

@@ -1803,6 +1803,7 @@ make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
 
 
 #define DAYS  86400L
+#define CHAIN_MAX  5
 
 /* Fail each OpenSSL allocation of one walk of the loaded chain in turn. */
 static void
@@ -1975,7 +1976,7 @@ test_cert_chain_end(void)
 
     static const struct {
         const char    *name;
-        chain_cert_t   chain[4];        /* above the leaf */
+        chain_cert_t   chain[CHAIN_MAX];  /* above the leaf */
         long           end;
     } cases[] = {
         { "no intermediate", { { NULL, NULL, 0, 0 } }, 80 * DAYS },
@@ -2052,6 +2053,27 @@ test_cert_chain_end(void)
         { "no issuer valid now, one ended and one not valid yet",
           { { "I", "R", -99 * DAYS, -1 * DAYS },
             { "I", "S", 5 * DAYS, 60 * DAYS } }, 60 * DAYS },
+        { "leaf not valid yet, the longer issuer neither",
+          { { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "I", "S", 5 * DAYS, 60 * DAYS } }, 60 * DAYS },
+        { "leaf not valid yet, the longest path not valid yet above",
+          { { "I", "U", -99 * DAYS, 200 * DAYS },
+            { "U", "R", -99 * DAYS, 10 * DAYS },
+            { "U", "S", 5 * DAYS, 70 * DAYS },
+            { "I", "S", -99 * DAYS, 30 * DAYS } }, 70 * DAYS },
+        { "issuer not valid yet below a valid and a longer one",
+          { { "I", "U", 5 * DAYS, 200 * DAYS },
+            { "U", "S", -99 * DAYS, 30 * DAYS },
+            { "U", "R", 5 * DAYS, 70 * DAYS } }, 70 * DAYS },
+        { "path not valid now that gets longer in a later pass",
+          { { "I", "U", 5 * DAYS, 200 * DAYS },
+            { "U", "V", -99 * DAYS, 30 * DAYS },
+            { "U", "S", 5 * DAYS, 60 * DAYS },
+            { "V", "R", -99 * DAYS, -1 * DAYS },
+            { "I", "S", 5 * DAYS, 40 * DAYS } }, 60 * DAYS },
+        { "issuers of each other, not valid yet",
+          { { "I", "J", 5 * DAYS, 50 * DAYS },
+            { "J", "I", 5 * DAYS, 40 * DAYS } }, 40 * DAYS },
         { "unrelated self-signed certificate with the issuer name",
           { { "I", "R", -99 * DAYS, -1 * DAYS },
             { "I", NULL, -99 * DAYS, 200 * DAYS } }, -1 * DAYS },
@@ -2071,7 +2093,7 @@ test_cert_chain_end(void)
         { "lone issuer of another key is taken on its name",
           { { "*I", "R", -99 * DAYS, 20 * DAYS } }, 20 * DAYS }
     };
-    static const chain_cert_t  leaf = { "leaf", "I", -10 * DAYS, 80 * DAYS };
+    chain_cert_t               leaf = { "leaf", "I", -10 * DAYS, 80 * DAYS };
     static const chain_cert_t  root = { "S", "S", -99 * DAYS, 300 * DAYS };
 
     key = gen_ec_key();
@@ -2092,10 +2114,12 @@ test_cert_chain_end(void)
             CHECK(0, "opened the chain fixture");
             break;
         }
+        leaf.start = strstr(cases[i].name, "leaf not valid yet") != NULL
+                     ? 1 * DAYS : -10 * DAYS;
         x = make_chain_cert(&leaf, now, key, 1);
         CHECK(PEM_write_X509(f, x) == 1, "wrote the leaf");
         X509_free(x);
-        for (j = 0; j < 4 && cases[i].chain[j].subject != NULL; j++) {
+        for (j = 0; j < CHAIN_MAX && cases[i].chain[j].subject != NULL; j++) {
             x = make_chain_cert(&cases[i].chain[j], now, key, 2 + (long) j);
             CHECK(PEM_write_X509(f, x) == 1, "wrote an intermediate");
             X509_free(x);
@@ -2132,10 +2156,13 @@ test_cert_chain_end(void)
             CHECK(rc == NGX_OK && out == now + cases[i].end, msg);
             CHECK(ERR_peek_error() == 0, "the chain walk leaves no error");
             CHECK(info.not_after == now + leaf.end
-                  && info.not_before == now + leaf.start && info.started,
+                  && info.not_before == now + leaf.start
+                  && info.started == (leaf.start < 0),
                   "the validity of the leaf stays its own");
         }
     }
+
+    leaf.start = -10 * DAYS;
 
     /* Many issuers of one name, every other one not valid yet. */
     f = fopen(cert, "wb");
