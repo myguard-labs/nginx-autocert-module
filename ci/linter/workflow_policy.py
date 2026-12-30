@@ -939,6 +939,17 @@ def check_cadence() -> int:
                 errors.append(
                     f"{path.name} job {job_name}: CodeQL init/analyze pins differ"
                 )
+            # A call into a workflow that is gone: the member never runs.
+            uses = job.get("uses")
+            local = "./.github/workflows/"
+            if (
+                isinstance(uses, str)
+                and uses.startswith(local)
+                and not (WORKFLOWS / uses[len(local) :]).is_file()
+            ):
+                errors.append(
+                    f"{path.name} job {job_name}: calls {uses}, which does not exist"
+                )
         trigger = events(doc)
         if "workflow_call" not in trigger:
             continue

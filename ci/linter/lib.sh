@@ -60,3 +60,20 @@ lint_collect() {
         mapfile -t FILES <<< "$list"
     fi
 }
+
+# Run a workflow_policy.py check. In staged mode it reads a copy of the index,
+# so a workflow removed only there is missing, as it is in the commit.
+lint_workflow_policy() {
+    local root tmp
+    root=$(repo_root)
+    if [ "${LINT_MODE:-all}" != staged ] || [ -n "${WORKFLOW_POLICY_ROOT:-}" ]; then
+        exec python3 "$root/ci/linter/workflow_policy.py" "$1"
+    fi
+    tmp=$(mktemp -d) || die "mktemp failed"
+    # shellcheck disable=SC2064  # tmp is local: expand it now
+    trap "rm -rf -- '$tmp'" EXIT
+    git -C "$root" ls-files -z -- .github \
+        | git -C "$root" checkout-index -z --stdin --prefix="$tmp/" \
+        || die "cannot read the index"
+    WORKFLOW_POLICY_ROOT="$tmp" python3 "$root/ci/linter/workflow_policy.py" "$1"
+}

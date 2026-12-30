@@ -114,7 +114,9 @@ On every change it runs:
   changed struct layout is refused (a production crash came from a patched
   struct); a production build rejects the `autocert_test_*` directives, hides
   its helper symbols from other modules and exports the certificate hook;
-  timeouts for slow clients, QUIC cases, and the HTTP-01 authority check.
+  timeouts for slow clients, QUIC cases, and the HTTP-01 authority check; the
+  config checks of the experimental directives, built with
+  `AUTOCERT_EXPERIMENTAL=1` for nginx and Angie.
 - **Unit tests**, once plain and once with ASan and UBSan, so that sanitizer
   findings show on the pull request and not only in the weekly soak.
   Both jobs install a Redis server and set `SHARED_STORE_REDIS=1`, so the Lua
