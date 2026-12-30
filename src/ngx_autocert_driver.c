@@ -5041,7 +5041,7 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc,
     ngx_uint_t due)
 {
     ngx_cycle_t              *cycle = order->data;
-    time_t                    until = 0;
+    time_t                    until = 0, refused;
     ngx_uint_t                fails = 0;
     ngx_autocert_conf_t       acf;
     ngx_autocert_backoff_t   *b;
@@ -5068,11 +5068,10 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc,
             ngx_autocert_refused_clear(cycle, &acf, &order->domain,
                                        order->key_type, NULL);
         } else {
-            /* A variable: ngx_max() would write the record twice. */
-            time_t  hold = ngx_autocert_refused_record(cycle, &acf,
-                               &order->domain, order->key_type, NULL);
-
-            order->retry_after = ngx_max(order->retry_after, hold);
+            /* Not inside ngx_max(), which evaluates its arguments twice. */
+            refused = ngx_autocert_refused_record(cycle, &acf, &order->domain,
+                                                  order->key_type, NULL);
+            order->retry_after = ngx_max(order->retry_after, refused);
         }
     }
 
@@ -6132,6 +6131,9 @@ ngx_autocert_runtime_dir(ngx_autocert_conf_t *acf, ngx_str_t *host,
 #define NGX_AUTOCERT_REFUSED_DIR      ".autocert-refused"
 #define NGX_AUTOCERT_REFUSED_DIR_RSA  ".autocert-refused.rsa"
 #define NGX_AUTOCERT_REFUSED_DIR_MAX  64
+/* A new record until it is complete. No domain has a file name that starts with
+ * a dot. */
+#define NGX_AUTOCERT_REFUSED_TMP      ".tmp"
 
 
 /* Open that directory, whose name goes in `dir`, and put the file name of
@@ -6241,36 +6243,79 @@ ngx_autocert_refused_until(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
+/* Write the time `at` to the record `name`; 0 on failure, which keeps the
+ * record that is there. The new one is flushed before the rename, so after a
+ * crash the name has the old record or the whole new one. The directory is not
+ * flushed: a power loss may bring the old one back. */
+static ngx_uint_t
+ngx_autocert_refused_write(int dfd, const char *name, time_t at)
+{
+    int                  fd;
+    u_char               buf[NGX_TIME_T_LEN], *p;
+    ngx_uint_t           ok;
+    ngx_autocert_stat_t  st;
+
+    /* As for the runtime marker: only a plain file with one link. */
+    if (ngx_autocert_fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
+            return 0;
+        }
+
+    } else if (ngx_errno != NGX_ENOENT) {
+        return 0;
+    }
+
+    /* A crash may have left one. */
+    (void) ngx_autocert_unlinkat(dfd, NGX_AUTOCERT_REFUSED_TMP, 0);
+
+    fd = ngx_autocert_openat_mode(dfd, NGX_AUTOCERT_REFUSED_TMP,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd == -1) {
+        return 0;
+    }
+
+    p = ngx_snprintf(buf, sizeof(buf), "%T", at);
+    ok = ngx_autocert_write(fd, buf, p - buf) == p - buf
+         && ngx_autocert_fsync(fd) == 0;
+    if (ngx_autocert_close(fd) != 0) {
+        ok = 0;
+    }
+
+    if (ok) {
+#if (NGX_WIN32)
+        ok = ngx_autocert_renameat2(dfd, NGX_AUTOCERT_REFUSED_TMP, dfd, name, 0)
+             == NGX_OK;
+#else
+        ok = renameat(dfd, NGX_AUTOCERT_REFUSED_TMP, dfd, name) == 0;
+#endif
+    }
+
+    if (!ok) {
+        (void) ngx_autocert_unlinkat(dfd, NGX_AUTOCERT_REFUSED_TMP, 0);
+    }
+
+    return ok;
+}
+
+
 /* Record that the certificate for `name` was refused now. Returns the end of
  * the hold; without the file only this process knows it. */
 static time_t
 ngx_autocert_refused_record(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t *name, ngx_uint_t key_type, const ngx_autocert_mldsa_t *pqc_alg)
 {
-    int                  dfd, fd = -1;
-    u_char               dir[NGX_AUTOCERT_REFUSED_DIR_MAX];
-    u_char               seg[NGX_AUTOCERT_DOMAIN_SEG_MAX + 1];
-    u_char               buf[NGX_TIME_T_LEN], *p;
-    time_t               now = ngx_time();
-    time_t               until = ngx_autocert_refused_end(acf, now);
-    ngx_uint_t           ok = 0;
-    ngx_autocert_stat_t  st;
+    int         dfd;
+    u_char      dir[NGX_AUTOCERT_REFUSED_DIR_MAX];
+    u_char      seg[NGX_AUTOCERT_DOMAIN_SEG_MAX + 1];
+    time_t      now = ngx_time();
+    time_t      until = ngx_autocert_refused_end(acf, now);
+    ngx_uint_t  ok = 0;
 
     dfd = ngx_autocert_refused_dir(cycle, acf, name, key_type, pqc_alg, dir,
                                    seg, 1);
     if (dfd != -1) {
-        fd = ngx_autocert_openat_mode(dfd, (char *) seg,
-                                      NGX_AUTOCERT_MARKER_OPEN_WRITE, 0600);
+        ok = ngx_autocert_refused_write(dfd, (char *) seg, now);
         (void) ngx_autocert_close(dfd);
-    }
-
-    /* As for the runtime marker: only a plain file with one link. */
-    if (fd != -1) {
-        p = ngx_snprintf(buf, sizeof(buf), "%T", now);
-        ok = ngx_autocert_fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
-             && st.st_nlink == 1 && ngx_autocert_ftruncate(fd, 0) == 0
-             && ngx_autocert_write(fd, buf, p - buf) == p - buf;
-        (void) ngx_autocert_close(fd);
     }
 
     if (ok) {

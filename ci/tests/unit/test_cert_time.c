@@ -335,14 +335,26 @@ test_fstat(int fd, ngx_autocert_stat_t *st)
 #define ngx_autocert_open_file_path test_open_file_path
 #define ngx_autocert_fstat          test_fstat
 
+/* Count the signature checks. */
+static ngx_uint_t  test_verify_calls;
+
+static int
+test_x509_verify(X509 *cert, EVP_PKEY *key)
+{
+    test_verify_calls++;
+    return X509_verify(cert, key);
+}
+
 /* Include-shim: pulls in the static ngx_autocert_timegm + the public
  * ngx_http_autocert_cert_not_after, compiled exactly as shipped. */
 #define BIO_new_mem_buf    test_bio_new_mem_buf
 #define PEM_read_bio_X509  test_pem_read_bio_x509
 #define X509_check_purpose test_x509_check_purpose
+#define X509_verify        test_x509_verify
 #include "../../../src/ngx_http_autocert_crypto.c"
 #undef ngx_autocert_fstat
 #undef ngx_autocert_open_file_path
+#undef X509_verify
 #undef X509_check_purpose
 #undef PEM_read_bio_X509
 #undef BIO_new_mem_buf
@@ -1524,28 +1536,95 @@ check_name_alloc_failure(const char *cert_path, const char *name)
     ngx_str_t  verify = { strlen(name), (u_char *) name };
     ngx_int_t  rc;
     time_t     out;
-    int        n, retried = 0, wrong = 0;
+    int        n, quiet, retried, wrong;
 
-    for (n = 1; n < 100000; n++) {
-        test_cert_alloc_fail_calls = 0;
-        test_cert_alloc_fail_armed = n;
-        rc = ngx_http_autocert_cert_not_after(cert_path, &out, NULL, &verify,
-                                              NULL, &test_log);
-        test_cert_alloc_fail_armed = 0;
-        if (test_cert_alloc_fail_calls == 0) {
-            break;                      /* the read makes fewer than n */
+    for (quiet = 0; quiet < 2; quiet++) {
+        test_cert_alloc_fail_quiet = quiet;
+        retried = wrong = 0;
+        rc = NGX_ABORT;
+
+        for (n = 1; n < 100000; n++) {
+            test_cert_alloc_fail_calls = 0;
+            test_cert_alloc_fail_armed = n;
+            rc = ngx_http_autocert_cert_not_after(cert_path, &out, NULL,
+                                                  &verify, NULL, &test_log);
+            test_cert_alloc_fail_armed = 0;
+            if (test_cert_alloc_fail_calls == 0) {
+                break;                  /* the read makes fewer than n */
+            }
+            retried += (rc == NGX_ERROR);
+            wrong += (rc == NGX_ABORT);
         }
-        retried += (rc == NGX_ERROR);
-        wrong += (rc == NGX_ABORT);
-    }
-    test_cert_alloc_fail_calls = 0;
-    ERR_clear_error();
+        test_cert_alloc_fail_calls = 0;
+        ERR_clear_error();
 
-    fprintf(stderr, "%s: %d allocations, %d retried, %d called wrong\n", name,
-            n - 1, retried, wrong);
-    CHECK(rc == NGX_OK && retried > 0,
-          "allocation failures in a stored leaf read are retried");
-    CHECK(wrong == 0, "no allocation failure makes a stored leaf look wrong");
+        fprintf(stderr, "%s%s: %d allocations, %d retried, %d called wrong\n",
+                name, quiet ? ", quiet" : "", n - 1, retried, wrong);
+        CHECK(rc == NGX_OK && retried > 0,
+              "allocation failures in a stored leaf read are retried");
+        CHECK(wrong == 0,
+              "no allocation failure makes a stored leaf look wrong");
+    }
+
+    test_cert_alloc_fail_quiet = 0;
+}
+
+
+/* Fail each OpenSSL allocation of one CertID in turn: a leaf that has an AKI
+ * must not look like one without. */
+static void
+check_certid_alloc_failure(void)
+{
+    static const u_char  kid[] = { 0x11, 0x22, 0x33, 0x44 };
+    int               n, quiet, retried, wrong;
+    X509             *leaf = X509_new();
+    u_char            buf[256];
+    ngx_int_t         rc;
+    ngx_str_t         id = { 0, buf };
+    AUTHORITY_KEYID  *akid = AUTHORITY_KEYID_new();
+
+    if (leaf == NULL || akid == NULL
+        || (akid->keyid = ASN1_OCTET_STRING_new()) == NULL
+        || ASN1_OCTET_STRING_set(akid->keyid, kid, sizeof(kid)) != 1
+        || ASN1_INTEGER_set(X509_get_serialNumber(leaf), 7) != 1
+        || X509_add1_ext_i2d(leaf, NID_authority_key_identifier, akid, 0, 0)
+           != 1)
+    {
+        CHECK(0, "CertID fixture setup");
+        goto done;
+    }
+
+    for (quiet = 0; quiet < 2; quiet++) {
+        test_cert_alloc_fail_quiet = quiet;
+        retried = wrong = 0;
+        rc = NGX_ABORT;
+
+        for (n = 1; n < 100000; n++) {
+            id.len = sizeof(buf);
+            test_cert_alloc_fail_calls = 0;
+            test_cert_alloc_fail_armed = n;
+            rc = ngx_http_autocert_leaf_certid(leaf, &id);
+            test_cert_alloc_fail_armed = 0;
+            if (test_cert_alloc_fail_calls == 0) {
+                break;
+            }
+            retried += (rc == NGX_ERROR);
+            wrong += (rc == NGX_DECLINED || rc == NGX_ABORT);
+        }
+        test_cert_alloc_fail_calls = 0;
+        ERR_clear_error();
+
+        fprintf(stderr, "CertID%s: %d allocations, %d retried, %d wrong\n",
+                quiet ? ", quiet" : "", n - 1, retried, wrong);
+        CHECK(rc == NGX_OK && retried > 0 && wrong == 0,
+              "no allocation failure hides the AKI of a leaf");
+    }
+
+    test_cert_alloc_fail_quiet = 0;
+
+done:
+    AUTHORITY_KEYID_free(akid);
+    X509_free(leaf);
 }
 
 
@@ -1592,6 +1671,7 @@ test_cert_pair_check(void)
     }
 
     f = fopen(cert_p, "wb");
+    CHECK(f != NULL, "opened the pair fixture leaf");
     if (f == NULL || PEM_write_X509(f, leaf) != 1) {
         if (f != NULL) { fclose(f); }
         CHECK(0, "could not write the pair fixture leaf");
@@ -1802,6 +1882,17 @@ make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
 }
 
 
+static void
+put_chain_cert(FILE *f, const chain_cert_t *c, time_t now, EVP_PKEY *key,
+    long serial)
+{
+    X509  *x = make_chain_cert(c, now, key, serial);
+
+    CHECK(PEM_write_X509(f, x) == 1, "wrote a certificate of the chain");
+    X509_free(x);
+}
+
+
 #define DAYS  86400L
 #define CHAIN_MAX  5
 
@@ -1816,6 +1907,7 @@ check_walk_alloc_failure(const char *cert_path)
     ngx_int_t         rc = NGX_ABORT;
     int               n, retried = 0, wrong = 0;
 
+    CHECK(f != NULL, "opened the chain for a walk without memory");
     if (f != NULL && chain != NULL) {
         leaf = PEM_read_X509(f, NULL, NULL, NULL);
         while ((x = PEM_read_X509(f, NULL, NULL, NULL)) != NULL) {
@@ -1935,6 +2027,7 @@ check_chain_verifies(const char *cert_path, const chain_cert_t *root,
 
     anchor = make_chain_cert(root, now, key, 99);
 
+    CHECK(f != NULL, "opened the chain for a client");
     if (f != NULL && store != NULL && ctx != NULL && untrusted != NULL) {
         leaf = PEM_read_X509(f, NULL, NULL, NULL);
         while ((x = PEM_read_X509(f, NULL, NULL, NULL)) != NULL) {
@@ -1970,7 +2063,7 @@ test_cert_chain_end(void)
     time_t                         now, out;
     size_t                         i, j;
     ngx_int_t                      rc;
-    ngx_uint_t                     with_key;
+    ngx_uint_t                     with_key, proven;
     EVP_PKEY                      *key;
     ngx_http_autocert_leaf_info_t  info;
 
@@ -2095,6 +2188,11 @@ test_cert_chain_end(void)
     };
     chain_cert_t               leaf = { "leaf", "I", -10 * DAYS, 80 * DAYS };
     static const chain_cert_t  root = { "S", "S", -99 * DAYS, 300 * DAYS };
+    static const chain_cert_t  below = { "I", "S", -99 * DAYS, 60 * DAYS };
+    static const chain_cert_t  top = { "S", "S", -99 * DAYS, 20 * DAYS };
+    static const chain_cert_t  rollover = { "+S", "S", -99 * DAYS, 20 * DAYS };
+    static const chain_cert_t  stranger = { "J", NULL, -99 * DAYS, 60 * DAYS };
+    static const chain_cert_t  unchecked = { "I", NULL, -99 * DAYS, 60 * DAYS };
 
     key = gen_ec_key();
     if (key == NULL || mkdtemp(dir) == NULL) {
@@ -2166,6 +2264,7 @@ test_cert_chain_end(void)
 
     /* Many issuers of one name, every other one not valid yet. */
     f = fopen(cert, "wb");
+    CHECK(f != NULL, "opened the fixture with many issuers");
     if (f != NULL) {
         x = make_chain_cert(&leaf, now, key, 1);
         CHECK(PEM_write_X509(f, x) == 1, "wrote the leaf");
@@ -2193,6 +2292,7 @@ test_cert_chain_end(void)
     /* The signature checks of one walk are bounded: a signer behind more
      * issuers of its name than that ranks by its path alone. */
     f = fopen(cert, "wb");
+    CHECK(f != NULL, "opened the signature limit fixture");
     if (f != NULL) {
         x = make_chain_cert(&leaf, now, key, 1);
         CHECK(PEM_write_X509(f, x) == 1, "wrote the leaf");
@@ -2216,8 +2316,61 @@ test_cert_chain_end(void)
               "signature checks stop at their limit");
     }
 
+    /* The same for self-signed certificates. Strangers use up the checks. The
+     * issuer of the leaf is then a root signed by itself that was not checked,
+     * or an intermediate below one that was proven before. */
+    for (proven = 0; proven < 2; proven++) {
+        f = fopen(cert, "wb");
+        CHECK(f != NULL, "opened the self-signed limit fixture");
+        if (f == NULL) {
+            break;
+        }
+        put_chain_cert(f, &leaf, now, key, 1);
+        if (proven) {
+            put_chain_cert(f, &below, now, key, 2);
+            put_chain_cert(f, &top, now, key, 3);
+        }
+        for (j = 0; j < 40; j++) {
+            put_chain_cert(f, &stranger, now, key, 4 + (long) j);
+        }
+        if (!proven) {
+            put_chain_cert(f, &unchecked, now, key, 44);
+        }
+        CHECK(fclose(f) == 0, "closed the chain fixture");
+        test_verify_calls = 0;
+        out = 0;
+        rc = ngx_http_autocert_cert_not_after(cert, &out, NULL, NULL, NULL,
+                                              &test_log);
+        snprintf(msg, sizeof(msg), "checks of self-signed certificates count "
+                 "against the limit (%lu)", (unsigned long) test_verify_calls);
+        CHECK(rc == NGX_OK && test_verify_calls == NGX_AUTOCERT_PATH_CHECKS,
+              msg);
+        /* An unchecked one may be a rollover certificate or the root: the end
+         * of the leaf alone could be too late. */
+        CHECK(out == now + 60 * DAYS,
+              proven ? "a root proven before the checks ran out ends the path"
+                     : "an unchecked self-signed certificate stays an issuer");
+    }
+
+    /* The other answer is kept too. */
+    f = fopen(cert, "wb");
+    CHECK(f != NULL, "opened the rollover fixture");
+    if (f != NULL) {
+        put_chain_cert(f, &leaf, now, key, 1);
+        put_chain_cert(f, &below, now, key, 2);
+        put_chain_cert(f, &rollover, now, key, 3);
+        CHECK(fclose(f) == 0, "closed the chain fixture");
+        test_verify_calls = 0;
+        out = 0;
+        rc = ngx_http_autocert_cert_not_after(cert, &out, NULL, NULL, NULL,
+                                              &test_log);
+        CHECK(rc == NGX_OK && out == now + 20 * DAYS && test_verify_calls == 1,
+              "the signature of a rollover certificate is checked once");
+    }
+
     /* Serving refuses such a file, also when no key is asked for. */
     f = fopen(cert, "ab");
+    CHECK(f != NULL, "opened the chain for a malformed tail");
     if (f != NULL) {
         CHECK(fputs("-----BEGIN CERTIFICATE-----\nAAAA\n"
                     "-----END CERTIFICATE-----\n", f) >= 0,
@@ -2253,6 +2406,7 @@ main(void)
     test_cmp_current_time_zero_is_rejected();
     test_cert_pair_check();
     test_cert_chain_end();
+    check_certid_alloc_failure();
 
     if (failures) {
         fprintf(stderr, "\n%d test(s) FAILED\n", failures);

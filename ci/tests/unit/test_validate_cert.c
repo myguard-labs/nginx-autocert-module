@@ -29,9 +29,11 @@
 #include "../../../src/ngx_http_autocert_crypto.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 static int  failures;
@@ -387,6 +389,93 @@ run_order(ngx_str_t *key_pem, const char *anchor, ngx_str_t *chain,
     return ngx_autocert_order_validate_cert(&order, chain, &url, validation);
 }
 
+/* The OpenSSL allocation to fail, counted down, and whether it was reached.
+ * It leaves only errno, as realloc() does in OpenSSL 3.5. */
+static int  alloc_fail_at;
+static int  alloc_failed;
+
+static int
+alloc_fails(void)
+{
+    if (alloc_fail_at == 0 || --alloc_fail_at != 0) {
+        return 0;
+    }
+    alloc_failed = 1;
+    errno = ENOMEM;
+    return 1;
+}
+
+static void *
+test_malloc(size_t size, const char *file, int line)
+{
+    (void) file;
+    (void) line;
+    return alloc_fails() ? NULL : malloc(size);
+}
+
+static void *
+test_realloc(void *ptr, size_t size, const char *file, int line)
+{
+    (void) file;
+    (void) line;
+    return alloc_fails() ? NULL : realloc(ptr, size);
+}
+
+static void
+test_free(void *ptr, const char *file, int line)
+{
+    (void) file;
+    (void) line;
+    free(ptr);
+}
+
+/* A check that runs out of memory or descriptors is no verdict on the
+ * certificate: a refused one holds the name back for days. */
+static void
+check_no_resources(ngx_str_t *key_pem, const char *good, ngx_str_t *chain)
+{
+    int            n, first = NGX_OK, errors = 0, wrong = 0;
+    ngx_int_t      rc = NGX_ABORT;
+    struct rlimit  old, none;
+
+    for (n = 1; n < 100000; n++) {
+        alloc_failed = 0;
+        alloc_fail_at = n;
+        rc = run_order(key_pem, good, chain, NULL);
+        alloc_fail_at = 0;
+        if (!alloc_failed) {
+            break;                      /* the check makes fewer than n */
+        }
+        if (n == 1) {
+            first = rc;
+        }
+        errors += (rc == NGX_ERROR);
+        if (rc != NGX_ERROR && rc != NGX_OK && wrong++ == 0) {
+            printf("allocation %d: rc %ld, %s\n", n, (long) rc, last_log);
+        }
+    }
+    printf("%d allocations, %d errors, %d called refused\n", n - 1, errors,
+           wrong);
+    CHECK(first == NGX_ERROR, "no memory to read the chain is an error");
+    CHECK(rc == NGX_OK && errors > 0 && wrong == 0,
+          "no allocation failure refuses a good certificate");
+
+    if (getrlimit(RLIMIT_NOFILE, &old) != 0) {
+        CHECK(0, "read the descriptor limit");
+        return;
+    }
+    none = old;
+    none.rlim_cur = 0;
+    CHECK(setrlimit(RLIMIT_NOFILE, &none) == 0, "set the descriptor limit");
+    rc = run_order(key_pem, good, chain, NULL);
+    CHECK(setrlimit(RLIMIT_NOFILE, &old) == 0, "restored the descriptor limit");
+    CHECK(rc == NGX_ERROR, "no descriptor for the anchor is an error");
+
+    errno = ENOMEM;
+    CHECK(run_order(key_pem, good, chain, NULL) == NGX_OK,
+          "an old errno does not matter");
+}
+
 /* A leaf under an intermediate under a root, against the issuance anchor. */
 static void
 check_anchor(EVP_PKEY *key, ngx_str_t *key_pem)
@@ -426,13 +515,18 @@ check_anchor(EVP_PKEY *key, ngx_str_t *key_pem)
 
     CHECK(run_order(key_pem, good, &chain, NULL) == NGX_OK,
           "a chain under the issuance anchor accepted");
-    CHECK(run_order(key_pem, bad, &chain, NULL) == NGX_ERROR
+    CHECK(run_order(key_pem, bad, &chain, NULL) == NGX_ABORT
           && strstr(last_log, "does not verify against") != NULL,
           "a chain under another root refused");
     CHECK(run_order(key_pem, "/nonexistent/anchor.pem", &chain, NULL)
-          == NGX_ERROR
+          == NGX_ABORT
           && strstr(last_log, "cannot load the issuance trust anchor") != NULL,
           "an unreadable anchor file refused");
+
+    errno = ENOMEM;
+    CHECK(run_order(key_pem, bad, &chain, NULL) == NGX_ABORT,
+          "an old errno does not turn a refusal into an error");
+    check_no_resources(key_pem, good, &chain);
 
     rc = run_order(key_pem, good, &chain, &v);
     CHECK(rc == NGX_OK && v.recordable && v.x509_verified,
@@ -769,6 +863,11 @@ main(void)
     ngx_str_t   key_pem;
     ngx_uint_t  pqc;
 
+    if (CRYPTO_set_mem_functions(test_malloc, test_realloc, test_free) != 1) {
+        printf("test_validate_cert: no allocator hooks\n");
+        return 1;
+    }
+
     key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
     bio = BIO_new(BIO_s_mem());
     if (key == NULL || bio == NULL
@@ -788,11 +887,11 @@ main(void)
                    pqc ? "PQ order: covering leaf accepted"
                        : "classical order: covering leaf accepted");
         check_case(key, &key_pem, pqc, "host.example.com",
-                   "other.example.com", NGX_ERROR,
+                   "other.example.com", NGX_ABORT,
                    pqc ? "PQ order: leaf for another name refused"
                        : "classical order: leaf for another name refused");
         check_case(key, &key_pem, pqc, "*.example.com",
-                   "x.example.com", NGX_ERROR,
+                   "x.example.com", NGX_ABORT,
                    pqc ? "PQ wildcard order: x.example.com SAN refused"
                        : "classical wildcard order: x.example.com SAN refused");
         check_case(key, &key_pem, pqc, "*.example.com",
@@ -809,9 +908,9 @@ main(void)
                 "-----BEGIN CERTIFICATE PROPERTIES-----\nAAAA\n"
                 "-----END CERTIFICATE PROPERTIES-----\n", '-', "", NGX_OK,
                 "PQ order: a properties block accepted");
-    check_chain(key, &key_pem, 1, "", 'X', "", NGX_ERROR,
+    check_chain(key, &key_pem, 1, "", 'X', "", NGX_ABORT,
                 "PQ order: damaged BEGIN line refused");
-    check_chain(key, &key_pem, 1, "", '-', "x", NGX_ERROR,
+    check_chain(key, &key_pem, 1, "", '-', "x", NGX_ABORT,
                 "PQ order: text after the last certificate refused");
     check_chain(key, &key_pem, 0, "", 'X', "", NGX_OK,
                 "classical order: text between certificates still skipped");
@@ -819,10 +918,10 @@ main(void)
      * PQ text check here: reading the chain has to refuse it. */
     check_chain(key, &key_pem, 0,
                 "-----BEGIN CERTIFICATE-----\nAAAA\n"
-                "-----END CERTIFICATE-----\n", '-', "", NGX_ERROR,
+                "-----END CERTIFICATE-----\n", '-', "", NGX_ABORT,
                 "classical order: undecodable later certificate refused");
     check_chain(key, &key_pem, 0, "", '-',
-                "-----BEGIN CERTIFICATE-----\nAAAA\n", NGX_ERROR,
+                "-----BEGIN CERTIFICATE-----\nAAAA\n", NGX_ABORT,
                 "classical order: truncated later certificate refused");
 
     check_anchor(key, &key_pem);
