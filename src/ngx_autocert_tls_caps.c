@@ -354,3 +354,48 @@ ngx_autocert_tls_probe(OSSL_LIB_CTX *libctx, const char *propq,
         ERR_clear_error();
     }
 }
+
+
+static const ngx_autocert_mldsa_t  ngx_autocert_mldsa_table[] = {
+    { "ML-DSA-44", NGX_AUTOCERT_MLDSA_44, 0x0904 },
+    { "ML-DSA-65", NGX_AUTOCERT_MLDSA_65, 0x0905 }
+};
+
+#define NGX_AUTOCERT_MLDSA_ROWS                                               \
+    (sizeof(ngx_autocert_mldsa_table) / sizeof(ngx_autocert_mldsa_table[0]))
+
+
+const ngx_autocert_mldsa_t *
+ngx_autocert_mldsa_by_name(const unsigned char *name, size_t len)
+{
+    size_t                       i;
+    const ngx_autocert_mldsa_t  *row;
+
+    for (i = 0; i < NGX_AUTOCERT_MLDSA_ROWS; i++) {
+        row = &ngx_autocert_mldsa_table[i];
+        if (strlen(row->name) == len && memcmp(row->name, name, len) == 0) {
+            return row;
+        }
+    }
+
+    return NULL;
+}
+
+
+const ngx_autocert_mldsa_t *
+ngx_autocert_mldsa_by_key(const EVP_PKEY *key)
+{
+    size_t  i;
+
+    if (key == NULL) {
+        return NULL;
+    }
+
+    for (i = 0; i < NGX_AUTOCERT_MLDSA_ROWS; i++) {
+        if (EVP_PKEY_is_a(key, ngx_autocert_mldsa_table[i].name)) {
+            return &ngx_autocert_mldsa_table[i];
+        }
+    }
+
+    return NULL;
+}

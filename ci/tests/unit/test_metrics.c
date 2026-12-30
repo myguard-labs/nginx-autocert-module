@@ -976,12 +976,13 @@ ngx_autocert_fs_segment(u_char *buf, size_t cap, ngx_str_t *name)
 
 static ngx_int_t
 ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
-    time_t *not_before, time_t *not_after, ngx_log_t *log)
+    time_t *not_before, time_t *not_after, const void **alg, ngx_log_t *log)
 {
     (void) root;
     (void) store;
     (void) not_before;
     (void) not_after;
+    (void) alg;
     (void) log;
     return NGX_DECLINED;
 }

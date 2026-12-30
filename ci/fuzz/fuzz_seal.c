@@ -63,7 +63,9 @@ check_open(ngx_autocert_seal_rc_e rc, ngx_autocert_seal_record_t *rec)
             && rec->chain.data + rec->chain.len
                == rec->plain.data + rec->plain.len, "parts out of place");
     require(rec->header.not_before >= 0
-            && rec->header.not_after >= rec->header.not_before, "times");
+            && rec->header.not_after >= rec->header.not_before
+            && (rec->header.leaf_after == 0
+                || rec->header.leaf_after > rec->header.not_after), "times");
 }
 
 
@@ -143,6 +145,7 @@ fuzz_round_trip(ngx_pool_t *pool, ngx_autocert_seal_kind_e kind, ngx_str_t *in)
     rec.chain.len = sum - a - b;
     rec.header.not_before = (time_t) bit;
     rec.header.not_after = (time_t) bit + 1;
+    rec.header.leaf_after = (bit & 1) ? (time_t) bit + 2 : 0;
 
     rc = ngx_autocert_seal(pool, &keys, kind, &store_key, &rec, &out);
 

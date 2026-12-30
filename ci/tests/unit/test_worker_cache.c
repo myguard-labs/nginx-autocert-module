@@ -49,6 +49,10 @@ static int fail_pool;
 
 static enum { CHAIN_OK, CHAIN_STAT_ERROR, CHAIN_SHORT, CHAIN_READ_ERROR }
     chain_fault;
+/* A transient failure of the next open, fstat or read of a privkey.pem. */
+static enum { KEY_OK, KEY_OPEN_ERROR, KEY_STAT_ERROR, KEY_READ_ERROR }
+    key_fault;
+static int key_fault_fd = -1;
 static int track_chain, chain_fd = -1;
 static unsigned chain_opens, chain_stats, chain_reads, chain_closes;
 static unsigned chain_rsa_opens;    /* RSA slot fullchain.rsa.pem opens */
@@ -137,7 +141,23 @@ pq_path_index(const char *path)
 static int
 cache_open_file_path(const char *path, int flags)
 {
-    int fd = ngx_autocert_open_file_path(path, flags);
+    int fd;
+    size_t len = strlen(path);
+
+    if (key_fault != KEY_OK && len > 12
+        && strcmp(path + len - 12, "/privkey.pem") == 0)
+    {
+        if (key_fault == KEY_OPEN_ERROR) {
+            key_fault = KEY_OK;
+            errno = EIO;
+            return -1;
+        }
+        fd = ngx_autocert_open_file_path(path, flags);
+        key_fault_fd = fd;
+        return fd;
+    }
+
+    fd = ngx_autocert_open_file_path(path, flags);
 
     /* Every PQ snapshot open attempt, found or not; pq_opens counts the
      * standalone variant only. */
@@ -168,6 +188,12 @@ cache_open_file_path(const char *path, int flags)
 static int
 cache_fstat(int fd, ngx_autocert_stat_t *st)
 {
+    if (fd != -1 && fd == key_fault_fd && key_fault == KEY_STAT_ERROR) {
+        key_fault = KEY_OK;
+        key_fault_fd = -1;
+        errno = EIO;
+        return -1;
+    }
     if (fd == chain_fd) {
         chain_stats++;
         if (chain_fault == CHAIN_STAT_ERROR) {
@@ -198,6 +224,12 @@ cache_fstat(int fd, ngx_autocert_stat_t *st)
 static ssize_t
 cache_read(int fd, void *buf, size_t size)
 {
+    if (fd != -1 && fd == key_fault_fd && key_fault == KEY_READ_ERROR) {
+        key_fault = KEY_OK;
+        key_fault_fd = -1;
+        errno = EIO;
+        return -1;
+    }
     if (fd != -1 && fd == pq_fd && !pq_fd_read && size <= PQ_HEAD) {
         pq_heads++;
         if (pq_short_head) {
@@ -587,6 +619,19 @@ cache_set1_chain(SSL *ssl, STACK_OF(X509) *chain)
     return SSL_ctrl(ssl, SSL_CTRL_CHAIN, 1, chain);
 }
 
+/* The connections serve.c opens to ask the library about a certificate. */
+static unsigned library_checks, fail_ssl_new;
+
+static SSL *
+cache_ssl_new(SSL_CTX *ssl_context)
+{
+    library_checks++;
+    if (fail_ssl_new) {
+        return NULL;
+    }
+    return SSL_new(ssl_context);
+}
+
 static int
 cache_ssl_version(const SSL *ssl)
 {
@@ -706,10 +751,12 @@ cache_signature_info(X509 *x, int *md, int *pk, int *bits, uint32_t *flags)
 #define ngx_autocert_close cache_close
 /* Keep the read fault and descriptor probes on the shared PEM reader. */
 #include "../../../src/ngx_http_autocert_crypto.c"
+#define SSL_new cache_ssl_new
 /* Exercise strict selection in this private copy of the serve callback. */
 #define NGX_AUTOCERT_REQUIRE_STANDALONE_TEST 1
 #include "../../../src/ngx_autocert_serve.c"
 _Static_assert(PQ_HEAD == NGX_AUTOCERT_PQ_PREFIX_LEN, "PQ_HEAD is stale");
+#undef SSL_new
 #undef SSL_get_sigalgs
 #undef SSL_client_hello_get0_ext
 #undef X509_get_signature_info
@@ -805,8 +852,9 @@ leaf_with_san(const char *san)
 /* When set, serve() builds its SSL from this context instead of ssl_ctx. */
 static SSL_CTX *serve_ctx;
 
+/* A handshake up to the certificate callback, whose verdict must be `rc`. */
 static SSL *
-serve(const char *host, int installed)
+serve_rc(const char *host, int rc)
 {
     ngx_connection_t connection;
     SSL *ssl = SSL_new(serve_ctx != NULL ? serve_ctx : ssl_ctx);
@@ -820,9 +868,17 @@ serve(const char *host, int installed)
         CHECK(ngx_http_autocert_record_client_hello(ssl, &alert, NULL)
               == SSL_CLIENT_HELLO_SUCCESS);
     }
-    CHECK(ngx_http_autocert_cert_cb(ssl, &vhost) == 1);
-    CHECK((SSL_get_certificate(ssl) != NULL) == installed);
+    CHECK(ngx_http_autocert_cert_cb(ssl, &vhost) == rc);
     CHECK(SSL_set_ex_data(ssl, ngx_ssl_connection_index, NULL) == 1);
+    return ssl;
+}
+
+static SSL *
+serve(const char *host, int installed)
+{
+    SSL *ssl = serve_rc(host, 1);
+
+    CHECK((SSL_get_certificate(ssl) != NULL) == installed);
     return ssl;
 }
 
@@ -1144,7 +1200,7 @@ check_not_regular(ngx_autocert_cert_t *cert)
 
 /*
  * A PQ snapshot file .pqc/<segment>/<file> whose header names
- * `variant` and whose self-signed ML-DSA-65 leaf carries `san` (a SAN list
+ * `variant` and whose self-signed ML-DSA leaf carries `san` (a SAN list
  * after its first "DNS:"); it expires at `not_after`, or in a day when 0.
  */
 /* write_pq_file() knobs, reset after each file: a notBefore (0: a minute
@@ -1152,7 +1208,7 @@ check_not_regular(ngx_autocert_cert_t *cert)
  * one real intermediate after the leaf, 2 also a malformed one after it,
  * 3 one whose BEGIN line is damaged, 4 the same with a real one after it,
  * 5 a real one with blank lines around it, the last without a newline,
- * and pq_other_key: the key block holds another ML-DSA-65 key. */
+ * and pq_other_key: the key block holds another key of the algorithm. */
 static time_t pq_not_before;
 static int pq_bad_chain;
 static int pq_intermediate;
@@ -1177,8 +1233,47 @@ static const char *pq_key_usage;
 static EVP_PKEY *pq_signer;
 static const char *pq_hdr_trust;
 static const char *pq_hdr_proof;
+/* The algorithm of the leaf and key (else ML-DSA-65), and the header's (else
+ * that of the key). */
+static const char *pq_key_alg;
+static const char *pq_hdr_alg;
 /* Not reset: files are version 1, without those two lines. */
 static int pq_v1;
+/* The leaf's signature algorithm is one no library knows. Needs an EC
+ * pq_signer, and an issuer name other than the subject. */
+static int pq_refused;
+
+/*
+ * `cert`, signed with ecdsa-with-SHA256, under a signature algorithm no
+ * library knows (2.999.1.1.1.1.1.1), as an MTC proof is to OpenSSL 3.5.
+ */
+static X509 *
+unknown_signature(X509 *cert)
+{
+    static const u_char ecdsa[] = { 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+                                    0x04, 0x03, 0x02 };
+    static const u_char unknown[] = { 0x06, 0x08, 0x88, 0x37, 0x01, 0x01, 0x01,
+                                      0x01, 0x01, 0x01 };
+    const u_char *in;
+    u_char *der = NULL;
+    int i, len, changed = 0;
+
+    len = i2d_X509(cert, &der);
+    CHECK(len > 0);
+    X509_free(cert);
+    for (i = 0; i + (int) sizeof(ecdsa) <= len; i++) {
+        if (memcmp(der + i, ecdsa, sizeof(ecdsa)) == 0) {
+            memcpy(der + i, unknown, sizeof(unknown));
+            changed++;
+        }
+    }
+    CHECK(changed == 2);    /* inside and outside the signed part */
+    in = der;
+    cert = d2i_X509(NULL, &in, len);
+    CHECK(cert != NULL);
+    OPENSSL_free(der);
+    return cert;
+}
 
 static void
 pq_set_issuer(X509 *cert, const char *cn)
@@ -1200,7 +1295,8 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
         "authorization", "directory_sha256", "order_sha256",
         "certificate_url_sha256", "not_before", "not_after", "trust", "proof",
         "anchor_sha256", "landmarks_sha256", "subtrees_sha256" };
-    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+    const char *alg = pq_key_alg != NULL ? pq_key_alg : "ML-DSA-65";
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, alg);
     X509 *cert = X509_new(), *inter;
     X509_EXTENSION *ext;
     BIO *chain = BIO_new(BIO_s_mem()), *pem = BIO_new(BIO_s_mem());
@@ -1246,6 +1342,9 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     CHECK(X509_sign(cert, pq_signer != NULL ? pq_signer : key,
                     pq_signer != NULL && EVP_PKEY_is_a(pq_signer, "EC")
                     ? EVP_sha256() : NULL) > 0);
+    if (pq_refused) {
+        cert = unknown_signature(cert);
+    }
     CHECK(PEM_write_bio_X509(chain, cert) == 1);
     if (pq_intermediate != 0) {     /* a distinct certificate, serial 10 */
         inter = X509_dup(cert);
@@ -1278,7 +1377,7 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     }
     if (pq_other_key) {
         EVP_PKEY_free(key);
-        key = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+        key = EVP_PKEY_Q_keygen(NULL, NULL, alg);
         CHECK(key != NULL);
     }
     CHECK(PEM_write_bio_PrivateKey(pem, key, NULL, NULL, 0, NULL, NULL) == 1);
@@ -1307,8 +1406,8 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
         }
         fprintf(file, "\n");
     }
-    fprintf(file, "variant=%s\nalgorithm=ML-DSA-65\nidentifier=%s\n",
-            variant, identifier);
+    fprintf(file, "variant=%s\nalgorithm=%s\nidentifier=%s\n",
+            variant, pq_hdr_alg != NULL ? pq_hdr_alg : alg, identifier);
     for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
         fprintf(file, "%s=%s\n", fields[i],
                 strcmp(fields[i], "not_before") == 0 && pq_hdr_nb != NULL
@@ -1356,7 +1455,10 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     pq_signer = NULL;
     pq_hdr_trust = NULL;
     pq_hdr_proof = NULL;
+    pq_key_alg = NULL;
+    pq_hdr_alg = NULL;
     pq_file_mode = 0;
+    pq_refused = 0;
 }
 
 static void
@@ -1461,7 +1563,7 @@ pq_expiry(const char *chain, time_t *nb, time_t *na)
     pq_hdr_chain = chain;
     write_pq_snapshot("expiry.example.com", "expiry.example.com",
                       "expiry.example.com");
-    return ngx_autocert_pq_snapshot_validity(&rt, &seg, nb, na, cycle.log);
+    return ngx_autocert_pq_snapshot_validity(&rt, &seg, nb, na, NULL, cycle.log);
 }
 
 /*
@@ -1562,7 +1664,7 @@ content_is(ngx_int_t rc, unsigned reads)
     ngx_str_t  rt = { strlen(root), (u_char *) root };
     ngx_str_t  seg = ngx_string(CONTENT);
 
-    got = ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log);
+    got = ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log);
     if (got != rc || pq_reads - before != reads || pq_fd != -1
         || ERR_peek_error() != 0)
     {
@@ -1698,6 +1800,68 @@ check_pq_snapshot_content(void)
 }
 
 /*
+ * PQC-24a: the header may name ML-DSA-44 or ML-DSA-65 and must name the
+ * algorithm of its key. The renewal check reports which one it is.
+ */
+static void
+check_pq_algorithms(void)
+{
+    static const struct {
+        const char *what, *header, *key;
+        const char *reason;         /* NULL: a usable snapshot */
+        unsigned    reads;          /* 1: refused by the header alone */
+    } cases[] = {
+        { "ML-DSA-65", "ML-DSA-65", "ML-DSA-65", NULL, 2 },
+        { "ML-DSA-44", "ML-DSA-44", "ML-DSA-44", NULL, 2 },
+        { "header 44, key 65", "ML-DSA-44", "ML-DSA-65",
+          "private key does not match the header algorithm", 2 },
+        { "header 65, key 44", "ML-DSA-65", "ML-DSA-44",
+          "private key does not match the header algorithm", 2 },
+        { "ML-DSA-87", "ML-DSA-87", "ML-DSA-87", "unsupported algorithm", 1 },
+        { "lower case", "ml-dsa-44", "ML-DSA-44", "unsupported algorithm", 1 },
+        { "a longer name", "ML-DSA-440", "ML-DSA-44",
+          "unsupported algorithm", 1 }
+    };
+    const ngx_autocert_mldsa_t  *alg;
+    ngx_str_t   rt = { strlen(root), (u_char *) root };
+    ngx_str_t   seg = ngx_string(CONTENT);
+    ngx_int_t   rc;
+    unsigned    i, reads;
+    time_t      now = ngx_time(), nb, na;
+    ngx_uint_t  level = cycle.log->log_level;
+
+    cycle.log->log_level = NGX_LOG_WARN;
+    ngx_memzero(ngx_autocert_pq_checked, sizeof(ngx_autocert_pq_checked));
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_step = cases[i].what;
+        pq_hdr_alg = cases[i].header;
+        pq_key_alg = cases[i].key;
+        content_write(now - 60, now + 90 * 86400, 0);
+        last_error[0] = '\0';
+        alg = NULL;
+        reads = pq_reads;
+        rc = ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, &alg,
+                                               cycle.log);
+        CHECK(pq_reads - reads == cases[i].reads);
+        if (cases[i].reason == NULL) {
+            CHECK(rc == NGX_OK && alg != NULL);
+            CHECK(strcmp(alg->name, cases[i].key) == 0);
+        } else {
+            CHECK(rc == NGX_DECLINED);
+            CHECK(strstr(last_error, cases[i].reason) != NULL);
+        }
+    }
+
+    ngx_memzero(ngx_autocert_pq_checked, sizeof(ngx_autocert_pq_checked));
+    cycle.log->log_level = level;
+    check_step = NULL;
+    remove_pq_snapshot(CONTENT);
+    puts("PASS PQ snapshot algorithm: ML-DSA-44 and ML-DSA-65, header and key "
+         "agree, others refused");
+}
+
+/*
  * PQC-11a: ngx_autocert_pq_snapshot_validity() reports the stored standalone
  * snapshot's header validity: NGX_OK with both times for a valid file,
  * NGX_DECLINED for an absent, policy-refused, malformed or other-name file,
@@ -1721,14 +1885,14 @@ check_pq_snapshot_validity(void)
     seg.data = (u_char *) "validity.example.com";
     seg.len = sizeof("validity.example.com") - 1;
 
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_DECLINED);
 
     pq_hdr_nb = "2026-12-17T16:22:44Z";
     pq_hdr_na = "2027-03-17T16:22:44Z";
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_OK);
     CHECK(nb == 1797524564 && na == 1797524564 + 90 * 86400);
     remove_pq_snapshot("validity.example.com");
@@ -1738,7 +1902,7 @@ check_pq_snapshot_validity(void)
     pq_hdr_na = "2027-03-17T16:22:44Z";
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_DECLINED);
     remove_pq_snapshot("validity.example.com");
 
@@ -1746,7 +1910,7 @@ check_pq_snapshot_validity(void)
     pq_hdr_na = "2027-02-30T16:22:44Z";
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_DECLINED);
     remove_pq_snapshot("validity.example.com");
 
@@ -1754,7 +1918,7 @@ check_pq_snapshot_validity(void)
     pq_hdr_na = "2027-03-17T16:22:44Z";
     write_pq_snapshot("validity.example.com", "other.example.org",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_DECLINED);
     remove_pq_snapshot("validity.example.com");
 
@@ -1772,13 +1936,13 @@ check_pq_snapshot_validity(void)
         snprintf(link, sizeof(link), "%s/.pqc/validity.example.com/real", root);
         CHECK(rename(real, link) == 0);
         CHECK(symlink("real", real) == 0);
-        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na,
+        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL,
                                                 cycle.log) == NGX_DECLINED);
         CHECK(unlink(real) == 0);
         CHECK(rename(link, real) == 0);
     }
     /* Back as a regular file it is valid again. */
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_OK);
 
     /* A UNIX socket fails to open (ENXIO): persistent, like a FIFO. */
@@ -1796,7 +1960,7 @@ check_pq_snapshot_validity(void)
         CHECK(s != -1);
         CHECK(bind(s, (struct sockaddr *) &addr, sizeof(addr)) == 0);
         CHECK(close(s) == 0);
-        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na,
+        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL,
                                                 cycle.log) == NGX_DECLINED);
         CHECK(unlink(addr.sun_path) == 0);
         CHECK(rename(saved, addr.sun_path) == 0);
@@ -1811,7 +1975,7 @@ check_pq_snapshot_validity(void)
         snprintf(path, sizeof(path), "%s/.pqc/validity.example.com/standalone",
                  root);
         CHECK(chmod(path, 0) == 0);
-        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na,
+        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL,
                                                 cycle.log) == NGX_DECLINED);
         CHECK(chmod(path, 0600) == 0);
     }
@@ -1819,6 +1983,7 @@ check_pq_snapshot_validity(void)
     check_pq_chain_expiry();
     ngx_worker = 0;
     check_pq_snapshot_content();
+    check_pq_algorithms();
 
     /* An owner that cannot be read is retried; only a foreign one orders.
      * Header only: this snapshot has no chain for worker 0 to load. */
@@ -1828,13 +1993,13 @@ check_pq_snapshot_validity(void)
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
     owner_fault = NGX_ERROR;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_AGAIN);
     owner_fault = NGX_DECLINED;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_DECLINED);
     owner_fault = NGX_OK;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_OK);
     remove_pq_snapshot("validity.example.com");
     ngx_worker = 0;
@@ -1842,14 +2007,14 @@ check_pq_snapshot_validity(void)
     /* A store key that cannot name a snapshot path is deterministic. */
     seg.data = (u_char *) ".hidden";
     seg.len = sizeof(".hidden") - 1;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_ABORT);
     seg.data = (u_char *) "a/b";
     seg.len = sizeof("a/b") - 1;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_ABORT);
     seg.len = 0;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_ABORT);
 
     puts("PASS PQ snapshot validity: absent, valid, bad mode, malformed time, other identifier, symlink, socket, mode 000, unstorable key");
@@ -2652,13 +2817,16 @@ pq_stamp(unsigned v)
     CHECK(utimensat(AT_FDCWD, path, times, 0) == 0);
 }
 
-/* Is PQM variant v's file the one its last verdict was recorded for? */
+/* Is variant v's file the one its last verdict was recorded for? */
 static int
 pq_seen(ngx_autocert_cert_t *c, unsigned v)
 {
     struct stat st;
+    char segment[256];
 
-    pq_stat(PQM, pq_files[v], &st);
+    snprintf(segment, sizeof(segment), "%.*s", (int) c->sn.str.len,
+             c->sn.str.data);
+    pq_stat(segment, pq_files[v], &st);
     return c->pq[v].seen_mtime == st.st_mtime
            && c->pq[v].seen_size == st.st_size
            && c->pq[v].seen_uniq == st.st_ino
@@ -4011,6 +4179,8 @@ check_pq_variants(void)
 static const unsigned pqs_offer_pq[] = { 0x0403, 0x0905 };
 static const unsigned pqs_offer_classic[] = { 0x0403, 0x0804 };
 static const unsigned pqs_offer_other[] = { 0x0904, 0x0906 };
+/* The parameter set of the standalone that pqs_serve() expects. */
+static const char *pqs_alg = "ML-DSA-65";
 
 /* Append a name of one CN `cn` to `cas`, or an empty name when cn is "". */
 static STACK_OF(X509_NAME) *
@@ -4121,7 +4291,7 @@ pqs_serve(const char *step, const char *host, int pq)
     CHECK(c != NULL);
     if (pq) {
         CHECK(SSL_get_certificate(ssl) == c->pq[0].slot.cert);
-        CHECK(EVP_PKEY_is_a(SSL_get_privatekey(ssl), "ML-DSA-65"));
+        CHECK(EVP_PKEY_is_a(SSL_get_privatekey(ssl), pqs_alg));
         CHECK(SSL_get0_chain_certs(ssl, &chain) == 1);
         CHECK(chain != NULL && sk_X509_num(chain) == 1);
         CHECK(sk_X509_value(chain, 0) == sk_X509_value(c->pq[0].slot.chain, 0));
@@ -4663,8 +4833,65 @@ check_pq_leaf_accepted(void)
 }
 
 /*
+ * PQC-24a: a standalone goes only to a client that shares the scheme of its
+ * own leaf. SSL_check_chain() accepts every case here, so the scheme test
+ * alone decides. A file whose header and key differ replaces nothing.
+ */
+static void
+check_pq_select_algorithm(void)
+{
+    static const unsigned  only44[] = { 0x0403, 0x0904 };
+    static const unsigned  only65[] = { 0x0403, 0x0905 };
+    static const struct {
+        const char     *what, *leaf;
+        const unsigned *offer;
+        int             pq;
+    } cases[] = {
+        { "algorithm: 44 leaf, client shares 65", "ML-DSA-44", only65, 0 },
+        { "algorithm: 44 leaf, client shares 44", "ML-DSA-44", only44, 1 },
+        { "algorithm: 65 leaf, client shares 44", "ML-DSA-65", only44, 0 },
+        { "algorithm: 65 leaf, client shares 65", "ML-DSA-65", only65, 1 }
+    };
+    ngx_autocert_pq_variant_t *pv = &lookup(PQS)->pq[0];
+    X509 *held;
+    unsigned i;
+    ngx_uint_t level = connection_log.log_level;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        pqs_alg = cases[i].leaf;
+        pq_key_alg = cases[i].leaf;
+        pqs_republish();
+        pqs_client(TLS1_3_VERSION, cases[i].offer, 2, pqs_cas(PQS_CA));
+        SSL_free(pqs_serve(cases[i].what, PQS, cases[i].pq));
+        CHECK(EVP_PKEY_is_a(pv->slot.key, cases[i].leaf));
+        CHECK(pv->alg != NULL && strcmp(pv->alg->name, cases[i].leaf) == 0);
+        /* A refused leaf stops at the scheme, before the CA names. */
+        CHECK(fake_ca_calls == (unsigned) cases[i].pq
+              && fake_chain_calls == (unsigned) cases[i].pq);
+    }
+
+    held = pv->slot.cert;
+    last_error[0] = '\0';
+    connection_log.log_level = NGX_LOG_WARN;
+    pq_hdr_alg = "ML-DSA-44";
+    pqs_republish();
+    pqs_client(TLS1_3_VERSION, only65, 2, pqs_cas(PQS_CA));
+    SSL_free(pqs_serve("algorithm: header 44 with a 65 key", PQS, 1));
+    CHECK(pv->slot.cert == held && strcmp(pv->alg->name, "ML-DSA-65") == 0);
+    CHECK(strstr(last_error, "private key does not match the header algorithm")
+          != NULL);
+    connection_log.log_level = level;
+
+    pqs_republish();
+    pqs_client(TLS1_3_VERSION, only65, 2, pqs_cas(PQS_CA));
+    SSL_free(pqs_serve("algorithm: repaired", PQS, 1));
+    CHECK(pv->slot.cert != held);
+    check_step = NULL;
+}
+
+/*
  * PQC-13a through the real callback: the held standalone replaces the
- * classical slot only for TLS 1.3, a shared mldsa65 AND a CA name issuing its
+ * classical slot only for TLS 1.3, its shared scheme AND a CA name issuing its
  * chain; every other client keeps EC. A policy-off server or a name with no
  * standalone makes no OpenSSL query. The installed chain outlives the cache.
  */
@@ -4887,6 +5114,7 @@ check_pq_select(void)
     }
 
     check_pq_leaf_accepted();
+    check_pq_select_algorithm();
 
     /* The SSL holds its own references: freeing the cache leaves them. */
     pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
@@ -4909,7 +5137,7 @@ check_pq_select(void)
     remove_pq_segment(PQS);
     remove_leaf(PQS);
     remove_leaf(PQS0);
-    puts("PASS PQ selection: standalone only for TLS 1.3 + mldsa65 + an "
+    puts("PASS PQ selection: standalone only for TLS 1.3 + its scheme + an "
          "issuing CA name, else EC; validity/name predicate; leaf signature "
          "scheme and Key Usage; no query under "
          "policy off or without a standalone; held after cache free");
@@ -5306,13 +5534,14 @@ path_first_flight(SSL *client, SSL *server, BIO *sbio, int edit)
            ? path_slot(SSL_get_certificate(server)) : PATH_NONE;
 }
 
-/* A handshake over a BIO pair with the real callback on the server side. The
- * result is the slot whose certificate the client got. */
+/* A handshake for `host` over a BIO pair with the real callback on the server
+ * side. The result is the slot whose certificate the client got. */
 static ngx_uint_t
-path_handshake(const path_client_t *peer)
+path_handshake(const path_client_t *peer, const char *host)
 {
     ngx_connection_t connection;
-    SSL *client = SSL_new(ssl_ctx), *server = SSL_new(ssl_ctx);
+    SSL *client = SSL_new(ssl_ctx);
+    SSL *server = SSL_new(serve_ctx != NULL ? serve_ctx : ssl_ctx);
     BIO *cbio, *sbio;
     ngx_uint_t got = PATH_NONE;
     int i, done = 0;
@@ -5330,7 +5559,7 @@ path_handshake(const path_client_t *peer)
 
     CHECK(SSL_set_min_proto_version(client, peer->version) == 1);
     CHECK(SSL_set_max_proto_version(client, peer->version) == 1);
-    CHECK(SSL_set_tlsext_host_name(client, "config.example.com") == 1);
+    CHECK(SSL_set_tlsext_host_name(client, host) == 1);
     CHECK(peer->sigalgs == NULL
           || SSL_set1_sigalgs_list(client, peer->sigalgs) == 1);
     CHECK(peer->ciphers == NULL
@@ -5472,9 +5701,9 @@ check_path_clients(void)
             log_lines = 0;
             fake_chain_calls = 0;
 
-            got = path_handshake(&clients[i]);
+            got = path_handshake(&clients[i], "config.example.com");
             lines = log_lines;
-            again = path_handshake(&clients[i]);
+            again = path_handshake(&clients[i], "config.example.com");
 
             /* Once for each ended pair that is served. */
             want_lines = state == PATH_BOTH_ENDED ? 2
@@ -5734,6 +5963,828 @@ check_slot_drop(void)
          "dropped");
 }
 
+#define REFUSED_HOST "refused.example.com"
+
+/* Seconds from now to the end of the next issued leaf; 0: that of `leaf`. */
+static long issued_end;
+
+/*
+ * A leaf for *.example.com from another issuer: a self-signed one is exempt
+ * from the library's signature check. `refused` gives it a signature algorithm
+ * no library knows.
+ */
+static X509 *
+issued_leaf(EVP_PKEY *key, long serial, int refused)
+{
+    X509 *cert = X509_dup(leaf);
+    X509_NAME *issuer = X509_NAME_new();
+
+    CHECK(cert != NULL && issuer != NULL);
+    CHECK(X509_NAME_add_entry_by_txt(issuer, "CN", MBSTRING_ASC,
+                                     (u_char *) "Unit CA", -1, -1, 0) == 1);
+    CHECK(X509_set_issuer_name(cert, issuer) == 1);
+    X509_NAME_free(issuer);
+    CHECK(ASN1_INTEGER_set(X509_get_serialNumber(cert), serial) == 1);
+    CHECK(X509_set_pubkey(cert, key) == 1);
+    if (issued_end != 0) {
+        CHECK(X509_gmtime_adj(X509_getm_notAfter(cert), issued_end) != NULL);
+        issued_end = 0;
+    }
+    CHECK(X509_sign(cert, leaf_key, EVP_sha256()) > 0);
+    return refused ? unknown_signature(cert) : cert;
+}
+
+/* Store a pair as the module does, by rename, and let the next handshake look
+ * at the store. */
+static void
+store_pair(unsigned slot, EVP_PKEY *key, long serial, int refused)
+{
+    static const char *names[2][2] = { { "privkey.pem", "fullchain.pem" },
+                                       { "privkey.rsa.pem",
+                                         "fullchain.rsa.pem" } };
+    X509 *cert = issued_leaf(key, serial, refused);
+    char path[512], stage[512];
+    FILE *file;
+    unsigned i;
+
+    snprintf(path, sizeof(path), "%s/%s", root, REFUSED_HOST);
+    CHECK(mkdir(path, 0700) == 0 || errno == EEXIST);
+    for (i = 0; i < 2; i++) {
+        snprintf(path, sizeof(path), "%s/%s/%s", root, REFUSED_HOST,
+                 names[slot][i]);
+        snprintf(stage, sizeof(stage), "%s/%s/stage", root, REFUSED_HOST);
+        file = fopen(stage, "w");
+        CHECK(file != NULL && fchmod(fileno(file), 0600) == 0);
+        CHECK((i == 0 ? PEM_write_PrivateKey(file, key, NULL, NULL, 0, NULL,
+                                             NULL)
+                      : PEM_write_X509(file, cert)) == 1);
+        CHECK(fclose(file) == 0 && rename(stage, path) == 0);
+    }
+    X509_free(cert);
+    ngx_cached_time->sec += 1;
+}
+
+/*
+ * One handshake: the callback answers `rc`, and the connection then holds the
+ * EC and RSA leaves with these serials (0: none) and no other certificate.
+ */
+static void
+presents(int rc, long ec, long rsa)
+{
+    SSL *ssl;
+    long found[2] = { 0, 0 };
+    X509 *cert;
+    int more;
+
+    last_error[0] = '\0';
+    log_lines = 0;
+    library_checks = 0;
+    ERR_clear_error();
+    ssl = serve_rc(REFUSED_HOST, rc);
+    if (rc == 1) {
+        CHECK(ERR_peek_error() == 0);   /* else the handshake would fail */
+        for (more = SSL_set_current_cert(ssl, SSL_CERT_SET_FIRST); more == 1;
+             more = SSL_set_current_cert(ssl, SSL_CERT_SET_NEXT))
+        {
+            cert = SSL_get_certificate(ssl);
+            CHECK(X509_check_private_key(cert, SSL_get_privatekey(ssl)) == 1);
+            found[EVP_PKEY_base_id(X509_get0_pubkey(cert)) == EVP_PKEY_RSA] =
+                ASN1_INTEGER_get(X509_get0_serialNumber(cert));
+        }
+        if (found[0] != ec || found[1] != rsa) {
+            fprintf(stderr, "presents EC %ld RSA %ld, expected %ld %ld\n",
+                    found[0], found[1], ec, rsa);
+        }
+        CHECK(found[0] == ec && found[1] == rsa);
+    } else {
+        /* The reason stays queued for the handshake's own error line. */
+        CHECK(ERR_GET_REASON(ERR_peek_error()) == SSL_R_CA_MD_TOO_WEAK);
+        ERR_clear_error();
+    }
+    SSL_free(ssl);
+}
+
+/* Which call refuses, and that the good leaf passes all three. */
+static void
+check_refusing_call(SSL_CTX *strict)
+{
+    X509 *good = issued_leaf(leaf_key, 1, 0), *bad = issued_leaf(leaf_key, 2, 1);
+    STACK_OF(X509) *none = sk_X509_new_null();
+    SSL *ssl = SSL_new(strict);
+
+    CHECK(ssl != NULL && none != NULL);
+    CHECK(SSL_use_certificate(ssl, good) == 1);
+    CHECK(SSL_use_PrivateKey(ssl, leaf_key) == 1);
+    CHECK(SSL_set1_chain(ssl, none) == 1);
+    ERR_clear_error();
+    CHECK(SSL_use_certificate(ssl, bad) == 0);
+    CHECK(ERR_GET_REASON(ERR_peek_error()) == SSL_R_CA_MD_TOO_WEAK);
+    ERR_clear_error();
+    CHECK(SSL_use_PrivateKey(ssl, leaf_key) == 1);
+    CHECK(SSL_set1_chain(ssl, none) == 1);
+    SSL_free(ssl);
+    sk_X509_free(none);
+    X509_free(good);
+    X509_free(bad);
+}
+
+/* Record a managed server as the configuration does; `names`: up to two. */
+static void
+serve_context(ngx_conf_t *cf, SSL_CTX *context, const char *first,
+    const char *second)
+{
+    ngx_http_core_srv_conf_t cscf;
+    ngx_http_server_name_t names[2];
+
+    ngx_memzero(&cscf, sizeof(cscf));
+    ngx_memzero(names, sizeof(names));
+    names[0].name = str(first);
+    if (second != NULL) {
+        names[1].name = str(second);
+    }
+    cscf.server_names.elts = names;
+    cscf.server_names.nelts = second != NULL ? 2 : 1;
+    CHECK(ngx_http_autocert_serve_context(cf, &ctx, &cscf, context) == NGX_OK);
+    ngx_memset(names, 0xff, sizeof(names));     /* the array is temporary */
+}
+
+/*
+ * The slot with the valid chain is preferred, but the library refuses it: the
+ * slot left out for its ended chain is served, as without that preference.
+ */
+static void
+check_refused_beside_ended(EVP_PKEY *rsa)
+{
+    static const path_client_t both[] = {
+        { "both key types, TLS 1.3", TLS1_3_VERSION, NULL, NULL, NULL,
+          PATH_HELLO_FULL, { 0 } },
+        { "both key types, TLS 1.2", TLS1_2_VERSION, NULL, NULL, NULL,
+          PATH_HELLO_FULL, { 0 } },
+    };
+    EVP_PKEY *keys[2] = { leaf_key, rsa };
+    ngx_autocert_cert_t *cert;
+    ngx_uint_t bad, good, i;
+    unsigned wrong = 0;
+
+    for (bad = 0; bad < 2; bad++) {
+        good = 1 - bad;
+        check_step = bad ? "RSA refused, EC chain ended"
+                         : "EC refused, RSA chain ended";
+        ngx_autocert_serve_reload();
+        store_pair(bad, keys[bad], 401, 1);
+        store_pair(good, keys[good], 402, 0);
+        presents(1, good == 0 ? 402 : 0, good == 1 ? 402 : 0);
+        cert = lookup(REFUSED_HOST);
+        CHECK(cert != NULL);
+        cert->slots[good].path_not_after = ngx_time();
+        CHECK(cert->slots[bad].path_not_after > ngx_time());
+
+        for (i = 0; i < sizeof(both) / sizeof(both[0]); i++) {
+            ngx_uint_t got;
+
+            ngx_cached_time->sec += 61;     /* past the log limit */
+            log_lines = 0;
+            got = path_handshake(&both[i], REFUSED_HOST);
+            /* The refusal each time, the ended chain once. */
+            if (got != good || log_lines != (i == 0 ? 2 : 1)) {
+                fprintf(stderr, "%s, %s: slot %u, want %u; %u lines: %s\n",
+                        check_step, both[i].name, (unsigned) got,
+                        (unsigned) good, log_lines, last_error);
+                wrong++;
+            }
+        }
+        CHECK(wrong == 0);
+        CHECK(strstr(last_error, "failed: ca md too weak; serving the other "
+                                 "key type") != NULL);
+        presents(1, good == 0 ? 402 : 0, good == 1 ? 402 : 0);
+
+        /* The other one refused as well: each is tried once, then it fails. */
+        store_pair(good, keys[good], 403, 1);
+        cert->slots[good].not_after = ngx_time();   /* let it be adopted */
+        ngx_cached_time->sec += 61;
+        presents(0, 0, 0);
+        cert->slots[good].path_not_after = ngx_time();
+        ngx_cached_time->sec += 61;
+        presents(0, 0, 0);
+        /* The second refusal is within the log limit, nginx logs its reason. */
+        CHECK(log_lines == 2 && strstr(last_error, "chain of the ") != NULL);
+    }
+    ngx_autocert_serve_reload();
+}
+
+/*
+ * MAGNOLIA-LEAF-NOT-SERVED: a stored certificate the TLS library refuses never
+ * replaces one that works, nor takes down the other key type. The contexts
+ * decide by their own level: `strict` as distributions set it, `lax` none.
+ */
+static void
+check_refused_leaf(void)
+{
+    ngx_str_t configured = ngx_string(REFUSED_HOST), id;
+    ngx_array_t *names = ctx.names, own = { .elts = &configured, .nelts = 1 };
+    SSL_CTX *strict = SSL_CTX_new(TLS_method()), *lax = SSL_CTX_new(TLS_method());
+    EVP_PKEY *rsa = ngx_http_autocert_key_generate(NGX_HTTP_AUTOCERT_KEY_RSA2048);
+    ngx_autocert_serve_context_t *sc;
+    ngx_autocert_cert_t *cert;
+    ngx_conf_t cf;
+    char path[512];
+
+    CHECK(strict != NULL && lax != NULL && rsa != NULL);
+    SSL_CTX_set_security_level(strict, 2);
+    SSL_CTX_set_security_level(lax, 0);
+    check_refusing_call(strict);
+
+    ngx_memzero(&cf, sizeof(cf));
+    cf.pool = ngx_create_pool(4096, &log_object);
+    CHECK(cf.pool != NULL);
+    ctx.contexts = ngx_array_create(cf.pool, 1,
+                                    sizeof(ngx_autocert_serve_context_t));
+    CHECK(ctx.contexts != NULL);
+    serve_context(&cf, strict, REFUSED_HOST, NULL);
+
+    ngx_autocert_serve_reload();
+    ctx.names = &own;
+    serve_ctx = strict;
+    connection_log.log_level = NGX_LOG_ERR;
+
+    check_step = "working, then refused";
+    /* A working certificate, then a refused one: the working one stays. */
+    store_pair(0, leaf_key, 101, 0);
+    presents(1, 101, 0);
+    CHECK(library_checks == 0 && log_lines == 0);   /* nothing to protect */
+    store_pair(0, leaf_key, 102, 1);
+    presents(1, 101, 0);
+    CHECK(library_checks == 2 && log_lines == 1);
+    CHECK(strstr(last_error, "refuses the new certificate for \"" REFUSED_HOST
+                             "\" (slot 0): ca md too weak; keeping") != NULL);
+
+    check_step = "refused, unchanged file";
+    /* Asked and said once per file: not per handshake, not per second. */
+    presents(1, 101, 0);
+    CHECK(library_checks == 0 && log_lines == 0);
+    ngx_cached_time->sec += 1;
+    track_chain = 1;
+    chain_reads = 0;
+    presents(1, 101, 0);
+    track_chain = 0;
+    CHECK(library_checks == 0 && log_lines == 0 && chain_reads == 0);
+
+    check_step = "normal renewal";
+    /* Normal renewal. */
+    store_pair(0, leaf_key, 103, 0);
+    presents(1, 103, 0);
+    CHECK(library_checks == 1 && log_lines == 0);
+
+    check_step = "library out of memory";
+    /* No answer for lack of memory: keep the old one, ask again. */
+    fail_ssl_new = 1;
+    store_pair(0, leaf_key, 104, 0);
+    presents(1, 103, 0);
+    fail_ssl_new = 0;
+    ngx_cached_time->sec += 1;
+    presents(1, 104, 0);
+
+    check_step = "kept one expires";
+    /* The kept one expires: nothing works any more, so the failure shows. */
+    store_pair(0, leaf_key, 105, 1);
+    presents(1, 104, 0);
+    cert = lookup(REFUSED_HOST);
+    CHECK(cert != NULL);
+    cert->slots[0].not_after = ngx_time() + 1;
+    ngx_cached_time->sec += 1;
+    ngx_cached_time->sec += 61;     /* past the log limit */
+    presents(0, 0, 0);
+    CHECK(library_checks == 0 && log_lines == 1);
+    CHECK(strstr(last_error, "(slot 0) failed: ca md too weak") != NULL
+          && strstr(last_error, "serving") == NULL);
+
+    check_step = "successor of a refused one";
+    /* A refused one is no reason to refuse its successor. */
+    store_pair(0, leaf_key, 106, 0);
+    presents(1, 106, 0);
+
+    check_step = "refused beside expired";
+    /* A refused one beside an expired one: never the bootstrap. */
+    cert->slots[0].not_after = ngx_time();
+    store_pair(0, leaf_key, 107, 1);
+    presents(0, 0, 0);
+
+    check_step = "only refused";
+    /* Only a refused one, in a new worker. */
+    ngx_autocert_serve_reload();
+    ngx_cached_time->sec += 1;
+    presents(0, 0, 0);
+
+    check_step = "one key type refused";
+    /* EC refused beside a working RSA, then the other way round: the second
+     * finds the first slot installed already. */
+    ctx.slot_mask = 3;
+    ctx.slot_count = 2;
+    store_pair(1, rsa, 201, 0);
+    ngx_cached_time->sec += 61;     /* past the log limit */
+    presents(1, 0, 201);
+    CHECK(log_lines == 1 && library_checks == 0);
+    CHECK(strstr(last_error, "(slot 0) failed: ca md too weak; serving the "
+                             "other key type") != NULL);
+    ngx_autocert_serve_reload();
+    store_pair(0, leaf_key, 108, 0);
+    store_pair(1, rsa, 202, 1);
+    ngx_cached_time->sec += 61;     /* past the log limit */
+    presents(1, 108, 0);
+    CHECK(log_lines == 1 && strstr(last_error, "(slot 1) failed") != NULL);
+
+    check_step = "chain not installed";
+    /* Half set: the certificate went in, its chain did not. */
+    store_pair(1, rsa, 203, 0);
+    presents(1, 108, 203);
+    fail_set1_chain = 1;
+    presents(1, 0, 203);
+
+    check_refused_beside_ended(rsa);
+    ctx.slot_mask = 1;
+    ctx.slot_count = 1;
+
+    check_step = "servers of one name";
+    /* Each server is asked in its own context. One that takes neither
+     * certificate loses nothing. */
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, lax, REFUSED_HOST, NULL);
+    store_pair(0, leaf_key, 109, 1);
+    serve_ctx = lax;
+    presents(1, 109, 0);
+    serve_context(&cf, strict, "other.example.com", REFUSED_HOST);
+    store_pair(0, leaf_key, 110, 1);
+    presents(1, 110, 0);
+    store_pair(0, leaf_key, 111, 0);
+    presents(1, 111, 0);
+    store_pair(0, leaf_key, 112, 1);        /* the second server had 111 */
+    presents(1, 111, 0);
+
+    check_step = "servers of other names";
+    /* A strict server for other names has no say; without any server of this
+     * name all of them do. */
+    ctx.contexts->nelts = 1;
+    serve_context(&cf, strict, "other.example.com", NULL);
+    store_pair(0, leaf_key, 113, 1);
+    presents(1, 113, 0);
+    store_pair(0, leaf_key, 114, 0);
+    presents(1, 114, 0);
+    sc = ctx.contexts->elts;
+    sc[0].names.nelts = 0;
+    store_pair(0, leaf_key, 115, 1);
+    presents(1, 114, 0);
+
+    check_step = "names of a server";
+    /* Which names a server answers to. */
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, strict, ".example.com", "");
+    sc = ctx.contexts->elts;
+    id = str("example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
+    id = str("*.example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
+    id = str("www.example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 0);
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, strict, "www.example.com", "*.example.net");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
+    id = str("*.example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
+    id = str("*.example.net");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
+    id = str("example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 0);
+    id = str("*.ample.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 0);
+    /* A wildcard covers one label. */
+    id = str("*.example.com");
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, strict, "a.b.example.com", ".a.b.example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 0);
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, strict, "*.b.example.com", "..example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 0);
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, strict, "a.b.example.com", ".b.example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
+
+    check_step = NULL;
+    connection_log.log_level = 0;
+    ngx_cached_time->sec += 61;     /* past the log limit */
+    serve_ctx = NULL;
+    ngx_autocert_serve_reload();
+    ctx.names = names;
+    ctx.contexts = NULL;
+    ngx_destroy_pool(cf.pool);
+    SSL_CTX_free(strict);
+    SSL_CTX_free(lax);
+    EVP_PKEY_free(rsa);
+    snprintf(path, sizeof(path), "%s/%s/fullchain.rsa.pem", root,
+             REFUSED_HOST);
+    CHECK(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/%s/privkey.rsa.pem", root, REFUSED_HOST);
+    CHECK(unlink(path) == 0);
+    remove_leaf(REFUSED_HOST);
+    puts("PASS refused leaf: keeps the working one, other key type, only "
+         "refused, expired, renewal, server names");
+}
+
+/* An issued pair as the order hands it over: PEM bytes and the key. */
+typedef struct {
+    BIO        *bio;
+    ngx_str_t   chain;
+    EVP_PKEY   *key;
+    ngx_uint_t  key_type;
+    ngx_uint_t  pqc;
+} issued_t;
+
+static void
+issued_pem(issued_t *issued, X509 *cert, EVP_PKEY *key, ngx_uint_t key_type)
+{
+    char *data;
+
+    ngx_memzero(issued, sizeof(issued_t));
+    issued->bio = BIO_new(BIO_s_mem());
+    CHECK(issued->bio != NULL && PEM_write_bio_X509(issued->bio, cert) == 1);
+    issued->chain.len = BIO_get_mem_data(issued->bio, &data);
+    issued->chain.data = (u_char *) data;
+    issued->key = key;
+    issued->key_type = key_type;
+}
+
+/* May `issued` replace the stored pair of `name`? `said`: part of the last
+ * line, NULL for none at all. */
+static void
+replaceable(const char *name, issued_t *issued, ngx_int_t want,
+    const char *said)
+{
+    ngx_str_t id = str(name);
+    ngx_int_t rc;
+
+    last_error[0] = '\0';
+    log_lines = 0;
+    library_checks = 0;
+    rc = ngx_autocert_serve_replaceable(&ctx, &id, issued->key_type,
+                                        issued->pqc, &issued->chain,
+                                        issued->key, &connection_log);
+    if (rc != want || (said != NULL && strstr(last_error, said) == NULL)) {
+        fprintf(stderr, "replaceable %ld, expected %ld: %s\n", (long) rc,
+                (long) want, last_error);
+    }
+    CHECK(rc == want && ERR_peek_error() == 0);
+    CHECK(said != NULL ? strstr(last_error, said) != NULL : log_lines == 0);
+    CHECK(pq_live == 0);
+}
+
+#define NOT_STORED  "; not storing it, the stored one works"
+#define NONE_WORKS  "; storing it, as no stored one works"
+
+/*
+ * Fail each allocation behind `fault` once, in the new pair as well as in the
+ * stored one: the answer is "do not know", never "nothing works, store it".
+ */
+static void
+replaceable_faults(issued_t *issued, unsigned *fault, unsigned least)
+{
+    unsigned nth;
+
+    for (nth = 1;; nth++) {
+        CHECK(nth < 20);
+        *fault = nth;
+        pq_faults = 0;
+        if (nth > least) {
+            replaceable(REFUSED_HOST, issued,
+                        NGX_DECLINED, NOT_STORED);
+            CHECK(pq_faults == 0 && *fault != 0);
+            *fault = 0;
+            return;
+        }
+        replaceable(REFUSED_HOST, issued, NGX_ERROR, "; not storing it");
+        CHECK(pq_faults == 1 && *fault == 0);
+        CHECK(strstr(last_error, "cannot check whether the new ") != NULL);
+    }
+}
+
+/* The standalone snapshot of REFUSED_HOST: signed by "Unit CA". */
+static void
+store_pq(int refused, time_t not_after)
+{
+    pq_issuer = "Unit CA";
+    pq_signer = leaf_key;
+    pq_refused = refused;
+    write_pq_file(REFUSED_HOST, "standalone", "standalone", REFUSED_HOST,
+                  REFUSED_HOST, not_after);
+}
+
+/* A handshake after a refused snapshot replaced a working one, and what the
+ * order side answers for a refused pair. */
+static void
+check_replaceable_pq(void)
+{
+    ngx_autocert_pq_variant_t *pv;
+    ngx_autocert_cert_t *cert;
+    issued_t bad, good;
+    off_t bytes;
+    X509 *held;
+    char path[512], next[512];
+
+    if (!pq_supported("refused PQ snapshot")) {
+        return;
+    }
+
+    vhost.pq_load = 1;
+    store_pair(0, leaf_key, 310, 0);
+
+    /* Nothing held: a refused one is loaded. Take it as the issued pair. */
+    store_pq(1, 0);
+    cert = pq_step("PQ: only refused", REFUSED_HOST);
+    CHECK(cert != NULL && cert->pq[0].slot.cert != NULL);
+    pv = &cert->pq[0];
+    held = pv->slot.cert;
+    CHECK(X509_up_ref(held) == 1 && EVP_PKEY_up_ref(pv->slot.key) == 1);
+    issued_pem(&bad, held, pv->slot.key, NGX_HTTP_AUTOCERT_KEY_P256);
+    bad.pqc = 1;
+    X509_free(held);
+
+    if (!ngx_autocert_pq_judged()) {
+        /* Served as a credential, which this check cannot try. */
+        store_pq(0, 0);
+        replaceable(REFUSED_HOST, &bad, NGX_OK, NULL);
+        CHECK(library_checks == 0);
+        goto done;
+    }
+
+    /* A refused one is no reason to refuse its successor. */
+    store_pq(0, 0);
+    pq_step("PQ: working", REFUSED_HOST);
+    check_pq_holds(cert, 0, REFUSED_HOST);
+    held = pv->slot.cert;
+    bytes = ngx_autocert_cache_pq_bytes;
+
+    store_pq(1, 0);
+    last_error[0] = '\0';
+    log_lines = 0;
+    pq_step("PQ: working, then refused", REFUSED_HOST);
+    CHECK(io_reads() == 100 && pv->slot.cert == held);
+    CHECK(ngx_autocert_cache_pq_bytes == bytes);
+    CHECK(log_lines == 1);
+    CHECK(strstr(last_error, "ignoring PQ standalone snapshot for \""
+                             REFUSED_HOST "\": ca md too weak") != NULL);
+    check_pq_final(cert, 0);
+    log_lines = 0;
+    pq_step("PQ: refused, unchanged file", REFUSED_HOST);
+    CHECK(io_reads() == 0 && pv->slot.cert == held && log_lines == 0);
+
+    /* No memory for the check: keep the held one, read the file again. */
+    store_pq(0, 0);
+    fail_ssl_new = 1;
+    pq_step("PQ: no answer", REFUSED_HOST);
+    fail_ssl_new = 0;
+    CHECK(io_reads() == 100);
+    check_pq_transient(cert, 0, held, 1);
+    pq_step("PQ: asked again", REFUSED_HOST);
+    check_pq_holds(cert, 0, REFUSED_HOST);
+    check_tally();
+    bytes = ngx_autocert_cache_pq_bytes;
+
+    check_step = "PQ order: stored one works";
+    replaceable(REFUSED_HOST, &bad, NGX_DECLINED,
+                "refuses the new PQ standalone certificate for \"" REFUSED_HOST
+                "\" (ca md too weak)" NOT_STORED);
+    CHECK(log_lines == 1);
+    issued_pem(&good, pv->slot.cert, pv->slot.key, NGX_HTTP_AUTOCERT_KEY_P256);
+    good.pqc = 1;
+    replaceable(REFUSED_HOST, &good, NGX_OK, NULL);
+    CHECK(library_checks == 1);
+    BIO_free(good.bio);
+
+    check_step = "PQ order: no answer";
+    fail_ssl_new = 1;
+    replaceable(REFUSED_HOST, &bad, NGX_ERROR, "(out of memory); not storing");
+    fail_ssl_new = 0;
+    replaceable_faults(&bad, &fail_pool_at, 1);
+    replaceable_faults(&bad, &fail_key_at, 1);
+    replaceable_faults(&bad, &fail_x509_at, 4);
+    fail_pool_at = 1;
+    replaceable(REFUSED_HOST, &bad, NGX_ERROR, "(out of memory); not storing");
+
+    check_step = "PQ order: cache full";
+    pq_offset = NGX_AUTOCERT_PQ_CACHE_BYTES_MAX - ngx_autocert_cache_pq_bytes;
+    ngx_autocert_cache_pq_bytes += pq_offset;
+    replaceable(REFUSED_HOST, &bad, NGX_ERROR,
+                "(PQ cache byte budget full); not storing");
+    ngx_autocert_cache_pq_bytes -= pq_offset;
+    pq_offset = 0;
+
+    /* A working one renamed over the opened one is found by a second look. */
+    check_step = "PQ order: stored one replaced while opening";
+    write_pq_file("pqnext", "standalone", "standalone", REFUSED_HOST,
+                  REFUSED_HOST, 0);
+    snprintf(next, sizeof(next), "%s/.pqc/pqnext/standalone", root);
+    snprintf(path, sizeof(path), "%s/.pqc/%s/standalone", root, REFUSED_HOST);
+    pq_swap_from = next;
+    pq_swap_to = path;
+    pq_swaps = 0;
+    replaceable(REFUSED_HOST, &bad, NGX_DECLINED, NOT_STORED);
+    CHECK(pq_swaps == 1);
+    snprintf(next, sizeof(next), "%s/.pqc/pqnext", root);
+    CHECK(rmdir(next) == 0);
+
+    check_step = "PQ order: stored one refused";
+    store_pq(1, 0);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
+    check_step = "PQ order: stored one expired";
+    store_pq(0, time(NULL) - 10);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
+    check_step = "PQ order: none stored";
+    remove_pq_snapshot(REFUSED_HOST);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
+    CHECK(log_lines == 1);
+
+    /* The loads for the answer charge nothing to the cache. */
+    CHECK(ngx_autocert_cache_pq_bytes == bytes);
+    check_tally();
+    store_pq(0, 0);
+
+done:
+
+    check_step = NULL;
+    vhost.pq_load = 0;
+    remove_pq_snapshot(REFUSED_HOST);
+    EVP_PKEY_free(bad.key);
+    BIO_free(bad.bio);
+    puts("PASS refused PQ snapshot: the held one stays, final for the file; "
+         "order side keeps a working stored one");
+}
+
+/*
+ * MAGNOLIA-LEAF-NOT-SERVED, order side: a restarted server has only the store,
+ * so a pair the TLS library refuses may not replace a stored one that works.
+ */
+static void
+check_replaceable(void)
+{
+    static const char wildcard[] = "*.example.com";
+    ngx_str_t configured = ngx_string(REFUSED_HOST), id = str(wildcard);
+    ngx_array_t *names = ctx.names, own = { .elts = &configured, .nelts = 1 };
+    SSL_CTX *strict = SSL_CTX_new(TLS_method());
+    EVP_PKEY *rsa = ngx_http_autocert_key_generate(NGX_HTTP_AUTOCERT_KEY_RSA2048);
+    issued_t bad, good, bad_rsa;
+    ngx_conf_t cf;
+    u_char seg[NGX_AUTOCERT_DOMAIN_SEG_MAX];
+    size_t len;
+    X509 *cert;
+    unsigned fault;
+    char path[512], away[512];
+
+    CHECK(strict != NULL && rsa != NULL);
+    SSL_CTX_set_security_level(strict, 2);  /* as distributions set it */
+    ngx_memzero(&cf, sizeof(cf));
+    cf.pool = ngx_create_pool(4096, &log_object);
+    CHECK(cf.pool != NULL);
+    ctx.contexts = ngx_array_create(cf.pool, 1,
+                                    sizeof(ngx_autocert_serve_context_t));
+    CHECK(ctx.contexts != NULL);
+    serve_context(&cf, strict, REFUSED_HOST, NULL);
+    ngx_autocert_serve_reload();
+    ctx.names = &own;
+    serve_ctx = strict;
+    connection_log.log_level = NGX_LOG_WARN;
+
+    cert = issued_leaf(leaf_key, 301, 0);
+    issued_pem(&good, cert, leaf_key, NGX_HTTP_AUTOCERT_KEY_P256);
+    X509_free(cert);
+    cert = issued_leaf(leaf_key, 302, 1);
+    issued_pem(&bad, cert, leaf_key, NGX_HTTP_AUTOCERT_KEY_P256);
+    X509_free(cert);
+    cert = issued_leaf(rsa, 303, 1);
+    issued_pem(&bad_rsa, cert, rsa, NGX_HTTP_AUTOCERT_KEY_RSA2048);
+    X509_free(cert);
+
+    check_step = "order: none stored";
+    replaceable(REFUSED_HOST, &bad, NGX_DONE,
+                "refuses the new certificate for \"" REFUSED_HOST
+                "\" (ca md too weak)" NONE_WORKS);
+    CHECK(log_lines == 1 && library_checks == 1);
+
+    check_step = "order: stored one works";
+    store_pair(0, leaf_key, 304, 0);
+    replaceable(REFUSED_HOST, &bad, NGX_DECLINED,
+                "refuses the new certificate for \"" REFUSED_HOST
+                "\" (ca md too weak)" NOT_STORED);
+    CHECK(log_lines == 1);
+
+    /* One the library takes: no line, and the store is not looked at. */
+    check_step = "order: accepted";
+    track_chain = 1;
+    chain_opens = 0;
+    replaceable(REFUSED_HOST, &good, NGX_OK, NULL);
+    CHECK(chain_opens == 0 && library_checks == 1);
+    track_chain = 0;
+
+    check_step = "order: no serving side";
+    id = str(REFUSED_HOST);
+    log_lines = library_checks = 0;
+    CHECK(ngx_autocert_serve_replaceable(NULL, &id, bad.key_type, 0,
+                                         &bad.chain, bad.key, &connection_log)
+          == NGX_OK);
+    CHECK(log_lines == 0 && library_checks == 0);
+
+    check_step = "order: no answer";
+    fail_ssl_new = 1;
+    replaceable(REFUSED_HOST, &bad, NGX_ERROR,
+                "cannot check whether the new certificate for \"" REFUSED_HOST
+                "\" can replace the stored one (out of memory); not storing");
+    CHECK(log_lines == 1);
+    fail_ssl_new = 0;
+    fail_bio_at = 1;
+    replaceable(REFUSED_HOST, &bad, NGX_ERROR, "cannot check whether");
+    fail_sk_at = 1;
+    replaceable(REFUSED_HOST, &bad, NGX_ERROR, "cannot check whether");
+    replaceable_faults(&bad, &fail_pool_at, 1);
+    replaceable_faults(&bad, &fail_key_at, 1);
+    replaceable_faults(&bad, &fail_x509_at, 4);
+    replaceable_faults(&bad, &fail_match_at, 1);
+    replaceable_faults(&bad, &fail_parse_at, 4);    /* leaf, then its path */
+    fail_pubkey_at = 3;             /* undecoded, and no memory to compare */
+    fail_encode_at = 1;
+    replaceable(REFUSED_HOST, &bad, NGX_ERROR, "cannot check whether");
+    CHECK(fail_pubkey_at == 0 && fail_encode_at == 0);
+    track_chain = 1;
+    chain_fault = CHAIN_STAT_ERROR;
+    replaceable(REFUSED_HOST, &bad, NGX_ERROR, "cannot check whether");
+    chain_fault = CHAIN_READ_ERROR;
+    replaceable(REFUSED_HOST, &bad, NGX_ERROR, "cannot check whether");
+    chain_fault = 0;
+    track_chain = 0;
+
+    check_step = "order: stored key cannot be read";
+    for (fault = KEY_OPEN_ERROR; fault <= KEY_READ_ERROR; fault++) {
+        key_fault = fault;
+        replaceable(REFUSED_HOST, &bad, NGX_ERROR, "cannot check whether");
+        CHECK(key_fault == KEY_OK && key_fault_fd == -1);
+    }
+    replaceable(REFUSED_HOST, &bad, NGX_DECLINED, NOT_STORED);
+
+    check_step = "order: stored one cannot be opened";
+    snprintf(path, sizeof(path), "%s/%s/fullchain.pem", root, REFUSED_HOST);
+    CHECK(unlink(path) == 0 && symlink("fullchain.pem", path) == 0);
+    replaceable(REFUSED_HOST, &bad, NGX_ERROR, "cannot check whether");
+    CHECK(unlink(path) == 0);
+
+    check_step = "order: other key type";
+    store_pair(0, leaf_key, 305, 0);
+    replaceable(REFUSED_HOST, &bad_rsa, NGX_DONE, NONE_WORKS);
+    store_pair(1, rsa, 306, 0);
+    replaceable(REFUSED_HOST, &bad_rsa, NGX_DECLINED, NOT_STORED);
+
+    check_step = "order: stored one expired";
+    issued_end = -10;
+    store_pair(0, leaf_key, 307, 0);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
+
+    check_step = "order: stored one refused";
+    store_pair(0, leaf_key, 308, 1);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
+
+    /* The store names a wildcard's directory differently. */
+    check_step = "order: wildcard";
+    store_pair(0, leaf_key, 309, 0);
+    id = str(wildcard);
+    len = ngx_autocert_fs_segment(seg, sizeof(seg), &id);
+    CHECK(len != 0);
+    snprintf(path, sizeof(path), "%s/%s", root, REFUSED_HOST);
+    snprintf(away, sizeof(away), "%s/%.*s", root, (int) len, seg);
+    CHECK(rename(path, away) == 0);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
+    replaceable(wildcard, &bad, NGX_DECLINED, NOT_STORED);
+    CHECK(rename(away, path) == 0);
+
+    check_replaceable_pq();
+
+    check_step = NULL;
+    connection_log.log_level = 0;
+    ngx_cached_time->sec += 61;     /* past the log limit */
+    serve_ctx = NULL;
+    ngx_autocert_serve_reload();
+    ctx.names = names;
+    ctx.contexts = NULL;
+    ngx_destroy_pool(cf.pool);
+    SSL_CTX_free(strict);
+    EVP_PKEY_free(rsa);
+    BIO_free(good.bio);
+    BIO_free(bad.bio);
+    BIO_free(bad_rsa.bio);
+    snprintf(path, sizeof(path), "%s/%s/fullchain.rsa.pem", root,
+             REFUSED_HOST);
+    CHECK(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/%s/privkey.rsa.pem", root, REFUSED_HOST);
+    CHECK(unlink(path) == 0);
+    remove_leaf(REFUSED_HOST);
+    puts("PASS refused leaf, order side: a working stored one stays, no "
+         "answer is no permission");
+}
+
 int main(void)
 {
     ngx_shm_zone_t zone;
@@ -5889,6 +6940,8 @@ int main(void)
     check_pq_variants();
     check_pq_select();
     check_slot_drop();
+    check_refused_leaf();
+    check_replaceable();
     ngx_autocert_serve_reload();
     SSL_CTX_free(pqs_seed_ctx);
     SSL_CTX_free(ssl_ctx);

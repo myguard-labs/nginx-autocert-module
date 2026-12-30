@@ -76,6 +76,14 @@ EVP_PKEY_paramgen(EVP_PKEY_CTX *ctx, EVP_PKEY **pkey)
     return 0;
 }
 
+int
+EVP_PKEY_is_a(const EVP_PKEY *pkey, const char *name)
+{
+    (void) pkey;
+    (void) name;
+    return 0;
+}
+
 void EVP_PKEY_free(EVP_PKEY *pkey) { (void) pkey; }
 void EVP_PKEY_CTX_free(EVP_PKEY_CTX *ctx) { (void) ctx; }
 

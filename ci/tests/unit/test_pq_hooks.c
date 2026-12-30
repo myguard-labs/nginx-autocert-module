@@ -38,7 +38,14 @@ static unsigned  failures;
 #undef ngx_time
 #define ngx_time() fake_now
 #undef ngx_log_error
-#define ngx_log_error(...)
+#define ngx_log_error(...) log_ignored(__VA_ARGS__)
+
+static void
+log_ignored(ngx_uint_t level, ...)
+{
+    (void) level;
+}
+
 #undef ngx_log_debug1
 #define ngx_log_debug1(...)
 #undef ngx_log_debug2
@@ -123,25 +130,32 @@ static struct {
 
 /* Modelled store: one snapshot, and what a leaf comparison says about it. */
 static time_t      snapshot_nb, snapshot_na;
+static const char *stored_alg = "ML-DSA-65";   /* named in its header */
 static ngx_int_t   same_cert_result;
+static ngx_uint_t  backoff_cleared;    /* else the last call took a step */
 static ngx_int_t   start_result;
 
 static ngx_int_t
 ngx_autocert_pq_snapshot_validity(ngx_str_t *path, ngx_str_t *seg,
-    time_t *not_before, time_t *not_after, ngx_log_t *log)
+    time_t *not_before, time_t *not_after, const ngx_autocert_mldsa_t **alg,
+    ngx_log_t *log)
 {
     (void) path;
     (void) seg;
     (void) log;
     *not_before = snapshot_nb;
     *not_after = snapshot_na;
+    *alg = ngx_autocert_mldsa_by_name((const u_char *) stored_alg,
+                                      strlen(stored_alg));
     return NGX_OK;
 }
 
 static void
 ngx_autocert_pqc_unstorable(ngx_cycle_t *cycle, ngx_str_t *name,
-    ngx_autocert_pqc_attempt_t *attempt, const char *why)
+    const ngx_autocert_mldsa_t *alg, ngx_autocert_pqc_attempt_t *attempt,
+    const char *why)
 {
+    (void) alg;
     (void) cycle;
     (void) name;
     (void) attempt;
@@ -192,15 +206,44 @@ ngx_autocert_backoff_update(ngx_autocert_backoff_t *backoff, ngx_uint_t index,
     ngx_uint_t success)
 {
     (void) index;
-    (void) success;
+    backoff_cleared = success;
     backoff->next_eligible = fake_now + 3600;
 }
+
+static ngx_int_t  conf_result = NGX_OK;
 
 ngx_int_t
 ngx_autocert_get_conf(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
 {
     (void) cycle;
     ngx_str_set(&acf->path, "/store");
+    acf->serve = &conf_result;      /* only its address is used */
+    return conf_result;
+}
+
+/* What the serving side answers about an issued pair, and what it was asked. */
+static ngx_int_t   replaceable;
+static ngx_uint_t  replaceable_asked, replaceable_pqc, published;
+
+ngx_int_t
+ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id, ngx_uint_t key_type,
+    ngx_uint_t pqc, const ngx_str_t *chain_pem, EVP_PKEY *key, ngx_log_t *log)
+{
+    (void) key_type; (void) key; (void) log;
+    CHECK(serve == &conf_result && id->len == 2 && chain_pem->len == 5,
+          "asks the serving side about the order's name and chain");
+    CHECK(published == 0, "asks before it publishes");
+    replaceable_asked++;
+    replaceable_pqc = pqc;
+    return replaceable;
+}
+
+ngx_int_t
+ngx_autocert_order_publish_pq(ngx_autocert_order_t *order, ngx_uint_t variant,
+    const ngx_autocert_pqc_validation_t *validation)
+{
+    (void) order; (void) variant; (void) validation;
+    published++;
     return NGX_OK;
 }
 
@@ -281,6 +324,7 @@ complete(ngx_int_t rc)
     order.log = &test_log;
     order.domain = name;
     order.pqc_created = 1;
+    order.pqc_alg = ca_state.entry->pqc_alg;
     ngx_autocert_order = &order;
     ngx_autocert_pqc_index = 1;
     ngx_autocert_pqc_complete(&order, rc);
@@ -339,6 +383,72 @@ renewal_info(ngx_uint_t status, ngx_autocert_ari_classic_t *classic)
 }
 
 
+/* One candidate: its result, and whether it was asked about and published. */
+static void
+candidate(ngx_autocert_order_t *order, ngx_uint_t variant, ngx_int_t answer,
+    ngx_int_t want, ngx_uint_t asked, ngx_uint_t publishes, const char *what)
+{
+    replaceable = answer;
+    replaceable_asked = replaceable_pqc = published = 0;
+    CHECK(ngx_autocert_pqc_candidate(order, variant, NULL) == want
+          && replaceable_asked == asked && published == publishes
+          && replaceable_pqc == asked
+          && (!asked || order->unservable == (answer == NGX_DONE)), what);
+}
+
+/* A snapshot the TLS library refuses does not replace one that works. */
+static void
+check_candidates(const ngx_autocert_mldsa_t *alg)
+{
+    ngx_autocert_order_t  order;
+
+    ngx_memzero(&order, sizeof(order));
+    order.data = &cycle;
+    order.pqc = 1;
+    order.pqc_alg = alg;
+    ngx_str_set(&order.domain, "pq");
+    ngx_str_set(&order.cert_chain, "chain");
+
+    candidate(&order, 0, NGX_DONE, NGX_OK, 1, 1,
+              "refused, but none works: published");
+    candidate(&order, 0, NGX_OK, NGX_OK, 1, 1, "accepted: published");
+    candidate(&order, 0, NGX_DECLINED, NGX_ERROR, 1, 0, "refused: kept back");
+    candidate(&order, 0, NGX_ERROR, NGX_ERROR, 1, 0, "no answer: kept back");
+    candidate(&order, 1, NGX_DECLINED, NGX_OK, 0, 1, "alternate: not asked");
+    conf_result = NGX_ERROR;
+    candidate(&order, 0, NGX_OK, NGX_ERROR, 0, 0, "no configuration: kept back");
+    conf_result = NGX_OK;
+}
+
+/* Its answer about a classical pair: a refusal, which ends the order for days,
+ * is told apart from no answer. */
+static void
+check_storable(void)
+{
+    ngx_autocert_order_t  order;
+
+    ngx_memzero(&order, sizeof(order));
+    order.data = &cycle;
+    ngx_str_set(&order.domain, "ec");
+    ngx_str_set(&order.cert_chain, "chain");
+    published = 0;
+
+    replaceable = NGX_DECLINED;
+    CHECK(ngx_autocert_order_storable(&order) == NGX_DECLINED,
+          "a refused classical pair is declined");
+    replaceable = NGX_ERROR;
+    CHECK(ngx_autocert_order_storable(&order) == NGX_ERROR,
+          "no answer about a classical pair is an error");
+    replaceable = NGX_DONE;
+    CHECK(ngx_autocert_order_storable(&order) == NGX_OK && order.unservable,
+          "a refused pair is stored when none works");
+    replaceable = NGX_DECLINED;
+    conf_result = NGX_ERROR;
+    CHECK(ngx_autocert_order_storable(&order) == NGX_ERROR,
+          "no configuration is no refusal");
+    conf_result = NGX_OK;
+}
+
 int
 main(void)
 {
@@ -358,6 +468,7 @@ main(void)
     ca_state.entry = &entry;
     ca_state.account_live = 1;
     ngx_str_set(&entry.pqc_profile, "tlsserver");
+    entry.pqc_alg = ngx_autocert_mldsa_by_name((const u_char *) "ML-DSA-65", 9);
     ca_state.pqc = &attempt;
     cycle.log = &test_log;
     snapshot_nb = fake_now - 86400;
@@ -365,6 +476,14 @@ main(void)
 
     /* Without a metrics zone the hooks do nothing. */
     complete(NGX_OK);
+    CHECK(backoff_cleared, "a fresh snapshot of the ordered algorithm clears");
+    /* PQC-24a: an order that left the other algorithm stored must wait. */
+    stored_alg = "ML-DSA-44";
+    complete(NGX_OK);
+    CHECK(!backoff_cleared && attempt.next_due == 0,
+          "the other algorithm still stored takes a backoff step");
+    stored_alg = "ML-DSA-65";
+    ngx_memzero(&attempt, sizeof(attempt));
     renewal_info(200, NULL);
 
     if (ngx_autocert_metrics_table_init(&table) != NGX_OK) {
@@ -425,16 +544,19 @@ main(void)
     attempt.ari_at = fake_now;
 
     same_cert_result = NGX_OK;
-    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, &attempt)
+    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, entry.pqc_alg, &attempt)
           == NGX_AUTOCERT_PQC_DUE, "the hinted leaf is due");
     CHECK(window(start, end, snapshot_nb, snapshot_na),
           "and keeps its window");
 
     same_cert_result = NGX_DECLINED;
-    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, &attempt)
+    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, entry.pqc_alg, &attempt)
           == NGX_AUTOCERT_PQC_NOT_DUE, "another leaf is not due");
     CHECK(window(0, 0, 0, 0), "a dropped hint clears the window");
     CHECK(counts(1, 2, 1), "window hooks leave the counters alone");
+
+    check_candidates(entry.pqc_alg);
+    check_storable();
 
     if (failures != 0) {
         printf("%u PQ metric hook checks failed\n", failures);

@@ -245,6 +245,20 @@ C
             "$static autocert_pqc_profile https://acme.example.test/directory p ML-DSA-65;
              server { $managed autocert_ca https://acme.example.test/directory; }" \
             '"autocert_pqc_profile" needs ML-DSA-65, which '
+        check_hidden ML-DSA-44 profile-no-mldsa44 reject \
+            "$static autocert_pqc_profile https://acme.example.test/directory p ML-DSA-44;
+             server { $managed autocert_ca https://acme.example.test/directory; }" \
+            '"autocert_pqc_profile" needs ML-DSA-44, which '
+        check_hidden ML-DSA-65 profile44-without-mldsa65 accept \
+            "$static autocert_pqc_profile https://acme.example.test/directory p ML-DSA-44;
+             server { $managed autocert_ca https://acme.example.test/directory; }" \
+            'test is successful'
+        # The account key stays ML-DSA-65.
+        check_hidden ML-DSA-65 rollover44-no-mldsa65 reject \
+            "$static autocert_pqc_profile https://acme.example.test/directory p ML-DSA-44;
+             autocert_pqc_account_rollover on;
+             server { $managed autocert_ca https://acme.example.test/directory; }" \
+            '"autocert_pqc_account_rollover" needs ML-DSA-65, which '
     fi
 fi
 

@@ -3544,7 +3544,10 @@ ngx_autocert_account_rollover_thread(void *data, ngx_log_t *log)
     ngx_autocert_tls_probe(NULL, NULL, &caps);
     ngx_autocert_rollover_key =
         NGX_AUTOCERT_TEST_ROLLOVER_FAULT("keygen")
-        ? NULL : ngx_http_autocert_mldsa65_key_generate(NULL, NULL, &caps);
+        ? NULL
+        : ngx_http_autocert_mldsa_key_generate(NULL, NULL, &caps,
+              ngx_autocert_mldsa_by_name((const u_char *) "ML-DSA-65",
+                                         sizeof("ML-DSA-65") - 1));
 }
 
 

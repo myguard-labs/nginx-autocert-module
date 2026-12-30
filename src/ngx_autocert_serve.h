@@ -54,16 +54,30 @@ void ngx_autocert_serve_reload(void);
 
 
 /*
- * PQC-11a: validity of the stored standalone ML-DSA-65 snapshot for store
+ * May the issued pair `chain_pem` and `key` replace the stored one of `id`?
+ * Not (NGX_DECLINED) when the TLS library refuses it for a server that can
+ * present the stored one. `serve` is the member of ngx_autocert_conf_t; with
+ * `pqc` the pair is the PQ standalone one. NGX_DONE: yes, although the library
+ * refuses it, as no stored one works. NGX_ERROR: no answer. Logs all three.
+ */
+ngx_int_t ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id,
+    ngx_uint_t key_type, ngx_uint_t pqc, const ngx_str_t *chain_pem,
+    EVP_PKEY *key, ngx_log_t *log);
+
+
+/*
+ * PQC-11a: validity of the stored standalone ML-DSA snapshot for store
  * segment `store` under store root `root`, read through the cache's strict
  * header parser. Worker 0 also checks once per file that the chain and key
- * load, unless the dates already make the name due. NGX_OK fills both times;
+ * load, unless the dates already make the name due. NGX_OK fills both times
+ * and, unless NULL, *alg with the algorithm of the stored key;
  * NGX_DECLINED: no usable snapshot; NGX_AGAIN: transient failure, retry later;
  * NGX_ABORT: the store key cannot name a snapshot path (unsafe key, path too
  * long).
  */
 ngx_int_t ngx_autocert_pq_snapshot_validity(ngx_str_t *root,
-    ngx_str_t *store, time_t *not_before, time_t *not_after, ngx_log_t *log);
+    ngx_str_t *store, time_t *not_before, time_t *not_after,
+    const ngx_autocert_mldsa_t **alg, ngx_log_t *log);
 
 /* In both functions *not_after is the earliest expiry of the leaf and the
  * stored intermediates; a version 1 snapshot records only the leaf's. */

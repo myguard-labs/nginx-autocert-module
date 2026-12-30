@@ -1,5 +1,13 @@
 Changes unreleased
 
+    *) Feature: "autocert_pqc_profile" also accepts ML-DSA-44 as the
+       algorithm of the certificate. Account keys are
+       unchanged.
+
+    *) Feature: a "notice" line now names the CA and the profile when the CA
+       does not list the autocert_pqc_profile profile, so no ML-DSA
+       certificate is ordered. It repeats at most with each new attempt.
+
     *) Bugfix: on Windows the driver lock file took the rights of the store
        directory, so an account that could read the store could lock the
        file and stop renewals. It is now open only to the file's owner, the
@@ -29,7 +37,11 @@ Changes unreleased
 
     *) Feature: a shared Redis store coordinates classical certificate renewal
        and distributes encrypted certificate records and HTTP-01 and
-       TLS-ALPN-01 challenge answers across hosts.
+       TLS-ALPN-01 challenge answers across hosts. At start, every ten
+       minutes and when the store is back after an outage, each host takes
+       newer certificates from the store and replaces records that are
+       missing, older or damaged with its own valid certificates. This needs
+       no order and no reachable CA.
 
     *) Feature: one start-up line at "notice" shows the OpenSSL version and
        whether it offers X25519MLKEM768, ML-DSA-65 and P-384; "nginx -t" now
@@ -50,7 +62,8 @@ Changes unreleased
        certificate is now renewed before the first certificate of its chain
        that clients need expires. If the CA sends a chain that ends early,
        the chain alone orders a new certificate only two days per key type
-       after the last one was issued, to stay within the limits of the CA.
+       after the last one was issued, to stay within the limits of the CA. With a
+       shared store, a chain repaired on one host reaches the others.
 
     *) Bugfix: a certificate that the CA issued and the module refused was
        ordered again after the ordinary retry hold, and again after every
@@ -751,6 +764,19 @@ Changes unreleased
     *) Change: stored ML-DSA certificates use a new file version. Existing
        files are still read, but an older module version refuses new ones,
        serves the classical certificate and orders again.
+
+    *) Bugfix: a new certificate that the TLS library refuses to present, for
+       example one with a signature algorithm it does not know, replaced the
+       working one, and every handshake for the name failed. The working
+       certificate now stays until it expires, and the error log gives the
+       library's reason. When only the EC or only the RSA certificate is
+       refused, the other one is served. Such a certificate is not stored
+       either while the stored one works: the order fails and is tried again
+       later, so a restarted server still has the working one. The same
+       holds for the standalone ML-DSA certificate, except on builds with
+       per-connection TLS credentials, where it is not checked. With the shared
+       Redis store, a refused certificate is not published, and a refused
+       record of another host does not replace a working one.
 
 
 Changes with the nginx-autocert-module 1.3.0                     10 Aug 2026

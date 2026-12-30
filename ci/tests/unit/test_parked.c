@@ -435,6 +435,14 @@ ngx_autocert_pqc_candidate(ngx_autocert_order_t *order, ngx_uint_t variant,
 }
 
 
+static ngx_int_t
+ngx_autocert_order_storable(ngx_autocert_order_t *order)
+{
+    (void) order;
+    return NGX_OK;
+}
+
+
 static void *
 test_alloc(size_t size, ngx_log_t *log)
 {

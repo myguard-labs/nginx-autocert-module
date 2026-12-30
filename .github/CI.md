@@ -214,7 +214,10 @@ backoff test reads retry times from the debug log. The experimental directives
 need `AUTOCERT_EXPERIMENTAL=1`, set the same way.
 
 The opt-in `ci/tests/e2e/magnolia-live.sh` fixture checks live EC and RSA
-issuance. It needs outbound HTTPS and Python 3 with the `cryptography` package.
+issuance, then tries a TLS handshake with each certificate. A library with MTC
+support must present it. One without (for example OpenSSL 3.5) must end the
+handshake, which the job reports as a warning and never as served. It needs
+outbound HTTPS and Python 3 with the `cryptography` package.
 nginx sends DNS queries to the literal nameservers in the runner's
 `/etc/resolv.conf`; they must resolve the CA hosts and be reachable. Set
 `MAGNOLIA_RESOLV_CONF` to another resolver file when needed. The fixture asks

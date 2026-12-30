@@ -12,7 +12,10 @@
  * A record, integers in network byte order:
  *
  *   header      "AC1", key ID (8), generation (16), notBefore (8),
- *               notAfter (8); plain text, authenticated
+ *               notAfter (8), leaf notAfter (8); plain text, authenticated.
+ *               notAfter is the first end on the path of the certificate. The
+ *               last field is 0 unless the certificate itself ends later: with
+ *               it every host knows when the scheduler finds it due.
  *   nonce       12 random bytes, fresh for every record
  *   sealed      three lengths (4 each), then name, key and chain
  *   tag         16 bytes
@@ -35,10 +38,10 @@
 #define NGX_AUTOCERT_SEAL_NONCE_LEN       12
 #define NGX_AUTOCERT_SEAL_TAG_LEN         16
 
-/* "AC1", key ID, generation, notBefore, notAfter */
+/* "AC1", key ID, generation, notBefore, notAfter, leaf notAfter */
 #define NGX_AUTOCERT_SEAL_HEADER_LEN                                          \
     (3 + NGX_AUTOCERT_SEAL_KEY_ID_LEN + NGX_AUTOCERT_SEAL_GENERATION_LEN      \
-     + 8 + 8)
+     + 8 + 8 + 8)
 
 #define NGX_AUTOCERT_SEAL_PREFIX_MAX      32
 #define NGX_AUTOCERT_SEAL_STORE_KEY_MAX   250   /* Memcached allows no more */
@@ -81,7 +84,8 @@ typedef struct {
     u_char      key_id[NGX_AUTOCERT_SEAL_KEY_ID_LEN];
     u_char      generation[NGX_AUTOCERT_SEAL_GENERATION_LEN];
     time_t      not_before;
-    time_t      not_after;
+    time_t      not_after;    /* the first end on the path */
+    time_t      leaf_after;   /* 0, or the later end of the leaf */
 } ngx_autocert_seal_header_t;
 
 
@@ -174,7 +178,8 @@ ngx_autocert_seal_rc_e ngx_autocert_seal_read_header(ngx_str_t *in,
     ngx_autocert_seal_header_t *header);
 
 /*
- * Whether certificate a replaces b: a later notBefore, or on a tie the higher
+ * Whether certificate a replaces b: a later notBefore, on a tie the later end
+ * of the path (the same certificate with a repaired chain), then the higher
  * generation. A certificate from the local store has no generation; leave it
  * zero, and the shared one wins the tie.
  */

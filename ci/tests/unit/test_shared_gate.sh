@@ -28,17 +28,19 @@ driver="$root/src/ngx_autocert_driver.c"
 	sed -n '/^#define NGX_AUTOCERT_BACKOFF_BASE    60/p
 		/^#define NGX_AUTOCERT_KICK[[:space:]]/p
 		/^#define NGX_AUTOCERT_PQC_\(DECLINED_HOLD\|UNKNOWN_RETRY\)[[:space:]]/p' "$driver"
+	awk '/^typedef struct \{$/{block=""} {block=block $0 "\n"}
+		/^} ngx_autocert_(pqc_attempt|order_answer|walk_name)_t;/{printf "%s", block}' "$driver"
 	sed -n '/^#define NGX_AUTOCERT_BACKOFF_MAXSHIFT/,/^#define NGX_AUTOCERT_SHARED_TELL/p' "$driver"
 	sed -n '/^#define NGX_AUTOCERT_PARKED_MAX[[:space:]]/,/^} ngx_autocert_parked_t;/p' "$driver"
 	# The new-order window of runtime names.
 	sed -n '/^#define NGX_AUTOCERT_RT_ORDER_MAX[[:space:]]/,/^static time_t   ngx_autocert_rt_order_ring/p' "$driver"
 	awk '/^typedef struct \{$/{block=""} {block=block $0 "\n"}
-		/^} ngx_autocert_(pqc_attempt|order_answer|rt_fail)_t;/{printf "%s", block}' "$driver"
+		/^} ngx_autocert_rt_fail_t;/{printf "%s", block}' "$driver"
 	sed -n '/^#define NGX_AUTOCERT_RT_ARI_BUCKETS[[:space:]]/,/^static ngx_autocert_rt_ari_t  \*ngx_autocert_rt_ari;/p' "$driver"
 	awk '/^static struct \{$/{block=""} {block=block $0 "\n"}
 		/^} ngx_autocert_(runtime_scan|shared_told);/{printf "%s", block}' "$driver"
 } >"$build/shared_gate_defs.inc"
-for want in 'BACKOFF_BASE ' 'SHARED_TELL ' ' ngx_autocert_parked_t;' ' ngx_autocert_shared_told;' \
+for want in 'BACKOFF_BASE ' 'SHARED_TELL ' ' ngx_autocert_parked_t;' ' ngx_autocert_walk_name_t;' ' ngx_autocert_shared_told;' \
 	' ngx_autocert_rt_fail_t;' \
 	'RT_ORDER_WINDOW' ' ngx_autocert_runtime_scan;' '\*ngx_autocert_rt_ari;'; do
 	grep -q "$want" "$build/shared_gate_defs.inc"
@@ -47,7 +49,7 @@ done
 	slice "$root/src/ngx_autocert_seal.c" seal_newer
 	slice "$driver" backoff_delay backoff_update backoff_record backoff_hold \
 		sched_classic_note sched_past_mark sched_turn_done \
-		shared_later shared_tell shared_local shared_gate \
+		key_type_count shared_dates shared_later shared_tell shared_local shared_gate \
 		order_claim order_may_commit own_token order_share_done \
 		order_share order_share_confirmed order_share_ready \
 		order_unshare order_refusal_wait start_order_for \
@@ -55,6 +57,9 @@ done
 		pqc_pause pqc_resume pqc_complete order_publish order_drop_slot order_end_claim \
 		order_complete order_held \
 		order_imported order_issued shared_import shared_claimed \
+		walk_names walk_may walk_check walk_local walk_import walk_presentable walk_load
+	sed -n '/^static ngx_autocert_shared_walk_cb_t /,/^};/p' "$driver"
+	slice "$driver" \
 		driver_arm driver_drop_shared driver_drop_order \
 		driver_exit_process driver_reload
 } >"$build/shared_gate.inc"
