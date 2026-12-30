@@ -119,6 +119,8 @@ On every change it runs:
   `AUTOCERT_EXPERIMENTAL=1` for nginx and Angie.
 - **Unit tests**, once plain and once with ASan and UBSan, so that sanitizer
   findings show on the pull request and not only in the weekly soak.
+  Both jobs install a Redis server and set `SHARED_STORE_REDIS=1`, so the Lua
+  scripts of the shared store run against it. Without Redis the job fails.
 - **End-to-end tests** of nginx against the Pebble test CA. The cases run one
   after another because their port ranges overlap.
 
@@ -135,8 +137,10 @@ a second run of the HTTP-01 authority test with `autocert on` also set on the
 comparison server (`AC_AUTHORITY_AUTOCERT_ON=1`). Its "must not leak"
 assertions then have to flip, which shows that they are wired to something.
 
-Local equivalent: `bash ci/tests/unit/run.sh` (add `SANITIZE=1` for ASan and
-UBSan), `bash ci/tests/e2e/run-all.sh` with `SERVER_BIN` set (needs Docker for Pebble).
+Local equivalent: `bash ci/tests/unit/run.sh` (add `SHARED_STORE_REDIS=1` to
+run the Lua scripts, which needs `redis-server`; add `SANITIZE=1` for ASan and
+UBSan), `bash ci/tests/e2e/run-all.sh` with `SERVER_BIN` set (needs Docker for
+Pebble and `redis-server` for the shared store cases).
 
 ## `security-scanners.yml`
 

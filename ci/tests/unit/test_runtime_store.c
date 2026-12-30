@@ -26,6 +26,7 @@ static int test_renameat(int, const char *, int, const char *);
 #include "ngx_http_autocert_conf.h"
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_requests.h"
+#include "ngx_autocert_shared_store.h"
 #include "ngx_autocert_metrics.h"
 #include <openssl/crypto.h>
 #include <openssl/err.h>
@@ -50,8 +51,9 @@ static const char *fail_leaf;
 static unsigned write_faults, swap_faults;
 static int decline_swap;
 static int fail_move, fail_readdir;
+static unsigned fail_read_after;    /* 1: reads fail; N: after N - 1 files */
 static unsigned kept_logs, stuck_logs, read_logs;
-static int fail_unlink, last_log_err, fail_aside;
+static int fail_unlink, last_log_err, fail_aside, read_errno;
 static unsigned aside_err_logs;
 static int aside_errno;
 static unsigned left_logs, left_out_kept_logs, file_syncs;
@@ -96,7 +98,10 @@ test_log(int err, const char *fmt, ...)
     last_log_err = err;
     kept_logs += strstr(fmt, "kept with its remaining files") != NULL;
     stuck_logs += strstr(fmt, "cannot be moved aside") != NULL;
-    read_logs += strstr(fmt, "read staging") != NULL;
+    if (strstr(fmt, "read staging") != NULL) {
+        read_logs++;
+        read_errno = err;
+    }
     left_logs += strstr(fmt, "cannot link or copy") != NULL;
     copy_logs += strstr(fmt, "hard link refused") != NULL;
     left_out_kept_logs += strstr(fmt, "files left out of") != NULL;
@@ -338,6 +343,22 @@ test_fdopendir(int fd)
     return ngx_autocert_fdopendir(fd);
 }
 
+static ngx_autocert_dirent_t *
+test_readdir(ngx_autocert_dir_t *dh)
+{
+    ngx_autocert_dirent_t  *de;
+
+    if (fail_read_after == 1) {
+        errno = EIO;
+        return NULL;
+    }
+    de = ngx_autocert_readdir(dh);
+    if (fail_read_after > 1 && de != NULL && de->d_name[0] != '.') {
+        fail_read_after--;
+    }
+    return de;
+}
+
 #undef ngx_pnalloc
 #define ngx_pnalloc(pool, size) test_alloc(pool, size)
 #undef ngx_log_error
@@ -355,6 +376,7 @@ test_fdopendir(int fd)
 #define ngx_autocert_renameat2 test_renameat2
 #endif
 #define ngx_autocert_fdopendir test_fdopendir
+#define ngx_autocert_readdir test_readdir
 #define ngx_autocert_unlinkat test_unlinkat
 #define ngx_autocert_linkat test_linkat
 #define ngx_autocert_openat test_openat
@@ -377,7 +399,23 @@ test_fdopendir(int fd)
 #define ngx_quit 0
 #define ngx_terminate 0
 #define ngx_exiting 0
-typedef struct { time_t pqc_retry_after; } ngx_autocert_ca_state_t;
+/* The end of an order with a claim is in test_shared_gate.c. */
+#define ngx_autocert_backoff_delay(fails) ((void)(fails), 0)
+#define ngx_autocert_order_publish(order) ((void)(order))
+#define ngx_autocert_shared_hold(sh, ms, fails) \
+    ((void)(sh), (void)(ms), (void)(fails))
+typedef struct {
+    time_t      next_eligible;
+    ngx_uint_t  fails;
+} ngx_autocert_backoff_t;
+typedef struct {
+    time_t                   pqc_retry_after;
+    ngx_autocert_backoff_t  *backoff;
+    ngx_uint_t               backoff_n;
+} ngx_autocert_ca_state_t;
+static ngx_uint_t ngx_autocert_order_claimed;
+static ngx_autocert_shared_t *ngx_autocert_shared;
+static ngx_autocert_shared_job_t ngx_autocert_order_job;
 static ngx_autocert_ca_state_t ca_state;
 static ngx_autocert_account_t account;
 static ngx_autocert_ca_state_t *ngx_autocert_ca_states = &ca_state;
@@ -1047,6 +1085,7 @@ start_store(ngx_autocert_order_t *order, ngx_cycle_t *cycle, char *path,
     }
     init_order(order, cycle, path, certbot, 0);
     kept_logs = stuck_logs = read_logs = 0;
+    read_errno = 0;
     left_logs = left_out_kept_logs = foreign_count = 0;
     return container_fd(path, certbot);
 }
@@ -1673,6 +1712,53 @@ check_pair(int cfd, const char *dir, int rsa, unsigned n)
     check_kept(cfd, in_dir(dir, pair_name[rsa][1]), chain);
 }
 
+/* A read error after one of two files has moved: neither file is lost, the new
+ * pair stays live, and the next store moves the other file. */
+static void
+test_read_error(char *path, int certbot, ngx_cycle_t *cycle)
+{
+    static const char    *files[] = {"README", "NOTES"};
+    ngx_autocert_order_t  order;
+    unsigned              before = failures;
+    int                   cfd = start_store(&order, cycle, path, certbot);
+    int                   live[2], i;
+
+    store_pair(&order, cfd, 1, 0);
+    store_pair(&order, cfd, 0, 0);
+    write_text(cfd, LIVE "/README", "README");
+    write_text(cfd, LIVE "/NOTES", "NOTES");
+
+    fail_read_after = 2;
+    store_pair(&order, cfd, 0, 1);      /* checks the live pair */
+    CHECK(fail_read_after == 1, "one file was listed before the error");
+    fail_read_after = 0;
+
+    CHECK(read_logs == 1 && read_errno == EIO, "read error is logged");
+    CHECK(kept_logs == 0 && !exists(cfd, ASIDE), "staging is not set aside");
+    for (i = 0; i < 2; i++) {
+        live[i] = exists(cfd, in_dir(LIVE, files[i]));
+        CHECK(exists(cfd, in_dir(STAGE, files[i])) == !live[i],
+              "file is in one place");
+        if (live[i] || exists(cfd, in_dir(STAGE, files[i]))) {
+            check_text(cfd, in_dir(live[i] ? LIVE : STAGE, files[i]),
+                       files[i]);
+        }
+    }
+    CHECK(live[0] + live[1] == 1, "exactly one file has moved");
+    check_pair(cfd, LIVE, 1, 0);
+
+    store_pair(&order, cfd, 0, 2);
+    CHECK(!exists(cfd, STAGE) && !exists(cfd, ASIDE), "nothing left over");
+    for (i = 0; i < 2; i++) {
+        check_text(cfd, in_dir(LIVE, files[i]), files[i]);
+    }
+    check_pair(cfd, LIVE, 1, 0);
+    assert(close(cfd) == 0);
+    printf("TEST read-error-after-move-%s: %s\n",
+           certbot ? "certbot" : "secure",
+           failures == before ? "PASS" : "FAIL");
+}
+
 /* The swap is flushed before any old file goes, and a failed flush keeps them. */
 static void
 test_flush(char *path, int certbot, ngx_cycle_t *cycle)
@@ -1901,7 +1987,7 @@ test_ari_provenance(char *path, int certbot, ngx_cycle_t *cycle)
     ngx_autocert_order_t  order, renew;
     const ngx_str_t       dir = ngx_string("https://ca.example/directory");
     const ngx_str_t       kid = ngx_string("https://ca.example/account/1");
-    BIO                  *ec, *rsa;
+    BIO                  *ec, *rsa, *other;
     int                   cfd, fd;
 
     assert(mkdir(path, 0700) == 0);
@@ -1928,6 +2014,24 @@ test_ari_provenance(char *path, int certbot, ngx_cycle_t *cycle)
     CHECK(has_predecessor(&renew, "AQID.Kg"), "RSA predecessor uses RSA leaf");
     renew.key_type = NGX_HTTP_AUTOCERT_KEY_P256;
     CHECK(has_predecessor(&renew, "AQID.AIE"), "RSA renewal preserves EC provenance");
+
+    /* A certificate of another host may be of another account. */
+    order.key_type = NGX_HTTP_AUTOCERT_KEY_P256;
+    other = test_ari_chain(0, 130);
+    test_ari_use_chain(&order, other);
+    order.imported = 1;
+    CHECK(ngx_autocert_order_store(&order) == NGX_OK, "publish imported EC leaf");
+    CHECK(has_predecessor(&renew, NULL), "imported leaf is no predecessor");
+    renew.key_type = NGX_HTTP_AUTOCERT_KEY_RSA2048;
+    CHECK(has_predecessor(&renew, "AQID.Kg"), "EC import preserves RSA provenance");
+    renew.key_type = NGX_HTTP_AUTOCERT_KEY_P256;
+    order.imported = 0;
+    CHECK(ngx_autocert_order_store(&order) == NGX_OK, "publish own EC leaf");
+    CHECK(has_predecessor(&renew, "AQID.AII"), "own leaf after an import");
+    BIO_free(other);
+    test_ari_use_chain(&order, ec);
+    CHECK(ngx_autocert_order_store(&order) == NGX_OK, "publish first EC leaf");
+    CHECK(has_predecessor(&renew, "AQID.AIE"), "first EC leaf is back");
 
     ngx_str_set(&renew.directory_url, "https://other.example/directory");
     CHECK(has_predecessor(&renew, NULL), "another CA cannot use EC provenance");
@@ -2007,6 +2111,10 @@ main(int argc, char **argv)
         len = snprintf(path, sizeof(path), "%s/aside-%d", argv[1], certbot);
         assert(len >= 0 && len < (int) sizeof(path));
         test_kept_aside(path, certbot, &cycle);
+        len = snprintf(path, sizeof(path), "%s/read-error-%d", argv[1],
+                       certbot);
+        assert(len >= 0 && len < (int) sizeof(path));
+        test_read_error(path, certbot, &cycle);
         len = snprintf(path, sizeof(path), "%s/aside-err-%d", argv[1],
                        certbot);
         assert(len >= 0 && len < (int) sizeof(path));

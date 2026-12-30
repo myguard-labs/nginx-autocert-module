@@ -6,7 +6,8 @@
  * are served and when the next sweep is armed. Certificate reads, orders and
  * runtime work are modelled; the clock moves while an order or the runtime
  * pump runs. A CA whose account comes up late goes through the shipped
- * registration callback.
+ * registration callback. With a shared store the sweep waits at the next name
+ * until the last certificate is published.
  */
 #include <ngx_config.h>
 #include <ngx_core.h>
@@ -14,6 +15,7 @@
 #include "ngx_http_autocert_conf.h"
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_ari.h"
+#include "ngx_autocert_shared_store.h"
 #include <openssl/evp.h>
 #include <stdio.h>
 
@@ -33,6 +35,10 @@ static ngx_msec_t  delay;
 static unsigned    failures;
 static ngx_uint_t  has_pqc;        /* the CA has ML-DSA-65 names */
 static ngx_uint_t  ari_on;         /* its attempts want renewalInfo */
+static unsigned    reads[MAX_SLOTS];   /* of the stored pair, per slot */
+static ngx_uint_t  publishes;      /* each new certificate is published */
+static ngx_uint_t  publishing;     /* one is on its way to the shared store */
+static ngx_uint_t  registering;    /* the CA whose registration ends */
 
 #define CHECK(cond, message)                                                \
     do {                                                                    \
@@ -69,6 +75,8 @@ typedef struct {
     ngx_str_t    domain;
     void        *data;
     ngx_uint_t   key_type;
+    ngx_uint_t   refused;
+    ngx_log_t   *log;
 } ngx_autocert_order_t;
 
 typedef struct {
@@ -126,14 +134,15 @@ static struct {
     ngx_uint_t    index;
 } ngx_autocert_runtime_scan;
 static ngx_event_t               ngx_autocert_sched_timer;
+static ngx_autocert_shared_t    *ngx_autocert_shared;
 volatile ngx_msec_t              ngx_current_msec;
 ngx_uint_t  ngx_autocert_runtime_poll_order, ngx_autocert_sched_ca,
     ngx_autocert_sched_index, ngx_autocert_sched_kt,
     ngx_autocert_sched_cur_ca, ngx_autocert_sched_cur,
     ngx_autocert_sched_runtime, ngx_autocert_sched_mark_ca,
     ngx_autocert_sched_mark_index, ngx_autocert_sched_mark_kt,
-    ngx_autocert_sched_replayed, ngx_autocert_pqc_ca, ngx_autocert_pqc_index,
-    ngx_autocert_pqc_revisit;
+    ngx_autocert_sched_replayed, ngx_autocert_sched_waiting,
+    ngx_autocert_pqc_ca, ngx_autocert_pqc_index, ngx_autocert_pqc_revisit;
 time_t  ngx_autocert_sched_classic_at, ngx_autocert_sched_due_at,
     ngx_autocert_sched_window, ngx_autocert_sched_sweep_start,
     ngx_autocert_sched_hint, ngx_autocert_sched_classic_ari_wake,
@@ -142,6 +151,23 @@ time_t  ngx_autocert_sched_classic_at, ngx_autocert_sched_due_at,
 static void ngx_autocert_sched_pump(ngx_cycle_t *cycle);
 static void ngx_autocert_order_complete(ngx_autocert_order_t *done,
     ngx_int_t rc);
+
+static time_t
+ngx_autocert_order_refusal_wait(ngx_autocert_order_t *refused)
+{
+    (void) refused;
+    abort();
+}
+
+
+/* A refused order is in test_shared_gate.c. */
+static void
+ngx_autocert_order_held(ngx_autocert_order_t *refused, time_t until)
+{
+    (void) refused;
+    (void) until;
+    CHECK(0, "no order is refused here");
+}
 
 /* Each name is '0' + its first slot. */
 static ngx_uint_t
@@ -185,6 +211,7 @@ ngx_autocert_name_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 {
     (void) cycle;
     (void) acf;
+    reads[slot_of(name, key_type)]++;
     if (fake_now >= due_at[slot_of(name, key_type)]) {
         return 1;
     }
@@ -223,6 +250,9 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     (void) acf;
     (void) state;
     (void) pqc;
+    if (publishing) {
+        return NGX_DECLINED;
+    }
     if (start_result == NGX_OK) {
         CHECK(ngx_autocert_order == NULL, "one order at a time");
         order.domain = *name;
@@ -296,12 +326,19 @@ ngx_autocert_account_free(ngx_autocert_account_t *acct)
     (void) acct;
 }
 
-/* The end of the chain; both CAs of the late CA test are past it. */
+/* The next CA of the chain; its registration is not modelled. */
 static void
 ngx_autocert_bootstrap_ca(ngx_cycle_t *cycle, ngx_uint_t ca_idx)
 {
     (void) cycle;
-    CHECK(ca_idx == ngx_autocert_ca_states_n, "the last CA registered");
+    CHECK(ca_idx == registering + 1, "the chain goes on");
+}
+
+ngx_uint_t
+ngx_autocert_shared_publishing(ngx_autocert_shared_t *sh)
+{
+    CHECK(sh != NULL, "a session to ask");
+    return publishing;
 }
 
 #include "sched_rearm.inc"
@@ -314,6 +351,7 @@ ngx_autocert_order_complete(ngx_autocert_order_t *done, ngx_int_t rc)
             &ngx_autocert_ca_states[ngx_autocert_sched_cur_ca],
             ngx_autocert_sched_cur, rc == NGX_OK);
     }
+    publishing = publishes && rc == NGX_OK;
     ngx_autocert_order = NULL;
     ngx_autocert_sched_pump(done->data);
 }
@@ -375,18 +413,25 @@ layout(ngx_uint_t cas, ngx_uint_t n, ngx_uint_t nkt)
     runtime_left = 0;
 }
 
+/* The timer expires. */
 static void
-start_sweep(ngx_cycle_t *cycle, time_t takes)
+tick(ngx_cycle_t *cycle)
 {
     ngx_event_t  ev;
 
     ngx_memzero(&ev, sizeof(ev));
     ev.data = cycle;
-    sweep_takes = takes;
     delay = 0;
-    served[0] = '\0';
-    ngx_autocert_sched_timer.timer_set = 0;     /* it just expired */
+    ngx_autocert_sched_timer.timer_set = 0;
     ngx_autocert_sched_handler(&ev);
+}
+
+static void
+start_sweep(ngx_cycle_t *cycle, time_t takes)
+{
+    sweep_takes = takes;
+    served[0] = '\0';
+    tick(cycle);
 }
 
 static void
@@ -530,26 +575,27 @@ test_long_sweep(ngx_cycle_t *cycle, ngx_uint_t cas, ngx_uint_t n,
     CHECK(orders > total, "passed deadlines are served during the sweep");
 }
 
-/* The registration of the second CA ends. A failed rollover keyChange that
+/* The registration of the CA `registering` ends. A failed rollover keyChange that
  * stays uncertain ends like any other failure; the next kick confirms it. */
 static void
-second_ca(ngx_int_t rc, ngx_uint_t rollover)
+register_ca(ngx_int_t rc, ngx_uint_t rollover)
 {
-    static ngx_log_t        log;
-    ngx_autocert_account_t  acct;
+    static ngx_log_t          log;
+    ngx_autocert_account_t    acct;
+    ngx_autocert_ca_state_t  *state = &ca_state[registering];
 
     ngx_memzero(&acct, sizeof(acct));
     acct.log = &log;
-    acct.data = &ca_state[1];
+    acct.data = state;
     acct.key = EVP_PKEY_new();
     acct.answered = 1;
     acct.rollover_attempted = rollover;
     if (rc == NGX_OK) {
-        ca_state[1].account = &order;
+        state->account = &order;
     }
     ngx_autocert_account_done(&acct, rc);
-    CHECK(ca_state[1].account_live == (ngx_uint_t) (rc == NGX_OK),
-          "the account of the second CA");
+    CHECK(state->account_live == (ngx_uint_t) (rc == NGX_OK),
+          "the account of the CA");
     EVP_PKEY_free(acct.key);
 }
 
@@ -563,6 +609,7 @@ test_late_ca(ngx_cycle_t *cycle, ngx_uint_t rollover)
 
     printf("late CA%s\n", rollover ? " after a rollover" : "");
     ngx_autocert_cycle = cycle;
+    registering = 1;
     ngx_autocert_sched_timer.handler = ngx_autocert_sched_handler;
     for (i = 0; i < SLOTS; i++) {
         window[i] = LONG_TIME;
@@ -572,14 +619,14 @@ test_late_ca(ngx_cycle_t *cycle, ngx_uint_t rollover)
     layout(2, 1, 1);
     ca_state[1].account_live = 0;
     ca_state[1].account = NULL;
-    second_ca(NGX_ERROR, rollover);
+    register_ca(NGX_ERROR, rollover);
     CHECK(ca_state[1].rollover_attempted == rollover, "rollover remembered");
     ngx_memzero(due_at, sizeof(due_at));
     expect(cycle, 10, "0", "the dead CA is skipped");
     CHECK(delay == ceiling, "a dead CA does not shorten the interval");
     ngx_current_msec += 30 * 1000;
     fake_now += 30;
-    second_ca(NGX_OK, 0);
+    register_ca(NGX_OK, 0);
     CHECK(ngx_autocert_sched_timer.timer_set
           && ngx_autocert_sched_timer.timer.key
              == ngx_current_msec + NGX_AUTOCERT_SCHED_FLOOR,
@@ -591,13 +638,13 @@ test_late_ca(ngx_cycle_t *cycle, ngx_uint_t rollover)
     layout(2, 1, 1);
     ca_state[1].account_live = 0;
     ca_state[1].account = NULL;
-    second_ca(NGX_ERROR, rollover);
+    register_ca(NGX_ERROR, rollover);
     due_at[0] = fake_now + LONG_TIME;
     due_at[1] = 0;
     runtime_left = 1;
     start_sweep(cycle, 0);
     CHECK(strcmp(served, "R") == 0, "a sweep past the dead CA");
-    second_ca(NGX_OK, 0);
+    register_ca(NGX_OK, 0);
     CHECK(ngx_autocert_order != NULL && !ngx_autocert_sched_timer.timer_set,
           "a late CA leaves the running sweep alone");
     for (i = 0; ngx_autocert_order != NULL && i < 20; i++) {
@@ -616,13 +663,154 @@ test_late_ca(ngx_cycle_t *cycle, ngx_uint_t rollover)
     ngx_memzero(due_at, sizeof(due_at));
     start_sweep(cycle, 0);
     CHECK(strcmp(served, "0") == 0, "the order of the first CA runs");
-    second_ca(NGX_OK, 0);
+    register_ca(NGX_OK, 0);
     for (i = 0; ngx_autocert_order != NULL && i < 20; i++) {
         finish_order(10);
     }
     CHECK(strcmp(served, "01") == 0, "each name is ordered once");
 
     ngx_autocert_sched_timer.handler = NULL;
+}
+
+/* The order in flight ends, and its certificate is published. The sweep waits
+ * for that, for a second at a time. */
+static void
+finish_and_wait(const char *want)
+{
+    finish_order(10);
+    CHECK(publishing && ngx_autocert_order == NULL, "no order meanwhile");
+    CHECK(ngx_autocert_sched_timer.timer_set && delay == 1000,
+          "looked at again after a second");
+    CHECK(strcmp(served, want) == 0, "no name is passed");
+}
+
+/* While a certificate is published the shared store gives no claim. The sweep
+ * goes on at the same name after that, and reads no other certificate again. */
+static void
+test_publishing(ngx_cycle_t *cycle, ngx_uint_t cas, ngx_uint_t n,
+    ngx_uint_t nkt)
+{
+    static const char *const  want[] = { "0", "01", "012", "0123" };
+    const ngx_msec_t          ceiling = 12 * 60 * 60 * 1000;
+    ngx_uint_t                i, k;
+
+    ngx_autocert_shared = (ngx_autocert_shared_t *) &order;
+    publishes = 1;
+    for (i = 0; i < SLOTS; i++) {
+        window[i] = LONG_TIME;
+    }
+
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    ngx_memzero(reads, sizeof(reads));
+    start_sweep(cycle, 0);
+    for (i = 0; i < SLOTS - 1; i++) {
+        finish_and_wait(want[i]);
+        CHECK(slots[i + 1].next_eligible == 0, "the next name is not held");
+
+        ngx_memzero(reads, sizeof(reads));
+        tick(cycle);
+        CHECK(delay == 1000 && strcmp(served, want[i]) == 0,
+              "still publishing: another second");
+        publishing = 0;
+        tick(cycle);
+        CHECK(ngx_autocert_order != NULL && strcmp(served, want[i + 1]) == 0,
+              "the next name follows at once");
+        for (k = 0; k < SLOTS; k++) {
+            CHECK(reads[k] == (k == i + 1 ? 2 : 0),
+                  "only the name that waits is read again");
+        }
+    }
+    finish_order(10);
+    CHECK(ngx_autocert_order == NULL && delay == ceiling,
+          "nothing left to order: a regular interval");
+    publishing = 0;
+    due_at[0] = 0;
+    start_sweep(cycle, 0);
+    CHECK(strcmp(served, "0") == 0, "the next sweep starts at the first name");
+
+    /* An ML-DSA-65 order ends before the tick, and pumps. */
+    layout(cas, n, nkt);
+    for (i = 0; i < SLOTS; i++) {
+        due_at[i] = i < 2 ? 0 : fake_now + LONG_TIME;
+    }
+    start_sweep(cycle, 0);
+    finish_and_wait("0");
+    publishing = 0;
+    ngx_autocert_sched_rescan();
+    ngx_autocert_sched_pump(cycle);
+    CHECK(strcmp(served, "01") == 0, "it need not wait for the tick");
+    finish_order(10);
+    CHECK(ngx_autocert_order == NULL && delay == ceiling, "the sweep ends");
+    publishing = 0;
+    due_at[0] = 0;
+    start_sweep(cycle, 0);
+    CHECK(strcmp(served, "0") == 0, "and the next one is a new one");
+
+    /* A runtime poll starts an order while the sweep waits. */
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    start_sweep(cycle, 0);
+    finish_and_wait("0");
+    publishing = 0;
+    ngx_autocert_order = &order;
+    ngx_autocert_runtime_poll_order = 1;
+    tick(cycle);
+    CHECK(delay == 0 && strcmp(served, "0") == 0, "one order at a time");
+    ngx_autocert_order = NULL;
+    ngx_autocert_runtime_poll_order = 0;
+    ngx_memzero(reads, sizeof(reads));
+    tick(cycle);
+    CHECK(strcmp(served, "01") == 0 && reads[0] == 0,
+          "the sweep goes on after it");
+
+    /* The store is down, or another host has the claim: the name is held and
+     * the others get their turn. */
+    layout(cas, n, nkt);
+    ngx_memzero(due_at, sizeof(due_at));
+    start_result = NGX_DECLINED;
+    start_sweep(cycle, 0);
+    for (i = 0; i < SLOTS; i++) {
+        CHECK(slots[i].next_eligible >= fake_now + NGX_AUTOCERT_SHARED_WAIT,
+              "a claim that is refused holds the name");
+    }
+    CHECK(delay == NGX_AUTOCERT_SCHED_FLOOR, "until the next sweep");
+    start_result = NGX_OK;
+
+    publishes = 0;
+    ngx_autocert_shared = NULL;
+}
+
+/* A CA that the sweep has passed gets its account while the sweep waits. */
+static void
+test_publishing_late_ca(ngx_cycle_t *cycle)
+{
+    ngx_uint_t  i;
+
+    ngx_autocert_shared = (ngx_autocert_shared_t *) &order;
+    ngx_autocert_cycle = cycle;
+    ngx_autocert_sched_timer.handler = ngx_autocert_sched_handler;
+    registering = 0;
+    publishes = 1;
+
+    layout(2, 2, 1);
+    ca_state[0].account_live = 0;
+    ca_state[0].account = NULL;
+    ngx_memzero(due_at, sizeof(due_at));
+    start_sweep(cycle, 0);
+    finish_and_wait("2");
+    register_ca(NGX_OK, 0);
+    CHECK(ngx_autocert_sched_timer.timer.key == ngx_current_msec + 1000,
+          "a late CA does not put off the tick");
+    publishing = publishes = 0;
+    tick(cycle);
+    for (i = 0; ngx_autocert_order != NULL && i < 20; i++) {
+        finish_order(10);
+    }
+    CHECK(strcmp(served, "2013") == 0, "a late CA is served in this sweep");
+
+    ngx_autocert_sched_timer.handler = NULL;
+    ngx_autocert_shared = NULL;
 }
 
 /* One sweep over a name the PQ cursor already passed (its pump does nothing
@@ -802,6 +990,13 @@ main(void)
 
     test_late_ca(&cycle, 0);
     test_late_ca(&cycle, 1);
+
+    test_publishing(&cycle, 1, 4, 1);
+    test_publishing(&cycle, 1, 1, 4);
+    test_publishing(&cycle, 4, 1, 1);
+    test_publishing(&cycle, 2, 2, 1);
+    test_publishing(&cycle, 2, 1, 2);
+    test_publishing_late_ca(&cycle);
 
     test_ari_first_fetch(&cycle);
     test_hint_wake(&cycle);

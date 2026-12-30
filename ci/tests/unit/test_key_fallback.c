@@ -658,6 +658,101 @@ check_cut(const char *name, const char *type, ngx_uint_t type_n, ngx_uint_t n,
 }
 
 
+/* How many times the gate still says yes. */
+static ngx_uint_t  gate_left;
+
+
+static ngx_int_t
+gate(ngx_autocert_order_t *order)
+{
+    (void) order;
+    if (gate_left == 0) {
+        return NGX_ERROR;
+    }
+    gate_left--;
+    return NGX_OK;
+}
+
+
+/* may_commit is asked before each CSR goes out, after its key was made. */
+static int
+check_gate(const char *name, ngx_uint_t allow)
+{
+    ngx_uint_t                i, before = errors;
+    ngx_int_t                 rc;
+    ngx_pool_t               *pool;
+    ngx_autocert_order_t      order = {0};
+    ngx_autocert_account_t    account = {0};
+    static const case_t       c = { "gate", { BAD_CSR }, "", 0, NULL, NULL,
+        {0}, 0, 0 };
+
+    ca = &c;
+    nkeys = finalizes = polls = finished = downloads = answered_ok = 0;
+    memset(keys, 0, sizeof(keys));
+    csrs[0] = logged[0] = '\0';
+    reply_handler = NULL;
+    result = NGX_DECLINED;
+
+    ngx_str_set(&account.kid, "https://ca.example/acct/1");
+    order.account = &account;
+    order.log = &test_log;
+    ngx_str_set(&order.domain, "a.example.com");
+    order.key_default = 1;
+    order.key_type = NGX_HTTP_AUTOCERT_KEY_P384;
+    order.may_commit = gate;
+    gate_left = allow;
+
+    test_log.log_level = NGX_LOG_INFO;  /* the refusal is an INFO line */
+    order.refused = 1;          /* left over from an earlier order */
+    if (ngx_autocert_order_start(&order) != NGX_OK) {
+        expect(0, "order start");
+        return 1;
+    }
+    expect(order.refused == 0, "start clears an earlier refusal");
+    ngx_str_set(&order.order_url, "https://ca.example/order/1");
+    ngx_str_set(&order.finalize_url, "https://ca.example/order/1/finalize");
+
+    rc = ngx_autocert_order_finalize(&order);
+    expect(rc == (allow ? NGX_OK : NGX_ERROR), "first finalize");
+
+    while (rc == NGX_OK && !finished && finalizes < 3) {
+        if (reply_handler != NULL) {
+            answer(&order);
+
+        } else if (order.order_timer.timer_set) {
+            order.order_timer.timer_set = 0;
+            order.order_timer.handler(&order.order_timer);
+
+        } else {
+            expect(0, "the order waits for something");
+            break;
+        }
+    }
+
+    expect(reply_handler == NULL, "no request is left");
+    expect(strcmp(csrs, allow ? "p384" : "") == 0, "only allowed CSRs sent");
+    expect(nkeys == allow + 1, "the key is made before the gate is asked");
+    expect(order.refused == 1, "the refusal is recorded");
+    expect(finished == allow && (!allow || result == NGX_ERROR),
+           "a later refusal ends the order");
+    expect(strstr(logged, "stopped before it was committed") != NULL,
+           "log line");
+
+    pool = order.pool;
+    order.pool = NULL;
+    ngx_autocert_order_free(&order);
+    for (i = 0; i < nkeys; i++) {
+        expect(keys[i].freed == 1 && wiped(&keys[i]), "keys freed and wiped");
+    }
+    ngx_destroy_pool(pool);
+    test_log.log_level = NGX_LOG_NOTICE;
+
+    printf("%s %s (csrs: %s)\n", errors == before ? "PASS" : "FAIL", name,
+           csrs);
+    return errors != before;
+}
+
+
 int
 main(void)
 {
@@ -682,5 +777,7 @@ main(void)
                         "p384 p256", ADVICE);
     failed |= check_cut("type and detail both too long", "", 100, 300, 32, 200,
                         "p384 p384", "\n");
+    failed |= check_gate("finalize the gate refuses", 0);
+    failed |= check_gate("P-256 second finalize the gate refuses", 1);
     return failed;
 }

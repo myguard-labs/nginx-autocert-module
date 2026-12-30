@@ -44,3 +44,20 @@ corpus_b64/*
 !corpus_b64/short_3char
 !corpus_b64/utf8_multibyte
 !corpus_b64/very_long_valid
+# Sealed record corpus: ignore libFuzzer-discovered units; track only the named seeds.
+corpus_seal/*
+!corpus_seal/record
+!corpus_seal/text
+!corpus_seal/round_trip
+!corpus_seal/key_file
+!corpus_seal/answer_record
+!corpus_seal/answer_text
+!corpus_seal/answer_round_trip
+# Store reply corpus: ignore libFuzzer-discovered units; track only the named seeds.
+corpus_kv_reply/*
+!corpus_kv_reply/status
+!corpus_kv_reply/error
+!corpus_kv_reply/integer
+!corpus_kv_reply/bulk
+!corpus_kv_reply/nil
+!corpus_kv_reply/array
