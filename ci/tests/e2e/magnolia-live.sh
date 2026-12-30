@@ -19,6 +19,8 @@ set -euo pipefail
 
 # shellcheck source=ci/tests/e2e/prefix-guard.sh
 . "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
+# shellcheck source=ci/tests/e2e/magnolia-origin.sh
+. "$(dirname "${BASH_SOURCE[0]}")/magnolia-origin.sh"
 
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
@@ -29,7 +31,7 @@ DIRECTORY="https://acme.insecure.exp.magnolia-ca.dev/directory"
 ISSUE_TIMEOUT="${ISSUE_TIMEOUT:-180}"
 PORT="${PORT:-${AC_PORT_8443:-8443}}"
 
-if ! curl -fsS -m 15 -o /dev/null "$DIRECTORY"; then
+if ! directory_json=$(curl -fsS -m 15 "$DIRECTORY"); then
     if [ "${MAGNOLIA_STRICT:-0}" = 1 ]; then
         echo "::error::Magnolia directory unreachable: $DIRECTORY"
         exit 1
@@ -122,6 +124,8 @@ cat > "$PREFIX/conf/nginx.conf" <<EOF
 load_module $HTTP_SO;
 user root;
 error_log $PREFIX/logs/error.log info;
+# Only the debug level names the certificate URL (second-origin check below).
+error_log $PREFIX/logs/debug.log debug;
 pid $PREFIX/logs/nginx.pid;
 events {}
 http {
@@ -179,3 +183,15 @@ for kt in "" ".rsa"; do
 done
 
 echo "✓✓ Magnolia live issuance (EC + RSA) verified"
+
+# Report a needless second-origin allowance; never fail the issuance for it.
+if renewal_info=$(python3 -c \
+    'import json,sys; print(json.load(sys.stdin).get("renewalInfo", ""))' \
+    <<<"$directory_json") &&
+    sed -n 's/.*order valid, certificate URL "\([^"]*\)".*/\1/p' \
+        "$PREFIX/logs/debug.log" >"$PREFIX/logs/cert-urls"; then
+    mapfile -t cert_urls <"$PREFIX/logs/cert-urls"
+    magnolia_origin_check "$DIRECTORY" "$renewal_info" "${cert_urls[@]}"
+else
+    echo "::warning::second-origin allowance not checked: unreadable directory or log"
+fi

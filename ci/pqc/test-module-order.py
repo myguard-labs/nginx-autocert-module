@@ -860,6 +860,9 @@ class CA(HTTPServer):
             and (scenario != "ari-fresh-ahead-due" or name == NAME)
             # ari-tail-due: only NAME, the first name, is short.
             and (scenario != "ari-tail-due" or name == NAME)
+            # ari-chain-due-first: only NAME is short, and it is issued last
+            # (check_ari_chain adds it once the other two are stored).
+            and (scenario != "ari-chain-due-first" or name == NAME)
         ):
             # PQC-11a: a 600s lifetime. Its renewal time is the 300s margin
             # before notAfter: 15s from now (pq-renew), ARI_LEAD for PQC-11c.
@@ -1228,11 +1231,11 @@ class Handler(BaseHTTPRequestHandler):
         if mode in {"ari-chain-due-first", "ari-fresh-ahead-due"}:
             # One GET is held past NAME's local renewal time (its leaf's
             # notAfter - 300), so NAME becomes due while the scan is on
-            # another name: the second name's GET in the chain case, the
-            # first name's in the fresh-ahead case. Every GET answers 404: no
-            # hint, so only the scan order decides what runs next.
-            held = 1 if mode == "ari-chain-due-first" else 0
-            second = "/renewal-info/" + ari_cert_id(ca.pq_leaves[held])
+            # another name: OTHER's GET, the first leaf issued in both cases
+            # (the scan's second name in the chain case, its first in the
+            # fresh-ahead case). Every GET answers 404: no hint, so only the
+            # scan order decides what runs next.
+            second = "/renewal-info/" + ari_cert_id(ca.pq_leaves[0])
             if self.path == second:
                 while time.time() < ca.renew_not_after - 300 + 3:
                     time.sleep(0.1)
@@ -1254,6 +1257,12 @@ class Handler(BaseHTTPRequestHandler):
             # the 30s transport timeout.
             ca.ari_release.wait(timeout=25)
             ca.ari_hold_end = time.time()
+        if mode == "ari-classical-due" and self.path == (
+            "/renewal-info/" + ari_cert_id(ca.pq_leaves[1])
+        ):
+            # Hold the second name's GET too: no sweep scans while it is
+            # open, so the test takes its counts before the GET ends.
+            ca.ari_step[1].wait(timeout=25)
         if mode == "ari-bootstrap-overlap":
             # The test releases each GET; the cap stays under the 30s
             # transport timeout.
@@ -5597,16 +5606,37 @@ def check_ari_chain(path, ca, nginx_args, proc, cleanup):
     def text():
         return log.read_text()
 
+    # NAME's short leaf is issued last, so no other order runs inside its
+    # ARI_LEAD seconds: order OTHER and THIRD first, then add NAME.
     wait_for(
-        lambda: text().count(PQ_VALIDATED) == 3,
+        lambda: text().count(PQ_VALIDATED) == 2,
         proc,
         ca,
         log,
         "first PQ orders not validated",
         timeout=60,
     )
-    assert ca.pq_names == [NAME, OTHER, THIRD], ca.pq_names
-    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in ca.pq_leaves]
+    assert ca.pq_names == [OTHER, THIRD], ca.pq_names
+    stop_nginx_checked(proc, ca)
+    config = path / "nginx.conf"
+    conf = config.read_text()
+    names = f"server_name {OTHER} {THIRD};"
+    assert conf.count(names) == 1, conf
+    config.write_text(conf.replace(names, f"server_name {NAME} {OTHER} {THIRD};"))
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    wait_for(
+        lambda: text().count(PQ_VALIDATED) == 3,
+        proc,
+        ca,
+        log,
+        "short-lived PQ order not validated",
+        timeout=60,
+    )
+    assert ca.pq_names == [OTHER, THIRD, NAME], ca.pq_names
+    # Scan order: NAME, OTHER, THIRD.
+    leaves = [ca.pq_leaves[2], *ca.pq_leaves[:2]]
+    ids = ["/renewal-info/" + ari_cert_id(leaf) for leaf in leaves]
     assert len(ids) == 3 and len(set(ids)) == 3, ids
     stop_nginx_checked(proc, ca)
     ca.ari_open = True
@@ -5809,6 +5839,7 @@ def check_ari_classical(path, ca, nginx_args, proc, cleanup):
         return log.read_text()
 
     cleanup.callback(ca.ari_release.set)
+    cleanup.callback(ca.ari_step[1].set)
     wait_for(
         lambda: text().count(PQ_VALIDATED) == 2,
         proc,
@@ -5901,7 +5932,7 @@ def check_ari_classical(path, ca, nginx_args, proc, cleanup):
         log,
         "classical order not stored",
     )
-    time.sleep(3)
+    # THIRD's GET is still held, so no sweep scans and the counts cannot move.
     assert len(ca.classic_orders) == 3 and len(ca.pq_names) == 2, (
         ca.classic_orders,
         ca.pq_names,
@@ -5910,8 +5941,28 @@ def check_ari_classical(path, ca, nginx_args, proc, cleanup):
     # one rescan after its GET, whose deadline had passed. THIRD's GET ends
     # inside the retry noted for the order the rescan launched, so it reads
     # nothing again (a rescan after every GET reads it a third time).
-    reads = text()[start:].count(f'cert for "{OTHER}" fresh until')
+    seen = f'cert for "{OTHER}" fresh until'
+    reads = text()[start:].count(seen)
     assert reads == 2, ("classical rescans", reads)
+    # What THIRD's GET end does is logged before the sweep completes; a later
+    # sweep, which reads again, is not counted.
+    ended = len(text())
+    ca.ari_step[1].set()
+    done = "scheduler sweep completed"
+    wait_for(
+        lambda: done in text()[ended:],
+        proc,
+        ca,
+        log,
+        "the sweep did not complete after the second GET",
+        timeout=20,
+    )
+    after = text()[ended:].split(done, 1)[0].count(seen)
+    assert after == 0, ("classical rescan after the second GET", after)
+    assert len(ca.classic_orders) == 3 and len(ca.pq_names) == 2, (
+        ca.classic_orders,
+        ca.pq_names,
+    )
     assert not ca.failures, ca.failures
     print(
         "PASS ari-classical-due: classical order ahead of the next GET, "
@@ -11546,6 +11597,8 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         else ""
     )
     primary_names = NAME if scenario == "mixed-policy" else " ".join(ca.names)
+    if scenario == "ari-chain-due-first":
+        primary_names = f"{OTHER} {THIRD}"  # check_ari_chain adds NAME
     config.write_text(
         f"""
 daemon off;
