@@ -531,12 +531,21 @@ if [[ -n $require_bin ]]; then
     printf 'PASS early data control on off vhost (%s)\n' "$(<"$probe_log")"
     stop
 
-    for directive in 'ssl_ecdh_curve X25519MLKEM768;' 'ssl_conf_command Groups X25519MLKEM768;'; do
+    for directive in 'ssl_ecdh_curve X25519MLKEM768;' 'ssl_conf_command Groups X25519MLKEM768;' \
+                     'ssl_conf_command ECDHParameters X25519MLKEM768;'; do
         begin_config "$require_so" ''
         vhost auto "listen 127.0.0.1:$port_a ssl;" "$strict $directive"
         printf '}\n' >> "$conf"
         strict_rejected "require with $directive" operator-groups
     done
+
+    # "ECDHParameters automatic" sets no group, so "require" still accepts it.
+    begin_config "$require_so" ''
+    vhost auto "listen 127.0.0.1:$port_a ssl;" "$strict ssl_conf_command ECDHParameters automatic;"
+    printf '}\n' >> "$conf"
+    OPENSSL_CONF="$prefix/openssl.cnf" "$require_bin" -t -p "$prefix/" -c "$conf" \
+        > "$prefix/server.out" 2>&1 || fail 'require rejected ECDHParameters automatic'
+    printf 'PASS require accepts ECDHParameters automatic\n'
 
     begin_config "$require_so" ''
     vhost auto "listen 127.0.0.1:$port_a ssl;" "$strict ssl_protocols TLSv1.2;"
