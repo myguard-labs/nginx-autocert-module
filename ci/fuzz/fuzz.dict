@@ -76,6 +76,7 @@
 "http"
 "https"
 "https://"
+"unix:"
 
 # --- Link header tokens (PQC-08b certificate alternates) ---
 # Link: <url>;rel="alternate" parsing in ngx_autocert_order.c; anchor= links
@@ -132,3 +133,10 @@
 "192.0.2.1"
 "https://["
 "]:443/"
+
+# --- Shared-store URL prefixes ---
+"memcached://"
+"memcacheds://"
+"redis://"
+"rediss://"
+"unix:"

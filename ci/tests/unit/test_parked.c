@@ -20,6 +20,7 @@
 #include "ngx_autocert_order.h"
 #include "ngx_autocert_ratecap.h"
 #include "ngx_autocert_requests.h"
+#include "ngx_autocert_shared_store.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,9 +33,16 @@
 #define ORDER_URL  "https://ca.example/order/1"
 
 typedef struct {
+    time_t                       next_eligible;
+    ngx_uint_t                   fails;
+} ngx_autocert_backoff_t;
+
+typedef struct {
     ngx_autocert_ca_entry_t     *entry;
     ngx_autocert_account_t      *account;
     time_t                       pqc_retry_after;
+    ngx_autocert_backoff_t      *backoff;
+    ngx_uint_t                   backoff_n;
 } ngx_autocert_ca_state_t;
 
 volatile ngx_time_t          *ngx_cached_time;
@@ -56,7 +64,10 @@ static ngx_event_t               ngx_autocert_sched_timer;
 static ngx_uint_t  ngx_autocert_sched_runtime, ngx_autocert_sched_cur_ca,
     ngx_autocert_sched_cur, ngx_autocert_runtime_poll_order,
     ngx_autocert_ari_starting, ngx_autocert_pqc_ca, ngx_autocert_pqc_index,
-    ngx_autocert_pqc_revisit;
+    ngx_autocert_pqc_revisit, ngx_autocert_order_claimed;
+static ngx_autocert_shared_t      *ngx_autocert_shared;
+static ngx_autocert_shared_job_t   ngx_autocert_order_job;
+static ngx_uint_t                  ngx_autocert_sched_waiting;
 static time_t      ngx_autocert_sched_window, ngx_autocert_sched_sweep_start;
 
 /* The runtime ARI cache and the issued-name snapshot, which teardown drops. */
@@ -340,6 +351,51 @@ ngx_autocert_sched_pump(ngx_cycle_t *c)
 }
 
 
+/* No shared store here: see test_shared_gate.c. */
+static time_t
+ngx_autocert_backoff_delay(ngx_uint_t fails)
+{
+    (void) fails;
+    return 0;
+}
+
+
+static ngx_int_t
+ngx_autocert_order_claim(ngx_autocert_order_t *order)
+{
+    (void) order;
+    CHECK(0, "no claim without a shared store");
+    return NGX_ERROR;
+}
+
+
+static ngx_int_t
+ngx_autocert_shared_gate(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_autocert_order_t *order, ngx_autocert_shared_rc_e rc, ngx_msec_t wait,
+    time_t *until)
+{
+    (void) c; (void) acf; (void) order; (void) rc; (void) wait; (void) until;
+    return NGX_ERROR;
+}
+
+
+static void
+ngx_autocert_order_publish(ngx_autocert_order_t *order)
+{
+    (void) order;
+    CHECK(0, "no claim to publish under");
+}
+
+
+void
+ngx_autocert_shared_hold(ngx_autocert_shared_t *sh, ngx_msec_t ms,
+    ngx_uint_t fails)
+{
+    (void) sh; (void) ms; (void) fails;
+    CHECK(0, "no claim to hold");
+}
+
+
 /* The driver's callbacks; an order here ends through order_complete. */
 static void
 ngx_autocert_order_issued(ngx_autocert_order_t *order, ngx_int_t rc)
@@ -391,6 +447,26 @@ static void *
 test_alloc(size_t size, ngx_log_t *log)
 {
     return fail_alloc ? NULL : ngx_alloc(size, log);
+}
+
+
+static ngx_int_t ngx_autocert_order_launch(ngx_autocert_order_t *order);
+
+
+/* These cases use parked CA orders with no shared challenge. */
+static ngx_int_t
+ngx_autocert_order_share(ngx_autocert_order_t *order)
+{
+    (void) order;
+    abort();
+}
+
+
+static void
+ngx_autocert_order_unshare(ngx_autocert_order_t *order)
+{
+    (void) order;
+    abort();
 }
 
 

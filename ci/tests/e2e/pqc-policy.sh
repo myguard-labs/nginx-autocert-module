@@ -54,6 +54,10 @@ EOF
     for want in "$@"; do
         case "$want" in
             regex:*) grep -Eq -- "${want#regex:}" "$PREFIX/output" "$LOG" && continue ;;
+            # count:<lines>:<regex>, in the error log only
+            count:*)
+                want=${want#count:}
+                [ "$(grep -Ec -- "${want#*:}" "$LOG")" = "${want%%:*}" ] && continue ;;
             *) grep -Fq -- "$want" "$PREFIX/output" "$LOG" && continue ;;
         esac
         printf 'FAIL %s: missing %s\n' "$label" "$want"
@@ -65,14 +69,36 @@ EOF
 
 static="ssl_certificate $PREFIX/cert.pem; ssl_certificate_key $PREFIX/key.pem;"
 managed="listen $PORT ssl; server_name managed.example.test;"
-tls_status='(hybrid-groups-configured|unchanged\((backend-algorithms-unavailable|early-sni-hook-unavailable)\))'
-acme_fallback='classic('
+# The start-up notice texts.
+k_hybrid='TLS 1[.]3 prefers the post-quantum hybrid key exchange X25519MLKEM768'
+k_cnf='key exchange unchanged, as openssl[.]cnf sets the groups [(]"autocert_pqc hybrid" replaces them[)]'
+k_lib='key exchange unchanged, as the OpenSSL library offers no X25519MLKEM768'
+k_hook='key exchange unchanged, as this server lacks the ClientHello hook'
+kept_status="($k_cnf|$k_lib|$k_hook)"
+tls_status="($k_hybrid|$k_lib|$k_hook)"
+classic='classical [(]RSA or ECDSA[)] certificates are ordered, as '
+c_le="${classic}the module orders no post-quantum certificates from Let's Encrypt"
+c_lib="${classic}the OpenSSL library lacks ML-KEM or ML-DSA"
+c_custom="${classic}this CA is not set up for post-quantum orders"
+c_profile="${classic}autocert_profile is set"
+c_off="${classic}autocert_pqc is off"
+acme_fallback="($c_le|$c_lib)"
 if [ "${PQC_POLICY_LEGACY:-0}" = 1 ]; then
-    tls_status='unchanged\(backend-algorithms-unavailable\)'
-    acme_fallback='classic(backend-algorithms-unavailable)'
+    tls_status=$k_lib
+    kept_status=$k_lib
+    acme_fallback=$c_lib
 elif [ "${PQC_POLICY_HYBRID:-0}" = 1 ]; then
-    tls_status='hybrid-groups-configured'
+    tls_status=$k_hybrid
+    kept_status=$k_cnf
 fi
+# server_line <name> <mode> <key regex>; group_line <number> <cert regex>
+server_line() {
+    printf 'regex:pqc server "%s" [(]autocert_pqc %s[)]: %s; ' \
+        "${1//./[.]}" "$2" "$3"
+}
+group_line() {
+    printf 'regex:pqc CA group %s [(]"[^"]*"[)]: %s' "$1" "$2"
+}
 
 check_count() {
     if [ "$checks_run" -eq 0 ]; then
@@ -101,7 +127,7 @@ if [ "${PQC_POLICY_QUIC:-0}" = 1 ]; then
         server { listen $PORT quic; server_name strict.example.test; }" "$refused \"0.0.0.0:$PORT\""
     check quic-auto accept "$static
         server { $quic server_name auto.example.test; autocert_pqc auto; }" \
-        'pqc server "auto.example.test" mode=auto'
+        'pqc server "auto.example.test" (autocert_pqc auto)'
     check quic-unmanaged-require accept "$static
         server { $quic $strict autocert off; }" 'test is successful'
     check quic-separate-transport accept "$static
@@ -109,7 +135,7 @@ if [ "${PQC_POLICY_QUIC:-0}" = 1 ]; then
         server { $tcp $strict }" \
         'pqc server "strict.example.test" mode=require' \
         'full managed HTTP TLS handshakes over TCP' \
-        'pqc server "auto.example.test" mode=auto'
+        'pqc server "auto.example.test" (autocert_pqc auto)'
     check_count
     exit 0
 fi
@@ -249,29 +275,45 @@ if [ "${PQC_POLICY_EXPERIMENTAL:-0}" = 1 ] && [ "${PQC_POLICY_MTC:-0}" != 1 ]; t
 fi
 
 check default-auto accept "$static server { $managed }" \
-    'pqc server "managed.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme=' \
-    "pqc CA group 1 mode=auto acme=$acme_fallback"
+    "$(server_line managed.example.test auto "$tls_status")" \
+    "$(group_line 1 "$acme_fallback")"
 check explicit-auto accept "$static server { $managed autocert_pqc auto; }" \
-    'pqc server "managed.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme='
+    "$(server_line managed.example.test auto "$tls_status")"
+# Groups set in openssl.cnf stay with "auto"; an explicit "hybrid" replaces them.
+cat > "$PREFIX/groups.cnf" <<'EOF'
+openssl_conf = fixture
+[fixture]
+ssl_conf = ssl_fixture
+[ssl_fixture]
+system_default = server_defaults
+[server_defaults]
+Groups = X25519:X25519MLKEM768
+EOF
+OPENSSL_CONF="$PREFIX/groups.cnf" check openssl-conf-groups-auto accept \
+    "$static server { $managed }" \
+    "$(server_line managed.example.test auto "$kept_status")"
+OPENSSL_CONF="$PREFIX/groups.cnf" check openssl-conf-groups-hybrid accept \
+    "$static server { $managed autocert_pqc hybrid; }" \
+    "$(server_line managed.example.test hybrid "$tls_status")"
 check server-hybrid accept "$static autocert_pqc auto;
     server { $managed autocert_pqc hybrid; }" \
-    "regex:pqc server \"managed[.]example[.]test\" mode=hybrid tls=$tls_status acme=" \
-    "pqc CA group 1 mode=auto acme=$acme_fallback"
+    "$(server_line managed.example.test hybrid "$tls_status")" \
+    "$(group_line 1 "$acme_fallback")"
 check hybrid-group-reason accept "$static server { $managed autocert_pqc hybrid;
     autocert_ca https://custom.example.test/directory; }" \
-    'pqc CA group 1 mode=auto acme=classic(custom-ca-unqualified)'
+    "$(group_line 1 "$c_custom")"
 check inherited-hybrid accept "$static autocert_pqc hybrid;
     server { $managed }
     server { listen $PORT ssl; server_name native.example.test; autocert_pqc auto; }
     server { listen $PORT ssl; server_name off.example.test; autocert_pqc off; }" \
-    "regex:pqc server \"managed[.]example[.]test\" mode=hybrid tls=$tls_status acme=" \
-    'pqc server "native.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme=' \
-    'pqc server "off.example.test" mode=off tls=disabled acme=disabled' \
-    'pqc CA group 1 mode=auto+off acme=classic('
+    "$(server_line managed.example.test hybrid "$tls_status")" \
+    "$(server_line native.example.test auto "$tls_status")" \
+    "$(server_line off.example.test off 'key exchange unchanged')$c_off" \
+    "$(group_line 1 "$acme_fallback")"
 
 check server-hybrid-over-off accept "$static autocert_pqc off;
     server { $managed autocert_pqc hybrid; }" \
-    'pqc server "managed.example.test" mode=hybrid'
+    'pqc server "managed.example.test" (autocert_pqc hybrid)'
 
 old='"autocert_pqc_prefer_hybrid" directive is replaced by "autocert_pqc hybrid;"'
 for value in ' on' ' off' ''; do
@@ -289,33 +331,33 @@ check mixed-vhosts-and-cas accept "$static
     server { listen $PORT ssl; server_name staging.example.test; autocert_ca letsencrypt-staging; }
     server { listen $PORT ssl; server_name static.example.test; autocert off;
              autocert_pqc require; }" \
-    'pqc server "inherited.example.test" mode=off tls=disabled acme=disabled' \
-    'pqc server "override.example.test" mode=auto tls=unchanged(hybrid-opt-in-off) acme=' \
-    'acme=classic(custom-ca-unqualified)' \
-    'pqc CA group 1 mode=auto+off acme=classic(' \
-    'pqc CA group 2 mode=auto acme=classic(custom-ca-unqualified)' \
-    'pqc CA group 3 mode=off acme=disabled' \
+    "$(server_line inherited.example.test off 'key exchange unchanged')$c_off" \
+    "$(server_line override.example.test auto "$tls_status")" \
+    "regex:$c_custom" \
+    "$(group_line 1 "$acme_fallback")" \
+    "$(group_line 2 "$c_custom")" \
+    "$(group_line 3 "$c_off")" \
     '4 name(s) enabled for issuance across 3 CA(s)'
 check shared-ca-auto-first accept "$static
     server { $managed }
     server { listen $PORT ssl; server_name off.example.test; autocert_pqc off; }" \
-    'pqc CA group 1 mode=auto+off acme=classic('
+    "$(group_line 1 "$acme_fallback")"
 check same-ca-catch-all-auto accept "$static
     server { $managed autocert_pqc off; }
     server { listen $PORT ssl; server_name \"\"; autocert_pqc auto;
              autocert_ca_trusted_certificate $PREFIX/unused-ca.pem; }" \
-    'pqc CA group 1 mode=auto+off acme=classic(' \
+    "$(group_line 1 "$acme_fallback")" \
     '1 name(s) enabled for issuance across 1 CA(s)'
 check distinct-unused-ca-catch-all accept "$static
     server { $managed autocert_pqc off; }
     server { listen $PORT ssl; server_name \"\"; autocert_pqc auto;
              autocert_ca https://unused.example.test/directory; }" \
-    'pqc CA group 1 mode=off acme=disabled' \
+    "$(group_line 1 "$c_off")" \
     '1 name(s) enabled for issuance across 1 CA(s)'
 check inherited-require-overridden accept "$static autocert_pqc require;
     server { $managed autocert_pqc off; }
     server { listen $PORT ssl; server_name static.example.test; autocert off; }" \
-    'pqc server "managed.example.test" mode=off tls=disabled acme=disabled' \
+    "$(server_line managed.example.test off 'key exchange unchanged')$c_off" \
     '1 name(s) enabled for issuance across 1 CA(s)'
 check inherited-require-fails-closed reject "$static autocert_pqc require;
     server { $managed }" \
@@ -342,27 +384,58 @@ check no-tls-context reject "autocert_pqc require;
     'TLS: no-tls-context'
 check explicit-curves accept "$static autocert_pqc hybrid;
     ssl_ecdh_curve prime256v1;
-    server { $managed }" 'tls=unchanged(operator-groups)'
+    server { $managed }" 'key exchange unchanged, as ssl_ecdh_curve or ssl_conf_command sets the groups'
 check explicit-groups-require reject "$static ssl_conf_command Groups P-256;
     server { $managed autocert_pqc require; }" 'TLS: operator-groups'
 check explicit-curves-alias accept "$static autocert_pqc hybrid;
     server { $managed ssl_conf_command Curves P-256; }" \
-    'tls=unchanged(operator-groups)'
+    'key exchange unchanged, as ssl_ecdh_curve or ssl_conf_command sets the groups'
 check tls12-only accept "$static autocert_pqc hybrid;
     server { $managed ssl_protocols TLSv1.2; }" \
-    'tls=unchanged(tls13-disabled)'
+    'key exchange unchanged, as TLS 1.3 is disabled'
 check custom-ca-require reject "$static server { $managed autocert_pqc require;
     autocert_ca https://custom.example.test/directory; }" \
     'ACME: custom-ca-unqualified'
 check classic-profile-auto accept "$static autocert_profile shortlived;
-    server { $managed }" 'pqc CA group 1 mode=auto acme=classic(classic-profile)'
+    server { $managed }" "$(group_line 1 "$c_profile")"
 check classic-profile-require reject "$static autocert_profile shortlived;
     server { $managed autocert_pqc require; }" 'ACME: classic-profile'
 check runtime-only-group accept "$static
     server { listen $PORT ssl; server_name \"\"; autocert_pqc off; }
     server { listen $PORT ssl; server_name .example.test; autocert_pqc auto;
              autocert_ca https://unused.example.test/directory; }" \
-    'pqc CA group 1 mode=off acme=disabled' \
+    "$(group_line 1 "$c_off")" \
     '0 name(s) enabled for issuance across 1 CA(s)'
+
+# One block logs one notice; blocks with one name and different listeners say
+# which is which; blocks with the same name, listeners and result log once.
+two="server_name two.example.test;"
+plain_port="${AC_PORT_8080:-8080}"
+check notice-one-block accept "$static server { $managed }" \
+    'count:1:autocert: pqc server ' \
+    "regex:; listens on 0[.]0[.]0[.]0:$PORT default_server, server at .*nginx[.]conf:[0-9]+"
+check notice-two-ports accept "$static
+    server { listen $plain_port; $two }
+    server { listen $PORT ssl; $two }" \
+    'count:2:autocert: pqc server ' \
+    "regex:no HTTPS listener in this block, so no key exchange to set; .*listens on 0[.]0[.]0[.]0:$plain_port" \
+    "$(server_line two.example.test auto "$tls_status")$classic.*listens on 0[.]0[.]0[.]0:$PORT"
+check notice-same-blocks-once accept "$static
+    server { listen $PORT ssl; server_name first.example.test; autocert_pqc off; }
+    server { listen $PORT ssl; $two }
+    server { listen $PORT ssl; $two }" \
+    'count:1:pqc server "two[.]example[.]test"' \
+    'count:2:autocert: pqc server '
+check notice-different-result accept "$static
+    server { listen $PORT ssl; server_name first.example.test; autocert_pqc off; }
+    server { listen $PORT ssl; $two }
+    server { listen $PORT ssl; $two autocert_pqc off; }" \
+    'count:2:pqc server "two[.]example[.]test"'
+check notice-custom-ca accept "$static server { $managed
+    autocert_ca https://custom.example.test/directory; }" \
+    "$(server_line managed.example.test auto "$tls_status")$c_custom"
+check notice-profile accept "$static autocert_profile shortlived;
+    server { $managed }" \
+    "$(server_line managed.example.test auto "$tls_status")$c_profile"
 
 check_count

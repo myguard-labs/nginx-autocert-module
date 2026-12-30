@@ -11133,7 +11133,7 @@ def check_rollover_failure_log(scenario, notes):
         assert "badSignatureAlgorithm, CA algorithms: (none usable)" in notes
     if scenario == "roll-no-threads":
         assert "autocert_pqc_account_rollover needs nginx threads" in notes
-        assert "acme=classic(not-implemented)" in notes
+        assert "as post-quantum orders need a server built with threads" in notes
 
 
 def check_rollover_posts(case):

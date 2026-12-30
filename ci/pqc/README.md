@@ -225,7 +225,10 @@ P-256 without an nginx TLS group directive on either auto vhost. The exact
 hybrid assertion must fail against baseline with a verified leaf and an
 observed P-256 group, then pass against the candidate with `X25519MLKEM768`
 and `autocert_pqc hybrid`. The candidate keeps P-256 for implicit and
-explicit `auto`, including a server that overrides an inherited `hybrid`. A separate
+explicit `auto`, including a server that overrides an inherited `hybrid`, because
+`openssl.cnf` sets it. Without that setting, implicit and explicit `auto` must
+negotiate the hybrid. The baseline then differs in its start-up status only: the
+built-in list of OpenSSL 3.5 and later already prefers the hybrid. A separate
 hybrid-only baseline check must fail at TLS key-share selection. The
 unsupported-backend simulation rejects hybrid group configuration on the
 candidate without changing its code or disabling classical TLS. Optionally
@@ -253,6 +256,11 @@ after a reload that switches from a shared cache and early data to ordinary
 ticket settings. Operator groups, a TLS 1.2-only server and an unsupported
 backend are rejected at configuration time. PQ credential and trust-path
 selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
+
+CI runs every part in the `PQC distro OpenSSL policy` job:
+`ci/pqc/run-groups.sh` takes the candidate that `run-distro.sh` built and
+builds the baseline, the `require` test server and a legacy server against
+OpenSSL 3.4. `PQC_GROUPS_REQUIRE_ALL=1` makes a left-out part a failure.
 
 ## Standalone authentication under `autocert_pqc require`
 

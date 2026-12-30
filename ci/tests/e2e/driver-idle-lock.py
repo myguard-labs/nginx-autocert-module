@@ -17,6 +17,9 @@ ACQUIRED = "autocert: acquired driver lock"
 WAITING = "autocert: ACME driver lock held"
 ARMED = "autocert: ACME driver armed"
 STILL_HELD = "autocert: ACME driver relock still held"
+NOT_STARTED = "autocert: ACME driver not started"
+# Logged once the new cycle of a single-process reload has the driver.
+RELOADED = "autocert: reload (master_process off)"
 # Below the 4s lock retry of a test build: a worker that waits for a pending
 # retry before it exits misses this limit.
 PROMPT_EXIT = 3
@@ -118,8 +121,8 @@ def lock_state(log):
     return None
 
 
-def wait_for_log(log, marker, description):
-    eventually(lambda: marker in log.read_text(), description)
+def wait_for_log(log, marker, description, timeout=15):
+    eventually(lambda: marker in log.read_text(), description, timeout)
 
 
 def require(condition, description):
@@ -201,6 +204,12 @@ class LockFault:
             lambda: self.hits() >= count, f"fewer than {count} lock attempts", timeout
         )
 
+    def switch(self, call):
+        # A half-written file means no fault, so replace it atomically.
+        new = self.control.with_suffix(".new")
+        new.write_text(call)
+        new.replace(self.control)
+
     def clear(self):
         self.control.unlink()
 
@@ -219,6 +228,8 @@ def check_transient(server, shim, root, call, error):
         fault.wait_hits(1)
         wait_for_log(log, error, f"{call} error was not logged")
         process.send_signal(signal.SIGHUP)
+        # The pending retry alone also reaches two attempts.
+        wait_for_log(log, RELOADED, f"reload ignored during the {call} retry")
         fault.wait_hits(2)
         require(ACQUIRED not in log.read_text(), f"{call} fault was not injected")
         fault.clear()
@@ -274,6 +285,57 @@ def check_persistent(server, shim, root):
     print("persistent error: bounded log, prompt reload, idle workers stayed idle")
 
 
+def check_changed_error(server, shim, root):
+    """A different error is logged at once; two alternating ones stay bounded."""
+    opened = "(24: Too many open files)"
+    locked = "(37: No locks available)"
+    fault = LockFault(shim, root, "changed", "openat")
+    with instance(server, root, "changed", ENABLED, env=fault.env) as (_, log, _):
+        fault.wait_hits(1)
+        wait_for_log(log, opened, "openat error was not logged")
+        fault.switch("flock")
+        fault.wait_hits(2)
+        # Not later: the 10s repeat time would let a muted line through.
+        wait_for_log(log, locked, "a different error was muted", 3)
+        # Within the 10s repeat time of a test build both stay muted.
+        for hit, call in ((3, "openat"), (4, "flock")):
+            fault.switch(call)
+            fault.wait_hits(hit)
+        fault.clear()
+        wait_for_log(log, ARMED, "driver never armed")
+        for error in (opened, locked):
+            require(count(log, error) == 1, f"{count(log, error)} lines of {error}")
+        require(count(log, NOT_STARTED) == 2, "expected one summary per error")
+    print("changed error logged at once, alternating errors stayed bounded")
+
+
+def check_refusals(server, shim, root):
+    """The mode and owner refusals do not hide each other or a later errno."""
+    store = root / "store"
+    store.mkdir()
+    store.chmod(0o777)
+    fault = LockFault(shim, root, "refused", "")
+    with instance(server, root, "refused", ENABLED, env=fault.env) as (_, log, _):
+        wait_for_log(log, "writable by group/other", "mode refusal not logged")
+        # Below, each line must come with the next 4s retry, before the 10s
+        # repeat time would let a muted one through.
+        # Only root can give the directory away.
+        if os.geteuid() == 0:
+            os.chown(store, 65534, -1)
+            store.chmod(0o700)
+            wait_for_log(log, "not owned by the worker euid", "owner refusal muted", 6)
+            fault.switch("openat")
+            os.chown(store, 0, -1)
+        else:
+            print("owner refusal not exercised: not root")
+            fault.switch("openat")
+            store.chmod(0o700)
+        wait_for_log(log, "(24: Too many open files)", "errno after refusal muted", 6)
+        fault.clear()
+        wait_for_log(log, ARMED, "driver never armed")
+    print("refusals and a later errno were each logged")
+
+
 def check_single_driver(server, shim, root):
     """Two instances that both retry still end up with one driver."""
     faults = [LockFault(shim, root, label, "openat") for label in ("one", "two")]
@@ -308,6 +370,8 @@ def check_lock_errors(server, root):
         (check_transient, "openat", "(24: Too many open files)"),
         (check_transient, "flock", "(37: No locks available)"),
         (check_persistent,),
+        (check_changed_error,),
+        (check_refusals,),
         (check_single_driver,),
     )
     # Mostly waiting for retry timers, so run side by side.

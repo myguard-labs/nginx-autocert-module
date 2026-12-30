@@ -1,4 +1,4 @@
-# sync-sha: 50431f0adb0a2777c02ca6d8e36af582be334abf20d139570eb759e7914e30c5
+# sync-sha: e18837a23ac293c371709c0e16a0ed194fba3b0e2f07ebc4a7b11b9408be872e
 name: CI
 
 # Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
@@ -164,19 +164,25 @@ jobs:
     name: PQC distro OpenSSL policy
     runs-on: ubuntu-latest
     container: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Install build dependencies
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential libpcre2-dev zlib1g-dev \
-            libssl-dev openssl python3 curl ca-certificates git
+            libssl-dev openssl python3 curl ca-certificates git perl
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          # run-groups.sh builds its baseline from an earlier commit.
+          fetch-depth: 0
       - name: Check distro MTC policy
+        env:
+          PQC_DISTRO_OUT: /tmp/pqc-distro-candidate
         run: bash ci/pqc/run-distro.sh
+      - name: Check key exchange groups
+        run: bash ci/pqc/run-groups.sh /tmp/pqc-distro-candidate/nginx
 
   # FreeBSD has no renameat2(), so the store takes another path there.
   # ci/tests/freebsd/run.sh does the work; "prepare" runs on the runner first and

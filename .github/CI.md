@@ -36,12 +36,12 @@ before you merge.
 | `build-test.yml` | `Build&Test / Resolve nginx + angie versions` | output plumbing only — pins the mainline nginx and Angie versions the build jobs consume |
 | `build-test.yml` | `Build&Test / Build & load (nginx …)` † | latest mainline nginx build, module load, config rejection, no-network serve/lifecycle tests |
 | `build-test.yml` | `Build&Test / Build & load (angie …)` † | latest Angie API compile drift guard |
-| `build-test.yml` | `Build&Test / Guard suite` | config-rejection and lifecycle guard assertions, ABI-drift guard, `-Werror` strict compile, hidden-symbol check |
+| `build-test.yml` | `Build&Test / Guard suite` | config-rejection and lifecycle guard assertions, ABI-drift guard, `-Werror` strict compile, hidden-symbol check, experimental directive config checks on nginx and Angie |
 | `build-test.yml` | `Build&Test / Unit tests` | JOSE, JWK, thumbprint, JWS signing, ACME JSON parser happy paths and malformed-input rejection |
 | `build-test.yml` | `Build&Test / Unit tests (ASan+UBSan)` | the same unit suite under AddressSanitizer and UBSan |
 | `build-test.yml` | `Build&Test / e2e suite (Pebble) [nginx]` | Pebble account/order/issuance/renewal/backoff/rate-limit flows |
 | `security-scanners.yml` | `Security scanners / Security scanners`, `Security scanners / gitleaks (full history)` | flawfinder gate (`--error-level=4`, so only level 4 and above fails), Semgrep gate (WARNING and ERROR fail) and clang-tidy report |
-| `fuzzing.yml` | `Fuzzing / Fuzz regression (30s/target)` | 30s/target libFuzzer run of the JSON/HTTP/base64url ACME parsers |
+| `fuzzing.yml` | `Fuzzing / Fuzz regression (30s/target)` | 30s/target libFuzzer run of the JSON/HTTP/base64url ACME parsers and the shared store sealed records and replies |
 | `lint.yml` | `Lint / Linters` | ci/linter/ shell, nginx-convention and workflow-syntax checks (excludes the C lens; that's `security-scanners.yml`'s job) |
 | `codeql.yml` | `CodeQL / Analyze C` | CodeQL security-extended C/C++ queries, SARIF uploaded to code scanning; also runs monthly (2nd of the month, 04:47 UTC) |
 | `ci.yml` | `Experimental PQC shard (1)`, `(2)`, `(3)` | isolated pinned OpenSSL and nginx build with a local test CA, one third of the module-order scenarios each (shard 1 also the other fixtures); no MTC interoperability claim |

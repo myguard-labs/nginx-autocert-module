@@ -15,8 +15,8 @@
 # ignored by GitHub.
 #
 # Usage: ci/linter/lint-ci-schedules.sh
-# Always runs: arguments and LINT_MODE are ignored, because a staged deletion of a
-# watched workflow leaves no file to select.
+# Always runs: arguments are ignored, because a staged deletion of a watched
+# workflow leaves no file to select. LINT_MODE=staged reads the index.
 # Extend: the unwatched list is SCHEDULE_UNWATCHED in workflow_policy.py.
 
 # shellcheck source=ci/linter/lib.sh
@@ -25,4 +25,4 @@
 need python3 "apt-get install python3"
 # Whole-tree by nature: it compares the set of scheduled workflows with the
 # notifier's list.
-exec python3 "$(git rev-parse --show-toplevel)/ci/linter/workflow_policy.py" schedules
+lint_workflow_policy schedules

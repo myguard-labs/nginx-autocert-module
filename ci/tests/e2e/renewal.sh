@@ -97,16 +97,16 @@ DNS_CONTAINER_IP=$(docker inspect -f \
 
 # challtestsrv mgmt readiness, then republish the A records challtestsrv must serve
 for i in $(seq 1 30); do
-    if curl -sf -X POST "http://127.0.0.1:${MGMT_PORT}/clear-txt" \
+    if curl --max-time 10 -sf -X POST "http://127.0.0.1:${MGMT_PORT}/clear-txt" \
             -d '{"host":"_probe.invalid."}' >/dev/null 2>&1; then break; fi
     sleep 1
     [ "$i" = 30 ] && { echo "challtestsrv mgmt did not come up"; docker logs "$DNS_NAME"; exit 1; }
 done
-curl -sf -X POST "http://127.0.0.1:${MGMT_PORT}/add-a" \
+curl --max-time 10 -sf -X POST "http://127.0.0.1:${MGMT_PORT}/add-a" \
     -d "{\"host\":\"pebble.\",\"addresses\":[\"127.0.0.1\"]}" >/dev/null
-curl -sf -X POST "http://127.0.0.1:${MGMT_PORT}/add-a" \
+curl --max-time 10 -sf -X POST "http://127.0.0.1:${MGMT_PORT}/add-a" \
     -d "{\"host\":\"${DOMAIN_A}.\",\"addresses\":[\"${HOST_IP}\"]}" >/dev/null
-curl -sf -X POST "http://127.0.0.1:${MGMT_PORT}/add-a" \
+curl --max-time 10 -sf -X POST "http://127.0.0.1:${MGMT_PORT}/add-a" \
     -d "{\"host\":\"${DOMAIN_B}.\",\"addresses\":[\"${HOST_IP}\"]}" >/dev/null
 
 cat > "$PREFIX/pebble-config.json" <<EOF
@@ -141,7 +141,7 @@ docker run -d ${AC_E2E_OWNER:+--label "myguard.e2e.owner=$AC_E2E_OWNER"} --name 
     -dnsserver "${DNS_CONTAINER_IP}:53" -strict >/dev/null
 
 for i in $(seq 1 30); do
-    if curl -ksf "https://127.0.0.1:${AC_PORT_14000:-14000}/dir" >/dev/null 2>&1; then break; fi
+    if curl --max-time 5 -ksf "https://127.0.0.1:${AC_PORT_14000:-14000}/dir" >/dev/null 2>&1; then break; fi
     sleep 1
     [ "$i" = 30 ] && { echo "Pebble did not come up"; docker logs "$PEBBLE_NAME"; exit 1; }
 done
@@ -356,7 +356,7 @@ due_lines() {
 # Names are swept in config order, one order at a time. A third name without a
 # cert, listed last, is therefore issued only after the same sweep has checked
 # the first two and finished any order for them.
-curl -sf -X POST "http://127.0.0.1:${MGMT_PORT}/add-a" \
+curl --max-time 10 -sf -X POST "http://127.0.0.1:${MGMT_PORT}/add-a" \
     -d "{\"host\":\"${DOMAIN_C}.\",\"addresses\":[\"${HOST_IP}\"]}" >/dev/null
 CHAIN_C="$PREFIX/store/${DOMAIN_C}/fullchain.pem"
 [ ! -e "$CHAIN_C" ] || { echo "::error::${DOMAIN_C} already has a cert"; exit 1; }

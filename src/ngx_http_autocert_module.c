@@ -32,6 +32,8 @@
 #include "ngx_http_autocert_crypto.h" /* base64url decode, cleanse */
 #include "ngx_autocert_challenge.h"
 #include "ngx_autocert_alpn.h"
+#include "ngx_autocert_kv.h"
+#include "ngx_autocert_shared_store.h"
 #include "ngx_autocert_requests.h"
 #include "ngx_autocert_serve.h"
 #include "ngx_autocert_driver.h"
@@ -71,6 +73,9 @@
 
 /* Store directory beside nginx.conf when autocert_store_path is not set. */
 #define NGX_HTTP_AUTOCERT_DEFAULT_PATH  "autocert"
+
+/* autocert_shared_store_password_file */
+#define NGX_HTTP_AUTOCERT_PASSWORD_FILE_MAX  1024
 
 /* Name servers for the CA lookup when no resolver is configured. */
 #define NGX_HTTP_AUTOCERT_RESOLV_CONF  "/etc/resolv.conf"
@@ -128,6 +133,8 @@ static char *ngx_http_autocert_test_runtime_request(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 static ngx_int_t ngx_http_autocert_test_runtime_ensure(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+static char *ngx_http_autocert_test_kv_directive(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 #endif
 
 static char *ngx_http_autocert(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
@@ -137,6 +144,8 @@ static char *ngx_http_autocert_key_type(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_store(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+static char *ngx_http_autocert_shared_certificate(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 static char *ngx_http_autocert_uint_slot(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_autocert_challenge(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -324,6 +333,35 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       ngx_conf_set_str_slot, NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, path ), NULL },
 
+    { ngx_string( "autocert_shared_store" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_str_slot,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      offsetof( ngx_http_autocert_main_conf_t, shared_url ), NULL },
+
+    { ngx_string( "autocert_shared_store_key_file" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_str_slot,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      offsetof( ngx_http_autocert_main_conf_t, shared_key_file ), NULL },
+
+    { ngx_string( "autocert_shared_store_password_file" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_str_slot,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      offsetof( ngx_http_autocert_main_conf_t, shared_password_file ), NULL },
+
+    { ngx_string( "autocert_shared_store_certificate" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE2, ngx_http_autocert_shared_certificate,
+      NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
+
+    { ngx_string( "autocert_shared_store_trusted_certificate" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_str_slot,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      offsetof( ngx_http_autocert_main_conf_t, shared_ca ), NULL },
+
+    { ngx_string( "autocert_shared_store_prefix" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_str_slot,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      offsetof( ngx_http_autocert_main_conf_t, shared_prefix ), NULL },
+
     { ngx_string( "autocert_challenge" ), NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
       ngx_http_autocert_challenge, NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
 
@@ -471,6 +509,12 @@ static ngx_command_t ngx_http_autocert_commands[] = {
       NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1, ngx_conf_set_str_slot,
       NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof( ngx_http_autocert_main_conf_t, test_resolv_conf ), NULL },
+
+    /* TEST-ONLY: drive the client of the shared store. Compiled in ONLY under
+     * -DNGX_AUTOCERT_TEST. */
+    { ngx_string( "autocert_test_kv" ),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_1MORE,
+      ngx_http_autocert_test_kv_directive, NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
 #endif
 
     ngx_null_command };
@@ -524,58 +568,59 @@ ngx_http_autocert_reload_pool(ngx_cycle_t *cycle)
 #if !(NGX_WIN32)
 
 /*
- * Create the default store directory for the worker user, who usually cannot
- * write to the directory of nginx.conf. Runs in the root master at start and
- * reload. An existing entry is never touched, and a failure is not fatal:
- * the worker then tries by itself and logs the result.
+ * A root master makes files for workers of another user. Without a master the
+ * ACME driver keeps running as root and refuses a store owned by the worker
+ * user. ngx_process is still "single" at the first start with a master,
+ * and a running master stays one whatever the new configuration says.
  */
-static void
-ngx_http_autocert_create_store(ngx_cycle_t *cycle)
+static ngx_uint_t
+ngx_http_autocert_root_master(ngx_core_conf_t *ccf)
 {
-    int                             dfd, fd;
-    size_t                          len;
-    u_char                          parent[NGX_MAX_PATH];
-    ngx_core_conf_t                *ccf;
-    ngx_autocert_stat_t             st;
-    ngx_http_autocert_main_conf_t  *amcf;
+    return geteuid() == 0
+           && (ccf->master || ngx_process == NGX_PROCESS_MASTER)
+           && !ngx_http_autocert_single_started;
+}
 
-    static const char               leaf[] = NGX_HTTP_AUTOCERT_DEFAULT_PATH;
 
-    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+/*
+ * As root, create the last component of the store path `path` and give it to
+ * `owner`. NGX_DECLINED: something has that name; it is not touched.
+ * NGX_ERROR: not created. That is logged, unless the parent is the reason.
+ */
+static ngx_int_t
+ngx_http_autocert_make_store_leaf(ngx_cycle_t *cycle, ngx_str_t *path,
+    ngx_uid_t owner)
+{
+    int                   dfd, fd;
+    size_t                len, end;
+    u_char                parent[NGX_MAX_PATH], leaf[NGX_MAX_PATH];
+    ngx_int_t             rc;
+    ngx_autocert_stat_t   st;
 
-    if (ngx_test_config
-        || amcf == NULL
-        || !amcf->path_default
-        || amcf->enabled_servers == 0
-        || geteuid() != 0)
-    {
-        return;
+    for (end = path->len; end > 1 && path->data[end - 1] == '/'; end--) {
+        /* void */
     }
 
-    /* Without a master the ACME driver keeps running as root and refuses a
-     * store owned by the worker user. ngx_process is still "single" at the
-     * first start with a master, and a running master stays one whatever the
-     * new configuration says. */
-    ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
-
-    if ((!ccf->master && ngx_process != NGX_PROCESS_MASTER)
-        || ngx_http_autocert_single_started)
-    {
-        return;
+    for (len = end; len > 0 && path->data[len - 1] != '/'; len--) {
+        /* void */
     }
 
-    len = amcf->path.len - (sizeof(leaf) - 1);
-    if (len >= sizeof(parent)) {
-        return;
+    if (len >= sizeof(parent) || end - len >= sizeof(leaf)) {
+        return NGX_ERROR;
     }
 
-    ngx_memcpy(parent, amcf->path.data, len);
+    ngx_memcpy(parent, path->data, len);
     parent[len] = '\0';
+
+    ngx_memcpy(leaf, path->data + len, end - len);
+    leaf[end - len] = '\0';
 
     dfd = ngx_autocert_open_dir_path((char *) parent, 0, 0);
     if (dfd == -1) {
-        return;
+        return NGX_ERROR;
     }
+
+    rc = NGX_ERROR;
 
     /* Anyone else who can write to the parent could swap another root-owned
      * directory in before the chown. */
@@ -586,39 +631,47 @@ ngx_http_autocert_create_store(ngx_cycle_t *cycle)
         goto done;
     }
 
-    if (ngx_autocert_fstatat(dfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0
-        || ngx_errno != NGX_ENOENT)
+    if (ngx_autocert_fstatat(dfd, (char *) leaf, &st, AT_SYMLINK_NOFOLLOW)
+        == 0)
     {
+        rc = NGX_DECLINED;
         goto done;
     }
 
-    if (ngx_autocert_mkdirat(dfd, leaf, 0700) == -1) {
+    if (ngx_errno != NGX_ENOENT) {
+        goto done;
+    }
+
+    if (ngx_autocert_mkdirat(dfd, (char *) leaf, 0700) == -1) {
+        /* Another start may have been first. */
+        rc = (ngx_errno == NGX_EEXIST) ? NGX_DECLINED : NGX_ERROR;
         ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_errno,
-                      "autocert: cannot create store directory \"%V\"",
-                      &amcf->path);
+                      "autocert: cannot create store directory \"%V\"", path);
         goto done;
     }
 
-    fd = ngx_autocert_openat(dfd, leaf,
+    fd = ngx_autocert_openat(dfd, (char *) leaf,
                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 
-    if (fd == -1 || fchown(fd, ccf->user, (gid_t) -1) == -1) {
+    if (fd == -1 || ngx_autocert_fchmod(fd, 0700) == -1
+        || fchown(fd, owner, (gid_t) -1) == -1)
+    {
         ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_errno,
                       "autocert: cannot give store directory \"%V\" to the "
-                      "worker user, removing it", &amcf->path);
+                      "worker user, removing it", path);
 
         /* A directory left here stops every later start and reload above. */
-        if (ngx_autocert_unlinkat(dfd, leaf, AT_REMOVEDIR) == -1) {
+        if (ngx_autocert_unlinkat(dfd, (char *) leaf, AT_REMOVEDIR) == -1) {
             ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_errno,
                           "autocert: cannot remove store directory \"%V\", "
                           "remove it or give it to the worker user",
-                          &amcf->path);
+                          path);
         }
 
     } else {
         ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
-                      "autocert: created store directory \"%V\"",
-                      &amcf->path);
+                      "autocert: created store directory \"%V\"", path);
+        rc = NGX_OK;
     }
 
     if (fd != -1) {
@@ -628,6 +681,653 @@ ngx_http_autocert_create_store(ngx_cycle_t *cycle)
 done:
 
     (void) ngx_autocert_close(dfd);
+
+    return rc;
+}
+
+
+/*
+ * Create the default store directory for the worker user, who usually cannot
+ * write to the directory of nginx.conf. Runs in the root master at start and
+ * reload. An existing entry is never touched, and a failure is not fatal:
+ * the worker then tries by itself and logs the result.
+ */
+static void
+ngx_http_autocert_create_store(ngx_cycle_t *cycle)
+{
+    ngx_core_conf_t                *ccf;
+    ngx_http_autocert_main_conf_t  *amcf;
+
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+
+    if (ngx_test_config
+        || amcf == NULL
+        || !amcf->path_default
+        || amcf->enabled_servers == 0)
+    {
+        return;
+    }
+
+    ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
+
+    if (ngx_http_autocert_root_master(ccf)) {
+        (void) ngx_http_autocert_make_store_leaf(cycle, &amcf->path,
+                                                 ccf->user);
+    }
+}
+
+#endif
+
+
+/*
+ * Make sure that the directory of the default key file is there. The key is
+ * made before the ACME driver starts, which otherwise creates the store.
+ */
+static ngx_int_t
+ngx_http_autocert_shared_dir(ngx_cycle_t *cycle, ngx_str_t *path)
+{
+    int               dfd, sync_error;
+    char             *dir = (char *) path->data;
+#if !(NGX_WIN32)
+    ngx_core_conf_t  *ccf;
+#endif
+
+    dfd = ngx_autocert_walk_dir_path(dir, 0, 0, &sync_error);
+
+    if (dfd == -1 && errno == ENOENT && sync_error == 0) {
+#if !(NGX_WIN32)
+        ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx,
+                                               ngx_core_module);
+
+        if (ngx_http_autocert_root_master(ccf)) {
+            if (ngx_http_autocert_make_store_leaf(cycle, path, ccf->user)
+                == NGX_ERROR)
+            {
+                ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                              "autocert: make store directory \"%V\" for the "
+                              "worker user first", path);
+                return NGX_ERROR;
+            }
+
+            dfd = ngx_autocert_walk_dir_path(dir, 0, 0, &sync_error);
+
+        } else
+#endif
+        {
+            dfd = ngx_autocert_walk_dir_path(dir, 1, 0700, &sync_error);
+        }
+    }
+
+    if (dfd == -1 && sync_error == 0) {
+        ngx_log_error(NGX_LOG_ERR, cycle->log, errno,
+                      "autocert: cannot open store directory \"%V\"", path);
+        return NGX_ERROR;
+    }
+
+    if (dfd != -1) {
+        (void) ngx_autocert_close(dfd);
+    }
+
+    if (sync_error != 0) {
+        ngx_log_error(NGX_LOG_ERR, cycle->log, sync_error,
+                      "autocert: cannot flush a parent of store directory "
+                      "\"%V\"", path);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Make the default key file of the shared store and read it. It belongs to the
+ * user that loads the configuration, so the workers get the key by fork and
+ * cannot read the file. A failure never stops nginx: without a key the shared
+ * store counts as down until the next reload.
+ */
+static void
+ngx_http_autocert_shared_make_key(ngx_cycle_t *cycle)
+{
+    char                           *path;
+    ngx_int_t                       rc;
+    ngx_autocert_shared_conf_t     *sh;
+    ngx_http_autocert_main_conf_t  *amcf;
+
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+
+    if (ngx_test_config
+        || amcf == NULL
+        || amcf->shared == NULL
+        || amcf->enabled_servers == 0)
+    {
+        return;
+    }
+
+    sh = amcf->shared;
+
+    if (!sh->key_default) {
+        return;
+    }
+
+    path = (char *) sh->key_file.data;
+
+    if (sh->keys.n != 0) {
+        (void) ngx_autocert_seal_make_key_file(path, cycle->log, 0);
+        return;
+    }
+
+    if (ngx_http_autocert_shared_dir(cycle, &amcf->path) == NGX_OK) {
+        rc = ngx_autocert_seal_make_key_file(path, cycle->log, 1);
+
+        if (rc == NGX_ERROR) {
+            ngx_log_error(NGX_LOG_ERR, cycle->log, errno,
+                          "autocert: cannot make shared store key file \"%s\"",
+                          path);
+
+        } else {
+            if (rc == NGX_OK) {
+                ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                              "autocert: made shared store key file \"%s\"; "
+                              "copy it to every host that uses this store",
+                              path);
+            }
+
+            if (ngx_autocert_seal_read_keys(path, &sh->keys, cycle->log)
+                == NGX_OK)
+            {
+                return;
+            }
+        }
+    }
+
+    ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                  "autocert: the shared store cannot be used until this is "
+                  "fixed and nginx is reloaded");
+}
+
+
+/* Forget the secrets of the shared store. */
+static void
+ngx_http_autocert_shared_wipe(void *data)
+{
+    ngx_autocert_shared_conf_t  *sh = data;
+
+    ngx_autocert_seal_wipe_keys(&sh->keys);
+    ngx_http_autocert_cleanse(&sh->kv.password);
+    X509_free(sh->kv.client_cert);
+    sk_X509_pop_free(sh->kv.client_chain, X509_free);
+    EVP_PKEY_free(sh->kv.client_key);
+    sh->kv.client_cert = NULL;
+    sh->kv.client_chain = NULL;
+    sh->kv.client_key = NULL;
+}
+
+
+#if (NGX_AUTOCERT_TEST)
+
+#define NGX_HTTP_AUTOCERT_TEST_KV_MAX  4096     /* regular requests */
+#define NGX_HTTP_AUTOCERT_TEST_KV_BIG  200000
+
+typedef struct {
+    ngx_uint_t               calls;
+    ngx_str_t                name;
+} ngx_http_autocert_test_kv_req_t;
+
+typedef struct ngx_http_autocert_test_kv_conf_s {
+    ngx_autocert_kv_conf_t   kv;
+    ngx_str_t                mode;
+    ngx_int_t                count;     /* requests at a time */
+    ngx_int_t                period;    /* ms until the next ones */
+    ngx_int_t                stop;      /* ms until the client is destroyed */
+    ngx_int_t                at;        /* or in the handler of this request */
+} ngx_http_autocert_test_kv_conf_t;
+
+static struct {
+    ngx_autocert_kv_t                *kv;
+    ngx_http_autocert_test_kv_conf_t  conf;
+    ngx_log_t                        *log;
+    ngx_event_t                       timer;
+    ngx_event_t                       stopper;
+    ngx_uint_t                        inside;
+    ngx_uint_t                        ending;
+    ngx_uint_t                        nreqs;
+    ngx_uint_t                        calls;
+    ngx_uint_t                        declined;
+    ngx_uint_t                        refused;
+    ngx_http_autocert_test_kv_req_t   reqs[NGX_HTTP_AUTOCERT_TEST_KV_MAX + 1];
+    u_char                            big[NGX_HTTP_AUTOCERT_TEST_KV_BIG];
+} ngx_http_autocert_test_kv;
+
+
+/*
+ * autocert_test_kv <name>=<value> ...;  (TEST-ONLY)
+ *
+ * Drives the client of the shared store in worker 0. Nothing else uses that
+ * client yet. The log shows each answer, and at the end how many requests got
+ * exactly one.
+ */
+static char *
+ngx_http_autocert_test_kv_directive(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    size_t                             len;
+    ngx_int_t                          n;
+    ngx_str_t                         *value = cf->args->elts, v;
+    ngx_uint_t                         i, k;
+    ngx_http_autocert_test_kv_conf_t  *tc;
+    ngx_http_autocert_main_conf_t     *amcf = conf;
+
+    static ngx_str_t  names[] = {
+        ngx_string("host="), ngx_string("user="), ngx_string("password="),
+        ngx_string("ca="), ngx_string("mode="),
+        ngx_string("port="), ngx_string("db="), ngx_string("tls="),
+        ngx_string("unix="), ngx_string("count="), ngx_string("period="),
+        ngx_string("stop="), ngx_string("at=")
+    };
+
+    tc = ngx_pcalloc(cf->pool, sizeof(ngx_http_autocert_test_kv_conf_t));
+    if (tc == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    tc->count = 1;
+    tc->at = NGX_CONF_UNSET;
+
+    for (i = 1; i < cf->args->nelts; i++) {
+
+        for (k = 0; k < sizeof(names) / sizeof(names[0]); k++) {
+            len = names[k].len;
+            if (value[i].len >= len
+                && ngx_strncmp(value[i].data, names[k].data, len) == 0)
+            {
+                break;
+            }
+        }
+
+        if (k == sizeof(names) / sizeof(names[0])) {
+            return "has an unknown parameter";
+        }
+
+        v.data = value[i].data + names[k].len;
+        v.len = value[i].len - names[k].len;
+        n = 0;
+
+        if (k >= 5) {
+            n = ngx_atoi(v.data, v.len);
+            if (n == NGX_ERROR) {
+                return "has an invalid number";
+            }
+        }
+
+        switch (k) {
+        case 0: tc->kv.host = v; break;
+        case 1: tc->kv.user = v; break;
+        case 2: tc->kv.password = v; break;
+        case 3: tc->kv.trusted_certificate = v; break;
+        case 4: tc->mode = v; break;
+        case 5:
+            if (n < 1 || n > 65535) {
+                return "requires a port from 1 to 65535";
+            }
+            tc->kv.port = (in_port_t) n;
+            break;
+        case 6: tc->kv.db = n; break;
+        case 7: tc->kv.tls = n != 0; break;
+        case 8: tc->kv.unix_socket = n != 0; break;
+        case 9:
+            if (n > NGX_HTTP_AUTOCERT_TEST_KV_MAX + 1) {
+                return "count exceeds the request limit";
+            }
+            tc->count = n;
+            break;
+        case 10: tc->period = n; break;
+        case 11: tc->stop = n; break;
+        default: tc->at = n; break;
+        }
+    }
+
+    amcf->test_kv = tc;
+
+    return NGX_CONF_OK;
+}
+
+
+static ngx_uint_t
+ngx_http_autocert_test_kv_mode(const char *mode)
+{
+    ngx_str_t  *m = &ngx_http_autocert_test_kv.conf.mode;
+
+    return m->len == ngx_strlen(mode)
+           && ngx_strncmp(m->data, mode, m->len) == 0;
+}
+
+
+static void ngx_http_autocert_test_kv_send(const char *name, const char *key,
+    ngx_str_t *arg);
+
+
+static void
+ngx_http_autocert_test_kv_destroy(void)
+{
+    ngx_autocert_kv_t  *kv = ngx_http_autocert_test_kv.kv;
+
+    ngx_http_autocert_test_kv.kv = NULL;
+    ngx_autocert_kv_destroy(kv);
+}
+
+
+static void
+ngx_http_autocert_test_kv_done(void *data, ngx_int_t rc,
+    ngx_autocert_kv_reply_t *reply)
+{
+    size_t                            i;
+    ngx_str_t                         code = ngx_string("-");
+    ngx_uint_t                        id, sum;
+    ngx_log_t                        *log = ngx_http_autocert_test_kv.log;
+    ngx_autocert_kv_reply_t           none;
+    ngx_http_autocert_test_kv_req_t  *req = data;
+
+    id = req - ngx_http_autocert_test_kv.reqs;
+    req->calls++;
+    ngx_http_autocert_test_kv.calls++;
+
+    if (ngx_http_autocert_test_kv.inside || (rc == NGX_OK) != (reply != NULL)) {
+        ngx_log_error(NGX_LOG_ALERT, log, 0, "kvtest: bad call of a handler");
+    }
+
+    ngx_memzero(&none, sizeof(ngx_autocert_kv_reply_t));
+    none.value.type = '?';
+
+    if (reply == NULL) {
+        reply = &none;
+
+    } else if (reply->value.type == NGX_AUTOCERT_KV_ERROR) {
+        code = ngx_autocert_kv_error_code(&reply->value);
+    }
+
+    ngx_log_error(NGX_LOG_NOTICE, log, 0,
+                  "kvtest: #%ui %V rc=%i type=%c nil=%ui len=%uz num=%L n=%ui "
+                  "code=%V.", id, &req->name, rc, (int) reply->value.type,
+                  reply->value.nil, reply->value.str.len, reply->value.num,
+                  reply->nelts, &code);
+
+    if (ngx_http_autocert_test_kv.conf.at == (ngx_int_t) id) {
+        ngx_http_autocert_test_kv_destroy();
+
+    } else if (ngx_http_autocert_test_kv_mode("again") && id < 200) {
+        ngx_http_autocert_test_kv_send("PING", NULL, NULL);
+    }
+
+    /* The reply is still there, also after the end of the client. */
+    sum = 0;
+    for (i = 0; i < reply->value.str.len; i++) {
+        sum += reply->value.str.data[i];
+    }
+    for (i = 0; i < reply->nelts; i++) {
+        sum += reply->elts[i].str.len != 0 ? reply->elts[i].str.data[0] : 1;
+    }
+
+    ngx_log_error(NGX_LOG_INFO, log, 0, "kvtest: #%ui sum=%ui", id, sum);
+}
+
+
+static void
+ngx_http_autocert_test_kv_argv(ngx_uint_t argc, ngx_str_t *argv,
+    ngx_autocert_kv_handler_pt handler)
+{
+    ngx_int_t                         rc;
+    ngx_http_autocert_test_kv_req_t  *req;
+
+    /* Reserve the last slot for shutdown so its callback is counted too. */
+    if (ngx_http_autocert_test_kv.nreqs
+        >= NGX_HTTP_AUTOCERT_TEST_KV_MAX + ngx_http_autocert_test_kv.ending)
+    {
+        return;
+    }
+
+    req = &ngx_http_autocert_test_kv.reqs[ngx_http_autocert_test_kv.nreqs];
+    if (argc != 0) {
+        req->name = argv[0];
+    }
+
+    ngx_http_autocert_test_kv.inside = 1;
+    rc = ngx_autocert_kv_request(ngx_http_autocert_test_kv.kv, argc, argv,
+                                 handler, req);
+    ngx_http_autocert_test_kv.inside = 0;
+
+    if (rc == NGX_OK) {
+        ngx_http_autocert_test_kv.nreqs++;
+
+    } else if (rc == NGX_DECLINED) {
+        ngx_http_autocert_test_kv.declined++;
+
+    } else {
+        ngx_http_autocert_test_kv.refused++;
+    }
+}
+
+
+/* The arguments are in a buffer that is overwritten, as the client copies. */
+static void
+ngx_http_autocert_test_kv_send(const char *name, const char *key,
+    ngx_str_t *arg)
+{
+    u_char      copy[64];
+    ngx_str_t   argv[3];
+    ngx_uint_t  n = 0;
+
+    if (ngx_http_autocert_test_kv.kv == NULL) {
+        return;
+    }
+
+    argv[n].data = (u_char *) name;
+    argv[n++].len = ngx_strlen(name);
+
+    if (key != NULL) {
+        argv[n].data = copy;
+        argv[n++].len = ngx_cpystrn(copy, (u_char *) key, sizeof(copy)) - copy;
+    }
+
+    if (arg != NULL) {
+        argv[n++] = *arg;
+    }
+
+    ngx_http_autocert_test_kv_argv(n, argv, ngx_http_autocert_test_kv_done);
+    ngx_memset(copy, 'x', sizeof(copy));
+}
+
+
+static void
+ngx_http_autocert_test_kv_ops(void)
+{
+    ngx_str_t  hello = ngx_string("hello"), empty = ngx_string(""), big, huge;
+    ngx_str_t  zadd[] = {
+        ngx_string("ZADD"), ngx_string("t:z"), ngx_string("1"), ngx_string("m")
+    };
+    ngx_str_t  zrange[] = {
+        ngx_string("ZRANGE"), ngx_string("t:z"), ngx_string("0"),
+        ngx_string("-1")
+    };
+    ngx_str_t  eval[] = {
+        ngx_string("EVAL"),
+        ngx_string("return {7,'two',false,{err='BAD x'}}"), ngx_string("0")
+    };
+
+    big.data = ngx_http_autocert_test_kv.big;
+    big.len = NGX_HTTP_AUTOCERT_TEST_KV_BIG;
+    huge.data = big.data;
+    huge.len = 256 * 1024;      /* refused before a byte of it is read */
+
+    ngx_http_autocert_test_kv_send("SET", "t:a", &hello);
+    ngx_http_autocert_test_kv_send("GET", "t:a", NULL);
+    ngx_http_autocert_test_kv_send("GET", "t:none", NULL);
+    ngx_http_autocert_test_kv_send("SET", "t:big", &big);
+    ngx_http_autocert_test_kv_send("GET", "t:big", NULL);
+    ngx_http_autocert_test_kv_send("TIME", NULL, NULL);
+    ngx_http_autocert_test_kv_argv(4, zadd, ngx_http_autocert_test_kv_done);
+    ngx_http_autocert_test_kv_argv(4, zrange, ngx_http_autocert_test_kv_done);
+    ngx_http_autocert_test_kv_argv(3, eval, ngx_http_autocert_test_kv_done);
+    ngx_http_autocert_test_kv_send("SET", "t:a", &empty);
+    ngx_http_autocert_test_kv_send("GET", "t:a", NULL);
+    ngx_http_autocert_test_kv_send("NOSUCH", "t:a", NULL);
+
+    /* refused: no name, no handler, too large */
+    ngx_http_autocert_test_kv_argv(0, NULL, ngx_http_autocert_test_kv_done);
+    ngx_http_autocert_test_kv_argv(4, zadd, NULL);
+    ngx_http_autocert_test_kv_send("SET", "t:huge", &huge);
+}
+
+
+static void
+ngx_http_autocert_test_kv_tick(ngx_event_t *ev)
+{
+    ngx_int_t   i;
+    ngx_str_t   big;
+
+    if (ngx_http_autocert_test_kv.kv == NULL) {
+        return;
+    }
+
+    big.data = ngx_http_autocert_test_kv.big;
+    big.len = NGX_HTTP_AUTOCERT_TEST_KV_BIG;
+
+    if (ngx_http_autocert_test_kv_mode("ops")) {
+        ngx_http_autocert_test_kv_ops();
+
+    } else {
+        for (i = 0; i < ngx_http_autocert_test_kv.conf.count; i++) {
+            if (ngx_http_autocert_test_kv_mode("big")) {
+                ngx_http_autocert_test_kv_send("SET", "t:big", &big);
+            } else {
+                ngx_http_autocert_test_kv_send("GET", "t:a", NULL);
+            }
+        }
+    }
+
+    if (ngx_http_autocert_test_kv.conf.period != 0) {
+        ngx_add_timer(ev, (ngx_msec_t) ngx_http_autocert_test_kv.conf.period);
+    }
+}
+
+
+static void
+ngx_http_autocert_test_kv_stopper(ngx_event_t *ev)
+{
+    ngx_log_error(NGX_LOG_NOTICE, ev->log, 0, "kvtest: stop");
+    ngx_http_autocert_test_kv_destroy();
+}
+
+
+static void
+ngx_http_autocert_test_kv_end(void)
+{
+    if (ngx_http_autocert_test_kv.timer.timer_set) {
+        ngx_del_timer(&ngx_http_autocert_test_kv.timer);
+    }
+    if (ngx_http_autocert_test_kv.stopper.timer_set) {
+        ngx_del_timer(&ngx_http_autocert_test_kv.stopper);
+    }
+
+    if (ngx_http_autocert_test_kv.kv != NULL) {
+        /* The last request must reach the server, as for a held claim. */
+        ngx_http_autocert_test_kv.ending = 1;
+        ngx_http_autocert_test_kv_send("DEL", "t:claim", NULL);
+        ngx_http_autocert_test_kv_destroy();
+    }
+}
+
+
+static void
+ngx_http_autocert_test_kv_start(ngx_cycle_t *cycle)
+{
+    ngx_event_t                       *ev;
+    ngx_http_core_srv_conf_t         **cscf;
+    ngx_http_core_loc_conf_t          *clcf;
+    ngx_http_core_main_conf_t         *cmcf;
+    ngx_http_autocert_main_conf_t     *amcf;
+    ngx_http_autocert_test_kv_conf_t  *tc;
+
+    /* The old client's timers and callbacks have drained before a reload.
+     * Clear its observer even when the new cycle disables the test client. */
+    ngx_memzero(&ngx_http_autocert_test_kv, sizeof(ngx_http_autocert_test_kv));
+
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+    if (amcf == NULL || amcf->test_kv == NULL) {
+        return;
+    }
+
+    tc = &ngx_http_autocert_test_kv.conf;
+    *tc = *amcf->test_kv;
+
+    /* A configured store drives requests through the real Redis options. */
+    if (amcf->shared != NULL) {
+        tc->kv = amcf->shared->kv;
+    }
+
+    /* Literal addresses and Unix sockets work without a server or resolver. */
+    cmcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_core_module);
+    if (cmcf->servers.nelts != 0) {
+        cscf = cmcf->servers.elts;
+        clcf = cscf[0]->ctx->loc_conf[ngx_http_core_module.ctx_index];
+        tc->kv.resolver = clcf->resolver;
+    }
+
+    /* The driver looks up a configured store with autocert_resolver first. */
+    if (amcf->shared != NULL && amcf->resolver != NULL) {
+        tc->kv.resolver = amcf->resolver;
+    }
+
+    ngx_memset(ngx_http_autocert_test_kv.big, 'B',
+               NGX_HTTP_AUTOCERT_TEST_KV_BIG);
+    ngx_http_autocert_test_kv.log = cycle->log;
+    ngx_http_autocert_test_kv.kv = ngx_autocert_kv_create(cycle, &tc->kv);
+
+    ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0, "kvtest: %s, pid %P",
+                  ngx_http_autocert_test_kv.kv != NULL ? "start" : "no client",
+                  ngx_pid);
+
+    ev = &ngx_http_autocert_test_kv.timer;
+    ev->handler = ngx_http_autocert_test_kv_tick;
+    ev->data = ev;
+    ev->log = cycle->log;
+    ev->cancelable = 1;
+    ngx_add_timer(ev, 1);
+
+    if (tc->stop != 0) {
+        ev = &ngx_http_autocert_test_kv.stopper;
+        ev->handler = ngx_http_autocert_test_kv_stopper;
+        ev->data = ev;
+        ev->log = cycle->log;
+        ev->cancelable = 1;
+        ngx_add_timer(ev, (ngx_msec_t) tc->stop);
+    }
+}
+
+
+static void
+ngx_http_autocert_test_kv_exit(ngx_cycle_t *cycle)
+{
+    ngx_uint_t  i, wrong = 0;
+
+    if (ngx_http_autocert_test_kv.log == NULL) {
+        return;
+    }
+
+    ngx_http_autocert_test_kv_end();
+
+    for (i = 0; i < ngx_http_autocert_test_kv.nreqs; i++) {
+        if (ngx_http_autocert_test_kv.reqs[i].calls != 1) {
+            wrong++;
+        }
+    }
+
+    ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                  "kvtest: end, pid %P accepted=%ui calls=%ui declined=%ui "
+                  "refused=%ui not-once=%ui.", ngx_pid,
+                  ngx_http_autocert_test_kv.nreqs,
+                  ngx_http_autocert_test_kv.calls,
+                  ngx_http_autocert_test_kv.declined,
+                  ngx_http_autocert_test_kv.refused, wrong);
 }
 
 #endif
@@ -664,6 +1364,7 @@ ngx_http_autocert_log_tls_report(ngx_cycle_t *cycle)
                   ? "available" : "not available",
                   caps->p384 ? "available" : "not available");
 }
+
 
 
 /* Say once per load that an explicit autocert_key_type replaces the default,
@@ -710,6 +1411,7 @@ ngx_http_autocert_init_module(ngx_cycle_t *cycle)
 #if !(NGX_WIN32)
     ngx_http_autocert_create_store(cycle);
 #endif
+    ngx_http_autocert_shared_make_key(cycle);
 
     if (ngx_process == NGX_PROCESS_SINGLE
         && ngx_worker == 0
@@ -721,6 +1423,10 @@ ngx_http_autocert_init_module(ngx_cycle_t *cycle)
 #endif
         ngx_autocert_serve_reload();
         ngx_autocert_driver_reload(cycle);
+#if (NGX_AUTOCERT_TEST)
+        ngx_http_autocert_test_kv_end();
+        ngx_http_autocert_test_kv_start(cycle);
+#endif
     }
 
     return NGX_OK;
@@ -739,6 +1445,8 @@ ngx_http_autocert_init_module(ngx_cycle_t *cycle)
 static ngx_int_t
 ngx_http_autocert_init_process(ngx_cycle_t *cycle)
 {
+    ngx_http_autocert_main_conf_t  *amcf;
+
     if ((ngx_process == NGX_PROCESS_WORKER
          || ngx_process == NGX_PROCESS_SINGLE)
         && ngx_worker == 0)
@@ -753,15 +1461,23 @@ ngx_http_autocert_init_process(ngx_cycle_t *cycle)
         ngx_autocert_account_pool_initialized(cycle);
 #endif
         ngx_autocert_driver_init_process(cycle);
+#if (NGX_AUTOCERT_TEST)
+        ngx_http_autocert_test_kv_start(cycle);
+#endif
 
-    } else {
-        ngx_http_autocert_main_conf_t  *amcf;
+        return NGX_OK;
+    }
 
-        /* Only the process above signs ACME requests. Do not keep the
-         * operator's account key in the others. */
-        amcf = ngx_http_cycle_get_module_main_conf(cycle,
-                                                   ngx_http_autocert_module);
-        if (amcf != NULL && amcf->ca_list != NULL) {
+    /* Only the ACME driver uses the shared store. The master keeps the secrets
+     * for the next worker 0. */
+    amcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_autocert_module);
+
+    if (amcf != NULL) {
+        if (amcf->shared != NULL) {
+            ngx_http_autocert_shared_wipe(amcf->shared);
+        }
+
+        if (amcf->ca_list != NULL) {
             ngx_http_autocert_free_account_keys(amcf->ca_list);
         }
     }
@@ -778,6 +1494,9 @@ ngx_http_autocert_exit_process(ngx_cycle_t *cycle)
         && ngx_worker == 0)
     {
         ngx_autocert_driver_exit_process(cycle);
+#if (NGX_AUTOCERT_TEST)
+        ngx_http_autocert_test_kv_exit(cycle);
+#endif
     }
 }
 
@@ -1124,6 +1843,861 @@ ngx_http_autocert_check_dns_hooks(ngx_conf_t *cf,
 }
 
 
+/*
+ * Split the address of a shared store: rediss://host[:port][/db], the same
+ * with redis://, or unix:/path. *err never quotes the address.
+ */
+static ngx_int_t
+ngx_http_autocert_shared_url(ngx_str_t *url, ngx_autocert_kv_conf_t *kv,
+    const char **err)
+{
+    u_char      c, *p, *last, *host;
+    ngx_int_t   n;
+#if (NGX_HAVE_INET6)
+    u_char      addr[16];
+#endif
+
+    p = url->data;
+    last = p + url->len;
+
+    /* first: such an address holds a password, which no message may repeat */
+    if (ngx_strlchr(p, last, '@') != NULL) {
+        *err = "\"@\" is not allowed, the password belongs in "
+               "\"autocert_shared_store_password_file\"";
+        return NGX_ERROR;
+    }
+
+    if (ngx_strlchr(p, last, '?') != NULL
+        || ngx_strlchr(p, last, '#') != NULL)
+    {
+        *err = "\"?\" and \"#\" are not allowed";
+        return NGX_ERROR;
+    }
+
+    if (url->len >= 5 && ngx_strncmp(p, "unix:", 5) == 0) {
+#if (NGX_HAVE_UNIX_DOMAIN && !(NGX_WIN32))
+        p += 5;
+
+        if (p == last || *p != '/') {
+            *err = "expected unix:/path";
+            return NGX_ERROR;
+        }
+
+        if ((size_t) (last - p)
+            >= sizeof(((struct sockaddr_un *) 0)->sun_path))
+        {
+            *err = "the socket path is too long";
+            return NGX_ERROR;
+        }
+
+        kv->unix_socket = 1;
+        kv->host.data = p;
+        kv->host.len = last - p;
+
+        return NGX_OK;
+#else
+        *err = "unix: is not supported on this system";
+        return NGX_ERROR;
+#endif
+    }
+
+    if (url->len >= 9 && ngx_strncmp(p, "rediss://", 9) == 0) {
+        kv->tls = 1;
+        p += 9;
+
+    } else if (url->len >= 8 && ngx_strncmp(p, "redis://", 8) == 0) {
+        p += 8;
+
+    } else if ((url->len >= 12 && ngx_strncmp(p, "memcached://", 12) == 0)
+               || (url->len >= 13
+                   && ngx_strncmp(p, "memcacheds://", 13) == 0))
+    {
+        *err = "memcached is not supported";
+        return NGX_ERROR;
+
+    } else {
+        *err = "expected rediss://, redis:// or unix:/path";
+        return NGX_ERROR;
+    }
+
+    if (p < last && *p == '[') {
+        host = ++p;
+
+        p = ngx_strlchr(p, last, ']');
+
+#if (NGX_HAVE_INET6)
+        if (p == NULL || ngx_inet6_addr(host, p - host, addr) != NGX_OK) {
+            *err = "invalid IPv6 address";
+            return NGX_ERROR;
+        }
+#else
+        *err = "IPv6 is not supported";
+        return NGX_ERROR;
+#endif
+
+        kv->host.data = host;
+        kv->host.len = p - host;
+        p++;
+
+    } else {
+        host = p;
+
+        while (p < last) {
+            c = (u_char) (*p | 0x20);
+
+            if (!(c >= 'a' && c <= 'z') && !(*p >= '0' && *p <= '9')
+                && *p != '.' && *p != '-' && *p != '_')
+            {
+                break;
+            }
+
+            p++;
+        }
+
+        kv->host.data = host;
+        kv->host.len = p - host;
+    }
+
+    if (kv->host.len == 0) {
+        *err = "no host";
+        return NGX_ERROR;
+    }
+
+    kv->port = 6379;
+
+    if (p < last && *p == ':') {
+        host = ++p;
+
+        while (p < last && *p != '/') {
+            p++;
+        }
+
+        n = ngx_atoi(host, p - host);
+        if (n < 1 || n > 65535) {
+            *err = "invalid port";
+            return NGX_ERROR;
+        }
+
+        kv->port = (in_port_t) n;
+    }
+
+    if (p < last && *p == '/') {
+        p++;
+
+        n = ngx_atoi(p, last - p);
+        if (n == NGX_ERROR || n > 65535) {
+            *err = "invalid database number";
+            return NGX_ERROR;
+        }
+
+        kv->db = n;
+        p = last;
+    }
+
+    if (p != last) {
+        *err = "unexpected text after the host";
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+/* A literal address of this host; a name such as localhost does not count. */
+static ngx_uint_t
+ngx_http_autocert_is_loopback(ngx_str_t *host)
+{
+    struct in6_addr      v6;
+#if (NGX_HAVE_INET6)
+    static const u_char  loopback6[16] = { 0, 0, 0, 0, 0, 0, 0, 0,
+                                           0, 0, 0, 0, 0, 0, 0, 1 };
+#endif
+
+    switch (ngx_autocert_str_is_ip(host, &v6)) {
+
+    case AF_INET:
+        return (ntohl(ngx_inet_addr(host->data, host->len)) >> 24) == 127;
+
+#if (NGX_HAVE_INET6)
+    case AF_INET6:
+        return ngx_memcmp(v6.s6_addr, loopback6, 16) == 0;
+#endif
+
+    default:
+        return 0;
+    }
+}
+
+
+/*
+ * Check the autocert_shared_store directives and build amcf->shared. Nothing is
+ * opened or contacted. amcf->path is already a full path.
+ */
+static ngx_int_t
+ngx_http_autocert_shared_check(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf)
+{
+    u_char                      *p;
+    ngx_str_t                   *value;
+    ngx_uint_t                   i, j;
+    const char                  *err;
+    ngx_autocert_shared_conf_t  *sh;
+
+    /* the first three name files */
+    static const struct {
+        const char  *name;
+        size_t       offset;
+    } options[] = {
+        { "autocert_shared_store_key_file",
+          offsetof(ngx_http_autocert_main_conf_t, shared_key_file) },
+        { "autocert_shared_store_password_file",
+          offsetof(ngx_http_autocert_main_conf_t, shared_password_file) },
+        { "autocert_shared_store_trusted_certificate",
+          offsetof(ngx_http_autocert_main_conf_t, shared_ca) },
+        { "autocert_shared_store_prefix",
+          offsetof(ngx_http_autocert_main_conf_t, shared_prefix) }
+    };
+
+    for (i = 0; i < sizeof(options) / sizeof(options[0]); i++) {
+        value = (ngx_str_t *) ((u_char *) amcf + options[i].offset);
+
+        if (value->data == NULL) {
+            continue;
+        }
+
+        if (amcf->shared_url.data == NULL) {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                          "\"%s\" needs \"autocert_shared_store\"",
+                          options[i].name);
+            return NGX_ERROR;
+        }
+
+        if (i == 3) {
+            continue;
+        }
+
+        if (value->len == 0) {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                          "\"%s\" must not be empty", options[i].name);
+            return NGX_ERROR;
+        }
+
+        if (ngx_conf_full_name(cf->cycle, value, 1) != NGX_OK) {
+            return NGX_ERROR;
+        }
+    }
+
+    if (amcf->shared_key_file.data != NULL
+        && ngx_autocert_seal_stage_path(&amcf->shared_key_file))
+    {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "autocert: the shared store key staging directory "
+                      "is reserved");
+        return NGX_ERROR;
+    }
+
+    if (amcf->shared_url.data == NULL) {
+        if (amcf->shared_client_cert.data != NULL) {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                          "\"autocert_shared_store_certificate\" needs "
+                          "\"autocert_shared_store\"");
+            return NGX_ERROR;
+        }
+
+        return NGX_OK;
+    }
+
+    sh = ngx_pcalloc(cf->pool, sizeof(ngx_autocert_shared_conf_t));
+    if (sh == NULL) {
+        return NGX_ERROR;
+    }
+
+    err = NULL;
+
+    if (ngx_http_autocert_shared_url(&amcf->shared_url, &sh->kv, &err)
+        != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "\"autocert_shared_store\" has an invalid address: %s",
+                      err);
+        return NGX_ERROR;
+    }
+
+    sh->url = amcf->shared_url;
+    sh->prefix = amcf->shared_prefix;
+
+    if (sh->prefix.data == NULL) {
+        ngx_str_set(&sh->prefix, "autocert");
+    }
+
+    for (j = 0; j < sh->prefix.len; j++) {
+        p = &sh->prefix.data[j];
+
+        if (!(*p >= 'a' && *p <= 'z') && !(*p >= 'A' && *p <= 'Z')
+            && !(*p >= '0' && *p <= '9') && *p != '_' && *p != '-')
+        {
+            break;
+        }
+    }
+
+    if (sh->prefix.len == 0 || sh->prefix.len > NGX_AUTOCERT_SEAL_PREFIX_MAX
+        || j != sh->prefix.len)
+    {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "\"autocert_shared_store_prefix\" must be 1 to 32 of "
+                      "A-Z, a-z, 0-9, \"_\" and \"-\"");
+        return NGX_ERROR;
+    }
+
+    /* plain text stays on this host */
+    if (!sh->kv.tls && !sh->kv.unix_socket
+        && !ngx_http_autocert_is_loopback(&sh->kv.host))
+    {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "\"autocert_shared_store\" must use rediss:// for a "
+                      "remote host");
+        return NGX_ERROR;
+    }
+
+    if (!sh->kv.tls && amcf->shared_client_cert.data != NULL) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "\"autocert_shared_store_certificate\" requires "
+                      "rediss://");
+        return NGX_ERROR;
+    }
+
+    if (!sh->kv.tls && amcf->shared_ca.data != NULL) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "\"autocert_shared_store_trusted_certificate\" requires "
+                      "rediss://");
+        return NGX_ERROR;
+    }
+
+    if (sh->kv.tls && amcf->shared_password_file.data == NULL
+        && amcf->shared_client_cert.data == NULL)
+    {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "\"autocert_shared_store\" with rediss:// needs "
+                      "\"autocert_shared_store_password_file\" or "
+                      "\"autocert_shared_store_certificate\"");
+        return NGX_ERROR;
+    }
+
+    sh->kv.trusted_certificate = amcf->shared_ca;
+    sh->key_file = amcf->shared_key_file;
+
+    if (sh->key_file.data == NULL) {
+        p = ngx_pnalloc(cf->pool,
+                        amcf->path.len + sizeof("/shared-store.key"));
+        if (p == NULL) {
+            return NGX_ERROR;
+        }
+
+        sh->key_file.data = p;
+        sh->key_file.len = ngx_sprintf(p, "%V/shared-store.key%Z", &amcf->path)
+                           - p - 1;
+        sh->key_default = 1;
+    }
+
+    amcf->shared = sh;
+
+    return NGX_OK;
+}
+
+
+/*
+ * Split the text of a password file, one line "password" or "user:password".
+ * On NGX_ERROR *err says what is wrong, without quoting the file.
+ */
+static ngx_int_t
+ngx_http_autocert_shared_parse_password(u_char *data, size_t len,
+    ngx_str_t *user, ngx_str_t *password, const char **err)
+{
+    u_char  *p;
+
+    if (len != 0 && data[len - 1] == '\n') {
+        len--;
+
+        if (len != 0 && data[len - 1] == '\r') {
+            len--;
+        }
+    }
+
+    if (ngx_strlchr(data, data + len, '\n') != NULL) {
+        *err = "more than one line";
+        return NGX_ERROR;
+    }
+
+    ngx_str_null(user);
+
+    p = ngx_strlchr(data, data + len, ':');
+    if (p != NULL) {
+        user->data = data;
+        user->len = (size_t) (p - data);
+
+        len -= user->len + 1;
+        data = p + 1;
+    }
+
+    if (len == 0) {
+        *err = "the password is empty";
+        return NGX_ERROR;
+    }
+
+    password->data = data;
+    password->len = len;
+
+    return NGX_OK;
+}
+
+
+/* Read the password file under the rules for private keys. */
+static ngx_int_t
+ngx_http_autocert_shared_read_password(ngx_conf_t *cf, ngx_str_t *path,
+    ngx_autocert_kv_conf_t *kv)
+{
+    int                   fd;
+    u_char                buf[NGX_HTTP_AUTOCERT_PASSWORD_FILE_MAX + 1], *p;
+    size_t                len;
+    ssize_t               n;
+    ngx_int_t             rc;
+    ngx_str_t             user, password;
+    const char           *err;
+    ngx_autocert_stat_t   st;
+
+    /* O_NONBLOCK: a FIFO in its place must not stall the start. */
+    fd = ngx_autocert_open_file_path((char *) path->data,
+                                     O_RDONLY | O_NONBLOCK);
+    if (fd == -1) {
+        ngx_log_error(NGX_LOG_ERR, cf->log, errno,
+                      "autocert: cannot open shared store password file "
+                      "\"%V\"", path);
+        return NGX_ERROR;
+    }
+
+    rc = NGX_ERROR;
+
+    if (ngx_autocert_fstat(fd, &st) == -1) {
+        ngx_log_error(NGX_LOG_ERR, cf->log, errno,
+                      "autocert: cannot examine shared store password file "
+                      "\"%V\"", path);
+        goto done;
+    }
+
+    if (!S_ISREG(st.st_mode)) {
+        ngx_log_error(NGX_LOG_ERR, cf->log, 0,
+                      "autocert: shared store password file \"%V\" is not a "
+                      "regular file", path);
+        goto done;
+    }
+
+    if (ngx_autocert_check_owner_mode(fd, cf->log, "shared store password file",
+                                      1)
+        != NGX_OK)
+    {
+        goto done;
+    }
+
+    if (st.st_size > NGX_HTTP_AUTOCERT_PASSWORD_FILE_MAX) {
+        goto too_long;
+    }
+
+    /* Read to EOF even if the file changed size since the stat. */
+    len = 0;
+    while (len < sizeof(buf)) {
+        n = ngx_autocert_read(fd, buf + len, sizeof(buf) - len);
+
+        if (n == -1) {
+            if (ngx_autocert_err_is_intr(errno)) {
+                continue;
+            }
+
+            ngx_log_error(NGX_LOG_ERR, cf->log, errno,
+                          "autocert: cannot read shared store password file "
+                          "\"%V\"", path);
+            goto done;
+        }
+
+        if (n == 0) {
+            break;
+        }
+
+        len += (size_t) n;
+    }
+
+    /* len never exceeds sizeof(buf); ">=" states that bound for analyzers */
+    if (len >= sizeof(buf)) {
+        goto too_long;
+    }
+
+    if (ngx_http_autocert_shared_parse_password(buf, len, &user,
+                                                &password, &err)
+        != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_ERR, cf->log, 0,
+                      "autocert: shared store password file \"%V\" is not "
+                      "valid: %s", path, err);
+
+    } else {
+        p = ngx_pnalloc(cf->pool, user.len + password.len);
+
+        if (p != NULL) {
+            if (user.len != 0) {
+                kv->user.data = p;
+                kv->user.len = user.len;
+                p = ngx_cpymem(p, user.data, user.len);
+            }
+
+            kv->password.data = p;
+            kv->password.len = password.len;
+            ngx_memcpy(p, password.data, password.len);
+
+            rc = NGX_OK;
+        }
+    }
+
+    goto done;
+
+too_long:
+
+    ngx_log_error(NGX_LOG_ERR, cf->log, 0,
+                  "autocert: shared store password file \"%V\" is longer "
+                  "than %d bytes", path, NGX_HTTP_AUTOCERT_PASSWORD_FILE_MAX);
+
+done:
+
+    OPENSSL_cleanse(buf, sizeof(buf));
+    (void) ngx_autocert_close(fd);
+
+    return rc;
+}
+
+
+/*
+ * Look up the default key and, before loading or inheriting it, make its
+ * directory entry durable. Its creator may not have finished that step.
+ * NGX_DECLINED means only that the directory or key does not exist.
+ */
+static ngx_int_t
+ngx_http_autocert_shared_find_key(ngx_conf_t *cf, ngx_str_t *dir,
+    ngx_str_t *file)
+{
+    int                   dfd, err, sync_error;
+    const char           *leaf, *what;
+    ngx_int_t             rc;
+    ngx_uint_t            load;
+    ngx_autocert_stat_t   st;
+
+    rc = NGX_OK;
+    err = 0;
+    sync_error = 0;
+    what = "examine";
+    leaf = strrchr((char *) file->data, '/') + 1;
+    load = !ngx_test_config && ngx_process != NGX_PROCESS_SIGNALLER;
+
+    dfd = ngx_autocert_walk_dir_path((char *) dir->data, 0, 0,
+                                     load ? &sync_error : NULL);
+
+    if (dfd == -1
+        || ngx_autocert_fstatat(dfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == -1)
+    {
+        err = errno;
+        rc = (err == ENOENT) ? NGX_DECLINED : NGX_ERROR;
+
+    } else if (sync_error != 0) {
+        err = sync_error;
+        what = "flush a parent of the directory of";
+        rc = NGX_ERROR;
+
+    } else if (load && ngx_autocert_sync_dir(dfd) == -1) {
+        err = errno;
+        what = "flush the directory of";
+        rc = NGX_ERROR;
+    }
+
+    if (dfd != -1) {
+        (void) ngx_autocert_close(dfd);
+    }
+
+    if (rc == NGX_ERROR) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, err,
+                      "autocert: cannot %s shared store key file \"%V\"",
+                      what, file);
+    }
+
+    return rc;
+}
+
+
+/*
+ * One spelling for the paths that open the same file:
+ * ngx_autocert_walk_dir_path() skips empty and "." components, refuses ".."
+ * and follows no symlink.
+ */
+static ngx_int_t
+ngx_http_autocert_path_spelling(ngx_str_t *path, char *out, size_t cap)
+{
+    char  *r, *w;
+
+    /* path->data is NUL terminated */
+    if (ngx_autocert_normalize_seps((char *) path->data, out, cap) != 0) {
+        return NGX_ERROR;
+    }
+
+    for (r = w = out; *r != '\0'; r++) {
+        if (*r == '/' && r[1] == '/') {
+            continue;
+        }
+
+        if (*r == '/' && r[1] == '.' && r[2] == '/') {
+            r++;
+            continue;
+        }
+
+        *w++ = *r;
+    }
+
+    *w = '\0';
+
+    return NGX_OK;
+}
+
+
+/* A same-path reload must keep using the default key it already loaded. */
+static ngx_uint_t
+ngx_http_autocert_shared_has_old_key(ngx_cycle_t *cycle, ngx_str_t *file)
+{
+    char                            was[NGX_MAX_PATH], now[NGX_MAX_PATH];
+    ngx_uint_t                      i;
+    ngx_autocert_shared_conf_t     *old;
+    ngx_http_autocert_main_conf_t  *amcf;
+
+    cycle = cycle->old_cycle;
+    if (cycle == NULL || ngx_is_init_cycle(cycle)) {
+        return 0;
+    }
+
+    for (i = 0; cycle->modules[i] != NULL; i++) {
+        if (cycle->modules[i] == &ngx_http_autocert_module) {
+            amcf = ngx_http_cycle_get_module_main_conf(
+                       cycle, ngx_http_autocert_module);
+            if (amcf == NULL || amcf->shared == NULL) {
+                return 0;
+            }
+
+            old = amcf->shared;
+            return old->key_default && old->keys.n != 0
+                   && ngx_http_autocert_path_spelling(&old->key_file, was,
+                                                      sizeof(was)) == NGX_OK
+                   && ngx_http_autocert_path_spelling(file, now, sizeof(now))
+                      == NGX_OK
+                   && ngx_strcmp(was, now) == 0;
+        }
+    }
+
+    return 0;
+}
+
+
+/* Read the PEM chain and the private key while still running as the loader. */
+static ngx_int_t
+ngx_http_autocert_shared_read_certificate(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_autocert_kv_conf_t *kv)
+{
+    int                  fd;
+    BIO                 *bio;
+    ngx_int_t            rc;
+    ngx_str_t            pem, key;
+    ngx_autocert_stat_t  st;
+
+    fd = ngx_autocert_open_file_path((char *) amcf->shared_client_cert.data,
+                                    O_RDONLY | O_NONBLOCK);
+    if (fd == -1) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, ngx_errno,
+                      "autocert: cannot open shared store client "
+                      "certificate \"%V\"", &amcf->shared_client_cert);
+        return NGX_ERROR;
+    }
+
+    ngx_str_null(&pem);  /* set below only on NGX_OK; MSVC C4701 */
+    rc = NGX_ERROR;
+    if (ngx_autocert_fstat(fd, &st) != -1 && S_ISREG(st.st_mode)) {
+        rc = ngx_http_autocert_read_pem(cf->temp_pool, fd, st.st_size, &pem);
+    }
+    (void) ngx_autocert_close(fd);
+
+    if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "autocert: cannot read shared store client "
+                      "certificate \"%V\"", &amcf->shared_client_cert);
+        return NGX_ERROR;
+    }
+
+    bio = BIO_new_mem_buf(pem.data, (int) pem.len);
+    if (bio == NULL) {
+        /* The file may hold the private key as well. */
+        ngx_http_autocert_cleanse(&pem);
+        return NGX_ERROR;
+    }
+
+    ERR_clear_error();
+    kv->client_cert = PEM_read_bio_X509_AUX(bio, NULL,
+                                         ngx_http_autocert_no_passphrase_cb,
+                                         NULL);
+    kv->client_chain = sk_X509_new_null();
+    rc = NGX_ERROR;
+    if (kv->client_cert != NULL && kv->client_chain != NULL) {
+        rc = ngx_http_autocert_read_intermediates(bio, kv->client_chain);
+    }
+    BIO_free(bio);
+    ngx_http_autocert_cleanse(&pem);
+    ERR_clear_error();
+
+    if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "autocert: invalid shared store client certificate "
+                      "chain \"%V\"", &amcf->shared_client_cert);
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_autocert_read_key(cf->temp_pool,
+                                  (char *) amcf->shared_client_key.data,
+                                  &key, cf->log)
+        != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "autocert: cannot read shared store client key \"%V\"",
+                      &amcf->shared_client_key);
+        return NGX_ERROR;
+    }
+
+    bio = BIO_new_mem_buf(key.data, (int) key.len);
+    if (bio != NULL) {
+        kv->client_key =
+            PEM_read_bio_PrivateKey(bio, NULL,
+                                   ngx_http_autocert_no_passphrase_cb, NULL);
+        BIO_free(bio);
+    }
+    ngx_http_autocert_cleanse(&key);
+    ERR_clear_error();
+
+    if (kv->client_key == NULL) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "autocert: invalid shared store client key \"%V\"",
+                      &amcf->shared_client_key);
+        return NGX_ERROR;
+    }
+
+    if (X509_check_private_key(kv->client_cert, kv->client_key) != 1) {
+        ERR_clear_error();
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "autocert: shared store client key \"%V\" does not "
+                      "match the client certificate", &amcf->shared_client_key);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Read the shared store credentials and encryption key. An invalid file
+ * refuses the configuration, so that a reload keeps the old one.
+ * ngx_http_autocert_shared_make_key() makes a missing default encryption key.
+ */
+static ngx_int_t
+ngx_http_autocert_shared_load(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf)
+{
+    char                        *path;
+    ngx_int_t                    rc;
+    ngx_uint_t                   password;
+    ngx_pool_cleanup_t          *cln;
+    ngx_autocert_shared_conf_t  *sh;
+
+    sh = amcf->shared;
+    password = amcf->enabled_servers != 0;
+#if (NGX_AUTOCERT_TEST)
+    password = password || amcf->test_kv != NULL;
+#endif
+    password = password && amcf->shared_password_file.data != NULL;
+
+    if (sh == NULL
+        || (amcf->enabled_servers == 0 && !password
+            && amcf->shared_client_cert.data == NULL))
+    {
+        return NGX_OK;
+    }
+
+    cln = ngx_pool_cleanup_add(cf->pool, 0);
+    if (cln == NULL) {
+        return NGX_ERROR;
+    }
+
+    cln->handler = ngx_http_autocert_shared_wipe;
+    cln->data = sh;
+
+    if (amcf->shared_client_cert.data != NULL
+        && ngx_http_autocert_shared_read_certificate(cf, amcf, &sh->kv)
+           != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    if (password
+        && ngx_http_autocert_shared_read_password(cf,
+                                                  &amcf->shared_password_file,
+                                                  &sh->kv)
+           != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "cannot use the \"autocert_shared_store_password_file\"");
+        return NGX_ERROR;
+    }
+
+    if (amcf->enabled_servers == 0) {
+        return NGX_OK;
+    }
+
+    path = (char *) sh->key_file.data;
+
+    if (sh->key_default) {
+        rc = ngx_http_autocert_shared_find_key(cf, &amcf->path, &sh->key_file);
+
+        if (rc == NGX_DECLINED) {
+            if (ngx_test_config) {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                              "autocert: shared store key file \"%s\" does not "
+                              "exist yet and will be made at start", path);
+
+            } else if (ngx_http_autocert_shared_has_old_key(cf->cycle,
+                                                            &sh->key_file))
+            {
+                ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                              "autocert: loaded default shared store key file "
+                              "\"%s\" is missing; restore it before reloading",
+                              path);
+                return NGX_ERROR;
+            }
+
+            return NGX_OK;
+        }
+
+        if (rc != NGX_OK) {
+            return NGX_ERROR;
+        }
+    }
+
+    if (ngx_autocert_seal_read_keys(path, &sh->keys, cf->log) != NGX_OK) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "cannot use the key file of \"autocert_shared_store\"");
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
 static char *
 ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
 {
@@ -1270,6 +2844,10 @@ ngx_http_autocert_init_main_conf(ngx_conf_t *cf, void *conf)
     }
 
     if (ngx_http_autocert_check_dns_hooks(cf, amcf) != NGX_OK) {
+        return NGX_CONF_ERROR;
+    }
+
+    if (ngx_http_autocert_shared_check(cf, amcf) != NGX_OK) {
         return NGX_CONF_ERROR;
     }
 
@@ -1702,11 +3280,90 @@ ngx_http_autocert_pqc_reason(ngx_autocert_pqc_status_e status)
         "not-implemented",
         "pq-order-configured",
         "hybrid-groups-configured",
-        "hybrid-opt-in-off",
-        "require-groups-enforced"
+        "openssl-conf-groups",
+        "require-groups-enforced",
+        "no-threads"
     };
 
     return reasons[status];
+}
+
+
+/* The key exchange part of a start-up notice. */
+static const char *
+ngx_http_autocert_pqc_key_text(ngx_autocert_pqc_status_e status)
+{
+    switch (status) {
+
+    case NGX_AUTOCERT_PQC_HYBRID_GROUPS:
+        return "TLS 1.3 prefers the post-quantum hybrid key exchange "
+               "X25519MLKEM768";
+
+    case NGX_AUTOCERT_PQC_DISABLED:
+        return "key exchange unchanged";
+
+    case NGX_AUTOCERT_PQC_OPERATOR_GROUPS:
+        return "key exchange unchanged, as ssl_ecdh_curve or "
+               "ssl_conf_command sets the groups";
+
+    case NGX_AUTOCERT_PQC_OPENSSL_CONF_GROUPS:
+        return "key exchange unchanged, as openssl.cnf sets the groups "
+               "(\"autocert_pqc hybrid\" replaces them)";
+
+    case NGX_AUTOCERT_PQC_TLS13_DISABLED:
+        return "key exchange unchanged, as TLS 1.3 is disabled and "
+               "X25519MLKEM768 needs it";
+
+    case NGX_AUTOCERT_PQC_NO_ALGORITHMS:
+        return "key exchange unchanged, as the OpenSSL library offers no "
+               "X25519MLKEM768";
+
+    case NGX_AUTOCERT_PQC_NO_EARLY_SNI:
+        return "key exchange unchanged, as this server lacks the "
+               "ClientHello hook (nginx 1.29.2+ or Angie 1.12.0+)";
+
+    default:
+        return "key exchange unchanged, as there is no TLS context";
+    }
+}
+
+
+/* The certificate part of a start-up notice: what is ordered and why. */
+static const char *
+ngx_http_autocert_pqc_cert_text(ngx_autocert_pqc_status_e status)
+{
+    switch (status) {
+
+    case NGX_AUTOCERT_PQC_ORDER_CONFIGURED:
+        return "autocert_pqc_profile names this CA, so ML-DSA "
+               "(post-quantum) certificates can be ordered besides classical "
+               "ones (see the CA group line)";
+
+    case NGX_AUTOCERT_PQC_NOT_IMPLEMENTED:
+        return "classical (RSA or ECDSA) certificates are ordered, as the "
+               "module orders no post-quantum certificates from "
+               "Let's Encrypt";
+
+    case NGX_AUTOCERT_PQC_NO_THREADS:
+        return "classical (RSA or ECDSA) certificates are ordered, as "
+               "post-quantum orders need a server built with threads";
+
+    case NGX_AUTOCERT_PQC_NO_ALGORITHMS:
+        return "classical (RSA or ECDSA) certificates are ordered, as the "
+               "OpenSSL library lacks ML-KEM or ML-DSA";
+
+    case NGX_AUTOCERT_PQC_CUSTOM_CA:
+        return "classical (RSA or ECDSA) certificates are ordered, as this "
+               "CA is not set up for post-quantum orders";
+
+    case NGX_AUTOCERT_PQC_CLASSIC_PROFILE:
+        return "classical (RSA or ECDSA) certificates are ordered, as "
+               "autocert_profile is set";
+
+    default:
+        return "classical (RSA or ECDSA) certificates are ordered, as "
+               "autocert_pqc is off or require";
+    }
 }
 
 
@@ -1791,6 +3448,25 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     url.default_port = 443;
     url.uri_part = 1;
     url.no_resolve = 1;
+
+    /*
+     * ngx_parse_url() reads "unix:PORT/path" as a socket path and refuses a
+     * long one, although "unix" is a host name here. Only the port and URI
+     * are used, so parse it with the first byte of the host removed.
+     */
+    if (url.url.len > 5
+        && ngx_strncasecmp(url.url.data, (u_char *) "unix:", 5) == 0)
+    {
+        for (n = 5; n < url.url.len && url.url.data[n] != '/'; n++) {
+            /* void */
+        }
+
+        port = ngx_atoi(url.url.data + 5, n - 5);
+        if (port >= 1 && port <= 65535) {
+            url.url.data++;
+            url.url.len--;
+        }
+    }
 
     if (ngx_parse_url(cf->pool, &url) != NGX_OK
         || (url.uri.len != 0 && url.uri.data[0] != '/'))
@@ -1954,6 +3630,165 @@ ngx_http_autocert_has_groups(SSL_CTX *ctx, const char *groups)
 }
 
 
+/* What a ClientHello says about the groups of its SSL_CTX. */
+typedef struct {
+    u_char    groups[512];
+    size_t    groups_len;
+    size_t    key_share_len;
+} ngx_http_autocert_hello_groups_t;
+
+
+static void
+ngx_http_autocert_read_hello(int write_p, int version, int content_type,
+    const void *buf, size_t len, SSL *ssl, void *arg)
+{
+    ngx_http_autocert_hello_groups_t  *hello = arg;
+
+    size_t         n;
+    ngx_uint_t     type;
+    const u_char  *p, *last;
+
+    (void) version;
+    (void) ssl;
+
+    p = buf;
+
+    if (!write_p || content_type != SSL3_RT_HANDSHAKE || len < 39
+        || p[0] != SSL3_MT_CLIENT_HELLO)
+    {
+        return;
+    }
+
+    /* Skip the header, version, random, session ID, ciphers, compression
+     * and the length of the extension block. OpenSSL just wrote these. */
+    last = p + len;
+    p += 38;
+    p += 1 + p[0];
+
+    if (last - p < 2) {
+        return;
+    }
+
+    p += 2 + ((size_t) p[0] << 8 | p[1]);
+
+    if (last - p < 1) {
+        return;
+    }
+
+    p += 1 + p[0] + 2;
+
+    while (last - p >= 4) {
+        type = (ngx_uint_t) p[0] << 8 | p[1];
+        n = (size_t) p[2] << 8 | p[3];
+        p += 4;
+
+        if (n > (size_t) (last - p)) {
+            return;
+        }
+
+        if (type == TLSEXT_TYPE_supported_groups
+            && n <= sizeof(hello->groups))
+        {
+            ngx_memcpy(hello->groups, p, n);
+            hello->groups_len = n;
+
+        } else if (type == TLSEXT_TYPE_key_share) {
+            hello->key_share_len = n;
+        }
+
+        p += n;
+    }
+}
+
+
+/* Write a ClientHello to memory with the groups of ctx, or with "groups". */
+static ngx_int_t
+ngx_http_autocert_probe_hello(SSL_CTX *ctx, const char *groups,
+    ngx_http_autocert_hello_groups_t *hello)
+{
+    BIO  *rbio, *wbio;
+    SSL  *ssl;
+
+    ngx_memzero(hello, sizeof(ngx_http_autocert_hello_groups_t));
+
+    ssl = SSL_new(ctx);
+    if (ssl == NULL) {
+        return NGX_ERROR;
+    }
+
+    rbio = BIO_new(BIO_s_mem());
+    wbio = BIO_new(BIO_s_mem());
+
+    if (rbio == NULL || wbio == NULL) {
+        BIO_free(rbio);
+        BIO_free(wbio);
+        SSL_free(ssl);
+        return NGX_ERROR;
+    }
+
+    SSL_set_bio(ssl, rbio, wbio);
+
+    if (groups == NULL || SSL_set1_groups_list(ssl, groups) == 1) {
+        SSL_set_msg_callback(ssl, ngx_http_autocert_read_hello);
+        SSL_set_msg_callback_arg(ssl, hello);
+
+        /* No peer answers, so this always stops after the ClientHello. */
+        (void) SSL_connect(ssl);
+    }
+
+    SSL_free(ssl);
+
+    return hello->groups_len != 0 && hello->key_share_len != 0
+           ? NGX_OK : NGX_ERROR;
+}
+
+
+/* OpenSSL has no getter for configured groups. A new context has the groups
+ * of openssl.cnf, if any: compare its ClientHello with one for the built-in
+ * list. Returns 1 as well if that fails, as replacing them would lose them. */
+static ngx_flag_t
+ngx_http_autocert_openssl_conf_groups(void)
+{
+    int                                marked;
+    SSL_CTX                           *ctx;
+    ngx_flag_t                         changed;
+    ngx_http_autocert_hello_groups_t   own, builtin;
+
+    marked = ERR_set_mark();
+    changed = 1;
+
+    ctx = SSL_CTX_new(TLS_method());
+
+    if (ctx != NULL) {
+        /* Other openssl.cnf settings must not hide a group. */
+        SSL_CTX_set_security_level(ctx, 0);
+        SSL_CTX_clear_options(ctx, SSL_OP_NO_TLSv1_2|SSL_OP_NO_TLSv1_3);
+
+        if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) == 1
+            && SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) == 1
+            && ngx_http_autocert_probe_hello(ctx, NULL, &own) == NGX_OK
+            && ngx_http_autocert_probe_hello(ctx, "DEFAULT", &builtin)
+               == NGX_OK)
+        {
+            changed = own.groups_len != builtin.groups_len
+                      || own.key_share_len != builtin.key_share_len
+                      || ngx_memcmp(own.groups, builtin.groups,
+                                    own.groups_len) != 0;
+        }
+
+        SSL_CTX_free(ctx);
+    }
+
+    if (marked) {
+        ERR_pop_to_mark();
+    } else {
+        ERR_clear_error();
+    }
+
+    return changed;
+}
+
+
 static ngx_autocert_pqc_status_e
 ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf, const char *groups)
 {
@@ -2011,7 +3846,7 @@ ngx_http_autocert_pqc_acme(ngx_http_autocert_main_conf_t *amcf,
                ? NGX_AUTOCERT_PQC_ORDER_CONFIGURED
                : NGX_AUTOCERT_PQC_NO_ALGORITHMS;
 #else
-        return NGX_AUTOCERT_PQC_NOT_IMPLEMENTED;
+        return NGX_AUTOCERT_PQC_NO_THREADS;
 #endif
     }
 
@@ -2034,20 +3869,104 @@ ngx_http_autocert_pqc_acme(ngx_http_autocert_main_conf_t *amcf,
 }
 
 
+static ngx_int_t ngx_http_autocert_listen_text(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_http_core_srv_conf_t *cscf,
+    ngx_str_t *text);
+
+
+/*
+ * One notice per server block, at notice level.  Blocks with the same name,
+ * listen addresses and result log once.
+ */
+static ngx_int_t
+ngx_http_autocert_pqc_notice(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_http_autocert_srv_conf_t *ascf,
+    ngx_http_core_srv_conf_t *cscf)
+{
+    size_t                      len;
+    u_char                     *p;
+    ngx_str_t                   listen, text, *seen;
+    const char                 *key, *cert, *mode;
+    ngx_uint_t                  i;
+    ngx_http_core_main_conf_t  *cmcf;
+
+    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+
+    if (ngx_http_autocert_listen_text(cf, cmcf, cscf, &listen) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    mode = ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF ? "off"
+           : ascf->pqc_mode == NGX_AUTOCERT_PQC_HYBRID ? "hybrid" : "auto";
+
+    if (ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF) {
+        key = ngx_http_autocert_pqc_key_text(NGX_AUTOCERT_PQC_DISABLED);
+        cert = ngx_http_autocert_pqc_cert_text(NGX_AUTOCERT_PQC_DISABLED);
+
+    } else {
+        key = ngx_http_autocert_pqc_key_text(ascf->pqc_tls);
+        cert = ngx_http_autocert_pqc_cert_text(ascf->pqc_acme);
+    }
+
+    if (!ascf->tls_managed) {
+        key = "no HTTPS listener in this block, so no key exchange to set";
+    }
+
+    len = cscf->server_name.len + listen.len + ngx_strlen(key)
+          + ngx_strlen(cert) + 128;
+
+    text.data = ngx_pnalloc(cf->pool, len);
+    if (text.data == NULL) {
+        return NGX_ERROR;
+    }
+
+    p = ngx_snprintf(text.data, len,
+                     "autocert: pqc server \"%V\" (autocert_pqc %s): %s; %s; "
+                     "listens on %V", &cscf->server_name, mode, key, cert,
+                     &listen);
+    text.len = p - text.data;
+
+    if (amcf->pqc_notices == NULL) {
+        amcf->pqc_notices = ngx_array_create(cf->pool, 4, sizeof(ngx_str_t));
+        if (amcf->pqc_notices == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    seen = amcf->pqc_notices->elts;
+    for (i = 0; i < amcf->pqc_notices->nelts; i++) {
+        if (seen[i].len == text.len
+            && ngx_memcmp(seen[i].data, text.data, text.len) == 0)
+        {
+            return NGX_OK;
+        }
+    }
+
+    seen = ngx_array_push(amcf->pqc_notices);
+    if (seen == NULL) {
+        return NGX_ERROR;
+    }
+    *seen = text;
+
+    ngx_log_error(NGX_LOG_NOTICE, cf->log, 0, "%V, server at %s:%ui", &text,
+                  cscf->file_name ? cscf->file_name : (u_char *) "(unknown)",
+                  cscf->line);
+
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf, ngx_http_autocert_srv_conf_t *ascf,
     ngx_http_core_srv_conf_t *cscf, ngx_autocert_tls_caps_t *caps,
-    ngx_flag_t *probed)
+    ngx_flag_t *probed, ngx_flag_t *conf_groups)
 {
     ngx_uint_t                missing;
     ngx_http_ssl_srv_conf_t  *sscf;
 
     if (ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF) {
-        ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                      "autocert: pqc server \"%V\" mode=off tls=disabled "
-                      "acme=disabled", &cscf->server_name);
-        return NGX_OK;
+        return ngx_http_autocert_pqc_notice(cf, amcf, ascf, cscf);
     }
 
     if (!*probed) {
@@ -2058,14 +3977,24 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     }
 
     sscf = cscf->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
-    /* OpenSSL's system-wide group policy is not inspectable here. Only
-     * replace it when explicitly requested. Keep diagnostics for require. */
-    ascf->pqc_tls = ascf->pqc_mode == NGX_AUTOCERT_PQC_AUTO
-                    ? NGX_AUTOCERT_PQC_HYBRID_OPT_IN_OFF
-                    : ngx_http_autocert_pqc_tls(sscf,
-                          ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE
-                          ? NGX_AUTOCERT_REQUIRE_GROUPS
-                          : NGX_AUTOCERT_HYBRID_GROUPS);
+    ascf->pqc_tls = ngx_http_autocert_pqc_tls(sscf,
+                        ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE
+                        ? NGX_AUTOCERT_REQUIRE_GROUPS
+                        : NGX_AUTOCERT_HYBRID_GROUPS);
+
+    /* The default keeps groups set in openssl.cnf, "hybrid" replaces them. */
+    if (ascf->pqc_mode == NGX_AUTOCERT_PQC_AUTO
+        && ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS)
+    {
+        if (*conf_groups == NGX_CONF_UNSET) {
+            *conf_groups = ngx_http_autocert_openssl_conf_groups();
+        }
+
+        if (*conf_groups) {
+            ascf->pqc_tls = NGX_AUTOCERT_PQC_OPENSSL_CONF_GROUPS;
+        }
+    }
+
     ascf->pqc_acme = ngx_http_autocert_pqc_acme(amcf, &ascf->ca_conf, caps);
 
     /* The PQ order profile of this CA cannot work without its algorithm, and
@@ -2141,20 +4070,7 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
                            OpenSSL_version(OPENSSL_VERSION));
     }
 
-    ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                  "autocert: pqc server \"%V\" mode=%s tls=%s%s%s "
-                  "acme=%s(%s)", &cscf->server_name,
-                  ascf->pqc_mode == NGX_AUTOCERT_PQC_HYBRID
-                  ? "hybrid" : "auto",
-                  ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS
-                  ? "" : "unchanged(",
-                  ngx_http_autocert_pqc_reason(ascf->pqc_tls),
-                  ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS ? "" : ")",
-                  ascf->pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
-                  ? "candidate" : "classic",
-                  ngx_http_autocert_pqc_reason(ascf->pqc_acme));
-
-    return NGX_OK;
+    return ngx_http_autocert_pqc_notice(cf, amcf, ascf, cscf);
 }
 
 
@@ -3192,11 +5108,18 @@ ngx_http_autocert_default_resolver(ngx_conf_t *cf,
     ngx_str_t            path, ns[NGX_AUTOCERT_RESOLVCONF_MAX_NS];
     ngx_uint_t           n;
 #endif
+    ngx_uint_t           ca_dns, store_dns;
     ngx_autocert_conf_t  acf;
 
-    if (amcf->enabled_servers == 0
-        || !ngx_http_autocert_ca_needs_dns(amcf->ca_list))
-    {
+    if (amcf->enabled_servers == 0) {
+        return NGX_OK;
+    }
+
+    ca_dns = ngx_http_autocert_ca_needs_dns(amcf->ca_list);
+    store_dns = amcf->shared != NULL && !amcf->shared->kv.unix_socket
+                && ngx_autocert_str_is_ip(&amcf->shared->kv.host, NULL) == 0;
+
+    if (!ca_dns && !store_dns) {
         return NGX_OK;
     }
 
@@ -3210,9 +5133,11 @@ ngx_http_autocert_default_resolver(ngx_conf_t *cf,
 
 #if !(NGX_HTTP_AUTOCERT_READ_RESOLV)
 
-    ngx_log_error(NGX_LOG_WARN, cf->log, 0,
-                  "autocert: no resolver is configured; set "
-                  "\"autocert_resolver\" or \"resolver\" to reach the CA");
+    if (!store_dns) {
+        ngx_log_error(NGX_LOG_WARN, cf->log, 0,
+                      "autocert: no resolver is configured; set "
+                      "\"autocert_resolver\" or \"resolver\" to reach the CA");
+    }
 
 #else
 
@@ -3224,20 +5149,28 @@ ngx_http_autocert_default_resolver(ngx_conf_t *cf,
     if (ngx_http_autocert_read_resolv_conf(cf, &path, ns, &n) != NGX_OK) {
         return NGX_ERROR;
     }
-    if (n == 0) {
+    if (n != 0) {
+        amcf->resolver = ngx_resolver_create(cf, ns, n);
+        if (amcf->resolver == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                      "autocert: no resolver is configured, using %ui "
+                      "nameserver(s) from \"%V\"", n, &path);
+
         return NGX_OK;
     }
 
-    amcf->resolver = ngx_resolver_create(cf, ns, n);
-    if (amcf->resolver == NULL) {
+#endif
+
+    /* unlike the CA, the store cannot be reached later without one */
+    if (store_dns) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "no resolver for the shared store host \"%V\"",
+                      &amcf->shared->kv.host);
         return NGX_ERROR;
     }
-
-    ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                  "autocert: no resolver is configured, using %ui "
-                  "nameserver(s) from \"%V\"", n, &path);
-
-#endif
 
     return NGX_OK;
 }
@@ -3248,6 +5181,22 @@ typedef struct {
     ngx_str_t   name;
     ngx_uint_t  regex;
 } ngx_http_autocert_sn_t;
+
+
+/* A literal server_name of one listener, ".name" stored as "name". */
+typedef struct {
+    ngx_str_t                  name;
+    ngx_uint_t                 order;
+    /* the server the name hash gives it to; NULL if every entry conflicts */
+    ngx_http_core_srv_conf_t  *server;
+} ngx_http_autocert_route_t;
+
+
+/* The names of one listener, sorted and unique. */
+typedef struct {
+    ngx_http_autocert_route_t  *names;
+    ngx_uint_t                  n;
+} ngx_http_autocert_routes_t;
 
 
 static ngx_http_autocert_sn_t
@@ -3277,6 +5226,21 @@ ngx_http_autocert_sn_cmp(const void *one, const void *two)
 
     return (int) ngx_memn2cmp(a->name.data, b->name.data,
                               a->name.len, b->name.len);
+}
+
+
+/* An empty pool for one build of the core key tables. */
+static ngx_int_t
+ngx_http_autocert_scratch(ngx_conf_t *cf, ngx_pool_t **scratch)
+{
+    if (*scratch == NULL) {
+        *scratch = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, cf->log);
+        return *scratch != NULL ? NGX_OK : NGX_ERROR;
+    }
+
+    ngx_reset_pool(*scratch);
+
+    return NGX_OK;
 }
 
 
@@ -3315,14 +5279,8 @@ ngx_http_autocert_sni_server(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
     }
 
     /* The hash builder's allocations never leave this lookup. */
-    if (*scratch == NULL) {
-        *scratch = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, cf->log);
-        if (*scratch == NULL) {
-            return NGX_ERROR;
-        }
-
-    } else {
-        ngx_reset_pool(*scratch);
+    if (ngx_http_autocert_scratch(cf, scratch) != NGX_OK) {
+        return NGX_ERROR;
     }
 
     ngx_memzero(&ha, sizeof(ngx_hash_keys_arrays_t));
@@ -3444,14 +5402,26 @@ ngx_http_autocert_sni_server(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
 }
 
 
+/* Can this server answer a tls-alpn-01 handshake? */
+static ngx_int_t
+ngx_http_autocert_server_answers(ngx_http_core_srv_conf_t *cscf)
+{
+    ngx_http_ssl_srv_conf_t       *sscf;
+    ngx_http_autocert_srv_conf_t  *ascf;
+
+    ascf = cscf->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
+    sscf = cscf->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
+
+    return ascf->enable == 1 && !sscf->reject_handshake;
+}
+
+
 static ngx_int_t
 ngx_http_autocert_listener_answers(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
     ngx_str_t *sni, ngx_pool_t **scratch)
 {
-    ngx_int_t                      rc;
-    ngx_http_ssl_srv_conf_t       *sscf;
-    ngx_http_core_srv_conf_t      *cscf;
-    ngx_http_autocert_srv_conf_t  *ascf;
+    ngx_int_t                  rc;
+    ngx_http_core_srv_conf_t  *cscf;
 
     if (!addr->opt.ssl) {
         return 0;
@@ -3462,10 +5432,7 @@ ngx_http_autocert_listener_answers(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
         return rc == NGX_DECLINED ? 0 : NGX_ERROR;
     }
 
-    ascf = cscf->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
-    sscf = cscf->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
-
-    return ascf->enable == 1 && !sscf->reject_handshake;
+    return ngx_http_autocert_server_answers(cscf);
 }
 
 
@@ -3581,22 +5548,227 @@ ngx_http_autocert_ip_tls443(ngx_conf_t *cf, ngx_http_core_main_conf_t *cmcf,
 }
 
 
+static int
+ngx_http_autocert_route_name_cmp(const void *one, const void *two)
+{
+    const ngx_http_autocert_route_t  *a = one, *b = two;
+    ngx_int_t                         rc;
+
+    rc = ngx_strncasecmp(a->name.data, b->name.data,
+                         ngx_min(a->name.len, b->name.len));
+    if (rc != 0) {
+        return (int) rc;
+    }
+
+    return (a->name.len > b->name.len) - (a->name.len < b->name.len);
+}
+
+
+static int ngx_libc_cdecl
+ngx_http_autocert_route_cmp(const void *one, const void *two)
+{
+    const ngx_http_autocert_route_t  *a = one, *b = two;
+    int                               rc;
+
+    rc = ngx_http_autocert_route_name_cmp(a, b);
+    if (rc != 0) {
+        return rc;
+    }
+
+    return (a->order > b->order) - (a->order < b->order);
+}
+
+
+/*
+ * Tabulate once, for one listener, which literal names it lists and which
+ * server the name hash gives each of them to, so that looking a name up does
+ * not register every name of the listener again.
+ */
+static ngx_int_t
+ngx_http_autocert_routes(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
+    ngx_pool_t **scratch, ngx_http_autocert_routes_t *routes)
+{
+    ngx_int_t                   rc;
+    ngx_uint_t                  s, n, total, i, last;
+    ngx_hash_keys_arrays_t      ha;
+    ngx_http_server_name_t     *sn;
+    ngx_http_core_srv_conf_t  **cscfp;
+    ngx_http_autocert_route_t  *r;
+
+    cscfp = addr->servers.elts;
+    total = 0;
+    for (s = 0; s < addr->servers.nelts; s++) {
+        total += cscfp[s]->server_names.nelts;
+    }
+
+    r = ngx_palloc(cf->temp_pool,
+                   ngx_max(total, 1) * sizeof(ngx_http_autocert_route_t));
+    if (r == NULL || ngx_http_autocert_scratch(cf, scratch) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    ngx_memzero(&ha, sizeof(ngx_hash_keys_arrays_t));
+    ha.pool = *scratch;
+    ha.temp_pool = *scratch;
+
+    if (ngx_hash_keys_array_init(&ha, total > 1000 ? NGX_HASH_LARGE
+                                                   : NGX_HASH_SMALL)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    i = 0;
+    for (s = 0; s < addr->servers.nelts; s++) {
+        sn = cscfp[s]->server_names.elts;
+        for (n = 0; n < cscfp[s]->server_names.nelts; n++) {
+#if (NGX_PCRE)
+            if (sn[n].regex != NULL) {
+                continue;
+            }
+#endif
+            /* NGX_DECLINED, an invalid name, is left for the core to report */
+            rc = ngx_hash_add_key(&ha, &sn[n].name, sn[n].server,
+                                  NGX_HASH_WILDCARD_KEY);
+            if (rc == NGX_ERROR) {
+                return NGX_ERROR;
+            }
+
+            r[i].name = sn[n].name;
+            r[i].order = i;
+            r[i].server = (rc == NGX_OK) ? cscfp[s] : NULL;
+
+            /* ".name" lists the bare name too */
+            if (r[i].name.len != 0 && r[i].name.data[0] == '.') {
+                r[i].name.data++;
+                r[i].name.len--;
+            }
+
+            i++;
+        }
+    }
+
+    ngx_qsort(r, i, sizeof(ngx_http_autocert_route_t),
+              ngx_http_autocert_route_cmp);
+
+    /* Of equal names, the first accepted one has the server. */
+    last = 0;
+    for (n = 1; n < i; n++) {
+        if (ngx_http_autocert_route_name_cmp(&r[last], &r[n]) != 0) {
+            r[++last] = r[n];
+
+        } else if (r[last].server == NULL) {
+            r[last].server = r[n].server;
+        }
+    }
+
+    routes->names = r;
+    routes->n = i != 0 ? last + 1 : 0;
+
+    return NGX_OK;
+}
+
+
+/*
+ * Does every "443 ssl" listener that lists this literal DNS name route it to a
+ * server that can answer?  nginx gives a name listed by several servers to one
+ * of them only.  The address that a CA connects to is not known here, so one
+ * listener that routes the name elsewhere is enough to say no.  The tables of
+ * the listeners are built on first use and kept in cache, in listener order.
+ */
+static ngx_int_t
+ngx_http_autocert_name_routed443(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_str_t *name, ngx_array_t *cache,
+    ngx_pool_t **scratch)
+{
+    ngx_int_t                    ok;
+    ngx_uint_t                   p, a, i;
+    ngx_http_conf_port_t        *port;
+    ngx_http_conf_addr_t        *addr;
+    ngx_http_autocert_route_t    key, *found;
+    ngx_http_autocert_routes_t  *routes;
+
+    key.name = *name;
+    i = 0;
+
+    port = cmcf->ports->elts;
+    for (p = 0; p < cmcf->ports->nelts; p++) {
+        if (port[p].port != 443) {
+            continue;
+        }
+
+        addr = port[p].addrs.elts;
+        for (a = 0; a < port[p].addrs.nelts; a++) {
+            if (addr[a].opt.quic || !addr[a].opt.ssl) {
+                continue;
+            }
+
+            if (i == cache->nelts) {
+                routes = ngx_array_push(cache);
+                if (routes == NULL
+                    || ngx_http_autocert_routes(cf, &addr[a], scratch, routes)
+                       != NGX_OK)
+                {
+                    return NGX_ERROR;
+                }
+            }
+
+            routes = (ngx_http_autocert_routes_t *) cache->elts + i++;
+
+            found = bsearch(&key, routes->names, routes->n,
+                            sizeof(ngx_http_autocert_route_t),
+                            ngx_http_autocert_route_name_cmp);
+            if (found == NULL) {
+                continue;
+            }
+
+            /* one server takes all, as in ngx_http_autocert_sni_server() */
+            if (addr[a].servers.nelts <= 1
+#if (NGX_PCRE)
+                && !addr[a].default_server->captures
+#endif
+               )
+            {
+                ok = ngx_http_autocert_server_answers(addr[a].default_server);
+
+            } else if (found->server != NULL) {
+                ok = ngx_http_autocert_server_answers(found->server);
+
+            } else {
+                /* every entry conflicts: wildcard, regex or default decide */
+                ok = ngx_http_autocert_listener_answers(cf, &addr[a], name,
+                                                        scratch);
+            }
+
+            if (ok != 1) {
+                return ok;
+            }
+        }
+    }
+
+    return 1;
+}
+
+
 /*
  * Find the first name of an enabled server that tls-alpn-01 cannot validate. A
  * DNS name needs an enabled server with a "443 ssl" listener that also has it
  * (the names in tls). A name may be split over several server blocks, so this
- * is decided per name. An IP address (*ip is set) depends on the server that
- * gets its reverse name instead. The catch-all "_" and "" get no certificate
- * and are ignored.
+ * is decided per name. A literal name that a server which cannot answer also
+ * lists on "443 ssl" (the names in mute) must be routed past that server
+ * (*shadowed is set if not); wildcard and regex names are not routed. An IP
+ * address (*ip is set) depends on the server that gets its reverse name
+ * instead. The catch-all "_" and "" get no certificate and are ignored.
  */
 static ngx_int_t
 ngx_http_autocert_name_without_tls443(ngx_conf_t *cf,
-    ngx_http_core_main_conf_t *cmcf, ngx_array_t *tls,
+    ngx_http_core_main_conf_t *cmcf, ngx_array_t *tls, ngx_array_t *mute,
     ngx_http_server_name_t **lacking, ngx_http_core_srv_conf_t **server,
-    int *ip, ngx_pool_t **scratch)
+    int *ip, ngx_uint_t *shadowed, ngx_pool_t **scratch)
 {
     ngx_uint_t                      n, s;
     ngx_int_t                       covered;
+    ngx_array_t                    *cache;
     struct in6_addr                 v6;
     ngx_http_server_name_t         *sn;
     ngx_http_autocert_sn_t          key;
@@ -3604,7 +5776,15 @@ ngx_http_autocert_name_without_tls443(ngx_conf_t *cf,
     ngx_http_autocert_srv_conf_t   *ascf;
 
     *lacking = NULL;
+    *shadowed = 0;
     ngx_qsort(tls->elts, tls->nelts, tls->size, ngx_http_autocert_sn_cmp);
+    ngx_qsort(mute->elts, mute->nelts, mute->size, ngx_http_autocert_sn_cmp);
+
+    cache = ngx_array_create(cf->temp_pool, 4,
+                             sizeof(ngx_http_autocert_routes_t));
+    if (cache == NULL) {
+        return NGX_ERROR;
+    }
 
     cscfp = cmcf->servers.elts;
     for (s = 0; s < cmcf->servers.nelts; s++) {
@@ -3634,6 +5814,24 @@ ngx_http_autocert_name_without_tls443(ngx_conf_t *cf,
                           && bsearch(&key, tls->elts, tls->nelts, tls->size,
                                      ngx_http_autocert_sn_cmp)
                              != NULL;
+
+                if (covered && !key.regex && key.name.data[0] != '.'
+                    && mute->nelts != 0
+                    && ngx_strlchr(key.name.data,
+                                   key.name.data + key.name.len, '*')
+                       == NULL
+                    && bsearch(&key, mute->elts, mute->nelts, mute->size,
+                               ngx_http_autocert_sn_cmp)
+                       != NULL)
+                {
+                    covered = ngx_http_autocert_name_routed443(cf, cmcf,
+                                                              &key.name,
+                                                              cache, scratch);
+                    if (covered == NGX_ERROR) {
+                        return NGX_ERROR;
+                    }
+                    *shadowed = !covered;
+                }
             }
 
             if (!covered) {
@@ -3690,20 +5888,54 @@ ngx_http_autocert_challenge_servers(ngx_http_core_main_conf_t *cmcf,
 }
 
 
+/* Add the names of one server to names; with bare, ".name" adds "name" too. */
+static ngx_int_t
+ngx_http_autocert_push_names(ngx_array_t *names,
+    ngx_http_core_srv_conf_t *cscf, ngx_uint_t bare)
+{
+    ngx_uint_t               n;
+    ngx_http_server_name_t  *sn;
+    ngx_http_autocert_sn_t  *key;
+
+    sn = cscf->server_names.elts;
+    for (n = 0; n < cscf->server_names.nelts; n++) {
+        key = ngx_array_push(names);
+        if (key == NULL) {
+            return NGX_ERROR;
+        }
+        *key = ngx_http_autocert_sn(&sn[n]);
+
+        if (bare && !key->regex && key->name.len != 0
+            && key->name.data[0] == '.')
+        {
+            key = ngx_array_push(names);
+            if (key == NULL) {
+                return NGX_ERROR;
+            }
+            *key = ngx_http_autocert_sn(&sn[n]);
+            key->name.data++;
+            key->name.len--;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
 /*
  * What the listeners offer: any plain port 80, one of an enabled server, and
- * a TLS port 443 of one.  The names of those 443 servers go to tls.
+ * a TLS port 443 of one.  The names of those 443 servers go to tls, and the
+ * names of 443 servers that cannot answer a handshake to mute.
  */
 static ngx_int_t
 ngx_http_autocert_challenge_listens(ngx_http_core_main_conf_t *cmcf,
-    ngx_array_t *tls, ngx_uint_t *port80, ngx_uint_t *enabled80,
-    ngx_uint_t *tls443)
+    ngx_array_t *tls, ngx_array_t *mute, ngx_uint_t *port80,
+    ngx_uint_t *enabled80, ngx_uint_t *tls443)
 {
-    ngx_uint_t                      p, a, s, n, plain;
+    ngx_uint_t                      p, a, s, plain;
     ngx_http_conf_port_t           *port;
     ngx_http_conf_addr_t           *addr;
-    ngx_http_server_name_t         *sn;
-    ngx_http_autocert_sn_t         *key;
+    ngx_http_ssl_srv_conf_t        *sscf;
     ngx_http_core_srv_conf_t      **cscfp;
     ngx_http_autocert_srv_conf_t   *ascf;
 
@@ -3726,6 +5958,16 @@ ngx_http_autocert_challenge_listens(ngx_http_core_main_conf_t *cmcf,
             for (s = 0; s < addr[a].servers.nelts; s++) {
                 ascf = cscfp[s]->ctx->srv_conf[
                                            ngx_http_autocert_module.ctx_index];
+                sscf = cscfp[s]->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
+
+                if (addr[a].opt.ssl && port[p].port == 443
+                    && (ascf->enable != 1 || sscf->reject_handshake)
+                    && ngx_http_autocert_push_names(mute, cscfp[s], 1)
+                       != NGX_OK)
+                {
+                    return NGX_ERROR;
+                }
+
                 if (ascf->enable != 1) {
                     continue;
                 }
@@ -3738,13 +5980,10 @@ ngx_http_autocert_challenge_listens(ngx_http_core_main_conf_t *cmcf,
                 } else if (addr[a].opt.ssl && port[p].port == 443) {
                     *tls443 = 1;
 
-                    sn = cscfp[s]->server_names.elts;
-                    for (n = 0; n < cscfp[s]->server_names.nelts; n++) {
-                        key = ngx_array_push(tls);
-                        if (key == NULL) {
-                            return NGX_ERROR;
-                        }
-                        *key = ngx_http_autocert_sn(&sn[n]);
+                    if (ngx_http_autocert_push_names(tls, cscfp[s], 0)
+                        != NGX_OK)
+                    {
+                        return NGX_ERROR;
                     }
                 }
             }
@@ -3772,15 +6011,17 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
 {
     ngx_uint_t                      enabled, wildcard;
     ngx_uint_t                      port80, enabled80, tls443, http01;
+    ngx_uint_t                      shadowed;
     ngx_int_t                       rc;
     int                             ip;
     ngx_pool_t                     *scratch = NULL;
-    ngx_array_t                    *tls;
+    ngx_array_t                    *tls, *mute;
     ngx_http_server_name_t         *lacking;
     ngx_http_core_srv_conf_t       *server, *magnolia;
 
     tls = ngx_array_create(cf->temp_pool, 8, sizeof(ngx_http_autocert_sn_t));
-    if (tls == NULL) {
+    mute = ngx_array_create(cf->temp_pool, 8, sizeof(ngx_http_autocert_sn_t));
+    if (tls == NULL || mute == NULL) {
         return NGX_ERROR;
     }
 
@@ -3788,8 +6029,8 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
 
     ngx_http_autocert_challenge_servers(cmcf, &enabled, &wildcard, &magnolia);
 
-    if (ngx_http_autocert_challenge_listens(cmcf, tls, &port80, &enabled80,
-                                            &tls443)
+    if (ngx_http_autocert_challenge_listens(cmcf, tls, mute, &port80,
+                                            &enabled80, &tls443)
         != NGX_OK)
     {
         return NGX_ERROR;
@@ -3800,8 +6041,9 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
              : NGX_AUTOCERT_HTTP01_PORT80_NONE;
 
     if (amcf->challenge == NGX_CONF_UNSET_UINT) {
-        rc = ngx_http_autocert_name_without_tls443(cf, cmcf, tls, &lacking,
-                                                  &server, &ip, &scratch);
+        rc = ngx_http_autocert_name_without_tls443(cf, cmcf, tls, mute,
+                                                  &lacking, &server, &ip,
+                                                  &shadowed, &scratch);
         if (scratch != NULL) {
             ngx_destroy_pool(scratch);
         }
@@ -3833,6 +6075,17 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
                     "autocert: using http-01 because the server that answers "
                     "on port 443 for IP address \"%V\" is not known to have "
                     "\"listen 443 ssl\" and autocert on without "
+                    "\"ssl_reject_handshake on\"; set \"autocert_challenge\" "
+                    "to choose another challenge (server in %s:%ui)",
+                    &lacking->name,
+                    server->file_name ? server->file_name
+                                      : (u_char *) "(unknown)",
+                    server->line);
+
+            } else if (lacking != NULL && shadowed) {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                    "autocert: using http-01 because server name \"%V\" is "
+                    "routed on port 443 to a server with autocert off or "
                     "\"ssl_reject_handshake on\"; set \"autocert_challenge\" "
                     "to choose another challenge (server in %s:%ui)",
                     &lacking->name,
@@ -3967,13 +6220,15 @@ ngx_http_autocert_add_server_names(ngx_conf_t *cf,
 
 /*
  * One server with autocert on: resolve its CA and PQC settings and collect its
- * names.  pqc_caps and pqc_probed cache the TLS probe across servers.
+ * names.  pqc_caps, pqc_probed and conf_groups cache the TLS probes across
+ * servers.
  */
 static ngx_int_t
 ngx_http_autocert_add_server(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf, ngx_http_core_main_conf_t *cmcf,
     ngx_http_core_srv_conf_t *cscf, ngx_http_autocert_srv_conf_t *ascf,
-    ngx_autocert_tls_caps_t *pqc_caps, ngx_flag_t *pqc_probed)
+    ngx_autocert_tls_caps_t *pqc_caps, ngx_flag_t *pqc_probed,
+    ngx_flag_t *conf_groups)
 {
     ngx_uint_t               n, placeholders, underscores, issued;
     ngx_array_t             *wc;
@@ -4009,7 +6264,7 @@ ngx_http_autocert_add_server(ngx_conf_t *cf,
     }
 
     if (ngx_http_autocert_resolve_pqc(cf, amcf, ascf, cscf, pqc_caps,
-                                     pqc_probed)
+                                     pqc_probed, conf_groups)
         != NGX_OK)
     {
         return NGX_ERROR;
@@ -4129,11 +6384,14 @@ ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf, ngx_http_core_main_conf_t *cmcf)
 {
     ngx_uint_t                n;
+    ngx_str_t                 url;
     ngx_autocert_ca_entry_t  *entries;
 
     ngx_http_autocert_pqc_group_policy(amcf->ca_list, &cmcf->servers);
     entries = amcf->ca_list->elts;
     for (n = 0; n < amcf->ca_list->nelts; n++) {
+        url = ngx_autocert_acme_log_url(cf->pool, &entries[n].ca_conf.ca);
+
         if (entries[n].pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
             && entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO)
         {
@@ -4144,27 +6402,28 @@ ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
             entries[n].pqc_mtc_landmarks = amcf->pqc_mtc_landmarks;
             entries[n].pqc_mtc_subtrees = amcf->pqc_mtc_subtrees;
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                          "autocert: pqc CA group %ui mode=auto "
-                          "acme=pq-order-configured", n + 1);
+                          "autocert: pqc CA group %ui (\"%V\"): classical and "
+                          "%s (post-quantum) certificates are ordered, "
+                          "as autocert_pqc_profile names this CA",
+                          n + 1, &url, amcf->pqc_alg->name);
 
         } else if (entries[n].pqc_modes == NGX_AUTOCERT_PQC_OFF) {
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                          "autocert: pqc CA group %ui mode=off acme=disabled",
-                          n + 1);
+                          "autocert: pqc CA group %ui (\"%V\"): classical "
+                          "(RSA or ECDSA) certificates are ordered, as "
+                          "autocert_pqc is off", n + 1, &url);
+
         } else {
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                          "autocert: pqc CA group %ui mode=%s acme=classic(%s)",
-                          n + 1,
-                          entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO
-                          ? "auto"
-                          : entries[n].pqc_modes == NGX_AUTOCERT_PQC_REQUIRE
-                          ? "require"
-                          : (entries[n].pqc_modes & NGX_AUTOCERT_PQC_REQUIRE)
-                          ? "mixed+require" : "auto+off",
+                          "autocert: pqc CA group %ui (\"%V\"): %s",
+                          n + 1, &url,
                           entries[n].pqc_acme
                           == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
-                          ? "mixed-policy"
-                          : ngx_http_autocert_pqc_reason(entries[n].pqc_acme));
+                          ? "classical (RSA or ECDSA) certificates are "
+                            "ordered, as the servers of this CA group do not "
+                            "all use autocert_pqc auto or hybrid"
+                          : ngx_http_autocert_pqc_cert_text(
+                                entries[n].pqc_acme));
         }
     }
 }
@@ -4343,6 +6602,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
 {
     ngx_uint_t                      s;
     ngx_flag_t                      pqc_probed = 0;
+    ngx_flag_t                      conf_groups = NGX_CONF_UNSET;
     ngx_pool_cleanup_t             *cln;
     ngx_autocert_tls_caps_t          pqc_caps;
     ngx_http_autocert_srv_conf_t   *ascf;
@@ -4416,7 +6676,8 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         }
 
         if (ngx_http_autocert_add_server(cf, amcf, cmcf, cscf, ascf,
-                                         &pqc_caps, &pqc_probed)
+                                         &pqc_caps, &pqc_probed,
+                                         &conf_groups)
             != NGX_OK)
         {
             return NGX_ERROR;
@@ -4436,6 +6697,10 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
     }
 
     if (ngx_http_autocert_default_resolver(cf, amcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_autocert_shared_load(cf, amcf) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -4979,6 +7244,34 @@ ngx_http_autocert_store(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             "invalid layout \"%V\" in \"autocert_store_layout\", "
             "expected \"default\" or \"certbot\"",
             &value[1] );
+        return NGX_CONF_ERROR;
+    }
+
+    return NGX_CONF_OK;
+}
+
+
+static char *
+ngx_http_autocert_shared_certificate(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_http_autocert_main_conf_t  *amcf = conf;
+    ngx_str_t                     *value = cf->args->elts;
+
+    if (amcf->shared_client_cert.data != NULL) {
+        return "is duplicate";
+    }
+
+    if (value[1].len == 0 || value[2].len == 0) {
+        return "requires non-empty certificate and key paths";
+    }
+
+    amcf->shared_client_cert = value[1];
+    amcf->shared_client_key = value[2];
+
+    if (ngx_conf_full_name(cf->cycle, &amcf->shared_client_cert, 1) != NGX_OK
+        || ngx_conf_full_name(cf->cycle, &amcf->shared_client_key, 1) != NGX_OK)
+    {
         return NGX_CONF_ERROR;
     }
 

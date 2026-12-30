@@ -118,8 +118,9 @@ there is no stale lock to clean up. The new worker tries again every 5 seconds.
 A retiring worker starts no new order and drops the lock when it exits. While it
 still serves long connections it keeps the lock and the new worker cannot issue;
 `worker_shutdown_timeout` bounds that wait. An error other
-than "somebody else has the lock" is retried every 30 seconds and logged at most
-once an hour.
+than "somebody else has the lock" is retried every 30 seconds. The same error
+(same step and error code) is logged at most once an hour, a different one at
+once. The last eight different errors are remembered.
 
 Rules:
 

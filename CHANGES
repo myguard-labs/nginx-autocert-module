@@ -1,8 +1,16 @@
 Changes unreleased
 
+    *) Feature: "autocert_pqc_profile" also accepts ML-DSA-44 as the
+       algorithm of the certificate. Account keys are
+       unchanged.
+
     *) Feature: a "notice" line now names the CA and the profile when the CA
        does not list the autocert_pqc_profile profile, so no ML-DSA
        certificate is ordered. It repeats at most with each new attempt.
+
+    *) Bugfix: a CA that answers a newOrder carrying "replaces" with a
+       server error no longer blocks renewal for good. The next scheduled
+       attempt is sent without the field.
 
     *) Feature: a CA-provided ACME Renewal Information window can bring
        classical EC and RSA renewal forward. The local renewal window
@@ -22,11 +30,24 @@ Changes unreleased
        With External Account Binding the module first looks for the account
        of the key and spends the credential only when there is none.
 
+    *) Feature: a shared Redis store coordinates classical certificate renewal
+       and distributes encrypted certificate records and HTTP-01 and
+       TLS-ALPN-01 challenge answers across hosts.
+
     *) Feature: one start-up line at "notice" shows the OpenSSL version and
        whether it offers X25519MLKEM768, ML-DSA-65 and P-384; "nginx -t" now
        names the directive and the library when an explicit P-384 key type or
        a PQ order profile cannot work with it, and "autocert_pqc hybrid" warns
        when the library lacks the group.
+
+    *) Change: "autocert_pqc auto", the default, prefers the X25519MLKEM768
+       group for TLS 1.3 handshakes. Groups set in openssl.cnf are kept;
+       "autocert_pqc hybrid" replaces them. Without support for the group
+       the server keeps its groups.
+
+    *) Change: the post-quantum start-up notices say in plain words which key
+       exchange is preferred and which certificate type is ordered, name the
+       server block, and no longer repeat for equal blocks.
 
     *) Bugfix: a "Retry-After" on a successful answer for an unfinished
        order, challenge or authorization was ignored: the module asked again
@@ -45,6 +66,24 @@ Changes unreleased
     *) Bugfix: after a worker died during an order and the system gave its
        process ID to another process, a runtime name stayed pending until its
        idle time ran out, and a tls-alpn-01 challenge name stayed busy.
+
+    *) Bugfix: with "autocert_challenge" unset, a server name that nginx
+       routes on port 443 to a server with autocert off no longer selects
+       tls-alpn-01. The check stays fast with thousands of names listed
+       twice, except names whose every entry nginx ignores as conflicting
+       with a wildcard name.
+
+    *) Bugfix: "autocert_pqc_profile" rejected a directory URL on a host named
+       "unix" with a port and a long path.
+
+    *) Bugfix: restoring runtime names from a large store no longer blocks
+       worker 0 until the whole store is read.
+
+    *) Bugfix: a second, different error while taking the driver lock was not
+       logged for up to an hour after the first.
+
+    *) Change: a metrics scrape reserves certificate entries only for the
+       names in use.
 
     *) Change: when the CA refuses the default P-384 key, the order is
        finalized once more with a P-256 key; an explicit autocert_key_type
@@ -692,7 +731,9 @@ Changes unreleased
        either while the stored one works: the order fails and is tried again
        later, so a restarted server still has the working one. The same
        holds for the standalone ML-DSA certificate, except on builds with
-       per-connection TLS credentials, where it is not checked.
+       per-connection TLS credentials, where it is not checked. With the shared
+       Redis store, a refused certificate is not published, and a refused
+       record of another host does not replace a working one.
 
 
 Changes with the nginx-autocert-module 1.3.0                     10 Aug 2026

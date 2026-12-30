@@ -37,7 +37,8 @@ grep -q 'ngx_autocert_rt_order_ring\[' "$build/parked_type.inc"
 {
 	slice "$root/src/ngx_autocert_order.c" order_dup order_open order_resume
 	slice "$driver" parked_free parked_add parked_find parked_drop \
-		start_order_for order_complete sched_handler driver_drop_order
+		start_order_for order_launch order_drop_slot order_end_claim \
+		order_complete sched_handler driver_drop_order
 } >"$build/parked.inc"
 
 san_flags=()

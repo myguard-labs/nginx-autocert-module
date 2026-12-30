@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * Run the real directory, newOrder, authorization, challenge, finalize, order
  * poll and certificate download callbacks, the poll timers, the resume of a
- * waiting order, JSON reader and pool copies; replace only the actions that
- * would publish, make an ACME request, arm a timer or finish an order.
+ * waiting order, JSON reader and pool copies. Stub the challenge stores,
+ * transport, event loop and external DNS hook.
  */
 
 #include "ngx_autocert_alpn.h"
@@ -13,6 +13,7 @@
 #include "ngx_autocert_json.h"
 #include "ngx_autocert_order.h"
 #include "ngx_autocert_shared.h"
+#include "ngx_autocert_timeconv.h"
 #include "ngx_http_autocert_conf.h"
 #include "ngx_http_autocert_crypto.h"
 
@@ -29,6 +30,8 @@ enum { PUBLISHED_HTTP = 1, PUBLISHED_ALPN = 2, PUBLISHED_DNS = 4,
 
 static unsigned  actions, visits, rescans, copy_calls, fail_copy;
 static ngx_log_t test_log = { .log_level = NGX_LOG_INFO };
+static ngx_shm_zone_t  test_zone;
+static ngx_int_t       alpn_rc = NGX_OK;
 static char      logged[4096];      /* "<level>:<message>\n" per line */
 volatile ngx_cycle_t *ngx_cycle;
 
@@ -63,7 +66,7 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
 
 
 static void
-ngx_autocert_order_finish(ngx_autocert_order_t *order, ngx_int_t rc)
+test_order_done(ngx_autocert_order_t *order, ngx_int_t rc)
 {
     /* The account may be freed with the order: poison it against later reads. */
     order->account = NULL;
@@ -80,29 +83,29 @@ ngx_autocert_order_finalize(ngx_autocert_order_t *order)
 }
 
 
-static ngx_int_t
-ngx_autocert_order_respond(ngx_autocert_order_t *order)
+ngx_int_t
+ngx_autocert_alpn_publish_answer(ngx_shm_zone_t *zone, ngx_str_t *identifier,
+    ngx_str_t *keyauth, ngx_log_t *log, uint64_t *publication)
 {
-    (void) order;
-    actions |= RESPONDED;
-    return NGX_OK;
-}
-
-
-static ngx_int_t
-ngx_autocert_order_publish_alpn(ngx_autocert_order_t *order)
-{
-    (void) order;
+    (void) zone; (void) log;
+    assert(identifier->len != 0 && keyauth->len != 0 && *publication == 0);
     actions |= PUBLISHED_ALPN;
-    return NGX_OK;
+    if (alpn_rc == NGX_OK) {
+        *publication = 42;
+    }
+    return alpn_rc;
 }
+
+
+static void ngx_autocert_order_dns_delay_start(ngx_autocert_order_t *order);
 
 
 static ngx_int_t
 ngx_autocert_order_publish_dns(ngx_autocert_order_t *order)
 {
-    (void) order;
     actions |= PUBLISHED_DNS;
+    order->dns_set = 1;
+    ngx_autocert_order_dns_delay_start(order);
     return NGX_OK;
 }
 
@@ -175,11 +178,14 @@ ngx_autocert_acme_header(ngx_autocert_acme_request_t *req, const char *name)
 }
 
 
+static void ngx_autocert_order_pause(ngx_autocert_order_t *order);
+
+/* Existing poll probes observe every yield point, including classical orders. */
 static void
-ngx_autocert_order_pause(ngx_autocert_order_t *order)
+observe_pause(ngx_autocert_order_t *order)
 {
-    (void) order;
     actions |= PAUSED;
+    ngx_autocert_order_pause(order);
 }
 
 
@@ -205,12 +211,49 @@ ngx_autocert_order_pqc_profile_matches(ngx_autocert_json_value_t *object,
 }
 
 
+ngx_int_t
+ngx_autocert_challenge_remove(ngx_shm_zone_t *zone, ngx_str_t *token)
+{
+    assert(zone == &test_zone && token->len != 0);
+    assert(!(actions & UNPUBLISHED));
+    actions |= UNPUBLISHED;
+    return NGX_OK;
+}
+
+
+ngx_str_t
+ngx_autocert_alpn_name(const ngx_str_t *identifier, u_char *buf)
+{
+    (void) buf;
+    return *identifier;
+}
+
+
+ngx_int_t
+ngx_autocert_alpn_release(ngx_shm_zone_t *zone, ngx_str_t *domain,
+    uint64_t publication)
+{
+    assert(zone == &test_zone && domain->len != 0 && publication == 42);
+    assert(!(actions & UNPUBLISHED));
+    actions |= UNPUBLISHED;
+    return NGX_OK;
+}
+
+
 static void
-ngx_autocert_order_unpublish(ngx_autocert_order_t *order)
+ngx_autocert_order_orphan_hook(ngx_autocert_order_t *order)
+{
+    assert(order->dns_hook_pid == 0 || order->dns_hook_pid == NGX_INVALID_PID);
+}
+
+
+#if (NGX_THREADS)
+static void
+ngx_autocert_keygen_abandon(ngx_autocert_order_t *order)
 {
     (void) order;
-    actions |= UNPUBLISHED;
 }
+#endif
 
 
 /* Reached only by a dns-01 order, which no poll here is for. */
@@ -224,6 +267,11 @@ ngx_autocert_order_dns_hook(ngx_autocert_order_t *order, ngx_keyval_t *conf,
 
 
 /* The real timers, sliced below: they post through the stub. */
+static void ngx_autocert_order_finish(ngx_autocert_order_t *order, ngx_int_t rc);
+static ngx_int_t ngx_autocert_order_gate(ngx_autocert_order_t *order);
+static void ngx_autocert_order_unpublish(ngx_autocert_order_t *order);
+static void ngx_autocert_order_respond_done(ngx_autocert_acme_request_t *req,
+    ngx_int_t rc);
 static void ngx_autocert_order_poll_timer(ngx_event_t *ev);
 static void ngx_autocert_order_poll_order_timer(ngx_event_t *ev);
 static void ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req,
@@ -287,13 +335,38 @@ ngx_autocert_account_post(ngx_autocert_account_t *acct, ngx_str_t *url,
     posts++;
     post_url = *url;
     post_handler = handler;
+    if (handler == ngx_autocert_order_respond_done) {
+        actions |= RESPONDED;
+    }
     return fail_post ? NGX_ERROR : NGX_OK;
 }
 
 
+static void
+test_add_timer(ngx_event_t *ev, ngx_msec_t delay)
+{
+    ev->timer_set = 1;
+    timer = delay;
+}
+
+
+static void
+test_del_timer(ngx_event_t *ev)
+{
+    assert(ev->timer_set);
+    ev->timer_set = 0;
+    timer = 0;
+}
+
+
 #undef ngx_add_timer
-#define ngx_add_timer(ev, ms)  (timer = (ms))
+#undef ngx_del_timer
+#define ngx_add_timer test_add_timer
+#define ngx_del_timer test_del_timer
+#define ngx_autocert_order_pause observe_pause
 #include "order_poll.inc"
+#undef ngx_autocert_order_pause
+#include "order_challenge_lifecycle.inc"
 
 
 /* The order poll's answer to a CA hold, as the account layer reports it. */
@@ -304,7 +377,7 @@ check_poll(const char *name, ngx_uint_t pqc, ngx_uint_t status,
 {
     static const char            pending[] = "{\"status\":\"pending\"}";
     int                          ok;
-    ngx_autocert_order_t         order = {0};
+    ngx_autocert_order_t         order = { .handler = test_order_done };
     ngx_autocert_account_t       account = {0};
     ngx_autocert_acme_request_t  req = {0};
 
@@ -362,7 +435,7 @@ check_cert_url(const char *name, const char *cert_url, ngx_uint_t usable)
 {
     char                         json[256];
     int                          ok;
-    ngx_autocert_order_t         order = {0};
+    ngx_autocert_order_t         order = { .handler = test_order_done };
     ngx_autocert_account_t       account = {0};
     ngx_autocert_acme_request_t  req = {0};
 
@@ -471,7 +544,9 @@ ngx_autocert_order_alt_timer(ngx_event_t *ev)
 
 volatile ngx_msec_t  ngx_current_msec;
 
+#define ngx_autocert_order_pause observe_pause
 #include "order_lost.inc"
+#undef ngx_autocert_order_pause
 
 
 /* A reply saying the CA lost the account; the account layer has flagged it. */
@@ -480,7 +555,7 @@ check_lost_poll(const char *name, ngx_uint_t lost, ngx_uint_t status,
     ngx_msec_t want_timer)
 {
     int                          ok;
-    ngx_autocert_order_t         order = {0};
+    ngx_autocert_order_t         order = { .handler = test_order_done };
     ngx_autocert_account_t       account = {0};
     ngx_autocert_acme_request_t  req = {0};
 
@@ -513,7 +588,7 @@ static int
 check_lost_download(const char *name, ngx_uint_t lost, ngx_msec_t want_timer)
 {
     int                          ok;
-    ngx_autocert_order_t         order = {0};
+    ngx_autocert_order_t         order = { .handler = test_order_done };
     ngx_autocert_account_t       account = {0};
     ngx_autocert_acme_request_t  req = {0};
 
@@ -545,7 +620,7 @@ static int
 check_lost_alternates(const char *name, ngx_uint_t lost, ngx_msec_t want_timer)
 {
     int                     ok;
-    ngx_autocert_order_t    order = {0};
+    ngx_autocert_order_t    order = { .handler = test_order_done };
     ngx_autocert_account_t  account = {0};
 
     order.log = &test_log;
@@ -591,7 +666,7 @@ check_store(const char *name, ngx_uint_t hook, ngx_int_t answer,
     unsigned want_stores, unsigned want_actions)
 {
     int                          ok;
-    ngx_autocert_order_t         order = {0};
+    ngx_autocert_order_t         order = { .handler = test_order_done };
     ngx_autocert_account_t       account = {0};
     ngx_autocert_acme_request_t  req = {0};
 
@@ -694,7 +769,7 @@ check_hold(const char *name, ngx_uint_t finalize, int step, ngx_uint_t lost,
     ngx_msec_t want_timer)
 {
     int                     ok;
-    ngx_autocert_order_t    order = {0};
+    ngx_autocert_order_t    order = { .handler = test_order_done };
     ngx_autocert_account_t  account = {0};
 
     order.log = &test_log;
@@ -797,7 +872,7 @@ check_wait(const char *name, int step, ngx_uint_t pqc, ngx_uint_t finalized,
     ngx_msec_t want_timer, time_t hold)
 {
     int                     ok;
-    ngx_autocert_order_t    order = {0};
+    ngx_autocert_order_t    order = { .handler = test_order_done };
     ngx_autocert_account_t  account = {0};
 
     order.log = &test_log;
@@ -807,6 +882,11 @@ check_wait(const char *name, int step, ngx_uint_t pqc, ngx_uint_t finalized,
     ngx_str_set(&order.domain, "a.example.com");
     logged[0] = '\0';
 
+    if (want & UNPUBLISHED) {
+        order.challenge_set = 1;
+        order.challenge_zone = &test_zone;
+        ngx_str_set(&order.token, "http");
+    }
     reply(&order, answers[step], status, body, header, 0);
 
     ok = actions == want && timer == want_timer
@@ -994,7 +1074,7 @@ check_budget(const char *name, int step, ngx_uint_t pqc, ngx_uint_t status,
     unsigned                sent, before;
     unsigned long           seconds;
     ngx_event_t            *ev;
-    ngx_autocert_order_t    order = {0};
+    ngx_autocert_order_t    order = { .handler = test_order_done };
     ngx_autocert_account_t  account = {0};
 
     order.log = &test_log;
@@ -1071,7 +1151,7 @@ check_resume(const char *name, ngx_uint_t status, const char *body,
     int                     ok;
     ngx_int_t               rc;
     ngx_str_t               url = ngx_string("https://ca.example/order/1");
-    ngx_autocert_order_t    order = {0};
+    ngx_autocert_order_t    order = { .handler = test_order_done };
     ngx_autocert_account_t  account = {0};
 
     order.log = &test_log;
@@ -1120,7 +1200,7 @@ check_resume_fails(const char *name, unsigned pem, unsigned post,
     int                     ok;
     ngx_int_t               rc;
     ngx_str_t               url = ngx_string("https://ca.example/order/1");
-    ngx_autocert_order_t    order = {0};
+    ngx_autocert_order_t    order = { .handler = test_order_done };
     ngx_autocert_account_t  account = {0};
 
     order.log = &test_log;
@@ -1183,7 +1263,7 @@ static int
 check_refinalize(void)
 {
     int                     ok;
-    ngx_autocert_order_t    order = {0};
+    ngx_autocert_order_t    order = { .handler = test_order_done };
     ngx_autocert_account_t  account = {0};
 
     order.log = &test_log;
@@ -1255,7 +1335,7 @@ check(const char *name, const char *json, ngx_uint_t kind, unsigned fail_at,
 {
     char                         url[64], keyauth[32];
     int                          ok;
-    ngx_autocert_order_t          order = {0};
+    ngx_autocert_order_t          order = { .handler = test_order_done };
     ngx_autocert_account_t        account = {0};
     ngx_autocert_acme_request_t   req = {0};
 
@@ -1477,6 +1557,7 @@ check_replaces(const char *label, const char *directory, ngx_uint_t status,
     order.pool = ngx_create_pool(4096, &test_log);
     assert(order.pool != NULL);
     order.allow_replaces = 1;
+    order.handler = test_order_done;
     order.on_new_order = count_new_order;
     posts = new_order_charged = 0;
 
@@ -1509,6 +1590,63 @@ check_replaces(const char *label, const char *directory, ngx_uint_t status,
 }
 
 
+/* One scheduled attempt: a new order up to its newOrder answer. Returns
+ * whether "replaces" was sent; *ok drops on an extra POST or a success. */
+static int
+replaces_attempt(const char *directory, ngx_uint_t status,
+    const char *problem, const char *retry_after, time_t *wait, int *ok)
+{
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+    int                     sent;
+
+    ngx_str_set(&order.domain, "a.example.com");
+    ngx_str_set(&account.renewal_info_url, "https://ca.example/ari");
+    order.account = &account;
+    order.log = &test_log;
+    order.pool = ngx_create_pool(4096, &test_log);
+    assert(order.pool != NULL);
+    order.allow_replaces = 1;
+    order.handler = test_order_done;
+    posts = 0;
+
+    reply(&order, ngx_autocert_order_directory_done, 200, directory, NULL, 0);
+    sent = !!strstr(posted, "\"replaces\":\"AQID.AIE\"");
+    reply(&order, ngx_autocert_order_new_order_done, status, problem,
+          retry_after, 0);
+    *ok = *ok && posts == 1 && actions == FAILED;
+    *wait = order.retry_after;
+    ngx_destroy_pool(order.pool);
+    return sent;
+}
+
+
+/* A CA that answers "replaces" with an error gets the next attempt without
+ * it, and the one after that with it again. */
+static int
+check_replaces_next(const char *label, ngx_uint_t status, const char *type,
+    const char *retry_after, int drop)
+{
+    const char  *ari = "{\"newOrder\":\"https://ca.example/new\","
+                       "\"renewalInfo\":\"https://ca.example/ari\"}";
+    char         problem[128];
+    time_t       wait;
+    int          ok = 1, first, second, third;
+
+    snprintf(problem, sizeof(problem),
+             "{\"type\":\"urn:ietf:params:acme:error:%s\"}", type);
+    first = replaces_attempt(ari, status, problem, retry_after, &wait, &ok);
+    ok = ok && wait == (retry_after != NULL ? test_time.sec + 120 : 0);
+    /* The second answer is one that never drops the field. */
+    second = replaces_attempt(ari, 429, "{}", NULL, &wait, &ok);
+    third = replaces_attempt(ari, 429, "{}", NULL, &wait, &ok);
+    ok = ok && first && second == !drop && third;
+    printf("%s %s (replaces sent: %d %d %d)\n", ok ? "PASS" : "FAIL", label,
+           first, second, third);
+    return !ok;
+}
+
+
 static int
 check_replacement_orders(void)
 {
@@ -1536,6 +1674,36 @@ check_replacement_orders(void)
                              no_ari, 409, replaced, 0, 0, 0);
     failed |= check_replaces("directory with changed ARI origin omits replaces",
                              other, 409, replaced, 0, 0, 0);
+    failed |= check_replaces_next("500 drops replaces from the next attempt",
+                                  500, "serverInternal", NULL, 1);
+    failed |= check_replaces_next("503 keeps Retry-After and drops replaces",
+                                  503, "serverInternal", "120", 1);
+    failed |= check_replaces_next("400 malformed drops replaces", 400,
+                                  "malformed", NULL, 1);
+    failed |= check_replaces_next("403 unauthorized drops replaces", 403,
+                                  "unauthorized", NULL, 1);
+    failed |= check_replaces_next("429 keeps Retry-After and replaces", 429,
+                                  "rateLimited", "120", 0);
+    failed |= check_replaces_next("400 badNonce keeps replaces", 400,
+                                  "badNonce", NULL, 0);
+    failed |= check_replaces_next("400 rejectedIdentifier keeps replaces", 400,
+                                  "rejectedIdentifier", NULL, 0);
+    failed |= check_replaces_next("403 accountDoesNotExist keeps replaces",
+                                  403, "accountDoesNotExist", NULL, 0);
+    {
+        /* Without the field a server error changes nothing. */
+        time_t  wait;
+        int     ok = 1, sent;
+
+        sent = replaces_attempt("{\"newOrder\":\"https://ca.example/new\"}",
+                                500, "{}", NULL, &wait, &ok);
+        sent |= replaces_attempt("{\"newOrder\":\"https://ca.example/new\"}",
+                                 500, "{}", NULL, &wait, &ok);
+        ok = ok && !sent && wait == 0;
+        printf("%s 500 without replaces keeps the backoff path\n",
+               ok ? "PASS" : "FAIL");
+        failed |= !ok;
+    }
     return failed;
 }
 
@@ -1562,7 +1730,7 @@ check_profile_log(const char *name, const char *domain, const char *configured,
     const char                  *message;
     int                          ok;
     ngx_uint_t                   chosen;
-    ngx_autocert_order_t         order = {0}, second;
+    ngx_autocert_order_t         order = { .handler = test_order_done }, second;
     ngx_autocert_account_t       account = {0};
     ngx_autocert_acme_request_t  req = {0};
 
@@ -1642,7 +1810,7 @@ check_pqc_profile(const char *name, const char *json, int listed)
 {
     int                          ok;
     const char                  *notice;
-    ngx_autocert_order_t         order = {0};
+    ngx_autocert_order_t         order = { .handler = test_order_done };
     ngx_autocert_account_t       account = {0};
     ngx_autocert_acme_request_t  req = {0};
 
@@ -1792,6 +1960,475 @@ check_profiles(void)
 }
 
 
+static ngx_int_t   gate_answer;
+static ngx_uint_t  gate_asked, new_orders;
+
+
+static ngx_int_t
+gate(ngx_autocert_order_t *order)
+{
+    (void) order;
+    gate_asked++;
+    return gate_answer;
+}
+
+
+static void
+count_gate_order(ngx_autocert_order_t *order)
+{
+    (void) order;
+    new_orders++;
+}
+
+
+/* may_commit is asked before newOrder; a refusal sends and counts nothing. */
+static int
+check_gate(const char *name, ngx_uint_t set, ngx_int_t answer)
+{
+    int                       ok, goes;
+    ngx_int_t                 rc;
+    ngx_autocert_order_t      order = { .handler = test_order_done };
+    ngx_autocert_account_t    account = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.pool = ngx_create_pool(4096, &test_log);
+    assert(order.pool != NULL);
+    ngx_str_set(&order.domain, "a.example.com");
+    ngx_str_set(&order.new_order_url, "https://ca.example/new");
+    order.may_commit = set ? gate : NULL;
+    order.on_new_order = count_gate_order;
+    gate_answer = answer;
+    gate_asked = new_orders = 0;
+    posts = 0;
+    logged[0] = posted[0] = '\0';
+
+    rc = ngx_autocert_order_new_order(&order);
+
+    goes = !set || answer == NGX_OK;
+    ok = rc == (goes ? NGX_OK : NGX_ERROR)
+         && posts == (ngx_uint_t) goes && new_orders == (ngx_uint_t) goes
+         && gate_asked == set && order.refused == (ngx_uint_t) !goes
+         && (strstr(logged, "stopped before it was committed") != NULL)
+            == !goes;
+    printf("%s %s (rc=%ld posts=%u)\n", ok ? "PASS" : "FAIL", name,
+           (long) rc, posts);
+    ngx_destroy_pool(order.pool);
+    return !ok;
+}
+
+
+static int
+check_gates(void)
+{
+    int  failed;
+
+    failed = check_gate("newOrder without a gate", 0, NGX_ERROR);
+    failed |= check_gate("newOrder the gate allows", 1, NGX_OK);
+    failed |= check_gate("newOrder the gate refuses", 1, NGX_ERROR);
+    failed |= check_gate("newOrder refused by any other answer", 1,
+                         NGX_DECLINED);
+    return failed;
+}
+
+
+typedef struct {
+    ngx_int_t  publish_rc, resume_rc;
+    unsigned   published, unpublished, pauses, resumes;
+    unsigned   completion_pending, confirmations;
+} share_probe_t;
+
+
+static ngx_int_t
+publish_answer(ngx_autocert_order_t *order)
+{
+    share_probe_t  *probe = order->data;
+
+    assert(order->answer_shared && (order->challenge_set
+                                    || order->alpn_publication != 0));
+    assert(posts == 0 && !order->dns_delay_timer.timer_set);
+    probe->published++;
+    probe->completion_pending = probe->publish_rc == NGX_AGAIN;
+    return probe->publish_rc;
+}
+
+
+static void
+share_ready(ngx_autocert_order_t *order)
+{
+    share_probe_t  *probe = order->data;
+
+    probe->confirmations++;
+    probe->completion_pending = 1;
+}
+
+
+static void
+unpublish_answer(ngx_autocert_order_t *order)
+{
+    share_probe_t  *probe = order->data;
+
+    assert(order->pool != NULL && !order->answer_shared);
+    assert(!order->challenge_set && order->alpn_publication == 0);
+    assert(!order->dns_delay_timer.timer_set && (actions & UNPUBLISHED));
+    probe->unpublished++;
+    probe->completion_pending = 0;
+}
+
+
+static void
+pause_answer(ngx_autocert_order_t *order)
+{
+    share_probe_t  *probe = order->data;
+
+    assert(order->dns_delay_timer.timer_set);
+    probe->pauses++;
+}
+
+
+static ngx_int_t
+resume_answer(ngx_autocert_order_t *order)
+{
+    share_probe_t  *probe = order->data;
+
+    assert(posts == 0 && !order->dns_delay_timer.timer_set);
+    probe->resumes++;
+    return probe->resume_rc;
+}
+
+
+/* Advance the one challenge timer. Like nginx, clear timer_set first. */
+static void
+advance_delay(ngx_autocert_order_t *order, ngx_msec_t elapsed)
+{
+    ngx_event_t  *ev = &order->dns_delay_timer;
+
+    if (!ev->timer_set) {
+        return;
+    }
+    if (elapsed < timer) {
+        timer -= elapsed;
+        return;
+    }
+    test_del_timer(ev);
+    ev->handler(ev);
+}
+
+
+static int
+share_check(const char *name, int ok)
+{
+    printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+    return !ok;
+}
+
+
+static void
+start_challenge(ngx_autocert_order_t *order, ngx_autocert_account_t *account,
+    share_probe_t *probe, ngx_uint_t kind)
+{
+    const char  *body = LIST(HTTP "," ALPN "," DNS);
+
+    order->log = &test_log;
+    order->handler = test_order_done;
+    order->account = account;
+    order->data = probe;
+    order->challenge = kind;
+    order->challenge_zone = order->alpn_zone = &test_zone;
+    ngx_str_set(&account->kid, "https://ca.example/account");
+    ngx_str_set(&order->domain, "a.example.com");
+    order->answer_shared = 1;
+    assert(ngx_autocert_order_open(order) == NGX_OK);
+    assert(!order->answer_shared);
+    posts = fail_copy = 0;
+    reply(order, ngx_autocert_order_authz_done, 200, body, NULL, 0);
+}
+
+
+static int
+check_share_delay(ngx_uint_t pqc, ngx_int_t resume_rc, unsigned post_error)
+{
+    int                     failed;
+    share_probe_t           probe = { .publish_rc = NGX_AGAIN,
+                                     .resume_rc = resume_rc };
+    ngx_autocert_account_t  account = {0};
+    ngx_autocert_order_t    order = { .on_publish = publish_answer,
+                                     .on_unpublish = unpublish_answer,
+                                     .on_pause = pause_answer,
+                                     .on_resume = resume_answer, .pqc = pqc };
+
+    start_challenge(&order, &account, &probe, NGX_AUTOCERT_CHALLENGE_HTTP_01);
+    failed = share_check("NGX_AGAIN waits for the publication callback",
+                         probe.completion_pending && probe.published == 1
+                         && posts == 0 && !order.dns_delay_timer.timer_set);
+
+    probe.completion_pending = 0;
+    fail_post = post_error;
+    ngx_autocert_order_answered(&order, NGX_OK);
+    failed |= share_check("shared answer arms a cancelable delay",
+                          timer == 5000 && order.dns_delay_timer.timer_set
+                          && order.dns_delay_timer.cancelable
+                          && probe.pauses == pqc);
+    advance_delay(&order, 4999);
+    failed |= share_check("nothing is sent before 5 s",
+                          posts == 0 && probe.resumes == 0);
+    advance_delay(&order, 1);
+
+    if (resume_rc == NGX_AGAIN) {
+        failed |= share_check("ML-DSA waits when the order slot is busy",
+                              !posts && probe.resumes == 1 && timer == 100
+                              && order.dns_delay_timer.timer_set);
+        probe.resume_rc = NGX_OK;
+        advance_delay(&order, 99);
+        failed |= share_check("ML-DSA waits the full slot retry delay",
+                              !posts && probe.resumes == 1);
+        advance_delay(&order, 1);
+    }
+
+    fail_post = 0;
+    if (resume_rc == NGX_ERROR || post_error) {
+        failed |= share_check("resume or transport failure cleans up",
+                              posts == post_error && order.done && !order.refused
+                              && probe.unpublished == 1 && (actions & FAILED));
+    } else {
+        failed |= share_check("notify the CA once after the scheduled delay",
+                              posts == 1 && strcmp(posted, "{}") == 0
+                              && post_handler == ngx_autocert_order_respond_done
+                              && probe.resumes == pqc + (resume_rc == NGX_AGAIN)
+                              && !order.dns_delay_timer.timer_set
+                              && !order.done && !probe.unpublished);
+        reply(&order, ngx_autocert_order_poll_done, 200, STATUS("valid"),
+              NULL, 0);
+        failed |= share_check("valid authorization unpublishes before finalize",
+                              probe.unpublished == 1
+                              && actions == (UNPUBLISHED | FINALIZED));
+        ngx_autocert_order_finish(&order, NGX_OK);
+    }
+
+    ngx_autocert_order_free(&order);
+    failed |= share_check("finish and free leave no duplicate unpublish",
+                          probe.unpublished == 1 && order.pool == NULL);
+    return failed;
+}
+
+
+enum { SHARE_VALID, SHARE_FINISH, SHARE_FREE };
+
+
+static int
+check_share_confirmation(ngx_int_t rc, ngx_uint_t lose_claim, int cancel)
+{
+    int                     failed;
+    share_probe_t           probe = { .publish_rc = NGX_AGAIN };
+    ngx_autocert_account_t  account = {0};
+    ngx_autocert_order_t    order = { .may_commit = gate,
+                                     .on_publish = publish_answer,
+                                     .on_share_ready = share_ready,
+                                     .on_unpublish = unpublish_answer };
+
+    gate_answer = NGX_OK;
+    gate_asked = 0;
+    start_challenge(&order, &account, &probe, NGX_AUTOCERT_CHALLENGE_HTTP_01);
+    probe.completion_pending = 0;
+    ngx_autocert_order_answered(&order, NGX_OK);
+    advance_delay(&order, 4999);
+    failed = share_check("claimed answer still waits for propagation",
+                         !posts && !probe.confirmations);
+    advance_delay(&order, 1);
+    failed |= share_check("claimed answer waits for fresh Redis confirmation",
+                          !posts && probe.confirmations == 1
+                          && probe.completion_pending && gate_asked == 1);
+    if (cancel) {
+        ngx_autocert_order_free(&order);
+        return failed | share_check("teardown cancels Redis confirmation",
+                                    !posts && !probe.completion_pending
+                                    && probe.unpublished == 1);
+    }
+
+    probe.completion_pending = 0;
+    gate_answer = lose_claim ? NGX_ERROR : NGX_OK;
+    ngx_autocert_order_answered(&order, rc);
+    if (rc == NGX_DONE && !lose_claim) {
+        failed |= share_check("fresh Redis confirmation notifies the CA once",
+                              posts == 1 && gate_asked == 2 && !order.refused);
+        ngx_autocert_order_finish(&order, NGX_ERROR);
+    } else {
+        failed |= share_check("a missing confirmation or lost claim holds",
+                              !posts && order.refused && probe.unpublished == 1);
+    }
+    ngx_autocert_order_free(&order);
+    return failed;
+}
+
+
+static int
+check_share_end(const char *name, ngx_int_t publish_rc, ngx_int_t answer_rc,
+    int end, unsigned want_posts, unsigned want_refused)
+{
+    int                     failed;
+    unsigned                before_free;
+    share_probe_t           probe = { .publish_rc = publish_rc };
+    ngx_autocert_account_t  account = {0};
+    ngx_autocert_order_t    order = { .on_publish = publish_answer,
+                                      .on_unpublish = unpublish_answer };
+
+    start_challenge(&order, &account, &probe,
+                    NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01);
+    assert(probe.published == 1);
+    if (publish_rc == NGX_AGAIN && answer_rc != NGX_AGAIN) {
+        assert(probe.completion_pending && posts == 0);
+        probe.completion_pending = 0;
+        ngx_autocert_order_answered(&order, answer_rc);
+    }
+    failed = share_check(name, posts == want_posts
+                         && order.refused == want_refused
+                         && order.done == want_refused
+                         && probe.unpublished == want_refused);
+
+    if (end == SHARE_VALID) {
+        reply(&order, ngx_autocert_order_poll_done, 200, STATUS("valid"),
+              NULL, 0);
+        failed |= share_check("valid ALPN authorization releases its publication",
+                              actions == (UNPUBLISHED | FINALIZED));
+        ngx_autocert_order_finish(&order, NGX_OK);
+    } else if (end == SHARE_FINISH) {
+        ngx_autocert_order_finish(&order, NGX_ERROR);
+    }
+    before_free = probe.unpublished;
+    ngx_autocert_order_free(&order);
+    failed |= share_check("teardown clears the timer and cancels sharing once",
+                          before_free == (end != SHARE_FREE)
+                          && !order.dns_delay_timer.timer_set && !order.pool
+                          && probe.unpublished == 1 && !probe.completion_pending);
+    return failed;
+}
+
+
+static int
+check_share_post_error(void)
+{
+    share_probe_t           probe = { .publish_rc = NGX_AGAIN };
+    ngx_autocert_account_t  account = {0};
+    ngx_autocert_order_t    order = { .on_publish = publish_answer,
+                                      .on_unpublish = unpublish_answer };
+
+    start_challenge(&order, &account, &probe, NGX_AUTOCERT_CHALLENGE_HTTP_01);
+    probe.completion_pending = 0;
+    fail_post = 1;
+    ngx_autocert_order_answered(&order, NGX_DONE);
+    fail_post = 0;
+    ngx_autocert_order_free(&order);
+    return share_check("NGX_DONE transport failure unpublishes once",
+                       posts == 1 && order.done && (actions & FAILED)
+                       && !order.refused && probe.unpublished == 1);
+}
+
+
+static int
+check_share_busy(ngx_int_t rc, ngx_uint_t callbacks)
+{
+    int                     failed;
+    share_probe_t           probe = {0};
+    ngx_autocert_account_t  account = {0};
+    ngx_autocert_order_t    order = {0};
+
+    order.on_publish = callbacks ? publish_answer : NULL;
+    order.on_unpublish = callbacks ? unpublish_answer : NULL;
+    alpn_rc = rc;
+    start_challenge(&order, &account, &probe,
+                    NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01);
+    alpn_rc = NGX_OK;
+    ngx_autocert_order_free(&order);
+    failed = share_check(callbacks ? "local ALPN failure with callbacks"
+                                   : "local ALPN failure without callbacks",
+                         order.done && (actions & FAILED) && !posts
+                         && order.refused == (rc == NGX_BUSY && callbacks)
+                         && !probe.published && !probe.unpublished
+                         && !order.alpn_publication && !order.answer_shared);
+    return failed;
+}
+
+
+static int
+check_dns_delay(void)
+{
+    int                     failed;
+    share_probe_t           probe = {0};
+    ngx_autocert_account_t  account = {0};
+    ngx_autocert_order_t    order = { .on_publish = publish_answer,
+                                      .on_unpublish = unpublish_answer,
+                                      .dns_propagation_delay = 2 };
+
+    start_challenge(&order, &account, &probe, NGX_AUTOCERT_CHALLENGE_DNS_01);
+    failed = share_check("DNS uses its own propagation delay",
+                         order.dns_set && posts == 0 && !probe.published
+                         && order.dns_delay_timer.timer_set && timer == 2000);
+    advance_delay(&order, 1999);
+    failed |= share_check("DNS waits until the configured deadline", posts == 0);
+    advance_delay(&order, 1);
+    ngx_autocert_order_finish(&order, NGX_ERROR);
+    ngx_autocert_order_free(&order);
+    failed |= share_check("DNS sends once and bypasses both sharing callbacks",
+                          posts == 1 && !order.dns_set && !probe.unpublished);
+    return failed;
+}
+
+
+static int
+check_optional_unpublish(void)
+{
+    share_probe_t           probe = { .publish_rc = NGX_OK };
+    ngx_autocert_account_t  account = {0};
+    ngx_autocert_order_t    order = { .on_publish = publish_answer };
+
+    start_challenge(&order, &account, &probe, NGX_AUTOCERT_CHALLENGE_HTTP_01);
+    ngx_autocert_order_free(&order);
+    return share_check("optional unpublish leaves no owned answer",
+                       posts == 1 && probe.published == 1
+                       && (actions & UNPUBLISHED) && !order.answer_shared
+                       && !order.challenge_set);
+}
+
+
+static int
+check_shared_answers(void)
+{
+    int  failed;
+
+    failed = check_share_delay(0, NGX_OK, 0);
+    failed |= check_share_delay(1, NGX_AGAIN, 0);
+    failed |= check_share_delay(1, NGX_ERROR, 0);
+    failed |= check_share_delay(0, NGX_OK, 1);
+    failed |= check_share_confirmation(NGX_DONE, 0, 0);
+    failed |= check_share_confirmation(NGX_DECLINED, 0, 0);
+    failed |= check_share_confirmation(NGX_DONE, 1, 0);
+    failed |= check_share_confirmation(NGX_DONE, 0, 1);
+    failed |= check_share_end("NGX_OK from on_publish notifies now",
+                              NGX_OK, NGX_AGAIN, SHARE_VALID, 1, 0);
+    failed |= check_share_end("NGX_DONE from answered notifies now",
+                              NGX_AGAIN, NGX_DONE, SHARE_VALID, 1, 0);
+    failed |= check_share_end("NGX_DECLINED from on_publish refuses",
+                              NGX_DECLINED, NGX_AGAIN, SHARE_FINISH, 0, 1);
+    failed |= check_share_end("NGX_DECLINED from answered refuses",
+                              NGX_AGAIN, NGX_DECLINED, SHARE_FINISH, 0, 1);
+    failed |= check_share_end("NGX_ERROR from answered refuses",
+                              NGX_AGAIN, NGX_ERROR, SHARE_FINISH, 0, 1);
+    failed |= check_share_end("finish while the share timer is pending",
+                              NGX_AGAIN, NGX_OK, SHARE_FINISH, 0, 0);
+    failed |= check_share_end("free while the share timer is pending",
+                              NGX_AGAIN, NGX_OK, SHARE_FREE, 0, 0);
+    failed |= check_share_end("free before async completion",
+                              NGX_AGAIN, NGX_AGAIN, SHARE_FREE, 0, 0);
+    failed |= check_share_post_error();
+    failed |= check_share_busy(NGX_BUSY, 0);
+    failed |= check_share_busy(NGX_BUSY, 1);
+    failed |= check_share_busy(NGX_ERROR, 1);
+    failed |= check_dns_delay();
+    failed |= check_optional_unpublish();
+    return failed;
+}
+
+
 int
 main(void)
 {
@@ -1822,5 +2459,6 @@ main(void)
     return failed | check_offers() | check_poll_holds() | check_cert_urls()
            | check_lost_account() | check_stores() | check_holds() | check_waits()
            | check_wait_cap() | check_budgets() | check_resumes()
-           | check_refinalize() | check_profiles() | check_replacement_orders();
+           | check_refinalize() | check_profiles() | check_replacement_orders()
+           | check_gates() | check_shared_answers();
 }

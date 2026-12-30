@@ -184,6 +184,32 @@ uses a self-signed bootstrap certificate, or the certificate that you configured
 
 Details: [Scheduling and ordering](runtime.md#scheduling-and-ordering).
 
+### Shared renewal claims
+
+With a Redis store configured, the driver acquires a claim for a classical
+certificate slot before it reads the shared record or starts an ACME order.
+It validates an import before installing the pair in the local store. A
+successful local issuance publishes an encrypted record to Redis. A failed
+order can leave a retry hold that applies across hosts and survives reload.
+The handshake still reads certificates from local storage.
+
+For HTTP-01 and TLS-ALPN-01, the driver publishes an encrypted challenge
+answer and gives peers five seconds to load it before asking the CA to
+validate. For a claimed order, Redis must then confirm the answer is still
+available. If confirmation fails, the driver holds the order without
+notifying the CA or recording a failed order. Each peer serves the answer
+through its enabled ACME listener.
+On successful validation the driver removes the answer, and peers drop it
+on their next read. If the ordering process crashes, the answer expires
+with its Redis lease. Configured DNS-01 names use the local hooks. Runtime
+names under DNS-01 use the shared HTTP-01 path.
+
+TLS endpoints require a password file, a client certificate, or both. Redis
+server verification also applies to connections authenticated by a client
+certificate. The configuration loader reads the client chain and private key
+before the worker starts. Setup and directive details are in the
+[shared Redis store guide](../README.md#shared-redis-store).
+
 ### A pair must never be split
 
 A certificate is useless without its key, and the two are separate files. An
@@ -302,7 +328,7 @@ Details: [ci.md](ci.md).
 | Orders | One at a time, over all names and CAs | [Scheduling](runtime.md#scheduling-and-ordering) |
 | Orders | A hook or DNS wait holds up every other order | [DNS hooks](issuance.md#dns-hooks) |
 | Retries | A repaired name can wait up to 1 hour, a runtime name up to 1 day, or up to 24 hours when the CA asks | [Retries](issuance.md#retries-holds-and-retry-after) |
-| Retries | A reload forgets the holds of configured names and all kept orders | [Retries](issuance.md#retries-holds-and-retry-after) |
+| Retries | A reload forgets local holds for configured names and all kept orders | [Retries](issuance.md#retries-holds-and-retry-after) |
 | Kept orders | At most 32, for at most 48 hours, classical only | [Kept orders](issuance.md#kept-orders-a-long-wait-at-the-ca) |
 | Challenges | One type for the whole instance; no other type after a failed validation | [Challenges](issuance.md#challenges) |
 | Challenges | Wildcards only with `dns-01`; `tls-alpn-01` not behind a proxy that ends TLS | [Challenges](issuance.md#challenges) |
@@ -393,6 +419,14 @@ All sources are in `src/`. A `.c` file with a header has its contract in that he
 | `ngx_autocert_tls_policy.c` | Managed host native cert order; TLS reports. |
 | `ngx_autocert_tls_policy.h` | Cert order and TLS diagnostic config hooks. |
 | `ngx_autocert_strict_session.h` | Session settings that force a full handshake on strict connections. |
+| `ngx_autocert_kv.c` | Small Redis client on nginx events, for a certificate store that several hosts share. |
+| `ngx_autocert_kv.h` | Client contract. |
+| `ngx_autocert_seal.c` | Sealed records of such a store and the key file they are sealed with. |
+| `ngx_autocert_seal.h` | Record format and contract. |
+| `ngx_autocert_shared_store.c` | Shared renewal claims, certificate records and leased challenge answers. |
+| `ngx_autocert_shared_store.h` | Session contract and the settings of the shared store. |
+| `ngx_autocert_answers.c` | Copies peer answers into the local HTTP-01 and TLS-ALPN-01 zones. |
+| `ngx_autocert_answers.h` | Contract for applying and retiring the local copies. |
 | `ngx_autocert_resolvconf.h` | Parses `nameserver` lines for the default resolver. |
 | `ngx_autocert_timeconv.h` | Overflow-safe seconds-to-milliseconds conversion. |
 | `ngx_autocert_win32.h` | Windows versions of the file operations the store relies on. |

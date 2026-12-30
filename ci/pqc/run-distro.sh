@@ -69,6 +69,10 @@ nginx_crypto=$(crypto_path ./objs/nginx)
   exit 1
 }
 sha256sum ./objs/nginx "$root/ci/pqc/test-module-order.py"
+# CI hands this build on to run-groups.sh as the candidate.
+if [[ -n ${PQC_DISTRO_OUT:-} ]]; then
+  install -D -m 0755 ./objs/nginx "$PQC_DISTRO_OUT/nginx"
+fi
 PQC_EXPECT_MTC=fail-open PQC_OPENSSL="$(command -v openssl)" PQC_TMPDIR="$scratch" \
   python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs/nginx" \
   pq-mtc-good pq-mtc-landmark-good unavailable roll-no-provider \

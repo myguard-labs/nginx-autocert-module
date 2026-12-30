@@ -19,6 +19,9 @@
 
 #include <stddef.h>   /* offsetof — NGX_AUTOCERT_FILE_NAME_INFO_OFF below */
 
+/* ngx_autocert_shared_store.h */
+struct ngx_autocert_shared_conf_s;
+
 
 /*
  * FILE_RENAME_INFORMATION / FILE_LINK_INFORMATION trailing-array layout —
@@ -205,6 +208,7 @@ typedef struct {
     ngx_uint_t       key_type_default; /* autocert_key_type is not set */
     ngx_uint_t       store; /* ngx_http_autocert_store_e (disk layout) */
     ngx_str_t        path;  /* cert store dir (holds the account key) */
+    struct ngx_autocert_shared_conf_s  *shared;  /* NULL: no shared store */
     time_t           renew_before;   /* M8: seconds before notAfter to renew */
     ngx_uint_t       challenge;      /* M10c: ngx_http_autocert_challenge_e */
     ngx_uint_t       http01_fallback; /* NGX_AUTOCERT_HTTP01_* */
@@ -1127,22 +1131,42 @@ ngx_autocert_split_root(const char *path, char *norm, size_t norm_cap,
 #endif /* NGX_WIN32 */
 
 
+static ngx_inline int
+ngx_autocert_sync_dir(int fd)
+{
+    while (ngx_autocert_fsync_dir(fd) == -1) {
+        if (!ngx_autocert_err_is_intr(errno)) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+
 /*
  * Open a directory without trusting any component of `path`. O_NOFOLLOW on a
  * single open(path) protects only the leaf; this walk pins every ancestor with
  * openat() before descending into the next component. If `create` is set,
  * missing components are made relative to the already-pinned parent. `path`
  * must be NUL-terminated. Returns an owned directory fd, or -1 with errno set.
+ * A caller supplying sync_error also flushes each opened component's parent,
+ * including entries that an earlier start may have left unflushed. With no
+ * creation, a flush error is separate from the result of looking up the path.
  */
 static ngx_inline int
-ngx_autocert_open_dir_path(const char *path, ngx_uint_t create,
-    ngx_autocert_mode_t mode)
+ngx_autocert_walk_dir_path(const char *path, ngx_uint_t create,
+    ngx_autocert_mode_t mode, int *sync_error)
 {
     char         name[NGX_MAX_PATH];
     char         norm[NGX_MAX_PATH];
     const char  *p, *q;
     size_t       len;
     int          dfd, nfd, err;
+
+    if (sync_error != NULL) {
+        *sync_error = 0;
+    }
 
     if (path == NULL || path[0] == '\0') {
         errno = EINVAL;
@@ -1196,6 +1220,18 @@ ngx_autocert_open_dir_path(const char *path, ngx_uint_t create,
             return -1;
         }
 
+        if (sync_error != NULL && *sync_error == 0
+            && ngx_autocert_sync_dir(dfd) == -1)
+        {
+            *sync_error = errno;
+            if (create) {
+                (void) ngx_autocert_close(nfd);
+                (void) ngx_autocert_close(dfd);
+                errno = *sync_error;
+                return -1;
+            }
+        }
+
         (void) ngx_autocert_close(dfd);
         dfd = nfd;
         p = (*q == '/') ? q + 1 : q;
@@ -1204,6 +1240,13 @@ ngx_autocert_open_dir_path(const char *path, ngx_uint_t create,
     return dfd;
 }
 
+
+static ngx_inline int
+ngx_autocert_open_dir_path(const char *path, ngx_uint_t create,
+    ngx_autocert_mode_t mode)
+{
+    return ngx_autocert_walk_dir_path(path, create, mode, NULL);
+}
 
 /*
  * Open a regular leaf relative to a parent directory whose every component was

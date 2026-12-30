@@ -67,6 +67,8 @@
 #include "ngx_autocert_requests.h" /* A3.3: runtime request drain/set_state */
 #include "ngx_autocert_serve.h"    /* PQC-11a: stored PQ snapshot validity */
 #include "ngx_autocert_shared.h"
+#include "ngx_autocert_answers.h"
+#include "ngx_autocert_shared_store.h" /* one order among several hosts */
 #include "ngx_autocert_timeconv.h" /* seconds->ms clamp for resolver_timeout */
 #include "ngx_http_autocert_conf.h" /* store-layout enum */
 #include "ngx_http_autocert_crypto.h"
@@ -288,6 +290,31 @@ static ngx_autocert_account_t      *ngx_autocert_pqc_account;
 static ngx_pool_t                  *ngx_autocert_pqc_account_pool;
 static ngx_autocert_parked_t  *ngx_autocert_parked[NGX_AUTOCERT_PARKED_MAX];
 /*
+ * The shared store: NULL without one, and also if it has no usable key, which
+ * counts as down. The job belongs to the order in ngx_autocert_order and its
+ * memory to ngx_autocert_order_pool, so it ends before that pool does.
+ */
+static ngx_autocert_shared_t       *ngx_autocert_shared;
+static ngx_autocert_shared_job_t    ngx_autocert_order_job;
+static ngx_uint_t                   ngx_autocert_order_claimed;
+
+typedef struct {
+    ngx_autocert_order_t  *order;
+    ngx_uint_t             id;
+} ngx_autocert_order_answer_t;
+
+static ngx_autocert_answers_t      *ngx_autocert_answers;
+/* A paused ML-DSA order can coexist with a running classical order. */
+static ngx_autocert_order_answer_t  ngx_autocert_order_answers[2];
+/* Set only during the synchronous finish of a refused HTTP/ALPN answer. */
+static ngx_autocert_order_t        *ngx_autocert_answer_full;
+/* When to log each kind of trouble with the shared store again. */
+static struct {
+    time_t                          order;      /* ordered without a claim */
+    time_t                          wait;       /* no certificate, no order */
+    time_t                          foreign;    /* a key we lack */
+} ngx_autocert_shared_told;
+/*
  * PQC-11c: a renewalInfo GET shares the scheduler cursors with the order:
  * while this pool is set no order starts, and its completion pumps the
  * scheduler again. An account bootstrap uses no cursor and another CA's
@@ -338,8 +365,36 @@ static int                          ngx_autocert_lock_fd = -1;
 #endif
 
 static ngx_event_t                  ngx_autocert_relock_timer;
+
+#define NGX_AUTOCERT_LOCK_ERRORS  8
+
+/* The step of taking the lock that failed; with its errno it names an error. */
+typedef enum {
+    NGX_AUTOCERT_LOCK_PATH,
+    NGX_AUTOCERT_LOCK_DIR,
+    NGX_AUTOCERT_LOCK_STAT,
+    NGX_AUTOCERT_LOCK_DIR_MODE,
+    NGX_AUTOCERT_LOCK_OWNER,
+    NGX_AUTOCERT_LOCK_MUTEX_PATH,       /* win32 mutex, one per failure */
+    NGX_AUTOCERT_LOCK_MUTEX_NAME,
+    NGX_AUTOCERT_LOCK_MUTEX_UTF16,
+    NGX_AUTOCERT_LOCK_MUTEX_CREATE,
+    NGX_AUTOCERT_LOCK_MUTEX_WAIT,
+    NGX_AUTOCERT_LOCK_OPEN,
+    NGX_AUTOCERT_LOCK_FLOCK
+} ngx_autocert_lock_step_e;
+
+typedef struct {
+    ngx_autocert_lock_step_e  step;
+    ngx_err_t                 err;
+    ngx_msec_t                at;       /* when it was last logged */
+} ngx_autocert_lock_error_t;
+
+/* The failure of this attempt, and the ones logged lately. */
+static ngx_autocert_lock_error_t    ngx_autocert_lock_error;
+static ngx_autocert_lock_error_t
+    ngx_autocert_lock_errors[NGX_AUTOCERT_LOCK_ERRORS];
 static ngx_uint_t                   ngx_autocert_lock_error_logged;
-static ngx_msec_t                   ngx_autocert_lock_error_at;
 
 #if (NGX_WIN32)
 /*
@@ -349,6 +404,9 @@ static ngx_msec_t                   ngx_autocert_lock_error_at;
  * that would open a window where two workers could both hold it briefly.
  */
 static HANDLE                       ngx_autocert_win32_mutex = NULL;
+
+static ngx_log_t *ngx_autocert_lock_log(ngx_log_t *log,
+    ngx_autocert_lock_step_e step, ngx_err_t err);
 #endif
 
 
@@ -1292,6 +1350,18 @@ ngx_autocert_account_settle(ngx_autocert_account_t *acct, ngx_int_t rc)
        * 60s..3840s in production (BASE=60),                                   \
        * 5s..320s under NGX_AUTOCERT_TEST (BASE=5) */
 #define NGX_AUTOCERT_BACKOFF_CAP     (60 * 60)   /* 1h ceiling, seconds */
+/* A name that another host may be ordering, or that cannot be claimed while the
+ * shared store is down, is looked at again after this. */
+#if (NGX_AUTOCERT_TEST)
+#define NGX_AUTOCERT_SHARED_WAIT         5              /* 5s (test) */
+#define NGX_AUTOCERT_SHARED_FOREIGN_WAIT 20             /* 20s (test) */
+#else
+#define NGX_AUTOCERT_SHARED_WAIT         30             /* seconds */
+#define NGX_AUTOCERT_SHARED_FOREIGN_WAIT (10 * 60)      /* seconds */
+#endif
+#define NGX_AUTOCERT_SHARED_ANSWER_FULL_WAIT 90         /* seconds */
+#define NGX_AUTOCERT_SHARED_PUBLISH_WAIT 1              /* s, for a publish */
+#define NGX_AUTOCERT_SHARED_TELL         (60 * 60)      /* s between errors */
 /* A CA that declined a PQ order (profile not advertised, invalidProfile) is
  * asked again at most this often, not on every backoff step. */
 #define NGX_AUTOCERT_PQC_DECLINED_HOLD  (12 * 60 * 60)  /* seconds */
@@ -1305,6 +1375,9 @@ static ngx_uint_t               ngx_autocert_runtime_poll_order;
 static ngx_uint_t               ngx_autocert_sched_ca;     /* next CA to scan */
 static ngx_uint_t ngx_autocert_sched_index;  /* next name in that CA */
 static ngx_uint_t ngx_autocert_sched_kt;     /* next keytype for that name */
+/* The sweep stopped at the cursor until a publish ends: the next tick goes on
+ * there and does not read every certificate again. */
+static ngx_uint_t ngx_autocert_sched_waiting;
 /* Earliest time a classical rescan can find new work: the minimum, over the
  * (name, keytype) pairs the cursor passed since the last full scan began, of
  * the time each stops being "not due" (its renewal deadline, its backoff end
@@ -1411,6 +1484,9 @@ static ngx_int_t ngx_autocert_classic_check(ngx_cycle_t *cycle,
 static ngx_int_t ngx_autocert_start_order_for(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_autocert_ca_state_t *state, ngx_str_t *name,
     ngx_uint_t key_type, ngx_uint_t runtime, ngx_uint_t pqc);
+static ngx_int_t ngx_autocert_order_launch(ngx_autocert_order_t *order);
+static void ngx_autocert_shared_claimed(void *data,
+    ngx_autocert_shared_rc_e rc);
 static ngx_int_t ngx_autocert_parked_add(ngx_autocert_order_t *order);
 static ngx_autocert_parked_t **ngx_autocert_parked_find(
     ngx_autocert_ca_state_t *state, ngx_str_t *name, ngx_uint_t key_type);
@@ -1522,6 +1598,12 @@ ngx_autocert_sched_handler(ngx_event_t *ev)
         return;
     }
 
+    if (ngx_autocert_sched_waiting) {
+        ngx_autocert_sched_waiting = 0;
+        ngx_autocert_sched_pump(cycle);
+        return;
+    }
+
     ngx_log_debug0(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                    "autocert: scheduler sweep starting");
     ngx_autocert_parked_drop(NGX_AUTOCERT_PARKED_AGE);
@@ -1601,7 +1683,7 @@ ngx_autocert_sched_ca_live(void)
         return;
     }
 
-    if (!ngx_autocert_sched_timer.timer_set) {
+    if (!ngx_autocert_sched_timer.timer_set || ngx_autocert_sched_waiting) {
         ngx_autocert_sched_due_at = ngx_min(ngx_autocert_sched_due_at,
                                             ngx_time());
 
@@ -1758,6 +1840,26 @@ ngx_autocert_sched_past_mark(void)
 }
 
 
+/* A turn of a classical or runtime name has ended: see sched_recheck(). */
+static void
+ngx_autocert_sched_turn_done(void)
+{
+    if (ngx_autocert_sched_runtime) {
+        /* Runtime work had its turn: allow another recheck. */
+        ngx_autocert_sched_mark_ca = 0;
+        ngx_autocert_sched_mark_index = 0;
+        ngx_autocert_sched_mark_kt = 0;
+        ngx_autocert_sched_replayed = 0;
+
+    } else if (!ngx_autocert_sched_past_mark()) {
+        ngx_autocert_sched_replayed++;
+
+    } else if (ngx_autocert_sched_replayed > 0) {
+        ngx_autocert_sched_replayed--;
+    }
+}
+
+
 /* If a certificate the cursor passed has fallen due since, go back for it
  * before the next order. The names in between are read again, each is ordered
  * at most once, and the scan then goes on where it was. */
@@ -1804,8 +1906,28 @@ ngx_autocert_sweep_interval(ngx_msec_t ceiling, time_t window)
 }
 
 
+/* When to look again at a name that has to wait for other hosts. The hosts
+ * should not all come back at once. */
+static time_t
+ngx_autocert_shared_later(time_t wait)
+{
+    return ngx_time() + wait
+           + (time_t) (ngx_random() % (NGX_AUTOCERT_SHARED_WAIT / 3 + 1));
+}
+
+
+/* The shared store takes no claim until the last certificate is there. */
+static ngx_uint_t
+ngx_autocert_order_publishing(void)
+{
+    return ngx_autocert_shared != NULL
+           && ngx_autocert_shared_publishing(ngx_autocert_shared);
+}
+
+
 /* Order one (name, keytype) variant if it is due and nothing holds it.
- * Returns 1 once its order is started, 0 to go on with the next variant. */
+ * Returns 1 once its order is started or waits for its claim or for a publish,
+ * 0 to go on with the next variant. */
 static ngx_uint_t
 ngx_autocert_sched_try_variant(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_autocert_ca_state_t *state, ngx_uint_t i, ngx_uint_t k)
@@ -1866,12 +1988,26 @@ ngx_autocert_sched_try_variant(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     if (rc == NGX_OK) {
         return 1;           /* order_complete will pump again */
     }
-    if (rc != NGX_BUSY) {
-        ngx_autocert_metrics_order_done(cycle, name, key_type, rc);
+    if (rc == NGX_DECLINED && ngx_autocert_order_publishing()) {
+        ngx_autocert_sched_kt = k;
+        ngx_autocert_sched_waiting = 1;
+        ngx_add_timer(&ngx_autocert_sched_timer,
+                      NGX_AUTOCERT_SHARED_PUBLISH_WAIT * 1000);
+        return 1;
     }
-    /* The launch failed or another driver owns the key. Back off
-     * this variant and try the next. */
-    ngx_autocert_backoff_record(state, slot, 0);
+    if (rc == NGX_DECLINED) {
+        /* A shared order is held before launch. */
+        ngx_autocert_backoff_hold(state, slot,
+            ngx_autocert_shared_later(NGX_AUTOCERT_SHARED_WAIT));
+
+    } else {
+        if (rc != NGX_BUSY) {
+            ngx_autocert_metrics_order_done(cycle, name, key_type, rc);
+        }
+        /* The launch failed or another driver owns the key. Back off
+         * this variant and try the next. */
+        ngx_autocert_backoff_record(state, slot, 0);
+    }
     ngx_autocert_sched_classic_note(
         state->backoff[slot].next_eligible);
 
@@ -1879,7 +2015,8 @@ ngx_autocert_sched_try_variant(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
-/* Order one CA's first due variant from the cursor on; 1 if one started. */
+/* Order one CA's first due variant from the cursor on; 1 if one started or
+ * waits. */
 static ngx_uint_t
 ngx_autocert_sched_pump_ca(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_autocert_ca_state_t *state)
@@ -2103,6 +2240,7 @@ ngx_autocert_sched_rearm(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf)
         interval = (ngx_msec_t) (hint - now) * 1000;
         ngx_autocert_sched_hint = hint;
     }
+    ngx_autocert_sched_waiting = 0;
     ngx_add_timer(&ngx_autocert_sched_timer, interval);
     ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                    "autocert: scheduler sweep completed; next in %M ms",
@@ -2180,7 +2318,7 @@ ngx_autocert_sched_pump(ngx_cycle_t *cycle)
         }
 
         if (ngx_autocert_sched_pump_ca(cycle, &acf, state)) {
-            return;                     /* order_complete will pump again */
+            return;             /* order_complete or the tick pumps again */
         }
     }
 
@@ -2228,12 +2366,28 @@ ngx_autocert_backoff_record(ngx_autocert_ca_state_t *state, ngx_uint_t index,
 }
 
 
+/* Seconds to wait after that many failures in a row. */
+static time_t
+ngx_autocert_backoff_delay(ngx_uint_t fails)
+{
+    time_t      delay;
+    ngx_uint_t  shift;
+
+    shift = fails > 0 ? fails - 1 : 0;
+    if (shift > NGX_AUTOCERT_BACKOFF_MAXSHIFT) {
+        shift = NGX_AUTOCERT_BACKOFF_MAXSHIFT;
+    }
+
+    delay = (time_t) NGX_AUTOCERT_BACKOFF_BASE << shift;
+
+    return ngx_min(delay, NGX_AUTOCERT_BACKOFF_CAP);
+}
+
+
 static void
 ngx_autocert_backoff_update(ngx_autocert_backoff_t *b, ngx_uint_t index,
     ngx_uint_t success)
 {
-    ngx_uint_t  shift;
-    time_t      delay;
 
     if (success) {
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, ngx_cycle->log, 0,
@@ -2244,17 +2398,7 @@ ngx_autocert_backoff_update(ngx_autocert_backoff_t *b, ngx_uint_t index,
     }
 
     b->fails++;
-    shift = b->fails - 1;
-    if (shift > NGX_AUTOCERT_BACKOFF_MAXSHIFT) {
-        shift = NGX_AUTOCERT_BACKOFF_MAXSHIFT;
-    }
-
-    delay = (time_t) NGX_AUTOCERT_BACKOFF_BASE << shift;
-    if (delay > NGX_AUTOCERT_BACKOFF_CAP) {
-        delay = NGX_AUTOCERT_BACKOFF_CAP;
-    }
-
-    b->next_eligible = ngx_time() + delay;
+    b->next_eligible = ngx_time() + ngx_autocert_backoff_delay(b->fails);
     ngx_log_debug3(NGX_LOG_DEBUG_CORE, ngx_cycle->log, 0,
                    "autocert: backoff for name index %ui fails:%ui until %T",
                    index, b->fails, b->next_eligible);
@@ -2340,49 +2484,20 @@ ngx_autocert_name_recover(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
 
 /*
- * Decide whether `name` needs an order now: true if no fullchain.pem is stored
- * yet, if it is invalid, or if it is inside its renewal window. Transient
- * read failures back off until a later sweep instead of launching a CA order.
- * If requested, availability is reported separately after pair/name/family
- * validation: a valid leaf remains available even when renewal is due.
- * A reuse pool additionally enables the whole-chain and serving-key checks.
- * If next_at is given and the answer is "not due", it receives the time that
- * answer ends (the renewal deadline, or a short retry after a transient read
- * failure); it is left alone for a refused unsafe name, which stays refused.
+ * The fullchain and key files of a name, in buffers of NGX_MAX_PATH bytes.
+ * NGX_DECLINED: no path can be made for that name, logged.
  */
 static ngx_int_t
-ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
-    ngx_str_t *name, ngx_uint_t key_type, ngx_uint_t *available,
-    ngx_pool_t *reuse_pool, const ngx_str_t *issuance_anchor,
-    ngx_int_t *read_result, time_t *next_at, ngx_autocert_ari_leaf_t *leaf)
+ngx_autocert_name_paths(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, u_char *path, u_char *key_path)
 {
-    u_char      path[NGX_MAX_PATH];
-    u_char      key_path[NGX_MAX_PATH];
     u_char     *p;
     size_t      base, key_base;
-    time_t      not_after, now, window;
-    ngx_int_t   rc;
     ngx_uint_t  certbot;
     ngx_str_t   seg;
     ngx_str_t   chain;
     ngx_str_t   priv;
-    ngx_http_autocert_leaf_info_t  info;
-    ngx_str_t   certid = ngx_null_string;
     u_char      seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
-#if (NGX_AUTOCERT_NO_RENAMEAT2)
-    ngx_uint_t  recovered = 0;
-#endif
-
-    if (read_result != NULL) {
-        *read_result = NGX_OK;
-    }
-    if (available != NULL) {
-        *available = 0;
-    }
-
-    if (leaf != NULL) {
-        leaf->len = 0;
-    }
 
     /* Per-keytype fullchain leaf name: EC keeps the legacy flat name, RSA gets
      * the .rsa. variant — must match the store writer (order.c). */
@@ -2394,13 +2509,6 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         ngx_str_set(&priv, "/privkey.rsa.pem");
     }
 
-    if (acf->path.len == 0) {
-        ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
-                       "autocert: name \"%V\" due because store path is unset",
-                       name);
-        return 1;                       /* store path unset; let order log it */
-    }
-
     /*
      * The name is used as a path segment under the store dir; reject anything
      * that could escape it (mirrors the M6b store writer's guard). An unsafe
@@ -2410,13 +2518,13 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     if (name->len == 0 || name->data[0] == '.') {
         ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                       "autocert: refusing unsafe server name \"%V\"", name);
-        return 0;
+        return NGX_DECLINED;
     }
     for (p = name->data; p < name->data + name->len; p++) {
         if (*p == '/' || *p == '\0') {
             ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                           "autocert: refusing unsafe server name \"%V\"", name);
-            return 0;
+            return NGX_DECLINED;
         }
     }
 
@@ -2439,7 +2547,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     if (seg.len == 0) {
         ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                       "autocert: store segment too long for \"%V\"", name);
-        return 0;
+        return NGX_DECLINED;
     }
 
     base = acf->path.len + (certbot ? sizeof("/live") - 1 : 0)
@@ -2447,7 +2555,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     if (base > NGX_MAX_PATH) {
         ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                       "autocert: store path too long for \"%V\"", name);
-        return 0;
+        return NGX_DECLINED;
     }
 
     p = ngx_cpymem(path, acf->path.data, acf->path.len);
@@ -2473,7 +2581,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     if (key_base > NGX_MAX_PATH) {
         ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                       "autocert: store key path too long for \"%V\"", name);
-        return 0;
+        return NGX_DECLINED;
     }
 
     p = ngx_cpymem(key_path, acf->path.data, acf->path.len);
@@ -2484,6 +2592,61 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     p = ngx_cpymem(p, seg.data, seg.len);
     p = ngx_cpymem(p, priv.data, priv.len);
     *p = '\0';
+
+    return NGX_OK;
+}
+
+
+/*
+ * Decide whether `name` needs an order now: true if no fullchain.pem is stored
+ * yet, if it is invalid, or if it is inside its renewal window. Transient
+ * read failures back off until a later sweep instead of launching a CA order.
+ * If requested, availability is reported separately after pair/name/family
+ * validation: a valid leaf remains available even when renewal is due.
+ * A reuse pool additionally enables the whole-chain and serving-key checks.
+ * If next_at is given and the answer is "not due", it receives the time that
+ * answer ends (the renewal deadline, or a short retry after a transient read
+ * failure); it is left alone for a refused unsafe name, which stays refused.
+ */
+static ngx_int_t
+ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, ngx_uint_t *available,
+    ngx_pool_t *reuse_pool, const ngx_str_t *issuance_anchor,
+    ngx_int_t *read_result, time_t *next_at, ngx_autocert_ari_leaf_t *leaf)
+{
+    u_char      path[NGX_MAX_PATH];
+    u_char      key_path[NGX_MAX_PATH];
+    time_t      not_after, now, window;
+    ngx_int_t   rc;
+    ngx_str_t   certid = ngx_null_string;
+    ngx_http_autocert_leaf_info_t  info;
+#if (NGX_AUTOCERT_NO_RENAMEAT2)
+    ngx_uint_t  recovered = 0;
+#endif
+
+    if (read_result != NULL) {
+        *read_result = NGX_OK;
+    }
+    if (available != NULL) {
+        *available = 0;
+    }
+    if (leaf != NULL) {
+        leaf->len = 0;
+    }
+
+    if (acf->path.len == 0) {
+        ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                       "autocert: name \"%V\" due because store path is unset",
+                       name);
+        return 1;                       /* store path unset; let order log it */
+    }
+
+    /* An unsafe name is a config error: skip it, do NOT mark it due. */
+    if (ngx_autocert_name_paths(cycle, acf, name, key_type, path, key_path)
+        != NGX_OK)
+    {
+        return 0;
+    }
 
     /*
      * The stored leaf must cover the name by serving's rule, or a wrong-domain
@@ -2960,6 +3123,325 @@ ngx_autocert_parked_drop(time_t age)
 }
 
 
+/* Ask the shared store for the name of the order in the slot. Returns as
+ * ngx_autocert_shared_claim(); without a session the store counts as down. */
+static ngx_int_t
+ngx_autocert_order_claim(ngx_autocert_order_t *order)
+{
+    ngx_autocert_shared_job_t  *job = &ngx_autocert_order_job;
+
+    if (ngx_autocert_shared == NULL) {
+        return NGX_DECLINED;
+    }
+
+    ngx_memzero(job, sizeof(ngx_autocert_shared_job_t));
+    job->pool = ngx_autocert_order_pool;
+    job->handler = ngx_autocert_shared_claimed;
+    job->data = order;
+
+    return ngx_autocert_shared_claim(ngx_autocert_shared, job,
+               &order->directory_url,
+               ngx_http_autocert_keytype_is_rsa(order->key_type),
+               &order->domain);
+}
+
+
+/* Whether each step at the CA that commits to a new certificate may be taken:
+ * another host may have the claim by now. */
+static ngx_int_t
+ngx_autocert_order_may_commit(ngx_autocert_order_t *order)
+{
+    if (ngx_autocert_order_claimed && ngx_autocert_shared != NULL
+        && ngx_autocert_shared_held(ngx_autocert_shared))
+    {
+        return NGX_OK;
+    }
+
+    ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                  "autocert: lost the claim of \"%V\" in the shared store, "
+                  "not ordering it", &order->domain);
+    return NGX_ERROR;
+}
+
+
+static ngx_uint_t
+ngx_autocert_own_token(ngx_str_t *token)
+{
+    ngx_uint_t             i;
+    ngx_autocert_order_t  *order, *orders[2];
+
+    orders[0] = ngx_autocert_order;
+    orders[1] = ngx_autocert_pqc_paused;
+
+    for (i = 0; i < 2; i++) {
+        order = orders[i];
+        if (order != NULL && order->challenge_set
+            && order->token.len == token->len
+            && ngx_memcmp(order->token.data, token->data, token->len) == 0)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+static void
+ngx_autocert_order_share_done(void *data, ngx_int_t rc)
+{
+    ngx_autocert_order_t         *order = data;
+    ngx_autocert_order_answer_t  *answer;
+
+    if (rc == NGX_OK) {
+        ngx_autocert_order_answered(order, NGX_OK);
+        return;
+    }
+
+    if (rc == NGX_BUSY || rc == NGX_DECLINED) {
+        /* The store already retired this id. */
+        answer = &ngx_autocert_order_answers[order->pqc != 0];
+        answer->id = 0;
+
+        if (rc == NGX_BUSY) {
+            ngx_log_error(NGX_LOG_INFO, order->log, 0,
+                          "autocert: another host is validating \"%V\", "
+                          "looking again later", &order->domain);
+        } else {
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: the shared store has no room for a "
+                          "challenge answer");
+            ngx_autocert_answer_full = order;
+        }
+
+        ngx_autocert_order_answered(order, NGX_DECLINED);
+        ngx_autocert_answer_full = NULL;
+        return;
+    }
+
+    /* A paused ML-DSA order never owns the running order's claim. */
+    ngx_autocert_order_answered(order, order->may_commit != NULL
+                                      ? NGX_DECLINED : NGX_DONE);
+}
+
+
+static ngx_int_t
+ngx_autocert_order_share(ngx_autocert_order_t *order)
+{
+    ngx_autocert_shared_answer_t  answer;
+    ngx_autocert_order_answer_t  *owner;
+
+    if (ngx_autocert_shared != NULL) {
+        answer.name = order->domain;
+        answer.keyauth = order->keyauth;
+        answer.challenge = order->challenge;
+        answer.not_after = 0;
+
+        owner = &ngx_autocert_order_answers[order->pqc != 0];
+        if (ngx_autocert_shared_answer_add(ngx_autocert_shared, &answer,
+                                           ngx_autocert_order_share_done,
+                                           order, &owner->id)
+            == NGX_OK)
+        {
+            owner->order = order;
+            return NGX_AGAIN;
+        }
+    }
+
+    return order->may_commit != NULL ? NGX_DECLINED : NGX_OK;
+}
+
+
+static void
+ngx_autocert_order_share_confirmed(void *data, ngx_int_t rc)
+{
+    ngx_autocert_order_t  *order = data;
+
+    if (rc == NGX_OK) {
+        ngx_autocert_order_answered(order, NGX_DONE);
+        return;
+    }
+
+    ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                  "autocert: shared challenge answer for \"%V\" could not be "
+                  "confirmed, holding order", &order->domain);
+    ngx_autocert_order_answered(order, NGX_DECLINED);
+}
+
+
+static void
+ngx_autocert_order_share_ready(ngx_autocert_order_t *order)
+{
+    ngx_autocert_order_answer_t  *answer = &ngx_autocert_order_answers[0];
+
+    if (answer->order != order
+        || ngx_autocert_shared_answer_refresh(ngx_autocert_shared, answer->id,
+                                      ngx_autocert_order_share_confirmed, order)
+           != NGX_OK)
+    {
+        ngx_autocert_order_share_confirmed(order, NGX_DECLINED);
+    }
+}
+
+
+static void
+ngx_autocert_order_unshare(ngx_autocert_order_t *order)
+{
+    ngx_uint_t                    id;
+    ngx_autocert_order_answer_t  *owner;
+
+    owner = &ngx_autocert_order_answers[order->pqc != 0];
+    if (owner->order != order) {
+        return;
+    }
+
+    id = owner->id;
+    owner->order = NULL;
+    owner->id = 0;
+
+    if (id != 0) {
+        ngx_autocert_shared_answer_remove(ngx_autocert_shared, id);
+    }
+}
+
+
+static time_t
+ngx_autocert_order_refusal_wait(ngx_autocert_order_t *order)
+{
+    return ngx_autocert_answer_full == order
+           ? NGX_AUTOCERT_SHARED_ANSWER_FULL_WAIT : NGX_AUTOCERT_SHARED_WAIT;
+}
+
+
+/* The validity of the stored pair, expired or not. All zero without a pair that
+ * can be served for this name. */
+static void
+ngx_autocert_shared_local(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_order_t *order, ngx_autocert_seal_header_t *local)
+{
+    u_char                         path[NGX_MAX_PATH];
+    u_char                         key_path[NGX_MAX_PATH];
+    time_t                         not_after;
+    ngx_http_autocert_leaf_info_t  info;
+
+    ngx_memzero(local, sizeof(ngx_autocert_seal_header_t));
+
+    if (acf->path.len == 0
+        || ngx_autocert_name_paths(cycle, acf, &order->domain, order->key_type,
+                                   path, key_path)
+           != NGX_OK
+        || ngx_http_autocert_cert_not_after((char *) path, &not_after, &info,
+                                            &order->domain, (char *) key_path,
+                                            cycle->log)
+           != NGX_OK
+        || info.key_id != (ngx_http_autocert_keytype_is_rsa(order->key_type)
+                           ? EVP_PKEY_RSA : EVP_PKEY_EC))
+    {
+        return;
+    }
+
+    local->not_before = info.not_before;
+    local->not_after = not_after;
+}
+
+
+/* Whether to log this kind of trouble now. */
+static ngx_uint_t
+ngx_autocert_shared_tell(time_t *next)
+{
+    if (ngx_time() < *next) {
+        return 0;
+    }
+
+    *next = ngx_time() + NGX_AUTOCERT_SHARED_TELL;
+    return 1;
+}
+
+
+/*
+ * The claim was refused with `rc`: may this host order all the same? NGX_DONE:
+ * yes, without a claim, because at most a quarter of the renewal window of its
+ * certificate is left. NGX_DECLINED: look again at *until. A name that another
+ * host has claimed always waits. So does one without a certificate, or a store
+ * that is down would let every new host order at once.
+ */
+static ngx_int_t
+ngx_autocert_shared_gate(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_order_t *order, ngx_autocert_shared_rc_e rc, ngx_msec_t wait,
+    time_t *until)
+{
+    time_t                      window, seconds;
+    ngx_autocert_seal_header_t  local;
+
+    if (rc == NGX_AUTOCERT_SHARED_DOWN
+        && ngx_autocert_parked_find(order->account->data, &order->domain,
+                                    order->key_type) != NULL)
+    {
+        /* Poll/download needs no new commitment. A ready reply that asks for
+         * another finalize must still pass the claim guard. */
+        order->may_commit = ngx_autocert_order_may_commit;
+        return NGX_DONE;
+    }
+
+    if (rc == NGX_AUTOCERT_SHARED_BUSY) {
+        /* The other host may be done before its claim ends: do not wait for
+         * all of a long one. */
+        wait = ngx_min(wait, NGX_AUTOCERT_SHARED_WAIT * 1000);
+        seconds = (time_t) ((wait + 999) / 1000);
+        *until = ngx_autocert_shared_later(ngx_max(seconds, 1));
+
+        ngx_log_error(NGX_LOG_INFO, cycle->log, 0,
+                      "autocert: another host has the claim of \"%V\", "
+                      "looking again at %T", &order->domain, *until);
+        return NGX_DECLINED;
+    }
+
+    if (rc == NGX_AUTOCERT_SHARED_FOREIGN) {
+        *until = ngx_autocert_shared_later(NGX_AUTOCERT_SHARED_FOREIGN_WAIT);
+
+        if (ngx_autocert_shared_tell(&ngx_autocert_shared_told.foreign)) {
+            ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                          "autocert: cannot open the record of \"%V\" in the "
+                          "shared store: it was sealed with another key or by "
+                          "a later version", &order->domain);
+        }
+
+    } else {
+        *until = ngx_autocert_shared_later(NGX_AUTOCERT_SHARED_WAIT);
+    }
+
+    ngx_autocert_shared_local(cycle, acf, order, &local);
+
+    if (local.not_after == 0) {
+        if (ngx_autocert_shared_tell(&ngx_autocert_shared_told.wait)) {
+            ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                          "autocert: \"%V\" has no certificate and is not "
+                          "ordered while the shared store cannot be used",
+                          &order->domain);
+        }
+        return NGX_DECLINED;
+    }
+
+    window = ngx_autocert_renew_window(acf->renew_before, local.not_before,
+                                       local.not_after);
+
+    if (local.not_after - ngx_time() > window / 4) {
+        return NGX_DECLINED;
+    }
+
+    if (ngx_autocert_shared_tell(&ngx_autocert_shared_told.order)) {
+        ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                      rc == NGX_AUTOCERT_SHARED_FOREIGN
+                      ? "autocert: the record in the shared store cannot be "
+                        "opened, ordering \"%V\" without a claim"
+                      : "autocert: shared store is down, ordering \"%V\" "
+                        "without a claim", &order->domain);
+    }
+
+    return NGX_DONE;
+}
+
+
 /*
  * Launch the M6a/M6b order flow for one name under a given CA engine, reusing
  * that CA's live account as the ACME session and its directory URL. Returns
@@ -2967,6 +3449,10 @@ ngx_autocert_parked_drop(time_t age)
  * name already has a live publication, or NGX_ERROR on startup failure. EAB
  * is on the account (set at register), so the order needs none. A name whose
  * last order had to wait for the CA continues that order.
+ *
+ * With a shared store NGX_OK can also mean that the order waits for its claim,
+ * and NGX_DECLINED that the name is held (ALPN answer, claim or certificate
+ * publication).
  */
 static ngx_int_t
 ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
@@ -2976,9 +3462,9 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_pool_t            *pool;
     ngx_autocert_order_t  *order;
     ngx_int_t              rc;
+    time_t                 until;
     ngx_str_t              alpn_name;
     u_char                 reverse[NGX_AUTOCERT_ALPN_REVERSE_MAX];
-    ngx_autocert_parked_t  *parked, **slot;
 
     if (ngx_autocert_order != NULL) {
         return NGX_ERROR;               /* already running */
@@ -2989,7 +3475,7 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     {
         alpn_name = ngx_autocert_alpn_name(name, reverse);
         if (ngx_autocert_alpn_busy(acf->alpn_zone, &alpn_name)) {
-            return NGX_BUSY;
+            return acf->shared != NULL ? NGX_DECLINED : NGX_BUSY;
         }
     }
 
@@ -3073,22 +3559,73 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     order->on_resume = pqc ? ngx_autocert_pqc_resume : NULL;
     order->on_candidate = pqc ? ngx_autocert_pqc_candidate : NULL;
     order->on_store = pqc ? NULL : ngx_autocert_order_storable;
+    if (acf->shared != NULL) {
+        order->on_publish = ngx_autocert_order_share;
+        order->on_unpublish = ngx_autocert_order_unshare;
+    }
 
     ngx_autocert_order = order;
     ngx_autocert_order_pool = pool;
     ngx_autocert_sched_runtime =
         runtime; /* A3.3: which ledger completion writes */
 
-    slot = pqc ? NULL : ngx_autocert_parked_find(state, name, key_type);
+    rc = NGX_DONE;
 
-    ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+    if (!pqc && acf->shared != NULL) {
+        rc = ngx_autocert_order_claim(order);
+        if (rc == NGX_OK) {
+            return NGX_OK;          /* ngx_autocert_shared_claimed goes on */
+        }
+
+        if (rc == NGX_BUSY) {
+            rc = NGX_DECLINED;
+
+        } else if (rc == NGX_DECLINED) {
+            rc = ngx_autocert_shared_gate(cycle, acf, order,
+                                          NGX_AUTOCERT_SHARED_DOWN, 0, &until);
+        }
+    }
+
+    if (rc == NGX_DONE) {
+        rc = ngx_autocert_order_launch(order);
+    }
+
+    if (rc != NGX_OK) {
+        ngx_destroy_pool(pool);
+        ngx_autocert_order = NULL;
+        ngx_autocert_order_pool = NULL;
+    }
+
+    return rc;
+}
+
+
+/* Start the order in the slot, or go on with the one its name has waiting. It
+ * may have ended when this returns NGX_OK. On NGX_ERROR it is still there. */
+static ngx_int_t
+ngx_autocert_order_launch(ngx_autocert_order_t *order)
+{
+    ngx_int_t                rc;
+    ngx_log_t               *log = order->log;
+    ngx_uint_t               runtime = ngx_autocert_sched_runtime;
+    ngx_autocert_parked_t   *parked, **slot;
+
+    slot = order->pqc ? NULL
+                      : ngx_autocert_parked_find(order->account->data,
+                                                 &order->domain,
+                                                 order->key_type);
+
+    ngx_log_error(NGX_LOG_NOTICE, log, 0,
                   "autocert: %s ACME order for \"%V\"%s%s%s",
-                  slot != NULL ? "continuing" : "starting", name,
-                  runtime || pqc ? " (" : "",
-                  runtime ? "runtime" : pqc ? order->pqc_alg->name : "",
-                  runtime || pqc ? ")" : "");
+                  slot != NULL ? "continuing" : "starting", &order->domain,
+                  runtime || order->pqc ? " (" : "",
+                  runtime ? "runtime" : order->pqc ? order->pqc_alg->name : "",
+                  runtime || order->pqc ? ")" : "");
 
     if (slot != NULL) {
+        /* The CA has its CSR already. Keep the guard for any fresh finalize
+         * requested by a later ready response. */
+
         /* Out of the table first: the order may end within this call. */
         parked = *slot;
         *slot = NULL;
@@ -3101,11 +3638,9 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
 
     if (rc != NGX_OK) {
-        ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
-                      "autocert: could not start ACME order for \"%V\"", name);
-        ngx_destroy_pool(pool);
-        ngx_autocert_order = NULL;
-        ngx_autocert_order_pool = NULL;
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: could not start ACME order for \"%V\"",
+                      &order->domain);
         return NGX_ERROR;
     }
 
@@ -3722,6 +4257,12 @@ again:
             if (rc == NGX_OK) {
                 return;
             }
+            if (rc == NGX_DECLINED) {
+                attempt->backoff.next_eligible =
+                    ngx_time() + NGX_AUTOCERT_SHARED_WAIT;
+                continue;
+            }
+
             if (rc != NGX_BUSY) {
                 ngx_autocert_metrics_pq_order_done(cycle, &names[i], rc);
             }
@@ -4226,6 +4767,14 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                                                       h, ngx_time() + 5);
             continue;
         }
+        if (start_rc == NGX_DECLINED) {
+            /* A shared order is held before launch. */
+            (void) ngx_autocert_requests_defer_reuse(acf->requests_zone, h,
+                       ngx_autocert_order_publishing()
+                       ? ngx_time() + NGX_AUTOCERT_SHARED_PUBLISH_WAIT
+                       : ngx_autocert_shared_later(NGX_AUTOCERT_SHARED_WAIT));
+            continue;
+        }
 
         /*
          * Launch failed (transient pool/OOM, or a deterministic startup
@@ -4313,6 +4862,94 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
+/* Free the order in the slot and go on with the next name. Its claim, if any,
+ * has been ended: the job is in the same pool. */
+static void
+ngx_autocert_order_drop_slot(ngx_autocert_order_t *order, ngx_int_t rc)
+{
+    ngx_cycle_t             *cycle = order->data;
+    ngx_autocert_account_t  *acct = order->account;
+
+    ngx_autocert_order_claimed = 0;
+
+    ngx_autocert_order_free(order);     /* drops token, frees order pool... */
+    ngx_autocert_order = NULL;
+    if (ngx_autocert_order_pool) {
+        ngx_destroy_pool(ngx_autocert_order_pool);
+        ngx_autocert_order_pool = NULL;
+    }
+
+    ngx_autocert_account_settle(acct, rc);
+    ngx_autocert_sched_order_done(cycle);
+}
+
+
+/* Send the certificate that was just stored to the shared store, which ends the
+ * claim. The key is sealed within the call, so the order may be freed next. */
+static void
+ngx_autocert_order_publish(ngx_autocert_order_t *order)
+{
+    ngx_int_t                   rc;
+    ngx_cycle_t                *cycle = order->data;
+    ngx_autocert_conf_t         acf;
+    ngx_autocert_seal_header_t  local;
+
+    ngx_memzero(&local, sizeof(ngx_autocert_seal_header_t));
+
+    if (ngx_autocert_get_conf(cycle, &acf) == NGX_OK) {
+        ngx_autocert_shared_local(cycle, &acf, order, &local);
+    }
+
+    /* Without a validity this fails, and still gives the claim back. */
+    rc = ngx_autocert_shared_publish(ngx_autocert_shared,
+                                     &ngx_autocert_order_job,
+                                     &order->cert_key_pem, &order->cert_chain,
+                                     local.not_before, local.not_after);
+
+    if (rc == NGX_DECLINED) {
+        ngx_log_error(NGX_LOG_INFO, order->log, 0,
+                      "autocert: certificate for \"%V\" is too large for the "
+                      "shared store", &order->domain);
+
+    } else if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: certificate for \"%V\" could not be published "
+                      "to the shared store", &order->domain);
+    }
+}
+
+
+/* End the claim: publish a new certificate, or hold the name for all hosts
+ * after a failure. A certificate our TLS library refuses was only stored here,
+ * as nothing here works. To the other hosts that is a failure. */
+static void
+ngx_autocert_order_end_claim(ngx_autocert_order_t *order, ngx_int_t rc,
+    ngx_uint_t fails, time_t until)
+{
+    time_t  now = ngx_time();
+
+    if (rc == NGX_OK && !order->unservable) {
+        ngx_autocert_order_publish(order);
+        return;
+    }
+
+    if (rc == NGX_OK) {
+        fails = ngx_autocert_order_job.fails + 1;
+        until = now + ngx_autocert_backoff_delay(fails);
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: certificate for \"%V\" is not published to "
+                      "the shared store, as the TLS library refuses it",
+                      &order->domain);
+    }
+
+    /* Not ngx_autocert_sec_to_msec_clamped(): a CA may ask for a day. */
+    ngx_autocert_shared_hold(ngx_autocert_shared,
+                             until > now ? (ngx_msec_t) (until - now) * 1000
+                                         : 0,
+                             fails);
+}
+
+
 /*
  * Terminal callback of the order flow. M6b runs the full issuance (finalize →
  * download → store), so NGX_OK here means the certificate is on disk. Whatever
@@ -4322,7 +4959,9 @@ static void
 ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
 {
     ngx_cycle_t              *cycle = order->data;
-    ngx_autocert_account_t   *acct = order->account;
+    time_t                    until = 0;
+    ngx_uint_t                fails = 0;
+    ngx_autocert_backoff_t   *b;
     ngx_autocert_ca_state_t  *state;
 
     /* A rate-limited classical order must not be followed by extra PQ work
@@ -4355,6 +4994,13 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
                       "autocert: ACME order failed for \"%V\"", &order->domain);
     }
 
+    /* The hosts count their failures together. */
+    if (ngx_autocert_order_claimed && rc != NGX_OK) {
+        fails = ngx_autocert_order_job.fails + (rc != NGX_AGAIN);
+        until = ngx_max(order->retry_after,
+                        ngx_time() + ngx_autocert_backoff_delay(fails));
+    }
+
     if (ngx_autocert_sched_runtime) {
         /*
          * A3.3: this order was a runtime host drained from the requests shm
@@ -4370,6 +5016,8 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
             time_t     hold = (rc != NGX_OK && order->retry_after > 0)
                             ? order->retry_after : 0;
             ngx_int_t  outcome;
+
+            hold = ngx_max(hold, until);
 
             if (rc == NGX_OK) {
                 /* A6: drop a marker beside the fullchain so a real process
@@ -4413,6 +5061,14 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
          * per-name retry delay (don't hammer a failing name). */
         state = &ngx_autocert_ca_states[ngx_autocert_sched_cur_ca];
 
+        b = state->backoff != NULL
+            && ngx_autocert_sched_cur < state->backoff_n
+            ? &state->backoff[ngx_autocert_sched_cur] : NULL;
+
+        if (until != 0 && b != NULL) {
+            b->fails = ngx_max(b->fails, ngx_autocert_order_job.fails);
+        }
+
         ngx_autocert_backoff_record( state, ngx_autocert_sched_cur,
                                      rc == NGX_OK );
 
@@ -4423,17 +5079,112 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
             ngx_autocert_backoff_hold(state, ngx_autocert_sched_cur,
                                       order->retry_after);
         }
+
+        if (until != 0 && b != NULL) {
+            until = b->next_eligible;
+        }
     }
 
-    ngx_autocert_order_free(order);     /* drops token, frees order pool... */
-    ngx_autocert_order = NULL;
-    if (ngx_autocert_order_pool) {
-        ngx_destroy_pool(ngx_autocert_order_pool);
-        ngx_autocert_order_pool = NULL;
+    if (ngx_autocert_order_claimed) {
+        ngx_autocert_order_end_claim(order, rc, fails, until);
     }
 
-    ngx_autocert_account_settle(acct, rc);
-    ngx_autocert_sched_order_done(cycle);
+    ngx_autocert_order_drop_slot(order, rc);
+}
+
+
+/*
+ * The order in the slot ends without a result of the CA. Its name is looked at
+ * again at `until`; 0 counts a failure of this host.
+ */
+static void
+ngx_autocert_order_held(ngx_autocert_order_t *order, time_t until)
+{
+    ngx_cycle_t              *cycle = order->data;
+    ngx_uint_t                slot = ngx_autocert_sched_cur;
+    ngx_autocert_conf_t       acf;
+    ngx_autocert_ca_state_t  *state;
+
+    if (ngx_autocert_order_claimed) {
+        ngx_autocert_shared_release(ngx_autocert_shared);
+    }
+
+    if (ngx_autocert_sched_runtime) {
+        if (ngx_autocert_get_conf(cycle, &acf) == NGX_OK
+            && acf.requests_zone != NULL)
+        {
+            if (until == 0) {
+                (void) ngx_autocert_requests_set_state(acf.requests_zone,
+                           &order->domain, NGX_AUTOCERT_REQ_FAILED, 0);
+            } else {
+                (void) ngx_autocert_requests_defer_reuse(acf.requests_zone,
+                           &order->domain, until);
+            }
+        }
+
+    } else {
+        state = &ngx_autocert_ca_states[ngx_autocert_sched_cur_ca];
+
+        if (until == 0) {
+            ngx_autocert_backoff_record(state, slot, 0);
+        } else {
+            ngx_autocert_backoff_hold(state, slot, until);
+        }
+
+        if (state->backoff != NULL && slot < state->backoff_n) {
+            ngx_autocert_sched_classic_note(
+                state->backoff[slot].next_eligible);
+        }
+    }
+
+    ngx_autocert_sched_turn_done();
+
+    /* An order that was refused may have lost its account. */
+    ngx_autocert_order_drop_slot(order, NGX_ERROR);
+}
+
+
+/* The certificate of another host is in the store and due at next_at. */
+static void
+ngx_autocert_order_imported(ngx_autocert_order_t *order, time_t next_at)
+{
+    ngx_cycle_t          *cycle = order->data;
+    ngx_autocert_conf_t   acf;
+
+    ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                  "autocert: certificate for \"%V\" taken from the shared "
+                  "store", &order->domain);
+
+    ngx_autocert_shared_release(ngx_autocert_shared);
+
+    if (ngx_autocert_sched_runtime) {
+        if (ngx_autocert_get_conf(cycle, &acf) == NGX_OK
+            && acf.requests_zone != NULL)
+        {
+            ngx_autocert_runtime_marker_write(cycle, &acf, &order->domain);
+
+            if (ngx_autocert_requests_record_issuance(acf.requests_zone,
+                                                      &order->domain, 0)
+                != NGX_OK)
+            {
+                /* Do not leave the node in PENDING. */
+                (void) ngx_autocert_requests_set_state(acf.requests_zone,
+                           &order->domain, NGX_AUTOCERT_REQ_REQUESTED, 0);
+            }
+        }
+
+    } else {
+        ngx_autocert_backoff_record(
+            &ngx_autocert_ca_states[ngx_autocert_sched_cur_ca],
+            ngx_autocert_sched_cur, 1);
+        ngx_autocert_sched_due_at = ngx_min(ngx_autocert_sched_due_at, next_at);
+    }
+
+    ngx_autocert_sched_tighten();
+    ngx_autocert_sched_turn_done();
+
+    /* Not NGX_OK: this says nothing about the account. */
+    ngx_autocert_order_drop_slot(order, NGX_ERROR);
 }
 
 
@@ -4447,6 +5198,12 @@ ngx_autocert_order_issued(ngx_autocert_order_t *order, ngx_int_t rc)
     ngx_autocert_conf_t   acf;
     time_t                next_at = NGX_MAX_TIME_T_VALUE;
 
+    if (order->refused) {
+        ngx_autocert_order_held(order,
+            ngx_autocert_shared_later(ngx_autocert_order_refusal_wait(order)));
+        return;
+    }
+
     if (rc == NGX_OK && ngx_autocert_get_conf(cycle, &acf) == NGX_OK) {
         (void) ngx_autocert_name_due(cycle, &acf, &order->domain,
                                      order->key_type, &next_at);
@@ -4457,39 +5214,137 @@ ngx_autocert_order_issued(ngx_autocert_order_t *order, ngx_int_t rc)
         ngx_autocert_sched_tighten();
     }
 
-    if (ngx_autocert_sched_runtime) {
-        /* Runtime work had its turn: allow another recheck. */
-        ngx_autocert_sched_mark_ca = 0;
-        ngx_autocert_sched_mark_index = 0;
-        ngx_autocert_sched_mark_kt = 0;
-        ngx_autocert_sched_replayed = 0;
-
-    } else if (!ngx_autocert_sched_past_mark()) {
-        ngx_autocert_sched_replayed++;
-
-    } else if (ngx_autocert_sched_replayed > 0) {
-        ngx_autocert_sched_replayed--;
-    }
-
+    ngx_autocert_sched_turn_done();
     ngx_autocert_order_complete(order, rc);
 }
 
 
-/* A pair the TLS library refuses must not replace a stored one that works.
- * Asks about cert_chain, which is also the PQ standalone candidate. */
+/*
+ * Take over the certificate in job->rec if it is newer than ours. NGX_OK: it is
+ * stored and not due before *next_at. NGX_DECLINED: order one. NGX_ERROR: it
+ * could not be stored, and a new one could not either.
+ */
+static ngx_int_t
+ngx_autocert_shared_import(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_order_t *order, ngx_autocert_shared_job_t *job,
+    time_t *next_at)
+{
+    ngx_int_t                   rc;
+    ngx_autocert_seal_header_t  local;
+    ngx_autocert_seal_record_t *rec = &job->rec;
+
+    ngx_autocert_shared_local(cycle, acf, order, &local);
+
+    /* With the same validity it is the one we have. */
+    if ((rec->header.not_before == local.not_before
+         && rec->header.not_after == local.not_after)
+        || !ngx_autocert_seal_newer(&rec->header, &local))
+    {
+        ngx_autocert_seal_wipe(rec);
+        return NGX_DECLINED;
+    }
+
+    rc = ngx_autocert_order_import(order, &rec->key, &rec->chain);
+    ngx_autocert_seal_wipe(rec);
+
+    if (rc == NGX_DECLINED) {
+        job->seen_usable = 0;
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: the certificate for \"%V\" in the shared "
+                      "store cannot be used, ordering another",
+                      &order->domain);
+    }
+
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    return ngx_autocert_name_due(cycle, acf, &order->domain, order->key_type,
+                                 next_at)
+           ? NGX_DECLINED : NGX_OK;
+}
+
+
+/* The shared store has answered for the order in the slot. */
+static void
+ngx_autocert_shared_claimed(void *data, ngx_autocert_shared_rc_e rc)
+{
+    ngx_autocert_order_t  *order = data;
+
+    ngx_int_t              imported;
+    time_t                 until = NGX_MAX_TIME_T_VALUE;
+    ngx_cycle_t           *cycle = order->data;
+    ngx_autocert_conf_t    acf;
+
+    ngx_autocert_order_claimed = rc == NGX_AUTOCERT_SHARED_ORDER
+                                 || rc == NGX_AUTOCERT_SHARED_RECORD;
+
+    /* A worker that shuts down would keep the claim from the other hosts for as
+     * long as it has connections. */
+    if (ngx_quit || ngx_terminate || ngx_exiting
+        || ngx_autocert_get_conf(cycle, &acf) != NGX_OK)
+    {
+        ngx_autocert_order_held(order, ngx_time());
+        return;
+    }
+
+    if (!ngx_autocert_order_claimed) {
+        if (ngx_autocert_shared_gate(cycle, &acf, order, rc,
+                                     ngx_autocert_order_job.wait, &until)
+            != NGX_DONE)
+        {
+            ngx_autocert_order_held(order, until);
+            return;
+        }
+
+    } else {
+        if (rc == NGX_AUTOCERT_SHARED_RECORD) {
+            imported = ngx_autocert_shared_import(cycle, &acf, order,
+                           &ngx_autocert_order_job, &until);
+
+            if (imported == NGX_OK) {
+                ngx_autocert_order_imported(order, until);
+                return;
+            }
+
+            if (imported == NGX_ERROR) {
+                ngx_autocert_order_held(order, 0);
+                return;
+            }
+        }
+
+        order->may_commit = ngx_autocert_order_may_commit;
+        order->on_share_ready = ngx_autocert_order_share_ready;
+    }
+
+    if (ngx_autocert_order_launch(order) != NGX_OK) {
+        ngx_autocert_order_issued(order, NGX_ERROR);
+    }
+}
+
+
+/* A pair the TLS library refuses must not replace a stored one that works, nor
+ * enter the shared store. Asks about cert_chain, which is also the PQ
+ * standalone candidate. */
 static ngx_int_t
 ngx_autocert_order_storable(ngx_autocert_order_t *order)
 {
+    ngx_int_t            rc;
     ngx_autocert_conf_t  acf;
 
     if (ngx_autocert_get_conf(order->data, &acf) != NGX_OK) {
         return NGX_ERROR;
     }
 
-    return ngx_autocert_serve_replaceable(acf.serve, &order->domain,
-                                          order->key_type, order->pqc,
-                                          &order->cert_chain, order->cert_key,
-                                          order->log);
+    rc = ngx_autocert_serve_replaceable(acf.serve, &order->domain,
+                                        order->key_type, order->pqc,
+                                        &order->cert_chain, order->cert_key,
+                                        order->log);
+
+    /* Set each time: an imported pair may be followed by an order. */
+    order->unservable = rc == NGX_DONE;
+
+    return rc == NGX_DONE ? NGX_OK : rc;
 }
 
 
@@ -4535,7 +5390,7 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
     ngx_autocert_account_t     *acct = order->account;
     ngx_autocert_ca_state_t    *state;
     ngx_autocert_pqc_attempt_t *attempt;
-    ngx_pool_t                 *pool = ngx_autocert_order_pool;
+    ngx_pool_t                 *pool;
     ngx_uint_t                  i = ngx_autocert_pqc_index - 1;
     ngx_uint_t                  due, verdict, action;
     time_t                      hold;
@@ -4543,6 +5398,12 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
 
     state = &ngx_autocert_ca_states[ngx_autocert_pqc_ca];
     attempt = &state->pqc[i];
+
+    if (order->refused) {
+        attempt->backoff.next_eligible =
+            ngx_time() + ngx_autocert_order_refusal_wait(order);
+        goto done;
+    }
 
     ngx_autocert_metrics_pq_order_done(cycle, &order->domain, rc);
 
@@ -4603,19 +5464,24 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
                   : rc == NGX_DECLINED ? "not eligible" : "failed",
                   &order->domain);
 
+done:
+
+    ngx_autocert_order_free(order);
+
     if (ngx_autocert_pqc_paused == order) {
         pool = ngx_autocert_pqc_paused_pool;
         ngx_autocert_pqc_paused = NULL;
         ngx_autocert_pqc_paused_pool = NULL;
-    }
-    ngx_autocert_order_free(order);
-    if (ngx_autocert_order == order) {
+
+    } else {
+        pool = ngx_autocert_order_pool;
         ngx_autocert_order = NULL;
+        ngx_autocert_order_pool = NULL;
     }
+
     if (pool != NULL) {
         ngx_destroy_pool(pool);
     }
-    ngx_autocert_order_pool = NULL;
 
     ngx_autocert_account_settle(acct, rc);
 
@@ -5011,20 +5877,21 @@ ngx_autocert_seed_walk_chunk(ngx_autocert_dir_t *dh, int cfd,
  */
 static ngx_autocert_dir_t          *ngx_autocert_seed_dh;
 static int                          ngx_autocert_seed_cfd = -1;
-static ngx_event_t                  ngx_autocert_seed_timer;
+static ngx_event_t                  ngx_autocert_seed_event;
 static ngx_uint_t                   ngx_autocert_seed_key_type;
 
 
 /*
  * Release the walk. Idempotent, and safe to call when no walk is in flight.
- * Cancels the resume timer first so a stop from inside teardown cannot leave
- * a timer pointing at a freed cycle, then drops the DIR* (which closes cfd).
+ * Removes the posted resume event first so a stop from inside teardown cannot
+ * leave an event pointing at a freed cycle, then drops the DIR* (which closes
+ * cfd).
  */
 static void
 ngx_autocert_runtime_seed_stop(void)
 {
-    if (ngx_autocert_seed_timer.timer_set) {
-        ngx_del_timer(&ngx_autocert_seed_timer);
+    if (ngx_autocert_seed_event.posted) {
+        ngx_delete_posted_event(&ngx_autocert_seed_event);
     }
 
     if (ngx_autocert_seed_dh != NULL) {
@@ -5070,7 +5937,12 @@ ngx_autocert_runtime_seed_stop(void)
  * synchronously, inline on worker 0's event loop, from BOTH callers. On a
  * large multi-tenant store that stalls worker 0 at exactly the moment an
  * operator reloads. It now processes at most NGX_AUTOCERT_SEED_CHUNK entries
- * per tick and yields with a 0 ms timer, resuming from the live DIR* cursor.
+ * per event-loop iteration and yields with a posted-next event, resuming from
+ * the live DIR* cursor. A 0 ms timer does not yield: a handler that re-adds one
+ * is expired again in the same ngx_event_expire_timers() pass. The posted-next
+ * queue runs after the next poll, without the delay a 1 ms timer would add to
+ * every chunk and without depending on the cached clock. A posted event does
+ * not keep an exiting worker alive; the teardown paths remove it.
  * Per-entry decisions, their ordering-independence and their logging are
  * byte-identical to the one-shot walk — only WHEN each entry is visited
  * changes.
@@ -5153,21 +6025,19 @@ ngx_autocert_runtime_seed(ngx_cycle_t *cycle)
       ? ((ngx_uint_t *) acf.cert_key_types->elts)[0]
       : NGX_HTTP_AUTOCERT_KEY_P256;
 
-    ngx_memzero(&ngx_autocert_seed_timer, sizeof(ngx_event_t));
-    ngx_autocert_seed_timer.handler = ngx_autocert_runtime_seed_step;
-    ngx_autocert_seed_timer.data = cycle;
-    ngx_autocert_seed_timer.log = cycle->log;
-    /* never pin a shutting-down worker */
-    ngx_autocert_seed_timer.cancelable = 1;
+    ngx_memzero(&ngx_autocert_seed_event, sizeof(ngx_event_t));
+    ngx_autocert_seed_event.handler = ngx_autocert_runtime_seed_step;
+    ngx_autocert_seed_event.data = cycle;
+    ngx_autocert_seed_event.log = cycle->log;
 
     /*
-     * Run the first chunk inline rather than only arming the timer. On a small
+     * Run the first chunk inline rather than only posting the event. On a small
      * store (the overwhelmingly common case) the whole walk then completes
      * before this function returns, exactly as the one-shot version did — no
-     * behavioural change and no wasted timer dispatch. Only a store larger
+     * behavioural change and no wasted event dispatch. Only a store larger
      * than one chunk pays for a yield.
      */
-    ngx_autocert_runtime_seed_step(&ngx_autocert_seed_timer);
+    ngx_autocert_runtime_seed_step(&ngx_autocert_seed_event);
 }
 
 
@@ -5237,8 +6107,9 @@ ngx_autocert_seed_restore_entry(void *data, ngx_str_t *host)
 
 /*
  * One chunk of the A6 seed walk. Processes up to NGX_AUTOCERT_SEED_CHUNK
- * entries from the live DIR* cursor, then either re-arms at 0 ms (more
- * entries pending) or stops and releases the walk (enumeration exhausted).
+ * entries from the live DIR* cursor, then either posts itself for the next
+ * event-loop iteration (more entries pending) or stops and releases the walk
+ * (enumeration exhausted).
  */
 static void
 ngx_autocert_runtime_seed_step(ngx_event_t *ev)
@@ -5249,7 +6120,7 @@ ngx_autocert_runtime_seed_step(ngx_event_t *ev)
     u_char                   hostbuf[NGX_AUTOCERT_REQUEST_NAME_MAX];
 
     if (ngx_autocert_seed_dh == NULL) {
-        return;                          /* no walk in flight (stale timer) */
+        return;                          /* no walk in flight (stale event) */
     }
 
     /*
@@ -5313,11 +6184,10 @@ ngx_autocert_runtime_seed_step(ngx_event_t *ev)
 
     /*
      * Chunk budget spent with entries still pending: yield to the event loop
-     * and resume from the DIR* cursor on the next tick. 0 ms (not 1) so the
-     * walk continues on the very next loop iteration — this is a fairness
-     * yield, not a delay.
+     * and resume from the DIR* cursor on the next loop iteration, after I/O
+     * has been polled and timers expired.
      */
-    ngx_add_timer(&ngx_autocert_seed_timer, 0);
+    ngx_post_event(&ngx_autocert_seed_event, &ngx_posted_next_events);
 }
 
 
@@ -5355,7 +6225,10 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
 
     canon = ngx_autocert_win32_canon_store_path(dfd, log);
     if (canon == NULL) {
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+        err = ngx_errno;
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_PATH, err), err,
                       "autocert: could not canonicalize store dir path "
                       "for singleton mutex name");
         return NGX_ERROR;
@@ -5366,7 +6239,9 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
     ngx_free(canon);
 
     if (rc != 0) {
-        ngx_log_error(NGX_LOG_ERR, log, err,
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_NAME, err), err,
                       "autocert: could not build singleton mutex name");
         return NGX_ERROR;
     }
@@ -5374,16 +6249,22 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
     n = MultiByteToWideChar(CP_UTF8, 0, name, -1, wname,
                              (int) (sizeof(wname) / sizeof(wname[0])));
     if (n <= 0) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        err = GetLastError();
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_UTF16, err), 0,
                       "autocert: could not convert singleton mutex name "
                       "\"%s\" to UTF-16, GetLastError=%ui",
-                      name, (ngx_uint_t) GetLastError());
+                      name, (ngx_uint_t) err);
         return NGX_ERROR;
     }
 
     h = ngx_autocert_win32_mutex_open_and_wait(wname, &wait_rc);
     if (h == NULL) {
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+        err = ngx_errno;
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_CREATE, err), err,
                       "autocert: CreateMutexW(\"%s\") failed", name);
         return NGX_ERROR;
     }
@@ -5402,7 +6283,9 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
                                * overwrite the thread's last-error */
 
         CloseHandle(h);
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_WAIT, err), 0,
                       "autocert: WaitForSingleObject on singleton mutex "
                       "\"%s\" failed, GetLastError=%ui",
                       name, (ngx_uint_t) err);
@@ -5507,12 +6390,66 @@ ngx_autocert_win32_driver_unlock(ngx_log_t *log)
 #endif /* NGX_WIN32 */
 
 /*
+ * The slot of the logged errors that matches the failure of this attempt, or
+ * NULL. *mute is set while that slot is younger than NGX_AUTOCERT_RELOCK_LOG.
+ */
+static ngx_autocert_lock_error_t *
+ngx_autocert_lock_error_find(ngx_uint_t *mute)
+{
+    ngx_uint_t                  i;
+    ngx_autocert_lock_error_t  *e;
+
+    *mute = 0;
+
+    for (i = 0; i < ngx_autocert_lock_error_logged; i++) {
+        e = &ngx_autocert_lock_errors[i];
+
+        if (e->step == ngx_autocert_lock_error.step
+            && e->err == ngx_autocert_lock_error.err)
+        {
+            *mute = ngx_current_msec - e->at < NGX_AUTOCERT_RELOCK_LOG;
+            return e;
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * Record the step and errno of a failure where it is logged. Returns the log
+ * to write it to: a muted copy of `log` if the same error was logged lately.
+ */
+static ngx_log_t *
+ngx_autocert_lock_log(ngx_log_t *log, ngx_autocert_lock_step_e step,
+    ngx_err_t err)
+{
+    static ngx_log_t  muted;
+    ngx_uint_t        mute;
+
+    ngx_autocert_lock_error.step = step;
+    ngx_autocert_lock_error.err = err;
+
+    (void) ngx_autocert_lock_error_find(&mute);
+
+    if (!mute) {
+        return log;
+    }
+
+    muted = *log;
+    muted.log_level = NGX_LOG_STDERR;
+
+    return &muted;
+}
+
+
+/*
  * Try to acquire the interprocess singleton lock: open (creating) the lock file
  * in the store dir and take a non-blocking exclusive flock. Returns NGX_OK if
  * this process now holds it, NGX_AGAIN if another process holds it (retry
  * later), NGX_DECLINED if nothing is configured, NGX_ERROR on any other failure
  * (can't build path / open failed for a reason other than contention; retry
- * later, more slowly). Failures go to `log`, which the caller may mute.
+ * later, more slowly). Failures go to `log` through ngx_autocert_lock_log().
  *
  * The fd is kept open for the driver's lifetime (the lock lives as long as an
  * open fd holding it); exit_process / a crash closes it and the kernel
@@ -5527,6 +6464,9 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
     u_char               path[NGX_MAX_PATH];
     int                  bfd;
     ngx_err_t            err;
+    ngx_autocert_stat_t  st;
+
+    ngx_autocert_lock_step_e  step;
 
     if (ngx_autocert_lock_fd != -1) {
         return NGX_OK;                      /* already held */
@@ -5537,7 +6477,8 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
     }
 
     if (acf.path.len >= NGX_MAX_PATH) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_PATH, 0), 0,
                       "autocert: store path too long");
         return NGX_ERROR;
     }
@@ -5551,8 +6492,11 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
 
     bfd = ngx_autocert_open_dir_path((char *) path, 1, 0700);
     if (bfd == -1) {
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
-                      "autocert: cannot open/create store dir \"%s\"", path);
+        err = ngx_errno;
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_DIR, err),
+                      err, "autocert: cannot open/create store dir \"%s\"",
+                      path);
         return NGX_ERROR;
     }
 
@@ -5563,7 +6507,20 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
      * would otherwise be adopted silently, letting that user plant or swap
      * certificate material underneath us. Refuse before taking the lock.
      */
-    if (ngx_autocert_check_owner_mode(bfd, log, "store directory", 0)
+    /* The check logs its own refusal, so tell which one it can be first. */
+    err = 0;
+    if (ngx_autocert_fstat(bfd, &st) == -1) {
+        err = ngx_errno;
+        step = NGX_AUTOCERT_LOCK_STAT;
+
+    } else {
+        step = (st.st_mode & (S_IWGRP | S_IWOTH)) ? NGX_AUTOCERT_LOCK_DIR_MODE
+                                                  : NGX_AUTOCERT_LOCK_OWNER;
+    }
+
+    if (ngx_autocert_check_owner_mode(bfd,
+                                      ngx_autocert_lock_log(log, step, err),
+                                      "store directory", 0)
         != NGX_OK)
     {
         (void) ngx_autocert_close(bfd);
@@ -5599,6 +6556,7 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
     err = (ngx_autocert_lock_fd == -1) ? ngx_errno : 0;
     (void) ngx_autocert_close(bfd);
     if (ngx_autocert_lock_fd == -1) {
+        log = ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_OPEN, err);
         ngx_log_error(NGX_LOG_ERR, log, err,
                       "autocert: open lock file in store \"%s\" failed", path);
 #if (NGX_WIN32)
@@ -5626,7 +6584,9 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
             ngx_autocert_lock_fd = -1;
             return NGX_AGAIN;
         }
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+        err = ngx_errno;
+        log = ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_FLOCK, err);
+        ngx_log_error(NGX_LOG_ERR, log, err,
                       "autocert: flock() lock file \"%s\" failed", path);
         (void) ngx_autocert_close(ngx_autocert_lock_fd);
         ngx_autocert_lock_fd = -1;
@@ -5650,8 +6610,31 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
 static void
 ngx_autocert_driver_arm(ngx_cycle_t *cycle)
 {
+    ngx_autocert_conf_t  acf;
+
     /* The singleton is held and cycle is live: no other driver writes. */
     ngx_autocert_metrics_sync(cycle);
+
+    ngx_memzero(&ngx_autocert_shared_told, sizeof(ngx_autocert_shared_told));
+    if (ngx_autocert_get_conf(cycle, &acf) == NGX_OK && acf.shared != NULL) {
+        ngx_autocert_shared = ngx_autocert_shared_create(cycle, acf.shared,
+                                                         acf.resolver);
+        /* Runtime names can fall back to HTTP-01 even under DNS-01. The
+         * copier needs neither a live CA account nor a scheduled order. */
+        if (ngx_autocert_shared != NULL
+            && (acf.challenge != NGX_AUTOCERT_CHALLENGE_DNS_01
+                || acf.requests_zone != NULL))
+        {
+            ngx_autocert_answers = ngx_autocert_answers_create(cycle->log,
+                                    acf.challenge_zone, acf.alpn_zone,
+                                    ngx_autocert_own_token);
+            if (ngx_autocert_answers != NULL) {
+                ngx_autocert_shared_watch(ngx_autocert_shared,
+                                           ngx_autocert_answers_apply,
+                                           ngx_autocert_answers);
+            }
+        }
+    }
 
     ngx_memzero(&ngx_autocert_kick_timer, sizeof(ngx_event_t));
     ngx_autocert_kick_timer.handler = ngx_autocert_kick_handler;
@@ -5668,28 +6651,17 @@ ngx_autocert_driver_arm(ngx_cycle_t *cycle)
 
 /*
  * Take the singleton lock and arm the driver, or schedule the next try. A
- * lasting error is logged once per NGX_AUTOCERT_RELOCK_LOG, not on every try.
+ * lasting error is logged once per NGX_AUTOCERT_RELOCK_LOG, not on every try;
+ * a different step or errno is logged at once.
  */
 static ngx_int_t
 ngx_autocert_driver_start(ngx_cycle_t *cycle)
 {
-    ngx_int_t   rc;
-    ngx_log_t   muted, *log;
-    ngx_uint_t  mute;
+    ngx_int_t                   rc;
+    ngx_uint_t                  i, mute;
+    ngx_autocert_lock_error_t  *e;
 
-    mute = ngx_autocert_lock_error_logged
-           && ngx_current_msec - ngx_autocert_lock_error_at
-              < NGX_AUTOCERT_RELOCK_LOG;
-
-    log = cycle->log;
-
-    if (mute) {
-        muted = *log;
-        muted.log_level = NGX_LOG_STDERR;
-        log = &muted;
-    }
-
-    rc = ngx_autocert_driver_trylock(cycle, log);
+    rc = ngx_autocert_driver_trylock(cycle, cycle->log);
 
     switch (rc) {
 
@@ -5712,10 +6684,32 @@ ngx_autocert_driver_start(ngx_cycle_t *cycle)
         break;
 
     case NGX_ERROR:
+        e = ngx_autocert_lock_error_find(&mute);
+
         if (!mute) {
-            ngx_autocert_lock_error_logged = 1;
-            ngx_autocert_lock_error_at = ngx_current_msec;
-            ngx_log_error(NGX_LOG_ERR, log, 0,
+            if (e == NULL) {
+                if (ngx_autocert_lock_error_logged < NGX_AUTOCERT_LOCK_ERRORS) {
+                    e = &ngx_autocert_lock_errors[
+                             ngx_autocert_lock_error_logged++];
+
+                } else {
+                    /* full: replace the one logged longest ago */
+                    e = &ngx_autocert_lock_errors[0];
+
+                    for (i = 1; i < NGX_AUTOCERT_LOCK_ERRORS; i++) {
+                        if (ngx_current_msec - ngx_autocert_lock_errors[i].at
+                            > ngx_current_msec - e->at)
+                        {
+                            e = &ngx_autocert_lock_errors[i];
+                        }
+                    }
+                }
+            }
+
+            *e = ngx_autocert_lock_error;
+            e->at = ngx_current_msec;
+
+            ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                           "autocert: ACME driver not started, retrying every "
                           "%M ms", (ngx_msec_t) NGX_AUTOCERT_RELOCK_ERROR);
         }
@@ -5829,11 +6823,11 @@ ngx_autocert_driver_cancel_timers(void)
         ngx_del_timer(&ngx_autocert_relock_timer);
     }
 
-    /* The A6 seed walk is a timer too, and it additionally owns a live DIR*
-     * (and the store-container fd inside it) between ticks. Cancelling the
-     * timer alone would leak that descriptor for the life of the process, so
-     * route through the stop helper, which cancels AND releases. Covers both
-     * callers of this function: exit_process and the master_process-off
+    /* The A6 seed walk has a posted event, and it additionally owns a live DIR*
+     * (and the store-container fd inside it) between steps. Deleting the event
+     * alone would leak that descriptor for the life of the process, so route
+     * through the stop helper, which removes the event AND releases. Covers
+     * both callers of this function: exit_process and the master_process-off
      * reload. */
     ngx_autocert_runtime_seed_stop();
 
@@ -5842,6 +6836,24 @@ ngx_autocert_driver_cancel_timers(void)
      * them. Its pid table is process-lifetime and deliberately survives. */
     ngx_autocert_order_cancel_timers();
 }
+
+/* Withdraw copies while the driver still owns the token zone. The session
+ * cancels answer completions and gives back the claim before we free orders. */
+static void
+ngx_autocert_driver_drop_shared(void)
+{
+    if (ngx_autocert_answers != NULL) {
+        ngx_autocert_shared_watch(ngx_autocert_shared, NULL, NULL);
+        ngx_autocert_answers_destroy(ngx_autocert_answers);
+        ngx_autocert_answers = NULL;
+    }
+
+    ngx_autocert_shared_destroy(ngx_autocert_shared);
+    ngx_autocert_shared = NULL;
+    ngx_memzero(ngx_autocert_order_answers, sizeof(ngx_autocert_order_answers));
+    ngx_autocert_order_claimed = 0;
+}
+
 
 /* Free the in-flight order and its (cycle-independent) pool, and the orders
  * that wait for their CA. */
@@ -5972,6 +6984,7 @@ ngx_autocert_driver_exit_process(ngx_cycle_t *cycle)
      * the re-arm is against the new cycle and is wanted.)
      */
     ngx_autocert_acme_cancel_inflight();
+    ngx_autocert_driver_drop_shared();
     ngx_autocert_driver_drop_order();
     ngx_autocert_driver_drop_ca_states();
     ngx_autocert_driver_cancel_timers();
@@ -6067,6 +7080,7 @@ ngx_autocert_driver_reload(ngx_cycle_t *cycle)
      * ngx_clean_old_cycles when the old cycle retires); the helper drops the
      * pointer and the kick rebuilds it from the new cycle's ca_list. Same free
      * set as exit_process — shared so the two paths cannot drift. */
+    ngx_autocert_driver_drop_shared();
     ngx_autocert_driver_drop_order();
     ngx_autocert_driver_drop_ca_states();
 
@@ -6074,6 +7088,7 @@ ngx_autocert_driver_reload(ngx_cycle_t *cycle)
      * config is scanned and (re)seeded from scratch. */
     ngx_autocert_sched_ca = 0;
     ngx_autocert_sched_index = 0;
+    ngx_autocert_sched_waiting = 0;
     ngx_autocert_sched_classic_at = 0;
     ngx_autocert_sched_window = 0;
     ngx_autocert_sched_cur_ca = 0;

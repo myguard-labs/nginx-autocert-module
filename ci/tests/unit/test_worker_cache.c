@@ -5928,13 +5928,13 @@ check_replaceable_pq(void)
 
     check_step = "PQ order: stored one refused";
     store_pq(1, 0);
-    replaceable(REFUSED_HOST, &bad, NGX_OK, NONE_WORKS);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
     check_step = "PQ order: stored one expired";
     store_pq(0, time(NULL) - 10);
-    replaceable(REFUSED_HOST, &bad, NGX_OK, NONE_WORKS);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
     check_step = "PQ order: none stored";
     remove_pq_snapshot(REFUSED_HOST);
-    replaceable(REFUSED_HOST, &bad, NGX_OK, NONE_WORKS);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
     CHECK(log_lines == 1);
 
     /* The loads for the answer charge nothing to the cache. */
@@ -5997,7 +5997,7 @@ check_replaceable(void)
     X509_free(cert);
 
     check_step = "order: none stored";
-    replaceable(REFUSED_HOST, &bad, NGX_OK,
+    replaceable(REFUSED_HOST, &bad, NGX_DONE,
                 "refuses the new certificate for \"" REFUSED_HOST
                 "\" (ca md too weak)" NONE_WORKS);
     CHECK(log_lines == 1 && library_checks == 1);
@@ -6061,18 +6061,18 @@ check_replaceable(void)
 
     check_step = "order: other key type";
     store_pair(0, leaf_key, 305, 0);
-    replaceable(REFUSED_HOST, &bad_rsa, NGX_OK, NONE_WORKS);
+    replaceable(REFUSED_HOST, &bad_rsa, NGX_DONE, NONE_WORKS);
     store_pair(1, rsa, 306, 0);
     replaceable(REFUSED_HOST, &bad_rsa, NGX_DECLINED, NOT_STORED);
 
     check_step = "order: stored one expired";
     issued_end = -10;
     store_pair(0, leaf_key, 307, 0);
-    replaceable(REFUSED_HOST, &bad, NGX_OK, NONE_WORKS);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
 
     check_step = "order: stored one refused";
     store_pair(0, leaf_key, 308, 1);
-    replaceable(REFUSED_HOST, &bad, NGX_OK, NONE_WORKS);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
 
     /* The store names a wildcard's directory differently. */
     check_step = "order: wildcard";
@@ -6083,7 +6083,7 @@ check_replaceable(void)
     snprintf(path, sizeof(path), "%s/%s", root, REFUSED_HOST);
     snprintf(away, sizeof(away), "%s/%.*s", root, (int) len, seg);
     CHECK(rename(path, away) == 0);
-    replaceable(REFUSED_HOST, &bad, NGX_OK, NONE_WORKS);
+    replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
     replaceable(wildcard, &bad, NGX_DECLINED, NOT_STORED);
     CHECK(rename(away, path) == 0);
 

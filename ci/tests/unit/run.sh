@@ -195,15 +195,11 @@ IPIDENT_OBJS="$NGX/objs/src/core/ngx_string.o $NGX/objs/src/core/ngx_inet.o \
 	$IPIDENT_OBJS -lssl -lcrypto
 ./test_ipident
 
-# The same name check where the order calls it: ngx_autocert_order_validate_cert()
-# is sliced from the shipped order source, so dropping the call fails here.
-bash "$WORKSPACE/ci/tests/unit/extract_validate_cert.sh"
-# shellcheck disable=SC2086
-"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $HTTP_INC \
-	-I"$WORKSPACE/ci/tests/unit" -o test_validate_cert \
-	"$WORKSPACE/ci/tests/unit/test_validate_cert.c" \
-	$IPIDENT_OBJS -lssl -lcrypto
-./test_validate_cert
+# Validate downloaded certificates and prove fixture cleanup owns its paths.
+# The private-prefix runner retains the validation assertions and adds setup faults.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+    EXTRA_CFLAGS="$EXTRA_CFLAGS" \
+    bash "$WORKSPACE/ci/tests/unit/test_validate_cert.sh"
 
 # resolv.conf parsing for the default resolver (ngx_autocert_resolvconf.h).
 # shellcheck disable=SC2086
@@ -300,13 +296,16 @@ done
 # autocert_metrics Prometheus text writer and label escaping
 # (ngx_autocert_metrics_fmt.h), checked by a strict 0.0.4 reader in the test.
 # Header-only; links ONLY ngx_string.o, same idiom as test_pqdue.c above.
-# The sync pass is static in ngx_autocert_metrics.c: slice it, do not copy it.
+# The sync and collect passes are static in ngx_autocert_metrics.c: slice them,
+# do not copy them.
 (
 	# shellcheck source=ci/tests/unit/lib/slice.sh
 	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
 	src="$WORKSPACE/src/ngx_autocert_metrics.c"
+	grep '^#define NGX_AUTOCERT_METRICS_ENTRIES_MAX ' "$src" || exit 1
 	for fn in ngx_autocert_metrics_key_types ngx_autocert_metrics_sync_pass \
-		ngx_autocert_metrics_pq_certid; do
+		ngx_autocert_metrics_pq_certid ngx_autocert_metrics_key_type_name \
+		ngx_autocert_metrics_add_cert ngx_autocert_metrics_collect; do
 		start=$(slice_find_start "$src" "$fn") &&
 			slice_function "$src" "$start" "$fn" || exit 1
 	done
@@ -389,6 +388,31 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 # finalize requests, and every key freed and wiped.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_key_fallback.sh"
+
+# Sealed records of a shared certificate store, as an untrusted store could
+# hand them back, and the operator key file.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_seal.sh"
+
+# Replies of a shared certificate store, whole, cut at every byte, malformed
+# and above the limits.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_kv_reply.sh"
+
+# The claim of a renewal in a shared certificate store, and publishing under
+# it, with a store that answers as it likes.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_shared_store.sh"
+
+# Publish and expire other hosts' authenticated HTTP and ALPN answers locally.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" ANSWERS_TEST_BUILD_DIR="$PWD/answers" \
+	bash "$WORKSPACE/ci/tests/unit/test_answers.sh"
+
+# What the driver does with the answers of that store: who may order, whose
+# certificate is taken over, and how each order ends its claim.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_shared_gate.sh"
 
 # Store cert retrieval: ngx_autocert_open_file_path (ngx_autocert_shared.h)
 # is the fd-pinned open the serve path uses to read a leaf out of the
@@ -723,9 +747,8 @@ bash "$WORKSPACE/ci/tests/unit/extract_orphan.sh"
 # whole .c is the ACME driver -- order state machine, shm zones, OpenSSL,
 # event loop -- far too heavy to include-shim), so the loop the test executes
 # is the shipped one and a cursor bug in driver.c fails here. Not covered:
-# ngx_autocert_runtime_seed_step's wrapper (shutdown guard, per-tick config
-# re-fetch, ngx_add_timer re-arm) and the cycle-bound per-entry decisions
-# behind the loop's handler hook, which need a live event loop.
+# ngx_autocert_runtime_seed_step's wrapper (see test_seed_pass below) and the
+# cycle-bound per-entry decisions behind the loop's handler hook.
 #
 # -Wl,--wrap=readdir64: audit MINOR/Lifecycle (A6 errno diagnosability) adds a
 # linker-level readdir() interposer test (test_readdir_error() in
@@ -747,6 +770,19 @@ bash "$WORKSPACE/ci/tests/unit/extract_seedchunk.sh"
 	"$WORKSPACE/ci/tests/unit/test_seed_chunk.c" \
 	"$NGX/objs/src/core/ngx_string.o" -Wl,--wrap=readdir64
 WORKSPACE="$WORKSPACE" "$BUILD_DIR/test_seed_chunk"
+
+# The scheduling around that loop (start, per-iteration step, stop), on nginx's
+# own timer and posted-event objects: other events must run between two chunks,
+# and stop, restart and shutdown must leave nothing queued or open.
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -D_GNU_SOURCE -Wall -Wextra -Werror -Ici/tests/unit -I"$WORKSPACE" \
+	$CORE_INC \
+	-o "$BUILD_DIR/test_seed_pass" \
+	"$WORKSPACE/ci/tests/unit/test_seed_pass.c" \
+	"$NGX/objs/src/core/ngx_string.o" "$NGX/objs/src/core/ngx_rbtree.o" \
+	"$NGX/objs/src/event/ngx_event_timer.o" \
+	"$NGX/objs/src/event/ngx_event_posted.o"
+"$BUILD_DIR/test_seed_pass"
 
 # win32 store-scan enumeration: the EOF-vs-error channel
 # (ngx_autocert_readdir_err, W12). The A6 walk above distinguishes a clean end
@@ -826,7 +862,8 @@ bash "$WORKSPACE/ci/tests/unit/extract_win32_shim.sh"
 	# shellcheck source=ci/tests/unit/lib/slice.sh
 	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
 	src="$WORKSPACE/src/ngx_http_autocert_module.c"
-	for fn in ngx_http_autocert_sni_server ngx_http_autocert_listener_answers \
+	for fn in ngx_http_autocert_scratch ngx_http_autocert_sni_server \
+		ngx_http_autocert_server_answers ngx_http_autocert_listener_answers \
 		ngx_http_autocert_ip_tls443; do
 		start=$(slice_find_start "$src" "$fn")
 		slice_function "$src" "$start" "$fn"

@@ -109,6 +109,7 @@ static ngx_autocert_ca_state_t   *ngx_autocert_ca_states = &ca_state;
 static ngx_uint_t                 ngx_autocert_ca_states_n = 1;
 static ngx_autocert_order_t      *ngx_autocert_order;
 static ngx_autocert_order_t      *ngx_autocert_pqc_paused;
+static ngx_autocert_order_t      *ngx_autocert_answer_full;
 static ngx_pool_t                *ngx_autocert_order_pool;
 static ngx_pool_t                *ngx_autocert_pqc_paused_pool;
 static ngx_pool_t                *ngx_autocert_ari_pool;
@@ -391,7 +392,8 @@ candidate(ngx_autocert_order_t *order, ngx_uint_t variant, ngx_int_t answer,
     replaceable_asked = replaceable_pqc = published = 0;
     CHECK(ngx_autocert_pqc_candidate(order, variant, NULL) == want
           && replaceable_asked == asked && published == publishes
-          && replaceable_pqc == asked, what);
+          && replaceable_pqc == asked
+          && (!asked || order->unservable == (answer == NGX_DONE)), what);
 }
 
 /* A snapshot the TLS library refuses does not replace one that works. */
@@ -407,6 +409,8 @@ check_candidates(const ngx_autocert_mldsa_t *alg)
     ngx_str_set(&order.domain, "pq");
     ngx_str_set(&order.cert_chain, "chain");
 
+    candidate(&order, 0, NGX_DONE, NGX_OK, 1, 1,
+              "refused, but none works: published");
     candidate(&order, 0, NGX_OK, NGX_OK, 1, 1, "accepted: published");
     candidate(&order, 0, NGX_DECLINED, NGX_ERROR, 1, 0, "refused: kept back");
     candidate(&order, 0, NGX_ERROR, NGX_ERROR, 1, 0, "no answer: kept back");
@@ -475,6 +479,10 @@ main(void)
     CHECK(counts(1, 2, 1), "a failed start counts one failure");
     launch(NGX_BUSY);
     CHECK(counts(1, 2, 1), "a busy start counts nothing");
+    launch(NGX_DECLINED);
+    CHECK(counts(1, 2, 1) && attempt.backoff.fails == 0
+          && attempt.backoff.next_eligible == fake_now + 30,
+          "a shared hold delays without a failure or a backoff step");
     launch(NGX_OK);
     CHECK(counts(1, 2, 1), "a started order counts nothing yet");
 

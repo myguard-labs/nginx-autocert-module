@@ -16,6 +16,9 @@ METRICS="$ROOT/src/ngx_autocert_metrics.c"
 # The attempt and GET context types, and the two PQ constants.
 sed -n '/^#define NGX_AUTOCERT_PQC_\(DECLINED_HOLD\|UNKNOWN_RETRY\)[[:space:]]/p' \
 	"$DRIVER" >"$BUILD/pq_hooks.inc"
+sed -n '/^#define NGX_AUTOCERT_SHARED_WAIT[[:space:]].*30 /p;
+	/^#define NGX_AUTOCERT_SHARED_ANSWER_FULL_WAIT[[:space:]]/p' \
+	"$DRIVER" >>"$BUILD/pq_hooks.inc"
 : >"$BUILD/pq_state.inc"
 for type in ngx_autocert_pqc_attempt_t ngx_autocert_ari_ctx_t; do
 	awk -v end="} $type;" '
@@ -35,7 +38,8 @@ for fn in pool pq_order_done pq_window; do
 	emit "$METRICS" "ngx_autocert_metrics_$fn"
 done
 for fn in sched_rescan pqc_has_names pqc_due ari_enabled ari_next_at ari_done \
-	pqc_first_due sched_pump_pqc pqc_complete order_storable pqc_candidate; do
+	pqc_first_due sched_pump_pqc order_refusal_wait pqc_complete \
+	order_storable pqc_candidate; do
 	emit "$DRIVER" "ngx_autocert_$fn"
 done
 

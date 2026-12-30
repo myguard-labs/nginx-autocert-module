@@ -85,6 +85,10 @@ A challenge is how the CA checks that you control a name. If you do not set
   `443 ssl` block. That counts.
 - A port-80 listener does not change the choice. `443 quic` alone does not
   count. A server with autocert off does not count.
+- If several servers list the same name, nginx gives it to one of them. Each
+  `443 ssl` listener that lists the name must give it to a server with autocert
+  on and no `ssl_reject_handshake on`. This applies to plain names, not to
+  wildcard or regex names.
 - An IP address counts only if the server that answers it on port 443 has
   `443 ssl`, autocert on and no `ssl_reject_handshake on`. The CA sends the
   reverse name as SNI, so that is the default server, unless a `server_name` on
@@ -266,6 +270,12 @@ Longer notes follow the table.
 | `autocert_eab_hmac_key <b64url>` | http, server | (none) | EAB HMAC key, base64url. | The CA requires EAB. |
 | `autocert_account_key <file>` | http, server | (none) | ACME account key that you manage, read only. [Notes](#your-own-account-key). | Several hosts should use one account. |
 | `autocert_store_path <path>` | http | `autocert` beside `nginx.conf` | Certificate and account-key store. [Notes](#store-path). | The config directory is read-only or small. |
+| `autocert_shared_store <url>` | http | (off) | Shares classical certificates, renewal claims and challenge answers through Redis. [Setup](#shared-redis-store). | Hosts that share certificates move to another Redis database. |
+| `autocert_shared_store_key_file <file>` | http | `shared-store.key` in the local store | Key file for encrypting Redis records. | You copy the key to a peer's configured path, or restore a missing key. |
+| `autocert_shared_store_password_file <file>` | http | (none) | A single line containing a password or `user:password`. | You rotate the Redis password; then reload nginx. |
+| `autocert_shared_store_certificate <cert> <key>` | http | (none) | PEM client certificate chain and matching unencrypted private key for `rediss://`. | Redis requires a client certificate or you rotate it; then reload nginx. |
+| `autocert_shared_store_trusted_certificate <file>` | http | System trust store | PEM trust bundle for the Redis TLS endpoint. | The Redis endpoint uses a private CA. |
+| `autocert_shared_store_prefix <word>` | http | `autocert` | Redis key namespace, 1–32 ASCII letters, digits, underscores or hyphens. | You change the key namespace; the Redis user's ACL must match it. |
 | `autocert_store_layout default\|certbot` | http | `default` | On-disk layout. | Other tools expect certbot's `live/` tree. |
 | `autocert_key_type <type> [type …]` | http | `p384` | Leaf key type, or one EC plus one RSA. [Notes](#key-types). | Old clients need RSA, or you want P-256. |
 | `autocert_challenge http-01\|tls-alpn-01\|dns-01` | http | see [default](#challenge-tls-alpn-01-by-default) | How the CA validates. | A TLS terminator sits in front, or you need wildcards. |
@@ -273,7 +283,7 @@ Longer notes follow the table.
 | `autocert_runtime_ttl <time>` | http | (none) | Deprecated, no effect. [Notes](#deprecated-directives). | Never. |
 | `autocert_handshake_load_limit <n>` | http | `64` | Certificate loads per worker per second. `0` = no limit. [Notes](#handshake-load-limit). | More than about 80 busy names start at once. |
 | `autocert_profile <name>` | http | (none) | ACME profile asked for in every order. [Notes](#profile). | The CA offers a profile you need. |
-| `autocert_pqc auto\|hybrid\|off` | http, server | `auto` | Post-quantum policy. [Details](#post-quantum-pqc). | You want the hybrid TLS group preferred. |
+| `autocert_pqc auto\|hybrid\|off` | http, server | `auto` | Post-quantum policy; `auto` prefers hybrid key exchange. [Details](#post-quantum-pqc). | You want the TLS groups left alone (`off`), or preferred over `openssl.cnf` (`hybrid`). |
 | `autocert_resolver <addr> [addr…]` | http | see [resolver](#default-resolver) | DNS servers to reach the CA. Same `address[:port] valid= ipv6=` syntax as `resolver`. | The system resolver cannot see the CA, or you are on Windows. |
 | `autocert_resolver_timeout <time>` | http | `30s` | Timeout for that lookup, at most `3600s` (rejected at load). | Your DNS is slow. |
 | `autocert_dns_hook_add <path> [end_of_options]` | http | (none) | Program that publishes the TXT record. Absolute path. `end_of_options` passes `--` before the record name. [Notes](#dns-01-hook-contract). | You use `dns-01`. |
@@ -281,7 +291,7 @@ Longer notes follow the table.
 | `autocert_dns_propagation_delay <time>` | http | `10s` | Wait after the add-hook. `0` = none. Longer than `3600s` is cut to `3600s`. | Your DNS provider is slow to publish. |
 | `autocert_dns_hook_timeout <time>` | http | `30s` | Time limit per hook. Above `0`. Longer than `3600s` is cut to `3600s`. | Your provider API is slow. |
 | `autocert_metrics` | location | (off) | Prometheus metrics at this location. No arguments. [Metrics](#metrics). | You monitor expiry. Restrict it with `allow`/`deny`: it lists every name. |
-| `autocert_pqc_profile <url> <profile> ML-DSA-65` | http | (none) | Lab only, needs `AUTOCERT_EXPERIMENTAL=1`. [Details](#post-quantum-pqc). | You test ML-DSA-65 certificates. |
+| `autocert_pqc_profile <url> <profile> ML-DSA-44\|ML-DSA-65` | http | (none) | Lab only, needs `AUTOCERT_EXPERIMENTAL=1`. [Details](#post-quantum-pqc). | You test ML-DSA certificates. |
 | `autocert_pqc_account_rollover on\|off` | http | `off` | Lab only, needs `AUTOCERT_EXPERIMENTAL=1`. | You test an ML-DSA-65 account key. |
 | `autocert_pqc_mtc_ca <file> [landmarks=<file> subtrees=<file>]` | http | (none) | Lab only, needs `AUTOCERT_EXPERIMENTAL=1` and `autocert_pqc_profile`. | You test Merkle Tree Certificates. |
 
@@ -364,6 +374,83 @@ A relative path is resolved against the directory of `nginx.conf`, not the
 current directory. The default directory is
 [created at start](#default-store-directory).
 
+### Shared Redis store
+
+Keep a separate writable certificate directory on each host. Hosts that share
+certificates use the same ACME directory URL, challenge type, Redis database,
+key prefix and encryption key file. For example, add these directives to the
+`http` block on each host:
+
+```nginx
+autocert_shared_store rediss://redis.example.net:6379/0;
+autocert_shared_store_password_file /etc/nginx/autocert-redis.password;
+autocert_shared_store_key_file /etc/nginx/shared-store.key;
+autocert_shared_store_prefix autocert;
+```
+
+For `rediss://`, configure a password file, a client certificate, or both. If
+Redis requires a client certificate, set
+`autocert_shared_store_certificate /etc/nginx/redis-client-chain.pem /etc/nginx/redis-client.key;`.
+Put the leaf certificate first, followed by any intermediate certificates.
+Keep the private key at mode `0600`, owned by the user that loads the
+configuration (usually root). To rotate the client credentials, update the
+files and reload nginx. The client always verifies the Redis server's identity.
+
+With a private Redis CA, set `autocert_shared_store_trusted_certificate` to its
+PEM trust bundle. A Redis hostname needs a resolver. For a local endpoint use
+`redis://127.0.0.1:6379/0`, a literal IPv6 loopback address in brackets, or
+`unix:/run/redis/redis.sock` where Unix sockets are supported. Put any password
+in the password file so the URL contains only the address.
+
+A load balancer can send ACME validation to any host using the shared store.
+Use the same challenge type on each host. Enable `autocert on` on the server
+that handles the CA's requests on port 80 for HTTP-01 or port 443 for
+TLS-ALPN-01. Use TCP passthrough for TLS-ALPN-01. Keep the hosts' clocks within
+10 minutes of each other. HTTP-01 and TLS-ALPN-01 orders wait an extra five
+seconds after publishing the encrypted answer so peers have time to load it.
+Configured DNS-01 names use the operator's DNS hooks. Runtime names on those
+hosts use HTTP-01 and share their answers.
+
+Use Redis 5 or later. Give the Redis user access to keys matching `autocert:*`
+(substitute your prefix) and allow these commands:
+
+- Claims and certificate records: `+ping +select +eval +get +set +getrange
+  +exists +del +pexpire +pttl`.
+- Challenge answers: `+time +zadd +zcard +zrem +zremrangebyscore +zrange`.
+
+Redis applies this ACL to commands the module runs inside scripts, too.
+
+To bootstrap the encryption key, omit `autocert_shared_store_key_file` on
+the first host and start the server once. It creates `shared-store.key` in
+its local certificate store. Copy those bytes securely to the configured path
+on each peer before starting it. Both the key and password files must be owned
+by the user that loads the configuration (usually root) and kept at mode
+`0600`. Keep the default key with the certificate store. Restore it before
+restarting an existing host if the file is missing. A reload is refused when
+the loaded default key is missing at the same path. `nginx -t` creates no key
+file. The owner-private `.autocert-shared-key-stage` directory is reserved for
+unfinished default-key writes. Older temporary-looking siblings are kept
+because they may be in use as named key files. A host with a different key
+reports records it cannot open and preserves them.
+
+The driver claims a name before ordering, imports a usable newer record when
+present, and publishes successful orders to Redis. A certificate that the TLS
+library refuses to present is not published, and a refused record of another
+host does not replace a working certificate. TLS handshakes use the
+local files. While Redis is unavailable, the driver defers a name with no
+certificate or with more than a quarter of its renewal window left. A
+certificate nearer expiry can be renewed without a claim. With
+`master_process off`, reload releases the old claim so another host can renew.
+Restart nginx to resume local issuance after that reload.
+
+A shared retry hold remains after reload. After fixing the cause, an
+administrator can remove the hold key `<prefix>:v1:claim:<id>` in the
+configured Redis database. The same key also represents an active renewal
+claim, so check and delete it in one step. This deletes it only when its value
+is `hold`, and prints 1 if it did and 0 if not:
+
+    redis-cli EVAL "if redis.call('get',KEYS[1])=='hold' then return redis.call('del',KEYS[1]) end return 0" 1 '<prefix>:v1:claim:<id>'
+
 ### Key types
 
 Accepted: `p384`, `p256`, `rsa2048`, `rsa3072` (alias `rsa`), `rsa4096`. Case
@@ -397,7 +484,7 @@ fails. Public certificates live about 90 days at most, so a larger value is a
 mistake.
 
 If the CA advertises ACME Renewal Information (ARI), its suggested window can
-bring renewal forward for EC, RSA and separately issued ML-DSA-65 certificates.
+bring renewal forward for EC, RSA and separately issued ML-DSA certificates.
 The scheduler takes the earlier date and uses the local window on its own when
 the hint is unavailable.
 See [Renewal information](docs/issuance.md#renewal-information-ari).
@@ -1105,7 +1192,7 @@ This module exposes **no nginx variables**. Apart from
 ## Metrics
 
 `autocert_metrics;` in a `location` serves Prometheus text metrics (format
-0.0.4): certificate expiry and state per name and key type, ML-DSA-65 snapshot
+0.0.4): certificate expiry and state per name and key type, ML-DSA snapshot
 expiry, ACME order results and the runtime request registry. It is off unless you
 set it. The output names every managed host, so put it on a restricted listener.
 The `key_type` label comes from the configuration, not from the stored
@@ -1208,34 +1295,48 @@ names. Example consumer:
 ## Post-quantum (PQC)
 
 A server setting overrides the `http` setting. The default `autocert_pqc auto`
-leaves OpenSSL's group selection as it is. `off` disables the module's PQ
-features.
+prefers [hybrid key exchange](#hybrid-key-exchange) where the TLS library and the
+server support it. `off` disables the module's PQ features and leaves the TLS
+groups alone.
 
 When a server has `autocert on`, each configuration load logs at `notice` the
 OpenSSL version and whether it offers X25519MLKEM768, ML-DSA-65 and P-384.
 `nginx -t` fails if the library lacks what a setting needs. An
 `autocert_key_type` with `p384` needs P-384, and the `landmarks=` of
 `autocert_pqc_mtc_ca` needs the MTC proof and landmark APIs. Both are checked
-whenever they are set. `autocert_pqc_profile` needs ML-DSA-65, checked only when
-a server with `autocert on` uses the CA of that profile. `autocert_pqc hybrid`
-without X25519MLKEM768 only warns and keeps the library's groups. `auto` needs
-none of these.
+whenever they are set. `autocert_pqc_profile` needs its ML-DSA algorithm,
+checked only when a server with `autocert on` uses the CA of that profile. `autocert_pqc hybrid`
+without X25519MLKEM768 only warns and keeps the library's groups. `auto` does the
+same with a notice instead of a warning.
 
 ### Hybrid key exchange
 
-On a managed server, `autocert_pqc hybrid;` prefers `X25519MLKEM768` for TLS 1.3.
-It needs OpenSSL support and the ClientHello hook (stock nginx 1.29.2+ or Angie
+On a managed server, `autocert_pqc auto;` (the default) and `autocert_pqc hybrid;`
+prefer `X25519MLKEM768` for TLS 1.3, also for a client that prefers a classical
+group. A client that supports the hybrid but sends only a classical key share
+needs one more round trip. OpenSSL's built-in group list (3.5 and later) already
+has this preference. The module sets it itself, so it does not depend on that
+list.
+
+This needs OpenSSL support and the ClientHello hook (stock nginx 1.29.2+ or Angie
 1.12.0+). It replaces the connection's group list with the hybrid preference plus
-OpenSSL's built-in `DEFAULT` list, so classical clients can still connect. It does
-not keep OpenSSL-wide group tuning such as a `Groups` setting in `openssl.cnf`.
-It follows the SNI-selected server, or the listener default without SNI. TLS 1.2
-is unchanged. A non-`auto` `ssl_ecdh_curve`, or `ssl_conf_command
-Groups`/`Curves`, on the listener default or the selected server wins, also when
+OpenSSL's built-in `DEFAULT` list, so classical clients can still connect.
+
+The two modes differ when `openssl.cnf` sets `Groups` or `Curves` for all TLS
+contexts (`system_default`). `auto` keeps those groups and says
+`key exchange unchanged, as openssl.cnf sets the groups`. `hybrid` replaces them.
+
+The preference follows the SNI-selected server, or the listener default without
+SNI. TLS 1.2 is unchanged. A non-`auto` `ssl_ecdh_curve`, or `ssl_conf_command
+Groups`/`Curves`/`ECDHParameters` (except the value `automatic` or
+`+automatic`), on the listener default or the selected server wins, also when
 inherited from `http`. Unsupported backends, `autocert_pqc off` and unmanaged
 servers keep their groups. `off` does not turn off hybrid groups you or the
-backend already enabled. At `notice`, the module reports the configuration per
-server and CA group, not the algorithms of a connection. Group selection does
-not change the CA directory or `autocert_profile`, and needs no PQ certificate.
+backend already enabled. At `notice`, the module says per server block and CA
+group which key exchange it prefers and which certificate type it orders, and
+why. A server line names its listen addresses and config line. It reports the
+configuration, not the algorithms of a connection. Group selection does not
+change the CA directory or `autocert_profile`, and needs no PQ certificate.
 In everything else, `hybrid` works like `auto`, also for account key rollover.
 
 ### `require`
@@ -1255,11 +1356,11 @@ enables it. Other servers on the listener keep their settings.
 The three `autocert_pqc_*` directives are experimental. Only a module configured
 with `AUTOCERT_EXPERIMENTAL=1` has them.
 
-`autocert_pqc_profile <directory-url> <profile> ML-DSA-65;` in `http` opts one
+`autocert_pqc_profile <directory-url> <profile> ML-DSA-44|ML-DSA-65;` in `http` opts one
 exact HTTPS ACME directory into a separate leaf order. Set it only after you know
 the CA accepts that algorithm for the profile, account and identifiers. The
 profile must differ from any explicit `autocert_profile`. The module needs a
-threaded build, a working ML-DSA-65 provider and an advertisement from the
+threaded build, a working provider for that algorithm and an advertisement from the
 authenticated directory. It uses the `default` thread pool for PQ key and CSR
 generation and does not fetch the profile description. CA groups shared by `auto`
 and `off` servers, and runtime names, stay classical.
@@ -1293,7 +1394,7 @@ out while reading links, the order skips alternates and keeps the standalone
 certificate. Each valid alternate gets its own snapshot. The order releases the shared slot between polls, so classical
 renewals keep running. Configure the CA mapping explicitly.
 
-**Serving.** With `auto` or `hybrid`, a TLS 1.3 client can get a current ML-DSA-65
+**Serving.** With `auto` or `hybrid`, a TLS 1.3 client can get a current ML-DSA
 credential if it supports that signature algorithm and signals trust in the path.
 Annotated X.509 paths need compatible algorithms for every signature the client
 checks. The module checks ECDSA using the issuer keys in the stored path. An ECDSA

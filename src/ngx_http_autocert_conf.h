@@ -31,6 +31,9 @@
 #include "ngx_autocert_ident.h"
 #include "ngx_autocert_tls_caps.h"
 
+/* ngx_autocert_shared_store.h */
+struct ngx_autocert_shared_conf_s;
+
 /* Use the native early SNI dispatcher on versions with its delegate slot.
  * Earlier cores retain their original TLS settings. */
 #if defined(SSL_CLIENT_HELLO_SUCCESS)                                         \
@@ -81,6 +84,17 @@ ngx_http_autocert_pqc_operator_groups(const ngx_str_t *curve,
         for (i = 0; i < commands->nelts; i++) {
             if (ngx_strcasecmp(cmd[i].key.data, (u_char *) "Groups") == 0
                 || ngx_strcasecmp(cmd[i].key.data, (u_char *) "Curves") == 0)
+            {
+                return 1;
+            }
+
+            /* The old name sets one group. "automatic" sets nothing. */
+            if (ngx_strcasecmp(cmd[i].key.data,
+                               (u_char *) "ECDHParameters") == 0
+                && ngx_strcasecmp(cmd[i].value.data,
+                                  (u_char *) "automatic") != 0
+                && ngx_strcasecmp(cmd[i].value.data,
+                                  (u_char *) "+automatic") != 0)
             {
                 return 1;
             }
@@ -137,8 +151,9 @@ typedef enum {
     NGX_AUTOCERT_PQC_NOT_IMPLEMENTED,
     NGX_AUTOCERT_PQC_ORDER_CONFIGURED,
     NGX_AUTOCERT_PQC_HYBRID_GROUPS,
-    NGX_AUTOCERT_PQC_HYBRID_OPT_IN_OFF,
-    NGX_AUTOCERT_PQC_REQUIRE_GROUPS
+    NGX_AUTOCERT_PQC_OPENSSL_CONF_GROUPS,
+    NGX_AUTOCERT_PQC_REQUIRE_GROUPS,
+    NGX_AUTOCERT_PQC_NO_THREADS
 } ngx_autocert_pqc_status_e;
 
 /* ca_conf.staging of a CA selected by the name "magnolia", else 0. */
@@ -254,6 +269,17 @@ typedef struct {
     ngx_uint_t   store;             /* ngx_http_autocert_store_e */
     ngx_str_t    path;              /* cert store directory */
     ngx_uint_t   path_default;      /* autocert_store_path is not set */
+
+    /* autocert_shared_store and its options as written; data is NULL for
+     * a directive that is not set. */
+    ngx_str_t    shared_url;
+    ngx_str_t    shared_key_file;
+    ngx_str_t    shared_password_file;
+    ngx_str_t    shared_client_cert;
+    ngx_str_t    shared_client_key;
+    ngx_str_t    shared_ca;
+    ngx_str_t    shared_prefix;
+    struct ngx_autocert_shared_conf_s  *shared; /* NULL: no shared store */
     ngx_uint_t   challenge;         /* ngx_http_autocert_challenge_e */
     ngx_uint_t   http01_fallback;   /* NGX_AUTOCERT_HTTP01_* */
 
@@ -263,6 +289,7 @@ typedef struct {
      * Not set (data NULL): IP names use "shortlived" if the CA lists it. */
     ngx_str_t    profile;
     ngx_str_t    pqc_directory;
+    ngx_array_t *pqc_notices;   /* ngx_str_t, start-up lines already logged */
     ngx_str_t    pqc_profile;
     const ngx_autocert_mldsa_t  *pqc_alg;  /* set with pqc_profile */
     ngx_flag_t   pqc_account_rollover;
@@ -354,6 +381,10 @@ typedef struct {
     /* test-only: autocert_test_resolv_conf <path>, read instead of
      * /etc/resolv.conf. len == 0 when unset. */
     ngx_str_t        test_resolv_conf;
+
+#if (NGX_AUTOCERT_TEST)
+    struct ngx_http_autocert_test_kv_conf_s  *test_kv;
+#endif
 
     /* autolabel GC: idle TTL for runtime registry nodes. The registry is a
      * bounded table (NGX_AUTOCERT_REQUESTS_MAX); without eviction a gateway

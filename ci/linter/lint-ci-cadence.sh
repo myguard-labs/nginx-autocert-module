@@ -19,7 +19,9 @@
 # `push:` is allowed for deliberate direct master coverage, and `schedule:` is
 # allowed for bounded drift/scanner jobs. Both differ from a second PR trigger.
 #
-# Usage: ci/linter/lint-ci-cadence.sh [files...]   Env: LINT_MODE=staged|all
+# Usage: ci/linter/lint-ci-cadence.sh
+# Always runs: arguments are ignored, because a staged deletion of a called
+# workflow leaves no file to select. LINT_MODE=staged reads the index.
 # Extend: the single-orchestrator topology this assumes is ci.yml; a module that
 # keeps a member on pull_request: wants the policy changed in workflow_policy.py,
 # not a bypass here.
@@ -27,10 +29,7 @@
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
 
-lint_collect '^\.github/workflows/.*\.ya?ml$' "$@" || exit 2
-[ "${#FILES[@]}" -gt 0 ] || { echo "lint-ci-cadence: no workflow files to check"; exit 0; }
-
 need python3 "apt-get install python3"
 # Whole-tree by nature: the question is which workflows are members of the
-# ci.yml tree, so the file list only decides whether this checker is relevant.
-exec python3 "$(git rev-parse --show-toplevel)/ci/linter/workflow_policy.py" cadence
+# ci.yml tree.
+lint_workflow_policy cadence

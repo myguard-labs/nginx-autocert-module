@@ -57,7 +57,8 @@ void ngx_autocert_serve_reload(void);
  * May the issued pair `chain_pem` and `key` replace the stored one of `id`?
  * Not (NGX_DECLINED) when the TLS library refuses it for a server that can
  * present the stored one. `serve` is the member of ngx_autocert_conf_t; with
- * `pqc` the pair is the PQ standalone one. NGX_ERROR: no answer. Logs both.
+ * `pqc` the pair is the PQ standalone one. NGX_DONE: yes, although the library
+ * refuses it, as no stored one works. NGX_ERROR: no answer. Logs all three.
  */
 ngx_int_t ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id,
     ngx_uint_t key_type, ngx_uint_t pqc, const ngx_str_t *chain_pem,

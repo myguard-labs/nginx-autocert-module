@@ -5320,8 +5320,9 @@ ngx_autocert_cache_pq_refresh(ngx_autocert_cert_t *c, ngx_str_t *store,
  * An issued pair is about to replace the stored one of `id`. After a restart
  * only the store is left, so ask first whether the servers can present it.
  * NGX_DECLINED: the TLS library refuses the new pair and takes the stored one,
- * which has to stay; NGX_ERROR: no answer. Both are logged. NGX_OK also for a
- * refused pair when no stored one works: its handshake then shows the reason.
+ * which has to stay; NGX_ERROR: no answer. NGX_DONE: refused, but no stored one
+ * works either, so store it: its handshake then shows the reason. All three are
+ * logged.
  * Uses the servers' SSL contexts: event loop thread of a worker only.
  */
 ngx_int_t
@@ -5408,16 +5409,17 @@ ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id, ngx_uint_t key_type,
         rc = ngx_autocert_slot_refused(sctx, id, old, &new, &reason);
     }
 
-    if (rc == NGX_DECLINED) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
-                      "autocert: the TLS library refuses the new %scertificate "
-                      "for \"%V\" (%s); not storing it, the stored one works",
-                      kind, id, reason);
-
-    } else if (rc == NGX_OK) {
+    if (rc == NGX_OK) {
+        rc = NGX_DONE;
         ngx_log_error(NGX_LOG_WARN, log, 0,
                       "autocert: the TLS library refuses the new %scertificate "
                       "for \"%V\" (%s); storing it, as no stored one works",
+                      kind, id, reason);
+
+    } else if (rc == NGX_DECLINED) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: the TLS library refuses the new %scertificate "
+                      "for \"%V\" (%s); not storing it, the stored one works",
                       kind, id, reason);
     }
 

@@ -1,0 +1,2500 @@
+/*
+ * Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Claims, certificate publication and challenge answers
+ * (ngx_autocert_shared_store.c), with a fake Redis client that notes each
+ * request and answers when the case says so. The sealing is real. Whether the
+ * Lua scripts do what they should only a real Redis can show.
+ *
+ * Every pool allocation is a malloc() of its exact size and is freed with its
+ * pool, so AddressSanitizer sees a job or a session that is used too late.
+ */
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_event.h>
+#include "ngx_autocert_alpn.h"
+#include "ngx_autocert_shared_store.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PREFIX  "autocert"
+#define CA      "https://ca.test/dir"
+#define NAME    "example.com"
+#define SECRET  "-----PRIVATE KEY MARKER-----"
+#define CHAIN   "-----CHAIN-----"
+#define NOW     1800000000
+#define DAY     86400
+#define SECOND  1000
+#define MAXREQ  64
+#define CHAL_KEY  PREFIX ":v1:chal"
+#define THUMBPRINT "abcdefghijklmnopqrstuvwxyzABCDEFGH012345678"
+#define OWN_KEYAUTH "own-token-_." THUMBPRINT
+#define PEER_KEYAUTH "peer-token." THUMBPRINT
+#define ANSWERS_MAX NGX_AUTOCERT_SEAL_ANSWERS_MAX
+#define HTTP_01 NGX_AUTOCERT_CHALLENGE_HTTP_01
+#define ALPN_01 NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01
+
+#define ORDER    NGX_AUTOCERT_SHARED_ORDER
+#define RECORD   NGX_AUTOCERT_SHARED_RECORD
+#define BUSY     NGX_AUTOCERT_SHARED_BUSY
+#define DOWN     NGX_AUTOCERT_SHARED_DOWN
+#define FOREIGN  NGX_AUTOCERT_SHARED_FOREIGN
+#define NONE     99
+
+#define CHECK(cond, ...)                                                      \
+    do {                                                                      \
+        checks++;                                                             \
+        if (!(cond)) {                                                        \
+            printf("FAIL: line %d: ", __LINE__);                              \
+            printf(__VA_ARGS__);                                              \
+            printf("\n");                                                     \
+            failures++;                                                       \
+        }                                                                     \
+    } while (0)
+
+/* For what the next lines use: a CHECK that fails does not stop. */
+#define REQUIRE(cond, ...)                                                    \
+    do {                                                                      \
+        unsigned  before = failures;                                          \
+        CHECK(cond, __VA_ARGS__);                                             \
+        if (failures != before) {                                             \
+            exit(1);                                                          \
+        }                                                                     \
+    } while (0)
+
+/* Argument j of request i, which must be there. */
+#define ARG(i, j)  (*arg(i, j))
+
+/* The requests so far, one letter each; see kind_of(). */
+#define TRACE(want)                                                           \
+    CHECK(strcmp(trace(), want) == 0, "requests are \"%s\", not \"%s\"",      \
+          trace(), want)
+
+struct ngx_autocert_kv_s {
+    int  unused;
+};
+
+typedef struct {
+    ngx_uint_t                  argc;
+    ngx_str_t                   argv[9];
+    ngx_autocert_kv_handler_pt  handler;
+    void                       *data;
+} request_t;
+
+typedef struct block_s  block_t;
+
+struct block_s {
+    block_t  *next;
+    size_t    size;
+    u_char   *data;
+};
+
+typedef struct {
+    ngx_pool_t  pool;
+    block_t    *blocks;
+} fake_pool_t;
+
+volatile ngx_cycle_t   *ngx_cycle;
+volatile ngx_msec_t     ngx_current_msec;
+volatile ngx_time_t    *ngx_cached_time;
+ngx_rbtree_t            ngx_event_timer_rbtree;
+
+static ngx_rbtree_node_t  sentinel;
+static ngx_time_t         clock_now;
+static ngx_log_t          test_log;
+static ngx_cycle_t        cycle;
+
+static unsigned   failures, checks;
+static char       logged[8192];
+static unsigned   pools, unwiped;
+static unsigned   fail_alloc;           /* the call that fails; 0 is none */
+
+static struct ngx_autocert_kv_s  kv;
+static request_t  reqs[MAXREQ];
+static unsigned   nreqs, answered, aborted, kv_live;
+static unsigned   is_down, fail_create;
+static unsigned   fail_request;         /* the call that fails; 0 is none */
+
+static ngx_str_t  ca = ngx_string(CA);
+static ngx_str_t  name = ngx_string(NAME);
+static ngx_str_t  key_pem = ngx_string(SECRET);
+static ngx_str_t  chain = ngx_string(CHAIN);
+
+static ngx_autocert_shared_conf_t  conf;
+static ngx_autocert_shared_t      *sh;
+static ngx_autocert_shared_job_t  *job;
+static unsigned                    calls;
+static unsigned                    result;
+static unsigned                    destroy_in_handler;
+
+
+ngx_pool_t *
+ngx_create_pool(size_t size, ngx_log_t *log)
+{
+    fake_pool_t  *p;
+
+    (void) size;
+
+    if (fail_alloc != 0 && --fail_alloc == 0) {
+        return NULL;
+    }
+
+    p = calloc(1, sizeof(fake_pool_t));
+    if (p == NULL) {
+        abort();
+    }
+    p->pool.log = log;
+    pools++;
+
+    return &p->pool;
+}
+
+
+/* No private key and no sealing key may be left in freed memory. */
+void
+ngx_destroy_pool(ngx_pool_t *pool)
+{
+    block_t      *b;
+    fake_pool_t  *p = (fake_pool_t *) pool;
+
+    while ((b = p->blocks) != NULL) {
+        p->blocks = b->next;
+
+        if (memmem(b->data, b->size, SECRET, strlen(SECRET)) != NULL
+            || memmem(b->data, b->size, PEER_KEYAUTH, strlen(PEER_KEYAUTH))
+               != NULL
+            || memmem(b->data, b->size, conf.keys.key[0].secret,
+                      NGX_AUTOCERT_SEAL_KEY_LEN)
+               != NULL)
+        {
+            unwiped++;
+        }
+
+        free(b->data);
+        free(b);
+    }
+
+    free(p);
+    pools--;
+}
+
+
+void *
+ngx_pnalloc(ngx_pool_t *pool, size_t size)
+{
+    block_t      *b;
+    fake_pool_t  *p = (fake_pool_t *) pool;
+
+    if (fail_alloc != 0 && --fail_alloc == 0) {
+        return NULL;
+    }
+
+    b = malloc(sizeof(block_t));
+    if (b == NULL || (b->data = malloc(size)) == NULL) {
+        abort();
+    }
+    memset(b->data, 0xa5, size);
+    b->size = size;
+    b->next = p->blocks;
+    p->blocks = b;
+
+    return b->data;
+}
+
+
+/* ngx_string.o wants it for ngx_sort(), which nothing here calls. */
+void *
+ngx_alloc(size_t size, ngx_log_t *log)
+{
+    (void) log;
+    return malloc(size);
+}
+
+
+void *
+ngx_palloc(ngx_pool_t *pool, size_t size)
+{
+    return ngx_pnalloc(pool, size);
+}
+
+
+void *
+ngx_pcalloc(ngx_pool_t *pool, size_t size)
+{
+    void  *p;
+
+    p = ngx_pnalloc(pool, size);
+    if (p != NULL) {
+        memset(p, 0, size);
+    }
+
+    return p;
+}
+
+
+void
+ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
+#ifdef ngx_src_file
+    const char *filename,
+#endif
+    ngx_err_t err, const char *fmt, ...)
+{
+    u_char   *last;
+    size_t    used;
+    va_list   args;
+
+#ifdef ngx_src_file
+    (void) filename;
+#endif
+    (void) level;
+    (void) log;
+    (void) err;
+
+    used = strlen(logged);
+    if (used >= sizeof(logged) - 1) {
+        return;
+    }
+
+    va_start(args, fmt);
+    last = ngx_vslprintf((u_char *) logged + used,
+                         (u_char *) logged + sizeof(logged) - 2, fmt, args);
+    va_end(args);
+    *last++ = '\n';
+    *last = '\0';
+}
+
+
+static unsigned
+count(const char *text)
+{
+    unsigned     n;
+    const char  *p;
+
+    for (n = 0, p = logged; (p = strstr(p, text)) != NULL; p++) {
+        n++;
+    }
+
+    return n;
+}
+
+
+ngx_autocert_kv_t *
+ngx_autocert_kv_create(ngx_cycle_t *c, ngx_autocert_kv_conf_t *cf)
+{
+    (void) c;
+
+    CHECK(cf->resolver == (ngx_resolver_t *) &cycle, "resolver is not set");
+
+    if (fail_create) {
+        return NULL;
+    }
+
+    kv_live++;
+    return &kv;
+}
+
+
+void
+ngx_autocert_kv_destroy(ngx_autocert_kv_t *k)
+{
+    request_t  *r;
+
+    CHECK(k == &kv && kv_live == 1, "destroy of no client");
+    kv_live--;
+
+    while (answered < nreqs) {
+        r = &reqs[answered++];
+        aborted++;
+        r->handler(r->data, NGX_ABORT, NULL);
+    }
+}
+
+
+ngx_uint_t
+ngx_autocert_kv_down(ngx_autocert_kv_t *k)
+{
+    (void) k;
+    return is_down;
+}
+
+
+ngx_int_t
+ngx_autocert_kv_request(ngx_autocert_kv_t *k, ngx_uint_t argc, ngx_str_t *argv,
+    ngx_autocert_kv_handler_pt handler, void *data)
+{
+    ngx_uint_t   i;
+    request_t   *r;
+
+    CHECK(k == &kv && kv_live == 1, "request without a client");
+
+    if (is_down) {
+        return NGX_DECLINED;
+    }
+
+    if (fail_request != 0 && --fail_request == 0) {
+        return NGX_ERROR;
+    }
+
+    if (nreqs == MAXREQ || argc > sizeof(r->argv) / sizeof(r->argv[0])) {
+        abort();
+    }
+
+    r = &reqs[nreqs++];
+    r->argc = argc;
+    r->handler = handler;
+    r->data = data;
+
+    for (i = 0; i < argc; i++) {
+        r->argv[i].len = argv[i].len;
+        r->argv[i].data = malloc(argv[i].len + 1);
+        if (r->argv[i].data == NULL) {
+            abort();
+        }
+        memcpy(r->argv[i].data, argv[i].data, argv[i].len);
+        r->argv[i].data[argv[i].len] = '\0';
+    }
+
+    return NGX_OK;
+}
+
+
+/* As the client does it: capitals up to the first blank. */
+ngx_str_t
+ngx_autocert_kv_error_code(ngx_autocert_kv_value_t *value)
+{
+    ngx_str_t  code = value->str;
+
+    for (code.len = 0; code.len < value->str.len; code.len++) {
+        if (code.data[code.len] == ' ') {
+            break;
+        }
+    }
+
+    return code;
+}
+
+
+/*
+ * claim, extend, end, end after a success (d), hold, publish; certificate,
+ * fails; add, read, renew, remove
+ */
+static char
+kind_of(request_t *r)
+{
+    const char  *script;
+
+    if (strcmp((char *) r->argv[0].data, "GET") == 0) {
+        return strstr((char *) r->argv[1].data, ":cert:") != NULL ? 'g' : 'f';
+    }
+    if (strcmp((char *) r->argv[0].data, "ZREM") == 0) {
+        return 'z';
+    }
+    if (strcmp((char *) r->argv[0].data, "EVAL") != 0) {
+        return '?';
+    }
+    script = (char *) r->argv[1].data;
+
+    return strstr(script, "pttl") != NULL ? 'c'
+           : strstr(script, "KEYS[1],KEYS[2]") != NULL ? 'd'
+           : strstr(script, "KEYS[2]") != NULL ? 'h'
+           : strstr(script, "hold") != NULL ? 'e'
+           : strstr(script, "getrange") != NULL ? 'p'
+           : strstr(script, "zcard") != NULL ? 'a'
+           : strstr(script, "'XX'") != NULL ? 'u'
+           : strstr(script, "zrange") != NULL ? 'r' : 'x';
+}
+
+
+static const char *
+trace(void)
+{
+    unsigned     i;
+    static char  text[MAXREQ + 1];
+
+    for (i = 0; i < nreqs; i++) {
+        text[i] = kind_of(&reqs[i]);
+    }
+    text[i] = '\0';
+
+    return text;
+}
+
+
+/* Whether argument i of the last request is this text. */
+static int
+last_is(unsigned i, const char *text)
+{
+    request_t  *r;
+
+    if (nreqs == 0) {
+        return 0;
+    }
+    r = &reqs[nreqs - 1];
+
+    return i < r->argc && r->argv[i].len == strlen(text)
+           && memcmp(r->argv[i].data, text, strlen(text)) == 0;
+}
+
+
+static ngx_str_t *
+arg(unsigned i, ngx_uint_t j)
+{
+    if (i >= nreqs || j >= reqs[i].argc) {
+        printf("FAIL: request %u has no argument %u after \"%s\"\n", i,
+               (unsigned) j, trace());
+        exit(1);
+    }
+
+    return &reqs[i].argv[j];
+}
+
+
+/* The token of the claim that is request i, as a string. */
+static void
+copy_token(char token[33], unsigned i)
+{
+    REQUIRE(ARG(i, 4).len == 32, "a token of %zu bytes", ARG(i, 4).len);
+    memcpy(token, ARG(i, 4).data, 33);
+}
+
+
+/* Answer the oldest request. */
+static void
+answer(ngx_int_t rc, ngx_autocert_kv_reply_t *reply)
+{
+    request_t  *r;
+
+    if (answered == nreqs) {
+        printf("FAIL: nothing to answer after \"%s\"\n", trace());
+        exit(1);
+    }
+
+    r = &reqs[answered++];
+    r->handler(r->data, rc, reply);
+}
+
+
+static void
+answer_none(void)
+{
+    answer(NGX_ERROR, NULL);
+}
+
+
+static void
+answer_value(ngx_uint_t type, const void *data, size_t len, int64_t num)
+{
+    u_char                          *copy;
+    static ngx_autocert_kv_reply_t   reply;
+
+    memset(&reply, 0, sizeof(reply));
+    reply.value.type = type;
+    reply.value.num = num;
+
+    copy = malloc(len + 1);
+    if (copy == NULL) {
+        abort();
+    }
+    if (data != NULL) {
+        memcpy(copy, data, len);
+        reply.value.str.data = copy;
+        reply.value.str.len = len;
+
+    } else if (type == NGX_AUTOCERT_KV_BULK) {
+        reply.value.nil = 1;
+    }
+
+    answer(NGX_OK, &reply);
+    free(copy);                 /* it is only valid in the handler */
+}
+
+
+static void
+answer_int(int64_t n)
+{
+    answer_value(NGX_AUTOCERT_KV_INTEGER, NULL, 0, n);
+}
+
+
+static void
+answer_nil(void)
+{
+    answer_value(NGX_AUTOCERT_KV_BULK, NULL, 0, 0);
+}
+
+
+static void
+answer_text(const char *text)
+{
+    answer_value(NGX_AUTOCERT_KV_BULK, text, strlen(text), 0);
+}
+
+
+static void
+answer_str(ngx_str_t *s)
+{
+    answer_value(NGX_AUTOCERT_KV_BULK, s->data, s->len, 0);
+}
+
+
+static void
+answer_error(const char *text)
+{
+    answer_value(NGX_AUTOCERT_KV_ERROR, text, strlen(text), 0);
+}
+
+
+static void
+answer_claim(int64_t mine, int64_t left)
+{
+    ngx_autocert_kv_reply_t  reply;
+
+    memset(&reply, 0, sizeof(reply));
+    reply.value.type = NGX_AUTOCERT_KV_ARRAY;
+    reply.nelts = 2;
+    reply.elts[0].type = NGX_AUTOCERT_KV_INTEGER;
+    reply.elts[0].num = mine;
+    reply.elts[1].type = NGX_AUTOCERT_KV_INTEGER;
+    reply.elts[1].num = left;
+
+    answer(NGX_OK, &reply);
+}
+
+
+static ngx_event_t *
+next_timer(void)
+{
+    ngx_rbtree_node_t  *node;
+
+    if (ngx_event_timer_rbtree.root == &sentinel) {
+        return NULL;
+    }
+
+    node = ngx_rbtree_min(ngx_event_timer_rbtree.root, &sentinel);
+    return ngx_rbtree_data(node, ngx_event_t, timer);
+}
+
+
+/* Let time pass and run what is due, as the event loop does. */
+static void
+pass(ngx_msec_t ms)
+{
+    ngx_event_t  *ev;
+
+    ngx_current_msec += ms;
+    clock_now.sec = NOW + ngx_current_msec / 1000;
+
+    while ((ev = next_timer()) != NULL
+           && (ngx_msec_int_t) (ev->timer.key - ngx_current_msec) <= 0)
+    {
+        ngx_rbtree_delete(&ngx_event_timer_rbtree, &ev->timer);
+        ev->timer_set = 0;
+        ev->timedout = 1;
+        ev->handler(ev);
+    }
+}
+
+
+static void
+handler(void *data, ngx_autocert_shared_rc_e rc)
+{
+    CHECK(data == &calls, "wrong data");
+    calls++;
+    result = rc;
+
+    if (destroy_in_handler) {
+        ngx_autocert_shared_destroy(sh);
+        sh = NULL;
+    }
+}
+
+
+static void
+new_job(void)
+{
+    ngx_pool_t  *pool;
+
+    pool = ngx_create_pool(1024, &test_log);
+    job = ngx_pcalloc(pool, sizeof(ngx_autocert_shared_job_t));
+    job->pool = pool;
+    job->handler = handler;
+    job->data = &calls;
+}
+
+
+/* An order that ends frees its pool. */
+static void
+free_job(void)
+{
+    if (job != NULL) {
+        ngx_destroy_pool(job->pool);
+        job = NULL;
+    }
+}
+
+
+static void
+start(void)
+{
+    unsigned    i;
+    ngx_uint_t  j;
+
+    for (i = 0; i < nreqs; i++) {
+        for (j = 0; j < reqs[i].argc; j++) {
+            free(reqs[i].argv[j].data);
+        }
+    }
+
+    nreqs = answered = aborted = 0;
+    is_down = fail_create = fail_request = fail_alloc = 0;
+    calls = destroy_in_handler = unwiped = 0;
+    result = NONE;
+    logged[0] = '\0';
+
+    pass(SECOND);
+
+    sh = ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle);
+    REQUIRE(sh != NULL, "no session");
+    new_job();
+}
+
+
+/* End a case. Nothing may stay behind, whatever the state was. */
+static void
+stop(void)
+{
+    ngx_autocert_shared_destroy(sh);
+    sh = NULL;
+    free_job();
+
+    CHECK(pools == 0, "%u pools left", pools);
+    CHECK(kv_live == 0, "client left");
+    CHECK(next_timer() == NULL, "timer left");
+    CHECK(unwiped == 0, "%u times key text in freed memory", unwiped);
+}
+
+
+static void
+claim(void)
+{
+    CHECK(ngx_autocert_shared_claim(sh, job, &ca, 0, &name) == NGX_OK,
+          "claim failed");
+}
+
+
+/* A claim that is ours, with this record (NULL: none). */
+static void
+claimed(ngx_str_t *record)
+{
+    claim();
+    answer_claim(1, 0);
+    if (record != NULL) {
+        answer_str(record);
+    } else {
+        answer_nil();
+    }
+    answer_nil();
+    REQUIRE(calls == 1, "handler ran %u times", calls);
+}
+
+
+/* Seal a record as another host would, from its own notBefore. */
+static ngx_str_t *
+record_of(const char *for_name, time_t not_before, ngx_autocert_seal_keys_t *k)
+{
+    u_char                      *p;
+    ngx_str_t                    prefix = ngx_string(PREFIX);
+    ngx_str_t                    who, store_key, out;
+    ngx_pool_t                  *pool;
+    ngx_autocert_seal_record_t   rec;
+    static u_char                text[4096];
+    static ngx_str_t             result_str;
+
+    pool = ngx_create_pool(1024, &test_log);
+    who.data = (u_char *) for_name;
+    who.len = strlen(for_name);
+
+    memset(&rec, 0, sizeof(rec));
+    rec.name = who;
+    rec.key = key_pem;
+    rec.chain = chain;
+    rec.header.not_before = not_before;
+    rec.header.not_after = not_before + 90 * DAY;
+
+    if (ngx_autocert_seal_store_key(pool, &prefix, NGX_AUTOCERT_SEAL_CERT, &ca,
+                                    0, &who, &store_key)
+        != NGX_OK
+        || ngx_autocert_seal(pool, k, NGX_AUTOCERT_SEAL_CERT, &store_key, &rec,
+                             &out)
+           != NGX_AUTOCERT_SEAL_OK
+        || out.len > sizeof(text))
+    {
+        printf("FAIL: cannot seal\n");
+        exit(1);
+    }
+
+    p = memcpy(text, out.data, out.len);
+    result_str.data = p;
+    result_str.len = out.len;
+    ngx_destroy_pool(pool);
+
+    return &result_str;
+}
+
+
+static void
+test_claim(void)
+{
+    char        first[33], own[33];
+    ngx_str_t  *r;
+
+    start();
+    claim();
+
+    /* the claim first: only then is the record read after it */
+    TRACE("cgf");
+    CHECK(reqs[0].argc == 6 && ARG(0, 2).data[0] == '1'
+          && ngx_strncmp(ARG(0, 3).data, "autocert:v1:claim:", 18) == 0
+          && ARG(0, 4).len == 32
+          && strspn((char *) ARG(0, 4).data, "0123456789abcdef") == 32
+          && strcmp((char *) ARG(0, 5).data, "90000") == 0,
+          "arguments of the claim");
+    CHECK(reqs[1].argc == 2
+          && ngx_strncmp(ARG(1, 1).data, "autocert:v1:cert:", 17) == 0,
+          "arguments of the record");
+    CHECK(reqs[2].argc == 2
+          && ngx_strncmp(ARG(2, 1).data, "autocert:v1:fails:", 18) == 0,
+          "arguments of the fail count");
+    copy_token(first, 0);
+
+    CHECK(ngx_autocert_shared_claim(sh, job, &ca, 0, &name) == NGX_BUSY,
+          "second job");
+    CHECK(!ngx_autocert_shared_held(sh), "held before the answer");
+
+    answer_claim(1, 0);
+    answer_nil();
+    CHECK(calls == 0, "handler ran before the last answer");
+    answer_nil();
+    CHECK(calls == 1 && result == ORDER, "result %u", result);
+    CHECK(job->seen.len == 0 && job->fails == 0, "nothing was there");
+    CHECK(ngx_autocert_shared_held(sh), "not held");
+    CHECK(ngx_autocert_shared_claim(sh, job, &ca, 0, &name) == NGX_BUSY,
+          "claim over a claim");
+    stop();
+
+    /* every session is another owner */
+    start();
+    r = record_of(NAME, NOW, &conf.keys);
+    claim();
+    copy_token(own, 0);
+    CHECK(strcmp(first, own) != 0, "two sessions with one token");
+    answer_claim(1, 0);
+    answer_str(r);
+    answer_text("3");
+    CHECK(result == RECORD && job->fails == 3, "result %u fails %u", result,
+          (unsigned) job->fails);
+    CHECK(job->rec.key.len == key_pem.len
+          && memcmp(job->rec.key.data, SECRET, key_pem.len) == 0
+          && job->rec.header.not_before == NOW, "record not open");
+    CHECK(job->seen.len == 16 && memcmp(job->seen.data, r->data + 11, 16) == 0,
+          "generation");
+    ngx_autocert_shared_release(sh);
+    CHECK(job->rec.key.len == 0, "record not wiped");
+    TRACE("cgfe");
+    CHECK(last_is(4, own) && last_is(5, "0"), "arguments of the release");
+    CHECK(!ngx_autocert_shared_held(sh) && next_timer() == NULL, "still held");
+    ngx_autocert_shared_release(sh);
+    TRACE("cgfe");
+    stop();
+}
+
+
+/* Answers of the type or size that nobody expects. */
+static void
+test_records(void)
+{
+    static u_char  big[128 * 1024 + 1];
+    unsigned       i, want;
+    ngx_str_t      r, *good;
+
+    static ngx_autocert_seal_keys_t  other;
+    static const struct {
+        const char  *what;
+        unsigned     rc;
+        size_t       seen;
+        unsigned     rejected;
+    } cases[] = {
+        { "good", RECORD, 16, 0 },
+        { "damaged", ORDER, 16, 1 },
+        { "for another name", ORDER, 16, 1 },
+        { "cut at 20", ORDER, 9, 1 },
+        { "cut at 5", ORDER, 0, 1 },
+        { "empty", ORDER, 0, 1 },
+        { "too large", ORDER, 16, 1 },
+        { "another key", FOREIGN, 16, 0 },
+        { "later version", FOREIGN, 16, 0 },
+        { "not a string", DOWN, 0, 0 },
+        { "an error", DOWN, 0, 0 },
+        { "no answer", DOWN, 0, 0 },
+        { "no memory", DOWN, 16, 0 },
+        { "short later version", FOREIGN, 0, 0 }
+    };
+
+    other = conf.keys;
+    memset(&other.key[0], 0x42, sizeof(other.key[0]));
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        start();
+        want = cases[i].rc;
+
+        good = record_of(i == 2 ? "example.org" : NAME, NOW,
+                         i == 7 ? &other : &conf.keys);
+        r = *good;
+
+        switch (i) {
+        case 1:
+            r.data[r.len - 1] ^= 1;
+            break;
+        case 3:
+            r.len = 20;
+            break;
+        case 4:
+            r.len = 5;
+            break;
+        case 5:
+            r.len = 0;
+            break;
+        case 6:
+            memcpy(big, r.data, r.len);
+            r.data = big;
+            r.len = sizeof(big);
+            break;
+        case 8:
+            r.data[2] = '2';
+            break;
+        case 13:
+            r.data[2] = '2';
+            r.len = 3;
+            break;
+        }
+
+        claim();
+        answer_claim(1, 0);
+
+        switch (i) {
+        case 9:
+            answer_int(1);
+            break;
+        case 10:
+            answer_error("NOPERM no");
+            break;
+        case 11:
+            answer_none();
+            break;
+        case 12:
+            fail_alloc = 1;
+            /* fall through */
+        default:
+            answer_str(&r);
+        }
+
+        CHECK(calls == 0, "%s: early", cases[i].what);
+        answer_text("2");
+
+        REQUIRE(calls == 1 && result == want, "%s: result %u", cases[i].what,
+                result);
+        CHECK(job->seen.len == cases[i].seen
+              && memcmp(job->seen.data, r.data + 11, job->seen.len) == 0,
+              "%s: %u bytes seen", cases[i].what, (unsigned) job->seen.len);
+        CHECK(count("was rejected") == cases[i].rejected, "%s: log \"%s\"",
+              cases[i].what, logged);
+
+        if (want == ORDER || want == RECORD) {
+            CHECK(ngx_autocert_shared_held(sh), "%s: not held", cases[i].what);
+            TRACE("cgf");
+
+        } else {
+            /* the claim went back, and the job is over */
+            CHECK(!ngx_autocert_shared_held(sh), "%s: held", cases[i].what);
+            TRACE("cgfe");
+            CHECK(last_is(5, "0"), "%s: not a release", cases[i].what);
+            free_job();
+        }
+        stop();
+    }
+}
+
+
+static void
+test_fails(void)
+{
+    unsigned    i;
+    ngx_str_t  *r;
+
+    static const struct {
+        const char  *text;
+        unsigned     want;
+    } cases[] = {
+        { "0", 0 }, { "7", 7 }, { "9999", 9999 }, { "10000", 9999 },
+        { "-1", 0 }, { "", 0 }, { "many", 0 },
+        { "99999999999999999999999", 0 }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        start();
+        claim();
+        answer_claim(1, 0);
+        answer_nil();
+        answer_text(cases[i].text);
+        CHECK(result == ORDER && job->fails == cases[i].want,
+              "\"%s\": result %u fails %u", cases[i].text, result,
+              (unsigned) job->fails);
+        stop();
+    }
+
+    /* no count, no order; the record was open already */
+    for (i = 0; i < 3; i++) {
+        start();
+        r = record_of(NAME, NOW, &conf.keys);
+        claim();
+        answer_claim(1, 0);
+        answer_str(r);
+        if (i == 0) {
+            answer_none();
+        } else if (i == 1) {
+            answer_error("NOPERM no");
+        } else {
+            answer_int(3);
+        }
+        CHECK(result == DOWN && job->rec.key.len == 0, "case %u: result %u", i,
+              result);
+        TRACE("cgfe");
+        stop();
+    }
+}
+
+
+static void
+test_busy(void)
+{
+    unsigned                 i;
+    ngx_str_t               *r;
+    ngx_autocert_kv_reply_t  reply;
+
+    static const struct {
+        int64_t     left;
+        ngx_msec_t  wait;
+    } cases[] = {
+        { 1234, 1234 }, { 0, 0 }, { -5, 0 },
+        { 86400000, 86400000 }, { (int64_t) 1 << 40, NGX_MAX_INT32_VALUE }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        start();
+        r = record_of(NAME, NOW, &conf.keys);
+        claim();
+        answer_claim(0, cases[i].left);
+        answer_str(r);
+        answer_text("1");
+        REQUIRE(result == BUSY && job->wait == cases[i].wait, "result %u wait %lu",
+                result, (unsigned long) job->wait);
+        CHECK(job->rec.key.len == 0, "record was opened");
+        CHECK(!ngx_autocert_shared_held(sh) && next_timer() == NULL, "held");
+        TRACE("cgf");       /* the claim of the other host is not touched */
+        free_job();
+        stop();
+        CHECK(nreqs == 3, "request at the end");
+    }
+
+    /* answers that say nothing: the claim may be ours, so end it */
+    for (i = 0; i < 6; i++) {
+        start();
+        claim();
+        memset(&reply, 0, sizeof(reply));
+        reply.value.type = NGX_AUTOCERT_KV_ARRAY;
+        reply.nelts = 2;
+        reply.elts[0].type = NGX_AUTOCERT_KV_INTEGER;
+        reply.elts[0].num = 1;
+        reply.elts[1].type = NGX_AUTOCERT_KV_INTEGER;
+
+        switch (i) {
+        case 0:
+            reply.nelts = 1;
+            break;
+        case 1:
+            reply.elts[0].type = NGX_AUTOCERT_KV_STATUS;
+            break;
+        case 2:
+            reply.elts[1].type = NGX_AUTOCERT_KV_BULK;
+            break;
+        case 3:
+            reply.value.nil = 1;
+            break;
+        case 4:
+            reply.elts[0].num = 2;
+            break;
+        default:
+            reply.value.type = NGX_AUTOCERT_KV_INTEGER;
+        }
+
+        answer(NGX_OK, &reply);
+        answer_nil();
+        answer_nil();
+        CHECK(result == DOWN, "case %u: result %u", i, result);
+        TRACE("cgfe");
+        stop();
+    }
+}
+
+
+static void
+test_down(void)
+{
+    unsigned  i;
+
+    start();
+    is_down = 1;
+    CHECK(ngx_autocert_shared_down(sh), "not down");
+    REQUIRE(ngx_autocert_shared_claim(sh, job, &ca, 0, &name) == NGX_DECLINED,
+            "claim while down");
+    free_job();
+    new_job();
+    is_down = 0;
+    CHECK(!ngx_autocert_shared_down(sh), "still down");
+
+    fail_request = 1;
+    CHECK(ngx_autocert_shared_claim(sh, job, &ca, 0, &name) == NGX_ERROR,
+          "claim that cannot be sent");
+
+    for (i = 1; i <= 2; i++) {
+        fail_alloc = i;
+        CHECK(ngx_autocert_shared_claim(sh, job, &ca, 0, &name) == NGX_ERROR,
+              "claim without memory");
+    }
+    fail_alloc = 0;
+    TRACE("");
+    CHECK(calls == 0, "handler ran");
+
+    /* The answer is lost. The claim may be ours, and the token takes it. */
+    claim();
+    answer_none();
+    answer_none();
+    is_down = 1;
+    answer_none();
+    CHECK(calls == 1 && result == DOWN, "result %u", result);
+    is_down = 0;
+    TRACE("cgf");
+    claim();
+    TRACE("cgfcgf");
+    CHECK(strcmp((char *) ARG(0, 4).data, (char *) ARG(3, 4).data)
+          == 0, "another token");
+    answer_claim(1, 0);
+    answer_nil();
+    answer_nil();
+    CHECK(calls == 2 && result == ORDER, "result %u", result);
+    stop();
+
+    /* only a part of the requests could be sent */
+    for (i = 2; i <= 3; i++) {
+        start();
+        fail_request = i;
+        claim();
+        CHECK(calls == 0, "handler ran inside");
+        answer_claim(1, 0);
+        if (i == 3) {
+            answer_nil();
+        }
+        CHECK(calls == 1 && result == DOWN, "request %u: result %u", i, result);
+        CHECK(!ngx_autocert_shared_held(sh), "held");
+        TRACE(i == 2 ? "ce" : "cge");
+        stop();
+    }
+}
+
+
+static void
+test_busy_after_enqueue_failure(void)
+{
+    unsigned  i, unavailable;
+
+    for (i = 2; i <= 3; i++) {
+        for (unavailable = 0; unavailable <= 1; unavailable++) {
+            start();
+            fail_request = i;
+            claim();
+            CHECK(calls == 0, "claim handler ran inside enqueue");
+            if (unavailable) {
+                answer_none();
+            } else {
+                answer_claim(0, 1234);
+            }
+            if (i == 3) {
+                answer_none();
+            }
+            CHECK(calls == 1 && result == (unavailable ? DOWN : BUSY),
+                  "request %u: result %u without claim %u", i, result,
+                  unavailable);
+            CHECK(job->wait == (unavailable ? 0u : 1234u),
+                  "request %u: wait %lu", i, (unsigned long) job->wait);
+            CHECK(!ngx_autocert_shared_held(sh) && next_timer() == NULL,
+                  "request %u: claim held", i);
+            if (unavailable) {
+                TRACE(i == 2 ? "ce" : "cge");
+            } else {
+                TRACE(i == 2 ? "c" : "cg");
+            }
+            stop();
+        }
+    }
+}
+
+
+static void
+test_create(void)
+{
+    unsigned  i;
+
+    start();
+    stop();
+    TRACE("");
+
+    fail_create = 1;
+    CHECK(ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle)
+          == NULL, "session without a client");
+    fail_create = 0;
+
+    for (i = 1; i <= 4; i++) {
+        fail_alloc = i;
+        CHECK(ngx_autocert_shared_create(&cycle, &conf,
+                                         (ngx_resolver_t *) &cycle)
+              == NULL, "session without memory");
+    }
+    fail_alloc = 0;
+
+    i = conf.keys.n;
+    conf.keys.n = 0;
+    CHECK(ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle)
+          == NULL, "session without a key");
+    conf.keys.n = i;
+
+    CHECK(pools == 0 && kv_live == 0, "something left");
+    ngx_autocert_shared_destroy(NULL);
+}
+
+
+static void
+test_extend(void)
+{
+    /* the time counts from the sending, not from the answer */
+    start();
+    claim();
+    pass(4 * SECOND);
+    answer_claim(1, 0);
+    answer_nil();
+    answer_nil();
+    pass(20 * SECOND);
+    TRACE("cgfx");
+    CHECK(last_is(4, (char *) ARG(0, 4).data) && last_is(5, "90000")
+          && strcmp((char *) ARG(3, 3).data,
+                    (char *) ARG(0, 3).data)
+             == 0, "arguments of the renewal");
+
+    pass(20 * SECOND);
+    TRACE("cgfx");                  /* one at a time */
+    answer_none();
+    pass(20 * SECOND);
+    TRACE("cgfxx");                 /* and again after a failure */
+    answer_error("LOADING wait");
+    pass(11 * SECOND - 1);
+    CHECK(ngx_autocert_shared_held(sh), "lost too early");
+    pass(1);
+    CHECK(!ngx_autocert_shared_held(sh), "held after 75 s");
+
+    /* the store was only away: the claim was ours all the time */
+    pass(9 * SECOND);
+    TRACE("cgfxxx");
+    pass(4 * SECOND);
+    answer_int(1);
+    CHECK(ngx_autocert_shared_held(sh), "not held after a renewal");
+    pass(71 * SECOND - 1);
+    CHECK(ngx_autocert_shared_held(sh), "lost too early");
+    pass(1);
+    CHECK(!ngx_autocert_shared_held(sh), "held after 75 s");
+    stop();
+
+    /* taken by another host: hands off */
+    start();
+    claimed(NULL);
+    pass(20 * SECOND);
+    answer_int(0);
+    CHECK(!ngx_autocert_shared_held(sh) && next_timer() == NULL, "not lost");
+    ngx_autocert_shared_hold(sh, 60 * SECOND, 1);
+    TRACE("cgfx");
+    free_job();
+    new_job();
+    calls = 0;
+    claim();
+    answer_claim(1, 0);
+    answer_nil();
+    answer_nil();
+    CHECK(ngx_autocert_shared_held(sh), "the next claim is not held");
+    stop();
+
+    /* an answer about the last claim says nothing about this one */
+    start();
+    claimed(NULL);
+    pass(20 * SECOND);
+    ngx_autocert_shared_release(sh);
+    free_job();
+    new_job();
+    calls = 0;
+    claim();
+    TRACE("cgfxecgf");
+    answer_int(0);
+    answer_int(1);
+    answer_claim(1, 0);
+    answer_nil();
+    answer_nil();
+    CHECK(calls == 1 && ngx_autocert_shared_held(sh), "lost by an old answer");
+    stop();
+}
+
+
+static void
+test_hold(void)
+{
+    unsigned  i;
+
+    static const struct {
+        ngx_msec_t   ms;
+        unsigned     fails;
+        const char  *count, *count_ttl, *hold;
+    } cases[] = {
+        { 60 * SECOND, 1, "1", "7200000", "60000" },
+        { 3600 * SECOND, 9, "9", "7200000", "3600000" },
+        { DAY * SECOND, 20000, "9999", "90000000", "86400000" },
+        { 0, 2, "2", "7200000", "0" }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        start();
+        claimed(NULL);
+        ngx_autocert_shared_hold(sh, cases[i].ms, cases[i].fails);
+        free_job();
+        TRACE("cgfh");
+        CHECK(last_is(2, "2")
+              && ngx_strncmp(ARG(3, 3).data, "autocert:v1:claim:", 18) == 0
+              && ngx_strncmp(ARG(3, 4).data, "autocert:v1:fails:", 18) == 0
+              && ngx_strcmp(ARG(3, 5).data, ARG(0, 4).data) == 0
+              && last_is(6, cases[i].hold) && last_is(7, cases[i].count)
+              && last_is(8, cases[i].count_ttl), "case %u: hold arguments", i);
+        CHECK(!ngx_autocert_shared_held(sh), "held");
+        answer_int(i % 2);          /* ownership may have changed */
+        stop();
+        CHECK(nreqs == 4, "release after a hold");
+    }
+}
+
+
+static void
+publish(ngx_int_t want)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_autocert_shared_publish(sh, job, &key_pem, &chain, NOW,
+                                     NOW + 90 * DAY);
+    REQUIRE(rc == want, "publish: %d", (int) rc);
+    free_job();             /* the order ends at once */
+}
+
+
+static void
+test_publish(void)
+{
+    char                         ttl[32];
+    ngx_str_t                   *old;
+    ngx_pool_t                  *pool;
+    ngx_autocert_seal_record_t   rec;
+
+    start();
+    old = record_of(NAME, NOW - 60 * DAY, &conf.keys);
+    claimed(old);
+    CHECK(result == RECORD, "result %u", result);
+    publish(NGX_OK);
+    TRACE("cgfp");
+
+    CHECK(reqs[3].argc == 9 && last_is(7, "1")
+          && strcmp((char *) ARG(3, 3).data,
+                    (char *) ARG(1, 1).data)
+             == 0
+          && ARG(3, 4).len == 16
+          && memcmp(ARG(3, 4).data, old->data + 11, 16) == 0
+          && ARG(3, 8).len == 11
+          && memcmp(ARG(3, 8).data, old->data, 11) == 0,
+          "arguments of the publish");
+    snprintf(ttl, sizeof(ttl), "%lld",
+             (long long) (NOW + 91 * DAY - ngx_time()) * 1000);
+    CHECK(last_is(6, ttl), "lives %s", ARG(3, 6).data);
+
+    pool = ngx_create_pool(1024, &test_log);
+    CHECK(ngx_autocert_seal_open(pool, &conf.keys, NGX_AUTOCERT_SEAL_CERT,
+                                 &ARG(3, 3), &name, &ARG(3, 5),
+                                 &rec)
+          == NGX_AUTOCERT_SEAL_OK, "record does not open");
+    CHECK(rec.header.not_before == NOW
+          && rec.header.not_after == NOW + 90 * DAY
+          && rec.key.len == key_pem.len && rec.chain.len == chain.len
+          && memcmp(rec.key.data, SECRET, key_pem.len) == 0
+          && memcmp(rec.chain.data, CHAIN, chain.len) == 0, "wrong record");
+    ngx_autocert_seal_wipe(&rec);
+    ngx_destroy_pool(pool);
+
+    /* the claim stays until the store has answered */
+    new_job();
+    CHECK(ngx_autocert_shared_publishing(sh)
+          && ngx_autocert_shared_claim(sh, job, &ca, 0, &name) == NGX_BUSY,
+          "claim while publishing");
+    ngx_autocert_shared_release(sh);
+    pass(20 * SECOND);
+    TRACE("cgfpx");
+    answer_int(1);
+    TRACE("cgfpxd");
+    CHECK(count("published to the shared store") == 1, "log \"%s\"", logged);
+    answer_int(1);
+    answer_int(1);
+    CHECK(calls == 1, "handler ran again");
+    CHECK(!ngx_autocert_shared_publishing(sh)
+          && ngx_autocert_shared_claim(sh, job, &ca, 0, &name) == NGX_OK,
+          "no claim after publishing");
+    CHECK(!ngx_autocert_shared_publishing(sh), "a claim is no publish");
+    stop();
+}
+
+
+static void
+test_observed_record(void)
+{
+    start();
+    claimed(record_of(NAME, NOW + 1, &conf.keys));
+    CHECK(result == RECORD, "an observed certificate");
+    ngx_autocert_seal_wipe(&job->rec);  /* the driver has consumed the PEM */
+    publish(NGX_OK);
+    TRACE("cgfd");
+    CHECK(count("has a newer certificate") == 1
+          && !ngx_autocert_shared_publishing(sh), "newer record was replaced");
+    answer_int(1);
+    stop();
+
+    start();
+    claimed(record_of(NAME, NOW + 1, &conf.keys));
+    CHECK(result == RECORD, "an observed certificate");
+    ngx_autocert_seal_wipe(&job->rec);
+    job->seen_usable = 0;           /* the driver rejected the certificate */
+    publish(NGX_OK);
+    TRACE("cgfp");
+    CHECK(ARG(3, 4).len == NGX_AUTOCERT_SEAL_GENERATION_LEN,
+          "replacement lost the generation check");
+    answer_int(1);
+    TRACE("cgfpd");
+    answer_int(1);
+    stop();
+}
+
+
+/* Whether request i names the claim of request 0, and its token there. */
+static int
+ends_claim(unsigned i, ngx_uint_t token)
+{
+    return reqs[i].argc == 6
+           && strcmp((char *) ARG(i, 3).data, (char *) ARG(0, 3).data) == 0
+           && strcmp((char *) ARG(i, token).data, (char *) ARG(0, 4).data) == 0;
+}
+
+
+/* Only a certificate in the store ends the row of failures. */
+static void
+test_failure_count(void)
+{
+    /* published: claim and count go in one request, under our token */
+    start();
+    claim();
+    answer_claim(1, 0);
+    answer_nil();
+    answer_text("3");
+    CHECK(result == ORDER && job->fails == 3, "fails %u",
+          (unsigned) job->fails);
+    publish(NGX_OK);
+    answer_int(1);
+    REQUIRE(nreqs == 5, "end of a publish: \"%s\"", trace());
+    CHECK(last_is(2, "2") && last_is(4, (char *) ARG(2, 1).data)
+          && ends_claim(4, 5), "the count stays after a publish: \"%s\"",
+          trace());
+    answer_int(0);                  /* another host has it by now */
+    CHECK(nreqs == 5 && !ngx_autocert_shared_publishing(sh),
+          "a second try to clear the count");
+    stop();
+
+    /* cancelled: no certificate, so the end names the claim only */
+    start();
+    claimed(NULL);
+    ngx_autocert_shared_release(sh);
+    TRACE("cgfe");
+    CHECK(last_is(2, "1") && last_is(5, "0") && ends_claim(3, 4),
+          "a cancel touches the count");
+    stop();
+
+    /* lost while the record is on its way: claim and count are of others */
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    pass(20 * SECOND);
+    TRACE("cgfpx");
+    answer_none();                  /* the publish waits for the next tick */
+    answer_int(0);
+    TRACE("cgfpx");
+    CHECK(!ngx_autocert_shared_publishing(sh), "publishes without a claim");
+    stop();
+    TRACE("cgfpx");
+}
+
+
+static void
+test_conflict(void)
+{
+    unsigned    i;
+    u_char      ours[16];
+    ngx_str_t   mine, *r;
+
+    static ngx_autocert_seal_keys_t  other;
+
+    /* ours is newer: again, over the record that is there now */
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    CHECK(reqs[3].argc == 9 && ARG(3, 4).len == 0 && last_is(7, "0")
+          && last_is(8, ""),
+          "missing record binds absent, not a present empty generation");
+    answer_int(0);
+    TRACE("cgfpg");
+    r = record_of(NAME, NOW - DAY, &conf.keys);
+    answer_str(r);
+    TRACE("cgfpgp");
+    CHECK(reqs[5].argc == 9 && last_is(7, "1")
+          && ARG(5, 8).len == 11
+          && memcmp(ARG(5, 8).data, r->data, 11) == 0
+          && ARG(5, 4).len == 16
+          && memcmp(ARG(5, 4).data, r->data + 11, 16) == 0
+          && ARG(5, 5).len == ARG(3, 5).len
+          && memcmp(ARG(5, 5).data, ARG(3, 5).data,
+                    ARG(3, 5).len)
+             == 0, "second publish");
+    answer_int(1);
+    TRACE("cgfpgpd");
+    CHECK(count("published to the shared store") == 1, "log \"%s\"", logged);
+    stop();
+
+    /* three times is enough */
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    for (i = 0; i < 2; i++) {
+        answer_int(0);
+        answer_str(record_of(NAME, NOW - DAY + (time_t) i, &conf.keys));
+    }
+    answer_int(0);
+    TRACE("cgfpgpgpe");
+    CHECK(count("keeps changing") == 1, "log \"%s\"", logged);
+    stop();
+
+    /* theirs is newer */
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    answer_int(0);
+    answer_str(record_of(NAME, NOW + 1, &conf.keys));
+    TRACE("cgfpgd");
+    CHECK(count("has a newer certificate") == 1, "log \"%s\"", logged);
+    stop();
+
+    /* gone, or bad */
+    for (i = 0; i < 4; i++) {
+        start();
+        claimed(NULL);
+        publish(NGX_OK);
+        answer_int(0);
+        if (i == 0) {
+            answer_nil();
+        } else if (i == 1) {
+            answer_text("AC1 this is not a record");
+        } else {
+            answer_text(i == 2 ? "AC1" : "");
+        }
+        TRACE("cgfpgp");
+        CHECK(ARG(5, 4).len == (i == 1 ? 13 : 0), "seen %u",
+              (unsigned) ARG(5, 4).len);
+        CHECK(reqs[5].argc == 9 && last_is(7, i == 0 ? "0" : "1"),
+              "reread binds actual presence, including empty and short bad");
+        CHECK(last_is(8, i == 0 || i == 3 ? ""
+                        : i == 2 ? "AC1" : "AC1 this is"),
+              "reread binds its format/key prefix too");
+        stop();
+    }
+
+    /* of another key: leave it alone */
+    other = conf.keys;
+    memset(&other.key[0], 0x42, sizeof(other.key[0]));
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    answer_int(0);
+    answer_str(record_of(NAME, NOW - DAY, &other));
+    TRACE("cgfpge");
+    CHECK(count("of another key") == 1, "log \"%s\"", logged);
+    stop();
+
+    /* A short future version after a nil observation is protected too. */
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    answer_int(0);
+    answer_text("AC2");
+    TRACE("cgfpge");
+    CHECK(!ngx_autocert_shared_publishing(sh)
+          && !ngx_autocert_shared_held(sh)
+          && count("of another key") == 1 && count("was rejected") == 0,
+          "short foreign record ends publication and releases only our claim");
+    stop();
+
+    /* A short or empty damaged value was actually observed, not absent. */
+    for (i = 0; i < 2; i++) {
+        start();
+        mine.data = (u_char *) (i == 0 ? "AC1" : "");
+        mine.len = i == 0 ? 3 : 0;
+        claimed(&mine);
+        publish(NGX_OK);
+        CHECK(reqs[3].argc == 9 && last_is(7, "1")
+              && last_is(8, i == 0 ? "AC1" : "")
+              && ARG(3, 4).len == 0,
+              "initial observed short/empty record keeps presence and prefix");
+        free_job();
+        answer_int(1);
+        TRACE("cgfpd");
+        stop();
+    }
+
+    /* the record had arrived, only the answer was lost */
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    answer_none();
+    TRACE("cgfp");
+    CHECK(ngx_autocert_shared_held(sh), "claim given up");
+    pass(20 * SECOND);
+    TRACE("cgfpxp");
+    CHECK(reqs[5].argc == 9 && last_is(7, "0") && last_is(8, ""),
+          "lost-reply retry owns the original nil observation");
+    answer_int(1);
+    answer_int(0);
+    mine = ARG(3, 5);
+    REQUIRE(mine.len >= 11 + 16, "a record of %zu bytes", mine.len);
+    memcpy(ours, mine.data + 11, 16);
+    answer_str(&mine);
+    TRACE("cgfpxpgd");
+    CHECK(count("published to the shared store") == 1
+          && count("newer") == 0, "log \"%s\"", logged);
+    stop();
+}
+
+
+static void
+test_publish_fails(void)
+{
+    char        ttl[32];
+    time_t      end;
+    unsigned    i;
+    ngx_int_t   rc;
+    ngx_str_t   large;
+
+    /* The store is full: it renews the claim and refuses the record. */
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    answer_error("OOM command not allowed");
+    for (i = 0; i < 3; i++) {
+        CHECK(ngx_autocert_shared_held(sh), "gave up after %u", i + 1);
+        pass(20 * SECOND);
+        snprintf(ttl, sizeof(ttl), "%lld",
+                 (long long) (NOW + 91 * DAY - ngx_time()) * 1000);
+        CHECK(last_is(6, ttl), "retry lives %s", ARG(nreqs - 1, 6).data);
+        answer_int(1);
+        answer_error("OOM command not allowed");
+    }
+    TRACE("cgfpxpxpxp");            /* no release: it may have arrived */
+    CHECK(!ngx_autocert_shared_held(sh) && next_timer() == NULL, "held");
+    CHECK(count("could not be published") == 1 && count("\"OOM\"") == 1,
+          "log \"%s\"", logged);
+    new_job();
+    CHECK(ngx_autocert_shared_claim(sh, job, &ca, 0, &name) == NGX_OK,
+          "the session is stuck");
+    stop();
+
+    /* An unanswered publish is no longer retried at its retention deadline. */
+    start();
+    claimed(NULL);
+    end = ngx_time() - DAY + 20;
+    rc = ngx_autocert_shared_publish(sh, job, &key_pem, &chain, end - DAY, end);
+    REQUIRE(rc == NGX_OK, "publish before retention deadline: %d", (int) rc);
+    free_job();
+    CHECK(last_is(6, "20000"), "initial retention");
+    answer_none();
+    pass(20 * SECOND);
+    TRACE("cgfpx");
+    answer_int(1);
+    CHECK(!ngx_autocert_shared_publishing(sh) && !ngx_autocert_shared_held(sh)
+          && next_timer() == NULL, "publish continued past its retention");
+    stop();
+
+    /* the step that failed is the one that is repeated */
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    answer_int(0);
+    answer_none();
+    pass(20 * SECOND);
+    TRACE("cgfpgxg");
+    answer_int(1);
+    fail_alloc = 1;
+    answer_nil();
+    pass(20 * SECOND);
+    TRACE("cgfpgxgxg");
+    stop();
+
+    /* the store is away for longer than the claim lives */
+    start();
+    claimed(NULL);
+    is_down = 1;
+    publish(NGX_OK);
+    pass(20 * SECOND);
+    pass(20 * SECOND);
+    CHECK(ngx_autocert_shared_held(sh), "gave up early");
+    pass(35 * SECOND);
+    CHECK(!ngx_autocert_shared_held(sh) && next_timer() == NULL, "held");
+    CHECK(count("could not be published") == 1, "log \"%s\"", logged);
+    is_down = 0;
+    TRACE("cgf");
+    stop();
+
+    /* the claim goes while the publish waits for the next tick */
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    answer_none();
+    is_down = 1;
+    pass(20 * SECOND);
+    is_down = 0;
+    pass(20 * SECOND);
+    TRACE("cgfpxp");
+    answer_int(0);
+    TRACE("cgfpxp");
+    CHECK(count("could not be published") == 0, "log \"%s\"", logged);
+    answer_none();
+    CHECK(count("could not be published") == 1, "log \"%s\"", logged);
+    stop();
+
+    /* lost after finalize: the certificate is there, so publish it */
+    start();
+    claimed(NULL);
+    pass(20 * SECOND);
+    answer_int(0);
+    publish(NGX_OK);
+    TRACE("cgfxp");
+    answer_int(1);
+    TRACE("cgfxp");
+    CHECK(count("published to the shared store") == 1, "log \"%s\"", logged);
+    stop();
+
+    /* cannot be sealed */
+    large.len = 128 * 1024;
+    large.data = calloc(1, large.len);
+    if (large.data == NULL) {
+        abort();
+    }
+
+    start();
+    claimed(NULL);
+    rc = ngx_autocert_shared_publish(sh, job, &key_pem, &large, NOW,
+                                     NOW + 90 * DAY);
+    CHECK(rc == NGX_DECLINED, "too large: %d", (int) rc);
+    TRACE("cgfe");
+    CHECK(ngx_autocert_shared_publish(sh, job, &key_pem, &chain, NOW,
+                                      NOW + 90 * DAY)
+          == NGX_ERROR, "publish without a claim");
+    TRACE("cgfe");
+    stop();
+    free(large.data);
+
+    start();
+    claimed(NULL);
+    rc = ngx_autocert_shared_publish(sh, job, &key_pem, &chain, NOW - 90 * DAY,
+                                     NOW - DAY);
+    CHECK(rc == NGX_ERROR, "ended: %d", (int) rc);
+    TRACE("cgfe");
+    stop();
+
+    for (i = 1; i <= 7; i++) {
+        start();
+        claimed(record_of(NAME, NOW - DAY, &conf.keys));
+        fail_alloc = i;
+        publish(NGX_ERROR);
+        TRACE("cgfe");
+        stop();
+    }
+}
+
+
+/* The end of the worker, in every state. */
+static void
+test_destroy(void)
+{
+    /* no answer yet, so the claim may be ours */
+    start();
+    claim();
+    stop();
+    TRACE("cgfe");
+    CHECK(last_is(5, "0") && calls == 0 && aborted == 4, "%u aborted", aborted);
+
+    start();
+    claim();
+    answer_claim(1, 0);
+    answer_str(record_of(NAME, NOW, &conf.keys));
+    stop();                         /* wipes the open record */
+    TRACE("cgfe");
+    CHECK(calls == 0, "handler ran");
+
+    start();
+    claimed(record_of(NAME, NOW, &conf.keys));
+    pass(20 * SECOND);
+    stop();
+    TRACE("cgfxe");
+
+    start();
+    claimed(NULL);
+    pass(20 * SECOND);
+    answer_int(0);
+    stop();
+    TRACE("cgfx");
+
+    /* another host would order at once if the record did not arrive */
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    stop();
+    TRACE("cgfp");
+
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    answer_none();
+    stop();
+    TRACE("cgfp");
+
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    answer_int(0);
+    stop();
+    TRACE("cgfpg");
+
+    start();
+    claimed(NULL);
+    ngx_autocert_shared_release(sh);
+    stop();
+    TRACE("cgfe");
+
+    start();
+    claimed(NULL);
+    ngx_autocert_shared_hold(sh, SECOND, 1);
+    stop();
+    TRACE("cgfh");
+
+    /* from inside the handler */
+    start();
+    destroy_in_handler = 1;
+    claimed(NULL);
+    CHECK(result == ORDER, "result %u", result);
+    stop();
+    TRACE("cgfe");
+}
+
+
+static void
+test_error_log(void)
+{
+    unsigned  i;
+    char      text[32];
+
+    start();
+    claimed(NULL);
+    for (i = 0; i < 3; i++) {
+        pass(20 * SECOND);
+        answer_error("NOPERM hunter2");
+    }
+    CHECK(count("\"NOPERM\"") == 1 && count("hunter2") == 0, "log \"%s\"",
+          logged);
+    pass(3600 * SECOND);
+    answer_error("NOPERM hunter2");
+    CHECK(count("\"NOPERM\"") == 2, "log \"%s\"", logged);
+
+    /* a server that makes up codes cannot fill the log */
+    for (i = 0; i < 20; i++) {
+        snprintf(text, sizeof(text), "CODE%c no", (char) ('A' + i));
+        pass(20 * SECOND);
+        answer_error(text);
+    }
+    CHECK(count("answered with error") == 9, "%u lines",
+          count("answered with error"));
+    stop();
+}
+
+
+static void
+test_log_capacity(void)
+{
+    char  text[sizeof(logged) + 1];
+
+    logged[0] = '\0';
+    ngx_log_error(NGX_LOG_INFO, &test_log, 0, "first");
+    CHECK(strcmp(logged, "first\n") == 0, "short log line was changed");
+
+    memset(text, 'x', sizeof(text) - 1);
+    text[sizeof(text) - 1] = '\0';
+        ngx_log_error(NGX_LOG_INFO, &test_log, 0, "%s", text);
+    REQUIRE(memchr(logged, '\0', sizeof(logged)) == logged + sizeof(logged) - 1,
+            "full log is not terminated within the buffer");
+    CHECK(logged[sizeof(logged) - 2] == '\n', "full log lacks its final newline");
+    CHECK(memcmp(logged, "first\n", sizeof("first\n") - 1) == 0,
+          "full log did not preserve the first line");
+
+    memcpy(text, logged, sizeof(logged));
+    ngx_log_error(NGX_LOG_INFO, &test_log, 0, "ignored");
+    CHECK(memcmp(text, logged, sizeof(logged)) == 0, "full log changed");
+}
+
+
+typedef struct {
+    unsigned   calls;
+    ngx_int_t  rc;
+    unsigned   destroy;
+} add_result_t;
+
+
+typedef struct {
+    unsigned    calls;
+    unsigned    destroy;
+    ngx_uint_t  n;
+    ngx_uint_t  challenge[ANSWERS_MAX];
+    time_t      expires[ANSWERS_MAX];
+    char        names[ANSWERS_MAX][254];
+    char        keyauth[ANSWERS_MAX][174];
+} watch_result_t;
+
+
+static void
+add_done(void *data, ngx_int_t rc)
+{
+    add_result_t  *result = data;
+
+    result->calls++;
+    result->rc = rc;
+    if (result->destroy) {
+        ngx_autocert_shared_destroy(sh);
+        sh = NULL;
+    }
+}
+
+
+static void
+watch_done(void *data, ngx_uint_t n, ngx_autocert_shared_answer_t *answers)
+{
+    watch_result_t  *seen = data;
+    ngx_uint_t       i;
+
+    seen->calls++;
+    seen->n = n;
+    CHECK(n <= ANSWERS_MAX, "watch returned %lu answers", (unsigned long) n);
+    if (seen->destroy) {
+        ngx_autocert_shared_destroy(sh);
+        sh = NULL;
+    }
+
+    for (i = 0; i < n && i < ANSWERS_MAX; i++) {
+        CHECK(answers[i].name.len < sizeof(seen->names[i])
+              && answers[i].keyauth.len < sizeof(seen->keyauth[i]),
+              "watch returned oversized fields");
+        /* A length that takes in a NUL would pass the strcmp() checks. */
+        CHECK(memchr(answers[i].name.data, '\0', answers[i].name.len) == NULL
+              && memchr(answers[i].keyauth.data, '\0',
+                        answers[i].keyauth.len) == NULL,
+              "watch returned a field with a NUL inside its length");
+        snprintf(seen->names[i], sizeof(seen->names[i]), "%.*s",
+                 (int) answers[i].name.len, (char *) answers[i].name.data);
+        snprintf(seen->keyauth[i], sizeof(seen->keyauth[i]), "%.*s",
+                 (int) answers[i].keyauth.len, (char *) answers[i].keyauth.data);
+        seen->challenge[i] = answers[i].challenge;
+        seen->expires[i] = answers[i].not_after;
+    }
+}
+
+
+static ngx_str_t
+str(const char *text)
+{
+    ngx_str_t  value;
+
+    value.data = (u_char *) text;
+    value.len = strlen(text);
+    return value;
+}
+
+
+static ngx_str_t
+challenge_record(ngx_pool_t *pool, const char *store_key, const char *domain,
+    const char *keyauth, const char *type, time_t begins, time_t ends,
+    ngx_autocert_seal_keys_t *keys)
+{
+    ngx_str_t                   key, out;
+    ngx_autocert_seal_record_t  rec;
+
+    memset(&rec, 0, sizeof(rec));
+    rec.name = str(domain);
+    rec.key = str(keyauth);
+    rec.chain = str(type);
+    rec.header.not_before = begins;
+    rec.header.not_after = ends;
+    key = str(store_key);
+
+    if (ngx_autocert_seal(pool, keys, NGX_AUTOCERT_SEAL_ANSWER, &key, &rec, &out)
+        != NGX_AUTOCERT_SEAL_OK)
+    {
+        printf("FAIL: cannot seal challenge fixture\n");
+        exit(1);
+    }
+    return out;
+}
+
+
+static ngx_int_t
+add_challenge(const char *domain, ngx_uint_t type, add_result_t *result,
+    ngx_uint_t *id)
+{
+    ngx_autocert_shared_answer_t  item = { 0 };
+
+    item.name = str(domain);
+    item.keyauth = str(OWN_KEYAUTH);
+    item.challenge = type;
+    return ngx_autocert_shared_answer_add(sh, &item, add_done, result, id);
+}
+
+
+static void
+answer_list(ngx_int_t status, ngx_uint_t n, ngx_str_t *records)
+{
+    ngx_uint_t               i;
+    ngx_autocert_kv_reply_t  reply;
+
+    memset(&reply, 0, sizeof(reply));
+    reply.value.type = NGX_AUTOCERT_KV_ARRAY;
+    if (status >= 0) {
+        reply.elts[0].type = NGX_AUTOCERT_KV_INTEGER;
+        reply.elts[0].num = status;
+        reply.nelts = 1;
+    }
+
+    for (i = 0; i < n; i++) {
+        reply.elts[reply.nelts].type = NGX_AUTOCERT_KV_BULK;
+        reply.elts[reply.nelts++].str = records[i];
+    }
+
+    answer(NGX_OK, &reply);
+}
+
+
+static void
+test_challenge_lifecycle(void)
+{
+    ngx_uint_t                    id;
+    ngx_str_t                     member, key;
+    ngx_pool_t                   *pool;
+    ngx_autocert_seal_record_t    rec;
+    add_result_t                  added = { 0 };
+    watch_result_t                seen = { 0 };
+
+    start();
+    ngx_autocert_shared_watch(sh, watch_done, &seen);
+    TRACE("r");
+    CHECK(last_is(0, "EVAL") && last_is(2, "1") && last_is(3, CHAL_KEY)
+          && last_is(4, "64"), "wrong read arguments");
+    answer_list(NGX_DECLINED, 0, NULL);
+    CHECK(seen.calls == 1 && seen.n == 0, "empty read was not delivered");
+
+    REQUIRE(add_challenge(NAME, ALPN_01, &added, &id) == NGX_OK, "add failed");
+    TRACE("ra");
+    CHECK(id != 0 && added.calls == 0, "add must return an id before completion");
+    CHECK(last_is(0, "EVAL") && last_is(2, "1") && last_is(3, CHAL_KEY)
+          && last_is(5, "90000") && last_is(6, "64"), "wrong add arguments");
+    member = ARG(1, 4);
+    pool = ngx_create_pool(1024, &test_log);
+    key = str(CHAL_KEY);
+    CHECK(ngx_autocert_seal_open(pool, &conf.keys, NGX_AUTOCERT_SEAL_ANSWER,
+                                &key, &name, &member, &rec)
+          == NGX_AUTOCERT_SEAL_OK, "add did not seal its challenge member");
+    CHECK(rec.header.not_before == (time_t) ngx_time()
+          && rec.header.not_after == (time_t) ngx_time() + 600,
+          "add did not authenticate the 600-second lifetime");
+    CHECK(rec.key.len == strlen(OWN_KEYAUTH)
+          && memcmp(rec.key.data, OWN_KEYAUTH, rec.key.len) == 0
+          && rec.chain.len == strlen("tls-alpn-01")
+          && memcmp(rec.chain.data, "tls-alpn-01", rec.chain.len) == 0,
+          "wrong sealed add contents");
+    ngx_autocert_seal_wipe(&rec);
+    ngx_destroy_pool(pool);
+
+    answer_list(1, 1, &member);
+    CHECK(added.calls == 1 && added.rc == NGX_OK, "successful add completion");
+    pass(2 * SECOND);
+    TRACE("rar");
+    answer_list(NGX_DECLINED, 1, &member);
+    CHECK(seen.calls == 2 && seen.n == 0, "own member leaked to the watcher");
+    ngx_autocert_shared_watch(sh, NULL, NULL);
+
+    pass(17 * SECOND);
+    TRACE("rar");
+    pass(SECOND);
+    TRACE("raru");
+    CHECK(last_is(3, CHAL_KEY) && last_is(5, "90000")
+          && ARG(3, 4).len == member.len
+          && memcmp(ARG(3, 4).data, member.data, member.len) == 0,
+          "renewal used a different sealed member");
+    answer_int(0);
+    pass(20 * SECOND);
+    TRACE("raru");
+    CHECK(added.calls == 1, "lease lapse repeated the one-shot completion");
+
+    ngx_autocert_shared_answer_remove(sh, id);
+    TRACE("raruz");
+    CHECK(last_is(1, CHAL_KEY) && ARG(4, 2).len == member.len
+          && memcmp(ARG(4, 2).data, member.data, member.len) == 0,
+          "remove addressed a different member");
+    answer_int(0);
+    ngx_autocert_shared_answer_remove(sh, id);
+    ngx_autocert_shared_answer_remove(sh, 0);
+    stop();
+    TRACE("raruz");
+
+    start();
+    REQUIRE(add_challenge(NAME, HTTP_01, &added, &id) == NGX_OK, "add failed");
+    member = ARG(0, 4);
+    pass(3 * SECOND);
+    answer_list(1, 1, &member);
+    pass(17 * SECOND);
+    TRACE("au");
+    answer_int(1);
+    pass(20 * SECOND);
+    TRACE("auu");
+    answer_none();
+    pass(20 * SECOND);
+    TRACE("auuu");
+    answer_int(1);
+    pass(540 * SECOND);
+    TRACE("auuu");
+    stop();
+    TRACE("auuuz");
+}
+
+
+static void
+test_challenge_contention(void)
+{
+    ngx_uint_t       id;
+    ngx_str_t        records[2];
+    ngx_pool_t      *pool;
+    add_result_t     added = { 0 };
+    time_t           now;
+
+    start();
+    now = ngx_time();
+    pool = ngx_create_pool(1024, &test_log);
+    records[0] = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                                  "tls-alpn-01", now, now + 600, &conf.keys);
+    REQUIRE(add_challenge(NAME, ALPN_01, &added, &id) == NGX_OK, "add failed");
+    records[1] = ARG(0, 4);
+    answer_list(1, 2, records);
+    CHECK(added.calls == 1 && added.rc == NGX_BUSY,
+          "second host wins TLS-ALPN despite the first host's usable answer");
+    TRACE("az");
+    CHECK(last_is(1, CHAL_KEY) && ARG(1, 2).len == records[1].len
+          && memcmp(ARG(1, 2).data, records[1].data, records[1].len) == 0,
+          "contention did not withdraw the second host's member");
+    ngx_autocert_shared_answer_remove(sh, id);
+    TRACE("az");
+    answer_int(1);
+
+    REQUIRE(add_challenge(NAME, HTTP_01, &added, &id) == NGX_OK, "HTTP add failed");
+    records[1] = ARG(2, 4);
+    answer_list(1, 2, records);
+    CHECK(added.calls == 2 && added.rc == NGX_OK,
+          "TLS-ALPN contention changed HTTP independence");
+    ngx_autocert_shared_answer_remove(sh, id);
+    answer_int(1);
+
+    records[0] = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                                  "http-01", now, now + 600, &conf.keys);
+    REQUIRE(add_challenge(NAME, ALPN_01, &added, &id) == NGX_OK, "ALPN add failed");
+    records[1] = ARG(4, 4);
+    answer_list(1, 2, records);
+    CHECK(added.calls == 3 && added.rc == NGX_OK,
+          "HTTP answer blocked a same-name TLS-ALPN answer");
+    ngx_autocert_shared_answer_remove(sh, id);
+    answer_int(1);
+
+    records[0] = challenge_record(pool, CHAL_KEY, "2001:db8::1", PEER_KEYAUTH,
+                                  "tls-alpn-01", now, now + 600, &conf.keys);
+    REQUIRE(add_challenge("2001:0db8:0:0:0:0:0:1", ALPN_01, &added, &id)
+            == NGX_OK, "IPv6 add failed");
+    records[1] = ARG(6, 4);
+    answer_list(1, 2, records);
+    CHECK(added.calls == 4 && added.rc == NGX_BUSY,
+          "equivalent IPv6 TLS-ALPN names did not contend");
+    answer_int(1);
+    ngx_destroy_pool(pool);
+    stop();
+    TRACE("azazazaz");
+}
+
+
+static void
+test_challenge_inputs(void)
+{
+    char                      domain[32];
+    u_char                    oversized[1025] = "AC1";
+    ngx_uint_t                i, id;
+    ngx_str_t                 records[ANSWERS_MAX + 1];
+    ngx_pool_t               *pool;
+    ngx_autocert_seal_keys_t  foreign;
+    add_result_t              added = { 0 };
+    watch_result_t            seen = { 0 };
+    time_t                    now;
+
+    start();
+    now = ngx_time();
+    pool = ngx_create_pool(1024, &test_log);
+    foreign = conf.keys;
+    foreign.key[0].id[0]++;
+    ngx_autocert_shared_watch(sh, watch_done, &seen);
+    records[0] = challenge_record(pool, CHAL_KEY, "192.0.2.1", PEER_KEYAUTH,
+                                  "http-01", now, now + 1, &conf.keys);
+    records[1] = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                                  "http-01", now, now + 600, &foreign);
+    records[2] = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                                  "http-01", now, now + 600, &conf.keys);
+    records[2].data[records[2].len - 1] ^= 1;
+    records[3] = challenge_record(pool, "different:v1:chal", NAME, PEER_KEYAUTH,
+                                  "http-01", now, now + 600, &conf.keys);
+    records[4] = *record_of(NAME, now, &conf.keys);
+    records[5] = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                                  "http-01", now - 600, now, &conf.keys);
+    records[6] = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                                  "http-01", now - 601, now - 91, &conf.keys);
+    records[7] = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                                  "http-01", now + 601, now + 1201, &conf.keys);
+    records[8] = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                                  "http-01", now, now + 601, &conf.keys);
+    records[9] = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                                  "http-01", now + 10, now + 10, &conf.keys);
+    records[10] = challenge_record(pool, CHAL_KEY, "*.example.com", PEER_KEYAUTH,
+                                   "http-01", now, now + 600, &conf.keys);
+    records[11] = challenge_record(pool, CHAL_KEY, "Example.com", PEER_KEYAUTH,
+                                   "http-01", now, now + 600, &conf.keys);
+    records[12] = challenge_record(pool, CHAL_KEY, "bad..name", PEER_KEYAUTH,
+                                   "http-01", now, now + 600, &conf.keys);
+    records[13] = challenge_record(pool, CHAL_KEY, NAME, "bad/." THUMBPRINT,
+                                   "http-01", now, now + 600, &conf.keys);
+    records[14] = challenge_record(pool, CHAL_KEY, NAME, "bad." THUMBPRINT "=",
+                                   "http-01", now, now + 600, &conf.keys);
+    records[15] = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                                   "dns-01", now, now + 600, &conf.keys);
+    records[16] = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                                   "http-01", now, now + 600, &conf.keys);
+    records[16].data[2] = '2';
+    records[17].data = oversized;
+    records[17].len = sizeof(oversized);
+    records[18] = str("random fixture bytes");
+    answer_list(NGX_DECLINED, 19, records);
+    CHECK(seen.calls == 1 && seen.n == 1 && strcmp(seen.names[0], "192.0.2.1") == 0
+          && strcmp(seen.keyauth[0], PEER_KEYAUTH) == 0 && seen.challenge[0] == HTTP_01,
+          "watch did not isolate the valid record from rejected fixtures");
+    CHECK(seen.expires[0] == now + 1,
+          "watch did not expose the near-expiry answer's authenticated cutoff");
+    CHECK(count("challenge answer that was rejected") == 1
+          && count("challenge answer sealed with another key") == 1
+          && count("challenge answer in the shared store is out of date") == 1,
+          "challenge rejection and clock logs were not rate limited by cause");
+    CHECK(count(PEER_KEYAUTH) == 0, "watch logged key authorization");
+
+    is_down = 1;
+    CHECK(add_challenge(NAME, HTTP_01, &added, &id) == NGX_DECLINED,
+          "down add was not declined");
+    is_down = 0;
+    CHECK(add_challenge("", ALPN_01, &added, &id) == NGX_ERROR,
+          "empty add name accepted");
+    CHECK(add_challenge(NAME, NGX_AUTOCERT_CHALLENGE_DNS_01, &added, &id)
+          == NGX_ERROR, "unshared challenge type accepted");
+    for (i = 1; i <= 3; i++) {
+        fail_alloc = i;
+        CHECK(add_challenge(NAME, ALPN_01, &added, &id) == NGX_ERROR,
+              "add allocation failure %lu hidden", (unsigned long) i);
+    }
+    fail_request = 1;
+    CHECK(add_challenge(NAME, ALPN_01, &added, &id) == NGX_ERROR,
+          "add enqueue error hidden");
+    CHECK(added.calls == 0, "synchronous add error called completion");
+    TRACE("r");
+
+    for (i = 0; i < ANSWERS_MAX + 1; i++) {
+        snprintf(domain, sizeof(domain), "answer-%02lu.test", (unsigned long) i);
+        records[i] = challenge_record(pool, CHAL_KEY, domain, PEER_KEYAUTH,
+                                       "tls-alpn-01", now, now + 600, &conf.keys);
+    }
+    pass(2 * SECOND);
+    answer_list(NGX_DECLINED, ANSWERS_MAX + 1, records);
+    CHECK(seen.calls == 1, "watch accepted an oversized reply array");
+    pass(2 * SECOND);
+    fail_alloc = 2;
+    answer_list(NGX_DECLINED, ANSWERS_MAX, records);
+    CHECK(seen.calls == 1, "watch delivered a partial list after open failed");
+    pass(2 * SECOND);
+    seen.destroy = 1;
+    answer_list(NGX_DECLINED, ANSWERS_MAX, records);
+    CHECK(seen.calls == 2 && seen.n == ANSWERS_MAX, "watch lost a bounded answer");
+    for (i = 0; i < ANSWERS_MAX; i++) {
+        snprintf(domain, sizeof(domain), "answer-%02lu.test", (unsigned long) i);
+        CHECK(strcmp(seen.names[i], domain) == 0 && seen.challenge[i] == ALPN_01
+              && strcmp(seen.keyauth[i], PEER_KEYAUTH) == 0
+              && seen.expires[i] == now + 600,
+              "watch changed bounded answer %lu", (unsigned long) i);
+    }
+    ngx_destroy_pool(pool);
+    ngx_autocert_seal_wipe_keys(&foreign);
+    stop();
+    TRACE("rrrr");
+}
+
+
+static void
+test_challenge_late(void)
+{
+    ngx_uint_t                 i, ids[4], next_id;
+    ngx_str_t                  held;
+    add_result_t               added = { 0 };
+    watch_result_t             seen = { 0 };
+    ngx_autocert_kv_reply_t    malformed;
+
+    start();
+    for (i = 0; i < 4; i++) {
+        REQUIRE(add_challenge(NAME, HTTP_01, &added, &ids[i]) == NGX_OK, "add failed");
+    }
+    ngx_autocert_shared_answer_remove(sh, ids[0]);
+    CHECK(add_challenge(NAME, HTTP_01, &added, &next_id) == NGX_BUSY,
+          "slot reused before its add response");
+    held = ARG(0, 4);
+    answer_list(1, 1, &held);
+    CHECK(added.calls == 0, "late add completion ran after removal");
+    CHECK(add_challenge(NAME, HTTP_01, &added, &next_id) == NGX_BUSY,
+          "slot reused while its ZREM was unanswered");
+    answer_list(0, 0, NULL);
+    CHECK(added.calls == 1 && added.rc == NGX_DECLINED, "full list was not declined");
+    CHECK(add_challenge(NAME, HTTP_01, &added, &next_id) == NGX_OK
+          && next_id > ids[3], "full-list id was not retired");
+    ngx_autocert_shared_answer_remove(sh, ids[1]);
+    TRACE("aaaaza");
+    answer_list(1, 0, NULL);
+    CHECK(added.calls == 2 && added.rc == NGX_ERROR,
+          "success without the submitted member was accepted");
+    ngx_autocert_shared_answer_remove(sh, ids[2]);
+    answer_error("ERR fixture marker");
+    CHECK(added.calls == 3 && added.rc == NGX_ERROR
+          && count("fixture marker") == 0, "bad add response leaked or succeeded");
+    answer_int(1);
+    answer_none();
+    CHECK(added.calls == 4 && added.rc == NGX_ERROR, "add loss did not report error");
+    answer_int(1);
+    stop();
+    TRACE("aaaazazzz");
+
+    start();
+    claim();
+    ngx_autocert_shared_watch(sh, watch_done, &seen);
+    REQUIRE(add_challenge(NAME, HTTP_01, &added, &next_id) == NGX_OK, "add failed");
+    stop();
+    TRACE("cgfraze");
+    CHECK(added.calls == 4 && seen.calls == 0 && aborted == 7,
+          "destroy delivered a pending callback");
+
+    start();
+    memset(&malformed, 0, sizeof(malformed));
+    malformed.value.type = NGX_AUTOCERT_KV_ARRAY;
+    malformed.nelts = 1;
+    malformed.elts[0].type = NGX_AUTOCERT_KV_STATUS;
+    ngx_autocert_shared_watch(sh, watch_done, &seen);
+    answer(NGX_OK, &malformed);
+    CHECK(seen.calls == 0, "read accepted a wrong-type element");
+    REQUIRE(add_challenge(NAME, HTTP_01, &added, &next_id) == NGX_OK, "add failed");
+    held = ARG(1, 4);
+    added.destroy = 1;
+    answer_list(1, 1, &held);
+    CHECK(added.calls == 5 && added.rc == NGX_OK && sh == NULL,
+          "add callback could not destroy its session");
+    stop();
+    TRACE("raz");
+}
+
+
+static void
+test_challenge_refresh(void)
+{
+    ngx_uint_t       id;
+    ngx_str_t        member;
+    add_result_t     added = { 0 }, refreshed = { 0 };
+
+    start();
+    REQUIRE(add_challenge(NAME, ALPN_01, &added, &id) == NGX_OK, "add failed");
+    CHECK(ngx_autocert_shared_answer_refresh(sh, id, add_done, &refreshed)
+          == NGX_DECLINED, "unconfirmed answer must not refresh");
+    member = ARG(0, 4);
+    answer_list(1, 1, &member);
+    CHECK(ngx_autocert_shared_answer_refresh(sh, id, add_done, &refreshed)
+          == NGX_OK && !refreshed.calls, "refresh waits for Redis");
+    TRACE("au");
+    CHECK(ARG(1, 4).len == member.len
+          && memcmp(ARG(1, 4).data, member.data, member.len) == 0,
+          "refresh renews the accepted member");
+    CHECK(ngx_autocert_shared_answer_refresh(sh, id, add_done, &refreshed)
+          == NGX_DECLINED, "refresh cannot replace a live callback");
+    answer_int(1);
+    CHECK(refreshed.calls == 1 && refreshed.rc == NGX_OK,
+          "successful refresh confirmed exactly once");
+
+    pass(20 * SECOND);
+    TRACE("auu");
+    CHECK(ngx_autocert_shared_answer_refresh(sh, id, add_done, &refreshed)
+          == NGX_OK, "queue refresh before Redis becomes unavailable");
+    answer_int(1);
+    CHECK(refreshed.calls == 1, "an earlier renewal cannot confirm the refresh");
+    answer_none();
+    CHECK(refreshed.calls == 2 && refreshed.rc == NGX_DECLINED,
+          "no answer from Redis means no confirmation");
+
+    CHECK(ngx_autocert_shared_answer_refresh(sh, id, add_done, &refreshed)
+          == NGX_OK, "queue refresh before removing the answer");
+    ngx_autocert_shared_answer_remove(sh, id);
+    answer_int(1);
+    answer_int(1);
+    CHECK(refreshed.calls == 2, "removal cancels the queued confirmation");
+    stop();
+    TRACE("auuuuz");
+}
+
+
+static void
+test_challenge_no_read(void)
+{
+    ngx_pool_t      *pool;
+    ngx_str_t        member;
+    watch_result_t   seen = { 0 };
+    time_t           now;
+
+    start();
+    now = ngx_time();
+    pool = ngx_create_pool(1024, &test_log);
+    member = challenge_record(pool, CHAL_KEY, NAME, PEER_KEYAUTH,
+                               "http-01", now, now + 600, &conf.keys);
+    ngx_autocert_shared_watch(sh, watch_done, &seen);
+    pass(SECOND);
+    answer_list(NGX_DECLINED, 1, &member);
+    CHECK(seen.calls == 1 && seen.n == 1, "initial read did not publish answer");
+    pass(SECOND);
+    TRACE("rr");
+    pass(87999);
+    TRACE("rr");
+    CHECK(seen.calls == 1, "watch expired earlier than one lease from send");
+    pass(1);
+    CHECK(seen.calls == 2 && seen.n == 0, "watch did not expire after one lease");
+    pass(4 * SECOND);
+    TRACE("rr");
+    answer_list(NGX_DECLINED, 1, &member);
+    CHECK(seen.calls == 2, "watch accepted a snapshot older than one lease");
+    pass(2 * SECOND);
+    answer_list(NGX_DECLINED, 1, &member);
+    CHECK(seen.calls == 3 && seen.n == 1, "watch did not recover after outage");
+    is_down = 1;
+    pass(90 * SECOND);
+    CHECK(seen.calls == 4 && seen.n == 0, "second outage did not expire copies");
+    pass(2 * SECOND);
+    CHECK(seen.calls == 4, "watch repeated the no-read expiration");
+    ngx_destroy_pool(pool);
+    stop();
+    TRACE("rrr");
+}
+
+
+int
+main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);       /* keep the lines before a crash */
+
+    ngx_rbtree_init(&ngx_event_timer_rbtree, &sentinel,
+                    ngx_rbtree_insert_timer_value);
+    ngx_cached_time = &clock_now;
+    test_log.log_level = NGX_LOG_INFO;
+    cycle.log = &test_log;
+
+    ngx_str_set(&conf.prefix, PREFIX);
+    conf.keys.n = 1;
+    memset(conf.keys.key[0].id, 0x11, sizeof(conf.keys.key[0].id));
+    memset(conf.keys.key[0].secret, 0x37, sizeof(conf.keys.key[0].secret));
+
+    test_create();
+    test_claim();
+    test_records();
+    test_fails();
+    test_busy();
+    test_down();
+    test_busy_after_enqueue_failure();
+    test_extend();
+    test_hold();
+    test_publish();
+    test_observed_record();
+    test_failure_count();
+    test_conflict();
+    test_publish_fails();
+    test_destroy();
+    test_error_log();
+    test_log_capacity();
+    test_challenge_lifecycle();
+    test_challenge_contention();
+    test_challenge_inputs();
+    test_challenge_late();
+    test_challenge_refresh();
+    test_challenge_no_read();
+
+    if (failures != 0) {
+        printf("%u of %u checks failed\n", failures, checks);
+        return 1;
+    }
+
+    printf("ok: shared store protocol, %u checks\n", checks);
+    return 0;
+}

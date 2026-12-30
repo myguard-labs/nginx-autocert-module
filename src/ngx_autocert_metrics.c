@@ -495,7 +495,7 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
     ngx_int_t                 rc;
     ngx_log_t                 quiet;
     ngx_str_t                *names, *cnames, seg;
-    ngx_uint_t                i, j, k, nkt, cap, covered;
+    ngx_uint_t                i, j, k, nkt, cap, slots, covered;
     ngx_uint_t               *kts;
     ngx_autocert_ca_entry_t  *ca;
     ngx_autocert_metrics_pq_t *pq;
@@ -524,9 +524,19 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
 
     cap = NGX_AUTOCERT_METRICS_ENTRIES_MAX;
 
-    s->certs = ngx_palloc(r->pool, cap * sizeof(ngx_autocert_metrics_cert_t));
-    if (s->certs == NULL) {
-        return NGX_ERROR;
+    /*
+     * One slot per configured name and key type plus one per runtime name,
+     * never more than cap.  Entries are still omitted against cap itself.
+     */
+    slots = amcf->names != NULL ? ngx_min(amcf->names->nelts, cap) : 0;
+    slots = ngx_min(slots * nkt + s->nrt, cap);
+
+    if (slots != 0) {
+        s->certs = ngx_palloc(r->pool,
+                              slots * sizeof(ngx_autocert_metrics_cert_t));
+        if (s->certs == NULL) {
+            return NGX_ERROR;
+        }
     }
 
     /* Configured names, every enabled key type. */

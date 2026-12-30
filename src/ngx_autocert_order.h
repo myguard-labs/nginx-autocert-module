@@ -185,9 +185,24 @@ struct ngx_autocert_order_s {
         ngx_uint_t variant, const ngx_autocert_pqc_validation_t *validation);
 
     /* Classical orders: called with the validated pair (cert_chain, cert_key)
-     * before it replaces the stored one. Any result but NGX_OK keeps the
-     * stored pair and fails the order. */
+     * before it replaces the stored one, also for a pair of the shared store.
+     * Any result but NGX_OK keeps the stored pair and fails the order or the
+     * import. */
     ngx_int_t                      (*on_store)(ngx_autocert_order_t *order);
+
+    /* Asked right before newOrder and before the CSR is sent. Anything but
+     * NGX_OK ends the order as failed, with `refused` set. NULL = always. */
+    ngx_int_t                      (*may_commit)(ngx_autocert_order_t *order);
+
+    /* Optional hooks for a locally published HTTP-01 or TLS-ALPN-01 answer.
+     * NGX_OK notifies the CA now; NGX_AGAIN defers to order_answered();
+     * NGX_DECLINED refuses the order. The unpublish hook runs once after
+     * on_publish was called and must cancel any outstanding completion. */
+    ngx_int_t                      (*on_publish)(ngx_autocert_order_t *order);
+    /* After the shared-answer delay, confirm via order_answered(). */
+    void                           (*on_share_ready)(
+        ngx_autocert_order_t *order);
+    void                           (*on_unpublish)(ngx_autocert_order_t *order);
 
     /* outputs (valid on handler NGX_OK) */
     ngx_str_t                        order_url;      /* order resource URL */
@@ -200,6 +215,10 @@ struct ngx_autocert_order_s {
      * Also set when an accepted order asks for a long wait (NGX_AGAIN); a short
      * one stays in the poll timer, as it is no reason to hold the name. */
     time_t                           retry_after;
+
+    ngx_uint_t                       refused;        /* local refusal */
+    ngx_uint_t                       unservable;     /* the TLS library refuses
+                                                        the pair on_store saw */
 
     /* internals */
     ngx_pool_t                      *pool;           /* whole-order pool */
@@ -217,6 +236,7 @@ struct ngx_autocert_order_s {
     ngx_uint_t                       key_step; /* P-256 CSR not sent yet */
     ngx_uint_t download_retried; /* re-downloaded after transient non-200? */
     ngx_uint_t                       challenge_set;    /* token in store? */
+    ngx_uint_t                       answer_shared;    /* on_publish ran */
     uint64_t                         alpn_publication; /* 0 if unpublished */
     ngx_uint_t                       dns_set;          /* M16: TXT published? */
     ngx_uint_t dns_hook_is_add; /* current hook publishes TXT */
@@ -228,7 +248,7 @@ struct ngx_autocert_order_s {
     ngx_uint_t                       done;
     ngx_event_t                      poll_timer;       /* authz polling */
     ngx_event_t                      order_timer;      /* order polling (M6b) */
-    ngx_event_t                      dns_delay_timer; /* M16 propagation wait */
+    ngx_event_t                      dns_delay_timer; /* challenge wait */
     ngx_event_t dns_hook_timer; /* nonblocking child status */
     ngx_event_t                      dns_hook_deadline_timer;
     ngx_pid_t                        dns_hook_pid;
@@ -246,6 +266,7 @@ struct ngx_autocert_order_s {
     ngx_str_t                        cert_key_pem;     /* PEM of cert_key */
     ngx_str_t                        cert_url;         /* download URL */
     ngx_str_t                        cert_chain;       /* PEM fullchain */
+    ngx_uint_t                       imported; /* set while import() stores */
 
     /* PQC-08b alternates, polled after the standalone candidate validates */
     ngx_autocert_order_alt_t         alt[NGX_AUTOCERT_ORDER_ALT_MAX];
@@ -272,6 +293,23 @@ ngx_int_t ngx_autocert_order_start(ngx_autocert_order_t *order);
  */
 ngx_int_t ngx_autocert_order_resume(ngx_autocert_order_t *order,
     ngx_str_t *order_url, EVP_PKEY *key, time_t parked_at);
+
+
+/*
+ * Store a certificate that was issued elsewhere, with its key, in place of an
+ * order. Fill the order as for _start, but do not start it. Only the handler
+ * may stay unset. The chain must pass the checks of a downloaded one and the
+ * key must be of the slot's family (EC or RSA). Classical orders only.
+ *
+ * NGX_OK: stored. NGX_DECLINED: the key or chain is not acceptable, the store
+ * is untouched. NGX_ERROR: it could not be stored.
+ *
+ * `key` is wiped before return, whatever the result, and so is the copy the
+ * order made. A pool the order did not have yet is destroyed again, so the
+ * order can still be started afterwards. ngx_autocert_order_free() as ever.
+ */
+ngx_int_t ngx_autocert_order_import(ngx_autocert_order_t *order,
+    ngx_str_t *key, ngx_str_t *chain);
 
 
 /* The longest snapshot header ngx_autocert_order_publish_pq() writes and the
@@ -312,6 +350,11 @@ ngx_int_t ngx_autocert_order_mtc_ca_check(ngx_log_t *log, ngx_str_t *path,
 ngx_int_t ngx_autocert_order_recover(ngx_log_t *log, int cfd,
     ngx_str_t *domain);
 #endif
+
+/* Complete a deferred on_publish or on_share_ready before on_unpublish.
+ * NGX_OK waits for propagation, NGX_DONE checks the claim and notifies the
+ * CA, and other results refuse. */
+void ngx_autocert_order_answered(ngx_autocert_order_t *order, ngx_int_t rc);
 
 void ngx_autocert_order_free(ngx_autocert_order_t *order);
 

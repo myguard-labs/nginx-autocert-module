@@ -1197,6 +1197,57 @@ test_acme_tls_cert(ngx_uint_t curve, const char *domain, const char *keyauth)
  * EVP_PKEY_EC short-circuits before curve inspection), and both supported
  * curves round-tripping through key_generate.
  */
+/* RFC 9773 4.1 CertID of fixed serials. Expected values were made outside
+ * the module: "openssl asn1parse -genstr INTEGER:0x... -out i.der", then
+ * base64url of i.der without its two header bytes. */
+static void
+test_leaf_certid(void)
+{
+    static const struct {
+        const char  *name, *serial, *want;
+    } cases[] = {
+        { "certid: high bit set keeps the leading 00",
+          "84BDF09C4E1197", "AIS98JxOEZc" },
+        { "certid: high bit clear", "0B8F5F9E4FD36855", "C49fnk_TaFU" },
+        { "certid: redundant leading zeros dropped", "00001234", "EjQ" },
+        { "certid: 20 content octets with leading 00",
+          "80A1A2A3A4A5A6A7A8A9AAABACADAEAFB0B1B2",
+          "AIChoqOkpaanqKmqq6ytrq-wsbI" },
+    };
+    static const u_char  kid[] = { 0x11, 0x22, 0x33, 0x44,
+                                   0x55, 0x66, 0x77, 0x88 };
+    u_char            out[256];
+    char              want[64];
+    ngx_str_t         id;
+    ngx_uint_t        i;
+    X509             *leaf;
+    BIGNUM           *bn;
+    AUTHORITY_KEYID  *akid;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bn = NULL;
+        leaf = X509_new();
+        akid = AUTHORITY_KEYID_new();
+        akid->keyid = ASN1_OCTET_STRING_new();
+        ASN1_OCTET_STRING_set(akid->keyid, kid, sizeof(kid));
+        BN_hex2bn(&bn, cases[i].serial);
+        BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(leaf));
+        X509_add1_ext_i2d(leaf, NID_authority_key_identifier, akid, 0, 0);
+
+        snprintf(want, sizeof(want), "ESIzRFVmd4g.%s", cases[i].want);
+        id.data = out;
+        id.len = sizeof(out);
+        CHECK(ngx_http_autocert_leaf_certid(leaf, &id) == NGX_OK
+              && id.len == strlen(want) && memcmp(out, want, id.len) == 0,
+              cases[i].name);
+
+        BN_free(bn);
+        AUTHORITY_KEYID_free(akid);
+        X509_free(leaf);
+    }
+}
+
+
 static void
 test_key_curve_name(void)
 {
@@ -1285,6 +1336,7 @@ main(void)
     test_key_from_pem_error_queue();
     test_dns01_txt();
     test_jwk_and_thumbprint();
+    test_leaf_certid();
     test_key_curve_name();
     test_jws_sign_verify(NGX_HTTP_AUTOCERT_CRYPTO_P256, "ES256");
     test_jws_sign_verify(NGX_HTTP_AUTOCERT_CRYPTO_P384, "ES384");

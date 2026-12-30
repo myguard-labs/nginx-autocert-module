@@ -7,6 +7,9 @@
  * refused before it can replace the live certificate, for classical and PQ
  * orders alike. A PQ chain with a damaged BEGIN line is refused too, as is a
  * malformed later certificate and a chain outside the issuance anchor.
+ *
+ * ngx_autocert_order_import() runs on the same checks: what they refuse must
+ * not reach the store, and the imported key is wiped on every path.
  */
 
 #include <ngx_config.h>
@@ -22,7 +25,10 @@
 #include "../../../src/ngx_autocert_ident.h"
 #include "../../../src/ngx_autocert_order.h"
 #include "../../../src/ngx_autocert_tls_caps.h"
+#include "../../../src/ngx_http_autocert_conf.h"
+#include "../../../src/ngx_http_autocert_crypto.h"
 
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,7 +61,7 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
 /* Referenced by ngx_string.o. */
 volatile ngx_cycle_t  *ngx_cycle;
 
-static int
+int
 ngx_http_autocert_no_passphrase_cb(char *buf, int size, int rwflag, void *u)
 {
     (void) buf;
@@ -89,6 +95,66 @@ ngx_autocert_order_verify_mtc(ngx_autocert_order_t *order, X509 *leaf,
     return NGX_ERROR;
 }
 #endif
+
+/* The store of the import tests: two files, so a refused import can be seen
+ * to have left them alone. */
+static char        store_dir[] = "/tmp/autocert-import-XXXXXX";
+static ngx_uint_t  store_calls;
+static ngx_int_t   store_rc;
+static ngx_uint_t  stored_imported;
+static char        stored_key[4096];
+static char        stored_chain[16384];
+
+static int
+put_file(const char *name, const void *data, size_t len)
+{
+    char   path[sizeof(store_dir) + 16];
+    FILE  *f;
+    int    ok;
+
+    snprintf(path, sizeof(path), "%s/%s", store_dir, name);
+    f = fopen(path, "w");
+    if (f == NULL) {
+        return 0;
+    }
+    ok = fwrite(data, 1, len, f) == len;
+    return fclose(f) == 0 && ok;
+}
+
+static int
+file_is(const char *name, const char *want)
+{
+    char    path[sizeof(store_dir) + 16], got[16384];
+    FILE   *f;
+    size_t  n;
+
+    snprintf(path, sizeof(path), "%s/%s", store_dir, name);
+    f = fopen(path, "r");
+    if (f == NULL) {
+        return 0;
+    }
+    n = fread(got, 1, sizeof(got), f);
+    fclose(f);
+    return n == strlen(want) && memcmp(got, want, n) == 0;
+}
+
+static ngx_int_t
+ngx_autocert_order_store(ngx_autocert_order_t *order)
+{
+    store_calls++;
+    stored_imported = order->imported;
+    snprintf(stored_key, sizeof(stored_key), "%.*s",
+             (int) order->cert_key_pem.len, order->cert_key_pem.data);
+    snprintf(stored_chain, sizeof(stored_chain), "%.*s",
+             (int) order->cert_chain.len, order->cert_chain.data);
+    if (store_rc != NGX_OK
+        || !put_file("key", order->cert_key_pem.data, order->cert_key_pem.len)
+        || !put_file("chain", order->cert_chain.data, order->cert_chain.len))
+    {
+        return NGX_ERROR;
+    }
+    return NGX_OK;
+}
 
 #include "generated_validate_cert.inc"
 
@@ -267,7 +333,7 @@ make_cert(EVP_PKEY *key, const char *cn, const char *san, X509 *issuer,
 }
 
 static int
-write_anchor(char *path, X509 *x)
+write_anchor(char *path, X509 *x, int *created)
 {
     FILE  *f;
     int    fd, ok;
@@ -276,6 +342,7 @@ write_anchor(char *path, X509 *x)
     if (fd == -1) {
         return 0;
     }
+    *created = 1;
     f = fdopen(fd, "w");
     if (f == NULL) {
         close(fd);
@@ -330,9 +397,11 @@ check_anchor(EVP_PKEY *key, ngx_str_t *key_pem)
     BIO                           *bio;
     BUF_MEM                       *mem;
     ngx_str_t                      chain;
+    ngx_int_t                      rc;
     u_char                         digest[SHA256_DIGEST_LENGTH];
     char                           good[] = "/tmp/autocert-anchor-XXXXXX";
     char                           bad[] = "/tmp/autocert-anchor-XXXXXX";
+    int                            good_created = 0, bad_created = 0;
 
     ca_key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
     bio = BIO_new(BIO_s_mem());
@@ -345,7 +414,8 @@ check_anchor(EVP_PKEY *key, ngx_str_t *key_pem)
     if (ca_key == NULL || bio == NULL || root == NULL || other == NULL
         || inter == NULL || leaf == NULL
         || !PEM_write_bio_X509(bio, leaf) || !PEM_write_bio_X509(bio, inter)
-        || !write_anchor(good, root) || !write_anchor(bad, other))
+        || !write_anchor(good, root, &good_created)
+        || !write_anchor(bad, other, &bad_created))
     {
         CHECK(0, "issuance anchor setup");
         goto done;
@@ -364,9 +434,12 @@ check_anchor(EVP_PKEY *key, ngx_str_t *key_pem)
           && strstr(last_log, "cannot load the issuance trust anchor") != NULL,
           "an unreadable anchor file refused");
 
-    CHECK(run_order(key_pem, good, &chain, &v) == NGX_OK
-          && v.recordable && v.x509_verified,
+    rc = run_order(key_pem, good, &chain, &v);
+    CHECK(rc == NGX_OK && v.recordable && v.x509_verified,
           "the verified path is recorded");
+    if (rc != NGX_OK) {
+        goto done;
+    }
     CHECK(X509_digest(root, EVP_sha256(), digest, NULL) == 1
           && memcmp(v.anchor, digest, sizeof(digest)) == 0,
           "the recorded anchor is the root");
@@ -382,14 +455,308 @@ check_anchor(EVP_PKEY *key, ngx_str_t *key_pem)
           "without an anchor no path is recorded");
 
 done:
-    unlink(good);
-    unlink(bad);
+    if (good_created) {
+        unlink(good);
+    }
+    if (bad_created) {
+        unlink(bad);
+    }
     BIO_free(bio);
     X509_free(leaf);
     X509_free(inter);
     X509_free(other);
     X509_free(root);
     EVP_PKEY_free(ca_key);
+}
+
+static int
+all_zero(const u_char *p, size_t len)
+{
+    while (len-- > 0) {
+        if (*p++ != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The driver's answer about an imported pair. NULL: nobody asks. */
+static const ngx_int_t  *import_answer;
+static ngx_uint_t        import_asked;
+
+static ngx_int_t
+import_storable(ngx_autocert_order_t *order)
+{
+    import_asked++;
+    CHECK(store_calls == 0 && order->cert_key != NULL
+          && order->cert_chain.len != 0, "asked with the pair, before a store");
+    return *import_answer;
+}
+
+/* Import `key` with `chain` into a slot of `key_type`, once into an order with
+ * no pool and once into one that has a pool. */
+static void
+check_import(ngx_uint_t key_type, ngx_uint_t pqc, const char *key,
+    const char *chain, const char *anchor, ngx_int_t fail_store,
+    ngx_int_t want, const char *msg)
+{
+    ngx_autocert_order_t  order;
+    ngx_log_t             log;
+    ngx_str_t             key_str, chain_str;
+    ngx_pool_t           *pool;
+    u_char               *copy;
+    char                  key_buf[4096], chain_buf[16384], what[200];
+    size_t                key_len;
+    ngx_uint_t            pooled, stores;
+    ngx_int_t             rc;
+    int                   ok;
+
+    stores = (want == NGX_OK || want == NGX_ERROR)
+             && (import_answer == NULL || *import_answer == NGX_OK);
+    key_len = strlen(key);
+    assert(key_len < sizeof(key_buf) && strlen(chain) < sizeof(chain_buf));
+
+    for (pooled = 0; pooled < 2; pooled++) {
+        ngx_memzero(&order, sizeof(order));
+        ngx_memzero(&log, sizeof(log));
+        log.log_level = NGX_LOG_DEBUG;
+        order.log = &log;
+        ngx_str_set(&order.domain, "host.example.com");
+        order.key_type = key_type;
+        order.pqc = pqc;
+        order.on_store = import_answer != NULL ? import_storable : NULL;
+        import_asked = 0;
+        if (anchor != NULL) {
+            order.issuance_certificate.data = (u_char *) anchor;
+            order.issuance_certificate.len = strlen(anchor);
+        }
+
+        pool = NULL;
+        copy = NULL;
+        if (pooled) {
+            pool = ngx_create_pool(16384, &log);
+            assert(pool != NULL);
+            order.pool = pool;
+            copy = pool->d.last;    /* the key copy is the first allocation */
+        }
+
+        strcpy(key_buf, key);
+        strcpy(chain_buf, chain);
+        key_str.data = (u_char *) key_buf;
+        key_str.len = key_len;
+        chain_str.data = (u_char *) chain_buf;
+        chain_str.len = strlen(chain);
+
+        store_calls = 0;
+        stored_imported = 0;
+        store_rc = fail_store;
+        stored_key[0] = stored_chain[0] = '\0';
+        assert(put_file("key", "old key", 7)
+               && put_file("chain", "old chain", 9));
+        last_log[0] = '\0';
+
+        rc = ngx_autocert_order_import(&order, &key_str, &chain_str);
+
+        ok = rc == want && store_calls == stores
+             && import_asked == (import_answer != NULL)
+             && order.cert_key == NULL
+             && order.pool == pool
+             && order.cert_key_pem.len == 0
+             && all_zero((u_char *) key_buf, key_len)
+             && (copy == NULL || all_zero(copy, key_len))
+             && ERR_peek_error() == 0;
+        if (want == NGX_OK) {
+            ok = ok && strcmp(stored_key, key) == 0
+                 && strcmp(stored_chain, chain) == 0
+                 && file_is("key", key) && file_is("chain", chain);
+        } else {
+            ok = ok && file_is("key", "old key")
+                 && file_is("chain", "old chain");
+        }
+
+        snprintf(what, sizeof(what),
+                 "import%s: %s (rc=%ld stores=%lu, files %s)",
+                 pooled ? " with a pool" : "", msg, (long) rc,
+                 (unsigned long) store_calls,
+                 file_is("key", "old key") ? "old" : "replaced");
+        CHECK(ok, what);
+
+        /* The order may still be started, and is then our own. */
+        snprintf(what, sizeof(what),
+                 "import%s: %s, marked for the store only (%lu, then %lu)",
+                 pooled ? " with a pool" : "", msg,
+                 (unsigned long) stored_imported,
+                 (unsigned long) order.imported);
+        CHECK(stored_imported == stores && order.imported == 0, what);
+
+        if (pool != NULL) {
+            ngx_destroy_pool(pool);
+        }
+    }
+}
+
+static int
+pem_key(EVP_PKEY *key, char *out, size_t cap)
+{
+    BIO  *bio;
+    int   n = 0;
+
+    bio = BIO_new(BIO_s_mem());
+    if (bio != NULL
+        && PEM_write_bio_PrivateKey(bio, key, NULL, NULL, 0, NULL, NULL))
+    {
+        n = BIO_read(bio, out, (int) cap - 1);
+    }
+    BIO_free(bio);
+    out[n > 0 ? n : 0] = '\0';
+    return n > 0;
+}
+
+/* A PEM chain of the leaf for `san` under `issuer`, followed by `tail`. */
+static int
+pem_chain(EVP_PKEY *key, const char *san, X509 *issuer, EVP_PKEY *issuer_key,
+    long from, long to, const char *tail, char *out, size_t cap)
+{
+    X509  *leaf;
+    BIO   *bio;
+    int    n = 0;
+
+    leaf = make_cert(key, "leaf", san, issuer, issuer_key, from, to);
+    bio = BIO_new(BIO_s_mem());
+    if (leaf != NULL && bio != NULL && PEM_write_bio_X509(bio, leaf)
+        && (issuer == NULL || PEM_write_bio_X509(bio, issuer))
+        && BIO_puts(bio, tail) >= 0)
+    {
+        n = BIO_read(bio, out, (int) cap - 1);
+    }
+    BIO_free(bio);
+    X509_free(leaf);
+    out[n > 0 ? n : 0] = '\0';
+    return n > 0;
+}
+
+#define EC_SLOT   NGX_HTTP_AUTOCERT_KEY_P384
+#define RSA_SLOT  NGX_HTTP_AUTOCERT_KEY_RSA2048
+#define HOST      "host.example.com"
+
+static void
+check_imports(void)
+{
+    EVP_PKEY  *ec, *other_ec, *rsa, *ca_key;
+    X509      *root, *stray;
+    char       ec_pem[4096], rsa_pem[4096];
+    char       good[8192], other_key[8192], other_name[8192], expired[8192];
+    char       early[8192], rsa_leaf[8192], broken[8192], under[8192];
+    char       anchor[] = "/tmp/autocert-anchor-XXXXXX";
+    char       wrong[] = "/tmp/autocert-anchor-XXXXXX";
+    char       path[sizeof(store_dir) + 16];
+    int        store_created = 0, anchor_created = 0, wrong_created = 0;
+    size_t     i;
+
+    static const struct {
+        ngx_int_t    rc;
+        const char  *msg;
+    } answers[] = {
+        { NGX_OK, "a pair the driver accepts" },
+        { NGX_DECLINED, "a refused pair does not replace a working one" },
+        { NGX_ERROR, "no answer about the pair, so it is not stored" }
+    };
+
+    ec = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    other_ec = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    rsa = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t) 2048);
+    ca_key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    root = make_cert(ca_key, "root", NULL, NULL, NULL, -600, 86400);
+    stray = make_cert(ca_key, "other root", NULL, NULL, NULL, -600, 86400);
+
+    if (ec == NULL || other_ec == NULL || rsa == NULL || root == NULL
+        || stray == NULL
+        || !(store_created = (mkdtemp(store_dir) != NULL))
+        || !write_anchor(anchor, root, &anchor_created)
+        || !write_anchor(wrong, stray, &wrong_created)
+        || !pem_key(ec, ec_pem, sizeof(ec_pem))
+        || !pem_key(rsa, rsa_pem, sizeof(rsa_pem))
+        || !pem_chain(ec, HOST, NULL, NULL, -60, 3600, "", good,
+                      sizeof(good))
+        || !pem_chain(other_ec, HOST, NULL, NULL, -60, 3600, "", other_key,
+                      sizeof(other_key))
+        || !pem_chain(ec, "other.example.com", NULL, NULL, -60, 3600, "",
+                      other_name, sizeof(other_name))
+        || !pem_chain(ec, HOST, NULL, NULL, -7200, -60, "", expired,
+                      sizeof(expired))
+        || !pem_chain(ec, HOST, NULL, NULL, 600, 7200, "", early,
+                      sizeof(early))
+        || !pem_chain(rsa, HOST, NULL, NULL, -60, 3600, "", rsa_leaf,
+                      sizeof(rsa_leaf))
+        || !pem_chain(ec, HOST, NULL, NULL, -60, 3600,
+                      "-----BEGIN CERTIFICATE-----\nAAAA\n"
+                      "-----END CERTIFICATE-----\n", broken, sizeof(broken))
+        || !pem_chain(ec, HOST, root, ca_key, -60, 3600, "", under,
+                      sizeof(under)))
+    {
+        CHECK(0, "import setup");
+        goto done;
+    }
+
+    check_import(EC_SLOT, 0, ec_pem, good, NULL, NGX_OK, NGX_OK,
+                 "a good record stored");
+    check_import(RSA_SLOT, 0, rsa_pem, rsa_leaf, NULL, NGX_OK, NGX_OK,
+                 "an RSA record in the RSA slot stored");
+    check_import(EC_SLOT, 0, ec_pem, under, anchor, NGX_OK, NGX_OK,
+                 "a chain under the issuance anchor stored");
+    check_import(EC_SLOT, 0, ec_pem, under, wrong, NGX_OK, NGX_DECLINED,
+                 "a chain under another root refused");
+    check_import(EC_SLOT, 0, ec_pem, other_key, NULL, NGX_OK, NGX_DECLINED,
+                 "a leaf of another key refused");
+    check_import(EC_SLOT, 0, ec_pem, other_name, NULL, NGX_OK, NGX_DECLINED,
+                 "a leaf for another name refused");
+    check_import(EC_SLOT, 0, ec_pem, expired, NULL, NGX_OK, NGX_DECLINED,
+                 "an expired leaf refused");
+    check_import(EC_SLOT, 0, ec_pem, early, NULL, NGX_OK, NGX_DECLINED,
+                 "a leaf not yet valid refused");
+    check_import(EC_SLOT, 0, ec_pem, broken, NULL, NGX_OK, NGX_DECLINED,
+                 "a broken intermediate refused");
+    check_import(EC_SLOT, 0, rsa_pem, rsa_leaf, NULL, NGX_OK, NGX_DECLINED,
+                 "an RSA key in the EC slot refused");
+    check_import(RSA_SLOT, 0, ec_pem, good, NULL, NGX_OK, NGX_DECLINED,
+                 "an EC key in the RSA slot refused");
+    check_import(EC_SLOT, 0, "not a key\n", good, NULL, NGX_OK, NGX_DECLINED,
+                 "a key that does not parse refused");
+    check_import(EC_SLOT, 0, ec_pem, "", NULL, NGX_OK, NGX_DECLINED,
+                 "an empty chain refused");
+    check_import(EC_SLOT, 1, ec_pem, good, NULL, NGX_OK, NGX_DECLINED,
+                 "a PQ order refused");
+    check_import(EC_SLOT, 0, ec_pem, good, NULL, NGX_ERROR, NGX_ERROR,
+                 "a store failure reported");
+
+    /* The TLS library may refuse a pair another host published. */
+    for (i = 0; i < sizeof(answers) / sizeof(answers[0]); i++) {
+        import_answer = &answers[i].rc;
+        check_import(EC_SLOT, 0, ec_pem, good, NULL, NGX_OK, answers[i].rc,
+                     answers[i].msg);
+    }
+    import_answer = NULL;
+
+done:
+    if (store_created) {
+        snprintf(path, sizeof(path), "%s/key", store_dir);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/chain", store_dir);
+        unlink(path);
+        rmdir(store_dir);
+    }
+    if (anchor_created) {
+        unlink(anchor);
+    }
+    if (wrong_created) {
+        unlink(wrong);
+    }
+    X509_free(stray);
+    X509_free(root);
+    EVP_PKEY_free(ca_key);
+    EVP_PKEY_free(rsa);
+    EVP_PKEY_free(other_ec);
+    EVP_PKEY_free(ec);
 }
 
 int
@@ -458,6 +825,7 @@ main(void)
                 "classical order: truncated later certificate refused");
 
     check_anchor(key, &key_pem);
+    check_imports();
 
     BIO_free(bio);
     EVP_PKEY_free(key);
