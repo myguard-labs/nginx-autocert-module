@@ -1150,6 +1150,11 @@ check_answer_log(const char *name, int step, ngx_uint_t pqc,
         printf("FAIL log: %s (\"%s\")\n", name, logged);
         return 1;
     }
+    /* The CA's words stay out of the line. */
+    if (strstr(logged, "surprise") != NULL) {
+        printf("FAIL log: %s: CA text quoted (\"%s\")\n", name, logged);
+        return 1;
+    }
     printf("PASS log: %s\n", name);
     return failed;
 }
@@ -1177,11 +1182,6 @@ check_status_logs(void)
                                "no usable ML-DSA order");
     failed |= check_answer_log("PQ finalize answered without JSON", FINALIZE,
                                1, 200, "", FAILED, "no usable ML-DSA order");
-    /* The CA's words stay out of the line. */
-    if (strstr(logged, "surprise") != NULL) {
-        printf("FAIL log: CA text quoted\n");
-        failed = 1;
-    }
     return failed;
 }
 
