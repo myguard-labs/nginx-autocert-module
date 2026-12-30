@@ -1,4 +1,4 @@
-# sync-sha: ba5e6c97e98f89cabc51d508ed6ba5713b8fec017368d86eec4f77a0e6680ff3
+# sync-sha: c922adadd4935a074570a3d018cac89c40e97f9fdd884aeb8fc2041c7adf22ce
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -626,6 +626,20 @@ jobs:
           # Run the Lua scripts of the shared store against a real Redis.
           SHARED_STORE_REDIS: "1"
         run: bash ci/tests/unit/run.sh
+
+      - name: Run the seal unit test as root
+        env:
+          NGX_BUILD_DIR: ${{ github.workspace }}/${{ needs.resolve.outputs.nginx_dir }}
+          UNIT_BUILD_DIR: ${{ runner.temp }}/seal-root-build
+        run: |
+          # The wrong-owner check in test_seal.c runs only as root. Its build
+          # dir is outside the workspace and is removed here, so no root-owned
+          # file stays where later steps or checkouts look.
+          rc=0
+          sudo env NGX_BUILD_DIR="$NGX_BUILD_DIR" UNIT_BUILD_DIR="$UNIT_BUILD_DIR" \
+            bash ci/tests/unit/test_seal.sh || rc=$?
+          sudo rm -rf "$UNIT_BUILD_DIR"
+          exit "$rc"
 
   # Same 12-binary unit suite as `unit-tests` above, rebuilt and relinked
   # under ASan+UBSan (SANITIZE=1, ci/tests/unit/run.sh) so a heap/UB defect
