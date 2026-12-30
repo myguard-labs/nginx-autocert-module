@@ -1817,24 +1817,36 @@ ngx_http_autocert_self_signed(X509 *x, ngx_http_autocert_path_t *path,
 }
 
 
+/* Where the path that path_better() ranks ends. */
+static const ASN1_TIME *
+ngx_http_autocert_path_end(const ngx_http_autocert_path_t *path,
+    ngx_uint_t valid)
+{
+    return valid && path->valid_end != NULL ? path->valid_end : path->end;
+}
+
+
 /* The issuer of `cert` in `chain`: of several, one that signed it before one
  * that did not, then the one with the best `path`, see path_better for `valid`.
  * A lone issuer is taken on its name, so a key type that cannot be verified
  * does not end the path there.
  * -1 in *out when the path ends here, also at a self-signed issuer. A
- * self-signed certificate that did not sign `cert` is not its issuer. With no
- * check left to tell, it is the issuer unless another key is known to have
- * signed: like among other unchecked issuers the longest path counts. One is
+ * self-signed certificate that did not sign `cert` is not its issuer. One is
  * self-signed when its own signature verifies: a rollover certificate, with
- * the same names but signed by the previous key, is an ordinary issuer. */
+ * the same names but signed by the previous key, is an ordinary issuer.
+ * When no check is left to find the signer, the path that ends first counts,
+ * and a self-signed issuer ends the path only if no other key could have
+ * signed: a renewal may come too early then, but never too late. */
 static ngx_int_t
 ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
     ngx_http_autocert_path_t *path, ngx_uint_t valid, ngx_uint_t *checks,
     int *out)
 {
-    int          i, cmp, best = -1;
+    int          i, cmp, best = -1, first = -1, early = -1;
     X509        *x;
     ngx_uint_t   by, best_by = 0, best_checked = 0;
+    /* one_key: all issuers have the same key and it was not checked yet */
+    ngx_uint_t   unknown = 0, root = 0, one_key = 1;
 
     *out = -1;
 
@@ -1853,6 +1865,16 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
             continue;
         }
 
+        if (first == -1) {
+            first = i;
+        } else if (one_key
+                   && ASN1_STRING_cmp(X509_get0_pubkey_bitstr(x),
+                          X509_get0_pubkey_bitstr(sk_X509_value(chain, first)))
+                      != 0)
+        {
+            one_key = 0;
+        }
+
         if (X509_get_extension_flags(x) & EXFLAG_SS) {
             /* EXFLAG_SS comes from names and extensions only. One that no check
              * was left for stays an issuer, ranked like any other unchecked
@@ -1863,9 +1885,13 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
                 return NGX_ERROR;
             }
             if (by && *checks == 0) {
+                if (!best_by) {
+                    unknown = 1;
+                    root = 1;
+                    continue;
+                }
                 /* The same key as in a cross-signed `best` signed too. */
-                if (best_by
-                    && ASN1_STRING_cmp(X509_get0_pubkey_bitstr(x),
+                if (ASN1_STRING_cmp(X509_get0_pubkey_bitstr(x),
                            X509_get0_pubkey_bitstr(sk_X509_value(chain, best)))
                        != 0)
                 {
@@ -1883,8 +1909,20 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
                 if (by) {
                     return NGX_OK;
                 }
+                one_key = 0;
                 continue;
             }
+        }
+
+        /* A malformed time matters only if the answer is taken from here. */
+        if (early == -1) {
+            early = i;
+        } else if (early != -2) {
+            cmp = ASN1_TIME_compare(ngx_http_autocert_path_end(&path[i],
+                                                               valid),
+                                    ngx_http_autocert_path_end(&path[early],
+                                                               valid));
+            early = (cmp == -2) ? -2 : (cmp < 0) ? i : early;
         }
 
         if (best == -1) {
@@ -1894,6 +1932,9 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
 
         /* Two of one name, as after a key rollover. */
         if (!best_checked) {
+            if (*checks != 0) {
+                one_key = 0;
+            }
             if (ngx_http_autocert_signed_by(cert, sk_X509_value(chain, best),
                                             checks, &best_by)
                 != NGX_OK)
@@ -1902,8 +1943,15 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
             }
             best_checked = 1;
         }
+        if (*checks == 0) {
+            unknown = 1;
+        }
         if (ngx_http_autocert_signed_by(cert, x, checks, &by) != NGX_OK) {
             return NGX_ERROR;
+        }
+
+        if (unknown && !best_by) {
+            continue;
         }
 
         if (by == best_by) {
@@ -1921,6 +1969,16 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
         }
         best = i;
         best_by = by;
+    }
+
+    if (unknown && !best_by && best != -1) {
+        if (root && one_key) {
+            return NGX_OK;
+        }
+        if (early == -2) {
+            return NGX_ABORT;
+        }
+        best = early;
     }
 
     *out = best;

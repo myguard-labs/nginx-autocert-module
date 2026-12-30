@@ -352,6 +352,7 @@ test_x509_verify(X509 *cert, EVP_PKEY *key)
 #define X509_check_purpose test_x509_check_purpose
 #define X509_verify        test_x509_verify
 #include "../../../src/ngx_http_autocert_crypto.c"
+#include "../../../src/ngx_autocert_pqdue.h"
 #undef ngx_autocert_fstat
 #undef ngx_autocert_open_file_path
 #undef X509_verify
@@ -2056,7 +2057,8 @@ check_chain_verifies(const char *cert_path, const chain_cert_t *root,
 static void
 check_root_without_checks(time_t now, EVP_PKEY *key)
 {
-    X509                      *leaf;
+    X509                      *leaf, *other;
+    ASN1_TIME                 *bad;
     size_t                     i;
     int                        j, best;
     ngx_int_t                  rc;
@@ -2065,31 +2067,74 @@ check_root_without_checks(time_t now, EVP_PKEY *key)
     ngx_http_autocert_path_t   path[3];
 
     static const chain_cert_t  below = { "leaf", "I", -10 * DAYS, 80 * DAYS };
+    static const chain_cert_t  apart = { "+leaf", "I", -10 * DAYS, 80 * DAYS };
     static const struct {
         const char    *name;
         chain_cert_t   chain[3];
         ngx_uint_t     checks;
         int            best;
+        ngx_uint_t     unsigned_leaf;   /* no key of the chain signed it */
     } cases[] = {
-        { "a proven root goes before an unchecked issuer",
+        { "an unchecked issuer that ends first goes before a proven root",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, -1 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 0, 0 },
+        { "the order of the unchecked issuers does not matter",
+          { { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0 },
+        { "a proven root with another key does not hide an early issuer",
+          { { "*I", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 0, 0 },
+        { "one that ended before counts too",
+          { { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "*I", "R", -99 * DAYS, -1 * DAYS },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0 },
+        { "a lone issuer with another key counts beside a proven root",
+          { { "J", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0 },
+        { "a proven root ends the path if all have its key",
+          { { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "I", "R", -99 * DAYS, 60 * DAYS },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, -1, 0 },
+        { "a key that was checked and did not sign cannot end the path",
+          { { "*I", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 1, 0, 0 },
+        { "of a refuted and an unchecked issuer the first to end counts",
+          { { "*I", "R", -99 * DAYS, 20 * DAYS },
+            { "I", "R", -99 * DAYS, 60 * DAYS },
+            { "J", "J", -99 * DAYS, 5 * DAYS } }, 1, 0, 0 },
+        { "the last check that finds the signer decides",
+          { { "I", "R", -99 * DAYS, 60 * DAYS },
+            { "*I", "R", -99 * DAYS, 20 * DAYS },
+            { "J", "J", -99 * DAYS, 5 * DAYS } }, 1, 0, 0 },
+        { "with the checks left the longest of the refuted counts",
+          { { "*I", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "J", "J", -99 * DAYS, 5 * DAYS } }, 2, 1, 0 },
         { "a proven root with the key of a known signer ends the path",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, -1 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, -1, 0 },
         { "a proven root with another key than a known signer is no issuer",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 2, 0 },
+            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 2, 0, 0 },
         { "the last check still refutes a proven root",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 3, 0 }
+            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 3, 0, 0 },
+        { "a root that did not sign speaks for others with its key",
+          { { "I", "I", -99 * DAYS, 5 * DAYS },
+            { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, 1, 1 }
     };
 
     leaf = make_chain_cert(&below, now, key, 1);
+    other = make_chain_cert(&apart, now, key, 1);
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         chain = sk_X509_new_null();
@@ -2106,14 +2151,115 @@ check_root_without_checks(time_t now, EVP_PKEY *key)
 
         checks = cases[i].checks;
         test_verify_calls = 0;
-        rc = ngx_http_autocert_path_issuer(leaf, chain, path, 1, &checks,
-                                           &best);
+        rc = ngx_http_autocert_path_issuer(cases[i].unsigned_leaf ? other : leaf,
+                                           chain, path, 1, &checks, &best);
         CHECK(rc == NGX_OK && best == cases[i].best
               && test_verify_calls == cases[i].checks, cases[i].name);
         sk_X509_pop_free(chain, X509_free);
     }
 
+    /* A malformed end of an unchecked issuer has no order. */
+    bad = ASN1_TIME_new();
+    chain = sk_X509_new_null();
+    if (bad == NULL || chain == NULL || ASN1_STRING_set(bad, "x", 1) != 1) {
+        abort();
+    }
+    for (j = 0; j < 3; j++) {
+        X509  *x = make_chain_cert(&cases[0].chain[j], now, key, 2 + j);
+
+        if (sk_X509_push(chain, x) == 0) {
+            abort();
+        }
+        path[j].end = path[j].valid_end = j == 1 ? bad : X509_get0_notAfter(x);
+        path[j].self = NGX_AUTOCERT_SELF_UNKNOWN;
+    }
+    checks = 0;
+    CHECK(ngx_http_autocert_path_issuer(leaf, chain, path, 1, &checks, &best)
+          == NGX_ABORT, "a malformed end among unchecked issuers is refused");
+    path[2].self = NGX_AUTOCERT_SELF_PROVEN;
+    checks = 2;
+    CHECK(ngx_http_autocert_path_issuer(leaf, chain, path, 1, &checks, &best)
+          == NGX_OK && best == -1,
+          "a malformed end beside a known signer does not matter");
+    sk_X509_pop_free(chain, X509_free);
+    ASN1_TIME_free(bad);
+
+    X509_free(other);
     X509_free(leaf);
+}
+
+
+/* The checks run out before the issuer of a new leaf: a proven root, or one of
+ * two others with that name and other keys. The end that the walk returns is
+ * never later than the one of a walk that can check, and the renewal date is
+ * neither after the leaf's own nor at once, which would order in a loop. */
+static void
+check_unknown_chain_end(const char *cert_path, time_t now, EVP_PKEY *key)
+{
+    FILE                          *f;
+    char                           msg[200];
+    long                           serial;
+    time_t                         out, at, leaf_at;
+    size_t                         i, j, k;
+    ngx_int_t                      rc;
+    chain_cert_t                   c;
+    ngx_http_autocert_leaf_info_t  info;
+
+    static const chain_cert_t  leaf = { "leaf", "I", -3600, 90 * DAYS };
+    static const chain_cert_t  child = { "K", "I", -99 * DAYS, 60 * DAYS };
+    static const chain_cert_t  stranger = { "J", NULL, -99 * DAYS, 60 * DAYS };
+    static const char  orders[][4] = { "ELR", "LER", "REL", "RLE", "ERL",
+                                       "LRE" };
+    static const long  ends[] = { 5 * DAYS, -DAYS };
+
+    for (i = 0; i < sizeof(orders) / sizeof(orders[0]); i++) {
+        for (k = 0; k < sizeof(ends) / sizeof(ends[0]); k++) {
+            f = fopen(cert_path, "wb");
+            CHECK(f != NULL, "opened the unknown issuer fixture");
+            if (f == NULL) {
+                return;
+            }
+            serial = 1;
+            put_chain_cert(f, &leaf, now, key, serial++);
+            for (j = 0; j < 3; j++) {
+                c.subject = orders[i][j] == 'R' ? "I" : "*I";
+                c.issuer = orders[i][j] == 'R' ? "I" : "R";
+                c.start = -99 * DAYS;
+                c.end = orders[i][j] == 'E' ? ends[k] : 80 * DAYS;
+                put_chain_cert(f, &c, now, key, serial++);
+            }
+            put_chain_cert(f, &child, now, key, serial++);
+            for (j = 0; j < 40; j++) {
+                put_chain_cert(f, &stranger, now, key, serial++);
+            }
+            CHECK(fclose(f) == 0, "closed the chain fixture");
+
+            test_verify_calls = 0;
+            out = 0;
+            rc = ngx_http_autocert_cert_not_after(cert_path, &out, &info, NULL,
+                                                  NULL, &test_log);
+            snprintf(msg, sizeof(msg), "order %s: an unknown issuer gives the "
+                     "first end: %ld, want %ld", orders[i], (long) (out - now),
+                     ends[k]);
+            CHECK(rc == NGX_OK && out == now + ends[k], msg);
+            CHECK(test_verify_calls == NGX_AUTOCERT_PATH_CHECKS,
+                  "the unknown issuer comes after the limit of checks");
+            if (rc != NGX_OK) {
+                continue;
+            }
+
+            at = ngx_autocert_renew_at(30 * DAYS, info.not_before,
+                                       info.not_after, out, 1);
+            leaf_at = ngx_autocert_renew_at(30 * DAYS, info.not_before,
+                                            info.not_after, info.not_after, 1);
+            snprintf(msg, sizeof(msg), "order %s: a chain with an unknown end "
+                     "is renewed before the leaf's date: %ld, leaf %ld",
+                     orders[i], (long) (at - now), (long) (leaf_at - now));
+            CHECK(at < leaf_at, msg);
+            CHECK(at >= info.not_before + NGX_AUTOCERT_CHAIN_HOLD && at > now,
+                  "a new certificate with an unknown chain end is not due");
+        }
+    }
 }
 
 
@@ -2358,7 +2504,8 @@ test_cert_chain_end(void)
     }
 
     /* The signature checks of one walk are bounded: a signer behind more
-     * issuers of its name than that ranks by its path alone. */
+     * issuers of its name than that is not found, and the path that ends first
+     * counts. */
     f = fopen(cert, "wb");
     CHECK(f != NULL, "opened the signature limit fixture");
     if (f != NULL) {
@@ -2380,8 +2527,8 @@ test_cert_chain_end(void)
         out = 0;
         rc = ngx_http_autocert_cert_not_after(cert, &out, NULL, NULL, NULL,
                                               &test_log);
-        CHECK(rc == NGX_OK && out == now + 60 * DAYS,
-              "signature checks stop at their limit");
+        CHECK(rc == NGX_OK && out == now + 20 * DAYS,
+              "past the limit of checks the first end counts");
     }
 
     /* The same for self-signed certificates. Strangers use up the checks. The
@@ -2449,6 +2596,7 @@ test_cert_chain_end(void)
     }
 
     check_root_without_checks(now, key);
+    check_unknown_chain_end(cert, now, key);
 
     /* The other answer is kept too. */
     f = fopen(cert, "wb");
