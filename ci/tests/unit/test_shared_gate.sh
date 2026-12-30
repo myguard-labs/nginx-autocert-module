@@ -54,7 +54,8 @@ done
 		order_share order_share_confirmed order_share_ready \
 		order_unshare order_refusal_wait start_order_for \
 		order_launch order_publishing sched_try_variant sched_pump_runtime \
-		pqc_pause pqc_resume pqc_complete order_publish order_drop_slot order_end_claim \
+		pqc_pause pqc_resume pqc_has_names ari_enabled pqc_first_due \
+		sched_pump_pqc pqc_complete order_publish order_drop_slot order_end_claim \
 		order_complete order_held \
 		order_imported order_issued shared_import shared_claimed \
 		walk_names walk_may walk_check walk_local walk_import walk_presentable walk_load
@@ -66,7 +67,7 @@ done
 
 # The hold after a refused certificate, with real files.
 {
-	grep -E '^#define NGX_AUTOCERT_REFUSED_DIR(_RSA)? ' "$driver"
+	grep -E '^#define NGX_AUTOCERT_REFUSED_DIR(_RSA|_MAX)? ' "$driver"
 	slice "$driver" mkdirat_secure refused_dir refused_end refused_until \
 		refused_record refused_clear
 } >"$build/shared_gate_refused.inc"

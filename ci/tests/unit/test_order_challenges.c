@@ -786,23 +786,25 @@ check_refused_cert(void)
     ngx_autocert_order_t    order;
     ngx_autocert_account_t  account = {0};
 
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 4; i++) {
         ngx_memzero(&order, sizeof(order));
         order.handler = test_order_done;
         order.log = &test_log;
         order.account = &account;
+        order.pqc = i / 2;
         order.pool = ngx_create_pool(4096, &test_log);
         assert(order.pool != NULL);
         ngx_str_set(&order.domain, "a.example.com");
 
         refuse_cert = 1;
-        reply(&order, ngx_autocert_order_download_done, i ? 200 : 404,
+        reply(&order, ngx_autocert_order_download_done, i % 2 ? 200 : 404,
               "not a certificate", NULL, 0);
         refuse_cert = 0;
 
-        ok = actions == FAILED && order.cert_refused == i;
-        printf("%s %s (actions=%u refused=%lu)\n", ok ? "PASS" : "FAIL",
-               i ? "issued certificate is refused" : "download fails",
+        ok = actions == FAILED && order.cert_refused == i % 2;
+        printf("%s %s%s (actions=%u refused=%lu)\n", ok ? "PASS" : "FAIL",
+               i / 2 ? "PQ " : "",
+               i % 2 ? "issued certificate is refused" : "download fails",
                actions, (unsigned long) order.cert_refused);
         failed |= !ok;
         ngx_destroy_pool(order.pool);

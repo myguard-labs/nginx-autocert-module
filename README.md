@@ -518,6 +518,14 @@ the store, such as `_wildcard_.example.com`. To order sooner, repair the cause,
 remove that file, remove the [shared-store retry hold](#shared-redis-store) if there
 is one, and restart; a reload is not enough for a runtime name.
 
+A refused ML-DSA certificate waits as long: two days per classical key type of
+the name, also after a restart. Its time is kept in
+`<store>/.autocert-refused.ML-DSA-44/<name>` or
+`<store>/.autocert-refused.ML-DSA-65/<name>`. Each algorithm waits alone: the
+other algorithm and the EC and RSA certificates of the name are ordered as usual.
+To order sooner, repair the cause, remove that file and restart. There is no
+shared-store hold for an ML-DSA order.
+
 With an EC and an RSA certificate for a name, the server offers only those whose
 whole chain is valid now. A client that can use only a certificate whose chain has
 ended still gets that one, and the server logs the error. If no chain is valid, it
