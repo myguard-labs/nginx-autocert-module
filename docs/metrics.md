@@ -100,11 +100,56 @@ runtime; `key_type` is one of `p256`, `p384`, `rsa2048`, `rsa3072`, `rsa4096`.
 | `autocert_pq_last_order_timestamp_seconds` | `name` | When the last ML-DSA order finished, whatever its result. Absent before the first one. |
 | `autocert_pq_renewal_window_start_timestamp_seconds` | `name` | Start of the renewal window the CA suggests for the stored ML-DSA certificate (ACME Renewal Information, RFC 9773). Absent when the CA gave no usable window, and when the stored snapshot is unusable, unreadable or not the certificate the window was given for. |
 | `autocert_pq_renewal_window_end_timestamp_seconds` | `name` | End of that window. |
+| `autocert_pqc_servers` | `mode`, `key_exchange` | Managed HTTPS server blocks with this `autocert_pqc` mode and configured key exchange status. This is the configuration, not a handshake. |
+| `autocert_pqc_ca_groups` | `certificates` | CA groups by post-quantum certificate order status. |
+| `autocert_tls_handshakes_total` | `group`, `authentication` | Completed handshakes on managed servers. `group` is `hybrid`, `pq`, `classical` or `other`; `authentication` is `mldsa`, `ecdsa`, `rsa`, `resumed` or `other`. |
 | `autocert_runtime_requests` | `state` | Runtime registry size by state: `requested`, `pending`, `issued`, `failed`, `denied`. Present while the registry is active. |
 | `autocert_runtime_request_state` | `name`, `state` | One series per runtime name, value `1`. |
 | `autocert_runtime_request_failures` | `name` | Consecutive failed orders since the name's last issuance. |
 | `autocert_runtime_request_last_attempt_timestamp_seconds` | `name` | Last driver activity for the name. Absent while the driver holds a claim on it. |
 | `autocert_runtime_request_next_eligible_timestamp_seconds` | `name` | Earliest retry after a failed order. Absent when no backoff applies. |
+
+### Post-quantum status
+
+These series answer four different questions:
+
+| Question | Series |
+|---|---|
+| What is a server configured to do? | `autocert_pqc_servers` |
+| What did handshakes really negotiate? | `autocert_tls_handshakes_total` |
+| Which certificate variants are stored? | `autocert_certificate_status` (classical, by `key_type`), `autocert_pq_certificate_status` (ML-DSA standalone) |
+| How do ACME post-quantum orders go? | `autocert_pqc_ca_groups`, `autocert_pq_orders_total` |
+
+Every label of the three `autocert_pqc_*` and `autocert_tls_*` series comes
+from a fixed list; none holds a server name, an SNI value or a group a client
+made up.
+
+- `key_exchange` is one of `disabled`, `no-tls-context`, `operator-groups`,
+  `tls13-disabled`, `backend-algorithms-unavailable`,
+  `early-sni-hook-unavailable`, `hybrid-groups-configured`,
+  `openssl-conf-groups` or `require-groups-enforced` (test builds).
+- `certificates` is one of `pq-order-configured`, `disabled` (`autocert_pqc
+  off`), `mixed-server-modes` (the servers of the CA group do not all use
+  `auto` or `hybrid`), `classic-profile`, `custom-ca-unqualified`,
+  `not-implemented`, `backend-algorithms-unavailable` or `no-threads`.
+- `mode` is `auto`, `hybrid`, `off` or `require`.
+
+Telling order and certificate states apart:
+
+| State | Series | Error log |
+|---|---|---|
+| Order still running (the CA says `processing`) | `autocert_pq_orders_total` and `autocert_pq_last_order_timestamp_seconds` do not change until it ends | `starting ACME order` (`notice`) with no `order validated`, `order failed` or `order not eligible` line yet |
+| The CA's answer cannot be trusted | `autocert_pq_orders_total{result="failure"}` goes up | `finalize failed` or `order did not become valid` (`error`) |
+| The CA does not offer the profile | `autocert_pq_orders_total{result="declined"}` goes up | `order not eligible` |
+| The stored certificate is stale | `status="valid"` with an `autocert_pq_certificate_expiry_timestamp_seconds` (classical: `autocert_certificate_expiry_timestamp_seconds`) below `time()` | |
+
+An order parked for a long CA wait also logs `waiting for the CA until`.
+
+The handshake counters exist with OpenSSL 3.0 or later. They count each
+completed handshake once, including resumed ones (`authentication="resumed"`),
+and leave out tls-alpn-01 validation handshakes. They count a handshake on the
+server it was routed to by SNI, so unmanaged servers are not counted. The
+counters survive a reload and start at 0 when the server restarts.
 
 A runtime name that a configured wildcard covers is served from the wildcard's
 certificate, so it gets no `autocert_certificate_*` series of its own; its

@@ -3438,10 +3438,20 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             }
         }
 
+        /* One line per failure. An answer that is not the order object has the
+         * CA's reason; without the second line an order object that cannot be
+         * trusted reads like any other failed order. Nothing the CA sent is
+         * quoted there. */
         if (rc != NGX_OK || req->status != 200) {
             ngx_log_error(NGX_LOG_ERR, order->log, 0,
                           "autocert: finalize failed for \"%V\", status %ui%V",
                           &order->domain, req->status, &reason);
+
+        } else if (result != NGX_OK) {
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: finalize failed for \"%V\", status %ui: "
+                          "no usable ML-DSA order in the CA's answer",
+                          &order->domain, req->status);
         }
 
         ngx_destroy_pool(req->pool);

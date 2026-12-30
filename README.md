@@ -1389,6 +1389,12 @@ configuration, not the algorithms of a connection. Group selection does not
 change the CA directory or `autocert_profile`, and needs no PQ certificate.
 In everything else, `hybrid` works like `auto`, also for account key rollover.
 
+### Status
+
+With [`autocert_metrics`](docs/metrics.md#post-quantum-status) you can tell
+apart the configured mode, the group class and authentication that handshakes
+negotiated, the stored certificate variant and the ACME order status.
+
 ### `require`
 
 `require` fails `nginx -t` for managed servers: this draft cannot enforce strict

@@ -460,6 +460,9 @@ run(const case_t *c, ngx_uint_t stop_waiting)
     expect(c->log == NULL || strstr(logged, c->log) != NULL, "log line");
     expect(c->not_log == NULL || strstr(logged, c->not_log) == NULL,
            "line that must not be logged");
+    p = strstr(logged, "finalize failed");
+    expect(p == NULL || strstr(p + 1, "finalize failed") == NULL,
+           "a failure is logged once");
     for (p = logged; *p; p++) {
         if ((u_char) *p < ' ' && *p != '\n') {
             expect(0, "no control byte in the log");

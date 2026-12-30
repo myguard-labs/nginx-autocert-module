@@ -15,6 +15,7 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_http.h>
+#include <ngx_event_openssl.h>
 
 
 /* Directive handler for "autocert_metrics;" (location context, no args). */
@@ -30,6 +31,11 @@ char *ngx_http_autocert_metrics(ngx_conf_t *cf, ngx_command_t *cmd,
 
 ngx_int_t ngx_autocert_metrics_init_zone(ngx_shm_zone_t *shm_zone,
     void *data);
+
+/* Count the completed handshakes of a managed server context into zone. A no-op
+ * on TLS libraries that cannot name the negotiated group. */
+ngx_int_t ngx_autocert_metrics_watch_handshakes(ngx_conf_t *cf,
+    ngx_shm_zone_t *zone, SSL_CTX *ctx);
 
 /* Driver hooks; each does nothing when no location uses autocert_metrics. */
 

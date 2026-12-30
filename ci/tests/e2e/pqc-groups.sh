@@ -292,6 +292,49 @@ for policy in '' 'autocert_pqc auto;'; do
     check "$label, TLS 1.2 client" "$port_a" auto.example.test 12 P-256 "$classical" auto
     stop
 done
+
+# autocert_metrics tells the configured policy from what handshakes negotiated.
+port_c=${PQC_GROUPS_PORT_C:-28445}
+scrape() {
+    exec 3<>"/dev/tcp/127.0.0.1/$port_c"
+    printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3
+    timeout 5 cat <&3 > "$prefix/metrics.txt"
+    exec 3<&- 3>&-
+    grep -Fq 'autocert_metrics_names_omitted 0' "$prefix/metrics.txt" || fail 'metrics scrape'
+}
+handshakes() {
+    local line="autocert_tls_handshakes_total{group=\"$1\",authentication=\"$2\"} "
+    awk -v want="$line" 'index($0, want) == 1 { print $2; found = 1 } END { exit !found }' \
+        "$prefix/metrics.txt" || fail "no handshake series $1/$2"
+}
+mixed_config "$candidate_so" "server {
+        listen 127.0.0.1:$port_c;
+        autocert off;
+        location = /metrics { autocert_metrics; }
+    }" 'ssl_session_tickets on;'
+start "$candidate" unmanaged "$classical"
+scrape
+hybrid_before=$(handshakes hybrid ecdsa)
+classical_before=$(handshakes classical ecdsa)
+check 'metrics: hybrid handshake' "$port_a" auto.example.test 13 "$both" "$hybrid" auto
+check 'metrics: classical TLS 1.3 fallback' "$port_a" auto.example.test 13 P-256 "$classical" auto
+check 'metrics: classical TLS 1.2 fallback' "$port_a" auto.example.test 12 P-256 "$classical" auto
+check 'metrics: unmanaged handshake' "$port_a" - 13 "$both" "$hybrid" unmanaged
+scrape
+hybrid_after=$(handshakes hybrid ecdsa)
+classical_after=$(handshakes classical ecdsa)
+(( hybrid_after - hybrid_before == 1 && classical_after - classical_before == 2 )) \
+    || fail "handshake counts: hybrid $hybrid_before->$hybrid_after classical $classical_before->$classical_after"
+for line in 'autocert_pqc_servers{mode="auto",key_exchange="hybrid-groups-configured"} 1' \
+            'autocert_pqc_servers{mode="off",key_exchange="disabled"} 1' \
+            'autocert_pqc_ca_groups{certificates="classic-profile"} 1'; do
+    grep -Fxq "$line" "$prefix/metrics.txt" || fail "missing metric: $line"
+done
+if grep -E '^autocert_(pqc|tls)_' "$prefix/metrics.txt" | grep -q 'example[.]test'; then
+    fail 'a server name became a post-quantum label'
+fi
+printf 'PASS handshake and policy metrics\n'
+stop
 server_cnf=$prefix/openssl.cnf
 
 opt_in='autocert_pqc hybrid;'
