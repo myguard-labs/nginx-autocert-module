@@ -55,5 +55,6 @@ done
 # shellcheck disable=SC2086
 "${CC:-gcc}" -O2 ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -Wall -Wextra -Werror \
 	"${INC[@]}" "$DIR/test_pq_hooks.c" "$ROOT/src/ngx_autocert_json.c" \
+	"$ROOT/src/ngx_autocert_tls_caps.c" \
 	"${OBJS[@]}" -lssl -lcrypto -o "$BUILD/test_pq_hooks"
 "$BUILD/test_pq_hooks"

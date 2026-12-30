@@ -9,7 +9,7 @@
  *   - stored certificates: the leaf notAfter of each configured name and key
  *     type (and of each issued runtime name), read from the store with the
  *     same reader and path layout the renewal scheduler uses;
- *   - ML-DSA-65 snapshots: the header validity of each name in a CA group
+ *   - ML-DSA snapshots: the header validity of each name in a CA group
  *     with autocert_pqc_profile, through serve.c's strict header parser;
  *   - the runtime request registry: copied out of the shared zone under its
  *     slab mutex, which is held only for the copy;
@@ -568,7 +568,7 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
         }
     }
 
-    /* ML-DSA-65 snapshots, for the names of CA groups that order them. */
+    /* ML-DSA snapshots, for the names of CA groups that order them. */
     if (amcf->ca_list == NULL) {
         return NGX_OK;
     }
@@ -618,7 +618,8 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
 
             rc = ngx_autocert_pq_snapshot_validity(&amcf->path, &seg,
                                                    &pq->not_before,
-                                                   &pq->not_after, &quiet);
+                                                   &pq->not_after, NULL,
+                                                   &quiet);
             if (rc == NGX_OK) {
                 pq->status = NGX_AUTOCERT_METRICS_PQ_VALID;
                 ngx_autocert_metrics_pq_certid(&amcf->path, &seg, pq, &quiet);

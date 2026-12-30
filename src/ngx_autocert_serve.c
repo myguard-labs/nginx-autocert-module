@@ -155,7 +155,8 @@ typedef struct {
 /* One PQ snapshot variant. Each is validated, adopted, kept, removed, purged
  * and backed off on its own: one variant's state never changes another's. */
 typedef struct {
-    ngx_autocert_slot_t slot;    /* ML-DSA-65 generation and file identity */
+    ngx_autocert_slot_t slot;    /* ML-DSA generation and file identity */
+    const ngx_autocert_mldsa_t *alg; /* of this generation's leaf key */
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     SSL_CREDENTIAL     *credential; /* same generation, with TAI properties */
 #endif
@@ -382,13 +383,8 @@ static ngx_int_t ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now);
 static ngx_int_t ngx_autocert_slot_validity(ngx_autocert_slot_t *sl);
 static const char *ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key,
     ngx_uint_t *final);
-/*
- * PQC-13a: the TLS 1.3 SignatureScheme of ML-DSA-65 (draft-ietf-tls-mldsa),
- * as SSL_get_shared_sigalgs() reports it in rhash << 8 | rsig. OpenSSL keeps
- * its codepoint table internal.
- */
-#define NGX_AUTOCERT_TLS_SIGALG_MLDSA65  0x0905
-static ngx_uint_t ngx_autocert_pq_client_mldsa(SSL *ssl_conn);
+static ngx_uint_t ngx_autocert_pq_client_shares(SSL *ssl_conn,
+    const ngx_autocert_mldsa_t *alg);
 static ngx_uint_t ngx_autocert_pq_client_trusts(SSL *ssl_conn,
     ngx_autocert_slot_t *sl);
 static ngx_uint_t ngx_autocert_pq_selectable(ngx_autocert_slot_t *sl,
@@ -421,7 +417,7 @@ static const struct {
 #ifdef NID_ML_DSA_65   /* OpenSSL 3.5 */
     ,
     { NID_ML_DSA_44, NID_undef, NID_undef, 0x0904 },
-    { NID_ML_DSA_65, NID_undef, NID_undef, NGX_AUTOCERT_TLS_SIGALG_MLDSA65 },
+    { NID_ML_DSA_65, NID_undef, NID_undef, 0x0905 },
     { NID_ML_DSA_87, NID_undef, NID_undef, 0x0906 }
 #endif
 };
@@ -1254,6 +1250,7 @@ ngx_autocert_cache_pq_drop(ngx_autocert_pq_variant_t *pv)
         ngx_autocert_cache_pq_bytes -= pv->slot.size;
     }
     ngx_autocert_slot_release(&pv->slot);
+    pv->alg = NULL;
     pv->slot.mtime = -1;
     pv->slot.size = 0;
     pv->slot.uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
@@ -2028,16 +2025,17 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 
         /*
          * PQC-13a: the held standalone chain replaces every classical slot
-         * only for a TLS 1.3 client that shares ML-DSA-65 AND names an issuer
-         * of that chain in certificate_authorities. An offer alone is not
-         * trust: a client with no such CA name may not anchor the PQ chain,
-         * so it cannot use the standalone. The generation must be valid and its
-         * leaf cover the concrete name, as the classical slots are checked.
+         * only for a TLS 1.3 client that shares its leaf's ML-DSA parameter
+         * set AND names an issuer of that chain in certificate_authorities. An
+         * offer alone is not trust: a client with no such CA name may not
+         * anchor the PQ chain, so it cannot use the standalone. The generation
+         * must be valid and its leaf cover the concrete name, as the classical
+         * slots are checked.
          * A policy-off server or a name with no standalone pays the first
          * test alone, before any OpenSSL query.
          */
         if (vhost->pq_load && cert->pq[0].slot.cert != NULL
-            && ngx_autocert_pq_client_mldsa(ssl_conn)
+            && ngx_autocert_pq_client_shares(ssl_conn, cert->pq[0].alg)
             && ngx_autocert_pq_client_trusts(ssl_conn, &cert->pq[0].slot)
             && ngx_autocert_pq_selectable(&cert->pq[0].slot, &host,
                                           servername != NULL, now)
@@ -2290,18 +2288,21 @@ ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now)
 
 
 /*
- * PQC-13a: does this TLS 1.3 handshake share ML-DSA-65 with us? OpenSSL fills
+ * PQC-13a: does this TLS 1.3 handshake share the signature scheme of a leaf
+ * with algorithm `alg`? A snapshot can hold another parameter set than its
+ * neighbours or the configured one, so each is asked for its own.
+ * SSL_get_shared_sigalgs() reports a scheme as rhash << 8 | rsig. OpenSSL fills
  * the shared list from the ClientHello before cert_cb runs
  * (tls1_set_server_sigalgs() in tls_early_post_process_client_hello()). An
  * index past the list returns 0, which ends the scan.
  */
 static ngx_uint_t
-ngx_autocert_pq_client_mldsa(SSL *ssl_conn)
+ngx_autocert_pq_client_shares(SSL *ssl_conn, const ngx_autocert_mldsa_t *alg)
 {
     int            i;
     unsigned char  rsig, rhash;
 
-    if (SSL_version(ssl_conn) != TLS1_3_VERSION) {
+    if (alg == NULL || SSL_version(ssl_conn) != TLS1_3_VERSION) {
         return 0;
     }
 
@@ -2310,9 +2311,7 @@ ngx_autocert_pq_client_mldsa(SSL *ssl_conn)
                                     &rhash);
          i++)
     {
-        if ((((unsigned) rhash << 8) | rsig)
-            == NGX_AUTOCERT_TLS_SIGALG_MLDSA65)
-        {
+        if ((((unsigned) rhash << 8) | rsig) == alg->scheme) {
             return 1;
         }
     }
@@ -2518,7 +2517,7 @@ static ngx_uint_t
 ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
     ngx_str_t *host, ngx_uint_t sni, time_t now, ngx_log_t *log)
 {
-    ngx_uint_t                  i, v, shared = 0, attached = 0;
+    ngx_uint_t                  i, v, attached = 0;
     ngx_autocert_pq_variant_t  *pv;
 
     /* A matching alternate takes precedence over a matching standalone. */
@@ -2526,15 +2525,10 @@ ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
         v = (i == NGX_AUTOCERT_PQ_NVARIANTS) ? 0 : i;
         pv = &cert->pq[v];
 
-        if (pv->credential == NULL) {
+        if (pv->credential == NULL
+            || !ngx_autocert_pq_client_shares(ssl_conn, pv->alg))
+        {
             continue;
-        }
-
-        if (!shared) {
-            shared = ngx_autocert_pq_client_mldsa(ssl_conn);
-            if (!shared) {
-                return 0;
-            }
         }
 
         if (!ngx_autocert_pq_selectable(&pv->slot, host, sni, now)
@@ -3036,6 +3030,7 @@ typedef struct {
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     ngx_uint_t  x509;
 #endif
+    const ngx_autocert_mldsa_t  *alg;   /* never NULL once parsed */
 } ngx_autocert_pq_header_t;
 
 
@@ -3179,9 +3174,10 @@ ngx_autocert_pq_check_header(ngx_str_t *value, size_t len,
         return "variant does not match the file name";
     }
 
-    if (!ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_ALGORITHM],
-                                  "ML-DSA-65"))
-    {
+    h->alg = ngx_autocert_mldsa_by_name(
+                 value[NGX_AUTOCERT_PQ_F_ALGORITHM].data,
+                 value[NGX_AUTOCERT_PQ_F_ALGORITHM].len);
+    if (h->alg == NULL) {
         return "unsupported algorithm";
     }
 
@@ -3535,8 +3531,9 @@ ngx_autocert_pq_payload(u_char *data, ngx_autocert_pq_header_t *h,
         goto done;
     }
 
-    if (!EVP_PKEY_is_a(key, "ML-DSA-65")) {
-        reason = "private key is not ML-DSA-65";
+    /* The leaf is held to this key below: header, key and leaf agree. */
+    if (ngx_autocert_mldsa_by_key(key) != h->alg) {
+        reason = "private key does not match the header algorithm";
         goto done;
     }
 
@@ -3928,6 +3925,7 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
         pv->credential = credential;
 #endif
+        pv->alg = ngx_autocert_mldsa_by_key(sl.key);
         pv->cert_schemes = cert_schemes;
         pv->mtc = h.mtc != 0;
         ngx_autocert_cache_pq_bytes += st->st_size;
@@ -4299,8 +4297,9 @@ ngx_autocert_pq_snapshot_content(u_char *path, int fd,
  * same open, file policy, strict header parser and identifier check. Worker
  * 0, which runs the scheduler, also checks once per file that the chain and
  * key would load, unless the dates alone make the name due: a read error must
- * not hold up that renewal. NGX_OK fills *not_before and *not_after, the
- * earliest expiry in the stored chain; NGX_DECLINED
+ * not hold up that renewal. NGX_OK fills *not_before, *not_after, the
+ * earliest expiry in the stored chain, and, unless NULL, *alg, the algorithm
+ * that the header names; NGX_DECLINED
  * means there is no usable snapshot (absent, refused by policy including a
  * leaf symlink, a socket or EACCES/EPERM open, malformed, damaged), so an
  * order is due, bounded by the order backoff; NGX_AGAIN is a transient failure
@@ -4311,7 +4310,8 @@ ngx_autocert_pq_snapshot_content(u_char *path, int fd,
  */
 ngx_int_t
 ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
-    time_t *not_before, time_t *not_after, ngx_log_t *log)
+    time_t *not_before, time_t *not_after, const ngx_autocert_mldsa_t **alg,
+    ngx_log_t *log)
 {
     int                        fd, err;
     size_t                     want;
@@ -4399,6 +4399,9 @@ ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
     }
     if (reason == NULL) {
         reason = ngx_autocert_pq_header_validity(&h, not_before, not_after);
+    }
+    if (reason == NULL && alg != NULL) {
+        *alg = h.alg;
     }
 
     rc = reason == NULL ? NGX_OK : NGX_DECLINED;

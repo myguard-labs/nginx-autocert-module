@@ -96,6 +96,7 @@ static time_t      snapshot_nb, snapshot_na;
 static time_t      short_na;           /* of the name "a...", 0: the same */
 static ngx_int_t   snapshot_rc;
 static ngx_int_t   certid_rc;
+static const char *stored_alg = "ML-DSA-65";   /* named in its header */
 static const char *certid_is = "key.serialA";
 static ngx_int_t   start_rc = NGX_ERROR;
 static char        ordered[16];        /* first letter of each started name */
@@ -103,19 +104,24 @@ static ngx_autocert_acme_request_t  *held;   /* the GET in flight */
 
 static ngx_int_t
 ngx_autocert_pq_snapshot_validity(ngx_str_t *path, ngx_str_t *seg,
-    time_t *not_before, time_t *not_after, ngx_log_t *log)
+    time_t *not_before, time_t *not_after, const ngx_autocert_mldsa_t **alg,
+    ngx_log_t *log)
 {
     (void) path;
     (void) log;
     *not_before = snapshot_nb;
     *not_after = seg->data[0] == 'a' && short_na != 0 ? short_na : snapshot_na;
+    *alg = ngx_autocert_mldsa_by_name((const u_char *) stored_alg,
+                                      strlen(stored_alg));
     return snapshot_rc;
 }
 
 static void
 ngx_autocert_pqc_unstorable(ngx_cycle_t *cycle, ngx_str_t *name,
-    ngx_autocert_pqc_attempt_t *attempt, const char *why)
+    const ngx_autocert_mldsa_t *alg, ngx_autocert_pqc_attempt_t *attempt,
+    const char *why)
 {
+    (void) alg;
     (void) cycle;
     (void) name;
     (void) attempt;
@@ -442,7 +448,8 @@ test_ari_certid(void)
 static void
 test_hint_recheck(void)
 {
-    ngx_autocert_conf_t  acf;
+    ngx_autocert_conf_t          acf;
+    const ngx_autocert_mldsa_t  *configured = ca_state.entry->pqc_alg;
 
     ngx_memzero(&acf, sizeof(acf));
     ngx_str_set(&acf.path, "/store");
@@ -457,13 +464,54 @@ test_hint_recheck(void)
     ngx_memcpy(attempt.ari_id, certid_is, attempt.ari_id_len);
 
     certid_rc = NGX_ERROR;
-    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, &attempt)
+    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, configured, &attempt)
           == NGX_AUTOCERT_PQC_UNKNOWN, "a failed decode orders nothing");
     CHECK(attempt.next_due == fake_now + NGX_AUTOCERT_PQC_UNKNOWN_RETRY
           && attempt.ari_at == fake_now, "the hint is kept for a retry");
     certid_rc = NGX_OK;
-    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, &attempt)
+    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, configured, &attempt)
           == NGX_AUTOCERT_PQC_DUE, "the retry orders on the hint");
+}
+
+/* PQC-24a: a fresh snapshot of the algorithm that is not configured is due in
+ * both directions; the configured one and an unread one keep their verdict. */
+static void
+test_other_algorithm(void)
+{
+    static const char *const     names[2] = { "ML-DSA-44", "ML-DSA-65" };
+    const ngx_autocert_mldsa_t  *configured;
+    ngx_autocert_conf_t          acf;
+    ngx_uint_t                   i, j, verdict;
+
+    ngx_memzero(&acf, sizeof(acf));
+    ngx_str_set(&acf.path, "/store");
+    snapshot_nb = fake_now - 86400;
+    snapshot_na = fake_now + 60 * 86400;
+
+    for (i = 0; i < 2; i++) {
+        configured = ngx_autocert_mldsa_by_name((const u_char *) names[i],
+                                                strlen(names[i]));
+        for (j = 0; j < 2; j++) {
+            stored_alg = names[j];
+            snapshot_rc = NGX_OK;
+            ngx_memzero(&attempt, sizeof(attempt));
+            verdict = ngx_autocert_pqc_due(&cycle, &acf, &name, configured,
+                                           &attempt);
+            CHECK(verdict == (i == j ? NGX_AUTOCERT_PQC_NOT_DUE
+                                     : NGX_AUTOCERT_PQC_DUE),
+                  "only the other algorithm is due");
+            CHECK((attempt.next_due == 0) == (i != j),
+                  "a due name waits for no date");
+            snapshot_rc = NGX_AGAIN;
+            CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, configured,
+                                       &attempt)
+                  == NGX_AUTOCERT_PQC_UNKNOWN, "a failed read orders nothing");
+        }
+    }
+
+    stored_alg = "ML-DSA-65";
+    snapshot_rc = NGX_OK;
+    ngx_memzero(&attempt, sizeof(attempt));
 }
 
 /* The cursor passes name a, then a's renewal time comes during the GET for
@@ -808,6 +856,7 @@ main(void)
     ca_state.entry = &entry;
     ca_state.account_live = 1;
     ngx_str_set(&entry.pqc_profile, "tlsserver");
+    entry.pqc_alg = ngx_autocert_mldsa_by_name((const u_char *) "ML-DSA-65", 9);
     ca_state.pqc = &attempt;
     {
         static ngx_autocert_account_t  account;
@@ -828,6 +877,7 @@ main(void)
     test_ari_interval();
     test_ari_certid();
     test_hint_recheck();
+    test_other_algorithm();
     test_tail_due(&array);
     test_classical_windows();
     test_runtime_shared_leaf();

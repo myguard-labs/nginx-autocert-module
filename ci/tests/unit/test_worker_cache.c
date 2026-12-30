@@ -1140,7 +1140,7 @@ check_not_regular(ngx_autocert_cert_t *cert)
 
 /*
  * A PQ snapshot file .pqc/<segment>/<file> whose header names
- * `variant` and whose self-signed ML-DSA-65 leaf carries `san` (a SAN list
+ * `variant` and whose self-signed ML-DSA leaf carries `san` (a SAN list
  * after its first "DNS:"); it expires at `not_after`, or in a day when 0.
  */
 /* write_pq_file() knobs, reset after each file: a notBefore (0: a minute
@@ -1148,7 +1148,7 @@ check_not_regular(ngx_autocert_cert_t *cert)
  * one real intermediate after the leaf, 2 also a malformed one after it,
  * 3 one whose BEGIN line is damaged, 4 the same with a real one after it,
  * 5 a real one with blank lines around it, the last without a newline,
- * and pq_other_key: the key block holds another ML-DSA-65 key. */
+ * and pq_other_key: the key block holds another key of the algorithm. */
 static time_t pq_not_before;
 static int pq_bad_chain;
 static int pq_intermediate;
@@ -1173,6 +1173,10 @@ static const char *pq_key_usage;
 static EVP_PKEY *pq_signer;
 static const char *pq_hdr_trust;
 static const char *pq_hdr_proof;
+/* The algorithm of the leaf and key (else ML-DSA-65), and the header's (else
+ * that of the key). */
+static const char *pq_key_alg;
+static const char *pq_hdr_alg;
 /* Not reset: files are version 1, without those two lines. */
 static int pq_v1;
 
@@ -1196,7 +1200,8 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
         "authorization", "directory_sha256", "order_sha256",
         "certificate_url_sha256", "not_before", "not_after", "trust", "proof",
         "anchor_sha256", "landmarks_sha256", "subtrees_sha256" };
-    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+    const char *alg = pq_key_alg != NULL ? pq_key_alg : "ML-DSA-65";
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, alg);
     X509 *cert = X509_new(), *inter;
     X509_EXTENSION *ext;
     BIO *chain = BIO_new(BIO_s_mem()), *pem = BIO_new(BIO_s_mem());
@@ -1274,7 +1279,7 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     }
     if (pq_other_key) {
         EVP_PKEY_free(key);
-        key = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
+        key = EVP_PKEY_Q_keygen(NULL, NULL, alg);
         CHECK(key != NULL);
     }
     CHECK(PEM_write_bio_PrivateKey(pem, key, NULL, NULL, 0, NULL, NULL) == 1);
@@ -1303,8 +1308,8 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
         }
         fprintf(file, "\n");
     }
-    fprintf(file, "variant=%s\nalgorithm=ML-DSA-65\nidentifier=%s\n",
-            variant, identifier);
+    fprintf(file, "variant=%s\nalgorithm=%s\nidentifier=%s\n",
+            variant, pq_hdr_alg != NULL ? pq_hdr_alg : alg, identifier);
     for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
         fprintf(file, "%s=%s\n", fields[i],
                 strcmp(fields[i], "not_before") == 0 && pq_hdr_nb != NULL
@@ -1352,6 +1357,8 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     pq_signer = NULL;
     pq_hdr_trust = NULL;
     pq_hdr_proof = NULL;
+    pq_key_alg = NULL;
+    pq_hdr_alg = NULL;
     pq_file_mode = 0;
 }
 
@@ -1457,7 +1464,7 @@ pq_expiry(const char *chain, time_t *nb, time_t *na)
     pq_hdr_chain = chain;
     write_pq_snapshot("expiry.example.com", "expiry.example.com",
                       "expiry.example.com");
-    return ngx_autocert_pq_snapshot_validity(&rt, &seg, nb, na, cycle.log);
+    return ngx_autocert_pq_snapshot_validity(&rt, &seg, nb, na, NULL, cycle.log);
 }
 
 /*
@@ -1558,7 +1565,7 @@ content_is(ngx_int_t rc, unsigned reads)
     ngx_str_t  rt = { strlen(root), (u_char *) root };
     ngx_str_t  seg = ngx_string(CONTENT);
 
-    got = ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log);
+    got = ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log);
     if (got != rc || pq_reads - before != reads || pq_fd != -1
         || ERR_peek_error() != 0)
     {
@@ -1694,6 +1701,68 @@ check_pq_snapshot_content(void)
 }
 
 /*
+ * PQC-24a: the header may name ML-DSA-44 or ML-DSA-65 and must name the
+ * algorithm of its key. The renewal check reports which one it is.
+ */
+static void
+check_pq_algorithms(void)
+{
+    static const struct {
+        const char *what, *header, *key;
+        const char *reason;         /* NULL: a usable snapshot */
+        unsigned    reads;          /* 1: refused by the header alone */
+    } cases[] = {
+        { "ML-DSA-65", "ML-DSA-65", "ML-DSA-65", NULL, 2 },
+        { "ML-DSA-44", "ML-DSA-44", "ML-DSA-44", NULL, 2 },
+        { "header 44, key 65", "ML-DSA-44", "ML-DSA-65",
+          "private key does not match the header algorithm", 2 },
+        { "header 65, key 44", "ML-DSA-65", "ML-DSA-44",
+          "private key does not match the header algorithm", 2 },
+        { "ML-DSA-87", "ML-DSA-87", "ML-DSA-87", "unsupported algorithm", 1 },
+        { "lower case", "ml-dsa-44", "ML-DSA-44", "unsupported algorithm", 1 },
+        { "a longer name", "ML-DSA-440", "ML-DSA-44",
+          "unsupported algorithm", 1 }
+    };
+    const ngx_autocert_mldsa_t  *alg;
+    ngx_str_t   rt = { strlen(root), (u_char *) root };
+    ngx_str_t   seg = ngx_string(CONTENT);
+    ngx_int_t   rc;
+    unsigned    i, reads;
+    time_t      now = ngx_time(), nb, na;
+    ngx_uint_t  level = cycle.log->log_level;
+
+    cycle.log->log_level = NGX_LOG_WARN;
+    ngx_memzero(ngx_autocert_pq_checked, sizeof(ngx_autocert_pq_checked));
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_step = cases[i].what;
+        pq_hdr_alg = cases[i].header;
+        pq_key_alg = cases[i].key;
+        content_write(now - 60, now + 90 * 86400, 0);
+        last_error[0] = '\0';
+        alg = NULL;
+        reads = pq_reads;
+        rc = ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, &alg,
+                                               cycle.log);
+        CHECK(pq_reads - reads == cases[i].reads);
+        if (cases[i].reason == NULL) {
+            CHECK(rc == NGX_OK && alg != NULL);
+            CHECK(strcmp(alg->name, cases[i].key) == 0);
+        } else {
+            CHECK(rc == NGX_DECLINED);
+            CHECK(strstr(last_error, cases[i].reason) != NULL);
+        }
+    }
+
+    ngx_memzero(ngx_autocert_pq_checked, sizeof(ngx_autocert_pq_checked));
+    cycle.log->log_level = level;
+    check_step = NULL;
+    remove_pq_snapshot(CONTENT);
+    puts("PASS PQ snapshot algorithm: ML-DSA-44 and ML-DSA-65, header and key "
+         "agree, others refused");
+}
+
+/*
  * PQC-11a: ngx_autocert_pq_snapshot_validity() reports the stored standalone
  * snapshot's header validity: NGX_OK with both times for a valid file,
  * NGX_DECLINED for an absent, policy-refused, malformed or other-name file,
@@ -1717,14 +1786,14 @@ check_pq_snapshot_validity(void)
     seg.data = (u_char *) "validity.example.com";
     seg.len = sizeof("validity.example.com") - 1;
 
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_DECLINED);
 
     pq_hdr_nb = "2026-12-17T16:22:44Z";
     pq_hdr_na = "2027-03-17T16:22:44Z";
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_OK);
     CHECK(nb == 1797524564 && na == 1797524564 + 90 * 86400);
     remove_pq_snapshot("validity.example.com");
@@ -1734,7 +1803,7 @@ check_pq_snapshot_validity(void)
     pq_hdr_na = "2027-03-17T16:22:44Z";
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_DECLINED);
     remove_pq_snapshot("validity.example.com");
 
@@ -1742,7 +1811,7 @@ check_pq_snapshot_validity(void)
     pq_hdr_na = "2027-02-30T16:22:44Z";
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_DECLINED);
     remove_pq_snapshot("validity.example.com");
 
@@ -1750,7 +1819,7 @@ check_pq_snapshot_validity(void)
     pq_hdr_na = "2027-03-17T16:22:44Z";
     write_pq_snapshot("validity.example.com", "other.example.org",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_DECLINED);
     remove_pq_snapshot("validity.example.com");
 
@@ -1768,13 +1837,13 @@ check_pq_snapshot_validity(void)
         snprintf(link, sizeof(link), "%s/.pqc/validity.example.com/real", root);
         CHECK(rename(real, link) == 0);
         CHECK(symlink("real", real) == 0);
-        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na,
+        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL,
                                                 cycle.log) == NGX_DECLINED);
         CHECK(unlink(real) == 0);
         CHECK(rename(link, real) == 0);
     }
     /* Back as a regular file it is valid again. */
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_OK);
 
     /* A UNIX socket fails to open (ENXIO): persistent, like a FIFO. */
@@ -1792,7 +1861,7 @@ check_pq_snapshot_validity(void)
         CHECK(s != -1);
         CHECK(bind(s, (struct sockaddr *) &addr, sizeof(addr)) == 0);
         CHECK(close(s) == 0);
-        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na,
+        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL,
                                                 cycle.log) == NGX_DECLINED);
         CHECK(unlink(addr.sun_path) == 0);
         CHECK(rename(saved, addr.sun_path) == 0);
@@ -1807,7 +1876,7 @@ check_pq_snapshot_validity(void)
         snprintf(path, sizeof(path), "%s/.pqc/validity.example.com/standalone",
                  root);
         CHECK(chmod(path, 0) == 0);
-        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na,
+        CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL,
                                                 cycle.log) == NGX_DECLINED);
         CHECK(chmod(path, 0600) == 0);
     }
@@ -1815,6 +1884,7 @@ check_pq_snapshot_validity(void)
     check_pq_chain_expiry();
     ngx_worker = 0;
     check_pq_snapshot_content();
+    check_pq_algorithms();
 
     /* An owner that cannot be read is retried; only a foreign one orders.
      * Header only: this snapshot has no chain for worker 0 to load. */
@@ -1824,13 +1894,13 @@ check_pq_snapshot_validity(void)
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
     owner_fault = NGX_ERROR;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_AGAIN);
     owner_fault = NGX_DECLINED;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_DECLINED);
     owner_fault = NGX_OK;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_OK);
     remove_pq_snapshot("validity.example.com");
     ngx_worker = 0;
@@ -1838,14 +1908,14 @@ check_pq_snapshot_validity(void)
     /* A store key that cannot name a snapshot path is deterministic. */
     seg.data = (u_char *) ".hidden";
     seg.len = sizeof(".hidden") - 1;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_ABORT);
     seg.data = (u_char *) "a/b";
     seg.len = sizeof("a/b") - 1;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_ABORT);
     seg.len = 0;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
           == NGX_ABORT);
 
     puts("PASS PQ snapshot validity: absent, valid, bad mode, malformed time, other identifier, symlink, socket, mode 000, unstorable key");
@@ -4007,6 +4077,8 @@ check_pq_variants(void)
 static const unsigned pqs_offer_pq[] = { 0x0403, 0x0905 };
 static const unsigned pqs_offer_classic[] = { 0x0403, 0x0804 };
 static const unsigned pqs_offer_other[] = { 0x0904, 0x0906 };
+/* The parameter set of the standalone that pqs_serve() expects. */
+static const char *pqs_alg = "ML-DSA-65";
 
 /* Append a name of one CN `cn` to `cas`, or an empty name when cn is "". */
 static STACK_OF(X509_NAME) *
@@ -4117,7 +4189,7 @@ pqs_serve(const char *step, const char *host, int pq)
     CHECK(c != NULL);
     if (pq) {
         CHECK(SSL_get_certificate(ssl) == c->pq[0].slot.cert);
-        CHECK(EVP_PKEY_is_a(SSL_get_privatekey(ssl), "ML-DSA-65"));
+        CHECK(EVP_PKEY_is_a(SSL_get_privatekey(ssl), pqs_alg));
         CHECK(SSL_get0_chain_certs(ssl, &chain) == 1);
         CHECK(chain != NULL && sk_X509_num(chain) == 1);
         CHECK(sk_X509_value(chain, 0) == sk_X509_value(c->pq[0].slot.chain, 0));
@@ -4659,8 +4731,65 @@ check_pq_leaf_accepted(void)
 }
 
 /*
+ * PQC-24a: a standalone goes only to a client that shares the scheme of its
+ * own leaf. SSL_check_chain() accepts every case here, so the scheme test
+ * alone decides. A file whose header and key differ replaces nothing.
+ */
+static void
+check_pq_select_algorithm(void)
+{
+    static const unsigned  only44[] = { 0x0403, 0x0904 };
+    static const unsigned  only65[] = { 0x0403, 0x0905 };
+    static const struct {
+        const char     *what, *leaf;
+        const unsigned *offer;
+        int             pq;
+    } cases[] = {
+        { "algorithm: 44 leaf, client shares 65", "ML-DSA-44", only65, 0 },
+        { "algorithm: 44 leaf, client shares 44", "ML-DSA-44", only44, 1 },
+        { "algorithm: 65 leaf, client shares 44", "ML-DSA-65", only44, 0 },
+        { "algorithm: 65 leaf, client shares 65", "ML-DSA-65", only65, 1 }
+    };
+    ngx_autocert_pq_variant_t *pv = &lookup(PQS)->pq[0];
+    X509 *held;
+    unsigned i;
+    ngx_uint_t level = connection_log.log_level;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        pqs_alg = cases[i].leaf;
+        pq_key_alg = cases[i].leaf;
+        pqs_republish();
+        pqs_client(TLS1_3_VERSION, cases[i].offer, 2, pqs_cas(PQS_CA));
+        SSL_free(pqs_serve(cases[i].what, PQS, cases[i].pq));
+        CHECK(EVP_PKEY_is_a(pv->slot.key, cases[i].leaf));
+        CHECK(pv->alg != NULL && strcmp(pv->alg->name, cases[i].leaf) == 0);
+        /* A refused leaf stops at the scheme, before the CA names. */
+        CHECK(fake_ca_calls == (unsigned) cases[i].pq
+              && fake_chain_calls == (unsigned) cases[i].pq);
+    }
+
+    held = pv->slot.cert;
+    last_error[0] = '\0';
+    connection_log.log_level = NGX_LOG_WARN;
+    pq_hdr_alg = "ML-DSA-44";
+    pqs_republish();
+    pqs_client(TLS1_3_VERSION, only65, 2, pqs_cas(PQS_CA));
+    SSL_free(pqs_serve("algorithm: header 44 with a 65 key", PQS, 1));
+    CHECK(pv->slot.cert == held && strcmp(pv->alg->name, "ML-DSA-65") == 0);
+    CHECK(strstr(last_error, "private key does not match the header algorithm")
+          != NULL);
+    connection_log.log_level = level;
+
+    pqs_republish();
+    pqs_client(TLS1_3_VERSION, only65, 2, pqs_cas(PQS_CA));
+    SSL_free(pqs_serve("algorithm: repaired", PQS, 1));
+    CHECK(pv->slot.cert != held);
+    check_step = NULL;
+}
+
+/*
  * PQC-13a through the real callback: the held standalone replaces the
- * classical slot only for TLS 1.3, a shared mldsa65 AND a CA name issuing its
+ * classical slot only for TLS 1.3, its shared scheme AND a CA name issuing its
  * chain; every other client keeps EC. A policy-off server or a name with no
  * standalone makes no OpenSSL query. The installed chain outlives the cache.
  */
@@ -4867,6 +4996,7 @@ check_pq_select(void)
     }
 
     check_pq_leaf_accepted();
+    check_pq_select_algorithm();
 
     /* The SSL holds its own references: freeing the cache leaves them. */
     pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
@@ -4889,7 +5019,7 @@ check_pq_select(void)
     remove_pq_segment(PQS);
     remove_leaf(PQS);
     remove_leaf(PQS0);
-    puts("PASS PQ selection: standalone only for TLS 1.3 + mldsa65 + an "
+    puts("PASS PQ selection: standalone only for TLS 1.3 + its scheme + an "
          "issuing CA name, else EC; validity/name predicate; leaf signature "
          "scheme and Key Usage; no query under "
          "policy off or without a standalone; held after cache free");
