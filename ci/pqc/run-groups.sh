@@ -47,7 +47,9 @@ source_tarball openssl.tar.gz \
   "$legacy_sha"
 
 if [[ -n ${PQC_GROUPS_BASELINE_SRC:-} ]]; then
-  ln -s -- "$PQC_GROUPS_BASELINE_SRC" "$scratch/baseline-src"
+  # A relative path would dangle from inside the scratch directory.
+  baseline_src=$(CDPATH='' cd -- "$PQC_GROUPS_BASELINE_SRC" && pwd)
+  ln -s -- "$baseline_src" "$scratch/baseline-src"
 else
   mkdir "$scratch/baseline-src"
   git -c safe.directory="$root" -C "$root" archive "$baseline_commit" |

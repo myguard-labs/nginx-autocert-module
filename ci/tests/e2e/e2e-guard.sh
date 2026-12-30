@@ -59,9 +59,16 @@ check_dir() {
                 }
                 return out text
             }
-            # After the "}" of an http block only the end of the text may come.
+            function trim(line) {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                return line
+            }
+            # After the "}" of an http block only the end of the text may come:
+            # the word of the open heredoc, or """. Without a known heredoc an
+            # upper case word is taken for the terminator.
             closed && !/^[[:space:]]*(#.*)?$/ {
-                if ($0 !~ /^[[:space:]]*([A-Z_]+|""".*)[[:space:]]*$/) {
+                if (!(depth ? trim($0) == word[depth] : trim($0) ~ /^[A-Z_]+$/) \
+                    && $0 !~ /^[[:space:]]*""".*[[:space:]]*$/) {
                     printf "%s:%d: unindented } inside an http block; indent inner blocks\n", file, closed
                     bad = 1
                 }
@@ -79,11 +86,23 @@ check_dir() {
             # The brace may follow on a later line.
             /^[[:space:]]*http[[:space:]]*(#.*)?$/ { head = NR; note = $0 }
             !/^[[:space:]]*(http[[:space:]]*)?(#.*)?$/ { head = 0; note = "" }
-            start && /^(\}\}?|[A-Z_]+|.*""".*)[[:space:]]*$/ {
+            start && (/^(\}\}?|[A-Z_]+|.*""".*)[[:space:]]*$/ \
+                      || (depth && trim($0) == word[depth])) {
                 if (/^\}/) closed = NR
                 done_unit()
             }
             start { scan($0) }
+            # The heredocs open in a shell script; a nested one is on top.
+            file ~ /[.]sh$/ {
+                for (i = depth; i && trim($0) != word[i]; i--) ;
+                if (i) depth = i - 1
+                else if ($0 !~ /^[[:space:]]*#/ && $0 !~ /[(][(].*<</ \
+                         && match($0, /(^|[^<])<<-?[[:space:]]*[\\"\047]?[A-Za-z_][A-Za-z_0-9]*/)) {
+                    w = substr($0, RSTART, RLENGTH)
+                    sub(/^.*<<-?[[:space:]]*[\\"\047]?/, "", w)
+                    word[++depth] = w
+                }
+            }
             # A docker command may continue over several lines.
             {
                 if (cmd == "") first = NR
@@ -159,6 +178,7 @@ refused one-line-head "$one" $'http\n{ autocert on; autocert_ca magnolia; }\nEOF
 refused one-line-python "$one" 'http {{ autocert_ca magnolia; }}'
 refused unindented 'unindented }' $'http {\n    autocert_ca magnolia;\n    server {\n}\n    autocert on;\n}\nEOF'
 refused unindented-python 'unindented }' $'http {{\nautocert_ca magnolia;\nserver {{\n}}\n}}\n"""'
+refused other-word 'unindented }' $'cat > c <<EOF\nhttp {\n    autocert_ca magnolia;\n    server {\n}\nOTHER\n    autocert on;\n}\nEOF'
 reject staging $'http {\n    autocert on;\n    autocert_staging on;\n}\nEOF'
 reject brace-next-line $'http\n{\n    autocert on;\n}\nEOF'
 reject brace-after-comment $'http # main\n\n    # block\n{\n    autocert on;\n}\nEOF'
@@ -195,6 +215,8 @@ printf 'docker run -d --env "A=a;b" --env '"'c&&d|e'"' %s x\n' "$label" > "$tmp/
 printf 'docker run -d --env "A=\\"b\\"" %s x\n' "$label" > "$tmp/ok/escaped.sh"
 printf 'docker run -d --env "A=a #b" 2>&1 %s x\n' "$label" > "$tmp/ok/hash-env.sh"
 printf 'docker run -d \\\n    %s x && docker create %s x\n' "$label" "$label" > "$tmp/ok/docker.sh"
+printf 'cat > c <<NGINX_CONF_2\nhttp {\n    autocert on;\n    autocert_ca magnolia;\n}\nNGINX_CONF_2\n' > "$tmp/ok/digits.sh"
+printf 'cat > c <<-"conf_b"\n\thttp {\n\tautocert on;\n\tautocert_ca magnolia;\n}\n\tconf_b\n' > "$tmp/ok/lower.sh"
 if ! check_dir "$tmp/ok"; then
     echo "e2e-guard: rejected an ok fixture" >&2
     exit 1

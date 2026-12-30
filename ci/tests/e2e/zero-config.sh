@@ -240,6 +240,16 @@ challenge "unset, name shadowed by an earlier rejecting server" http-01 \
 	routed=a.example.com+no80 "$shadow $on443"
 challenge "unset, later server with autocert off does not shadow" tls-alpn-01 none \
 	"$on443 $quiet"
+# ".name" and the exact name: the first of the two has the bare name.
+dot="server { listen 443 ssl; server_name .a.example.com; ssl_reject_handshake on; }"
+challenge "unset, later rejecting .name does not shadow" tls-alpn-01 none \
+	"$on443 $dot"
+challenge "unset, name shadowed by an earlier rejecting .name" http-01 \
+	routed=a.example.com+no80 "$dot $on443"
+challenge "unset, rejecting wildcard default does not take a listed name" \
+	tls-alpn-01 none \
+	"server { listen 443 ssl default_server; server_name *.example.com; ssl_reject_handshake on; }
+	$on443 $dot"
 challenge "unset, default_server with autocert off does not shadow" tls-alpn-01 none \
 	"$on443 server { listen 443 ssl default_server; server_name b.example.com; $own }"
 challenge "unset, name shadowed on one of two 443 listeners" http-01 \
