@@ -484,11 +484,22 @@ mistake.
 The window counts back from the first `notAfter` on the stored chain: that of
 the certificate itself, or of an intermediate that ends before it. A self-signed
 root in the file does not count, and neither does a certificate outside the
-chain. If a new certificate is due at once, for example because the CA still
-sends an intermediate that has ended, the next order waits as after a failed
-one, and longer each time. The new certificate is served meanwhile. For a host
-added at run time that wait starts at five minutes, doubles up to one day and
-survives a reload.
+chain.
+
+A CA can keep sending an intermediate that ends early, and then every new
+certificate would be due at once. To stay within the limits of the CA, the chain
+alone does not make a certificate due until two days per key type of the name
+have passed since its `notBefore`: two days with one key type, four with an EC
+and an RSA certificate. The certificate's own window still applies during that
+time, and a restart or reload does not reset it. The order starts at the first
+renewal sweep after that, up to 12 hours later. A chain that has already ended
+is served until then, and the server logs a warning that names the file.
+
+To repair the chain sooner, put a valid issuer in the stored `fullchain.pem`
+(`fullchain.rsa.pem` for an RSA certificate next to an EC one) and reload.
+Removing the file also makes the name due, but costs one of the CA's orders and
+leaves the bootstrap certificate in use meanwhile; with a shared store the same
+certificate can come back from it.
 
 With an EC and an RSA certificate for a name, the server offers only those whose
 whole chain is valid now. A client that can use only a certificate whose chain has

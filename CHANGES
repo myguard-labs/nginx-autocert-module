@@ -43,7 +43,9 @@ Changes unreleased
 
     *) Bugfix: classical renewal looked only at the expiry of the leaf. A
        certificate is now renewed before the first certificate of its chain
-       that clients need expires.
+       that clients need expires. If the CA sends a chain that ends early,
+       the chain alone orders a new certificate only two days per key type
+       after the last one was issued, to stay within the limits of the CA.
 
     *) Bugfix: with an EC and an RSA certificate for a name, one whose chain
        had expired could be served although the other was valid. If no chain

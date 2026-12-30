@@ -144,7 +144,8 @@ ngx_uint_t  ngx_autocert_runtime_poll_order, ngx_autocert_sched_ca,
     ngx_autocert_sched_replayed, ngx_autocert_sched_waiting,
     ngx_autocert_pqc_ca, ngx_autocert_pqc_index, ngx_autocert_pqc_revisit;
 time_t  ngx_autocert_sched_classic_at, ngx_autocert_sched_due_at,
-    ngx_autocert_sched_window, ngx_autocert_sched_sweep_start,
+    ngx_autocert_sched_window, ngx_autocert_chain_hold_tell,
+    ngx_autocert_sched_sweep_start,
     ngx_autocert_sched_hint, ngx_autocert_sched_classic_ari_wake,
     ngx_autocert_sched_classic_ari_hint;
 

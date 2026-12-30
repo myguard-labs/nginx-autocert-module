@@ -4917,6 +4917,7 @@ check_pq_select(void)
 
 #include "../../../src/ngx_autocert_metrics_fmt.h"
 static time_t ngx_autocert_sched_window;
+static time_t ngx_autocert_chain_hold_tell;
 #include "stored_leaf.inc"
 
 /* A handshake for `sni` gets the certificate stored for the configured `name`
@@ -5043,7 +5044,7 @@ write_path(ngx_uint_t slot, time_t begins, time_t ends, time_t root_ends)
 
     CHECK(X509_set_pubkey(certs[0], key) == 1);
     CHECK(X509_set_issuer_name(certs[0], inter) == 1);
-    set_window(certs[0], now - 3600, now + 86400);
+    set_window(certs[0], now - 3600, now + 10 * 86400);
 
     for (i = 1; i < 3; i++) {
         CHECK(X509_set_version(certs[i], 2) == 1);
@@ -5121,8 +5122,9 @@ path_step(const char *step, time_t now, unsigned want, unsigned lines)
     check_step = NULL;
 }
 
-/* The expiry in the metrics is the leaf's, the renewal time follows the path,
- * and an ended path does not make the certificate invalid. */
+/* The expiry in the metrics is the leaf's, the renewal time of a path that
+ * ends early is two days after the leaf's notBefore (one key type here), and
+ * an ended path does not make the certificate invalid. */
 static void
 check_path_metrics(ngx_uint_t key_type, time_t ends)
 {
@@ -5141,7 +5143,7 @@ check_path_metrics(ngx_uint_t key_type, time_t ends)
     ngx_autocert_metrics_read_cert(&amcf, &entry, key_type, &connection_log);
     CHECK(entry.status == NGX_AUTOCERT_METRICS_CERT_VALID);
     CHECK(entry.not_after == sl->not_after && sl->not_after > ends);
-    CHECK(entry.renew_at == ends - 600);
+    CHECK(entry.renew_at == sl->not_after - (10 * 86400 + 3600) + 2 * 86400);
 }
 
 /*

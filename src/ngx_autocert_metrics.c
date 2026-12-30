@@ -336,10 +336,10 @@ ngx_autocert_metrics_read_cert(ngx_http_autocert_main_conf_t *amcf,
         }
         c->status = NGX_AUTOCERT_METRICS_CERT_VALID;
         c->not_after = info.not_after;
-        c->renew_at = chain_ends
-                      - ngx_autocert_renew_window(amcf->renew_before,
-                                                  info.not_before,
-                                                  chain_ends);
+        c->renew_at = ngx_autocert_renew_at(amcf->renew_before,
+                          info.not_before, info.not_after, chain_ends,
+                          amcf->key_types != NULL
+                          ? amcf->key_types->nelts : 1);
         break;
     case NGX_DECLINED:
         c->status = NGX_AUTOCERT_METRICS_CERT_MISSING;

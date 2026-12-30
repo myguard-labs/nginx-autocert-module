@@ -525,13 +525,6 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *zone, ngx_str_t *host,
     return NGX_OK;
 }
 
-ngx_int_t
-ngx_autocert_requests_record_due_issuance(ngx_shm_zone_t *zone,
-    ngx_str_t *host)
-{
-    return ngx_autocert_requests_record_issuance(zone, host, 0);
-}
-
 static unsigned metrics_calls;
 
 void

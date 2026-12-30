@@ -190,6 +190,7 @@ count_recover(ngx_log_t *log, int cfd, ngx_str_t *name)
 
 
 static time_t      ngx_autocert_sched_window;
+static time_t      ngx_autocert_chain_hold_tell;
 static ngx_uint_t  ngx_autocert_seed_key_type = NGX_HTTP_AUTOCERT_KEY_P256;
 
 #define ngx_autocert_order_recover  count_recover
@@ -273,11 +274,31 @@ fresh(void)
 }
 
 
-/* An EC pair for `name`, valid from yesterday for 90 days, in `dir`. */
-static void
-put_pair(const char *dir, const char *name)
+/* A new EC key, or always the same RSA one, which takes long to make. */
+static EVP_PKEY *
+make_key(int rsa)
 {
-    EVP_PKEY        *key = EVP_EC_gen("P-256");
+    static EVP_PKEY  *rsa_key;
+
+    if (!rsa) {
+        return EVP_EC_gen("P-256");
+    }
+    if (rsa_key == NULL) {
+        rsa_key = EVP_RSA_gen(2048);
+    }
+    if (rsa_key == NULL || EVP_PKEY_up_ref(rsa_key) != 1) {
+        return NULL;
+    }
+    return rsa_key;
+}
+
+
+/* A pair for `name` in `dir`, valid from `start` until `end`. */
+static void
+put_pair_at(const char *dir, const char *name, int rsa, time_t start,
+    time_t end)
+{
+    EVP_PKEY        *key = make_key(rsa);
     X509            *x = X509_new();
     X509_EXTENSION  *ext;
     BIO             *bio;
@@ -290,8 +311,8 @@ put_pair(const char *dir, const char *name)
     if (key == NULL || x == NULL || ext == NULL
         || !X509_set_version(x, 2)
         || !ASN1_INTEGER_set(X509_get_serialNumber(x), 1)
-        || !X509_gmtime_adj(X509_getm_notBefore(x), -86400)
-        || !X509_gmtime_adj(X509_getm_notAfter(x), 90 * 86400L)
+        || !ASN1_TIME_set(X509_getm_notBefore(x), start)
+        || !ASN1_TIME_set(X509_getm_notAfter(x), end)
         || !X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN",
                MBSTRING_ASC, (const unsigned char *) "t", -1, -1, 0)
         || !X509_NAME_add_entry_by_txt(X509_get_issuer_name(x), "CN",
@@ -308,14 +329,14 @@ put_pair(const char *dir, const char *name)
     bio = BIO_new(BIO_s_mem());
     PEM_write_bio_PrivateKey(bio, key, NULL, NULL, 0, NULL, NULL);
     len = BIO_get_mem_data(bio, &data);
-    snprintf(path, sizeof(path), "%s/privkey.pem", dir);
+    snprintf(path, sizeof(path), "%s/privkey%s.pem", dir, rsa ? ".rsa" : "");
     put(path, data, len, 0600);
     BIO_free(bio);
 
     bio = BIO_new(BIO_s_mem());
     PEM_write_bio_X509(bio, x);
     len = BIO_get_mem_data(bio, &data);
-    snprintf(path, sizeof(path), "%s/fullchain.pem", dir);
+    snprintf(path, sizeof(path), "%s/fullchain%s.pem", dir, rsa ? ".rsa" : "");
     put(path, data, len, 0644);
     BIO_free(bio);
 
@@ -325,16 +346,27 @@ put_pair(const char *dir, const char *name)
 }
 
 
-/* Store the issuer of the pair in `dir`, which ends in `left` seconds. */
+/* An EC pair for `name`, valid from yesterday for 90 days, in `dir`. */
 static void
-put_issuer(const char *dir, long left)
+put_pair(const char *dir, const char *name)
+{
+    time_t  now = time(NULL);
+
+    put_pair_at(dir, name, 0, now - 86400, now + 90 * 86400L);
+}
+
+
+/* Store the issuer of the pair in `dir`, which ends at `end`. Its key must be of
+ * the type that signed the leaf. */
+static void
+put_issuer_at(const char *dir, int rsa, time_t end)
 {
     BIO             *bio = BIO_new(BIO_s_mem());
-    char             path[256];
+    char             path[768];
     char            *data;
     long             len;
     X509            *x = X509_new();
-    EVP_PKEY        *key = EVP_EC_gen("P-256");
+    EVP_PKEY        *key = make_key(rsa);
     X509_EXTENSION  *ext;
 
     ext = X509V3_EXT_conf_nid(NULL, NULL, NID_basic_constraints,
@@ -342,8 +374,8 @@ put_issuer(const char *dir, long left)
     if (key == NULL || x == NULL || ext == NULL || bio == NULL
         || !X509_set_version(x, 2)
         || !ASN1_INTEGER_set(X509_get_serialNumber(x), 2)
-        || !X509_gmtime_adj(X509_getm_notBefore(x), -86400)
-        || !X509_gmtime_adj(X509_getm_notAfter(x), left)
+        || !ASN1_TIME_set(X509_getm_notBefore(x), end - 90 * 86400L)
+        || !ASN1_TIME_set(X509_getm_notAfter(x), end)
         || !X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN",
                MBSTRING_ASC, (const unsigned char *) "i", -1, -1, 0)
         || !X509_NAME_add_entry_by_txt(X509_get_issuer_name(x), "CN",
@@ -356,7 +388,8 @@ put_issuer(const char *dir, long left)
     }
 
     len = BIO_get_mem_data(bio, &data);
-    snprintf(path, sizeof(path), "%s/%s/fullchain.pem", store, dir);
+    snprintf(path, sizeof(path), "%s/%s/fullchain%s.pem", store, dir,
+             rsa ? ".rsa" : "");
     {
         FILE  *f = fopen(path, "ab");
 
@@ -372,6 +405,13 @@ put_issuer(const char *dir, long left)
     X509_EXTENSION_free(ext);
     X509_free(x);
     EVP_PKEY_free(key);
+}
+
+
+static void
+put_issuer(const char *dir, long left)
+{
+    put_issuer_at(dir, 0, time(NULL) + left);
 }
 
 
@@ -491,8 +531,9 @@ test_chain_end(void)
         { "no intermediate", 0, 0, 60 * 86400L },
         { "longer intermediate", 200 * 86400L, 0, 60 * 86400L },
         { "shorter intermediate", 20 * 86400L, 0, 13 * 86400L },
-        { "intermediate that is about to end", 21600, 1, 0 },
-        { "expired intermediate", -1, 1, 0 }
+        /* The leaf is a day old: one more until the hold is over. */
+        { "intermediate that is about to end", 21600, 0, 86400 },
+        { "expired intermediate", -1, 0, 86400 }
     };
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -520,6 +561,145 @@ test_chain_end(void)
               && labs((long) (leaf.not_before - ngx_time()) + 86400L) <= 60,
               "%s: bounds for the hint", cases[i].name);
     }
+}
+
+
+/* A CA that keeps sending an issuer that has ended: every hour a sweep, and an
+ * order whenever the name is due. Returns the most orders in any seven days. */
+static unsigned
+most_orders(ngx_uint_t runtime, ngx_uint_t types, ngx_uint_t restart,
+    time_t chain_left)
+{
+    static ngx_uint_t        keys[] = {
+        NGX_HTTP_AUTOCERT_KEY_P256, NGX_HTTP_AUTOCERT_KEY_RSA2048
+    };
+    time_t                   start, t, orders[2 * 21 * 24];
+    unsigned                 i, j, k, n = 0, first = 0, most = 0;
+    ngx_str_t                host = ngx_string("h.example");
+    ngx_array_t              key_types;
+    ngx_autocert_seed_ctx_t  ctx;
+
+    fresh();
+    use_store(NGX_HTTP_AUTOCERT_STORE_SECURE);
+    ngx_memzero(&key_types, sizeof(key_types));
+    key_types.elts = keys;
+    key_types.nelts = types;
+    acf.cert_key_types = &key_types;
+    ctx.cycle = &cycle;
+    ctx.acf = &acf;
+
+    /* In the past, so that every certificate has started. */
+    start = time(NULL) - 30 * 86400L;
+    for (k = 0; k < types; k++) {
+        put_pair_at("h.example", "h.example", k, start - 10 * 86400L,
+                    start + 80 * 86400L);
+        put_issuer_at("h.example", k, start - 1);
+    }
+
+    for (t = start; t < start + 21 * 86400L; t += 3600) {
+        ngx_cached_time->sec = t;
+
+        if (restart) {
+            /* Nothing but the store is left. */
+            ngx_autocert_sched_window = 0;
+            ngx_autocert_chain_hold_tell = 0;
+            if (runtime) {
+                restored_state = 0;
+                CHECK(ngx_autocert_seed_restore_entry(&ctx, &host) == NGX_OK
+                      && restored_state == NGX_AUTOCERT_REQ_ISSUED,
+                      "the restart lost the host");
+            }
+        }
+
+        /* A runtime host has only the first key type. */
+        for (k = 0; k < (runtime ? 1 : types); k++) {
+            check_name("h.example", keys[k]);
+            CHECK(read_result == NGX_OK && available == 1, "not served");
+            if (!due) {
+                CHECK(next_at > t, "not due, but no later time");
+                continue;
+            }
+            first += (t == start);
+            orders[n++] = t;
+            put_pair_at("h.example", "h.example", k, t - 3600,
+                        t - 3600 + 90 * 86400L);
+            put_issuer_at("h.example", k, t + chain_left);
+        }
+    }
+
+    CHECK(first == (runtime ? 1 : types), "%u old certificates renewed first",
+          first);
+
+    for (i = 0; i < n; i++) {
+        for (j = i; j < n && orders[j] < orders[i] + 7 * 86400L; j++) {
+            most = ngx_max(most, j - i + 1);
+        }
+    }
+
+    ngx_time_update();
+    acf.cert_key_types = NULL;
+    return most;
+}
+
+
+/* A chain that ends too early may not use up the orders the CA allows. */
+static void
+test_chain_hold(void)
+{
+    static const long  left[] = { -1, 6 * 3600L, 60 * 3600L };
+    ngx_uint_t         i, runtime, types, restart;
+    unsigned           n;
+    time_t             now, start;
+
+    for (i = 0; i < sizeof(left) / sizeof(left[0]); i++) {
+        for (runtime = 0; runtime < 2; runtime++) {
+            for (types = 1; types < 3; types++) {
+                for (restart = 0; restart < 2; restart++) {
+                    n = most_orders(runtime, types, restart, left[i]);
+                    printf("%s, %s, %s, chain ends after %ld h: %u orders in "
+                           "7 days\n", runtime ? "runtime" : "configured",
+                           types == 2 ? "EC and RSA" : "EC",
+                           restart ? "a restart each hour" : "no restart",
+                           left[i] / 3600, n);
+                    CHECK(n >= 2 && n <= 5, "%u orders in 7 days", n);
+                }
+            }
+        }
+    }
+
+    /* The exact end of the hold, and one warning for a hold. */
+    fresh();
+    use_store(NGX_HTTP_AUTOCERT_STORE_SECURE);
+    now = time(NULL);
+    start = now - 2 * 86400L;
+    put_pair_at("a.example", "a.example", 0, start, start + 90 * 86400L);
+    put_issuer_at("a.example", 0, start + 3600);
+    ngx_autocert_chain_hold_tell = 0;
+    ngx_autocert_sched_window = 0;
+    ngx_cached_time->sec = now - 1;
+    warns = 0;
+    check_name("a.example", NGX_HTTP_AUTOCERT_KEY_P256);
+    CHECK(due == 0 && next_at == now && warns == 1, "held: due=%d warns=%u",
+          due, warns);
+    CHECK(ngx_autocert_sched_window == 30 * 86400,
+          "the short chain sets the sweep: %ld",
+          (long) ngx_autocert_sched_window);
+    check_name("a.example", NGX_HTTP_AUTOCERT_KEY_P256);
+    CHECK(due == 0 && warns == 1, "warned again: %u", warns);
+    ngx_cached_time->sec = now;
+    check_name("a.example", NGX_HTTP_AUTOCERT_KEY_P256);
+    CHECK(due == 1, "the hold is over");
+
+    /* A leaf that is due by itself is not held. */
+    put_pair_at("a.example", "a.example", 0, now - 7200, now + 3600);
+    put_issuer_at("a.example", 0, now - 1);
+    ngx_cached_time->sec = now - 1;
+    check_name("a.example", NGX_HTTP_AUTOCERT_KEY_P256);
+    CHECK(due == 0 && next_at == now, "before its window: due=%d", due);
+    ngx_cached_time->sec = now;
+    check_name("a.example", NGX_HTTP_AUTOCERT_KEY_P256);
+    CHECK(due == 1, "a leaf in its own window was held");
+    ngx_time_update();
 }
 
 
@@ -744,6 +924,7 @@ main(int argc, char **argv)
 
     test_name_check();
     test_chain_end();
+    test_chain_hold();
     test_seed();
     test_account_key_move();
 

@@ -117,6 +117,7 @@ static ngx_event_t ngx_autocert_kick_timer, ngx_autocert_sched_timer,
     ngx_autocert_runtime_timer;
 static ngx_cycle_t               *ngx_autocert_cycle;
 static time_t                     ngx_autocert_sched_window;
+static time_t                     ngx_autocert_chain_hold_tell;
 static int                        ngx_autocert_lock_fd = -1;
 ngx_pid_t                         ngx_pid;
 
@@ -146,7 +147,7 @@ static struct {
     time_t      not_before, not_after;      /* as published */
     ngx_msec_t  hold_ms;
     ngx_int_t   settle_rc;
-    ngx_uint_t  hold_fails, node_state, node_due;
+    ngx_uint_t  hold_fails, node_state;
     time_t      node_hold;
     unsigned    told_warn, told_err, told_none, told_foreign, told_lost;
     unsigned    told_warn_foreign;
@@ -671,8 +672,8 @@ ngx_autocert_name_due(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
     ngx_str_t *name, ngx_uint_t key_type, time_t *next_at)
 {
     time_t  ends = pair.chain_ends != 0 ? pair.chain_ends : pair.not_after;
-    time_t  due = ends - ngx_autocert_renew_window(acf->renew_before,
-                                                   pair.not_before, ends);
+    time_t  due = ngx_autocert_renew_at(acf->renew_before, pair.not_before,
+                                        pair.not_after, ends, 1);
 
     (void) c; (void) name; (void) key_type;
     if (pair.read_rc != NGX_OK || due <= ngx_time()) {
@@ -735,15 +736,6 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *zone, ngx_str_t *host,
     }
     return ngx_autocert_requests_set_state(zone, host, NGX_AUTOCERT_REQ_ISSUED,
                                            next_eligible);
-}
-
-
-ngx_int_t
-ngx_autocert_requests_record_due_issuance(ngx_shm_zone_t *zone,
-    ngx_str_t *host)
-{
-    did.node_due++;
-    return ngx_autocert_requests_record_issuance(zone, host, 0);
 }
 
 
@@ -1384,8 +1376,9 @@ test_success(void)
 }
 
 
-/* A new certificate that is due at once, here because its chain has ended, must
- * not be ordered again on every sweep. The other hosts still get it. */
+/* A new certificate that is due at once by its own dates must not be ordered
+ * again on every sweep. The other hosts still get it. If only its chain has
+ * ended it is not due yet, and nothing is counted. */
 static void
 test_success_still_due(void)
 {
@@ -1397,17 +1390,15 @@ test_success_still_due(void)
         for (i = 0; i < 3; i++) {
             order = claimed(runtime, 0);
             backoff[1].fails = i;
-            have_pair(90 * DAY);
-            pair.chain_ends = T0;
+            have_pair(DAY);
             ngx_autocert_order_issued(order, NGX_OK);
             is_published();
             CHECK(did.settles == 1 && did.settle_rc == NGX_OK,
                   "the account settles successfully");
             if (runtime) {
                 CHECK(did.fail_records == 1 && did.markers == 1
-                      && did.node_state == NGX_AUTOCERT_REQ_ISSUED
-                      && did.node_due == 1,
-                      "issued, and counted against the host, which waits");
+                      && did.node_state == NGX_AUTOCERT_REQ_ISSUED,
+                      "issued, and counted against the host");
             } else {
                 CHECK(did.metrics == 1 && backoff[1].fails == i + 1
                       && backoff[1].next_eligible == T0 + (60 << i),
@@ -1419,11 +1410,10 @@ test_success_still_due(void)
         backoff[1].fails = 3;
         backoff[1].next_eligible = T0 + 240;
         have_pair(90 * DAY);
-        pair.chain_ends = T0 + 80 * DAY;
+        pair.chain_ends = T0;
         ngx_autocert_order_issued(order, NGX_OK);
         is_published();
-        CHECK(did.fail_records == 0 && did.node_due == 0,
-              "not due: nothing counted");
+        CHECK(did.fail_records == 0, "not due: nothing counted");
         CHECK(runtime || (backoff[1].fails == 0
                           && backoff[1].next_eligible == 0),
               "not due: the wait ends");
