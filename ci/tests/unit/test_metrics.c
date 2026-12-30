@@ -1612,6 +1612,7 @@ test_label_values(void)
     };
 
     char                             *b, *p, *q, *eol, label[32], value[100];
+    int                               used;
     size_t                            len, i, j, seen[11];
     ngx_uint_t                        bad;
     ngx_autocert_metrics_cert_t       c[2];
@@ -1677,8 +1678,11 @@ test_label_values(void)
             continue;
         }
         while (*q == '{' || *q == ',') {
-            if (sscanf(q + 1, "%31[a-z_]=\"%95[^\"]\"", label + 0, value + 1)
-                != 2)
+            /* %n is reached only past the closing quote. */
+            used = 0;
+            if (sscanf(q + 1, "%31[a-z_]=\"%95[^\"]\"%n", label + 0,
+                       value + 1, &used) != 2
+                || used == 0 || q + 1 + used >= eol)
             {
                 bad = 1;
                 break;
@@ -1700,7 +1704,7 @@ test_label_values(void)
             } else {
                 seen[i]++;
             }
-            q = strchr(strchr(q, '"') + 1, '"') + 1;
+            q += 1 + used;
         }
         if (*q != '}') {
             bad = 1;
