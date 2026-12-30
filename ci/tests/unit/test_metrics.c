@@ -1690,7 +1690,9 @@ test_label_values(void)
                     break;
                 }
             }
+            /* One word only: two listed neighbours are no listed value. */
             if (i == sizeof(fixed) / sizeof(fixed[0])
+                || strchr(value + 1, ' ') != value + strlen(value) - 1
                 || strstr(fixed[i].values, value) == NULL)
             {
                 fprintf(stderr, "      label %s=%s\n", label, value);
