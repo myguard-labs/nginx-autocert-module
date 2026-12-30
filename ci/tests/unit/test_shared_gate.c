@@ -181,7 +181,7 @@ static struct {
     ngx_int_t   settle_rc;
     ngx_uint_t  hold_fails, node_state;
     time_t      node_hold;
-    unsigned    told_warn, told_err, told_none, told_foreign, told_lost;
+    unsigned    told_warn, told_refusals, told_err, told_none, told_foreign, told_lost;
     unsigned    told_warn_foreign;
     unsigned    told_large, told_unpublished, told_unservable;
     unsigned    walks, told_taken, told_unusable, presents;
@@ -227,6 +227,7 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     (void) log; (void) err;
 
     if (strstr(fmt, "was refused; the next order waits")) {
+        did.told_refusals++;
         va_start(args, fmt);
         *ngx_vslprintf((u_char *) told_refused,
                        (u_char *) told_refused + sizeof(told_refused) - 1,
@@ -1246,7 +1247,64 @@ ngx_autocert_rt_fail_find(ngx_str_t *host)
 }
 
 
+/* What to fail while a record is written, and the record at that moment. */
+static enum {
+    RECORD_OK, RECORD_WRITE, RECORD_FSYNC, RECORD_RENAME
+} record_fault;
+static const char  *record_path;
+static char         record_then[32];
+
+
+static ssize_t
+record_write(int fd, const void *buf, size_t n)
+{
+    FILE  *f;
+
+    ngx_memzero(record_then, sizeof(record_then));
+    f = record_path != NULL ? fopen(record_path, "r") : NULL;
+    if (f != NULL) {
+        (void) !fread(record_then, 1, sizeof(record_then) - 1, f);
+        (void) fclose(f);
+    }
+
+    /* The disk is full after some of it. */
+    return write(fd, buf, record_fault == RECORD_WRITE ? n - 1 : n);
+}
+
+
+static int
+record_fsync(int fd)
+{
+    if (record_fault == RECORD_FSYNC) {
+        errno = EIO;
+        return -1;
+    }
+    return fsync(fd);
+}
+
+
+static int
+record_renameat(int from_fd, const char *from, int to_fd, const char *to)
+{
+    if (record_fault == RECORD_RENAME) {
+        errno = EIO;
+        return -1;
+    }
+    return renameat(from_fd, from, to_fd, to);
+}
+
+
+#undef ngx_autocert_write
+#define ngx_autocert_write  record_write
+#undef ngx_autocert_fsync
+#define ngx_autocert_fsync  record_fsync
+#define renameat            record_renameat
 #include "shared_gate_refused.inc"
+#undef renameat
+#undef ngx_autocert_fsync
+#define ngx_autocert_fsync(fd)        fsync(fd)
+#undef ngx_autocert_write
+#define ngx_autocert_write(fd, b, n)  write(fd, b, n)
 
 
 static int
@@ -3179,6 +3237,71 @@ test_refused_file(void)
 }
 
 
+/* Until a new record is complete the old one holds the name. */
+static void
+test_refused_replace(void)
+{
+    char         tmp[sizeof(store) + 48], target[sizeof(store) + 16];
+    ngx_uint_t   i;
+    ngx_str_t    host = ngx_string(HOST);
+    struct stat  st;
+
+    at = "a new record of a refused certificate";
+    snprintf(tmp, sizeof(tmp), "%s/%s/%s", store, NGX_AUTOCERT_REFUSED_DIR,
+             NGX_AUTOCERT_REFUSED_TMP);
+    snprintf(target, sizeof(target), "%s/target", store);
+    record_path = refused_file;
+    clock_now.sec = T0 + 5;
+
+    for (i = RECORD_WRITE; i <= RECORD_RENAME; i++) {
+        put_record("1700000000");
+        told_refused[0] = '\0';
+        record_fault = i;
+        CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256)
+              == T0 + 5 + 2 * DAY
+              && strstr(told_refused, "cannot be stored") != NULL,
+              "a failure is logged");
+        record_fault = RECORD_OK;
+        CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256)
+              == T0 + 2 * DAY, "after a failure the old record holds");
+        CHECK(lstat(tmp, &st) == -1 && errno == ENOENT,
+              "a failure leaves no other file");
+    }
+
+    /* What a crash or somebody else left under the other name: a file, a link,
+     * a second name, a FIFO. */
+    for (i = 0; i < 4; i++) {
+        put_record("1700000000");
+        (void) unlink(target);
+        REQUIRE(link(refused_file, target) == 0 && unlink(refused_file) == 0,
+                "a file elsewhere");
+        put_record("1700000000");
+        REQUIRE((i == 0 ? mknod(tmp, S_IFREG | 0644, 0)
+                 : i == 1 ? symlink("../target", tmp)
+                 : i == 2 ? link(target, tmp) : mkfifo(tmp, 0600)) == 0,
+                "a file under the other name");
+        told_refused[0] = '\0';
+        CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256)
+              == T0 + 5 + 2 * DAY
+              && strstr(told_refused, "To order sooner") != NULL
+              && ngx_autocert_refused_until(&cycle, &conf, &host, P256)
+                 == T0 + 5 + 2 * DAY, "a file left behind does not block");
+        CHECK(strcmp(record_then, "1700000000") == 0,
+              "a crash during the write leaves the old record");
+        CHECK(lstat(tmp, &st) == -1 && errno == ENOENT
+              && lstat(refused_file, &st) == 0 && S_ISREG(st.st_mode)
+              && st.st_nlink == 1 && (st.st_mode & 0777) == 0600,
+              "the new record is a private file of its own");
+        CHECK(stat(target, &st) == 0 && st.st_size == 10,
+              "the file elsewhere stays");
+    }
+
+    REQUIRE(unlink(target) == 0 && unlink(refused_file) == 0, "the files go");
+    record_path = NULL;
+    clock_now.sec = T0;
+}
+
+
 /* The certificates that a CA issues and we refuse are few, also over restarts;
  * a success or the operator ends the wait, and other failures do not start
  * it. */
@@ -3224,6 +3347,7 @@ test_refused_pace(void)
         restart();
         CHECK(turn(runtime, 0, 1, NGX_ERROR) == 1 && has_record(),
               "a refusal is recorded");
+        CHECK(did.told_refusals == 1, "and told once");
         CHECK(states[0].pqc_retry_after == 0, "other orders of the CA go on");
         restart();
         CHECK(turn(runtime, 0, 0, NGX_OK) == 0, "the name waits");
@@ -3275,6 +3399,7 @@ test_refused_pace(void)
     }
 
     test_refused_file();
+    test_refused_replace();
 
     clean();
     (void) unlink(refused_file);

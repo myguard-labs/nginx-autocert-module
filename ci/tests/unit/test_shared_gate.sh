@@ -66,9 +66,9 @@ done
 
 # The hold after a refused certificate, with real files.
 {
-	grep -E '^#define NGX_AUTOCERT_REFUSED_DIR(_RSA)? ' "$driver"
+	grep -E '^#define NGX_AUTOCERT_REFUSED_(DIR|DIR_RSA|TMP) ' "$driver"
 	slice "$driver" mkdirat_secure refused_dir refused_end refused_until \
-		refused_record refused_clear
+		refused_write refused_record refused_clear
 } >"$build/shared_gate_refused.inc"
 
 # The combined outage/parked case needs real tickets, resume and CA callbacks;
