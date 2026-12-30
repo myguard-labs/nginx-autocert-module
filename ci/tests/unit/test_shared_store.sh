@@ -49,6 +49,10 @@ for kind in ("add", "renew", "read"):
     body = re.search(rf"ngx_autocert_shared_{kind}_script = ngx_string\((.*?)\);", source, re.S)
     assert body is not None and "NGX_AUTOCERT_SHARED_PRUNE" in body[1], kind
     (build / f"{kind}.lua").write_text(strings(prune[1]) + strings(body[1]))
+for kind in ("headers", "look"):
+    body = re.search(rf"ngx_autocert_shared_{kind}_script = ngx_string\((.*?)\);", source, re.S)
+    assert body is not None, kind
+    (build / f"{kind}.lua").write_text(strings(body[1]))
 
 
 def redis(*args):
@@ -108,7 +112,27 @@ with (build / "redis.log").open("w") as log:
         while time.monotonic() < until and redis("EXISTS", key) == ["1"]:
             time.sleep(0.05)
         assert redis("EXISTS", key) == ["0"], "unwatched key did not expire"
-        print(f"ok: {version}, add snapshots, renewal, lease lapse, remove, cap and idle expiry")
+        # the walk: no record, a short one, a long one, and another type
+        long = "x" * 43 + "y" * 100
+        assert redis("SET", "short", "abc") == ["OK"] and redis("SET", "long", long) == ["OK"]
+        assert redis("SADD", "set", "member") == ["1"]
+        keys = ("short", "none", "set", "long")
+        headers = redis("--eval", str(build / "headers.lua"), *keys)
+        assert headers == ["abc", "", "", "x" * 43], headers
+        nil = subprocess.check_output(
+            ["redis-cli", "-e", "--no-raw", "-s", str(sock), "--eval", str(build / "look.lua"),
+             "none", ",", "50"], text=True, timeout=5)
+        assert nil.strip() == "(nil)", nil
+        assert script("look", "long", "131072") == [long]
+        assert script("look", "long", "50") == [long[:51]]
+        try:
+            script("look", "set", "50")
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError("a value of another type is no error")
+
+        print(f"ok: {version}, walk, add snapshots, renewal, lease lapse, remove, cap and idle expiry")
     finally:
         server.terminate()
         try:

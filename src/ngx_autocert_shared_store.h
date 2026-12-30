@@ -9,6 +9,9 @@
  * the new certificate. A claim that nobody renews ends after 90 seconds.
  *
  * One session in the driver worker, with one job at a time.
+ *
+ * Next to the jobs a slow walk compares the local certificates with the store.
+ * It takes newer ones and refills a store that lost its records.
  */
 
 #ifndef _NGX_AUTOCERT_SHARED_STORE_H_INCLUDED_
@@ -163,6 +166,74 @@ ngx_int_t ngx_autocert_shared_answer_refresh(ngx_autocert_shared_t *sh,
 /* Retire id and cancel its completion. An unknown or old id does nothing. */
 void ngx_autocert_shared_answer_remove(ngx_autocert_shared_t *sh,
     ngx_uint_t id);
+
+
+/* One certificate that the walk looks at. */
+typedef struct {
+    ngx_str_t                     ca;       /* the first four are set by */
+    ngx_uint_t                    rsa;      /* names(); all text is in its */
+    ngx_str_t                     name;     /* pool */
+    void                         *data;     /* of the callbacks */
+
+    time_t                        not_before;  /* set by local() */
+    time_t                        not_after;
+
+    ngx_str_t                     cert_key;    /* the rest is of the session */
+    ngx_uint_t                    todo;
+    unsigned                      asked:1;
+    unsigned                      valid:1;
+} ngx_autocert_shared_item_t;
+
+
+/*
+ * What the walk needs from the driver. It calls local() at most once per turn
+ * of the event loop, and import() or load() at most once per answer. None of
+ * them may destroy the session.
+ */
+typedef struct {
+    /*
+     * List the names, in memory of the pool and zeroed beyond the first four
+     * members. The pool stays until the walk ends.
+     */
+    ngx_int_t                   (*names)(void *data, ngx_pool_t *pool,
+                                      ngx_autocert_shared_item_t **items,
+                                      ngx_uint_t *n);
+
+    /*
+     * Judge our own files. NGX_OK: they can be used now; set the validity.
+     * NGX_DECLINED: no usable certificate. Anything else: leave the name alone
+     * in this walk, for example because an order for it is under way.
+     */
+    ngx_int_t                   (*local)(void *data,
+                                      ngx_autocert_shared_item_t *item);
+
+    /*
+     * Store a record that is newer than what local() saw. The order may have
+     * been faster, so compare again. The record is wiped after the call.
+     */
+    void                        (*import)(void *data,
+                                      ngx_autocert_shared_item_t *item,
+                                      ngx_autocert_seal_record_t *rec);
+
+    /*
+     * Read our own files for an upload: set key, chain and the validity in the
+     * header. The text is in memory of the pool, and the session wipes the key.
+     * On another result than NGX_OK nothing secret may be left in the pool.
+     */
+    ngx_int_t                   (*load)(void *data,
+                                      ngx_autocert_shared_item_t *item,
+                                      ngx_pool_t *pool,
+                                      ngx_autocert_seal_record_t *rec);
+} ngx_autocert_shared_walk_cb_t;
+
+
+/*
+ * Walk through the names now, every ten minutes, and when the store is back
+ * after an outage. Needs no claim, no job and no CA account. Call it once; the
+ * walk ends with the session.
+ */
+void ngx_autocert_shared_walk(ngx_autocert_shared_t *sh,
+    ngx_autocert_shared_walk_cb_t *callbacks, void *data);
 
 
 #endif /* _NGX_AUTOCERT_SHARED_STORE_H_INCLUDED_ */

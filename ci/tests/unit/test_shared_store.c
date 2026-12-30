@@ -2,7 +2,7 @@
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Claims, certificate publication and challenge answers
+ * Claims, certificate publication, challenge answers and the walk
  * (ngx_autocert_shared_store.c), with a fake Redis client that notes each
  * request and answers when the case says so. The sealing is real. Whether the
  * Lua scripts do what they should only a real Redis can show.
@@ -28,7 +28,8 @@
 #define NOW     1800000000
 #define DAY     86400
 #define SECOND  1000
-#define MAXREQ  64
+#define MAXREQ  1024
+#define MAXARG  (3 + 64)     /* a batch of the walk */
 #define CHAL_KEY  PREFIX ":v1:chal"
 #define THUMBPRINT "abcdefghijklmnopqrstuvwxyzABCDEFGH012345678"
 #define OWN_KEYAUTH "own-token-_." THUMBPRINT
@@ -79,7 +80,7 @@ struct ngx_autocert_kv_s {
 
 typedef struct {
     ngx_uint_t                  argc;
-    ngx_str_t                   argv[9];
+    ngx_str_t                   argv[MAXARG];
     ngx_autocert_kv_handler_pt  handler;
     void                       *data;
 } request_t;
@@ -379,7 +380,7 @@ ngx_autocert_kv_error_code(ngx_autocert_kv_value_t *value)
 
 /*
  * claim, extend, end, end after a success (d), hold, publish; certificate,
- * fails; add, read, renew, remove
+ * fails; add, read, renew, remove; headers of a batch, look at one record
  */
 static char
 kind_of(request_t *r)
@@ -397,7 +398,9 @@ kind_of(request_t *r)
     }
     script = (char *) r->argv[1].data;
 
-    return strstr(script, "pttl") != NULL ? 'c'
+    return strstr(script, "#KEYS") != NULL ? 'b'
+           : strstr(script, "return false") != NULL ? 'l'
+           : strstr(script, "pttl") != NULL ? 'c'
            : strstr(script, "KEYS[1],KEYS[2]") != NULL ? 'd'
            : strstr(script, "KEYS[2]") != NULL ? 'h'
            : strstr(script, "hold") != NULL ? 'e'
@@ -2450,6 +2453,938 @@ test_challenge_no_read(void)
 }
 
 
+/*
+ * The walk. The store is a table here, so that a case can say what is in it
+ * and look at the result; walk_reply() does what the scripts do.
+ */
+#define HOSTS      200
+#define PERIOD     (600 * SECOND)
+#define RETRY      (60 * SECOND)
+#define JITTER     (30 * SECOND)
+#define OLD        (NOW - 20 * DAY)
+#define NEW        (NOW - 10 * DAY)
+
+typedef struct {
+    char        name[32];
+    time_t      local;              /* notBefore of our files, 0: none */
+    ngx_uint_t  busy;               /* an order has the name */
+    ngx_str_t   key;
+    ngx_str_t   record;             /* data NULL: none */
+    unsigned    imports;
+} site_t;
+
+static site_t     sites[HOSTS];
+static unsigned   nsites, lists, locals, loads, imports, uploads, refuse_load;
+static time_t     load_shift;       /* our files changed since local() */
+static size_t     load_size;
+static long       random_value;
+
+
+/* For ngx_random(): the wait before uploads. */
+long
+random(void)
+{
+    return random_value;
+}
+
+
+static void
+set_record(site_t *s, ngx_str_t *record)
+{
+    free(s->record.data);
+    s->record.data = NULL;
+    s->record.len = 0;
+
+    if (record != NULL) {
+        s->record.data = malloc(record->len + 1);
+        if (s->record.data == NULL) {
+            abort();
+        }
+        memcpy(s->record.data, record->data, record->len);
+        s->record.len = record->len;
+    }
+}
+
+
+static void
+store(unsigned i, time_t not_before)
+{
+    set_record(&sites[i], not_before == 0 ? NULL
+                          : record_of(sites[i].name, not_before, &conf.keys));
+}
+
+
+static ngx_int_t
+walk_names(void *data, ngx_pool_t *pool, ngx_autocert_shared_item_t **items,
+    ngx_uint_t *n)
+{
+    unsigned                     i;
+    ngx_autocert_shared_item_t  *item;
+
+    CHECK(data == sites, "wrong data");
+    lists++;
+
+    item = ngx_pcalloc(pool, HOSTS * sizeof(ngx_autocert_shared_item_t));
+    if (item == NULL) {
+        return NGX_ERROR;
+    }
+
+    for (i = 0; i < nsites; i++) {
+        item[i].ca = ca;
+        item[i].name.data = (u_char *) sites[i].name;
+        item[i].name.len = strlen(sites[i].name);
+        item[i].data = &sites[i];
+    }
+
+    *items = item;
+    *n = nsites;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+walk_local(void *data, ngx_autocert_shared_item_t *item)
+{
+    site_t  *s = item->data;
+
+    CHECK(data == sites, "wrong data");
+    locals++;
+
+    if (s->busy) {
+        return NGX_BUSY;
+    }
+    if (s->local == 0) {
+        return NGX_DECLINED;
+    }
+
+    item->not_before = s->local;
+    item->not_after = s->local + 90 * DAY;
+
+    return NGX_OK;
+}
+
+
+static void
+walk_import(void *data, ngx_autocert_shared_item_t *item,
+    ngx_autocert_seal_record_t *rec)
+{
+    site_t  *s = item->data;
+
+    CHECK(data == sites, "wrong data");
+    CHECK(rec->key.len == key_pem.len
+          && memcmp(rec->key.data, SECRET, key_pem.len) == 0,
+          "another key");
+    imports++;
+    s->imports++;
+    s->local = rec->header.not_before;
+}
+
+
+static ngx_int_t
+walk_load(void *data, ngx_autocert_shared_item_t *item, ngx_pool_t *pool,
+    ngx_autocert_seal_record_t *rec)
+{
+    site_t  *s = item->data;
+
+    CHECK(data == sites, "wrong data");
+    loads++;
+
+    if (refuse_load) {
+        return NGX_ERROR;
+    }
+
+    rec->chain.len = load_size;
+    rec->chain.data = ngx_pcalloc(pool, load_size);
+    rec->key.len = key_pem.len;
+    rec->key.data = ngx_pnalloc(pool, key_pem.len);
+    if (rec->chain.data == NULL || rec->key.data == NULL) {
+        return NGX_ERROR;
+    }
+    memset(rec->chain.data, 'c', load_size);
+    memcpy(rec->key.data, key_pem.data, key_pem.len);
+    rec->header.not_before = s->local + load_shift;
+    rec->header.not_after = s->local + load_shift + 90 * DAY;
+
+    return NGX_OK;
+}
+
+
+static ngx_autocert_shared_walk_cb_t  walk_cb = {
+    walk_names, walk_local, walk_import, walk_load
+};
+
+
+/* A session that walks through n names, which are nowhere yet. */
+static void
+walk_start(unsigned n)
+{
+    unsigned     i;
+    ngx_str_t    who, prefix = ngx_string(PREFIX);
+    ngx_pool_t  *pool;
+
+    start();
+
+    for (i = 0; i < HOSTS; i++) {
+        set_record(&sites[i], NULL);
+        free(sites[i].key.data);
+        memset(&sites[i], 0, sizeof(site_t));
+    }
+
+    pool = ngx_create_pool(1024, &test_log);
+    for (i = 0; i < n; i++) {
+        snprintf(sites[i].name, sizeof(sites[i].name), "n%u.example.com", i);
+        who.data = (u_char *) sites[i].name;
+        who.len = strlen(sites[i].name);
+        REQUIRE(ngx_autocert_seal_store_key(pool, &prefix,
+                                            NGX_AUTOCERT_SEAL_CERT, &ca, 0,
+                                            &who, &sites[i].key)
+                == NGX_OK, "no store key");
+        who = sites[i].key;
+        sites[i].key.data = malloc(who.len);
+        if (sites[i].key.data == NULL) {
+            abort();
+        }
+        memcpy(sites[i].key.data, who.data, who.len);
+    }
+    ngx_destroy_pool(pool);
+
+    nsites = n;
+    lists = locals = loads = imports = uploads = refuse_load = 0;
+    load_shift = 0;
+    load_size = 32;
+    random_value = 0;
+
+    ngx_autocert_shared_walk(sh, &walk_cb, sites);
+}
+
+
+static site_t *
+site_of(ngx_str_t *key)
+{
+    unsigned  i;
+
+    for (i = 0; i < nsites; i++) {
+        if (sites[i].key.len == key->len
+            && memcmp(sites[i].key.data, key->data, key->len) == 0)
+        {
+            return &sites[i];
+        }
+    }
+
+    printf("FAIL: request for an unknown key\n");
+    exit(1);
+}
+
+
+/* Whether len bytes of the record from this offset are the text. */
+static int
+part_is(site_t *s, size_t from, size_t len, ngx_str_t *text)
+{
+    size_t  have;
+
+    if (s->record.data == NULL) {
+        return text->len == 0;
+    }
+
+    have = s->record.len > from ? s->record.len - from : 0;
+    have = have < len ? have : len;
+
+    return text->len == have
+           && (have == 0 || memcmp(s->record.data + from, text->data, have)
+                            == 0);
+}
+
+
+/* Answer the oldest request as the store would. */
+static void
+walk_reply(void)
+{
+    site_t                          *s;
+    unsigned                         i, n;
+    request_t                       *r = &reqs[answered];
+    static ngx_autocert_kv_reply_t   reply;
+
+    switch (kind_of(r)) {
+
+    case 'b':
+        n = atoi((char *) r->argv[2].data);
+        REQUIRE(n > 0 && r->argc == 3 + n, "batch of %u in %u arguments", n,
+                (unsigned) r->argc);
+
+        memset(&reply, 0, sizeof(reply));
+        reply.value.type = NGX_AUTOCERT_KV_ARRAY;
+        reply.nelts = n;
+
+        for (i = 0; i < n; i++) {
+            s = site_of(&r->argv[3 + i]);
+            reply.elts[i].type = NGX_AUTOCERT_KV_BULK;
+            reply.elts[i].str.data = s->record.data;
+            reply.elts[i].str.len = ngx_min(s->record.len, 43);
+        }
+
+        answer(NGX_OK, &reply);
+        break;
+
+    case 'l':
+        s = site_of(&r->argv[3]);
+        if (s->record.data == NULL) {
+            answer_nil();
+        } else {
+            answer_value(NGX_AUTOCERT_KV_BULK, s->record.data,
+                         ngx_min(s->record.len,
+                                 (size_t) atoi((char *) r->argv[4].data) + 1),
+                         0);
+        }
+        break;
+
+    case 'p':
+        s = site_of(&r->argv[3]);
+        uploads++;
+        if ((s->record.data != NULL) != (r->argv[7].data[0] == '1')
+            || !part_is(s, 0, 11, &r->argv[8])
+            || !part_is(s, 11, 16, &r->argv[4]))
+        {
+            answer_int(0);
+            break;
+        }
+        set_record(s, &r->argv[5]);
+        answer_int(1);
+        break;
+
+    default:
+        printf("FAIL: the walk sent \"%s\"\n", trace());
+        exit(1);
+    }
+}
+
+
+/*
+ * Run this long with a store that answers. A turn of the event loop asks the
+ * driver about one name and sends one request, however many names there are.
+ */
+static void
+walk_run(ngx_msec_t ms)
+{
+    unsigned    asked, sent;
+    ngx_msec_t  end = ngx_current_msec + ms;
+
+    while (ngx_current_msec != end) {
+        asked = locals;
+        sent = nreqs;
+        pass(1);
+        CHECK(locals - asked <= 1 && nreqs - sent <= 1,
+              "%u names and %u requests in one turn", locals - asked,
+              nreqs - sent);
+
+        while (answered < nreqs) {
+            asked = imports + loads;
+            walk_reply();
+            CHECK(imports + loads - asked <= 1, "%u files in one turn",
+                  imports + loads - asked);
+        }
+    }
+}
+
+
+/* Newer, older, the same, only there, nowhere. */
+static void
+test_walk_compare(void)
+{
+    /* another host replaced it before it was due */
+    walk_start(1);
+    sites[0].local = OLD;
+    store(0, NEW);
+    walk_run(10);
+    TRACE("bl");
+    CHECK(imports == 1 && sites[0].local == NEW, "newer record not taken");
+    walk_run(JITTER);
+    TRACE("bl");
+    CHECK(loads == 0, "own files read");
+    walk_run(PERIOD - JITTER - 2 * SECOND);
+    TRACE("bl");
+    walk_run(4 * SECOND);
+    TRACE("blb");
+    CHECK(imports == 1, "%u imports", imports);
+    stop();
+
+    /* an older one is never taken, and is replaced */
+    walk_start(1);
+    sites[0].local = NEW;
+    store(0, OLD);
+    walk_run(10);
+    CHECK(imports == 0 && sites[0].local == NEW, "older record taken");
+    walk_run(JITTER);
+    TRACE("blp");
+    CHECK(imports == 0 && uploads == 1, "%u imports, %u uploads", imports,
+          uploads);
+    CHECK(count("published to the shared store") == 1, "log: %s", logged);
+    walk_run(PERIOD);
+    TRACE("blpb");
+    stop();
+
+    walk_start(1);
+    sites[0].local = NEW;
+    store(0, NEW);
+    walk_run(JITTER + SECOND);
+    TRACE("b");
+    CHECK(locals == 1 && loads == 0 && imports == 0, "work for nothing");
+    stop();
+
+    /* the same start is not enough to be ours: look at the whole record */
+    walk_start(1);
+    sites[0].local = NEW;
+    set_record(&sites[0], record_of(sites[0].name, NEW, &conf.keys));
+    sites[0].record.data[NGX_AUTOCERT_SEAL_HEADER_LEN - 1] ^= 1;
+    walk_run(10);
+    CHECK(trace()[0] == 'b' && trace()[1] == 'l', "requests are \"%s\"",
+          trace());
+    stop();
+
+    /* a new host, and a name without a certificate anywhere */
+    walk_start(2);
+    store(0, OLD);
+    walk_run(JITTER + SECOND);
+    TRACE("bl");
+    CHECK(sites[0].imports == 1 && imports == 1, "%u imports", imports);
+    stop();
+
+    /* an expired record is no gain */
+    walk_start(2);
+    store(0, NOW - 100 * DAY);
+    sites[1].local = NOW - 110 * DAY;
+    store(1, NOW - 100 * DAY);
+    walk_run(JITTER + SECOND);
+    TRACE("b");
+    CHECK(imports == 0, "%u imports", imports);
+    stop();
+}
+
+
+static void
+test_walk_many(void)
+{
+    unsigned  i, held;
+
+    walk_start(HOSTS);
+    for (i = 0; i < HOSTS; i++) {
+        sites[i].local = OLD;
+        store(i, NEW);
+    }
+    walk_run(SECOND);
+    CHECK(imports == HOSTS && lists == 1, "%u imports", imports);
+    CHECK(trace()[0] == 'b' && ARG(0, 2).len == 2
+          && memcmp(ARG(0, 2).data, "64", 2) == 0, "first batch is not 64");
+    CHECK(nreqs == HOSTS + 4, "%u requests", nreqs);
+    walk_run(JITTER);
+    CHECK(uploads == 0 && nreqs == HOSTS + 4, "%u requests", nreqs);
+    stop();
+
+    walk_start(HOSTS);
+    for (i = 0; i < HOSTS; i++) {
+        sites[i].local = NEW;
+    }
+    walk_run(SECOND);
+    CHECK(uploads == HOSTS && imports == 0, "%u uploads", uploads);
+    CHECK(nreqs == 4 + 2 * HOSTS, "%u requests", nreqs);
+    for (i = 0, held = 0; i < HOSTS; i++) {
+        held += sites[i].record.data != NULL;
+    }
+    CHECK(held == HOSTS, "%u records", held);
+    walk_run(PERIOD);
+    CHECK(uploads == HOSTS && nreqs == 8 + 2 * HOSTS, "%u requests", nreqs);
+    stop();
+
+    /* exactly one batch, and none */
+    walk_start(64);
+    walk_run(SECOND);
+    TRACE("b");
+    stop();
+
+    walk_start(0);
+    walk_run(SECOND);
+    TRACE("");
+    CHECK(lists == 1, "%u walks", lists);
+    stop();
+}
+
+
+/* An emptied store gets the certificates back, after a random wait. */
+static void
+test_walk_refill(void)
+{
+    unsigned            i;
+    static const long   wait[] = { 5000, 12345, JITTER, JITTER + 1 + 7000 };
+    static const long   want[] = { 5000, 12345, JITTER, 7000 };
+
+    for (i = 0; i < sizeof(wait) / sizeof(wait[0]); i++) {
+        walk_start(3);
+        sites[0].local = sites[1].local = sites[2].local = NEW;
+        random_value = wait[i];
+
+        walk_run(want[i]);
+        TRACE("b");
+        CHECK(loads == 0, "key read before the wait");
+        walk_run(50);
+        TRACE("blplplp");
+        CHECK(uploads == 3, "%u uploads after %ld ms", uploads, want[i]);
+        stop();
+    }
+
+    /* emptied while nobody noticed */
+    walk_start(1);
+    sites[0].local = NEW;
+    store(0, NEW);
+    walk_run(SECOND);
+    store(0, 0);
+    walk_run(PERIOD + SECOND);
+    TRACE("bblp");
+    CHECK(sites[0].record.data != NULL, "no record");
+    stop();
+}
+
+
+/* Of many hosts one uploads. The others see its record after their wait. */
+static void
+test_walk_second_look(void)
+{
+    walk_start(1);
+    sites[0].local = NEW;
+    random_value = 20 * SECOND;
+    walk_run(10 * SECOND);
+    TRACE("b");
+    store(0, NEW);                          /* another host was faster */
+    uploads++;
+    walk_run(JITTER);
+    TRACE("bl");
+    CHECK(uploads == 1, "%u uploads of one certificate", uploads);
+    CHECK(loads == 0 && imports == 0, "work for nothing");
+    stop();
+
+    /* it even has a newer one */
+    walk_start(1);
+    sites[0].local = OLD;
+    random_value = 20 * SECOND;
+    walk_run(10 * SECOND);
+    store(0, NEW);
+    walk_run(JITTER);
+    TRACE("bl");
+    CHECK(imports == 1 && uploads == 0, "%u imports", imports);
+    stop();
+
+    /* between our look and our upload: no second attempt */
+    walk_start(1);
+    sites[0].local = NEW;
+    walk_run(2);
+    while (loads == 0) {
+        pass(1);
+        if (loads == 0 && answered < nreqs) {
+            walk_reply();
+        }
+    }
+    TRACE("blp");
+    store(0, NEW);
+    walk_run(JITTER);
+    TRACE("blp");
+    CHECK(count("published") == 0, "log: %s", logged);
+    stop();
+}
+
+
+/* Let the walk come to its request number n, which is not answered. */
+static void
+walk_until(unsigned n)
+{
+    unsigned  turns;
+
+    for (turns = 0; nreqs < n && turns < 1000; turns++) {
+        if (answered < nreqs) {
+            walk_reply();
+        } else {
+            pass(1);
+        }
+    }
+    REQUIRE(nreqs == n && answered == n - 1, "requests are \"%s\"", trace());
+}
+
+
+static void
+test_walk_outage(void)
+{
+    unsigned  n;
+
+    /* no answer: to the headers, to a look, to an upload */
+    for (n = 1; n <= 3; n++) {
+        walk_start(2);
+        sites[0].local = sites[1].local = NEW;
+        walk_until(n);
+        is_down = 1;
+        answer_none();
+        walk_run(2 * PERIOD);
+        CHECK(nreqs == n && lists == 1, "requests are \"%s\"", trace());
+
+        is_down = 0;
+        walk_run(2 * SECOND);
+        CHECK(lists == 2 && sites[0].record.data != NULL
+              && sites[1].record.data != NULL, "no walk after the outage");
+        CHECK(kind_of(&reqs[n]) == 'b', "requests are \"%s\"", trace());
+        stop();
+    }
+
+    /* it goes down between two requests */
+    walk_start(1);
+    sites[0].local = NEW;
+    is_down = 1;
+    walk_run(PERIOD);
+    TRACE("");
+    CHECK(lists == 0, "%u walks without a store", lists);
+    is_down = 0;
+    walk_run(2 * SECOND);
+    TRACE("blp");
+    stop();
+
+    walk_start(65);
+    sites[0].local = NEW;
+    walk_run(40);
+    is_down = 1;
+    walk_run(PERIOD);
+    TRACE("");
+    CHECK(lists == 1, "%u walks", lists);
+    is_down = 0;
+    walk_run(2 * SECOND);
+    TRACE("bblp");
+    stop();
+
+    /* while it waits, the other name can be lost */
+    walk_start(2);
+    sites[0].local = sites[1].local = NEW;
+    store(1, NEW);
+    random_value = 20 * SECOND;
+    walk_run(5 * SECOND);
+    TRACE("b");
+    is_down = 1;
+    walk_run(2 * SECOND);
+    store(1, 0);
+    is_down = 0;
+    walk_run(2 * SECOND);
+    TRACE("bb");
+    walk_run(JITTER);
+    TRACE("bblplp");
+    stop();
+
+    /* between two walks */
+    walk_start(1);
+    sites[0].local = NEW;
+    store(0, NEW);
+    walk_run(SECOND);
+    is_down = 1;
+    walk_run(2 * SECOND);
+    store(0, 0);
+    is_down = 0;
+    walk_run(2 * SECOND);
+    TRACE("bblp");
+    stop();
+}
+
+
+/* The store is up and says no. That must not become a loop. */
+static void
+test_walk_refused(void)
+{
+    unsigned  n;
+
+    for (n = 1; n <= 3; n += 2) {
+        walk_start(2);
+        sites[0].local = sites[1].local = NEW;
+        walk_until(n);
+        answer_error("OOM command not allowed");
+        walk_run(RETRY - 2 * SECOND);
+        CHECK(nreqs == n, "requests are \"%s\"", trace());
+        walk_run(4 * SECOND);
+        CHECK(lists == 2 && sites[1].record.data != NULL, "no new walk");
+        CHECK(count("answered with error \"OOM\"") == 1, "log: %s", logged);
+        stop();
+    }
+
+    /* one value of another type does not stop the other names */
+    walk_start(2);
+    sites[0].local = sites[1].local = NEW;
+    walk_until(2);
+    answer_error("WRONGTYPE no string");
+    walk_run(SECOND);
+    TRACE("bllp");
+    CHECK(sites[1].record.data != NULL, "no record");
+    stop();
+
+    /* answers of another shape */
+    walk_start(2);
+    sites[0].local = sites[1].local = NEW;
+    walk_until(1);
+    answer_int(1);
+    walk_run(SECOND);
+    TRACE("b");
+    stop();
+
+    walk_start(3);
+    sites[0].local = sites[1].local = NEW;
+    walk_until(1);
+    answer_claim(1, 0);             /* two elements for three names */
+    walk_run(SECOND);
+    TRACE("b");
+    stop();
+
+    walk_start(2);
+    sites[0].local = sites[1].local = NEW;
+    walk_until(1);
+    answer_claim(1, 0);             /* no strings */
+    walk_run(SECOND);
+    TRACE("b");
+    CHECK(lists == 1, "%u walks", lists);
+    stop();
+
+    walk_start(1);
+    sites[0].local = NEW;
+    walk_until(2);
+    answer_int(1);
+    walk_run(SECOND);
+    TRACE("bl");
+    stop();
+
+    /* the client cannot take the request */
+    for (n = 1; n <= 3; n++) {
+        walk_start(1);
+        sites[0].local = NEW;
+        fail_request = n;
+        walk_run(RETRY - 2 * SECOND);
+        CHECK(nreqs == n - 1 && lists == 1, "requests are \"%s\"", trace());
+        walk_run(4 * SECOND);
+        CHECK(lists == 2 && sites[0].record.data != NULL, "no new walk");
+        stop();
+    }
+}
+
+
+/* What nobody can verify is never taken, and only the damaged is replaced. */
+static void
+test_walk_records(void)
+{
+    ngx_str_t                 text;
+    ngx_autocert_seal_keys_t  other;
+
+    walk_start(1);
+    sites[0].local = OLD;
+    store(0, NEW);
+    sites[0].record.data[sites[0].record.len - 1] ^= 1;
+    random_value = SECOND;
+    walk_run(100);
+    TRACE("bl");
+    walk_run(2 * SECOND);
+    TRACE("bllp");
+    CHECK(imports == 0 && uploads == 1, "%u imports", imports);
+    CHECK(count("was rejected") == 1, "log: %s", logged);
+    walk_run(PERIOD);
+    TRACE("bllpb");
+    stop();
+
+    /* damaged, and we have nothing better */
+    walk_start(1);
+    store(0, NEW);
+    sites[0].record.data[sites[0].record.len - 1] ^= 1;
+    walk_run(SECOND);
+    TRACE("bl");
+    CHECK(imports == 0, "damaged record taken");
+    stop();
+
+    walk_start(2);
+    sites[0].local = NEW;
+    ngx_str_set(&text, "junk");
+    set_record(&sites[0], &text);
+    set_record(&sites[1], &text);
+    walk_run(SECOND);
+    TRACE("blp");
+    CHECK(sites[0].record.len > 100, "junk stays");
+    stop();
+
+    walk_start(1);
+    sites[0].local = NEW;
+    ngx_str_set(&text, "AC2 of a later version");
+    set_record(&sites[0], &text);
+    walk_run(SECOND);
+    TRACE("b");
+    CHECK(sites[0].record.len == text.len, "later format replaced");
+    stop();
+
+    /* of a key that we lack */
+    other = conf.keys;
+    other.key[0].id[0] ^= 1;
+    other.key[0].secret[0] ^= 1;
+
+    walk_start(2);
+    sites[0].local = OLD;
+    set_record(&sites[0], record_of(sites[0].name, NEW, &other));
+    sites[1].local = NEW;
+    set_record(&sites[1], record_of(sites[1].name, OLD, &other));
+    walk_run(SECOND);
+    TRACE("bll");
+    CHECK(imports == 0 && uploads == 0, "record of another key touched");
+    stop();
+
+    /* larger than any record */
+    walk_start(1);
+    sites[0].local = NEW;
+    text.len = 300 * 1024;
+    text.data = calloc(1, text.len);
+    if (text.data == NULL) {
+        abort();
+    }
+    set_record(&sites[0], &text);
+    free(text.data);
+    walk_run(SECOND);
+    TRACE("blp");
+    CHECK(sites[0].record.len < 1024, "huge value stays");
+    stop();
+}
+
+
+/* The answers of the driver. */
+static void
+test_walk_driver(void)
+{
+    /* an order has the name, from the start or during the wait */
+    walk_start(2);
+    sites[0].local = OLD;
+    sites[0].busy = 1;
+    store(0, NEW);
+    sites[1].local = NEW;
+    random_value = SECOND;
+    walk_run(500);
+    TRACE("b");
+    CHECK(ARG(0, 3).len == sites[1].key.len
+          && memcmp(ARG(0, 3).data, sites[1].key.data, sites[1].key.len) == 0
+          && ARG(0, 2).data[0] == '1', "another name");
+    sites[1].busy = 1;
+    walk_run(2 * SECOND);
+    TRACE("b");
+    CHECK(imports == 0 && loads == 0, "name of an order touched");
+    stop();
+
+    walk_start(1);
+    sites[0].busy = 1;
+    walk_run(SECOND);
+    TRACE("");
+    stop();
+
+    /* our files cannot be read, or are others than before */
+    walk_start(1);
+    sites[0].local = NEW;
+    refuse_load = 1;
+    walk_run(SECOND);
+    TRACE("bl");
+    CHECK(loads == 1, "%u loads", loads);
+    stop();
+
+    walk_start(1);
+    sites[0].local = NEW;
+    load_shift = DAY;
+    walk_run(SECOND);
+    TRACE("bl");
+    CHECK(loads == 1, "%u loads", loads);
+    stop();
+
+    walk_start(1);
+    sites[0].local = NEW;
+    load_size = 200 * 1024;
+    walk_run(SECOND);
+    TRACE("bl");
+    CHECK(count("too large for the shared store") == 1, "log: %s", logged);
+    stop();
+
+    /* the walk needs no claim and leaves one alone */
+    walk_start(1);
+    sites[0].local = NEW;
+    claim();
+    answer_claim(1, 0);
+    answer_nil();
+    answer_nil();
+    walk_run(SECOND);
+    TRACE("cgfblp");
+    CHECK(ngx_autocert_shared_held(sh), "claim lost");
+    stop();
+}
+
+
+/* Each allocation in turn fails. The next walk makes up for it. */
+static void
+test_walk_no_memory(void)
+{
+    unsigned  n, done;
+
+    for (n = 1, done = 0; !done && n < 100; n++) {
+        walk_start(2);
+        sites[0].local = NEW;
+        sites[1].local = OLD;
+        store(1, NEW);
+        fail_alloc = n;
+        walk_run(SECOND);
+        done = fail_alloc != 0;     /* there were fewer */
+        fail_alloc = 0;
+        walk_run(PERIOD + SECOND);
+        CHECK(sites[0].record.data != NULL && sites[1].local == NEW,
+              "not made up for allocation %u", n);
+        stop();
+    }
+
+    CHECK(done && n > 6, "only %u allocations", n);
+}
+
+
+/* The end of the worker after each step of a walk. */
+static void
+test_walk_destroy(void)
+{
+    unsigned     n, i, before, open, seen[256];
+    const char  *p;
+
+    memset(seen, 0, sizeof(seen));
+
+    for (n = 0; n < 100; n++) {
+        walk_start(3);
+        sites[0].local = NEW;
+        sites[1].local = OLD;
+        store(1, NEW);
+        random_value = 3;
+
+        for (i = 0; i < n; i++) {
+            if (answered < nreqs) {
+                walk_reply();
+            } else {
+                pass(1);
+            }
+        }
+
+        open = nreqs - answered;
+        if (open != 0) {
+            p = trace();
+            seen[(unsigned char) p[nreqs - 1]]++;
+        }
+
+        before = lists + locals + loads + imports;
+        stop();
+        CHECK(aborted == open, "%u requests aborted", aborted);
+        pass(PERIOD);
+        CHECK(lists + locals + loads + imports == before,
+              "callback after the end, step %u", n);
+    }
+
+    CHECK(seen['b'] == 1 && seen['l'] == 2 && seen['p'] == 1,
+          "not every request was open once: %u %u %u", seen['b'], seen['l'],
+          seen['p']);
+    CHECK(uploads == 1 && imports == 1, "the last walk did not end");
+    walk_start(0);
+    stop();
+}
+
+
 int
 main(void)
 {
@@ -2489,6 +3424,16 @@ main(void)
     test_challenge_late();
     test_challenge_refresh();
     test_challenge_no_read();
+    test_walk_compare();
+    test_walk_many();
+    test_walk_refill();
+    test_walk_second_look();
+    test_walk_outage();
+    test_walk_refused();
+    test_walk_records();
+    test_walk_driver();
+    test_walk_no_memory();
+    test_walk_destroy();
 
     if (failures != 0) {
         printf("%u of %u checks failed\n", failures, checks);
