@@ -121,7 +121,7 @@ On every change it runs:
   findings show on the pull request and not only in the weekly soak.
   Both jobs install a Redis server and set `SHARED_STORE_REDIS=1`, so the Lua
   scripts of the shared store run against it. Without Redis the job fails.
-- **End-to-end tests** of nginx against the Pebble test CA, divided over three
+- **End-to-end tests** of nginx against the Pebble test CA, divided over four
   jobs by measured duration (`ci/tests/e2e/weights.tsv`). The job "e2e shards
   complete" is red unless every case ran exactly once and none failed.
 
@@ -142,7 +142,7 @@ Local equivalent: `bash ci/tests/unit/run.sh` (add `SHARED_STORE_REDIS=1` to
 run the Lua scripts, which needs `redis-server`; add `SANITIZE=1` for ASan and
 UBSan), `bash ci/tests/e2e/run-all.sh` with `SERVER_BIN` and
 `NGX_BUILD_DIR` set (needs Docker for Pebble and `redis-server` for the shared
-store cases; `AC_E2E_SHARD=1/3` runs one of three parts).
+store cases; `AC_E2E_SHARD=1/4` runs one of four parts).
 
 ## `security-scanners.yml`
 
