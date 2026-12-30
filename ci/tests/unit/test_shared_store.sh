@@ -49,7 +49,7 @@ for kind in ("add", "renew", "read"):
     body = re.search(rf"ngx_autocert_shared_{kind}_script = ngx_string\((.*?)\);", source, re.S)
     assert body is not None and "NGX_AUTOCERT_SHARED_PRUNE" in body[1], kind
     (build / f"{kind}.lua").write_text(strings(prune[1]) + strings(body[1]))
-for kind in ("headers", "look"):
+for kind in ("headers", "look", "claim", "extend", "end", "hold", "success"):
     body = re.search(rf"ngx_autocert_shared_{kind}_script = ngx_string\((.*?)\);", source, re.S)
     assert body is not None, kind
     (build / f"{kind}.lua").write_text(strings(body[1]))
@@ -112,6 +112,44 @@ with (build / "redis.log").open("w") as log:
         while time.monotonic() < until and redis("EXISTS", key) == ["1"]:
             time.sleep(0.05)
         assert redis("EXISTS", key) == ["0"], "unwatched key did not expire"
+        # a claim: a late request of an earlier claim must not change it
+        def scripted(kind, keys, *args):
+            return redis("--eval", str(build / f"{kind}.lua"), *keys, ",", *args)
+
+        def owner(session, number):
+            return session * 32 + f"{number:016x}"
+
+        name, count = "autocert:v1:claim:a", "autocert:v1:fails:a"
+        first, second, third = (owner("a", n) for n in (9, 10, 16))
+        assert script("claim", name, first, "90000") == ["1", "0"]
+        assert script("claim", name, first, "90000") == ["1", "0"], "a claim sent twice"
+        held = script("claim", name, owner("b", 11), "90000")
+        assert held[0] == "0" and 0 < int(held[1]) <= 90_000, held
+        # the end of the first claim is late, the session takes the name again
+        assert script("claim", name, second, "90000") == ["1", "0"], "own claim not taken over"
+        assert script("end", name, first, "0") == ["0"]
+        assert script("extend", name, first, "120000") == ["0"]
+        assert scripted("hold", (name, count), first, "5000", "1", "9000") == ["0"]
+        assert scripted("success", (name, count), first) == ["0"]
+        assert redis("GET", name) == [second] and redis("EXISTS", count) == ["0"]
+        assert int(redis("PTTL", name)[0]) <= 90_000
+        # the claim itself is late: it does not go back to the older number
+        assert script("claim", name, third, "90000") == ["1", "0"]
+        assert script("claim", name, second, "90000")[0] == "0"
+        assert redis("GET", name) == [third]
+        # the owner still ends and holds its own claim
+        assert script("extend", name, third, "120000") == ["1"]
+        assert scripted("hold", (name, count), third, "5000", "1", "9000") == ["1"]
+        assert redis("GET", name) == ["hold"] and redis("GET", count) == ["1"]
+        assert script("claim", name, owner("a", 17), "90000")[0] == "0", "claim over a hold"
+        assert redis("PERSIST", name) == ["1"]
+        assert script("claim", name, owner("a", 18), "90000") == ["1", "0"], "value without expiry"
+        assert scripted("success", (name, count), owner("a", 18)) == ["1"]
+        assert redis("EXISTS", name, count) == ["0"]
+        assert script("claim", name, owner("b", 1), "90000") == ["1", "0"]
+        assert script("end", name, owner("b", 1), "0") == ["1"]
+        assert redis("EXISTS", name) == ["0"]
+
         # the walk: no record, a short one, a long one, and another type
         long = "x" * 43 + "y" * 100
         assert redis("SET", "short", "abc") == ["OK"] and redis("SET", "long", long) == ["OK"]
@@ -132,7 +170,7 @@ with (build / "redis.log").open("w") as log:
         else:
             raise AssertionError("a value of another type is no error")
 
-        print(f"ok: {version}, walk, add snapshots, renewal, lease lapse, remove, cap and idle expiry")
+        print(f"ok: {version}, claims, walk, add snapshots, renewal, lease lapse, remove, cap and idle expiry")
     finally:
         server.terminate()
         try:

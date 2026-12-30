@@ -49,7 +49,8 @@
 #define NGX_AUTOCERT_SHARED_TRIES      4        /* without an answer */
 #define NGX_AUTOCERT_SHARED_DAY        86400    /* s, a record outlives this */
 
-#define NGX_AUTOCERT_SHARED_TOKEN_LEN  32
+#define NGX_AUTOCERT_SHARED_OWNER_LEN  32       /* hex digits of a session */
+#define NGX_AUTOCERT_SHARED_TOKEN_LEN  48       /* and 16 of its claim */
 #define NGX_AUTOCERT_SHARED_CODES      8
 #define NGX_AUTOCERT_SHARED_CODE_LEN   32
 #define NGX_AUTOCERT_SHARED_LOG_PERIOD 3600     /* s between equal errors */
@@ -137,7 +138,8 @@ struct ngx_autocert_shared_s {
     ngx_autocert_seal_keys_t        keys;
     ngx_str_t                       prefix;
     time_t                          renew_before;
-    ngx_str_t                       token;
+    ngx_str_t                       token;          /* of the last claim */
+    uint64_t                        claims;
     ngx_uint_t                      seen_present;
     ngx_str_t                       seen_prefix;
     u_char                          prefix_data[NGX_AUTOCERT_SHARED_SEEN];
@@ -201,13 +203,17 @@ static void ngx_autocert_shared_walk_timer(ngx_event_t *ev);
 
 
 /*
- * The same token takes the claim again, so a lost answer does no harm. A value
- * without an expiry is taken over: nothing else would ever end it.
+ * A token is the session, then the number of its claim. A session takes over
+ * its own earlier claim, so a lost answer does no harm. The other scripts want
+ * the exact token: a late request of an earlier claim changes nothing, also
+ * when it is the claim itself. A value without an expiry is taken over: nothing
+ * else would ever end it.
  */
 static ngx_str_t  ngx_autocert_shared_claim_script = ngx_string(
     "local v=redis.call('get',KEYS[1]) "
-    "if v==ARGV[1] then redis.call('pexpire',KEYS[1],ARGV[2]) return {1,0} end "
-    "if v then local t=redis.call('pttl',KEYS[1]) "
+    "if v and (v:sub(1,32)~=ARGV[1]:sub(1,32) "
+    "or tonumber(v:sub(33),16)>tonumber(ARGV[1]:sub(33),16)) then "
+    "local t=redis.call('pttl',KEYS[1]) "
     "if t>=0 then return {0,t} end end "
     "redis.call('set',KEYS[1],ARGV[1],'PX',ARGV[2]) return {1,0}");
 
@@ -289,7 +295,7 @@ ngx_autocert_shared_t *
 ngx_autocert_shared_create(ngx_cycle_t *cycle, ngx_autocert_shared_conf_t *conf,
     ngx_resolver_t *resolver, time_t renew_before)
 {
-    u_char                   random[NGX_AUTOCERT_SHARED_TOKEN_LEN / 2];
+    u_char                   random[NGX_AUTOCERT_SHARED_OWNER_LEN / 2];
     ngx_pool_t              *pool;
     ngx_autocert_shared_t   *sh;
     ngx_autocert_kv_conf_t   kv;
@@ -655,6 +661,9 @@ ngx_autocert_shared_claim(ngx_autocert_shared_t *sh,
     job->fails = 0;
     job->wait = 0;
     job->sent = ngx_current_msec;
+
+    (void) ngx_sprintf(sh->token_data + NGX_AUTOCERT_SHARED_OWNER_LEN,
+                       "%016xL", (int64_t) ++sh->claims);
 
     args[0] = sh->token;
     args[1] = ngx_autocert_shared_ttl;

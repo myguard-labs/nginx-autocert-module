@@ -459,10 +459,10 @@ arg(unsigned i, ngx_uint_t j)
 
 /* The token of the claim that is request i, as a string. */
 static void
-copy_token(char token[33], unsigned i)
+copy_token(char token[49], unsigned i)
 {
-    REQUIRE(ARG(i, 4).len == 32, "a token of %zu bytes", ARG(i, 4).len);
-    memcpy(token, ARG(i, 4).data, 33);
+    REQUIRE(ARG(i, 4).len == 48, "a token of %zu bytes", ARG(i, 4).len);
+    memcpy(token, ARG(i, 4).data, 49);
 }
 
 
@@ -762,7 +762,7 @@ record_of(const char *for_name, time_t not_before, ngx_autocert_seal_keys_t *k)
 static void
 test_claim(void)
 {
-    char        first[33], own[33];
+    char        first[49], own[49];
     ngx_str_t  *r;
 
     start();
@@ -772,8 +772,8 @@ test_claim(void)
     TRACE("cgf");
     CHECK(reqs[0].argc == 6 && ARG(0, 2).data[0] == '1'
           && ngx_strncmp(ARG(0, 3).data, "autocert:v1:claim:", 18) == 0
-          && ARG(0, 4).len == 32
-          && strspn((char *) ARG(0, 4).data, "0123456789abcdef") == 32
+          && ARG(0, 4).len == 48
+          && strspn((char *) ARG(0, 4).data, "0123456789abcdef") == 48
           && strcmp((char *) ARG(0, 5).data, "90000") == 0,
           "arguments of the claim");
     CHECK(reqs[1].argc == 2
@@ -804,7 +804,7 @@ test_claim(void)
     r = record_of(NAME, NOW, &conf.keys);
     claim();
     copy_token(own, 0);
-    CHECK(strcmp(first, own) != 0, "two sessions with one token");
+    CHECK(strncmp(first, own, 32) != 0, "two sessions with one owner");
     answer_claim(1, 0);
     answer_str(r);
     answer_text("3");
@@ -1092,7 +1092,7 @@ test_down(void)
     TRACE("");
     CHECK(calls == 0, "handler ran");
 
-    /* The answer is lost. The claim may be ours, and the token takes it. */
+    /* The answer is lost. The claim may be ours, and the next one takes it. */
     claim();
     answer_none();
     answer_none();
@@ -1103,8 +1103,10 @@ test_down(void)
     TRACE("cgf");
     claim();
     TRACE("cgfcgf");
-    CHECK(strcmp((char *) ARG(0, 4).data, (char *) ARG(3, 4).data)
-          == 0, "another token");
+    CHECK(strncmp((char *) ARG(0, 4).data, (char *) ARG(3, 4).data, 32) == 0
+          && strcmp((char *) ARG(0, 4).data + 32,
+                    (char *) ARG(3, 4).data + 32) < 0,
+          "not a later claim of the same session");
     answer_claim(1, 0);
     answer_nil();
     answer_nil();
@@ -1439,6 +1441,62 @@ test_observed_record(void)
     TRACE("cgfpd");
     answer_int(1);
     stop();
+}
+
+
+/*
+ * A request from a connection that dropped can reach the store after the next
+ * claim of the name. The scripts compare the owner, so no request of the first
+ * claim may carry the owner of the second one.
+ */
+static void
+test_delayed_end(void)
+{
+    unsigned     i, late, owner;
+    const char  *sent[] = { "cgfecgf", "cgfhcgf", "cgfpdcgf", "cgfxecgf" };
+
+    for (i = 0; i < sizeof(sent) / sizeof(sent[0]); i++) {
+        start();
+        claimed(NULL);
+        late = 3;
+        owner = 4;
+
+        if (i == 1) {
+            ngx_autocert_shared_hold(sh, 5000, 1);
+            owner = 5;
+
+        } else if (i == 2) {
+            publish(NGX_OK);
+            answer_int(1);
+            free_job();
+            new_job();
+            late = 4;
+            owner = 5;
+
+        } else {
+            if (i == 3) {
+                pass(20 * SECOND);
+            }
+            ngx_autocert_shared_release(sh);
+        }
+
+        while (answered < nreqs) {
+            answer_none();          /* the connection is gone */
+        }
+
+        claim();
+        TRACE(sent[i]);
+        CHECK(strcmp((char *) ARG(late, 3).data,
+                     (char *) ARG(0, 3).data) == 0
+              && strcmp((char *) ARG(late, owner).data, (char *) ARG(0, 4).data)
+                 == 0, "case %u: not a request of the first claim", i);
+        CHECK(strcmp((char *) ARG(nreqs - 3, 3).data, (char *) ARG(0, 3).data)
+              == 0, "case %u: the second claim is of another name", i);
+        CHECK(strcmp((char *) ARG(nreqs - 3, 4).data,
+                     (char *) ARG(late, owner).data) != 0,
+              "case %u: a late request of the first claim hits the second", i);
+        stop();
+    }
 }
 
 
@@ -3560,6 +3618,7 @@ main(void)
     test_hold();
     test_publish();
     test_observed_record();
+    test_delayed_end();
     test_failure_count();
     test_conflict();
     test_publish_fails();
