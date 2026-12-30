@@ -196,7 +196,7 @@ static struct {
     time_t      node_hold;
     unsigned    told_warn, told_refusals, told_err, told_none, told_foreign, told_lost;
     unsigned    told_warn_foreign;
-    unsigned    told_large, told_unpublished, told_unservable;
+    unsigned    told_large, told_unpublished, told_flush, told_unservable;
     unsigned    walks, told_taken, told_unusable, presents, presents_theirs;
 } did;
 
@@ -246,6 +246,12 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
                        (u_char *) told_refused + sizeof(told_refused) - 1,
                        fmt, args) = '\0';
         va_end(args);
+    }
+    if (strstr(fmt, "autocert: flushing ") && strstr(fmt, "\" failed")
+        && (strstr(fmt, "of the refusal record") || strstr(fmt, "for \"%s")))
+    {
+        did.told_flush++;
+        CHECK(level == NGX_LOG_ERR, "a failed directory flush is an error");
     }
     if (strstr(fmt, "shared store is down, ordering \"%V\" without a claim")) {
         did.told_warn++;
@@ -1317,9 +1323,53 @@ ngx_autocert_rt_fail_find(ngx_str_t *host)
 
 /* What to fail while a record is written, and the record at that moment. */
 static enum {
-    RECORD_OK, RECORD_WRITE, RECORD_FSYNC, RECORD_RENAME
+    RECORD_OK, RECORD_WRITE, RECORD_FSYNC, RECORD_RENAME,
+    RECORD_DIRSYNC, RECORD_PARENTSYNC
 } record_fault;
 static const char  *record_path;
+/* The flushes and the rename, in order: the file f, the rename r, the record
+ * directory D, the store root P. */
+static char         record_calls[8];
+static const char  *record_dir, *record_root;
+
+
+static void
+record_call(char what)
+{
+    size_t  n = strlen(record_calls);
+
+    if (n < sizeof(record_calls) - 1) {
+        record_calls[n] = what;
+        record_calls[n + 1] = '\0';
+    }
+}
+
+
+static ngx_uint_t
+record_is(int fd, const char *path)
+{
+    struct stat  a, b;
+
+    return path != NULL && fstat(fd, &a) == 0 && stat(path, &b) == 0
+           && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+
+static int
+record_sync_dir(int fd)
+{
+    char  what = record_is(fd, record_dir) ? 'D'
+                 : record_is(fd, record_root) ? 'P' : '?';
+
+    record_call(what);
+    if ((what == 'D' && record_fault == RECORD_DIRSYNC)
+        || (what == 'P' && record_fault == RECORD_PARENTSYNC))
+    {
+        errno = EIO;
+        return -1;
+    }
+    return ngx_autocert_sync_dir(fd);
+}
 static char         record_then[32];
 
 
@@ -1343,6 +1393,7 @@ record_write(int fd, const void *buf, size_t n)
 static int
 record_fsync(int fd)
 {
+    record_call('f');
     if (record_fault == RECORD_FSYNC) {
         errno = EIO;
         return -1;
@@ -1354,6 +1405,7 @@ record_fsync(int fd)
 static int
 record_renameat(int from_fd, const char *from, int to_fd, const char *to)
 {
+    record_call('r');
     if (record_fault == RECORD_RENAME) {
         errno = EIO;
         return -1;
@@ -1367,7 +1419,9 @@ record_renameat(int from_fd, const char *from, int to_fd, const char *to)
 #undef ngx_autocert_fsync
 #define ngx_autocert_fsync  record_fsync
 #define renameat            record_renameat
+#define ngx_autocert_sync_dir  record_sync_dir
 #include "shared_gate_refused.inc"
+#undef ngx_autocert_sync_dir
 #undef renameat
 #undef ngx_autocert_fsync
 #define ngx_autocert_fsync(fd)        fsync(fd)
@@ -3368,6 +3422,7 @@ test_refused_file(void)
             && symlink("../target", refused_file) == 0, "a link");
     CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256) == 0,
           "a link is not read");
+    told_refused[0] = '\0';
     CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256)
           == T0 + 2 * DAY && strstr(told_refused, "cannot be stored") != NULL,
           "nor written, and that is logged");
@@ -3382,6 +3437,7 @@ test_refused_file(void)
     REQUIRE(unlink(refused_file) == 0 && link(target, refused_file) == 0,
             "a second name");
     clock_now.sec = T0 + 5;
+    told_refused[0] = '\0';
     (void) ngx_autocert_refused_record(&cycle, &conf, &host, P256);
     clock_now.sec = T0;
     CHECK(strstr(told_refused, "cannot be stored") != NULL,
@@ -3471,6 +3527,67 @@ test_refused_replace(void)
 
     REQUIRE(unlink(target) == 0 && unlink(refused_file) == 0, "the files go");
     record_path = NULL;
+    clock_now.sec = T0;
+}
+
+
+/* A new record is durable: the file, then its name, then the directories. */
+static void
+test_refused_flush(void)
+{
+    char         dir[sizeof(store) + 32];
+    ngx_uint_t   i;
+    ngx_str_t    host = ngx_string(HOST);
+
+    static const struct {
+        ngx_uint_t    fault;
+        const char   *calls;
+        unsigned      told;
+        const char   *log;
+        time_t        holds;    /* what the file says afterwards */
+    } runs[] = {
+        { RECORD_OK, "PfrD", 0, "To order sooner", T0 + 5 + 2 * DAY },
+        { RECORD_DIRSYNC, "PfrD", 1, "To order sooner", T0 + 5 + 2 * DAY },
+        { RECORD_PARENTSYNC, "PfrD", 1, "To order sooner",
+          T0 + 5 + 2 * DAY },
+        { RECORD_FSYNC, "Pf", 0, "cannot be stored", 0 },
+        { RECORD_RENAME, "Pfr", 0, "cannot be stored", 0 }
+    };
+
+    at = "the flushes of a record of a refused certificate";
+    restart();
+    snprintf(dir, sizeof(dir), "%s/%s", store, NGX_AUTOCERT_REFUSED_DIR);
+    record_dir = dir;
+    record_root = store;
+    clock_now.sec = T0 + 5;
+
+    for (i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+        /* Also the directory is new. */
+        (void) unlink(refused_file);
+        REQUIRE(rmdir(dir) == 0 || errno == ENOENT, "no directory");
+        record_calls[0] = '\0';
+        told_refused[0] = '\0';
+        did.told_flush = 0;
+        record_fault = runs[i].fault;
+        CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256)
+              == T0 + 5 + 2 * DAY
+              && strstr(told_refused, runs[i].log) != NULL,
+              "the hold and what is said of it");
+        record_fault = RECORD_OK;
+        if (strcmp(record_calls, runs[i].calls) != 0) {
+            printf("calls \"%s\", want \"%s\"\n", record_calls,
+                   runs[i].calls);
+        }
+        CHECK(strcmp(record_calls, runs[i].calls) == 0,
+              "the order of the flushes and the rename");
+        CHECK(did.told_flush == runs[i].told, "a failed flush is logged");
+        CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256)
+              == runs[i].holds, "the record in place stays");
+    }
+
+    REQUIRE(unlink(refused_file) == 0 || errno == ENOENT, "the record goes");
+    record_dir = NULL;
+    record_root = NULL;
     clock_now.sec = T0;
 }
 
@@ -3573,6 +3690,7 @@ test_refused_pace(void)
 
     test_refused_file();
     test_refused_replace();
+    test_refused_flush();
 
     clean();
     (void) unlink(refused_file);

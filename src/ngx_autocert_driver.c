@@ -6240,6 +6240,13 @@ ngx_autocert_refused_dir(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
           ? ngx_autocert_mkdirat_secure(cycle, pfd, dir)
           : ngx_autocert_openat(pfd, dir,
                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+
+    /* Also a directory from an earlier start, which may not be flushed yet. */
+    if (create && dfd != -1 && ngx_autocert_sync_dir(pfd) == -1) {
+        ngx_log_error(NGX_LOG_ERR, cycle->log, ngx_errno,
+                      "autocert: flushing \"%V\" for \"%s\" failed",
+                      &acf->path, dir);
+    }
     (void) ngx_autocert_close(pfd);
 
     return dfd;
@@ -6307,10 +6314,12 @@ ngx_autocert_refused_until(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
 /* Write the time `at` to the record `name`; 0 on failure, which keeps the
  * record that is there. The new one is flushed before the rename, so after a
- * crash the name has the old record or the whole new one. The directory is not
- * flushed: a power loss may bring the old one back. */
+ * crash the name has the old record or the whole new one, and the directory
+ * after it. If only that last flush fails, a power loss may bring the old one
+ * back; the record in place counts. Windows has no directory flush. */
 static ngx_uint_t
-ngx_autocert_refused_write(int dfd, const char *name, time_t at)
+ngx_autocert_refused_write(ngx_log_t *log, int dfd, const char *name,
+    time_t at)
 {
     int                  fd;
     u_char               buf[NGX_TIME_T_LEN], *p;
@@ -6354,6 +6363,11 @@ ngx_autocert_refused_write(int dfd, const char *name, time_t at)
 
     if (!ok) {
         (void) ngx_autocert_unlinkat(dfd, NGX_AUTOCERT_REFUSED_TMP, 0);
+
+    } else if (ngx_autocert_sync_dir(dfd) == -1) {
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                      "autocert: flushing the directory of the refusal record "
+                      "\"%s\" failed", name);
     }
 
     return ok;
@@ -6374,7 +6388,7 @@ ngx_autocert_refused_record(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
     dfd = ngx_autocert_refused_dir(cycle, acf, name, key_type, seg, 1);
     if (dfd != -1) {
-        ok = ngx_autocert_refused_write(dfd, (char *) seg, now);
+        ok = ngx_autocert_refused_write(cycle->log, dfd, (char *) seg, now);
         (void) ngx_autocert_close(dfd);
     }
 

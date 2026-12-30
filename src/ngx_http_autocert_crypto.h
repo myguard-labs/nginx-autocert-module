@@ -258,8 +258,10 @@ typedef struct {
  * not count, and neither does a certificate outside the path. Issuers are
  * matched as OpenSSL does when it builds a chain. The signature is checked for
  * a self-signed issuer, and to rank several issuers of one certificate: one
- * that signed it goes first, within a limit of checks for the walk. A lone
- * issuer is taken without that check. The times belong to the certificates.
+ * that signed it goes first. A lone issuer is taken without that check. When
+ * the path cannot be told, because the walk reaches a limit or a circle or a
+ * signature cannot be checked, it is the time in which every certificate that
+ * could be in the path is valid. The times belong to the certificates.
  * NGX_ABORT: a malformed time; NGX_ERROR: out of memory.
  */
 ngx_int_t ngx_http_autocert_path_validity(X509 *leaf, STACK_OF(X509) *chain,

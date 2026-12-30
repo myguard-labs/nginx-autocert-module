@@ -1701,18 +1701,38 @@ ngx_http_autocert_cert_decoded(X509 *x)
 }
 
 
-/* A real path is a few certificates long. The limit bounds the work for a
- * hostile file of many. */
+/* A real path is a few certificates long. The limits bound the work for a
+ * hostile file of many: passes over the chain, and signature checks. */
 #define NGX_AUTOCERT_PATH_ROUNDS  32
-/* Signature checks one walk spends on self-signed certificates and on issuers
- * of one name. */
+#ifndef NGX_AUTOCERT_PATH_CHECKS
 #define NGX_AUTOCERT_PATH_CHECKS  1024
+#endif
 
 
-/* Does the own signature of a certificate verify? */
-#define NGX_AUTOCERT_SELF_UNKNOWN  0
-#define NGX_AUTOCERT_SELF_PROVEN   1
-#define NGX_AUTOCERT_SELF_REFUTED  2
+/* The rule for the dates of a path:
+ *
+ * A certificate of the chain could be the issuer of another one when
+ * X509_check_issued() accepts it and no completed signature check has refuted
+ * it. If nobody is known to have signed the other one, the refuted ones stay
+ * too: a broken link is followed by name.
+ *
+ * As long as completed checks decide between the issuers, or there is only one,
+ * the walk follows the best path, see path_better. When it cannot tell, because
+ * a limit is reached, a key cannot be used, or certificates name each other as
+ * issuer, the dates are those of all certificates that could be in the path:
+ * the earliest end, the latest start. A renewal may come too early then, but
+ * never too late.
+ *
+ * A path ends below a self-signed root, which is the client's own copy. One is
+ * a root when its own signature verifies: a rollover certificate, with the same
+ * names but signed by the previous key, is an ordinary issuer. A root is never
+ * in the path itself, and only a check shows that a path ends below it. */
+
+
+/* What a signature check found. */
+#define NGX_AUTOCERT_SIGNED_UNKNOWN  0      /* not checked, or it cannot be */
+#define NGX_AUTOCERT_SIGNED_PROVEN   1
+#define NGX_AUTOCERT_SIGNED_REFUTED  2
 
 
 /* The best paths from a certificate of the chain to the top. A path ends when
@@ -1720,8 +1740,32 @@ ngx_http_autocert_cert_decoded(X509 *x)
 typedef struct {
     const ASN1_TIME  *end;        /* of the path that lasts longest */
     const ASN1_TIME  *valid_end;  /* of the longest one valid now, or NULL */
-    ngx_uint_t        self;       /* NGX_AUTOCERT_SELF_*, checked once */
+    ngx_uint_t        root;       /* NGX_AUTOCERT_SIGNED_* by its own key */
+    ngx_uint_t        top;        /* a root signed it */
+    ngx_uint_t        has_signer; /* a key of the chain did */
+    ngx_uint_t        seen;       /* it is in the walk, or could be */
+    int               reached;    /* the certificates in the order reached */
+    int               refuted_for;  /* the certificate it did not sign */
 } ngx_http_autocert_path_t;
+
+
+typedef struct {
+    int               cert;
+    int               issuer;
+} ngx_http_autocert_refuted_t;
+
+
+/* A certificate goes by its index in `chain`, and the leaf by `n`. */
+typedef struct {
+    X509                         *leaf;
+    STACK_OF(X509)               *chain;
+    int                           n;
+    ngx_http_autocert_path_t     *path;     /* n + 1 */
+    ngx_uint_t                    checks;   /* signature checks left */
+    ngx_uint_t                    unsure;   /* the last issuer is a guess */
+    ngx_uint_t                    nrefuted;
+    ngx_http_autocert_refuted_t  *refuted;  /* one per check */
+} ngx_http_autocert_walk_t;
 
 
 /* 1 when the paths at `a` are better than those at `b`, 0 when not, -2 for a
@@ -1764,26 +1808,58 @@ ngx_http_autocert_valid_at(X509 *x, time_t now)
 }
 
 
-/* *by is 1 when the key of `x` verifies the signature of `cert`, and 0 when it
- * does not, cannot be used to tell, or no check is left. */
-static ngx_int_t
-ngx_http_autocert_signed_by(X509 *cert, X509 *x, ngx_uint_t *checks,
-    ngx_uint_t *by)
+static X509 *
+ngx_http_autocert_walk_cert(const ngx_http_autocert_walk_t *w, int c)
 {
-    EVP_PKEY  *key;
+    return c == w->n ? w->leaf : sk_X509_value(w->chain, c);
+}
 
-    *by = 0;
 
-    if (*checks == 0) {
-        return NGX_OK;
-    }
-    (*checks)--;
+/* NGX_OK when `i` is an issuer of `c` but for the signature, NGX_DECLINED when
+ * not. */
+static ngx_int_t
+ngx_http_autocert_issued_by(const ngx_http_autocert_walk_t *w, int c, int i)
+{
+    X509  *cert = ngx_http_autocert_walk_cert(w, c);
+    X509  *x = sk_X509_value(w->chain, i);
 
     ERR_clear_error();
     errno = 0;
-    key = X509_get0_pubkey(x);
-    if (key != NULL && X509_verify(cert, key) == 1) {
-        *by = 1;
+    if (x != cert && X509_check_issued(x, cert) == X509_V_OK) {
+        return NGX_OK;
+    }
+
+    /* A failed allocation must not hide an issuer. */
+    return ngx_http_autocert_openssl_error_transient(errno == ENOMEM ? errno
+                                                                     : 0)
+           ? NGX_ERROR : NGX_DECLINED;
+}
+
+
+/* *by is what the key of `i` says about the signature of `c`. NGX_DECLINED when
+ * no check is left. */
+static ngx_int_t
+ngx_http_autocert_signed_by(ngx_http_autocert_walk_t *w, int c, int i,
+    ngx_uint_t *by)
+{
+    int        rc;
+    EVP_PKEY  *key;
+
+    *by = NGX_AUTOCERT_SIGNED_UNKNOWN;
+
+    if (w->checks == 0) {
+        return NGX_DECLINED;
+    }
+    w->checks--;
+
+    ERR_clear_error();
+    errno = 0;
+    key = X509_get0_pubkey(sk_X509_value(w->chain, i));
+    rc = (key != NULL) ? X509_verify(ngx_http_autocert_walk_cert(w, c), key)
+                       : -1;
+    if (rc == 1) {
+        *by = NGX_AUTOCERT_SIGNED_PROVEN;
+        w->path[c].has_signer = 1;
         return NGX_OK;
     }
 
@@ -1793,80 +1869,61 @@ ngx_http_autocert_signed_by(X509 *cert, X509 *x, ngx_uint_t *checks,
         return NGX_ERROR;
     }
 
-    return NGX_OK;
-}
-
-
-/* *by is 1 when `x` is known to be signed with its own key. Its `path` keeps
- * the answer for when no check is left; without one it stays unknown. */
-static ngx_int_t
-ngx_http_autocert_self_signed(X509 *x, ngx_http_autocert_path_t *path,
-    ngx_uint_t *checks, ngx_uint_t *by)
-{
-    if (path->self == NGX_AUTOCERT_SELF_UNKNOWN && *checks != 0) {
-        if (ngx_http_autocert_signed_by(x, x, checks, by) != NGX_OK) {
-            return NGX_ERROR;
-        }
-        path->self = *by ? NGX_AUTOCERT_SELF_PROVEN
-                         : NGX_AUTOCERT_SELF_REFUTED;
+    if (rc == 0) {
+        *by = NGX_AUTOCERT_SIGNED_REFUTED;
+        w->refuted[w->nrefuted].cert = c;
+        w->refuted[w->nrefuted++].issuer = i;
     }
 
-    *by = path->self == NGX_AUTOCERT_SELF_PROVEN;
     return NGX_OK;
 }
 
 
-/* The issuer of `cert` in `chain`: of several, one that signed it before one
- * that did not, then the one with the best `path`, see path_better for `valid`.
+/* The issuer of `c` in the chain: of several, one that signed it before one
+ * that did not, then the one with the best path, see path_better for `valid`.
  * A lone issuer is taken on its name, so a key type that cannot be verified
  * does not end the path there.
- * -1 in *out when the path ends here, also at a self-signed issuer. A
- * self-signed certificate that did not sign `cert` is not its issuer. One is
- * self-signed when its own signature verifies: a rollover certificate, with
- * the same names but signed by the previous key, is an ordinary issuer. */
+ * -1 in *out when the path ends here. NGX_DECLINED: no check is left to
+ * tell. */
 static ngx_int_t
-ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
-    ngx_http_autocert_path_t *path, ngx_uint_t valid, ngx_uint_t *checks,
-    int *out)
+ngx_http_autocert_path_issuer(ngx_http_autocert_walk_t *w, int c,
+    ngx_uint_t valid, int *out)
 {
-    int          i, cmp, best = -1;
-    X509        *x;
-    ngx_uint_t   by, best_by = 0, best_checked = 0;
+    int                        i, cmp, best = -1;
+    ngx_int_t                  rc;
+    ngx_uint_t                 by, best_by = NGX_AUTOCERT_SIGNED_UNKNOWN;
+    ngx_uint_t                 best_checked = 0, unknown = 0;
+    ngx_http_autocert_path_t  *path = w->path;
 
     *out = -1;
+    w->unsure = 0;
 
-    for (i = 0; i < sk_X509_num(chain); i++) {
-        x = sk_X509_value(chain, i);
-
-        ERR_clear_error();
-        errno = 0;
-        if (x == cert || X509_check_issued(x, cert) != X509_V_OK) {
-            /* A failed allocation must not hide an issuer. */
-            if (ngx_http_autocert_openssl_error_transient(errno == ENOMEM
-                                                          ? errno : 0))
-            {
-                return NGX_ERROR;
-            }
+    for (i = 0; i < w->n; i++) {
+        rc = ngx_http_autocert_issued_by(w, c, i);
+        if (rc == NGX_DECLINED) {
             continue;
         }
+        if (rc != NGX_OK) {
+            return rc;
+        }
 
-        if (X509_get_extension_flags(x) & EXFLAG_SS) {
-            /* EXFLAG_SS comes from names and extensions only. One that no check
-             * was left for stays an issuer, ranked like any other unchecked
-             * one. */
-            if (ngx_http_autocert_self_signed(x, &path[i], checks, &by)
-                != NGX_OK)
-            {
-                return NGX_ERROR;
-            }
-            if (by) {
-                /* X509_check_issued() leaves the signature alone. */
-                if (ngx_http_autocert_signed_by(cert, x, checks, &by)
-                    != NGX_OK)
-                {
-                    return NGX_ERROR;
+        /* EXFLAG_SS comes from names and extensions only. */
+        if (X509_get_extension_flags(sk_X509_value(w->chain, i)) & EXFLAG_SS) {
+            if (path[i].root == NGX_AUTOCERT_SIGNED_UNKNOWN) {
+                rc = ngx_http_autocert_signed_by(w, i, i, &by);
+                if (rc != NGX_OK) {
+                    return rc;
                 }
-                if (by) {
+                path[i].root = (by == NGX_AUTOCERT_SIGNED_PROVEN)
+                               ? by : NGX_AUTOCERT_SIGNED_REFUTED;
+            }
+            if (path[i].root == NGX_AUTOCERT_SIGNED_PROVEN) {
+                rc = ngx_http_autocert_signed_by(w, c, i, &by);
+                if (rc != NGX_OK) {
+                    return rc;
+                }
+                if (by == NGX_AUTOCERT_SIGNED_PROVEN) {
+                    path[c].top = 1;
                     return NGX_OK;
                 }
                 continue;
@@ -1880,21 +1937,23 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
 
         /* Two of one name, as after a key rollover. */
         if (!best_checked) {
-            if (ngx_http_autocert_signed_by(cert, sk_X509_value(chain, best),
-                                            checks, &best_by)
-                != NGX_OK)
-            {
-                return NGX_ERROR;
+            rc = ngx_http_autocert_signed_by(w, c, best, &best_by);
+            if (rc != NGX_OK) {
+                return rc;
             }
             best_checked = 1;
+            unknown = (best_by == NGX_AUTOCERT_SIGNED_UNKNOWN);
         }
-        if (ngx_http_autocert_signed_by(cert, x, checks, &by) != NGX_OK) {
-            return NGX_ERROR;
+        rc = ngx_http_autocert_signed_by(w, c, i, &by);
+        if (rc != NGX_OK) {
+            return rc;
         }
+        unknown |= (by == NGX_AUTOCERT_SIGNED_UNKNOWN);
 
-        if (by == best_by) {
-            cmp = ngx_http_autocert_path_better(&path[i], &path[best],
-                                                valid);
+        if ((by == NGX_AUTOCERT_SIGNED_PROVEN)
+            == (best_by == NGX_AUTOCERT_SIGNED_PROVEN))
+        {
+            cmp = ngx_http_autocert_path_better(&path[i], &path[best], valid);
             if (cmp == -2) {
                 return NGX_ABORT;
             }
@@ -1902,40 +1961,38 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
                 continue;
             }
 
-        } else if (!by) {
+        } else if (by != NGX_AUTOCERT_SIGNED_PROVEN) {
             continue;
         }
         best = i;
         best_by = by;
     }
 
+    w->unsure = unknown && best_by != NGX_AUTOCERT_SIGNED_PROVEN;
     *out = best;
     return NGX_OK;
 }
 
 
-/* In path[i] the best paths from certificate i of `chain`: each ends with the
+/* In path[i] the best paths from certificate i of the chain: each ends with the
  * certificate or with the path from its issuer, whichever is earlier, and is
- * valid now when both are. */
+ * valid now when both are. NGX_DECLINED: a limit was reached before that. */
 static ngx_int_t
-ngx_http_autocert_paths(STACK_OF(X509) *chain, time_t now,
-    ngx_http_autocert_path_t *path, ngx_uint_t *checks)
+ngx_http_autocert_paths(ngx_http_autocert_walk_t *w, time_t now)
 {
-    int                i, n, cmp, best, round;
-    X509              *x;
-    ngx_int_t          rc;
-    ngx_uint_t         changed, valid;
-    const ASN1_TIME   *t, **end;
-
-    n = sk_X509_num(chain);
+    int                        i, cmp, best, round;
+    X509                      *x;
+    ngx_int_t                  rc;
+    ngx_uint_t                 changed, valid;
+    const ASN1_TIME           *t, **end;
+    ngx_http_autocert_path_t  *path = w->path;
 
     /* At first each certificate stands alone. */
-    for (i = 0; i < n; i++) {
-        x = sk_X509_value(chain, i);
+    for (i = 0; i < w->n; i++) {
+        x = sk_X509_value(w->chain, i);
         path[i].end = X509_get0_notAfter(x);
         path[i].valid_end = ngx_http_autocert_valid_at(x, now) ? path[i].end
                                                                : NULL;
-        path[i].self = NGX_AUTOCERT_SELF_UNKNOWN;
     }
 
     changed = 1;
@@ -1943,22 +2000,22 @@ ngx_http_autocert_paths(STACK_OF(X509) *chain, time_t now,
     /* Both ends only move to an earlier time of the chain, or to NULL, so this
      * stops, also for certificates that name each other as issuer. No path is
      * longer than the chain, so n rounds are enough. */
-    for (round = 0;
-         changed && round < n && round < NGX_AUTOCERT_PATH_ROUNDS;
-         round++)
-    {
+    for (round = 0; changed && round < w->n; round++) {
+        if (round == NGX_AUTOCERT_PATH_ROUNDS) {
+            return NGX_DECLINED;
+        }
         changed = 0;
 
-        for (i = 0; i < n; i++) {
+        for (i = 0; i < w->n; i++) {
             for (valid = 0; valid < 2; valid++) {
                 end = valid ? &path[i].valid_end : &path[i].end;
                 if (*end == NULL) {
                     continue;
                 }
 
-                rc = ngx_http_autocert_path_issuer(sk_X509_value(chain, i),
-                                                   chain, path, valid, checks,
-                                                   &best);
+                /* A guess is the best that could be. If the walk comes here all
+                 * the same, it finds out. */
+                rc = ngx_http_autocert_path_issuer(w, i, valid, &best);
                 if (rc != NGX_OK) {
                     return rc;
                 }
@@ -1986,79 +2043,170 @@ ngx_http_autocert_paths(STACK_OF(X509) *chain, time_t now,
 }
 
 
+/* Narrow the dates to those of `x`. */
+static ngx_int_t
+ngx_http_autocert_path_narrow(X509 *x, const ASN1_TIME **before,
+    const ASN1_TIME **after)
+{
+    int               from, to;
+    const ASN1_TIME  *start = X509_get0_notBefore(x);
+    const ASN1_TIME  *end = X509_get0_notAfter(x);
+
+    from = ASN1_TIME_compare(start, *before);
+    to = ASN1_TIME_compare(end, *after);
+    if (from == -2 || to == -2) {
+        return NGX_ABORT;
+    }
+    if (from > 0) {
+        *before = start;
+    }
+    if (to < 0) {
+        *after = end;
+    }
+
+    return NGX_OK;
+}
+
+
+/* The dates of the best path of the leaf. NGX_DECLINED: it is not known. */
+static ngx_int_t
+ngx_http_autocert_path_walk(ngx_http_autocert_walk_t *w, time_t now,
+    const ASN1_TIME **before, const ASN1_TIME **after)
+{
+    int         c, best, left;
+    ngx_int_t   rc;
+    ngx_uint_t  valid;
+
+    rc = ngx_http_autocert_paths(w, now);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    c = w->n;
+    valid = ngx_http_autocert_valid_at(w->leaf, now);
+
+    /* After n certificates none is left. */
+    for (left = w->n; left > 0; left--) {
+        rc = ngx_http_autocert_path_issuer(w, c, valid, &best);
+        if (rc != NGX_OK || best == -1) {
+            return rc;
+        }
+        if (w->unsure || w->path[best].seen) {
+            return NGX_DECLINED;
+        }
+        w->path[best].seen = 1;
+        valid = valid && w->path[best].valid_end != NULL;
+        c = best;
+
+        rc = ngx_http_autocert_path_narrow(sk_X509_value(w->chain, c), before,
+                                           after);
+        if (rc != NGX_OK) {
+            return rc;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/* The dates of all certificates that could be in the path of the leaf, each
+ * visited once and without a signature check. */
+static ngx_int_t
+ngx_http_autocert_path_reach(ngx_http_autocert_walk_t *w,
+    const ASN1_TIME **before, const ASN1_TIME **after)
+{
+    int                        c, i, k, count;
+    ngx_int_t                  rc;
+    ngx_uint_t                 r;
+    ngx_http_autocert_path_t  *path = w->path;
+
+    for (i = 0; i <= w->n; i++) {
+        path[i].seen = 0;
+        path[i].refuted_for = -1;
+    }
+    path[0].reached = w->n;
+    count = 1;
+
+    for (k = 0; k < count; k++) {
+        c = path[k].reached;
+        if (path[c].top) {
+            continue;
+        }
+
+        for (r = 0; path[c].has_signer && r < w->nrefuted; r++) {
+            if (w->refuted[r].cert == c) {
+                path[w->refuted[r].issuer].refuted_for = c;
+            }
+        }
+
+        for (i = 0; i < w->n; i++) {
+            if (path[i].seen || path[i].refuted_for == c
+                || path[i].root == NGX_AUTOCERT_SIGNED_PROVEN)
+            {
+                continue;
+            }
+
+            rc = ngx_http_autocert_issued_by(w, c, i);
+            if (rc == NGX_OK) {
+                path[i].seen = 1;
+                path[count++].reached = i;
+                rc = ngx_http_autocert_path_narrow(sk_X509_value(w->chain, i),
+                                                   before, after);
+            }
+            if (rc != NGX_OK && rc != NGX_DECLINED) {
+                return rc;
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+
 ngx_int_t
 ngx_http_autocert_path_validity(X509 *leaf, STACK_OF(X509) *chain,
     const ASN1_TIME **before, const ASN1_TIME **after)
 {
-    int                i, n, cmp, best;
-    X509              *x;
-    time_t             now;
-    ngx_int_t          rc;
-    ngx_uint_t         valid, checks = NGX_AUTOCERT_PATH_CHECKS;
-    const ASN1_TIME   *t;
-
-    ngx_http_autocert_path_t  *path;
+    int                       i;
+    size_t                    size;
+    ngx_int_t                 rc;
+    ngx_http_autocert_walk_t  w;
 
     *before = X509_get0_notBefore(leaf);
     *after = X509_get0_notAfter(leaf);
 
-    n = (chain != NULL) ? sk_X509_num(chain) : 0;
-    if (n <= 0) {
+    ngx_memzero(&w, sizeof(w));
+    w.leaf = leaf;
+    w.chain = chain;
+    w.n = (chain != NULL) ? sk_X509_num(chain) : 0;
+    w.checks = NGX_AUTOCERT_PATH_CHECKS;
+    if (w.n <= 0) {
         return NGX_OK;
     }
 
     /* A certificate decoded in part would end the path unnoticed. */
-    for (i = -1; i < n; i++) {
-        x = (i < 0) ? leaf : sk_X509_value(chain, i);
-        if (ngx_http_autocert_cert_decoded(x) != NGX_OK) {
+    for (i = 0; i <= w.n; i++) {
+        if (ngx_http_autocert_cert_decoded(ngx_http_autocert_walk_cert(&w, i))
+            != NGX_OK)
+        {
             return NGX_ERROR;
         }
     }
-    x = leaf;
 
-    path = OPENSSL_malloc((size_t) n * sizeof(*path));
-    if (path == NULL) {
+    size = ((size_t) w.n + 1) * sizeof(*w.path);
+    w.path = OPENSSL_zalloc(size + w.checks * sizeof(*w.refuted));
+    if (w.path == NULL) {
         ERR_clear_error();
         return NGX_ERROR;
     }
+    w.refuted = (ngx_http_autocert_refuted_t *) ((u_char *) w.path + size);
 
-    now = time(NULL);
-    rc = ngx_http_autocert_paths(chain, now, path, &checks);
-    valid = ngx_http_autocert_valid_at(leaf, now);
-
-    /* No path is longer than the chain, so certificates that name each other
-     * as issuer end it too. */
-    for (/* void */; rc == NGX_OK && n > 0; n--) {
-        rc = ngx_http_autocert_path_issuer(x, chain, path, valid, &checks,
-                                           &best);
-        if (rc != NGX_OK || best == -1) {
-            break;
-        }
-        valid = valid && path[best].valid_end != NULL;
-        x = sk_X509_value(chain, best);
-
-        t = X509_get0_notAfter(x);
-        cmp = ASN1_TIME_compare(t, *after);
-        if (cmp == -2) {
-            rc = NGX_ABORT;
-            break;
-        }
-        if (cmp < 0) {
-            *after = t;
-        }
-
-        t = X509_get0_notBefore(x);
-        cmp = ASN1_TIME_compare(t, *before);
-        if (cmp == -2) {
-            rc = NGX_ABORT;
-            break;
-        }
-        if (cmp > 0) {
-            *before = t;
-        }
+    rc = ngx_http_autocert_path_walk(&w, time(NULL), before, after);
+    if (rc == NGX_DECLINED) {
+        rc = ngx_http_autocert_path_reach(&w, before, after);
     }
 
-    OPENSSL_free(path);
+    OPENSSL_free(w.path);
     return rc;
 }
 
