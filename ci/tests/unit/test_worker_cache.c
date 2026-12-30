@@ -6686,21 +6686,30 @@ ngx_autocert_sched_tighten(void)
 #include "walk.inc"
 #undef ngx_autocert_close
 
+/* This pair as a record of the store. Free the result, which holds the key. */
+static BIO *
+walk_record(ngx_autocert_seal_record_t *rec, issued_t *pair)
+{
+    BIO *bio = BIO_new(BIO_s_mem());
+    char *data;
+
+    CHECK(bio != NULL && PEM_write_bio_PrivateKey(bio, pair->key, NULL, NULL,
+                                                  0, NULL, NULL) == 1);
+    ngx_memzero(rec, sizeof(*rec));
+    rec->key.len = (size_t) BIO_get_mem_data(bio, &data);
+    rec->key.data = (u_char *) data;
+    rec->chain = pair->chain;
+    return bio;
+}
+
 /* The walk gets this pair from the store, with dates that say that it starts
  * `age` seconds from now. Returns whether it was taken. */
 static unsigned
 walk_import(ngx_autocert_shared_item_t *item, issued_t *pair, time_t age)
 {
     ngx_autocert_seal_record_t rec;
-    BIO *bio = BIO_new(BIO_s_mem());
-    char *data;
+    BIO *bio = walk_record(&rec, pair);
 
-    CHECK(bio != NULL && PEM_write_bio_PrivateKey(bio, pair->key, NULL, NULL,
-                                                  0, NULL, NULL) == 1);
-    ngx_memzero(&rec, sizeof(rec));
-    rec.key.len = (size_t) BIO_get_mem_data(bio, &data);
-    rec.key.data = (u_char *) data;
-    rec.chain = pair->chain;
     rec.header.not_before = ngx_time() + age;
     rec.header.not_after = ngx_time() + 1800;
     walk_imports = 0;
@@ -6726,11 +6735,17 @@ check_walk_refused(EVP_PKEY *rsa)
     ngx_pool_t *pool = ngx_create_pool(4096, &log_object);
     EVP_PKEY *small = EVP_RSA_gen(512), *other = EVP_RSA_gen(512);
     ngx_log_t *log = cycle.log;
+    SSL_CTX *lax = SSL_CTX_new(TLS_method());
+    ngx_conf_t cf;
     issued_t good, bad;
     X509 *cert;
+    BIO *bio;
     u_char path[NGX_MAX_PATH], key_path[NGX_MAX_PATH];
 
-    CHECK(pool != NULL && small != NULL && other != NULL);
+    CHECK(pool != NULL && small != NULL && other != NULL && lax != NULL);
+    SSL_CTX_set_security_level(lax, 0);
+    ngx_memzero(&cf, sizeof(cf));
+    cf.pool = pool;
     cycle.log = &connection_log;
     ngx_memzero(&ca, sizeof(ca));
     ngx_memzero(&name, sizeof(name));
@@ -6785,9 +6800,36 @@ check_walk_refused(EVP_PKEY *rsa)
     CHECK(rec.header.not_after == item.not_after && rec.key.len != 0);
     ngx_http_autocert_cleanse(&rec.key);
 
+    /* One server that refuses a pair is enough. So a host goes from a refused
+     * pair to one that all servers take, and never back. */
+    check_step = "walk: one of two servers refuses ours";
+    serve_context(&cf, lax, REFUSED_HOST, NULL);
+    store_pair(1, small, 405, 0);
+    CHECK(ngx_autocert_walk_local(&cycle, &item) == NGX_DECLINED);
+    CHECK(walk_import(&item, &good, -365 * 86400) == 1);
+    CHECK(walk_import(&item, &bad, 0) == 0);
+
+    check_step = "walk: one of two servers refuses the record";
+    store_pair(1, rsa, 406, 0);
+    CHECK(ngx_autocert_walk_local(&cycle, &item) == NGX_OK);
+    bio = walk_record(&rec, &bad);
+    CHECK(ngx_autocert_walk_ask(&cycle, &walk_conf, &item, &rec)
+          == NGX_DECLINED);
+    BIO_free(bio);
+
+    check_step = "walk: the only server takes the small key";
+    ngx_memmove(ctx.contexts->elts,
+                (ngx_autocert_serve_context_t *) ctx.contexts->elts + 1,
+                sizeof(ngx_autocert_serve_context_t));
+    ctx.contexts->nelts = 1;
+    store_pair(1, small, 407, 0);
+    CHECK(ngx_autocert_walk_local(&cycle, &item) == NGX_OK);
+
     check_step = NULL;
     cycle.log = log;
+    ctx.contexts->nelts = 0;            /* their names are in this pool */
     ngx_destroy_pool(pool);
+    SSL_CTX_free(lax);
     EVP_PKEY_free(small);
     EVP_PKEY_free(other);
     BIO_free(good.bio);

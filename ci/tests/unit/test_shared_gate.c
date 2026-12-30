@@ -2747,6 +2747,34 @@ static const struct {
 };
 
 
+/* The store has a certificate that starts `age` after ours. Its path ends in
+ * `left` seconds, the leaf in `leaf` seconds if that is not 0. */
+static void
+walk_import_path(time_t age, time_t left, time_t leaf)
+{
+    ngx_str_t                   chain = ngx_string("THEIR");
+    ngx_autocert_seal_record_t  rec;
+
+    ngx_memzero(&rec, sizeof(rec));
+    rec.header.not_before = pair.not_before + age;
+    rec.header.not_after = T0 + left;
+    rec.header.leaf_after = leaf != 0 ? T0 + leaf : 0;
+    ngx_memset(rec.header.generation, 'g', sizeof(rec.header.generation));
+    rec.key = key_pem;
+    rec.chain = chain;
+    import_header = &rec.header;
+    ngx_autocert_walk_callbacks.import(&cycle, &walk_item, &rec);
+    import_header = NULL;
+}
+
+
+static void
+walk_import(time_t age, time_t left)
+{
+    walk_import_path(age, left, 0);
+}
+
+
 static void
 test_walk_files(void)
 {
@@ -2845,8 +2873,12 @@ test_walk_files(void)
         CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
               == NGX_DECLINED && rec.key.len == 0,
               "is not uploaded under the dates of ours");
-        CHECK(did.presents == 0 && key_read != NULL && key_read[0] == 0,
-              "and its key is wiped");
+        CHECK(did.presents == 0 && key_read == NULL, "and its key not read");
+        CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item)
+              == NGX_ERROR && did.presents == 0, "is not judged with them");
+        walk_import(1800, 91 * DAY);    /* older than the one read */
+        CHECK(did.imports == 0 && did.presents == 0 && key_read == NULL,
+              "nor replaced because of them");
     }
 
     for (i = 0; i < 2; i++) {
@@ -2915,34 +2947,6 @@ test_walk_files(void)
     clean();
 
     ngx_destroy_pool(pool);
-}
-
-
-/* The store has a certificate that starts `age` after ours. Its path ends in
- * `left` seconds, the leaf in `leaf` seconds if that is not 0. */
-static void
-walk_import_path(time_t age, time_t left, time_t leaf)
-{
-    ngx_str_t                   chain = ngx_string("THEIR");
-    ngx_autocert_seal_record_t  rec;
-
-    ngx_memzero(&rec, sizeof(rec));
-    rec.header.not_before = pair.not_before + age;
-    rec.header.not_after = T0 + left;
-    rec.header.leaf_after = leaf != 0 ? T0 + leaf : 0;
-    ngx_memset(rec.header.generation, 'g', sizeof(rec.header.generation));
-    rec.key = key_pem;
-    rec.chain = chain;
-    import_header = &rec.header;
-    ngx_autocert_walk_callbacks.import(&cycle, &walk_item, &rec);
-    import_header = NULL;
-}
-
-
-static void
-walk_import(time_t age, time_t left)
-{
-    walk_import_path(age, left, 0);
 }
 
 

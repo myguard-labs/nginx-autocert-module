@@ -1992,7 +1992,10 @@ check_read_alloc_failure(const char *name, const char *cert_path,
             retried += (rc == NGX_ERROR);
             if (rc == NGX_ABORT
                 || (rc == NGX_OK
-                    && (out != want || info.key_id != good.key_id)))
+                    && (out != want || info.key_id != good.key_id
+                        || info.started != good.started
+                        || info.not_before != good.not_before
+                        || info.not_after != good.not_after)))
             {
                 if (wrong++ == 0) {
                     fprintf(stderr, "allocation %d: rc %d, off by %ld, "
@@ -2056,7 +2059,10 @@ check_chain_in_memory(const char *name, const char *cert_path)
         retried += (rc == NGX_ERROR);
         wrong += (rc == NGX_ABORT
                   || (rc == NGX_OK
-                      && (out != want || info.key_id != good.key_id)));
+                      && (out != want || info.key_id != good.key_id
+                          || info.started != good.started
+                          || info.not_before != good.not_before
+                          || info.not_after != good.not_after)));
         wrong += (ERR_peek_error() != 0);
         ERR_clear_error();
     }

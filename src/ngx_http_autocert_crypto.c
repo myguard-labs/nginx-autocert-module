@@ -2423,14 +2423,19 @@ ngx_http_autocert_leaf_info(X509 *leaf, STACK_OF(X509) *chain, time_t *out,
     if (rc == NGX_OK && info != NULL) {
         pk = X509_get0_pubkey(leaf);
         info->key_id = (pk != NULL) ? EVP_PKEY_base_id(pk) : EVP_PKEY_NONE;
-        info->started = X509_cmp_current_time(X509_get0_notBefore(leaf)) < 0;
         info->not_after = leaf_na;
 
+        /* X509_cmp_current_time() allocates: without memory it would say that
+         * a certificate in use has not started yet. */
         if (ngx_http_autocert_asn1_time(X509_get0_notBefore(leaf),
                                         &info->not_before)
-            != NGX_OK)
+            == NGX_OK)
         {
+            info->started = info->not_before <= time(NULL);
+
+        } else {
             info->not_before = 0;
+            info->started = 0;
         }
     }
 

@@ -5694,14 +5694,20 @@ ngx_autocert_walk_presentable(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
-/* Read our own chain and key. After an error the pool holds no key. */
+/* Read our own chain and key. NGX_DECLINED: the chain does not have the dates
+ * in `judged`, so it was replaced after that check. After an error the pool
+ * holds no key. */
 static ngx_int_t
 ngx_autocert_walk_read(ngx_pool_t *pool, u_char *path, u_char *key_path,
-    ngx_autocert_seal_record_t *rec, ngx_log_t *log)
+    ngx_autocert_seal_header_t *judged, ngx_autocert_seal_record_t *rec,
+    ngx_log_t *log)
 {
-    int                  fd;
-    ngx_int_t            rc = NGX_ERROR;
-    ngx_autocert_stat_t  st;
+    int                             fd;
+    time_t                          not_after;
+    ngx_int_t                       rc = NGX_ERROR;
+    ngx_autocert_stat_t             st;
+    ngx_autocert_seal_header_t      now;
+    ngx_http_autocert_leaf_info_t   info;
 
     fd = ngx_autocert_open_file_path((char *) path, O_RDONLY | O_NONBLOCK);
     if (fd == -1) {
@@ -5718,15 +5724,28 @@ ngx_autocert_walk_read(ngx_pool_t *pool, u_char *path, u_char *key_path,
         return rc;
     }
 
+    rc = ngx_http_autocert_chain_not_after(&rec->chain, &not_after, &info);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    ngx_autocert_shared_dates(&now, &info, not_after);
+
+    if (!ngx_autocert_shared_same(judged, &now)) {
+        return NGX_DECLINED;
+    }
+
     return ngx_http_autocert_read_key(pool, (char *) key_path, &rec->key, log);
 }
 
 
-/* Ask the servers about the stored pair, which walk_check() has accepted.
- * NGX_DECLINED: they refuse it. NGX_ERROR: no answer. */
+/* Ask the servers about the stored pair, which walk_check() has accepted with
+ * the dates in `local`. NGX_DECLINED: they refuse it. NGX_ERROR: no answer, or
+ * the pair was replaced in between. */
 static ngx_int_t
 ngx_autocert_walk_servable(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
-    ngx_autocert_shared_item_t *item, u_char *path, u_char *key_path)
+    ngx_autocert_shared_item_t *item, u_char *path, u_char *key_path,
+    ngx_autocert_seal_header_t *local)
 {
     ngx_int_t                    rc = NGX_ERROR;
     ngx_pool_t                  *pool;
@@ -5739,7 +5758,7 @@ ngx_autocert_walk_servable(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
     ngx_memzero(&rec, sizeof(ngx_autocert_seal_record_t));
 
-    if (ngx_autocert_walk_read(pool, path, key_path, &rec, cycle->log)
+    if (ngx_autocert_walk_read(pool, path, key_path, local, &rec, cycle->log)
         == NGX_OK)
     {
         rc = ngx_autocert_walk_presentable(cycle, acf, item, &rec);
@@ -5772,7 +5791,8 @@ ngx_autocert_walk_local(void *data, ngx_autocert_shared_item_t *item)
 
     if (rc == NGX_OK) {
         /* A pair that no client gets must not keep out one that works. */
-        rc = ngx_autocert_walk_servable(cycle, &acf, item, path, key_path);
+        rc = ngx_autocert_walk_servable(cycle, &acf, item, path, key_path,
+                                        &local);
     }
 
     if (rc == NGX_OK) {
@@ -5814,7 +5834,8 @@ ngx_autocert_walk_import(void *data, ngx_autocert_shared_item_t *item,
     rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path, &local);
 
     if (rc == NGX_OK) {
-        rc = ngx_autocert_walk_servable(cycle, &acf, item, path, key_path);
+        rc = ngx_autocert_walk_servable(cycle, &acf, item, path, key_path,
+                                        &local);
         refused = (rc == NGX_DECLINED);
     }
 
@@ -5912,14 +5933,12 @@ static ngx_int_t
 ngx_autocert_walk_load(void *data, ngx_autocert_shared_item_t *item,
     ngx_pool_t *pool, ngx_autocert_seal_record_t *rec)
 {
-    time_t                          not_after;
-    u_char                          path[NGX_MAX_PATH];
-    u_char                          key_path[NGX_MAX_PATH];
-    ngx_int_t                       rc;
-    ngx_cycle_t                    *cycle = data;
-    ngx_autocert_conf_t             acf;
-    ngx_autocert_seal_header_t      now;
-    ngx_http_autocert_leaf_info_t   info;
+    u_char                       path[NGX_MAX_PATH];
+    u_char                       key_path[NGX_MAX_PATH];
+    ngx_int_t                    rc;
+    ngx_cycle_t                 *cycle = data;
+    ngx_autocert_conf_t          acf;
+    ngx_autocert_seal_header_t   now;
 
     if (ngx_autocert_get_conf(cycle, &acf) != NGX_OK
         || !ngx_autocert_walk_may(&acf, item))
@@ -5933,24 +5952,13 @@ ngx_autocert_walk_load(void *data, ngx_autocert_shared_item_t *item,
         return rc;
     }
 
-    rc = ngx_autocert_walk_read(pool, path, key_path, rec, cycle->log);
+    rc = ngx_autocert_walk_read(pool, path, key_path, &rec->header, rec,
+                                cycle->log);
     if (rc != NGX_OK) {
         return rc;
     }
 
-    rc = ngx_http_autocert_chain_not_after(&rec->chain, &not_after, &info);
-
-    if (rc == NGX_OK) {
-        ngx_autocert_shared_dates(&now, &info, not_after);
-
-        if (!ngx_autocert_shared_same(&rec->header, &now)) {
-            rc = NGX_DECLINED;
-        }
-    }
-
-    if (rc == NGX_OK) {
-        rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path, &now);
-    }
+    rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path, &now);
 
     if (rc == NGX_OK && !ngx_autocert_shared_same(&rec->header, &now)) {
         rc = NGX_DECLINED;
