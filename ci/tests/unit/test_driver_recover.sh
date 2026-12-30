@@ -15,11 +15,11 @@ BUILD="$(cd "$BUILD" && pwd)"
 DRIVER="$ROOT/src/ngx_autocert_driver.c"
 
 {
-	grep -E '^#define NGX_AUTOCERT_(PQC_UNKNOWN_RETRY|SEED_CHUNK)[[:space:]]' "$DRIVER"
+	grep -E '^#define NGX_AUTOCERT_(PQC_UNKNOWN_RETRY|CHAIN_HOLD_TELL|SEED_CHUNK)[[:space:]]' "$DRIVER"
 	grep -E '^typedef .*\(\*ngx_autocert_seed_entry_pt\)' "$DRIVER"
 	sed -n '/^typedef struct {$/{N;N;N;/} ngx_autocert_seed_ctx_t;/p}' "$DRIVER"
 	for name in mkdirat_secure flush_account_dirs move_account_key \
-		prepare_account_key cert_read_due name_recover name_paths name_check \
+		prepare_account_key cert_read_due name_recover name_paths key_type_count name_check \
 		seed_read_marker seed_walk_chunk seed_restore_entry; do
 		start=$(slice_find_start "$DRIVER" "ngx_autocert_$name")
 		slice_function "$DRIVER" "$start" "ngx_autocert_$name"

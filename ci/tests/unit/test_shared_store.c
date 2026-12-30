@@ -662,7 +662,7 @@ start(void)
     pass(SECOND);
 
     sh = ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle,
-                                    WINDOW);
+                                    WINDOW, 1);
     REQUIRE(sh != NULL, "no session");
     new_job();
 }
@@ -709,8 +709,8 @@ claimed(ngx_str_t *record)
 
 /* Seal a record as another host would, from its own notBefore. */
 static ngx_str_t *
-record_until(const char *for_name, time_t not_before, time_t not_after,
-    ngx_autocert_seal_keys_t *k)
+record_path(const char *for_name, time_t not_before, time_t not_after,
+    time_t leaf_after, ngx_autocert_seal_keys_t *k)
 {
     u_char                      *p;
     ngx_str_t                    prefix = ngx_string(PREFIX);
@@ -730,6 +730,7 @@ record_until(const char *for_name, time_t not_before, time_t not_after,
     rec.chain = chain;
     rec.header.not_before = not_before;
     rec.header.not_after = not_after;
+    rec.header.leaf_after = leaf_after;
 
     if (ngx_autocert_seal_store_key(pool, &prefix, NGX_AUTOCERT_SEAL_CERT, &ca,
                                     0, &who, &store_key)
@@ -749,6 +750,14 @@ record_until(const char *for_name, time_t not_before, time_t not_after,
     ngx_destroy_pool(pool);
 
     return &result_str;
+}
+
+
+static ngx_str_t *
+record_until(const char *for_name, time_t not_before, time_t not_after,
+    ngx_autocert_seal_keys_t *k)
+{
+    return record_path(for_name, not_before, not_after, 0, k);
 }
 
 
@@ -1179,14 +1188,15 @@ test_create(void)
 
     fail_create = 1;
     CHECK(ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle,
-                                     WINDOW)
+                                     WINDOW, 1)
           == NULL, "session without a client");
     fail_create = 0;
 
     for (i = 1; i <= 4; i++) {
         fail_alloc = i;
         CHECK(ngx_autocert_shared_create(&cycle, &conf,
-                                         (ngx_resolver_t *) &cycle, WINDOW)
+                                         (ngx_resolver_t *) &cycle, WINDOW,
+                                         1)
               == NULL, "session without memory");
     }
     fail_alloc = 0;
@@ -1194,7 +1204,7 @@ test_create(void)
     i = conf.keys.n;
     conf.keys.n = 0;
     CHECK(ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle,
-                                     WINDOW)
+                                     WINDOW, 1)
           == NULL, "session without a key");
     conf.keys.n = i;
 
@@ -1317,13 +1327,25 @@ test_hold(void)
 }
 
 
+static ngx_int_t
+publish_chain(ngx_str_t *pem, time_t not_before, time_t not_after)
+{
+    ngx_autocert_seal_header_t  dates;
+
+    memset(&dates, 0, sizeof(dates));
+    dates.not_before = not_before;
+    dates.not_after = not_after;
+
+    return ngx_autocert_shared_publish(sh, job, &key_pem, pem, &dates);
+}
+
+
 static void
 publish_from(time_t not_before, ngx_int_t want)
 {
     ngx_int_t  rc;
 
-    rc = ngx_autocert_shared_publish(sh, job, &key_pem, &chain, not_before,
-                                     not_before + 90 * DAY);
+    rc = publish_chain(&chain, not_before, not_before + 90 * DAY);
     REQUIRE(rc == want, "publish: %d", (int) rc);
     free_job();             /* the order ends at once */
 }
@@ -1753,7 +1775,7 @@ test_publish_fails(void)
     start();
     claimed(NULL);
     end = ngx_time() - DAY + 20;
-    rc = ngx_autocert_shared_publish(sh, job, &key_pem, &chain, end - DAY, end);
+    rc = publish_chain(&chain, end - DAY, end);
     REQUIRE(rc == NGX_OK, "publish before retention deadline: %d", (int) rc);
     free_job();
     CHECK(last_is(6, "20000"), "initial retention");
@@ -1833,21 +1855,17 @@ test_publish_fails(void)
 
     start();
     claimed(NULL);
-    rc = ngx_autocert_shared_publish(sh, job, &key_pem, &large, NOW,
-                                     NOW + 90 * DAY);
+    rc = publish_chain(&large, NOW, NOW + 90 * DAY);
     CHECK(rc == NGX_DECLINED, "too large: %d", (int) rc);
     TRACE("cgfe");
-    CHECK(ngx_autocert_shared_publish(sh, job, &key_pem, &chain, NOW,
-                                      NOW + 90 * DAY)
-          == NGX_ERROR, "publish without a claim");
+    CHECK(publish_chain(&chain, NOW, NOW + 90 * DAY) == NGX_ERROR, "publish without a claim");
     TRACE("cgfe");
     stop();
     free(large.data);
 
     start();
     claimed(NULL);
-    rc = ngx_autocert_shared_publish(sh, job, &key_pem, &chain, NOW - 90 * DAY,
-                                     NOW - DAY);
+    rc = publish_chain(&chain, NOW - 90 * DAY, NOW - DAY);
     CHECK(rc == NGX_ERROR, "ended: %d", (int) rc);
     TRACE("cgfe");
     stop();
@@ -2573,6 +2591,7 @@ typedef struct {
     char        name[32];
     time_t      local;              /* notBefore of our files, 0: none */
     time_t      until;              /* their notAfter, 0: after 90 days */
+    time_t      leaf;               /* the end of the leaf if it is later */
     ngx_uint_t  busy;               /* an order has the name */
     ngx_str_t   key;
     ngx_str_t   record;             /* data NULL: none */
@@ -2673,6 +2692,7 @@ walk_local(void *data, ngx_autocert_shared_item_t *item)
 
     item->not_before = s->local;
     item->not_after = local_until(s);
+    item->leaf_after = s->leaf;
 
     return NGX_OK;
 }
@@ -2692,6 +2712,7 @@ walk_import(void *data, ngx_autocert_shared_item_t *item,
     s->imports++;
     s->local = rec->header.not_before;
     s->until = rec->header.not_after;
+    s->leaf = rec->header.leaf_after;
 }
 
 
@@ -2719,6 +2740,7 @@ walk_load(void *data, ngx_autocert_shared_item_t *item, ngx_pool_t *pool,
     memcpy(rec->key.data, key_pem.data, key_pem.len);
     rec->header.not_before = s->local + load_shift;
     rec->header.not_after = local_until(s) + load_shift;
+    rec->header.leaf_after = s->leaf;
 
     return NGX_OK;
 }
@@ -2815,7 +2837,8 @@ static void
 walk_reply(void)
 {
     site_t                          *s;
-    unsigned                         i, n;
+    char                            *range;
+    unsigned                         i, n, last;
     request_t                       *r = &reqs[answered];
     static ngx_autocert_kv_reply_t   reply;
 
@@ -2825,6 +2848,9 @@ walk_reply(void)
         n = atoi((char *) r->argv[2].data);
         REQUIRE(n > 0 && r->argc == 3 + n, "batch of %u in %u arguments", n,
                 (unsigned) r->argc);
+        range = strstr((char *) r->argv[1].data, "'getrange',KEYS[i],0,");
+        REQUIRE(range != NULL, "the script reads another range");
+        last = atoi(range + strlen("'getrange',KEYS[i],0,"));
 
         memset(&reply, 0, sizeof(reply));
         reply.value.type = NGX_AUTOCERT_KV_ARRAY;
@@ -2834,7 +2860,7 @@ walk_reply(void)
             s = site_of(&r->argv[3 + i]);
             reply.elts[i].type = NGX_AUTOCERT_KV_BULK;
             reply.elts[i].str.data = s->record.data;
-            reply.elts[i].str.len = ngx_min(s->record.len, 43);
+            reply.elts[i].str.len = ngx_min(s->record.len, last + 1);
         }
 
         answer(NGX_OK, &reply);
@@ -2959,6 +2985,83 @@ test_walk_due(void)
 }
 
 
+/* A chain that ends before its leaf, with the hold of the scheduler. */
+static void
+test_walk_path(void)
+{
+    time_t    now;
+    unsigned  i;
+
+    static const struct {
+        const char  *name;
+        time_t       ours, ours_end, ours_leaf;     /* from now, 0: none */
+        time_t       theirs, theirs_end, theirs_leaf;
+        unsigned     import, upload;
+    } cases[] = {
+        { "ours is held",
+          -HOUR, 3 * DAY, 90 * DAY, -20 * DAY, 70 * DAY, 0, 0, 1 },
+        { "the record is held",
+          -20 * DAY, 70 * DAY, 0, -HOUR, 3 * DAY, 90 * DAY, 1, 0 },
+        { "ours ends soon, an hour of hold left",
+          HOUR - 2 * DAY, HOUR, 88 * DAY, -20 * DAY, 70 * DAY, 0, 0, 1 },
+        { "ours ends soon, the hold is over",
+          -2 * DAY, HOUR, 88 * DAY, -20 * DAY, 70 * DAY, 0, 1, 0 },
+        { "the record ends soon, its hold is over",
+          -20 * DAY, 70 * DAY, 0, -2 * DAY, HOUR, 88 * DAY, 0, 1 },
+        { "ours has ended and is held, the record is due",
+          -DAY, -HOUR, 89 * DAY, -12 * HOUR, 4 * HOUR, 0, 0, 0 },
+        { "ours has ended and is held, the record is older",
+          -DAY, -HOUR, 89 * DAY, -20 * DAY, 70 * DAY, 0, 0, 0 },
+        { "ours has ended and is held, the record is newer",
+          -DAY, -HOUR, 89 * DAY, -12 * HOUR, 80 * DAY, 0, 1, 0 },
+        { "ours has ended, the hold is over",
+          -3 * DAY, -HOUR, 87 * DAY, -20 * DAY, 70 * DAY, 0, 1, 0 },
+        { "the same leaf, repaired in the store",
+          -DAY, 3 * DAY, 89 * DAY, -DAY, 89 * DAY, 0, 1, 0 },
+        { "the same leaf, repaired here",
+          -DAY, 89 * DAY, 0, -DAY, 3 * DAY, 89 * DAY, 0, 1 },
+        { "the newer record has ended",
+          -3 * DAY, HOUR, 87 * DAY, -DAY, -HOUR, 89 * DAY, 0, 1 },
+        { "both have ended",
+          -3 * DAY, -HOUR, 87 * DAY, -DAY, -HOUR, 89 * DAY, 0, 0 },
+        { "none here, and the record has ended",
+          0, 0, 0, -DAY, -HOUR, 89 * DAY, 0, 0 },
+        { "ours has ended, no record",
+          -DAY, -HOUR, 89 * DAY, 0, 0, 0, 0, 0 },
+        { "ours is held, no record",
+          -DAY, DAY, 89 * DAY, 0, 0, 0, 0, 1 }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        walk_start(1);
+        now = ngx_time();
+        if (cases[i].ours != 0) {
+            sites[0].local = now + cases[i].ours;
+            sites[0].until = now + cases[i].ours_end;
+            sites[0].leaf = cases[i].ours_leaf != 0
+                            ? now + cases[i].ours_leaf : 0;
+        }
+        if (cases[i].theirs != 0) {
+            set_record(&sites[0],
+                       record_path(sites[0].name, now + cases[i].theirs,
+                                   now + cases[i].theirs_end,
+                                   cases[i].theirs_leaf != 0
+                                   ? now + cases[i].theirs_leaf : 0,
+                                   &conf.keys));
+        }
+        walk_run(JITTER + SECOND);
+        CHECK(imports == cases[i].import && uploads == cases[i].upload,
+              "%s: %u imports, %u uploads", cases[i].name, imports, uploads);
+
+        walk_run(2 * PERIOD);
+        CHECK(imports == cases[i].import && uploads == cases[i].upload,
+              "%s: not settled, %u imports, %u uploads", cases[i].name,
+              imports, uploads);
+        stop();
+    }
+}
+
+
 /* Newer, older, the same, only there, nowhere. */
 static void
 test_walk_compare(void)
@@ -3007,7 +3110,7 @@ test_walk_compare(void)
     walk_start(1);
     sites[0].local = NEW;
     set_record(&sites[0], record_of(sites[0].name, NEW, &conf.keys));
-    sites[0].record.data[NGX_AUTOCERT_SEAL_HEADER_LEN - 1] ^= 1;
+    sites[0].record.data[NGX_AUTOCERT_SEAL_HEADER_LEN - 9] ^= 1;
     walk_run(10);
     CHECK(trace()[0] == 'b' && trace()[1] == 'l', "requests are \"%s\"",
           trace());
@@ -3591,6 +3694,213 @@ test_walk_destroy(void)
 }
 
 
+/*
+ * Four hosts for four weeks, with a CA that sends no good chain. The hosts are
+ * simulated; the decisions are the ones of the module: when a certificate is
+ * due, which of two to keep, and what to take from the store. A CA allows about
+ * five certificates a week for a name.
+ */
+#define FLEET        4
+#define FLEET_WEEKS  4
+#define MINUTE       60
+
+typedef struct {
+    const char  *name;
+    time_t       path[3];           /* of the new chains in turn, from now */
+    time_t       back;              /* host 3 is off until then */
+    time_t       repair;            /* host 2 gets a good chain, 0: never */
+    ngx_uint_t   types;
+    unsigned     ari;               /* only ARI wants the first certificate */
+    unsigned     per_host;          /* the limit is for each host */
+} fleet_t;
+
+
+/* The most orders in any seven days. */
+static unsigned
+fleet_week(time_t *at, unsigned n)
+{
+    unsigned  first, last, most = 0;
+
+    for (first = last = 0; last < n; last++) {
+        while (at[last] - at[first] >= 7 * DAY) {
+            first++;
+        }
+        most = ngx_max(most, last - first + 1);
+    }
+
+    return most;
+}
+
+
+/* The store keeps the better record; a host cannot seal one that ended before
+ * it began, or more than a day ago. */
+static void
+fleet_publish(const fleet_t *c, ngx_autocert_seal_header_t *store,
+    ngx_autocert_seal_header_t *local, unsigned serial)
+{
+    if (local->not_after < local->not_before
+        || local->not_after <= ngx_time() - DAY
+        || !ngx_autocert_shared_better(WINDOW, c->types, local, store))
+    {
+        return;
+    }
+
+    *store = *local;
+    store->generation[0] = 1;
+    store->generation[1] = (u_char) (serial >> 8);
+    store->generation[2] = (u_char) serial;
+}
+
+
+static void
+fleet_import(ngx_autocert_seal_header_t *local,
+    ngx_autocert_seal_header_t *store)
+{
+    *local = *store;
+    memset(local->generation, 0, sizeof(local->generation));
+}
+
+
+static void
+fleet_run(const fleet_t *c)
+{
+    time_t                       now, start, first;
+    unsigned                     h, i, n, all, most, repaired;
+    ngx_autocert_seal_header_t   store, host[FLEET], *local;
+
+    static time_t                at[FLEET + 1][4096];
+    unsigned                     orders[FLEET + 1];
+
+    memset(orders, 0, sizeof(orders));
+    memset(&store, 0, sizeof(store));
+    start = NOW;
+    first = c->ari ? start - 20 * DAY : start - 84 * DAY;
+    store.not_before = first;
+    store.not_after = first + 90 * DAY;
+    for (h = 0; h < FLEET; h++) {
+        fleet_import(&host[h], &store);
+    }
+    store.generation[0] = 1;
+    n = 0;
+
+    for (now = start; now < start + FLEET_WEEKS * 7 * DAY; now += MINUTE) {
+        clock_now.sec = now;
+
+        if (c->repair != 0 && now == start + c->repair) {
+            host[2].not_after = host[2].leaf_after;
+            host[2].leaf_after = 0;
+        }
+
+        for (h = 0; h < FLEET; h++) {
+            if (h == 3 && now < start + c->back) {
+                continue;
+            }
+            local = &host[h];
+
+            /* the walk */
+            if ((now / MINUTE + 3 * h) % 10 == 0
+                && !ngx_autocert_shared_same(&store, local))
+            {
+                if (ngx_autocert_shared_take(WINDOW, c->types, &store, local)) {
+                    fleet_import(local, &store);
+
+                } else if (local->not_after > now) {
+                    fleet_publish(c, &store, local, ++n);
+                }
+            }
+
+            /* the scheduler, and the record before the order */
+            for (i = 0; i < 2; i++) {
+                if (!(c->ari && local->not_before == first)
+                    && now < ngx_autocert_renew_at(WINDOW, local->not_before,
+                                 local->leaf_after != 0 ? local->leaf_after
+                                                        : local->not_after,
+                                 local->not_after, c->types))
+                {
+                    break;
+                }
+
+                if (i == 0 && ngx_autocert_shared_take(WINDOW, c->types, &store,
+                                                       local))
+                {
+                    fleet_import(local, &store);
+                    continue;
+                }
+
+                all = orders[FLEET];
+                REQUIRE(all < 4096, "%s: orders without end", c->name);
+                at[FLEET][all] = at[h][orders[h]++] = now;
+                orders[FLEET]++;
+
+                memset(local, 0, sizeof(*local));
+                local->not_before = now - HOUR;
+                local->not_after = now + c->path[all % 3];
+                local->leaf_after = now - HOUR + 90 * DAY;
+                fleet_publish(c, &store, local, ++n);
+                break;
+            }
+        }
+    }
+
+    clock_now.sec = NOW + ngx_current_msec / 1000;
+
+    all = fleet_week(at[FLEET], orders[FLEET]);
+    for (most = h = 0; h < FLEET; h++) {
+        most = ngx_max(most, fleet_week(at[h], orders[h]));
+    }
+    printf("fleet, %s: %u orders, in seven days %u by one host, %u by all\n",
+           c->name, orders[FLEET], most, all);
+
+    if (c->repair != 0) {
+        for (repaired = h = 0; h < FLEET; h++) {
+            repaired += host[h].leaf_after == 0
+                        && ngx_autocert_shared_same(&host[h], &host[2]);
+        }
+        CHECK(orders[FLEET] == 1 && repaired == FLEET,
+              "%s: %u orders, %u hosts have the good chain", c->name,
+              orders[FLEET], repaired);
+        return;
+    }
+
+    CHECK((c->per_host ? most : all) * c->types <= 4,
+          "%s: %u orders in seven days", c->name, c->per_host ? most : all);
+    CHECK(orders[FLEET] >= FLEET_WEEKS * 7 / (2 * c->types) - 1,
+          "%s: only %u orders", c->name, orders[FLEET]);
+}
+
+
+static void
+test_fleet(void)
+{
+    unsigned  i;
+
+    static const fleet_t cases[] = {
+        { "chains of 1 to 3 days, first one due",
+          { DAY, 2 * DAY, 3 * DAY }, 0, 0, 1, 0, 0 },
+        { "chains of 1 to 3 days, first one wanted by ARI",
+          { DAY, 2 * DAY, 3 * DAY }, 0, 0, 1, 1, 0 },
+        { "chains of 1 day, a host returns with the first one",
+          { DAY, DAY, DAY }, 20 * HOUR, 0, 1, 1, 0 },
+        { "chains of 1 to 3 days, two key types",
+          { DAY, 2 * DAY, 3 * DAY }, 20 * HOUR, 0, 2, 1, 0 },
+        { "chains that have ended, first one due",
+          { -MINUTE, -30 * DAY, -MINUTE }, 0, 0, 1, 0, 1 },
+        { "chains that have ended, first one wanted by ARI",
+          { -MINUTE, -30 * DAY, -MINUTE }, 0, 0, 1, 1, 1 },
+        { "chains of 20 minutes, first one wanted by ARI",
+          { 20 * MINUTE, 20 * MINUTE, 20 * MINUTE }, 0, 0, 1, 1, 1 },
+        { "ended and early chains in turn",
+          { -MINUTE, DAY, 3 * DAY }, 20 * HOUR, 0, 1, 1, 1 },
+        { "one host has its chain repaired",
+          { 3 * DAY, 3 * DAY, 3 * DAY }, 0, DAY, 1, 1, 0 }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        fleet_run(&cases[i]);
+    }
+}
+
+
 int
 main(void)
 {
@@ -3633,6 +3943,7 @@ main(void)
     test_challenge_no_read();
     test_walk_compare();
     test_walk_due();
+    test_walk_path();
     test_walk_many();
     test_walk_refill();
     test_walk_second_look();
@@ -3642,6 +3953,7 @@ main(void)
     test_walk_driver();
     test_walk_no_memory();
     test_walk_destroy();
+    test_fleet();
 
     if (failures != 0) {
         printf("%u of %u checks failed\n", failures, checks);

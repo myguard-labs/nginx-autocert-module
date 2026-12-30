@@ -129,8 +129,10 @@ typedef struct {
      * (ngx_autocert_slot_validity). not_after 0: never usable. */
     time_t              not_before;      /* the leaf */
     time_t              not_after;
-    time_t              path_not_before; /* the leaf and every intermediate */
-    time_t              path_not_after;
+    time_t              path_not_before; /* PQ: the leaf and every */
+    time_t              path_not_after;  /* intermediate; classical: those a
+                                          * client needs (slot_path) */
+    ngx_uint_t          path_logged;     /* served with an ended path */
 } ngx_autocert_slot_t;
 
 /*
@@ -380,6 +382,10 @@ ngx_autocert_log_level(ngx_autocert_log_stamp_t *stamp, ngx_uint_t kind,
 static int ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg);
 static ngx_int_t ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now);
 static ngx_int_t ngx_autocert_slot_validity(ngx_autocert_slot_t *sl);
+static ngx_int_t ngx_autocert_slot_path(ngx_autocert_slot_t *sl);
+static ngx_uint_t ngx_autocert_prefer_valid_path(SSL *ssl_conn,
+    ngx_autocert_cert_t *cert, ngx_uint_t usable, ngx_str_t *host, time_t now,
+    ngx_log_t *log);
 static const char *ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key,
     ngx_uint_t *final);
 /*
@@ -2110,8 +2116,11 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
             return 1;                     /* no usable leaf -> bootstrap */
         }
 
+        usable = ngx_autocert_prefer_valid_path(ssl_conn, cert, usable, &host,
+                                                now, c->log);
+
         /*
-         * Install EVERY usable slot (EC and/or RSA) on this connection so the
+         * Install EVERY selected slot (EC and/or RSA) on this connection so the
          * handshake selects by the client's offered sigalgs/ciphers.
          *
          * set1_chain acts on the SSL's "current" certificate, which is the one
@@ -2276,6 +2285,185 @@ ngx_autocert_slot_validity(ngx_autocert_slot_t *sl)
     }
 
     return NGX_OK;
+}
+
+
+/*
+ * Narrow the path bounds of a classical slot to the certificates a client needs
+ * to verify the leaf: a stored root or an unrelated certificate does not count.
+ * A malformed time leaves a path that is never valid. NGX_AGAIN: out of memory.
+ */
+static ngx_int_t
+ngx_autocert_slot_path(ngx_autocert_slot_t *sl)
+{
+    time_t            not_before = 0, not_after = 0;
+    ngx_int_t         rc;
+    const ASN1_TIME  *before, *after;
+
+    sl->path_not_before = 0;
+    sl->path_not_after = 0;
+
+    rc = ngx_http_autocert_path_validity(sl->cert, sl->chain, &before, &after);
+    if (rc != NGX_OK) {
+        return rc == NGX_ERROR ? NGX_AGAIN : NGX_OK;
+    }
+
+    rc = ngx_autocert_time_parse(before, &not_before);
+    if (rc == NGX_OK) {
+        rc = ngx_autocert_time_parse(after, &not_after);
+    }
+    if (rc != NGX_OK) {
+        return rc == NGX_AGAIN ? NGX_AGAIN : NGX_OK;
+    }
+
+    sl->path_not_before = not_before;
+    sl->path_not_after = not_after;
+
+    return NGX_OK;
+}
+
+
+/* Do both sides have a cipher that a key of this type authenticates? */
+static ngx_uint_t
+ngx_autocert_client_auth(SSL *ssl_conn, int auth)
+{
+    int                    i, j;
+    uint32_t               id;
+    const SSL_CIPHER      *cipher;
+    STACK_OF(SSL_CIPHER)  *server, *client;
+
+    server = SSL_get_ciphers(ssl_conn);
+    client = SSL_get_client_ciphers(ssl_conn);
+
+    for (i = 0; i < sk_SSL_CIPHER_num(server); i++) {
+        cipher = sk_SSL_CIPHER_value(server, i);
+
+        if (SSL_CIPHER_get_auth_nid(cipher) != auth) {
+            continue;
+        }
+
+        id = SSL_CIPHER_get_id(cipher);
+
+        for (j = 0; j < sk_SSL_CIPHER_num(client); j++) {
+            if (SSL_CIPHER_get_id(sk_SSL_CIPHER_value(client, j)) == id) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * Of `slots`, those that OpenSSL can select for this client. SSL_check_chain()
+ * reports what its own choice depends on. TLS 1.3 needs a shared signature
+ * scheme for the key (EE_SIGNATURE). TLS 1.2 and older need a shared signature
+ * algorithm (SIGN), the curve of an EC key (EE_PARAM) and a cipher for the key;
+ * there EE_SIGNATURE is about the signature on the leaf, which decides only for
+ * a client that sends signature_algorithms_cert. That case is not looked at.
+ */
+static ngx_uint_t
+ngx_autocert_client_slots(SSL *ssl_conn, ngx_autocert_cert_t *cert,
+    ngx_uint_t slots)
+{
+    int                   rv, need;
+    ngx_uint_t            s, tls13, found;
+    ngx_autocert_slot_t  *sl;
+
+    tls13 = SSL_version(ssl_conn) == TLS1_3_VERSION;
+    need = tls13 ? CERT_PKEY_EE_SIGNATURE
+                 : CERT_PKEY_SIGN | CERT_PKEY_EE_PARAM;
+    found = 0;
+
+    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+        if (!(slots & ((ngx_uint_t) 1U << s))) {
+            continue;
+        }
+
+        sl = &cert->slots[s];
+
+        /* The probe leaves the error queue as it found it. */
+        ERR_set_mark();
+        rv = SSL_check_chain(ssl_conn, sl->cert, sl->key, sl->chain);
+        ERR_pop_to_mark();
+
+        if ((rv & need) == need
+            && (tls13
+                || ngx_autocert_client_auth(ssl_conn,
+                                            s == NGX_AUTOCERT_SLOT_RSA
+                                            ? NID_auth_rsa : NID_auth_ecdsa)))
+        {
+            found |= (ngx_uint_t) 1U << s;
+        }
+    }
+
+    return found;
+}
+
+
+/*
+ * Of the usable classical slots, keep those whose whole path is valid now. A
+ * client that can use none of them gets the others that it can use, and if no
+ * path is valid, all are kept: a client that has the newer root does not need
+ * an ended cross-signed certificate, and the alternative is a failed handshake
+ * or the self-signed bootstrap certificate. That is logged once per loaded
+ * certificate.
+ */
+static ngx_uint_t
+ngx_autocert_prefer_valid_path(SSL *ssl_conn, ngx_autocert_cert_t *cert,
+    ngx_uint_t usable, ngx_str_t *host, time_t now, ngx_log_t *log)
+{
+    ngx_uint_t            s, valid, ended;
+    ngx_autocert_slot_t  *sl;
+
+    valid = 0;
+
+    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+        sl = &cert->slots[s];
+
+        if (sl->path_not_before <= now && sl->path_not_after > now) {
+            valid |= usable & ((ngx_uint_t) 1U << s);
+        }
+    }
+
+    ended = usable & ~valid;
+
+    if (ended == 0) {
+        return valid;
+    }
+
+    if (valid != 0) {
+        if (ngx_autocert_client_slots(ssl_conn, cert, valid) != 0) {
+            return valid;
+        }
+
+        ended = ngx_autocert_client_slots(ssl_conn, cert, ended);
+
+        if (ended == 0) {
+            return valid;
+        }
+
+        /* Not next to the valid ones: for TLS 1.2 OpenSSL can pick an RSA
+         * cipher for a client that accepts no RSA signature, and then fail. */
+    }
+
+    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+        sl = &cert->slots[s];
+
+        if (!(ended & ((ngx_uint_t) 1U << s)) || sl->path_logged) {
+            continue;
+        }
+
+        sl->path_logged = 1;
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: the chain of the certificate for \"%V\" "
+                      "(slot %ui) has expired or is not valid yet; serving it, "
+                      "no certificate with a valid chain is available",
+                      host, s);
+    }
+
+    return ended;
 }
 
 
@@ -2879,7 +3067,9 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     next.cert = leaf;
     next.chain = chain;
 
-    if (ngx_autocert_slot_validity(&next) != NGX_OK) {
+    if (ngx_autocert_slot_validity(&next) != NGX_OK
+        || ngx_autocert_slot_path(&next) != NGX_OK)
+    {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "autocert: out of memory reading the validity period "
                       "for \"%V\"", host);
@@ -2904,6 +3094,7 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     sl->not_after = next.not_after;
     sl->path_not_before = next.path_not_before;
     sl->path_not_after = next.path_not_after;
+    sl->path_logged = 0;
     sl->mtime = st.st_mtime;
     sl->size = st.st_size;
     sl->uniq = st.st_ino;

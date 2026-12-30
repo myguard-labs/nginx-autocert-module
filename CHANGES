@@ -45,6 +45,18 @@ Changes unreleased
        exchange is preferred and which certificate type is ordered, name the
        server block, and no longer repeat for equal blocks.
 
+    *) Bugfix: classical renewal looked only at the expiry of the leaf. A
+       certificate is now renewed before the first certificate of its chain
+       that clients need expires. If the CA sends a chain that ends early,
+       the chain alone orders a new certificate only two days per key type
+       after the last one was issued, to stay within the limits of the CA. With a
+       shared store, a chain repaired on one host reaches the others.
+
+    *) Bugfix: with an EC and an RSA certificate for a name, one whose chain
+       had expired could be served although the other was valid. If no chain
+       is valid, or the client can use only the certificate with the expired
+       chain, that certificate is still served and an error is logged.
+
     *) Bugfix: a "Retry-After" on a successful answer for an unfinished
        order, challenge or authorization was ignored: the module asked again
        after one second. Such a wait now counts for at most 300 seconds, and

@@ -281,16 +281,32 @@ host opens one record per 64 names completely, chosen at random at each
 comparison. With many names it can therefore take hours before such a record is
 replaced.
 
-Newer means a later start date. But a certificate that is due for renewal by
-`autocert_renew_before` never replaces one that is not due, neither on disk nor in
-the store, and an expired one never replaces a valid one. When the pair on disk
-cannot be used, for example because it is not valid yet, the host takes any usable
-certificate from the store. A CA can give a replacement an earlier start date than the certificate
-it replaces. Use the same `autocert_renew_before` on all hosts. With different
-values, two hosts can disagree about which certificate is due and replace each
-other's record at every comparison, until it is due for both. The certificates on
-disk stay as they are. An earlier renewal that only renewal information (ARI) asks
-for does not count as due here.
+Newer means a later start date. With the same start date, as after a repair of
+the chain, the certificate whose chain ends later is newer. A certificate that is
+due for renewal never replaces one that is not due, neither on disk nor in the
+store. "Due" is the rule of the renewal scheduler: the window counts back from
+the first end on the chain, and the hold for an early chain end applies. See
+[Renewal window](../README.md#renewal-window). A CA can give a replacement an
+earlier start date than the certificate it replaces. An earlier renewal that only
+renewal information (ARI) asks for does not count as due here.
+
+A certificate that has ended, or whose chain has ended, is not uploaded by the
+comparison and not taken from the store. When the pair on disk cannot be used,
+for example because it is not valid yet, the host takes any usable certificate
+from the store.
+
+Use the same `autocert_renew_before` and the same key types on all hosts. With
+different values, two hosts can disagree about which certificate is due and
+replace each other's record at every comparison, until it is due for both. The
+certificates on disk stay as they are.
+
+When a CA sends a chain that ends early, the hosts share the hold: all of them
+together send at most 4 orders in seven days for a name.
+
+Limit: when a CA sends a chain that has already ended, hosts cannot share the
+certificate. Each host orders for itself, at most 4 orders in seven days for a
+name. Four hosts can then send 16, which is above the five a week a CA can
+allow.
 
 Limit: the files of a certificate do not tell which CA it came from. After you
 change `autocert_ca`, a host shares its still valid certificate of the old CA

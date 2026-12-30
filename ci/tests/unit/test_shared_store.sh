@@ -151,12 +151,12 @@ with (build / "redis.log").open("w") as log:
         assert redis("EXISTS", name) == ["0"]
 
         # the walk: no record, a short one, a long one, and another type
-        long = "x" * 43 + "y" * 100
+        long = "x" * 51 + "y" * 100
         assert redis("SET", "short", "abc") == ["OK"] and redis("SET", "long", long) == ["OK"]
         assert redis("SADD", "set", "member") == ["1"]
         keys = ("short", "none", "set", "long")
         headers = redis("--eval", str(build / "headers.lua"), *keys)
-        assert headers == ["abc", "", "", "x" * 43], headers
+        assert headers == ["abc", "", "", "x" * 51], headers
         nil = subprocess.check_output(
             ["redis-cli", "-e", "--no-raw", "-s", str(sock), "--eval", str(build / "look.lua"),
              "none", ",", "50"], text=True, timeout=5)

@@ -839,9 +839,23 @@ ngx_autocert_seal_newer(ngx_autocert_seal_header_t *a,
         return a->not_before > b->not_before;
     }
 
+    /* The same certificate, one of them with a repaired chain. */
+    if (a->not_after != b->not_after) {
+        return a->not_after > b->not_after;
+    }
+
     return ngx_memcmp(a->generation, b->generation,
                       NGX_AUTOCERT_SEAL_GENERATION_LEN)
            > 0;
+}
+
+
+static ngx_uint_t
+ngx_autocert_seal_dates_ok(ngx_autocert_seal_header_t *header)
+{
+    return header->not_before >= 0 && header->not_after >= header->not_before
+           && (header->leaf_after == 0
+               || header->leaf_after > header->not_after);
 }
 
 
@@ -878,8 +892,9 @@ ngx_autocert_seal_read_header(ngx_str_t *in, ngx_autocert_seal_header_t *header)
 
     header->not_before = ngx_autocert_seal_get_time(p);
     header->not_after = ngx_autocert_seal_get_time(p + 8);
+    header->leaf_after = ngx_autocert_seal_get_time(p + 16);
 
-    if (header->not_before < 0 || header->not_after < header->not_before) {
+    if (!ngx_autocert_seal_dates_ok(header)) {
         ngx_memzero(header, sizeof(ngx_autocert_seal_header_t));
         return NGX_AUTOCERT_SEAL_BAD;
     }
@@ -976,7 +991,7 @@ ngx_autocert_seal(ngx_pool_t *pool, ngx_autocert_seal_keys_t *keys,
         || store_key->len == 0
         || store_key->len > NGX_AUTOCERT_SEAL_STORE_KEY_MAX
         || rec->name.len == 0 || rec->key.len == 0 || rec->chain.len == 0
-        || header->not_before < 0 || header->not_after < header->not_before)
+        || !ngx_autocert_seal_dates_ok(header))
     {
         return NGX_AUTOCERT_SEAL_BAD;
     }
@@ -1022,7 +1037,8 @@ ngx_autocert_seal(ngx_pool_t *pool, ngx_autocert_seal_keys_t *keys,
     p = ngx_cpymem(p, header->key_id, NGX_AUTOCERT_SEAL_KEY_ID_LEN);
     p = ngx_cpymem(p, header->generation, NGX_AUTOCERT_SEAL_GENERATION_LEN);
     p = ngx_autocert_seal_put(p, (uint64_t) header->not_before, 8);
-    (void) ngx_autocert_seal_put(p, (uint64_t) header->not_after, 8);
+    p = ngx_autocert_seal_put(p, (uint64_t) header->not_after, 8);
+    (void) ngx_autocert_seal_put(p, (uint64_t) header->leaf_after, 8);
 
     /* Put the text in place and encrypt it there: no second copy to wipe. */
     text = nonce + NGX_AUTOCERT_SEAL_NONCE_LEN;

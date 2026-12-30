@@ -54,11 +54,10 @@ test_renew_window(void)
                                     NGX_MAX_TIME_T_VALUE) == 7 * DAY,
           "extreme dates fall back without overflow");
 
-    CHECK(!ngx_autocert_renew_due(NB + 4 * DAY - 1, 7 * DAY, NB, NB + 6 * DAY),
-          "a second before the window is not due");
-    CHECK(ngx_autocert_renew_due(NB + 4 * DAY, 7 * DAY, NB, NB + 6 * DAY),
-          "due from the start of the window");
-    CHECK(ngx_autocert_renew_due(NB, 7 * DAY, 0, 0), "no certificate is due");
+    CHECK(ngx_autocert_renew_at(7 * DAY, NB, NB + 6 * DAY, NB + 6 * DAY, 1)
+          == NB + 4 * DAY, "due from the start of the window");
+    CHECK(ngx_autocert_renew_at(7 * DAY, 0, 0, 0, 1) <= NB,
+          "no certificate is due");
 
     w = ngx_autocert_renew_window(7 * DAY, NB, NB + 6 * DAY);
     CHECK(ngx_autocert_sweep_interval(CEILING, w) == CEILING,
@@ -74,10 +73,51 @@ test_renew_window(void)
 }
 
 
+static void
+test_renew_at(void)
+{
+    time_t  end = NB + 90 * DAY;
+
+    CHECK(ngx_autocert_renew_at(30 * DAY, NB, end, end, 1) == NB + 60 * DAY
+          && ngx_autocert_renew_at(30 * DAY, NB, end, end, 2)
+             == NB + 60 * DAY,
+          "a chain as long as the leaf: no hold");
+    CHECK(ngx_autocert_renew_at(30 * DAY, NB, end, NB + 60 * DAY, 2)
+              == NB + 40 * DAY,
+          "a chain due after the hold keeps its own time");
+    CHECK(ngx_autocert_renew_at(30 * DAY, NB, end, NB + 3 * DAY, 1)
+              == NB + 2 * DAY
+          && ngx_autocert_renew_at(30 * DAY, NB, end, NB + 3 * DAY - 3, 1)
+             == NB + 2 * DAY
+          && ngx_autocert_renew_at(30 * DAY, NB, end, NB + 3 * DAY + 3, 1)
+             == NB + 2 * DAY + 2,
+          "the hold is two days, to the second");
+    CHECK(ngx_autocert_renew_at(30 * DAY, NB, end, NB + HOUR, 1)
+              == NB + 2 * DAY
+          && ngx_autocert_renew_at(30 * DAY, NB, end, NB - DAY, 1)
+             == NB + 2 * DAY,
+          "a chain that ends early or before the leaf starts waits");
+    CHECK(ngx_autocert_renew_at(30 * DAY, NB, end, NB + HOUR, 2)
+              == NB + 4 * DAY,
+          "two key types wait twice as long");
+    CHECK(ngx_autocert_renew_at(30 * DAY, NB, NB + 3 * HOUR, NB + HOUR, 2)
+              == NB + 2 * HOUR,
+          "a leaf that is due sooner ends the hold");
+    CHECK(ngx_autocert_renew_at(30 * DAY, 0, end, NB, 2) == NB - 30 * DAY,
+          "no hold without a notBefore");
+    CHECK(ngx_autocert_renew_at(DAY, NGX_MAX_TIME_T_VALUE - 9 * HOUR,
+                                NGX_MAX_TIME_T_VALUE,
+                                NGX_MAX_TIME_T_VALUE - 6 * HOUR, 2)
+              == NGX_MAX_TIME_T_VALUE - 3 * HOUR,
+          "dates near the end of time_t do not overflow");
+}
+
+
 int
 main(void)
 {
     test_renew_window();
+    test_renew_at();
 
     CHECK(ngx_autocert_cert_read_due(NGX_DECLINED),
           "a missing stored chain remains due for issuance");

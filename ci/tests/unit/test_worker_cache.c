@@ -556,6 +556,7 @@ static unsigned fake_chain_calls;
 static X509 *fake_chain_x;
 static EVP_PKEY *fake_chain_pk;
 static STACK_OF(X509) *fake_chain_sk;
+static int real_client;         /* a real handshake: no fake answers */
 
 static int
 cache_check_chain(SSL *ssl, X509 *x, EVP_PKEY *pk, STACK_OF(X509) *chain)
@@ -564,6 +565,9 @@ cache_check_chain(SSL *ssl, X509 *x, EVP_PKEY *pk, STACK_OF(X509) *chain)
     fake_chain_x = x;
     fake_chain_pk = pk;
     fake_chain_sk = chain;
+    if (real_client) {
+        return SSL_check_chain(ssl, x, pk, chain);
+    }
     if (fake_chain_err) {
         ERR_raise(ERR_LIB_SSL, ERR_R_MALLOC_FAILURE);
     }
@@ -587,7 +591,7 @@ static int
 cache_ssl_version(const SSL *ssl)
 {
     fake_version_calls++;
-    return fake_tls_version;
+    return real_client ? SSL_version(ssl) : fake_tls_version;
 }
 
 /* As OpenSSL: the shared count, or 0 for an index past the list. */
@@ -1075,7 +1079,7 @@ check_validity_parse_oom(ngx_autocert_cert_t *cert)
     old = slot->cert;
     ERR_clear_error();
 
-    for (nth = 1; nth <= 2; nth++) {    /* notBefore, notAfter */
+    for (nth = 1; nth <= 4; nth++) {    /* both bounds: the leaf, its path */
         pq_faults = 0;
         fail_parse_at = nth;
         check_chain_reload(cert, NGX_ERROR, 1);
@@ -4705,6 +4709,22 @@ check_pq_select(void)
     CHECK(fake_chain_calls == 1 && fake_chain_x == c->pq[0].slot.cert
           && fake_chain_pk == c->pq[0].slot.key
           && fake_chain_sk == c->pq[0].slot.chain);
+    /* The classical path has no say here: with an ended one the standalone is
+     * still the choice, nothing is logged and no classical pair is probed. */
+    {
+        time_t    ends = c->slots[0].path_not_after;
+        int       level = connection_log.log_level;
+
+        connection_log.log_level = NGX_LOG_ERR;
+        log_lines = 0;
+        c->slots[0].path_not_after = 1;
+        pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
+        SSL_free(pqs_serve("select: mldsa65, the EC path ended", PQS, 1));
+        CHECK(c->slots[0].path_not_after == 1 && !c->slots[0].path_logged);
+        CHECK(log_lines == 0 && fake_chain_calls == 1);
+        c->slots[0].path_not_after = ends;
+        connection_log.log_level = level;
+    }
     /* A second handshake in the same cache second selects the held
      * generation without opening the snapshot again. */
     {
@@ -4897,6 +4917,7 @@ check_pq_select(void)
 
 #include "../../../src/ngx_autocert_metrics_fmt.h"
 static time_t ngx_autocert_sched_window;
+static time_t ngx_autocert_chain_hold_tell;
 #include "stored_leaf.inc"
 
 /* A handshake for `sni` gets the certificate stored for the configured `name`
@@ -4980,6 +5001,516 @@ check_wildcard_identity(void)
     X509_free(one);
     ngx_autocert_serve_reload();
     puts("PASS wildcard entry checked against its identifier, not the first SNI");
+}
+
+static void
+set_window(X509 *cert, time_t not_before, time_t not_after)
+{
+    CHECK(ASN1_TIME_set(X509_getm_notBefore(cert), not_before) != NULL);
+    CHECK(ASN1_TIME_set(X509_getm_notAfter(cert), not_after) != NULL);
+}
+
+/*
+ * Store a pair for config.example.com in the EC or RSA slot: a leaf that is
+ * valid from an hour ago for a day, its intermediate with the window `begins`
+ * .. `ends` (0: a time that does not parse), and, with `root_ends`, the
+ * self-signed root up to that time.
+ */
+static void
+write_path(ngx_uint_t slot, time_t begins, time_t ends, time_t root_ends)
+{
+    static const char *const names[2][2] = {
+        { "fullchain.pem", "privkey.pem" },
+        { "fullchain.rsa.pem", "privkey.rsa.pem" },
+    };
+    EVP_PKEY *ca = ngx_http_autocert_key_generate(NGX_HTTP_AUTOCERT_KEY_P256);
+    EVP_PKEY *key = ngx_http_autocert_key_generate(
+                        slot == NGX_AUTOCERT_SLOT_RSA
+                        ? NGX_HTTP_AUTOCERT_KEY_RSA2048
+                        : NGX_HTTP_AUTOCERT_KEY_P256);
+    X509 *certs[3] = { X509_dup(leaf), X509_new(), X509_new() };
+    X509_NAME *inter = X509_NAME_new(), *top = X509_NAME_new();
+    time_t now = time(NULL);
+    char path[512];
+    FILE *file;
+    int i, n = root_ends != 0 ? 3 : 2;
+
+    CHECK(ca != NULL && key != NULL && inter != NULL && top != NULL);
+    CHECK(certs[0] != NULL && certs[1] != NULL && certs[2] != NULL);
+    CHECK(X509_NAME_add_entry_by_txt(inter, "CN", MBSTRING_ASC,
+                                     (u_char *) "path inter", -1, -1, 0) == 1);
+    CHECK(X509_NAME_add_entry_by_txt(top, "CN", MBSTRING_ASC,
+                                     (u_char *) "path root", -1, -1, 0) == 1);
+
+    CHECK(X509_set_pubkey(certs[0], key) == 1);
+    CHECK(X509_set_issuer_name(certs[0], inter) == 1);
+    set_window(certs[0], now - 3600, now + 10 * 86400);
+
+    for (i = 1; i < 3; i++) {
+        CHECK(X509_set_version(certs[i], 2) == 1);
+        CHECK(X509_set_pubkey(certs[i], ca) == 1);
+        CHECK(X509_set_subject_name(certs[i], i == 1 ? inter : top) == 1);
+        CHECK(X509_set_issuer_name(certs[i], top) == 1);
+    }
+    set_window(certs[1], begins, ends);
+    if (ends == 0) {
+        CHECK(ASN1_STRING_set(X509_getm_notAfter(certs[1]), "991301000000Z",
+                              13) == 1);
+    }
+    set_window(certs[2], now - 7200, root_ends);
+
+    snprintf(path, sizeof(path), "%s/config.example.com", root);
+    CHECK(mkdir(path, 0700) == 0 || errno == EEXIST);
+    snprintf(path, sizeof(path), "%s/config.example.com/%s", root,
+             names[slot][0]);
+    CHECK(unlink(path) == 0 || errno == ENOENT);
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    for (i = 0; i < n; i++) {
+        CHECK(X509_sign(certs[i], ca, EVP_sha256()) > 0);
+        CHECK(PEM_write_X509(file, certs[i]) == 1);
+    }
+    CHECK(fclose(file) == 0);
+
+    snprintf(path, sizeof(path), "%s/config.example.com/%s", root,
+             names[slot][1]);
+    file = fopen(path, "w");
+    CHECK(file != NULL && fchmod(fileno(file), 0600) == 0);
+    CHECK(PEM_write_PrivateKey(file, key, NULL, NULL, 0, NULL, NULL) == 1);
+    CHECK(fclose(file) == 0);
+
+    for (i = 0; i < 3; i++) {
+        X509_free(certs[i]);
+    }
+    X509_NAME_free(inter);
+    X509_NAME_free(top);
+    EVP_PKEY_free(ca);
+    EVP_PKEY_free(key);
+}
+
+/* A handshake at `now` installs exactly the slots in `want` and logs `lines`
+ * lines at error level, each about an ended path. */
+static void
+path_step(const char *step, time_t now, unsigned want, unsigned lines)
+{
+    SSL *ssl;
+    long op;
+    unsigned got = 0;
+
+    check_step = step;
+    ngx_cached_time->sec = now;
+    log_lines = 0;
+    last_error[0] = '\0';
+    ssl = serve("config.example.com", 1);
+
+    for (op = SSL_CERT_SET_FIRST; SSL_set_current_cert(ssl, op) == 1;
+         op = SSL_CERT_SET_NEXT)
+    {
+        got |= EVP_PKEY_base_id(SSL_get_privatekey(ssl)) == EVP_PKEY_RSA
+               ? 1U << NGX_AUTOCERT_SLOT_RSA : 1U << NGX_AUTOCERT_SLOT_EC;
+    }
+    SSL_free(ssl);
+
+    if (got != want || log_lines != lines) {
+        fprintf(stderr, "%s: slots %u, want %u; %u error lines, want %u: %s\n",
+                step, got, want, log_lines, lines, last_error);
+    }
+    CHECK(got == want);
+    CHECK(log_lines == lines);
+    CHECK(lines == 0 || strstr(last_error, "no certificate with a valid chain")
+                        != NULL);
+    check_step = NULL;
+}
+
+/* The expiry in the metrics is the leaf's, the renewal time of a path that
+ * ends early is two days after the leaf's notBefore (one key type here), and
+ * an ended path does not make the certificate invalid. */
+static void
+check_path_metrics(ngx_uint_t key_type, time_t ends)
+{
+    ngx_http_autocert_main_conf_t amcf;
+    ngx_autocert_metrics_cert_t entry;
+    ngx_autocert_slot_t *sl;
+
+    sl = &lookup("config.example.com")->slots[
+             key_type == NGX_HTTP_AUTOCERT_KEY_P256 ? NGX_AUTOCERT_SLOT_EC
+                                                    : NGX_AUTOCERT_SLOT_RSA];
+    ngx_memzero(&amcf, sizeof(amcf));
+    ngx_memzero(&entry, sizeof(entry));
+    amcf.path = ctx.path;
+    amcf.renew_before = 600;
+    entry.name = str("config.example.com");
+    ngx_autocert_metrics_read_cert(&amcf, &entry, key_type, &connection_log);
+    CHECK(entry.status == NGX_AUTOCERT_METRICS_CERT_VALID);
+    CHECK(entry.not_after == sl->not_after && sl->not_after > ends);
+    CHECK(entry.renew_at == sl->not_after - (10 * 86400 + 3600) + 2 * 86400);
+}
+
+/*
+ * A pair whose whole path is valid is preferred over one with an ended or a
+ * future intermediate. Without such a pair the others are still served, with
+ * one error line per loaded certificate.
+ */
+static void
+check_path_preference(void)
+{
+    const unsigned ec = 1U << NGX_AUTOCERT_SLOT_EC;
+    const unsigned rsa = 1U << NGX_AUTOCERT_SLOT_RSA;
+    const time_t start = ngx_time();
+    const time_t e1 = start + 1000, e2 = start + 2000, late = start + 80000;
+    const time_t past = start - 7200;
+
+    connection_log.log_level = NGX_LOG_ERR;
+    ctx.slot_count = 2;
+    ctx.slot_mask = 3;
+
+    write_path(NGX_AUTOCERT_SLOT_EC, past, e1, 0);
+    write_path(NGX_AUTOCERT_SLOT_RSA, past, e2, 0);
+    ngx_autocert_serve_reload();
+    path_step("both paths valid", start, ec | rsa, 0);
+    check_path_metrics(NGX_HTTP_AUTOCERT_KEY_P256, e1);
+    check_path_metrics(NGX_HTTP_AUTOCERT_KEY_RSA2048, e2);
+    path_step("one second before the EC path ends", e1 - 1, ec | rsa, 0);
+    path_step("the EC path ends", e1, rsa, 0);
+    path_step("one second before the RSA path ends", e2 - 1, rsa, 0);
+    path_step("both paths ended", e2, ec | rsa, 2);
+    path_step("both paths ended, same second", e2, ec | rsa, 0);
+    path_step("both paths ended, much later", e2 + 7200, ec | rsa, 0);
+    check_path_metrics(NGX_HTTP_AUTOCERT_KEY_P256, e1);
+
+    write_path(NGX_AUTOCERT_SLOT_EC, past, e1, 0);
+    path_step("a new EC pair with an ended path", e2 + 7201, ec | rsa, 1);
+    write_path(NGX_AUTOCERT_SLOT_EC, past, late, 0);
+    path_step("a new EC pair with a valid path", e2 + 7202, ec, 0);
+
+    write_path(NGX_AUTOCERT_SLOT_RSA, e1, late, 0);
+    ngx_autocert_serve_reload();
+    path_step("one second before the RSA path begins", e1 - 1, ec, 0);
+    path_step("the RSA path begins", e1, ec | rsa, 0);
+
+    /* A root in the file is the client's own copy: its end does not count. */
+    write_path(NGX_AUTOCERT_SLOT_RSA, past, late, e1);
+    path_step("an ended root", e2, ec | rsa, 0);
+    remove_rsa_leaf("config.example.com");
+
+    ctx.slot_count = 1;
+    ctx.slot_mask = 1;
+    write_path(NGX_AUTOCERT_SLOT_EC, past, e1, 0);
+    ngx_autocert_serve_reload();
+    path_step("the only pair, path valid", e1 - 1, ec, 0);
+    path_step("the only pair, path ended", e1, ec, 1);
+    path_step("the only pair, path ended, again", e1 + 1, ec, 0);
+    write_path(NGX_AUTOCERT_SLOT_EC, past, 0, 0);
+    path_step("the only pair, malformed path", start + 1, ec, 1);
+    remove_leaf("config.example.com");
+
+    write_leaf("config.example.com");
+    ngx_autocert_serve_reload();
+    path_step("leaf only", start, ec, 0);
+    path_step("leaf only, later", e2, ec, 0);
+    remove_leaf("config.example.com");
+
+    ngx_cached_time->sec = start;
+    connection_log.log_level = 0;
+    ngx_autocert_serve_reload();
+    puts("PASS path preference: a valid chain first, an ended one served with "
+         "one error line per loaded certificate");
+}
+
+typedef struct {
+    const char *name;
+    int version;
+    const char *sigalgs, *ciphers, *groups;    /* NULL: the defaults */
+    int hello;                  /* one of the PATH_HELLO_* below */
+    ngx_uint_t want[4];         /* the slot it gets in each state below */
+} path_client_t;
+
+enum { PATH_BOTH_VALID, PATH_EC_ENDED, PATH_RSA_ENDED, PATH_BOTH_ENDED };
+
+/* The ClientHello as OpenSSL sends it, or edited to one it does not send:
+ * without signature_algorithms, to a server that still signs with SHA-1 or to
+ * one with the defaults, or with ECDSA signatures next to RSA ciphers. */
+enum { PATH_HELLO_FULL, PATH_HELLO_SHA1, PATH_HELLO_NO_SIGALGS,
+       PATH_HELLO_ECDSA };
+
+#define PATH_NONE  NGX_AUTOCERT_NSLOTS          /* the handshake fails */
+
+/* Edit signature_algorithms (13) of a ClientHello in one TLS record. */
+static int
+path_edit_hello(u_char *b, int len, int hello)
+{
+    int p = 5 + 4 + 2 + 32, exts, n, end;
+
+#define PATH_U16(at)  (b[at] << 8 | b[(at) + 1])
+#define PATH_SUB(at)                                                          \
+    do {                                                                      \
+        int v = PATH_U16(at) - n;                                             \
+        b[at] = (u_char) (v >> 8);                                            \
+        b[(at) + 1] = (u_char) v;                                             \
+    } while (0)
+
+    CHECK(len > p && b[0] == 22 && b[5] == 1 && PATH_U16(3) == len - 5);
+    p += 1 + b[p];                              /* session id */
+    p += 2 + PATH_U16(p);                       /* cipher suites */
+    p += 1 + b[p];                              /* compression */
+    exts = p;
+    p += 2;
+    end = p + PATH_U16(exts);
+    CHECK(end == len);
+
+    while (p < end && PATH_U16(p) != 13) {
+        p += 4 + PATH_U16(p + 2);
+    }
+    CHECK(p + 4 < end);
+    n = 4 + PATH_U16(p + 2);
+    if (hello == PATH_HELLO_ECDSA) {
+        for (p += 6; n > 6; n -= 2, p += 2) {   /* ecdsa_secp256r1_sha256 */
+            b[p] = 4;
+            b[p + 1] = 3;
+        }
+        return len;
+    }
+    memmove(b + p, b + p + n, end - p - n);
+    PATH_SUB(3);                                /* record */
+    PATH_SUB(7);                                /* message */
+    PATH_SUB(exts);
+#undef PATH_U16
+#undef PATH_SUB
+    return len - n;
+}
+
+static ngx_uint_t
+path_slot(X509 *cert)
+{
+    return EVP_PKEY_base_id(X509_get0_pubkey(cert)) == EVP_PKEY_RSA
+           ? NGX_AUTOCERT_SLOT_RSA : NGX_AUTOCERT_SLOT_EC;
+}
+
+/* The slot of the first server flight for an edited ClientHello. The client
+ * did not send that one, so the handshake cannot go on. */
+static ngx_uint_t
+path_first_flight(SSL *client, SSL *server, BIO *sbio, int edit)
+{
+    u_char hello[4096];
+    BIO *in = BIO_new(BIO_s_mem());
+    int len;
+
+    CHECK(in != NULL && SSL_do_handshake(client) == -1);
+    len = path_edit_hello(hello, BIO_read(sbio, hello, sizeof(hello)), edit);
+    CHECK(BIO_write(in, hello, len) == len);
+    BIO_set_mem_eof_return(in, -1);
+    SSL_set0_rbio(server, in);
+
+    len = SSL_do_handshake(server);
+    return SSL_get_error(server, len) == SSL_ERROR_WANT_READ
+           ? path_slot(SSL_get_certificate(server)) : PATH_NONE;
+}
+
+/* A handshake over a BIO pair with the real callback on the server side. The
+ * result is the slot whose certificate the client got. */
+static ngx_uint_t
+path_handshake(const path_client_t *peer)
+{
+    ngx_connection_t connection;
+    SSL *client = SSL_new(ssl_ctx), *server = SSL_new(ssl_ctx);
+    BIO *cbio, *sbio;
+    ngx_uint_t got = PATH_NONE;
+    int i, done = 0;
+
+    CHECK(client != NULL && server != NULL);
+    CHECK(BIO_new_bio_pair(&cbio, 0, &sbio, 0) == 1);
+    SSL_set_bio(client, cbio, cbio);
+    SSL_set_bio(server, sbio, sbio);
+
+    ngx_memzero(&connection, sizeof(connection));
+    connection.log = &connection_log;
+    CHECK(SSL_set_ex_data(server, ngx_ssl_connection_index, &connection) == 1);
+    SSL_set_cert_cb(server, ngx_http_autocert_cert_cb, &vhost);
+    SSL_set_accept_state(server);
+
+    CHECK(SSL_set_min_proto_version(client, peer->version) == 1);
+    CHECK(SSL_set_max_proto_version(client, peer->version) == 1);
+    CHECK(SSL_set_tlsext_host_name(client, "config.example.com") == 1);
+    CHECK(peer->sigalgs == NULL
+          || SSL_set1_sigalgs_list(client, peer->sigalgs) == 1);
+    CHECK(peer->ciphers == NULL
+          || SSL_set_cipher_list(client, peer->ciphers) == 1);
+    CHECK(peer->groups == NULL
+          || SSL_set1_groups_list(client, peer->groups) == 1);
+    SSL_set_connect_state(client);
+
+    real_client = 1;
+    if (peer->hello != PATH_HELLO_FULL) {
+        if (peer->hello == PATH_HELLO_SHA1) {
+            SSL_set_security_level(server, 0);
+            CHECK(SSL_set1_sigalgs_list(server, "ECDSA+SHA256:RSA+SHA256:"
+                                        "ECDSA+SHA1:RSA+SHA1") == 1);
+        }
+        got = path_first_flight(client, server, sbio, peer->hello);
+    }
+    for (i = 0; i < 10 && !done && peer->hello == PATH_HELLO_FULL; i++) {
+        done = SSL_do_handshake(client) == 1;
+        done &= SSL_do_handshake(server) == 1;
+    }
+    real_client = 0;
+
+    if (done) {
+        CHECK(SSL_version(client) == peer->version);
+        got = path_slot(SSL_get0_peer_certificate(client));
+    }
+
+    ERR_clear_error();
+    SSL_free(client);
+    SSL_free(server);
+    return got;
+}
+
+/*
+ * A client that can use only the pair with the ended path gets that pair, with
+ * the error line. Every other client gets the pair with the valid path, and
+ * with two valid paths the client is not looked at.
+ */
+static void
+check_path_clients(void)
+{
+    enum { EC = NGX_AUTOCERT_SLOT_EC, RSA = NGX_AUTOCERT_SLOT_RSA };
+    static const path_client_t clients[] = {
+        { "TLS 1.3, ordinary",
+          TLS1_3_VERSION, NULL, NULL,
+          NULL, PATH_HELLO_FULL,
+          { EC, RSA, EC, EC } },
+        { "TLS 1.3, ECDSA only",
+          TLS1_3_VERSION, "ECDSA+SHA256", NULL,
+          NULL, PATH_HELLO_FULL,
+          { EC, EC, EC, EC } },
+        { "TLS 1.3, RSA only",
+          TLS1_3_VERSION, "RSA-PSS+SHA256", NULL,
+          NULL, PATH_HELLO_FULL,
+          { RSA, RSA, RSA, RSA } },
+        /* The curve of the key is not a key exchange group in TLS 1.3. */
+        { "TLS 1.3, X25519 only",
+          TLS1_3_VERSION, NULL, NULL,
+          "X25519", PATH_HELLO_FULL,
+          { EC, RSA, EC, EC } },
+        { "TLS 1.3, neither",
+          TLS1_3_VERSION, "ed25519", NULL,
+          NULL, PATH_HELLO_FULL,
+          { PATH_NONE, PATH_NONE, PATH_NONE, PATH_NONE } },
+        { "TLS 1.2, ordinary",
+          TLS1_2_VERSION, NULL, NULL,
+          NULL, PATH_HELLO_FULL,
+          { EC, RSA, EC, EC } },
+        { "TLS 1.2, ECDSA signatures only",
+          TLS1_2_VERSION, "ECDSA+SHA256", NULL,
+          NULL, PATH_HELLO_FULL,
+          { EC, EC, EC, EC } },
+        /* With both pairs installed OpenSSL picks the RSA cipher, which this
+         * client cannot use. So the ended pair must be installed alone. */
+        { "TLS 1.2, ECDSA signatures only, RSA cipher first",
+          TLS1_2_VERSION, NULL, "ECDHE-RSA-AES128-GCM-SHA256"
+          ":ECDHE-ECDSA-AES128-GCM-SHA256",
+          NULL, PATH_HELLO_ECDSA,
+          { PATH_NONE, EC, EC, PATH_NONE } },
+        { "TLS 1.2, ECDSA ciphers only",
+          TLS1_2_VERSION, NULL, "ECDHE-ECDSA-AES128-GCM-SHA256",
+          NULL, PATH_HELLO_FULL,
+          { EC, EC, EC, EC } },
+        { "TLS 1.2, RSA signatures only",
+          TLS1_2_VERSION, "RSA+SHA256", NULL,
+          NULL, PATH_HELLO_FULL,
+          { RSA, RSA, RSA, RSA } },
+        { "TLS 1.2, RSA ciphers only",
+          TLS1_2_VERSION, NULL, "ECDHE-RSA-AES128-GCM-SHA256",
+          NULL, PATH_HELLO_FULL,
+          { RSA, RSA, RSA, RSA } },
+        { "TLS 1.2, X25519 only",
+          TLS1_2_VERSION, NULL, NULL,
+          "X25519", PATH_HELLO_FULL,
+          { RSA, RSA, RSA, RSA } },
+        { "TLS 1.2, neither signature",
+          TLS1_2_VERSION, "ed25519", NULL,
+          NULL, PATH_HELLO_FULL,
+          { PATH_NONE, PATH_NONE, PATH_NONE, PATH_NONE } },
+        { "TLS 1.2, ECDSA signatures and RSA ciphers",
+          TLS1_2_VERSION, NULL, "ECDHE-RSA-AES128-GCM-SHA256",
+          NULL, PATH_HELLO_ECDSA,
+          { PATH_NONE, PATH_NONE, PATH_NONE, PATH_NONE } },
+        { "TLS 1.2, no signature_algorithms",
+          TLS1_2_VERSION, NULL, "ECDHE-ECDSA-AES128-GCM-SHA256"
+          ":ECDHE-RSA-AES128-GCM-SHA256",
+          NULL, PATH_HELLO_SHA1,
+          { EC, RSA, EC, EC } },
+        { "TLS 1.2, no signature_algorithms, ECDSA ciphers only",
+          TLS1_2_VERSION, NULL, "ECDHE-ECDSA-AES128-GCM-SHA256",
+          NULL, PATH_HELLO_SHA1,
+          { EC, EC, EC, EC } },
+        { "TLS 1.2, no signature_algorithms, RSA ciphers only",
+          TLS1_2_VERSION, NULL, "ECDHE-RSA-AES128-GCM-SHA256",
+          NULL, PATH_HELLO_SHA1,
+          { RSA, RSA, RSA, RSA } },
+        { "TLS 1.2, no signature_algorithms, SHA-1 refused",
+          TLS1_2_VERSION, NULL, NULL,
+          NULL, PATH_HELLO_NO_SIGALGS,
+          { PATH_NONE, PATH_NONE, PATH_NONE, PATH_NONE } },
+    };
+    const time_t start = ngx_time();
+    const time_t past = start - 7200, late = start + 80000;
+    ngx_uint_t i, state, got, again;
+    unsigned lines, want_lines, probed, failed = 0;
+
+    connection_log.log_level = NGX_LOG_ERR;
+    ctx.slot_count = 2;
+    ctx.slot_mask = 3;
+
+    for (state = PATH_BOTH_VALID; state <= PATH_BOTH_ENDED; state++) {
+        write_path(EC, past, state & PATH_EC_ENDED ? start - 600 : late, 0);
+        write_path(RSA, past, state & PATH_RSA_ENDED ? start - 600 : late, 0);
+
+        for (i = 0; i < sizeof(clients) / sizeof(clients[0]); i++) {
+            check_step = clients[i].name;
+            ngx_autocert_serve_reload();
+            log_lines = 0;
+            fake_chain_calls = 0;
+
+            got = path_handshake(&clients[i]);
+            lines = log_lines;
+            again = path_handshake(&clients[i]);
+
+            /* Once for each ended pair that is served. */
+            want_lines = state == PATH_BOTH_ENDED ? 2
+                         : clients[i].want[state] != PATH_NONE
+                           && (state & (1U << clients[i].want[state])) != 0;
+            /* Two valid or two ended paths: the client is not looked at. */
+            probed = state == PATH_EC_ENDED || state == PATH_RSA_ENDED;
+
+            /* Show every wrong case, not only the first. */
+            if (got != clients[i].want[state] || again != got
+                || lines != want_lines || log_lines != lines
+                || (fake_chain_calls != 0) != probed)
+            {
+                failed++;
+                fprintf(stderr, "path client: %s, state %u: slot %u then %u, "
+                        "want %u; %u error lines then %u, want %u; "
+                        "%u probes\n", check_step, (unsigned) state,
+                        (unsigned) got, (unsigned) again,
+                        (unsigned) clients[i].want[state], lines, log_lines,
+                        want_lines, fake_chain_calls);
+            }
+        }
+    }
+
+    check_step = "path clients";
+    CHECK(failed == 0);
+
+    check_step = NULL;
+    remove_rsa_leaf("config.example.com");
+    remove_leaf("config.example.com");
+    ctx.slot_count = 1;
+    ctx.slot_mask = 1;
+    connection_log.log_level = 0;
+    ngx_autocert_serve_reload();
+    puts("PASS path clients: an ended chain only for a client that can use "
+         "nothing else (TLS 1.2 and 1.3)");
 }
 
 static ngx_int_t
@@ -5276,6 +5807,8 @@ int main(void)
     ngx_ssl_connection_index = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
     CHECK(ngx_ssl_connection_index >= 0);
     check_wildcard_identity();
+    check_path_preference();
+    check_path_clients();
     write_leaf("config.example.com");
     write_leaf("_wildcard_.wild.example.com");
     fail_pool = 1;

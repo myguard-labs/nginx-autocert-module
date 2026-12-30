@@ -46,7 +46,7 @@ done
 	slice "$root/src/ngx_autocert_seal.c" seal_newer
 	slice "$driver" backoff_delay backoff_update backoff_record backoff_hold \
 		sched_classic_note sched_past_mark sched_turn_done \
-		shared_later shared_tell shared_local shared_gate \
+		key_type_count shared_dates shared_later shared_tell shared_local shared_gate \
 		order_claim order_may_commit own_token order_share_done \
 		order_share order_share_confirmed order_share_ready \
 		order_unshare order_refusal_wait start_order_for \

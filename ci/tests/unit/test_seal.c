@@ -1722,13 +1722,13 @@ test_vector(void)
         0x41, 0x43, 0x31, 0xea, 0xe6, 0x44, 0xe3, 0x93, 0x26, 0x57, 0xa0,
         0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a,
         0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x00, 0x00, 0x00, 0x00, 0x65, 0x53,
-        0xf1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0xca, 0x98, 0x00, 0x60,
-        0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b,
-        0x54, 0x44, 0x26, 0xb7, 0xb8, 0xd8, 0xba, 0x7f, 0x1d, 0xc5, 0x05,
-        0x3a, 0xdb, 0x6f, 0x0a, 0xba, 0x92, 0xdd, 0x43, 0xca, 0x5f, 0x6e,
-        0xc3, 0x4e, 0xdf, 0x9d, 0xc8, 0x1d, 0x5f, 0x36, 0x60, 0xc4, 0xc1,
-        0xfd, 0xf2, 0xea, 0x45, 0xc1, 0xfb, 0x16, 0xdf, 0x46, 0x14, 0xbb,
-        0x35, 0x08, 0x0b
+        0xf1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0xca, 0x98, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x65, 0xec, 0x87, 0x80, 0x60, 0x61, 0x62, 0x63,
+        0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x54, 0x44, 0x26,
+        0xb7, 0xb8, 0xd8, 0xba, 0x7f, 0x1d, 0xc5, 0x05, 0x3a, 0xdb, 0x6f,
+        0x0a, 0xba, 0x92, 0xdd, 0x43, 0xca, 0x5f, 0x6e, 0xc3, 0x4e, 0xdf,
+        0x9d, 0xc8, 0x1d, 0x5f, 0x36, 0x60, 0x24, 0x57, 0x45, 0xb9, 0xb5,
+        0x32, 0xcd, 0xe4, 0xaf, 0xa4, 0x4c, 0x16, 0x26, 0x65, 0xa1, 0x20
     };
 
     keys = keys_of(KEY_A);
@@ -1743,6 +1743,7 @@ test_vector(void)
           && same(&rec.chain, "CHAIN")
           && rec.header.not_before == 1700000000
           && rec.header.not_after == 1707776000
+          && rec.header.leaf_after == 1710000000
           && memcmp(rec.header.generation, "@ABCDEFGHIJKLMNO", 16) == 0,
           "the fixed record has other contents");
 
@@ -2035,6 +2036,8 @@ test_bad_input(void)
     CHECK(SEAL(&keys, CERT, &key, &bad) == BAD, "ends before it begins");
     bad.header.not_after = bad.header.not_before;
     CHECK(SEAL(&keys, CERT, &key, &bad) == OK, "one second is refused");
+    bad.header.leaf_after = bad.header.not_after;
+    CHECK(SEAL(&keys, CERT, &key, &bad) == BAD, "leaf end that is not later");
     CHECK(SEAL(&none, CERT, &key, &rec) == BAD, "sealed without a key");
     CHECK(SEAL(&keys, NGX_AUTOCERT_SEAL_CLAIM, &key, &rec) == BAD,
           "a claim is sealed");
@@ -2176,7 +2179,7 @@ test_layout(void)
 }
 
 
-/* Bytes 27 to 42 of a header are notBefore and notAfter. */
+/* Bytes 27 to 50 of a header are notBefore, notAfter and the leaf's end. */
 static void
 test_header_times(void)
 {
@@ -2186,16 +2189,22 @@ test_header_times(void)
     ngx_autocert_seal_header_t   header, zero;
 
     static const struct {
-        u_char                  before[8], after[8];
+        u_char                  before[8], after[8], leaf[8];
         ngx_autocert_seal_rc_e  want;
     } t[] = {
-        { { 0 }, { 0 }, OK },
-        { { 0, 0, 0, 0, 0, 0, 0, 2 }, { 0, 0, 0, 0, 0, 0, 0, 2 }, OK },
-        { { 0, 0, 0, 0, 0, 0, 0, 2 }, { 0, 0, 0, 0, 0, 0, 0, 1 }, BAD },
-        { { 0x80 }, { 0x80 }, BAD },
-        { { 0 }, { 0x80 }, BAD },
+        { { 0 }, { 0 }, { 0 }, OK },
+        { { 0, 0, 0, 0, 0, 0, 0, 2 }, { 0, 0, 0, 0, 0, 0, 0, 2 }, { 0 }, OK },
+        { { 0, 0, 0, 0, 0, 0, 0, 2 }, { 0, 0, 0, 0, 0, 0, 0, 1 }, { 0 }, BAD },
+        { { 0x80 }, { 0x80 }, { 0 }, BAD },
+        { { 0 }, { 0x80 }, { 0 }, BAD },
         { { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
-          { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, BAD },
+          { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, { 0 }, BAD },
+        { { 0, 0, 0, 0, 0, 0, 0, 2 }, { 0, 0, 0, 0, 0, 0, 0, 3 },
+          { 0, 0, 0, 0, 0, 0, 0, 4 }, OK },
+        { { 0, 0, 0, 0, 0, 0, 0, 2 }, { 0, 0, 0, 0, 0, 0, 0, 3 },
+          { 0, 0, 0, 0, 0, 0, 0, 3 }, BAD },
+        { { 0, 0, 0, 0, 0, 0, 0, 2 }, { 0, 0, 0, 0, 0, 0, 0, 3 },
+          { 0x80 }, BAD },
     };
 
     memset(&zero, 0, sizeof(zero));
@@ -2205,8 +2214,9 @@ test_header_times(void)
     for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         memset(h, 'x', sizeof(h));
         memcpy(h, "AC1", 3);
-        memcpy(h + HEADER - 16, t[i].before, 8);
-        memcpy(h + HEADER - 8, t[i].after, 8);
+        memcpy(h + HEADER - 24, t[i].before, 8);
+        memcpy(h + HEADER - 16, t[i].after, 8);
+        memcpy(h + HEADER - 8, t[i].leaf, 8);
         CHECK(ngx_autocert_seal_read_header(&in, &header) == t[i].want,
               "header times %zu", i);
         CHECK(t[i].want == OK || memcmp(&header, &zero, sizeof(zero)) == 0,
@@ -2232,8 +2242,14 @@ test_newer(void)
     CHECK(ngx_autocert_seal_newer(&a, &b), "a later notBefore loses");
     CHECK(!ngx_autocert_seal_newer(&b, &a), "an earlier notBefore wins");
 
-    /* on a tie the higher generation wins, compared as unsigned bytes */
+    /* the same certificate, one with a repaired chain */
     b.not_before = 2000;
+    a.not_after = 2091;
+    CHECK(ngx_autocert_seal_newer(&a, &b) && !ngx_autocert_seal_newer(&b, &a),
+          "notBefore tie, the later end wins");
+
+    /* on a tie the higher generation wins, compared as unsigned bytes */
+    a.not_after = b.not_after;
     a.generation[0] = 0x7f;
     b.generation[0] = 0x80;
     CHECK(ngx_autocert_seal_newer(&b, &a) && !ngx_autocert_seal_newer(&a, &b),

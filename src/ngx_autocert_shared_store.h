@@ -63,6 +63,7 @@ typedef struct {
     ngx_str_t                     seen;     /* generation that was read, raw */
     time_t                        seen_since;
     time_t                        seen_until;
+    time_t                        seen_leaf;
     ngx_autocert_seal_record_t    rec;      /* wiped by the end calls */
     ngx_autocert_shared_rc_e      rc;
     unsigned                      seen_usable:1;
@@ -77,32 +78,51 @@ typedef struct {
 typedef struct ngx_autocert_shared_s  ngx_autocert_shared_t;
 
 
-/* 0: expired, 1: due for renewal, 2: neither. */
+/* When the certificate itself ends. */
+static ngx_inline time_t
+ngx_autocert_shared_leaf_ends(ngx_autocert_seal_header_t *h)
+{
+    return h->leaf_after != 0 ? h->leaf_after : h->not_after;
+}
+
+
+/* Due as the scheduler sees it, with its hold for an early chain end. */
 static ngx_inline ngx_uint_t
-ngx_autocert_shared_rank(time_t renew_before, ngx_autocert_seal_header_t *h)
+ngx_autocert_shared_due(time_t renew_before, ngx_uint_t types,
+    ngx_autocert_seal_header_t *h)
+{
+    return ngx_time() >= ngx_autocert_renew_at(renew_before, h->not_before,
+                             ngx_autocert_shared_leaf_ends(h), h->not_after,
+                             types);
+}
+
+
+/* 0: it or its chain has ended, 1: due for renewal, 2: neither. */
+static ngx_inline ngx_uint_t
+ngx_autocert_shared_rank(time_t renew_before, ngx_uint_t types,
+    ngx_autocert_seal_header_t *h)
 {
     if (h->not_after <= ngx_time()) {
         return 0;
     }
 
-    return ngx_autocert_renew_due(ngx_time(), renew_before, h->not_before,
-                                  h->not_after) ? 1 : 2;
+    return ngx_autocert_shared_due(renew_before, types, h) ? 1 : 2;
 }
 
 
 /*
- * Whether to keep `a` rather than `b`. Every choice between a local certificate
- * and a record uses this, so that hosts with the same autocert_renew_before
- * agree.
+ * Whether to keep `a` rather than `b`. Every choice between a certificate and
+ * a record uses this, so that hosts with the same autocert_renew_before and the
+ * same number of key types agree.
  */
 static ngx_inline ngx_uint_t
-ngx_autocert_shared_better(time_t renew_before, ngx_autocert_seal_header_t *a,
-    ngx_autocert_seal_header_t *b)
+ngx_autocert_shared_better(time_t renew_before, ngx_uint_t types,
+    ngx_autocert_seal_header_t *a, ngx_autocert_seal_header_t *b)
 {
     ngx_uint_t  ra, rb;
 
-    ra = ngx_autocert_shared_rank(renew_before, a);
-    rb = ngx_autocert_shared_rank(renew_before, b);
+    ra = ngx_autocert_shared_rank(renew_before, types, a);
+    rb = ngx_autocert_shared_rank(renew_before, types, b);
 
     if (ra != rb) {
         return ra > rb;
@@ -112,10 +132,44 @@ ngx_autocert_shared_better(time_t renew_before, ngx_autocert_seal_header_t *a,
 }
 
 
+static ngx_inline ngx_uint_t
+ngx_autocert_shared_same(ngx_autocert_seal_header_t *a,
+    ngx_autocert_seal_header_t *b)
+{
+    return a->not_before == b->not_before && a->not_after == b->not_after;
+}
+
+
+/*
+ * Whether the record `rec` should replace the pair on disk. A chain that has
+ * ended is never taken. On disk it is kept while its hold lasts, unless the
+ * record is newer and not due: a due one would only lead to the next order.
+ */
+static ngx_inline ngx_uint_t
+ngx_autocert_shared_take(time_t renew_before, ngx_uint_t types,
+    ngx_autocert_seal_header_t *rec, ngx_autocert_seal_header_t *local)
+{
+    /* With the same validity it is the one we have. */
+    if (rec->not_after <= ngx_time() || ngx_autocert_shared_same(rec, local)) {
+        return 0;
+    }
+
+    if (local->not_after <= ngx_time()
+        && ngx_autocert_shared_leaf_ends(local) > ngx_time()
+        && !ngx_autocert_shared_due(renew_before, types, local))
+    {
+        return !ngx_autocert_shared_due(renew_before, types, rec)
+               && ngx_autocert_seal_newer(rec, local);
+    }
+
+    return ngx_autocert_shared_better(renew_before, types, rec, local);
+}
+
+
 /* NULL on failure or without a key. Makes no connection. */
 ngx_autocert_shared_t *ngx_autocert_shared_create(ngx_cycle_t *cycle,
     ngx_autocert_shared_conf_t *conf, ngx_resolver_t *resolver,
-    time_t renew_before);
+    time_t renew_before, ngx_uint_t types);
 
 /*
  * Give the claim back, in one attempt without waiting, and free the session.
@@ -155,14 +209,15 @@ void ngx_autocert_shared_hold(ngx_autocert_shared_t *sh, ngx_msec_t ms,
 
 /*
  * Seal the certificate at once, end the job and send the record, also when the
- * claim was lost: a better record is never replaced. NGX_OK: the session gives
+ * claim was lost: a better record is never replaced. Of `dates` it reads only
+ * the times. NGX_OK: the session gives
  * the claim back when that is done, and logs how it ended. NGX_DECLINED: the
  * certificate is too large for the store. NGX_ERROR: it could not be sealed.
  * The claim was given back in the last two cases.
  */
 ngx_int_t ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
     ngx_autocert_shared_job_t *job, ngx_str_t *key_pem, ngx_str_t *chain,
-    time_t not_before, time_t not_after);
+    ngx_autocert_seal_header_t *dates);
 
 
 typedef struct {
@@ -218,6 +273,7 @@ typedef struct {
 
     time_t                        not_before;  /* set by local() */
     time_t                        not_after;
+    time_t                        leaf_after;
 
     ngx_str_t                     cert_key;    /* the rest is of the session */
     ngx_uint_t                    todo;

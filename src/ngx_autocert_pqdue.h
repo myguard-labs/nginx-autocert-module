@@ -269,13 +269,43 @@ ngx_autocert_renew_window(time_t renew_before, time_t not_before,
 }
 
 
-/* Whether a classical certificate is within that window at `now`. */
-static ngx_inline ngx_uint_t
-ngx_autocert_renew_due(time_t now, time_t renew_before, time_t not_before,
-    time_t not_after)
+/*
+ * Public CAs issue about five certificates a week for the same name. The key
+ * types of a name share that, and a CA dates notBefore back by an hour or so,
+ * so two days for each type leave at most four orders in any seven days.
+ */
+#define NGX_AUTOCERT_CHAIN_HOLD  (2 * 86400)
+
+
+/*
+ * When a stored classical certificate becomes due: its window before the chain
+ * ends. A CA can keep sending an issuer that ends early, and then every new
+ * certificate would be due at once. So the chain alone does not make it due
+ * before NGX_AUTOCERT_CHAIN_HOLD for each of the `types` key types of the name
+ * has passed since notBefore. That date is in the stored file, so a restart
+ * does not end the hold. The leaf is due by its own window as always.
+ * The scheduler, the shared store and autocert_metrics share this.
+ */
+static ngx_inline time_t
+ngx_autocert_renew_at(time_t renew_before, time_t not_before, time_t leaf_ends,
+    time_t chain_ends, ngx_uint_t types)
 {
-    return now >= not_after - ngx_autocert_renew_window(renew_before,
-                                                        not_before, not_after);
+    time_t  at, leaf_at, hold;
+
+    at = chain_ends - ngx_autocert_renew_window(renew_before, not_before,
+                                                chain_ends);
+    if (not_before <= 0 || chain_ends >= leaf_ends) {
+        return at;
+    }
+
+    leaf_at = leaf_ends - ngx_autocert_renew_window(renew_before, not_before,
+                                                    leaf_ends);
+    hold = (time_t) types * NGX_AUTOCERT_CHAIN_HOLD;
+
+    /* Compared as a difference: the sum could overflow a 32-bit time_t. */
+    hold = leaf_at - not_before > hold ? not_before + hold : leaf_at;
+
+    return ngx_max(at, hold);
 }
 
 

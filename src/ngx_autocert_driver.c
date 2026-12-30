@@ -257,7 +257,7 @@ static void ngx_autocert_start_order(ngx_cycle_t *cycle);
 static void ngx_autocert_order_issued(ngx_autocert_order_t *order,
     ngx_int_t rc);
 static void ngx_autocert_order_complete(ngx_autocert_order_t *order,
-    ngx_int_t rc);
+    ngx_int_t rc, ngx_uint_t due);
 static void ngx_autocert_runtime_marker_remove(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_str_t *host);
 static void ngx_autocert_runtime_marker_write(ngx_cycle_t *cycle,
@@ -1368,6 +1368,7 @@ ngx_autocert_account_settle(ngx_autocert_account_t *acct, ngx_int_t rc)
 /* A transient snapshot read failure is read again this soon, well inside the
  * NGX_AUTOCERT_PQ_MARGIN floor, instead of at the next regular sweep. */
 #define NGX_AUTOCERT_PQC_UNKNOWN_RETRY  60              /* seconds */
+#define NGX_AUTOCERT_CHAIN_HOLD_TELL    (60 * 60)       /* s between warnings */
 
 static ngx_event_t              ngx_autocert_sched_timer;
 static ngx_event_t              ngx_autocert_runtime_timer;
@@ -1405,6 +1406,8 @@ static ngx_uint_t               ngx_autocert_sched_replayed;
 /* Smallest renewal window of any classical certificate read since the sweep
  * started, 0: none. The sweep interval is at most half of it. */
 static time_t               ngx_autocert_sched_window;
+/* The next time to log that the hold for an early chain end delays an order. */
+static time_t               ngx_autocert_chain_hold_tell;
 static ngx_uint_t ngx_autocert_sched_cur_ca; /* CA index in flight */
 static ngx_uint_t ngx_autocert_sched_cur;    /* backoff slot in flight */
 /*
@@ -2596,6 +2599,14 @@ ngx_autocert_name_paths(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
+/* The key types that share the hold for an early chain end. */
+static ngx_uint_t
+ngx_autocert_key_type_count(ngx_autocert_conf_t *acf)
+{
+    return acf->cert_key_types != NULL ? acf->cert_key_types->nelts : 1;
+}
+
+
 /*
  * Decide whether `name` needs an order now: true if no fullchain.pem is stored
  * yet, if it is invalid, or if it is inside its renewal window. Transient
@@ -2606,6 +2617,7 @@ ngx_autocert_name_paths(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
  * If next_at is given and the answer is "not due", it receives the time that
  * answer ends (the renewal deadline, or a short retry after a transient read
  * failure); it is left alone for a refused unsafe name, which stays refused.
+ * A new certificate whose chain alone is due waits: ngx_autocert_renew_at().
  */
 static ngx_int_t
 ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
@@ -2615,7 +2627,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 {
     u_char      path[NGX_MAX_PATH];
     u_char      key_path[NGX_MAX_PATH];
-    time_t      not_after, now, window;
+    time_t      not_after, now, window, renew_at;
     ngx_int_t   rc;
     ngx_str_t   certid = ngx_null_string;
     ngx_http_autocert_leaf_info_t  info;
@@ -2732,23 +2744,43 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
     now = ngx_time();
     if (leaf != NULL && reuse_pool == NULL && info.started
-        && info.not_before > 0 && info.not_before < not_after)
+        && info.not_before > 0 && info.not_before < info.not_after)
     {
         leaf->len = certid.len;
         leaf->not_before = info.not_before;
-        leaf->not_after = not_after;
+        leaf->not_after = info.not_after;
     }
-    if (available != NULL && info.started && now < not_after) {
+    /* Serving still takes a leaf whose chain has ended if it has no other. */
+    if (available != NULL && info.started && now < info.not_after) {
         *available = 1;
     }
+    /* A new chain must come before the first certificate of this one ends. */
     window = ngx_autocert_renew_window(acf->renew_before, info.not_before,
                                        not_after);
+    renew_at = ngx_autocert_renew_at(acf->renew_before, info.not_before,
+                   info.not_after, not_after,
+                   ngx_autocert_key_type_count(acf));
+    if (renew_at > not_after - window) {
+        if (now >= not_after - window && now < renew_at
+            && now >= ngx_autocert_chain_hold_tell)
+        {
+            ngx_autocert_chain_hold_tell = now + NGX_AUTOCERT_CHAIN_HOLD_TELL;
+            ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                          "autocert: the chain of the new certificate for "
+                          "\"%V\" ends at %T, before the certificate; the "
+                          "next order waits until %T to stay within the "
+                          "limits of the CA. To repair the chain sooner, put "
+                          "a valid issuer in \"%s\" and reload",
+                          name, not_after, renew_at, path);
+        }
+        /* A short chain must not speed up the sweeps during the hold. */
+        window = ngx_autocert_renew_window(acf->renew_before, info.not_before,
+                                           info.not_after);
+    }
     if (ngx_autocert_sched_window == 0 || window < ngx_autocert_sched_window) {
         ngx_autocert_sched_window = window;
     }
-    if (ngx_autocert_renew_due(now, acf->renew_before, info.not_before,
-                               not_after))
-    {
+    if (now >= renew_at) {
         ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
                       "autocert: \"%V\" within renew window (notAfter=%T)",
                       name, not_after);
@@ -2759,7 +2791,7 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                    "autocert: cert for \"%V\" fresh until %T",
                    name, not_after);
     if (next_at != NULL) {
-        *next_at = not_after - window;
+        *next_at = renew_at;
     }
     return 0;                           /* still fresh */
 }
@@ -3300,6 +3332,18 @@ ngx_autocert_order_refusal_wait(ngx_autocert_order_t *order)
 }
 
 
+/* The validity that a shared record of this pair has: not_after is the first
+ * end on the path of the leaf. */
+static void
+ngx_autocert_shared_dates(ngx_autocert_seal_header_t *header,
+    ngx_http_autocert_leaf_info_t *info, time_t chain_ends)
+{
+    header->not_before = info->not_before;
+    header->not_after = chain_ends;
+    header->leaf_after = info->not_after > chain_ends ? info->not_after : 0;
+}
+
+
 /* The validity of the stored pair, expired or not. All zero without a pair that
  * can be served for this name. */
 static void
@@ -3326,8 +3370,7 @@ ngx_autocert_shared_local(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return;
     }
 
-    local->not_before = info.not_before;
-    local->not_after = not_after;
+    ngx_autocert_shared_dates(local, &info, not_after);
 }
 
 
@@ -3409,6 +3452,8 @@ ngx_autocert_shared_gate(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return NGX_DECLINED;
     }
 
+    /* Only a name that is due gets here, so ngx_autocert_renew_at() has passed
+     * and a hold for an early chain end is over. */
     window = ngx_autocert_renew_window(acf->renew_before, local.not_before,
                                        local.not_after);
 
@@ -4883,7 +4928,7 @@ ngx_autocert_order_publish(ngx_autocert_order_t *order)
     rc = ngx_autocert_shared_publish(ngx_autocert_shared,
                                      &ngx_autocert_order_job,
                                      &order->cert_key_pem, &order->cert_chain,
-                                     local.not_before, local.not_after);
+                                     &local);
 
     if (rc == NGX_DECLINED) {
         ngx_log_error(NGX_LOG_INFO, order->log, 0,
@@ -4922,10 +4967,14 @@ ngx_autocert_order_end_claim(ngx_autocert_order_t *order, ngx_int_t rc,
 /*
  * Terminal callback of the order flow. M6b runs the full issuance (finalize →
  * download → store), so NGX_OK here means the certificate is on disk. Whatever
- * the outcome, advance the renewal scan to the next due name (M8).
+ * the outcome, advance the renewal scan to the next due name (M8). `due`: the
+ * new certificate must be renewed at once, because it or its chain ends too
+ * soon. That holds the next order back like a failure, or it would repeat on
+ * every sweep.
  */
 static void
-ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
+ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc,
+    ngx_uint_t due)
 {
     ngx_cycle_t              *cycle = order->data;
     time_t                    until = 0;
@@ -4954,6 +5003,12 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                       "autocert: certificate provisioned for \"%V\"",
                       &order->domain);
+        if (due) {
+            ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                          "autocert: the new certificate for \"%V\", or its "
+                          "chain, is already due for renewal; ordering it "
+                          "again later", &order->domain);
+        }
     } else if (rc == NGX_AGAIN) {
         ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                       "autocert: order for \"%V\" is waiting for the CA "
@@ -4992,6 +5047,9 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
                 /* A6: drop a marker beside the fullchain so a real process
                  * restart can rebuild the runtime node in fresh shm. */
                 ngx_autocert_runtime_marker_write(cycle, &acf, &order->domain);
+                if (due) {
+                    ngx_autocert_rt_fail_record(&order->domain, ngx_time());
+                }
                 outcome = ngx_autocert_requests_record_issuance(
                             acf.requests_zone, &order->domain, 0);
             } else {
@@ -5039,7 +5097,7 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc)
         }
 
         ngx_autocert_backoff_record( state, ngx_autocert_sched_cur,
-                                     rc == NGX_OK );
+                                     rc == NGX_OK && !due );
 
         /* If the CA rate-limited us (429, 503), honour its Retry-After:
          * hold this name at least until then, on top of the exponential
@@ -5163,6 +5221,7 @@ ngx_autocert_order_imported(ngx_autocert_order_t *order, time_t next_at)
 static void
 ngx_autocert_order_issued(ngx_autocert_order_t *order, ngx_int_t rc)
 {
+    ngx_uint_t            due = 0;
     ngx_cycle_t          *cycle = order->data;
     ngx_autocert_conf_t   acf;
     time_t                next_at = NGX_MAX_TIME_T_VALUE;
@@ -5174,8 +5233,10 @@ ngx_autocert_order_issued(ngx_autocert_order_t *order, ngx_int_t rc)
     }
 
     if (rc == NGX_OK && ngx_autocert_get_conf(cycle, &acf) == NGX_OK) {
-        (void) ngx_autocert_name_due(cycle, &acf, &order->domain,
-                                     order->key_type, &next_at);
+        /* Report a hold for each new certificate. */
+        ngx_autocert_chain_hold_tell = 0;
+        due = ngx_autocert_name_due(cycle, &acf, &order->domain,
+                                    order->key_type, &next_at) != 0;
         if (!ngx_autocert_sched_runtime) {
             ngx_autocert_sched_due_at = ngx_min(ngx_autocert_sched_due_at,
                                                 next_at);
@@ -5184,7 +5245,7 @@ ngx_autocert_order_issued(ngx_autocert_order_t *order, ngx_int_t rc)
     }
 
     ngx_autocert_sched_turn_done();
-    ngx_autocert_order_complete(order, rc);
+    ngx_autocert_order_complete(order, rc, due);
 }
 
 
@@ -5205,10 +5266,9 @@ ngx_autocert_shared_import(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_autocert_shared_local(cycle, acf, &order->domain, order->key_type,
                               &local);
 
-    /* With the same validity it is the one we have. */
-    if ((rec->header.not_before == local.not_before
-         && rec->header.not_after == local.not_after)
-        || !ngx_autocert_shared_better(acf->renew_before, &rec->header, &local))
+    if (!ngx_autocert_shared_take(acf->renew_before,
+                                  ngx_autocert_key_type_count(acf),
+                                  &rec->header, &local))
     {
         ngx_autocert_seal_wipe(rec);
         return NGX_DECLINED;
@@ -5453,13 +5513,15 @@ ngx_autocert_walk_may(ngx_autocert_conf_t *acf,
 }
 
 
-/* Judge the stored pair as serving does. NGX_OK sets the validity.
- * NGX_DECLINED: it cannot be used. NGX_ERROR: it could not be read. */
+/* Judge the stored pair as serving does, which still uses a leaf whose chain
+ * has ended. NGX_OK sets the validity. NGX_DECLINED: it cannot be used.
+ * NGX_ERROR: it could not be read. */
 static ngx_int_t
 ngx_autocert_walk_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_autocert_shared_item_t *item, u_char *path, u_char *key_path,
-    time_t *not_before, time_t *not_after)
+    ngx_autocert_seal_header_t *local)
 {
+    time_t                         not_after;
     ngx_int_t                      rc;
     ngx_pool_t                    *pool;
     ngx_autocert_walk_name_t      *wn = item->data;
@@ -5478,7 +5540,7 @@ ngx_autocert_walk_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         return NGX_ERROR;
     }
 
-    rc = ngx_http_autocert_reuse_cert_not_after(pool, (char *) path, not_after,
+    rc = ngx_http_autocert_reuse_cert_not_after(pool, (char *) path, &not_after,
              &info, &item->name, (char *) key_path,
              &wn->ca->ca_conf.issuance_certificate, cycle->log);
 
@@ -5489,12 +5551,13 @@ ngx_autocert_walk_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
 
     if (info.key_id != (item->rsa ? EVP_PKEY_RSA : EVP_PKEY_EC)
-        || !info.started || info.not_before <= 0 || *not_after <= ngx_time())
+        || !info.started || info.not_before <= 0
+        || info.not_after <= ngx_time())
     {
         return NGX_DECLINED;
     }
 
-    *not_before = info.not_before;
+    ngx_autocert_shared_dates(local, &info, not_after);
     return NGX_OK;
 }
 
@@ -5502,10 +5565,12 @@ ngx_autocert_walk_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 static ngx_int_t
 ngx_autocert_walk_local(void *data, ngx_autocert_shared_item_t *item)
 {
-    u_char               path[NGX_MAX_PATH];
-    u_char               key_path[NGX_MAX_PATH];
-    ngx_cycle_t         *cycle = data;
-    ngx_autocert_conf_t  acf;
+    u_char                      path[NGX_MAX_PATH];
+    u_char                      key_path[NGX_MAX_PATH];
+    ngx_int_t                   rc;
+    ngx_cycle_t                *cycle = data;
+    ngx_autocert_conf_t         acf;
+    ngx_autocert_seal_header_t  local;
 
     if (ngx_autocert_get_conf(cycle, &acf) != NGX_OK
         || !ngx_autocert_walk_may(&acf, item))
@@ -5513,8 +5578,15 @@ ngx_autocert_walk_local(void *data, ngx_autocert_shared_item_t *item)
         return NGX_BUSY;
     }
 
-    return ngx_autocert_walk_check(cycle, &acf, item, path, key_path,
-                                   &item->not_before, &item->not_after);
+    rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path, &local);
+
+    if (rc == NGX_OK) {
+        item->not_before = local.not_before;
+        item->not_after = local.not_after;
+        item->leaf_after = local.leaf_after;
+    }
+
+    return rc;
 }
 
 
@@ -5528,7 +5600,7 @@ ngx_autocert_walk_import(void *data, ngx_autocert_shared_item_t *item,
     u_char                       key_path[NGX_MAX_PATH];
     time_t                       next_at = NGX_MAX_TIME_T_VALUE;
     ngx_int_t                    rc;
-    ngx_uint_t                   better;
+    ngx_uint_t                   take;
     ngx_pool_t                  *pool;
     ngx_cycle_t                 *cycle = data;
     ngx_autocert_conf_t          acf;
@@ -5544,29 +5616,25 @@ ngx_autocert_walk_import(void *data, ngx_autocert_shared_item_t *item,
 
     ngx_memzero(&local, sizeof(ngx_autocert_seal_header_t));
 
-    rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path,
-                                 &local.not_before, &local.not_after);
+    rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path, &local);
 
     if (rc == NGX_OK) {
-        better = ngx_autocert_shared_better(acf.renew_before, &rec->header,
-                                            &local);
+        take = ngx_autocert_shared_take(acf.renew_before,
+                                        ngx_autocert_key_type_count(&acf),
+                                        &rec->header, &local);
 
     } else if (rc == NGX_DECLINED) {
         /* Any certificate that passes the checks of the import can replace an
          * unusable pair, but not the same one again. */
         ngx_autocert_shared_local(cycle, &acf, &item->name, wn->key_type,
                                   &local);
-        better = 1;
+        take = !ngx_autocert_shared_same(&rec->header, &local);
 
     } else {
         return;
     }
 
-    /* With the same validity it is the one we have. */
-    if (!better
-        || (rec->header.not_before == local.not_before
-            && rec->header.not_after == local.not_after))
-    {
+    if (!take) {
         return;
     }
 
@@ -5649,8 +5717,7 @@ ngx_autocert_walk_load(void *data, ngx_autocert_shared_item_t *item,
     }
 
     rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path,
-                                 &rec->header.not_before,
-                                 &rec->header.not_after);
+                                 &rec->header);
     if (rc != NGX_OK) {
         return rc;
     }
@@ -6417,6 +6484,12 @@ ngx_autocert_seed_restore_entry(void *data, ngx_str_t *host)
         return NGX_DECLINED;
     }
 
+    /* The zone outlives a reload: a host it already serves needs no restore,
+     * which would end the retry hold of a failed renewal. */
+    if (ngx_autocert_requests_available(acf->requests_zone, host)) {
+        return NGX_DECLINED;
+    }
+
     if (ngx_autocert_requests_set_state(acf->requests_zone, host,
                                         NGX_AUTOCERT_REQ_ISSUED, 0)
         != NGX_OK)
@@ -6949,7 +7022,8 @@ ngx_autocert_driver_arm(ngx_cycle_t *cycle)
     if (ngx_autocert_get_conf(cycle, &acf) == NGX_OK && acf.shared != NULL) {
         ngx_autocert_shared = ngx_autocert_shared_create(cycle, acf.shared,
                                                          acf.resolver,
-                                                         acf.renew_before);
+                                                         acf.renew_before,
+                                          ngx_autocert_key_type_count(&acf));
         /* Runtime names can fall back to HTTP-01 even under DNS-01. The
          * copier needs neither a live CA account nor a scheduled order. */
         if (ngx_autocert_shared != NULL

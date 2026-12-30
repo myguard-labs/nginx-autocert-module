@@ -120,12 +120,14 @@ static ngx_event_t ngx_autocert_kick_timer, ngx_autocert_sched_timer,
     ngx_autocert_runtime_timer;
 static ngx_cycle_t               *ngx_autocert_cycle;
 static time_t                     ngx_autocert_sched_window;
+static time_t                     ngx_autocert_chain_hold_tell;
 static int                        ngx_autocert_lock_fd = -1;
 ngx_pid_t                         ngx_pid;
 
 /* The stored pair, and how it reads. */
 static struct {
     time_t      not_before, not_after;
+    time_t      chain_ends;                 /* 0: with the leaf */
     ngx_int_t   read_rc, path_rc;
     int         key_id;
     ngx_uint_t  not_started;
@@ -162,6 +164,7 @@ static struct {
     unsigned    copies, watches, drops, locks, adds, removes, delays, posts;
     unsigned    told_busy, told_full;
     time_t      not_before, not_after;      /* as published */
+    time_t      leaf_after;
     ngx_msec_t  hold_ms;
     ngx_int_t   settle_rc;
     ngx_uint_t  hold_fails, node_state;
@@ -356,7 +359,7 @@ ngx_autocert_shared_publishing(ngx_autocert_shared_t *sh)
 ngx_int_t
 ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
     ngx_autocert_shared_job_t *job, ngx_str_t *key_pem, ngx_str_t *chain,
-    time_t not_before, time_t not_after)
+    ngx_autocert_seal_header_t *dates)
 {
     REQUIRE(sh != NULL && job == &ngx_autocert_order_job && sh->job == job
             && sh->claimed, "a claim to publish under");
@@ -384,10 +387,11 @@ ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
               "the chain of the order");
     }
     did.publishes++;
-    did.not_before = not_before;
-    did.not_after = not_after;
+    did.not_before = dates->not_before;
+    did.not_after = dates->not_after;
+    did.leaf_after = dates->leaf_after;
     end_job(sh);
-    if (not_after == 0) {
+    if (dates->not_after == 0) {
         return NGX_ERROR;
     }
     sh->publishing = does.publish == NGX_OK;
@@ -397,10 +401,10 @@ ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
 
 ngx_autocert_shared_t *
 ngx_autocert_shared_create(ngx_cycle_t *c, ngx_autocert_shared_conf_t *config,
-    ngx_resolver_t *resolver, time_t renew_before)
+    ngx_resolver_t *resolver, time_t renew_before, ngx_uint_t types)
 {
     CHECK(c == &cycle && config == conf.shared && resolver == conf.resolver
-          && renew_before == conf.renew_before,
+          && renew_before == conf.renew_before && types == 1,
           "session uses the active config");
     return does.no_session ? NULL : &session;
 }
@@ -651,7 +655,9 @@ ngx_autocert_order_import(ngx_autocert_order_t *order, ngx_str_t *key,
         pair.read_rc = NGX_OK;
         pair.key_id = EVP_PKEY_EC;
         pair.not_before = header->not_before;
-        pair.not_after = header->not_after;
+        pair.not_after = header->leaf_after != 0 ? header->leaf_after
+                                                 : header->not_after;
+        pair.chain_ends = header->leaf_after != 0 ? header->not_after : 0;
     }
     return does.import;
 }
@@ -702,7 +708,8 @@ ngx_http_autocert_cert_not_after(const char *path, time_t *out,
     info->key_id = pair.key_id;
     info->started = !pair.not_started;
     info->not_before = pair.not_before;
-    *out = pair.not_after;
+    info->not_after = pair.not_after;
+    *out = pair.chain_ends != 0 ? pair.chain_ends : pair.not_after;
     return NGX_OK;
 }
 
@@ -746,9 +753,9 @@ static ngx_uint_t
 ngx_autocert_name_due(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
     ngx_str_t *name, ngx_uint_t key_type, time_t *next_at)
 {
-    time_t  due = pair.not_after
-                  - ngx_autocert_renew_window(acf->renew_before,
-                                              pair.not_before, pair.not_after);
+    time_t  ends = pair.chain_ends != 0 ? pair.chain_ends : pair.not_after;
+    time_t  due = ngx_autocert_renew_at(acf->renew_before, pair.not_before,
+                                        pair.not_after, ends, 1);
 
     (void) c; (void) name; (void) key_type;
     if (pair.read_rc != NGX_OK || due <= ngx_time()) {
@@ -1120,6 +1127,14 @@ reset(void)
 }
 
 
+/* The first end on the path of the pair. */
+static time_t
+path_ends(void)
+{
+    return pair.chain_ends != 0 ? pair.chain_ends : pair.not_after;
+}
+
+
 /* A pair of 90 days that has `left` seconds to go. */
 static void
 have_pair(time_t left)
@@ -1128,6 +1143,7 @@ have_pair(time_t left)
     pair.key_id = EVP_PKEY_EC;
     pair.not_after = T0 + left;
     pair.not_before = pair.not_after - 90 * DAY;
+    pair.chain_ends = 0;
 }
 
 
@@ -1346,6 +1362,24 @@ test_short_pair(void)
 }
 
 
+/* The leaf has 68 days left. The chain that ends in 2 days counts: its window
+ * is a third of the 24 days since the start of the leaf. */
+static void
+test_short_chain(void)
+{
+    at = "chain that ends before the leaf";
+    reset();
+    have_pair(68 * DAY);
+    does.claim = NGX_DECLINED;
+    CHECK(launch(0) == NGX_DECLINED, "the leaf alone can wait");
+    pair.chain_ends = T0 + 2 * DAY + 1;
+    CHECK(launch(0) == NGX_DECLINED, "above a quarter of 8 days");
+    pair.chain_ends--;
+    CHECK(launch(0) == NGX_OK && did.starts == 1, "a quarter of 8 days");
+    clean();
+}
+
+
 /* Each kind of trouble is logged once an hour, for all names together. */
 static void
 test_tell(void)
@@ -1408,7 +1442,9 @@ is_published(void)
     CHECK(ngx_autocert_order == NULL && did.turns == 1, "the turn is over");
     CHECK(did.publishes == 1 && did.releases == 0 && did.holds == 0,
           "published once, and nothing else ends the claim");
-    CHECK(did.not_before == pair.not_before && did.not_after == pair.not_after,
+    CHECK(did.not_before == pair.not_before
+          && did.not_after == path_ends()
+          && did.leaf_after == (pair.chain_ends != 0 ? pair.not_after : 0),
           "with the validity of the stored pair");
     CHECK(did.wiped == 1, "the key of the order is wiped");
 }
@@ -1459,6 +1495,51 @@ test_success(void)
         } else {
             CHECK(backoff[1].fails == 0 && did.metrics == 1, "counts end");
         }
+    }
+}
+
+
+/* A new certificate that is due at once by its own dates must not be ordered
+ * again on every sweep. The other hosts still get it. If only its chain has
+ * ended it is not due yet, and nothing is counted. */
+static void
+test_success_still_due(void)
+{
+    ngx_uint_t             i, runtime;
+    ngx_autocert_order_t  *order;
+
+    for (runtime = 0; runtime < 2; runtime++) {
+        at = runtime ? "issued but due, runtime" : "issued but due";
+        for (i = 0; i < 3; i++) {
+            order = claimed(runtime, 0);
+            backoff[1].fails = i;
+            have_pair(DAY);
+            ngx_autocert_order_issued(order, NGX_OK);
+            is_published();
+            CHECK(did.settles == 1 && did.settle_rc == NGX_OK,
+                  "the account settles successfully");
+            if (runtime) {
+                CHECK(did.fail_records == 1 && did.markers == 1
+                      && did.node_state == NGX_AUTOCERT_REQ_ISSUED,
+                      "issued, and counted against the host");
+            } else {
+                CHECK(did.metrics == 1 && backoff[1].fails == i + 1
+                      && backoff[1].next_eligible == T0 + (60 << i),
+                      "each time a longer wait");
+            }
+        }
+
+        order = claimed(runtime, 0);
+        backoff[1].fails = 3;
+        backoff[1].next_eligible = T0 + 240;
+        have_pair(90 * DAY);
+        pair.chain_ends = T0;
+        ngx_autocert_order_issued(order, NGX_OK);
+        is_published();
+        CHECK(did.fail_records == 0, "not due: nothing counted");
+        CHECK(runtime || (backoff[1].fails == 0
+                          && backoff[1].next_eligible == 0),
+              "not due: the wait ends");
     }
 }
 
@@ -2327,6 +2408,24 @@ test_walk_files(void)
               : rec.key.len == 0, "with its validity, or no key is read");
     }
 
+    for (i = 0; i < 2; i++) {
+        at = i ? "a chain that has ended" : "a chain that ends early";
+        walk_to(0);
+        have_pair(89 * DAY);
+        pair.chain_ends = T0 + (i ? -3600 : 3 * DAY);
+        CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item) == NGX_OK
+              && walk_item.not_before == pair.not_before
+              && walk_item.not_after == pair.chain_ends
+              && walk_item.leaf_after == pair.not_after,
+              "is judged by both ends");
+        ngx_memzero(&rec, sizeof(rec));
+        CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
+              == NGX_OK
+              && rec.header.not_after == pair.chain_ends
+              && rec.header.leaf_after == pair.not_after,
+              "and read with them");
+    }
+
     at = "a runtime name evicted since the walk began";
     walk_to(NGX_AUTOCERT_REQ_ISSUED);
     have_pair(DAY);
@@ -2367,9 +2466,10 @@ test_walk_files(void)
 }
 
 
-/* The store has a certificate that starts `age` after ours. */
+/* The store has a certificate that starts `age` after ours. Its path ends in
+ * `left` seconds, the leaf in `leaf` seconds if that is not 0. */
 static void
-walk_import(time_t age, time_t left)
+walk_import_path(time_t age, time_t left, time_t leaf)
 {
     ngx_str_t                   key = ngx_string("KEY");
     ngx_str_t                   chain = ngx_string("CHAIN");
@@ -2378,12 +2478,70 @@ walk_import(time_t age, time_t left)
     ngx_memzero(&rec, sizeof(rec));
     rec.header.not_before = pair.not_before + age;
     rec.header.not_after = T0 + left;
+    rec.header.leaf_after = leaf != 0 ? T0 + leaf : 0;
     ngx_memset(rec.header.generation, 'g', sizeof(rec.header.generation));
     rec.key = key;
     rec.chain = chain;
     import_header = &rec.header;
     ngx_autocert_walk_callbacks.import(&cycle, &walk_item, &rec);
     import_header = NULL;
+}
+
+
+static void
+walk_import(time_t age, time_t left)
+{
+    walk_import_path(age, left, 0);
+}
+
+
+/* Pairs and records with a chain that ends before the leaf. */
+static void
+test_walk_import_path(void)
+{
+    ngx_uint_t  i;
+
+    static const struct {
+        const char  *name;
+        time_t       age;               /* of our pair, which lives 90 days */
+        time_t       ours;              /* our path; 0: ends with the leaf */
+        time_t       newer, theirs, leaf;
+        unsigned     imports;
+    } cases[] = {
+        { "ours ended and held, a newer one is due", DAY, -3600,
+          DAY / 2, 4 * 3600, 0, 0 },
+        { "ours ended and held, a newer one is not due", DAY, -3600,
+          DAY / 2, 89 * DAY, 0, 1 },
+        { "ours ended and held, a newer one is held", DAY, -3600,
+          DAY / 2, 3 * DAY, 89 * DAY, 1 },
+        { "ours ended and held, an older one is not due", DAY, -3600,
+          -DAY, 70 * DAY, 0, 0 },
+        { "ours ended, one second of hold left", 2 * DAY - 1, -3600,
+          -DAY, 70 * DAY, 0, 0 },
+        { "ours ended, the hold is over", 2 * DAY, -3600,
+          -DAY, 70 * DAY, 0, 1 },
+        { "the record has ended", 3 * DAY, -3600,
+          DAY, 0, 88 * DAY, 0 },
+        { "the same leaf, repaired in the store", DAY, 3 * DAY,
+          0, 89 * DAY, 0, 1 },
+        { "the same leaf, repaired here", DAY, 0,
+          0, 3 * DAY, 89 * DAY, 0 }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        at = cases[i].name;
+        walk_to(0);
+        have_pair(90 * DAY - cases[i].age);
+        pair.chain_ends = cases[i].ours != 0 ? T0 + cases[i].ours : 0;
+        walk_import_path(cases[i].newer, cases[i].theirs, cases[i].leaf);
+        CHECK(did.imports == cases[i].imports
+              && did.told_taken == cases[i].imports, "taken or left");
+        if (cases[i].imports) {
+            CHECK(path_ends() == T0 + cases[i].theirs, "with its path");
+            walk_import_path(0, cases[i].theirs, cases[i].leaf);
+            CHECK(did.imports == 1, "once");
+        }
+    }
 }
 
 
@@ -2701,9 +2859,11 @@ main(int argc, char **argv)
     test_gate();
     test_busy_wait();
     test_short_pair();
+    test_short_chain();
     test_tell();
     test_may_commit();
     test_success();
+    test_success_still_due();
     test_publish();
     test_failure();
     test_parked();
@@ -2721,6 +2881,7 @@ main(int argc, char **argv)
     test_walk_names();
     test_walk_files();
     test_walk_import();
+    test_walk_import_path();
     test_answer_teardown();
     test_copied_name_busy();
 
