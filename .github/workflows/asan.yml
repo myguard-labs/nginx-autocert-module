@@ -1,4 +1,4 @@
-# sync-sha: 768e9bfdccddc8c8653180c9f9cf788306fd1fed1647ba8b9b11a94e0c794b36
+# sync-sha: e8bc2e9acb077944f33b270c436dee4c1fe83afc15d6c730e13e1055e87aa78b
 name: ASan
 
 # Manual ASan+UBSan soak — 30s mixed-load soak of the HTTP-01 serve path with an
@@ -52,11 +52,35 @@ jobs:
         with:
           packages: >-
             build-essential ccache curl libpcre2-dev libssl-dev pkg-config wget
-            zlib1g-dev
+            zlib1g-dev openssl python3 python3-cryptography redis-server
           ccache-key: asan
 
       - name: Build ASan+UBSan nginx + autocert module (dynamic, AUTOCERT_TEST=1)
         run: bash ci/tools/ci-build.sh asan
+
+      # The script deletes the directory of a case that passed, so the reports
+      # go to one of their own and any file there fails the step.
+      - name: Shared store reload cases under ASan+UBSan
+        run: |
+          reports="$GITHUB_WORKSPACE/asan-kv"
+          rm -rf "$reports"
+          mkdir -p "$reports"
+          cases="reload-with-master reload-single-process"
+          cases+=" reload-single-process-observer-disabled"
+          cases+=" reload-single-process-observer-reenabled"
+          cases+=" reload-single-process-in-handshake"
+          cases+=" reload-single-process-in-lookup"
+          rc=0
+          ASAN_OPTIONS="detect_leaks=1:log_path=$reports/asan" \
+          UBSAN_OPTIONS="print_stacktrace=1:log_path=$reports/ubsan" \
+          SERVER_BIN="$GITHUB_WORKSPACE/nginx-${NGINX_VERSION}/objs/nginx" \
+          CASES="$cases" \
+            bash ci/tests/e2e/shared-store-client.sh || rc=$?
+          if [ -n "$(ls -A "$reports")" ]; then
+              cat "$reports"/*
+              exit 1
+          fi
+          exit "$rc"
 
       - name: Soak harness regression controls
         env:

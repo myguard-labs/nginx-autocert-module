@@ -227,6 +227,20 @@ want_entry "missing default at reload" "$STORE/shared-store.key" absent
 [ "$(workers)" = "$before" ] || fail "missing default at reload: other workers"
 echo "PASS uid $ME: a reload with its default key missing is refused"
 
+# Another spelling of the same store path names the same key.
+refused=1
+for spelling in "$STORE/" "$D//autocert" "$D/./autocert" "$D\\\\autocert"; do
+    conf "autocert_store_path $spelling;"
+    kill -HUP "$PID"
+    refused=$((refused + 1))
+    wait_count "$refused" 'is missing; restore it before reloading'
+    serves "respelled store path $spelling"
+    want_count "respelled store path $spelling" "$n" "$STARTED"
+    want_entry "respelled store path $spelling" "$STORE/shared-store.key" absent
+done
+conf
+echo "PASS uid $ME: no spelling of the store path hides a missing default key"
+
 # A key file that cannot be used also refuses the reload.
 ln -s "$D/moved" "$STORE/shared-store.key"
 kill -HUP "$PID"
@@ -370,8 +384,9 @@ stop "store directory repaired"
 echo "PASS uid $ME: nginx runs without a key file and makes it at a reload"
 
 # Two starts at once on one store, and where their secrets are in memory:
-# only in the master and in worker 0. The script starts nginx itself, because
-# only a parent may read the memory of another process everywhere.
+# only in the master and in worker 0. The script starts nginx itself: where
+# ptrace is restricted, an ancestor may still read a process of its own user.
+# A root run has workers of another user and needs CAP_SYS_PTRACE for them.
 new_case memory
 conf "autocert_shared_store_password_file $D/password;
     proxy_cache_path $D/cache keys_zone=c:1m;" "worker_processes 3;"
@@ -380,7 +395,7 @@ conf "autocert_shared_store_password_file $D/password;
 sed "s/127.0.0.1:$PORT;/127.0.0.1:$PORT2;/; s,$D/nginx.pid,$D/2.pid,
     s,$D/error.log,$D/2.log," "$D/nginx.conf" >"$D/2.conf"
 PYTHONDONTWRITEBYTECODE=1 python3 - "$SERVER_BIN" "$D" >"$D/out" 2>&1 <<'PY' \
-    || fail "secrets in memory"
+    || { grep '^secrets in memory: ' "$D/out" || true; fail "secrets in memory"; }
 import base64
 import hashlib
 import hmac
@@ -431,6 +446,14 @@ def search(mem, start, end, secrets):
 
 def holds(pid, secrets):
     """Which of the secrets are in the writable memory of a process."""
+    try:
+        return scan(pid, secrets)
+    except PermissionError as err:
+        sys.exit(f"secrets in memory: {err}: CAP_SYS_PTRACE is needed to read "
+                 "the memory of this nginx process")
+
+
+def scan(pid, secrets):
     found = set()
     with open(f"/proc/{pid}/maps", encoding="ascii") as f:
         maps = [line.split() for line in f]
@@ -473,11 +496,12 @@ if search(probe, 0, len(probe.getvalue()), {"probe": b"boundary"})[0] != {"probe
     sys.exit("the search misses a secret that lies across two pieces")
 
 left_out = set()
-masters = [subprocess.Popen([server, "-p", top, "-e", f"{top}/{log}",
-                             "-c", f"{top}/{conf}"])
-           for conf, log in (("nginx.conf", "error.log"), ("2.conf", "2.log"))]
+masters = []
 failed = False
 try:
+    for conf, log in (("nginx.conf", "error.log"), ("2.conf", "2.log")):
+        masters.append(subprocess.Popen(
+            [server, "-p", top, "-e", f"{top}/{log}", "-c", f"{top}/{conf}"]))
     wait_for(masters)
     with open(f"{top}/autocert/shared-store.key", "rb") as f:
         secret = base64.b64decode(f.read())

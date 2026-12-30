@@ -442,9 +442,12 @@ certificate nearer expiry can be renewed without a claim. With
 Restart nginx to resume local issuance after that reload.
 
 A shared retry hold remains after reload. After fixing the cause, an
-administrator can use `redis-cli DEL <prefix>:v1:claim:<id>` on the hold key
-in the configured Redis database. Confirm the value is `hold` before deleting
-it, since this key also represents an active renewal claim.
+administrator can remove the hold key `<prefix>:v1:claim:<id>` in the
+configured Redis database. The same key also represents an active renewal
+claim, so check and delete it in one step. This deletes it only when its value
+is `hold`, and prints 1 if it did and 0 if not:
+
+    redis-cli EVAL "if redis.call('get',KEYS[1])=='hold' then return redis.call('del',KEYS[1]) end return 0" 1 '<prefix>:v1:claim:<id>'
 
 ### Key types
 

@@ -515,12 +515,8 @@ ngx_autocert_seal_stage_path(ngx_str_t *path)
     end = start + path->len;
 
     for (p = start; p < end; p++) {
-        if (*p == '/'
-#if (NGX_WIN32)
-            || *p == '\\'
-#endif
-           )
-        {
+        /* ngx_autocert_normalize_seps() folds '\\' on every platform. */
+        if (*p == '/' || *p == '\\') {
             len = p - start;
             if (len == sizeof(NGX_AUTOCERT_SEAL_STAGE_DIR) - 1
 #if (NGX_WIN32)
