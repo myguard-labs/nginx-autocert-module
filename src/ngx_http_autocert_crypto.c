@@ -1825,6 +1825,17 @@ ngx_http_autocert_path_end(const ngx_http_autocert_path_t *path,
 }
 
 
+/* One key: the same bits under the same algorithm and parameters. The bits do
+ * not show the hash that an RSA-PSS key may be restricted to. A key that cannot
+ * be compared counts as another one. */
+static ngx_uint_t
+ngx_http_autocert_same_key(X509 *a, X509 *b)
+{
+    return X509_PUBKEY_eq(X509_get_X509_PUBKEY(a), X509_get_X509_PUBKEY(b))
+           == 1;
+}
+
+
 /* The issuer of `cert` in `chain`: of several, one that signed it before one
  * that did not, then the one with the best `path`, see path_better for `valid`.
  * A lone issuer is taken on its name, so a key type that cannot be verified
@@ -1867,9 +1878,8 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
         if (first == -1) {
             first = i;
         } else if (one_key
-                   && ASN1_STRING_cmp(X509_get0_pubkey_bitstr(x),
-                          X509_get0_pubkey_bitstr(sk_X509_value(chain, first)))
-                      != 0)
+                   && !ngx_http_autocert_same_key(x,
+                          sk_X509_value(chain, first)))
         {
             one_key = 0;
         }
@@ -1890,9 +1900,8 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
                     continue;
                 }
                 /* The same key as in a cross-signed `best` signed too. */
-                if (ASN1_STRING_cmp(X509_get0_pubkey_bitstr(x),
-                           X509_get0_pubkey_bitstr(sk_X509_value(chain, best)))
-                       != 0)
+                if (!ngx_http_autocert_same_key(x,
+                        sk_X509_value(chain, best)))
                 {
                     continue;
                 }

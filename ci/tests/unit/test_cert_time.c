@@ -2053,6 +2053,26 @@ check_chain_verifies(const char *cert_path, const chain_cert_t *root,
 }
 
 
+/* Keep the key bits of `x` and name another curve for them. */
+static void
+set_other_key_params(X509 *x)
+{
+    int                   len;
+    X509_PUBKEY          *pub = X509_get_X509_PUBKEY(x);
+    unsigned char        *copy;
+    const unsigned char  *bits;
+
+    if (X509_PUBKEY_get0_param(NULL, &bits, &len, NULL, pub) != 1
+        || (copy = OPENSSL_memdup(bits, len)) == NULL
+        || X509_PUBKEY_set0_param(pub,
+               OBJ_nid2obj(NID_X9_62_id_ecPublicKey), V_ASN1_OBJECT,
+               OBJ_nid2obj(NID_secp521r1), copy, len) != 1)
+    {
+        abort();
+    }
+}
+
+
 /* The issuer of the leaf when the checks run out before a proven root. */
 static void
 check_root_without_checks(time_t now, EVP_PKEY *key)
@@ -2074,63 +2094,73 @@ check_root_without_checks(time_t now, EVP_PKEY *key)
         ngx_uint_t     checks;
         int            best;
         ngx_uint_t     unsigned_leaf;   /* no key of the chain signed it */
+        /* the proven root has the key bits under other parameters */
+        ngx_uint_t      other_params;
     } cases[] = {
         { "an unchecked issuer that ends first goes before a proven root",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 0, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 0, 0, 0 },
         { "the order of the unchecked issuers does not matter",
           { { "*I", "R", -99 * DAYS, 60 * DAYS },
             { "I", "R", -99 * DAYS, 20 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0, 0 },
         { "a proven root with another key does not hide an early issuer",
           { { "*I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 0, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 0, 0, 0 },
         { "one that ended before counts too",
           { { "*I", "R", -99 * DAYS, 60 * DAYS },
             { "*I", "R", -99 * DAYS, -1 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0, 0 },
         { "a lone issuer with another key counts beside a proven root",
           { { "J", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 1, 0, 0 },
         { "a proven root ends the path if all have its key",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, -1, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, -1, 0, 0 },
         { "a key that was checked and did not sign cannot end the path",
           { { "*I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 1, 0, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 1, 0, 0, 0 },
         { "of a refuted and an unchecked issuer the first to end counts",
           { { "*I", "R", -99 * DAYS, 20 * DAYS },
             { "I", "R", -99 * DAYS, 60 * DAYS },
-            { "J", "J", -99 * DAYS, 5 * DAYS } }, 1, 0, 0 },
+            { "J", "J", -99 * DAYS, 5 * DAYS } }, 1, 0, 0, 0 },
         { "the last check that finds the signer decides",
           { { "I", "R", -99 * DAYS, 60 * DAYS },
             { "*I", "R", -99 * DAYS, 20 * DAYS },
-            { "J", "J", -99 * DAYS, 5 * DAYS } }, 1, 0, 0 },
+            { "J", "J", -99 * DAYS, 5 * DAYS } }, 1, 0, 0, 0 },
         { "with the checks left the longest of the refuted counts",
           { { "*I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "J", "J", -99 * DAYS, 5 * DAYS } }, 2, 1, 0 },
+            { "J", "J", -99 * DAYS, 5 * DAYS } }, 2, 1, 0, 0 },
         { "a proven root with the key of a known signer ends the path",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, -1, 0 },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, -1, 0, 0 },
         { "a proven root with another key than a known signer is no issuer",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 2, 0, 0 },
+            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 2, 0, 0, 0 },
         { "the last check still refutes a proven root",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 3, 0, 0 },
+            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 3, 0, 0, 0 },
         { "a root that did not sign speaks for others with its key",
           { { "I", "I", -99 * DAYS, 5 * DAYS },
             { "I", "R", -99 * DAYS, 20 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, 1, 1 }
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, 1, 1, 0 },
+        { "a proven root with other key parameters does not end the path",
+          { { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "I", "R", -99 * DAYS, 60 * DAYS },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, 0, 0, 1 },
+        { "nor beside a known signer with the same key bits",
+          { { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, 0, 0, 1 }
     };
 
     leaf = make_chain_cert(&below, now, key, 1);
@@ -2143,6 +2173,9 @@ check_root_without_checks(time_t now, EVP_PKEY *key)
 
             if (chain == NULL || sk_X509_push(chain, x) == 0) {
                 abort();
+            }
+            if (cases[i].other_params && j == 2) {
+                set_other_key_params(x);
             }
             path[j].end = path[j].valid_end = X509_get0_notAfter(x);
             path[j].self = NGX_AUTOCERT_SELF_UNKNOWN;
