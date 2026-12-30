@@ -6617,6 +6617,227 @@ done:
          "order side keeps a working stored one");
 }
 
+/* What the walk through the shared store needs from the rest of the driver. */
+#include "../../../src/ngx_autocert_order.h"
+#include "../../../src/ngx_autocert_shared_store.h"
+typedef struct { int unused; } ngx_autocert_ca_state_t;
+static ngx_autocert_order_t *ngx_autocert_order;
+static ngx_autocert_ca_state_t *ngx_autocert_ca_states;
+static ngx_uint_t ngx_autocert_ca_states_n;
+static time_t ngx_autocert_sched_due_at;
+static ngx_autocert_conf_t walk_conf;
+static ngx_str_t walk_taken;    /* the chain of the last import */
+static unsigned walk_imports;
+
+ngx_int_t
+ngx_autocert_get_conf(ngx_cycle_t *c, ngx_autocert_conf_t *out)
+{
+    (void) c;
+    *out = walk_conf;
+    return NGX_OK;
+}
+
+static ngx_int_t
+ngx_autocert_order_storable(ngx_autocert_order_t *order)
+{
+    (void) order;
+    return NGX_OK;
+}
+
+ngx_int_t
+ngx_autocert_order_import(ngx_autocert_order_t *order, ngx_str_t *key,
+    ngx_str_t *chain)
+{
+    CHECK(order->on_store == ngx_autocert_order_storable && key->len != 0);
+    walk_taken = *chain;
+    walk_imports++;
+    return NGX_OK;
+}
+
+static void
+ngx_autocert_runtime_marker_write(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_str_t *host)
+{
+    (void) c; (void) acf; (void) host;
+    CHECK(0);                   /* no runtime name here */
+}
+
+static ngx_int_t
+ngx_autocert_name_due(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, time_t *next_at)
+{
+    (void) c; (void) acf; (void) name; (void) key_type; (void) next_at;
+    return 1;
+}
+
+static void
+ngx_autocert_backoff_record(ngx_autocert_ca_state_t *state, ngx_uint_t index,
+    ngx_uint_t success)
+{
+    (void) state; (void) index; (void) success;
+}
+
+static void
+ngx_autocert_sched_tighten(void)
+{
+}
+
+#define ngx_autocert_close(fd) close(fd)     /* undefined above */
+#include "walk.inc"
+#undef ngx_autocert_close
+
+/* This pair as a record of the store. Free the result, which holds the key. */
+static BIO *
+walk_record(ngx_autocert_seal_record_t *rec, issued_t *pair)
+{
+    BIO *bio = BIO_new(BIO_s_mem());
+    char *data;
+
+    CHECK(bio != NULL && PEM_write_bio_PrivateKey(bio, pair->key, NULL, NULL,
+                                                  0, NULL, NULL) == 1);
+    ngx_memzero(rec, sizeof(*rec));
+    rec->key.len = (size_t) BIO_get_mem_data(bio, &data);
+    rec->key.data = (u_char *) data;
+    rec->chain = pair->chain;
+    return bio;
+}
+
+/* The walk gets this pair from the store, with dates that say that it starts
+ * `age` seconds from now. Returns whether it was taken. */
+static unsigned
+walk_import(ngx_autocert_shared_item_t *item, issued_t *pair, time_t age)
+{
+    ngx_autocert_seal_record_t rec;
+    BIO *bio = walk_record(&rec, pair);
+
+    rec.header.not_before = ngx_time() + age;
+    rec.header.not_after = ngx_time() + 1800;
+    walk_imports = 0;
+    ngx_autocert_walk_import(&cycle, item, &rec);
+    CHECK(walk_imports == 0 || walk_taken.data == pair->chain.data);
+    BIO_free(bio);
+    return walk_imports;
+}
+
+/*
+ * The stored pair passes every check of the files, but no server can present
+ * it: its key is too small for the security level. The walk has to take a
+ * certificate that works, and no other one that is refused.
+ */
+static void
+check_walk_refused(EVP_PKEY *rsa)
+{
+    ngx_autocert_seal_header_t header;
+    ngx_autocert_walk_name_t name;
+    ngx_autocert_shared_item_t item;
+    ngx_autocert_seal_record_t rec;
+    ngx_autocert_ca_entry_t ca;
+    ngx_pool_t *pool = ngx_create_pool(4096, &log_object);
+    EVP_PKEY *small = EVP_RSA_gen(512), *other = EVP_RSA_gen(512);
+    ngx_log_t *log = cycle.log;
+    SSL_CTX *lax = SSL_CTX_new(TLS_method());
+    ngx_conf_t cf;
+    issued_t good, bad;
+    X509 *cert;
+    BIO *bio;
+    u_char path[NGX_MAX_PATH], key_path[NGX_MAX_PATH];
+
+    CHECK(pool != NULL && small != NULL && other != NULL && lax != NULL);
+    SSL_CTX_set_security_level(lax, 0);
+    ngx_memzero(&cf, sizeof(cf));
+    cf.pool = pool;
+    cycle.log = &connection_log;
+    ngx_memzero(&ca, sizeof(ca));
+    ngx_memzero(&name, sizeof(name));
+    ngx_memzero(&item, sizeof(item));
+    ngx_memzero(&walk_conf, sizeof(walk_conf));
+    walk_conf.path = ctx.path;
+    walk_conf.serve = &ctx;
+    walk_conf.renew_before = 600;
+    name.ca = &ca;
+    name.key_type = NGX_HTTP_AUTOCERT_KEY_RSA2048;
+    item.name = str(REFUSED_HOST);
+    item.rsa = 1;
+    item.data = &name;
+
+    cert = issued_leaf(rsa, 401, 0);
+    issued_pem(&good, cert, rsa, NGX_HTTP_AUTOCERT_KEY_RSA2048);
+    X509_free(cert);
+    cert = issued_leaf(other, 402, 0);
+    issued_pem(&bad, cert, other, NGX_HTTP_AUTOCERT_KEY_RSA2048);
+    X509_free(cert);
+
+    check_step = "walk: ours is refused";
+    store_pair(1, small, 403, 0);
+    CHECK(ngx_autocert_walk_check(&cycle, &walk_conf, &item, path, key_path,
+                                  &header) == NGX_OK);
+    CHECK(ngx_autocert_walk_local(&cycle, &item) == NGX_DECLINED);
+    CHECK(strstr(last_error, "as the TLS library refuses it") != NULL);
+    CHECK(ERR_peek_error() == 0);
+
+    check_step = "walk: ours is refused, the record works";
+    CHECK(walk_import(&item, &good, 0) == 1);
+    CHECK(walk_import(&item, &good, -365 * 86400) == 1);
+
+    check_step = "walk: both are refused";
+    CHECK(walk_import(&item, &bad, 0) == 0);
+
+    check_step = "walk: no answer";
+    fail_ssl_new = 1;
+    CHECK(ngx_autocert_walk_local(&cycle, &item) == NGX_ERROR);
+    CHECK(walk_import(&item, &good, 0) == 0);
+    fail_ssl_new = 0;
+    fail_pool = 1;
+    CHECK(ngx_autocert_walk_local(&cycle, &item) == NGX_ERROR);
+    fail_pool = 0;
+
+    check_step = "walk: ours works";
+    store_pair(1, rsa, 404, 0);
+    CHECK(ngx_autocert_walk_local(&cycle, &item) == NGX_OK);
+    CHECK(walk_import(&item, &good, -365 * 86400) == 0);
+    ngx_memzero(&rec, sizeof(rec));
+    CHECK(ngx_autocert_walk_load(&cycle, &item, pool, &rec) == NGX_OK);
+    CHECK(rec.header.not_after == item.not_after && rec.key.len != 0);
+    ngx_http_autocert_cleanse(&rec.key);
+
+    /* One server that refuses a pair is enough. So a host goes from a refused
+     * pair to one that all servers take, and never back. */
+    check_step = "walk: one of two servers refuses ours";
+    serve_context(&cf, lax, REFUSED_HOST, NULL);
+    store_pair(1, small, 405, 0);
+    CHECK(ngx_autocert_walk_local(&cycle, &item) == NGX_DECLINED);
+    CHECK(walk_import(&item, &good, -365 * 86400) == 1);
+    CHECK(walk_import(&item, &bad, 0) == 0);
+
+    check_step = "walk: one of two servers refuses the record";
+    store_pair(1, rsa, 406, 0);
+    CHECK(ngx_autocert_walk_local(&cycle, &item) == NGX_OK);
+    bio = walk_record(&rec, &bad);
+    CHECK(ngx_autocert_walk_ask(&cycle, &walk_conf, &item, &rec)
+          == NGX_DECLINED);
+    BIO_free(bio);
+
+    check_step = "walk: the only server takes the small key";
+    ngx_memmove(ctx.contexts->elts,
+                (ngx_autocert_serve_context_t *) ctx.contexts->elts + 1,
+                sizeof(ngx_autocert_serve_context_t));
+    ctx.contexts->nelts = 1;
+    store_pair(1, small, 407, 0);
+    CHECK(ngx_autocert_walk_local(&cycle, &item) == NGX_OK);
+
+    check_step = NULL;
+    cycle.log = log;
+    ctx.contexts->nelts = 0;            /* their names are in this pool */
+    ngx_destroy_pool(pool);
+    SSL_CTX_free(lax);
+    EVP_PKEY_free(small);
+    EVP_PKEY_free(other);
+    BIO_free(good.bio);
+    BIO_free(bad.bio);
+    puts("PASS walk: a refused pair gives way to one that works, and to no "
+         "other");
+}
+
 /*
  * MAGNOLIA-LEAF-NOT-SERVED, order side: a restarted server has only the store,
  * so a pair the TLS library refuses may not replace a stored one that works.
@@ -6761,6 +6982,7 @@ check_replaceable(void)
     CHECK(rename(away, path) == 0);
 
     check_replaceable_pq();
+    check_walk_refused(rsa);
 
     check_step = NULL;
     connection_log.log_level = 0;

@@ -1579,6 +1579,47 @@ test_failure_count(void)
 }
 
 
+/* A value of another type is damage; any other error is no answer. */
+static void
+test_other_type(void)
+{
+    static const struct {
+        const char  *error;
+        ngx_int_t    result;
+    } cases[] = {
+        { "WRONGTYPE no string", ORDER },
+        { "WRONGTYPES no string", NGX_AUTOCERT_SHARED_DOWN },
+        { "NOPERM no permission", NGX_AUTOCERT_SHARED_DOWN },
+    };
+    unsigned  i;
+
+    for (i = 0; i < 3; i++) {
+        start();
+        claim();
+        answer_claim(1, 0);
+        answer_error(cases[i].error);
+        answer_nil();
+        CHECK(calls == 1 && (ngx_int_t) result == cases[i].result,
+              "\"%s\" gave %u", cases[i].error, result);
+        stop();
+    }
+
+    /* it turns up where the record was to go: again, over it */
+    start();
+    claimed(NULL);
+    publish(NGX_OK);
+    answer_int(0);
+    TRACE("cgfpg");
+    answer_error("WRONGTYPE no string");
+    TRACE("cgfpgp");
+    CHECK(reqs[5].argc == 9 && last_is(7, "1") && ARG(5, 8).len == 0
+          && ARG(5, 4).len == 0, "not bound to an empty value");
+    answer_int(1);
+    TRACE("cgfpgpd");
+    stop();
+}
+
+
 static void
 test_conflict(void)
 {
@@ -2596,11 +2637,13 @@ typedef struct {
     ngx_str_t   key;
     ngx_str_t   record;             /* data NULL: none */
     unsigned    imports;
+    unsigned    other_type;         /* the value is no string */
 } site_t;
 
 static site_t     sites[HOSTS];
 static unsigned   nsites, lists, locals, loads, imports, uploads, refuse_load;
 static time_t     load_shift;       /* our files changed since local() */
+static time_t     leaf_shift;       /* only the leaf did */
 static size_t     load_size;
 static long       random_value;
 
@@ -2740,7 +2783,7 @@ walk_load(void *data, ngx_autocert_shared_item_t *item, ngx_pool_t *pool,
     memcpy(rec->key.data, key_pem.data, key_pem.len);
     rec->header.not_before = s->local + load_shift;
     rec->header.not_after = local_until(s) + load_shift;
-    rec->header.leaf_after = s->leaf;
+    rec->header.leaf_after = s->leaf + leaf_shift;
 
     return NGX_OK;
 }
@@ -2788,6 +2831,7 @@ walk_start(unsigned n)
     nsites = n;
     lists = locals = loads = imports = uploads = refuse_load = 0;
     load_shift = 0;
+    leaf_shift = 0;
     load_size = 32;
     random_value = 0;
 
@@ -2868,7 +2912,9 @@ walk_reply(void)
 
     case 'l':
         s = site_of(&r->argv[3]);
-        if (s->record.data == NULL) {
+        if (s->other_type) {
+            answer_error("WRONGTYPE Operation against a key");
+        } else if (s->record.data == NULL) {
             answer_nil();
         } else {
             answer_value(NGX_AUTOCERT_KV_BULK, s->record.data,
@@ -2881,7 +2927,8 @@ walk_reply(void)
     case 'p':
         s = site_of(&r->argv[3]);
         uploads++;
-        if ((s->record.data != NULL) != (r->argv[7].data[0] == '1')
+        if ((s->record.data != NULL || s->other_type)
+            != (r->argv[7].data[0] == '1')
             || !part_is(s, 0, 11, &r->argv[8])
             || !part_is(s, 11, 16, &r->argv[4]))
         {
@@ -2889,6 +2936,7 @@ walk_reply(void)
             break;
         }
         set_record(s, &r->argv[5]);
+        s->other_type = 0;
         answer_int(1);
         break;
 
@@ -3343,15 +3391,15 @@ test_walk_outage(void)
     store(1, NEW);
     random_value = 20 * SECOND;
     walk_run(5 * SECOND);
-    TRACE("b");
+    TRACE("bl");                    /* the whole record of the one that is ours */
     is_down = 1;
     walk_run(2 * SECOND);
     store(1, 0);
     is_down = 0;
     walk_run(2 * SECOND);
-    TRACE("bb");
+    TRACE("blb");
     walk_run(JITTER);
-    TRACE("bblplp");
+    TRACE("blblplp");
     stop();
 
     /* between two walks */
@@ -3388,14 +3436,34 @@ test_walk_refused(void)
         stop();
     }
 
-    /* one value of another type does not stop the other names */
+    /* one value that cannot be read does not stop the other names */
+    walk_start(2);
+    sites[0].local = sites[1].local = NEW;
+    walk_until(2);
+    answer_error("NOPERM no permission");
+    walk_run(SECOND);
+    TRACE("bllp");
+    CHECK(uploads == 1 && sites[1].record.data != NULL, "no record");
+    stop();
+
+    /* of another type, it is uploaded over like a missing one */
     walk_start(2);
     sites[0].local = sites[1].local = NEW;
     walk_until(2);
     answer_error("WRONGTYPE no string");
     walk_run(SECOND);
-    TRACE("bllp");
-    CHECK(sites[1].record.data != NULL, "no record");
+    TRACE("blplp");
+    CHECK(uploads == 2 && sites[1].record.data != NULL, "no upload");
+    stop();
+
+    /* a value of another type in the store is repaired */
+    walk_start(1);
+    sites[0].local = NEW;
+    sites[0].other_type = 1;
+    walk_run(SECOND);
+    TRACE("blp");
+    CHECK(uploads == 1 && !sites[0].other_type && sites[0].record.data != NULL,
+          "value of another type stays");
     stop();
 
     /* answers of another shape */
@@ -3494,10 +3562,20 @@ test_walk_records(void)
         walk_run(SECOND);
         TRACE("bllp");
         CHECK(uploads == 1
-              && ngx_memcmp(ARG(1, 3).data, sites[i].key.data,
-                            sites[i].key.len) == 0, "not record %u", i);
+              && ngx_memcmp(ARG(1, 3).data, sites[(i + 2) % 3].key.data,
+                            sites[i].key.len) == 0, "not record %u",
+              (i + 2) % 3);
         stop();
     }
+
+    /* a name that needs its upload anyway does not take the look */
+    walk_start(2);
+    sites[0].local = sites[1].local = NEW;
+    store(1, NEW);
+    sites[1].record.data[sites[1].record.len - 1] ^= 1;
+    walk_run(SECOND);
+    CHECK(uploads == 2, "%u uploads, requests \"%s\"", uploads, trace());
+    stop();
 
     /* damaged, and we have nothing better */
     walk_start(1);
@@ -3602,6 +3680,16 @@ test_walk_driver(void)
     walk_run(SECOND);
     TRACE("bl");
     CHECK(loads == 1, "%u loads", loads);
+    stop();
+
+    /* only the leaf is another one */
+    walk_start(1);
+    sites[0].local = NEW;
+    sites[0].leaf = NEW + 100 * DAY;
+    leaf_shift = DAY;
+    walk_run(SECOND);
+    TRACE("bl");
+    CHECK(loads == 1 && uploads == 0, "%u uploads", uploads);
     stop();
 
     walk_start(1);
@@ -3958,6 +4046,7 @@ main(void)
     test_walk_no_memory();
     test_walk_destroy();
     test_fleet();
+    test_other_type();
 
     if (failures != 0) {
         printf("%u of %u checks failed\n", failures, checks);

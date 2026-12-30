@@ -239,11 +239,14 @@ static ngx_str_t  ngx_autocert_shared_success_script = ngx_string(
     "if redis.call('get',KEYS[1])~=ARGV[1] then return 0 end "
     "redis.call('del',KEYS[1],KEYS[2]) return 1");
 
-/* 11 to 26 is the generation, see NGX_AUTOCERT_SHARED_SEEN */
+/* 11 to 26 is the generation, see NGX_AUTOCERT_SHARED_SEEN. A value that is not
+ * a string counts as empty, as in ngx_autocert_shared_record_value(). */
 static ngx_str_t  ngx_autocert_shared_publish_script = ngx_string(
     "if redis.call('exists',KEYS[1])~=tonumber(ARGV[4]) then return 0 end "
-    "if redis.call('getrange',KEYS[1],0,10)~=ARGV[5] then return 0 end "
-    "if redis.call('getrange',KEYS[1],11,26)~=ARGV[1] then return 0 end "
+    "local v=redis.pcall('getrange',KEYS[1],0,26) "
+    "if type(v)=='table' then "
+    "if v.err:sub(1,9)~='WRONGTYPE' then return v end v='' end "
+    "if v:sub(1,11)~=ARGV[5] or v:sub(12)~=ARGV[1] then return 0 end "
     "redis.call('set',KEYS[1],ARGV[2],'PX',ARGV[3]) return 1");
 
 /* A header is 51 bytes. "": no record, or a value that is not a string. */
@@ -252,10 +255,11 @@ static ngx_str_t  ngx_autocert_shared_headers_script = ngx_string(
     "local v=redis.pcall('getrange',KEYS[i],0,50) "
     "r[i]=type(v)=='string' and v or '' end return r");
 
-/* As GET, but a huge value does not reach the client's limit for a reply. */
+/* As GET, but a huge value does not reach the client's limit for a reply. With
+ * pcall the error keeps its code in every version of Redis. */
 static ngx_str_t  ngx_autocert_shared_look_script = ngx_string(
     "if redis.call('exists',KEYS[1])==0 then return false end "
-    "return redis.call('getrange',KEYS[1],0,ARGV[1])");
+    "return redis.pcall('getrange',KEYS[1],0,ARGV[1])");
 
 static ngx_str_t  ngx_autocert_shared_ttl =
     ngx_string(ngx_value(NGX_AUTOCERT_SHARED_TTL));
@@ -496,6 +500,33 @@ ngx_autocert_shared_answer(ngx_autocert_shared_t *sh, ngx_int_t rc,
     }
 
     return &reply->value;
+}
+
+
+/*
+ * The answer to a request for a record. A value that is not a string is damage:
+ * no version of the module stores one. It counts as an empty record, which the
+ * publish script replaces if it is still there.
+ */
+static ngx_autocert_kv_value_t *
+ngx_autocert_shared_record_value(ngx_autocert_shared_t *sh, ngx_int_t rc,
+    ngx_autocert_kv_reply_t *reply)
+{
+    ngx_str_t  code;
+
+    if (rc == NGX_OK && reply->value.type == NGX_AUTOCERT_KV_ERROR) {
+        code = ngx_autocert_kv_error_code(&reply->value);
+
+        if (code.len == sizeof("WRONGTYPE") - 1
+            && ngx_memcmp(code.data, "WRONGTYPE", code.len) == 0)
+        {
+            reply->value.type = NGX_AUTOCERT_KV_BULK;
+            reply->value.nil = 0;
+            reply->value.str.len = 0;
+        }
+    }
+
+    return ngx_autocert_shared_answer(sh, rc, reply);
 }
 
 
@@ -862,7 +893,7 @@ ngx_autocert_shared_record_handler(void *data, ngx_int_t rc,
     }
 
     job = sh->job;
-    value = ngx_autocert_shared_answer(sh, rc, reply);
+    value = ngx_autocert_shared_record_value(sh, rc, reply);
 
     /* Only the owner of the claim needs the record. */
     if (job->rc == NGX_AUTOCERT_SHARED_ORDER) {
@@ -1372,7 +1403,7 @@ ngx_autocert_shared_reread_handler(void *data, ngx_int_t rc,
     better = 0;
     verdict = NGX_AUTOCERT_SHARED_DOWN;
 
-    value = ngx_autocert_shared_answer(sh, rc, reply);
+    value = ngx_autocert_shared_record_value(sh, rc, reply);
 
     if (value != NULL) {
         pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, sh->log);
@@ -2263,6 +2294,18 @@ ngx_autocert_shared_walk_ours(ngx_autocert_shared_item_t *item)
 }
 
 
+/* The validity of our own pair, as local() gave it. */
+static void
+ngx_autocert_shared_walk_dates(ngx_autocert_shared_item_t *item,
+    ngx_autocert_seal_header_t *local)
+{
+    ngx_memzero(local, sizeof(ngx_autocert_seal_header_t));
+    local->not_before = item->not_before;
+    local->not_after = item->not_after;
+    local->leaf_after = item->leaf_after;
+}
+
+
 /* What to do about a name, from the validity of its record in the store. */
 static ngx_uint_t
 ngx_autocert_shared_walk_judge(ngx_autocert_shared_t *sh,
@@ -2271,10 +2314,7 @@ ngx_autocert_shared_walk_judge(ngx_autocert_shared_t *sh,
     ngx_autocert_seal_header_t  local;
 
     if (item->valid) {
-        ngx_memzero(&local, sizeof(ngx_autocert_seal_header_t));
-        local.not_before = item->not_before;
-        local.not_after = item->not_after;
-        local.leaf_after = item->leaf_after;
+        ngx_autocert_shared_walk_dates(item, &local);
 
         if (ngx_autocert_shared_same(header, &local)) {
             return 0;
@@ -2313,10 +2353,10 @@ ngx_autocert_shared_headers_handler(void *data, ngx_int_t rc,
 {
     ngx_autocert_shared_t       *sh = data;
 
-    ngx_uint_t                   i, n, whole;
+    ngx_uint_t                   i, n, same;
     ngx_autocert_kv_value_t     *value;
     ngx_autocert_seal_header_t   header;
-    ngx_autocert_shared_item_t  *item;
+    ngx_autocert_shared_item_t  *item, *whole = NULL;
     ngx_autocert_shared_walk_t  *w;
 
     if (rc == NGX_ABORT) {
@@ -2339,13 +2379,7 @@ ngx_autocert_shared_headers_handler(void *data, ngx_int_t rc,
         return;
     }
 
-    /*
-     * A header does not show damage behind it. Of each batch, open one record
-     * that seems to be ours as well.
-     */
-    whole = w->first + (ngx_uint_t) ngx_random() % (w->next - w->first);
-
-    for (i = w->first, n = 0; i < w->next; i++) {
+    for (i = w->first, n = 0, same = 0; i < w->next; i++) {
         item = &w->items[i];
 
         if (!item->asked) {
@@ -2363,9 +2397,9 @@ ngx_autocert_shared_headers_handler(void *data, ngx_int_t rc,
         case NGX_AUTOCERT_SEAL_OK:
             item->todo = ngx_autocert_shared_walk_judge(sh, item, &header);
             if (item->todo == 0 && ngx_autocert_shared_walk_ours(item)
-                && i == whole)
+                && (ngx_uint_t) ngx_random() % ++same == 0)
             {
-                item->todo = NGX_AUTOCERT_SHARED_FETCH;
+                whole = item;           /* each with the same chance */
             }
             break;
 
@@ -2377,6 +2411,14 @@ ngx_autocert_shared_headers_handler(void *data, ngx_int_t rc,
         default:                        /* a later format */
             break;
         }
+    }
+
+    /*
+     * A header does not show damage behind it. Of each batch, open one record
+     * that seems to be ours as well.
+     */
+    if (whole != NULL) {
+        whole->todo = NGX_AUTOCERT_SHARED_FETCH;
     }
 
     w->phase = NGX_AUTOCERT_SHARED_FETCH;
@@ -2486,6 +2528,7 @@ ngx_autocert_shared_walk_upload(ngx_autocert_shared_t *sh, ngx_pool_t *pool,
 {
     ngx_str_t                    out;
     ngx_autocert_seal_rc_e       rc;
+    ngx_autocert_seal_header_t   judged;
     ngx_autocert_seal_record_t   rec;
     ngx_autocert_shared_item_t  *item = sh->walk.item;
 
@@ -2496,9 +2539,9 @@ ngx_autocert_shared_walk_upload(ngx_autocert_shared_t *sh, ngx_pool_t *pool,
     }
 
     rec.name = item->name;
+    ngx_autocert_shared_walk_dates(item, &judged);
 
-    if (rec.header.not_before == item->not_before
-        && rec.header.not_after == item->not_after
+    if (ngx_autocert_shared_same(&rec.header, &judged)
         && rec.header.not_after > ngx_time())
     {
         rc = ngx_autocert_seal(pool, &sh->keys, NGX_AUTOCERT_SEAL_CERT,
@@ -2561,7 +2604,7 @@ ngx_autocert_shared_look_handler(void *data, ngx_int_t rc,
         return;
     }
 
-    value = ngx_autocert_shared_answer(sh, rc, reply);
+    value = ngx_autocert_shared_record_value(sh, rc, reply);
     if (value == NULL) {
         /* perhaps only this value; the other names go on */
         ngx_autocert_shared_walk_next(sh);

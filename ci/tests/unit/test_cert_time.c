@@ -1992,7 +1992,10 @@ check_read_alloc_failure(const char *name, const char *cert_path,
             retried += (rc == NGX_ERROR);
             if (rc == NGX_ABORT
                 || (rc == NGX_OK
-                    && (out != want || info.key_id != good.key_id)))
+                    && (out != want || info.key_id != good.key_id
+                        || info.started != good.started
+                        || info.not_before != good.not_before
+                        || info.not_after != good.not_after)))
             {
                 if (wrong++ == 0) {
                     fprintf(stderr, "allocation %d: rc %d, off by %ld, "
@@ -2011,6 +2014,121 @@ check_read_alloc_failure(const char *name, const char *cert_path,
     }
 
     test_cert_alloc_fail_quiet = 0;
+}
+
+
+/* The same chain in memory gives the same answer as its file, and an allocation
+ * that fails gives no other one. */
+static void
+check_chain_in_memory(const char *name, const char *cert_path)
+{
+    int                            n, retried = 0, wrong = 0;
+    char                           msg[200];
+    u_char                         buf[16384];
+    FILE                          *f = fopen(cert_path, "rb");
+    time_t                         out = 0, want = 0;
+    ngx_int_t                      rc = NGX_ABORT;
+    ngx_str_t                      pem = { 0, buf };
+    ngx_http_autocert_leaf_info_t  info, good;
+
+    if (f != NULL) {
+        pem.len = fread(buf, 1, sizeof(buf), f);
+        fclose(f);
+    }
+
+    ngx_memzero(&good, sizeof(good));
+    if (pem.len == 0 || pem.len == sizeof(buf)
+        || ngx_http_autocert_cert_not_after(cert_path, &want, &good, NULL,
+                                            NULL, &test_log)
+           != NGX_OK)
+    {
+        CHECK(0, "read the chain for the comparison");
+        return;
+    }
+
+    for (n = 1; n < 100000; n++) {
+        out = 0;
+        ngx_memzero(&info, sizeof(info));
+        test_cert_alloc_fail_calls = 0;
+        test_cert_alloc_fail_armed = n;
+        rc = ngx_http_autocert_chain_not_after(&pem, &out, &info);
+        test_cert_alloc_fail_armed = 0;
+        if (test_cert_alloc_fail_calls == 0) {
+            break;                      /* the read makes fewer than n */
+        }
+        retried += (rc == NGX_ERROR);
+        wrong += (rc == NGX_ABORT
+                  || (rc == NGX_OK
+                      && (out != want || info.key_id != good.key_id
+                          || info.started != good.started
+                          || info.not_before != good.not_before
+                          || info.not_after != good.not_after)));
+        wrong += (ERR_peek_error() != 0);
+        ERR_clear_error();
+    }
+    test_cert_alloc_fail_calls = 0;
+
+    snprintf(msg, sizeof(msg), "%s: the chain in memory reads as its file "
+             "(%d wrong)", name, wrong);
+    CHECK(rc == NGX_OK && out == want && retried > 0 && wrong == 0
+          && info.key_id == good.key_id && info.started == good.started
+          && info.not_before == good.not_before
+          && info.not_after == good.not_after, msg);
+}
+
+
+/* Text that is no chain has no dates. */
+static void
+test_chain_in_memory_malformed(void)
+{
+    static const char *const       texts[] = {
+        "", "no PEM\n",
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    };
+    char                           two[8192];
+    BIO                           *bio = BIO_new(BIO_s_mem());
+    X509                          *x;
+    char                          *data;
+    long                           len;
+    size_t                         i;
+    time_t                         out;
+    EVP_PKEY                      *key = gen_ec_key();
+    ngx_str_t                      pem;
+    ngx_http_autocert_leaf_info_t  info;
+    static const chain_cert_t      leaf = { "leaf", "I", -10 * DAYS,
+                                            80 * DAYS };
+
+    for (i = 0; i < sizeof(texts) / sizeof(texts[0]); i++) {
+        pem.data = (u_char *) texts[i];
+        pem.len = strlen(texts[i]);
+        CHECK(ngx_http_autocert_chain_not_after(&pem, &out, &info)
+              == NGX_ABORT && ERR_peek_error() == 0,
+              "a chain without a leaf is refused");
+    }
+
+    if (key == NULL || bio == NULL) {
+        CHECK(0, "a leaf in memory");
+        goto done;
+    }
+
+    x = make_chain_cert(&leaf, time(NULL), key, 1);
+    CHECK(PEM_write_bio_X509(bio, x) == 1, "wrote the leaf to memory");
+    X509_free(x);
+    len = BIO_get_mem_data(bio, &data);
+    CHECK(len > 0 && (size_t) len < sizeof(two) - 200, "the leaf fits");
+    snprintf(two, sizeof(two), "%.*s%s", (int) len, data, texts[2]);
+
+    pem.data = (u_char *) two;
+    pem.len = (size_t) len;
+    CHECK(ngx_http_autocert_chain_not_after(&pem, &out, NULL) == NGX_OK,
+          "a leaf alone is a chain, and its details are optional");
+    pem.len = strlen(two);
+    CHECK(ngx_http_autocert_chain_not_after(&pem, &out, &info) == NGX_ABORT
+          && ERR_peek_error() == 0, "a damaged intermediate is refused");
+
+done:
+    BIO_free(bio);
+    EVP_PKEY_free(key);
 }
 
 
@@ -2236,6 +2354,8 @@ test_cert_chain_end(void)
         check_read_alloc_failure(cases[i].name, cert, key_path,
                                  now + cases[i].end);
 
+        check_chain_in_memory(cases[i].name, cert);
+
         if (strcmp(cases[i].name,
                    "ended certificate above the longer issuer") == 0)
         {
@@ -2406,6 +2526,7 @@ main(void)
     test_cmp_current_time_zero_is_rejected();
     test_cert_pair_check();
     test_cert_chain_end();
+    test_chain_in_memory_malformed();
     check_certid_alloc_failure();
 
     if (failures) {

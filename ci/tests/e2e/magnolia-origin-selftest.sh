@@ -20,7 +20,7 @@ expect() {
     rc=$?
     case "$out" in
         "second-origin allowance $two is still needed") got=needed ;;
-        "::warning::second-origin allowance $two is no longer needed"*) got=needless ;;
+        "::warning::second-origin allowance $two is not used by the certificate and renewalInfo URLs;"*) got=needless ;;
         "::warning::second-origin allowance not checked"*) got=unchecked ;;
         *) got=unknown ;;
     esac
