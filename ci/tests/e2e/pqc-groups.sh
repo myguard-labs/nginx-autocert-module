@@ -336,24 +336,43 @@ check 'ACME ALPN without SNI fails without an ordinary leaf' \
     "$port_b" - 13 P-256 internal auto acme-tls/1
 stop
 
-for directive in 'ssl_ecdh_curve secp384r1;' 'ssl_conf_command Groups P-384;' \
-                 'ssl_conf_command Curves P-384;'; do
-    for scope in http server; do
-        if [[ $scope = http ]]; then
-            begin_config "$candidate_so" "$opt_in $directive"
-            vhost override "listen 127.0.0.1:$port_a ssl;"
-        else
-            begin_config "$candidate_so" "$opt_in"
-            vhost override "listen 127.0.0.1:$port_a ssl;" "$directive"
-        fi
-        printf '}\n' >> "$conf"
-        start "$candidate" bootstrap secp384r1
-        check "$scope $directive" \
-            "$port_a" override.example.test 13 "P-384:$hybrid" secp384r1 override
-        grep -Fq 'key exchange unchanged, as ssl_ecdh_curve or ssl_conf_command sets the groups' "$log" "$prefix/server.out" || fail "$scope $directive status"
-        stop
+# Groups set by a directive win under the default policy and under "hybrid".
+# openssl.cnf sets no groups here, or it would keep the default on its own.
+server_cnf=/dev/null
+for policy in '' "$opt_in"; do
+    for directive in 'ssl_ecdh_curve secp384r1;' 'ssl_conf_command Groups P-384;' \
+                     'ssl_conf_command Curves P-384;' \
+                     'ssl_conf_command ECDHParameters P-384;'; do
+        for scope in http server; do
+            label="${policy:-implicit auto} $scope $directive"
+            if [[ $scope = http ]]; then
+                begin_config "$candidate_so" "$policy $directive"
+                vhost override "listen 127.0.0.1:$port_a ssl;"
+            else
+                begin_config "$candidate_so" "$policy"
+                vhost override "listen 127.0.0.1:$port_a ssl;" "$directive"
+            fi
+            printf '}\n' >> "$conf"
+            start "$candidate" bootstrap secp384r1
+            check "$label" \
+                "$port_a" override.example.test 13 "P-384:$hybrid" secp384r1 override
+            grep -Fq 'key exchange unchanged, as ssl_ecdh_curve or ssl_conf_command sets the groups' "$log" "$prefix/server.out" || fail "$label status"
+            stop
+        done
     done
 done
+
+# These ECDHParameters values set no group, so the default still applies.
+for value in automatic +AutoMatic; do
+    begin_config "$candidate_so" "ssl_conf_command ECDHParameters $value;"
+    vhost auto "listen 127.0.0.1:$port_a ssl;"
+    printf '}\n' >> "$conf"
+    start "$candidate" bootstrap "$classical"
+    check "default with ECDHParameters $value" \
+        "$port_a" auto.example.test 13 "$both" "$hybrid" auto
+    stop
+done
+server_cnf=$prefix/openssl.cnf
 
 begin_config "$candidate_so" "$opt_in"
 vhost tls12 "listen 127.0.0.1:$port_a ssl;" 'ssl_protocols TLSv1.2;'

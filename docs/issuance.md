@@ -395,8 +395,9 @@ Rules:
 
 - `require` must never fall back to classical for a managed certificate. This is
   why it is refused when it cannot be enforced.
-- An `ssl_ecdh_curve` other than `auto`, or `ssl_conf_command Groups` or
-  `Curves`, must win over `auto` and `hybrid`.
+- An `ssl_ecdh_curve` other than `auto`, or `ssl_conf_command Groups`,
+  `Curves` or `ECDHParameters`, must win over `auto` and `hybrid`.
+  `ECDHParameters automatic` and `+automatic` set no group and do not count.
 - A PQC order has a lower priority than an ordinary renewal. While it waits on a
   timer it must release the order slot, and it must not send a second `newOrder`
   when it goes on (`ngx_autocert_order_pause`).

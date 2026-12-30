@@ -1245,7 +1245,8 @@ contexts (`system_default`). `auto` keeps those groups and says
 
 The preference follows the SNI-selected server, or the listener default without
 SNI. TLS 1.2 is unchanged. A non-`auto` `ssl_ecdh_curve`, or `ssl_conf_command
-Groups`/`Curves`, on the listener default or the selected server wins, also when
+Groups`/`Curves`/`ECDHParameters` (except the value `automatic` or
+`+automatic`), on the listener default or the selected server wins, also when
 inherited from `http`. Unsupported backends, `autocert_pqc off` and unmanaged
 servers keep their groups. `off` does not turn off hybrid groups you or the
 backend already enabled. At `notice`, the module says per server block and CA

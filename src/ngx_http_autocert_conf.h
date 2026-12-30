@@ -83,6 +83,17 @@ ngx_http_autocert_pqc_operator_groups(const ngx_str_t *curve,
             {
                 return 1;
             }
+
+            /* The old name sets one group. "automatic" sets nothing. */
+            if (ngx_strcasecmp(cmd[i].key.data,
+                               (u_char *) "ECDHParameters") == 0
+                && ngx_strcasecmp(cmd[i].value.data,
+                                  (u_char *) "automatic") != 0
+                && ngx_strcasecmp(cmd[i].value.data,
+                                  (u_char *) "+automatic") != 0)
+            {
+                return 1;
+            }
         }
     }
 
