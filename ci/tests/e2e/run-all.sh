@@ -241,7 +241,7 @@ bash "$HERE/prefix-guard-selftest.sh" >/dev/null || {
 # Likewise the static guard, the Docker cleanup's ownership rules, and the
 # division over shards and ports.
 for check in e2e-guard.sh e2e-reap-selftest.sh shard-selftest.sh \
-    magnolia-origin-selftest.sh; do
+    magnolia-origin-selftest.sh magnolia-handshake-selftest.sh; do
     out="$(bash "$HERE/$check" 2>&1)" || {
         printf '%s\n' "$out" >&2
         echo "$check failed; refusing to run the suite" >&2

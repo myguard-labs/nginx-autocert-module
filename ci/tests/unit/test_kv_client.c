@@ -188,6 +188,7 @@ static size_t      input_len, input_pos, input_chunk;
 static int         input_closed;
 static ssize_t     send_result;           /* 0: take all; else returned once */
 static size_t      send_chunk;            /* 0: all of it */
+static int         send_once;             /* 1: one piece; then 2: NGX_AGAIN */
 
 static ssize_t
 srv_send(ngx_connection_t *c, u_char *buf, size_t size)
@@ -202,6 +203,10 @@ srv_send(ngx_connection_t *c, u_char *buf, size_t size)
         return n;
     }
 
+    if (send_once == 2) {
+        return NGX_AGAIN;
+    }
+
     if (send_chunk != 0 && size > send_chunk) {
         size = send_chunk;
     }
@@ -209,6 +214,7 @@ srv_send(ngx_connection_t *c, u_char *buf, size_t size)
     assert(wire_len + size <= sizeof(wire));
     memcpy(wire + wire_len, buf, size);
     wire_len += size;
+    send_once *= 2;
 
     return size;
 }
@@ -424,6 +430,7 @@ reset(void)
     input_closed = 0;
     send_result = 0;
     send_chunk = 0;
+    send_once = 0;
     start_mode = 0;
     name_rc = NGX_OK;
     name_done = 0;
@@ -810,7 +817,10 @@ test_lost_connection(void)
     readable();
     CHECK(get(kv, &r) == NGX_OK, "queued");
     send_chunk = 4;
+    send_once = 1;
+    wire_len = 0;
     advance(0);
+    CHECK(wire_len == 4, "only the first piece went out: %zu", wire_len);
     input_closed = 1;
     readable();
     CHECK(r.calls == 1 && r.rc == NGX_ERROR, "failed");
