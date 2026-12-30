@@ -1,4 +1,4 @@
-# sync-sha: 072504fff07ffa2adb98f9a8ddb6869584b233b9730f872f31aa06628f7b17a9
+# sync-sha: f35b1034ad1d75428f0feb61ec20bf5e315c7314c0b340e9f49da0fb0c8facbc
 name: Windows build
 
 # Native Windows port gate (W17). Proves the module compiles and links on
@@ -1240,6 +1240,11 @@ jobs:
           try {
             Start-Instance 'system1' 8110 $true
             Wait-Line 'system1' $armed
+
+            # The driver gives its lock file rights of its own.
+            if (-not (Get-Acl "$root/store/.driver.lock").AreAccessRulesProtected) {
+              throw "the lock file takes rights from the store directory"
+            }
 
             # The test is void if the task did not run as LocalSystem.
             $id = Get-MasterId 'system1'

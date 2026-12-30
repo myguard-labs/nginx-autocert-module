@@ -856,7 +856,8 @@ bash "$WORKSPACE/ci/tests/unit/extract_win32_shim.sh"
 	# shellcheck source=ci/tests/unit/lib/slice.sh
 	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
 	src="$WORKSPACE/src/ngx_http_autocert_module.c"
-	for fn in ngx_http_autocert_scratch ngx_http_autocert_sni_server \
+	for fn in ngx_http_autocert_scratch ngx_http_autocert_regex_match \
+		ngx_http_autocert_sni_server \
 		ngx_http_autocert_server_answers ngx_http_autocert_listener_answers \
 		ngx_http_autocert_ip_tls443; do
 		start=$(slice_find_start "$src" "$fn")

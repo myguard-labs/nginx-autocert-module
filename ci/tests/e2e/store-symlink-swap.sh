@@ -38,7 +38,7 @@ PREFIX="${PREFIX:-/tmp/ac-symswap}"
 ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14071:-14071}}"
-DNS_NAME="ac-ss-dns-$$"
+DNS_NAME="ac-ss-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15571:-15571}}"
 NAME="symswap.example.com"
 

@@ -121,8 +121,9 @@ On every change it runs:
   findings show on the pull request and not only in the weekly soak.
   Both jobs install a Redis server and set `SHARED_STORE_REDIS=1`, so the Lua
   scripts of the shared store run against it. Without Redis the job fails.
-- **End-to-end tests** of nginx against the Pebble test CA. The cases run one
-  after another because their port ranges overlap.
+- **End-to-end tests** of nginx against the Pebble test CA, divided over three
+  jobs by measured duration (`ci/tests/e2e/weights.tsv`). The job "e2e shards
+  complete" is red unless every case ran exactly once and none failed.
 
 The daily run does Validation only, to catch changes in the runner toolchain.
 The Monday run also builds against the stable nginx version, which moves once
@@ -139,8 +140,9 @@ assertions then have to flip, which shows that they are wired to something.
 
 Local equivalent: `bash ci/tests/unit/run.sh` (add `SHARED_STORE_REDIS=1` to
 run the Lua scripts, which needs `redis-server`; add `SANITIZE=1` for ASan and
-UBSan), `bash ci/tests/e2e/run-all.sh` with `SERVER_BIN` set (needs Docker for
-Pebble and `redis-server` for the shared store cases).
+UBSan), `bash ci/tests/e2e/run-all.sh` with `SERVER_BIN` and
+`NGX_BUILD_DIR` set (needs Docker for Pebble and `redis-server` for the shared
+store cases; `AC_E2E_SHARD=1/3` runs one of three parts).
 
 ## `security-scanners.yml`
 
@@ -219,7 +221,7 @@ Never runs on pull requests. It holds the slow checks:
 | coverage | measures test coverage; no threshold, and a failure does not fail the run |
 | e2e-angie | the Pebble end-to-end tests on Angie |
 | build-clang | clang builds of nginx and Angie, dynamic and static, a dynamic nginx build with `-flto` under GCC and clang (checking that the objects really hold LTO code), module load and unit tests |
-| e2e-clang | the Pebble tests on the clang build; it waits for `e2e-angie` only so their ports do not collide |
+| e2e-clang | the Pebble tests on the clang build; it waits for `e2e-angie` so that the host does not run two suites at once |
 
 Clang and LTO builds are supported and have to work. No performance promise is
 made for either. Why these builds are checked here and not on every pull

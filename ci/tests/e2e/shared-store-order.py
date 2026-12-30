@@ -721,6 +721,10 @@ def redis_stopped(ca, c):
     wait_for("the finalize of the holder", lambda: c.orders.finalizes)
     a = Host(c, "a", [name], key=key).start()
     a.wait_log(BUSY.format(name))
+    # Stop Redis shortly before the retry: the list reads of the host time out
+    # 5 s after that, and a store that is down takes no retry.
+    again = re.findall(re.escape(BUSY.format(name)) + r" (\d+)", a.log())[-1]
+    time.sleep(max(0, int(again) - 2 - time.time()))
     c.redis.pause()
     queued = f'autocert: shared store claim of "{name}" queued'
     expect(a.count(queued) == 1, "the retry queued before Redis was stopped")
