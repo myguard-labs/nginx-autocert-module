@@ -383,8 +383,9 @@ static int ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg);
 static ngx_int_t ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now);
 static ngx_int_t ngx_autocert_slot_validity(ngx_autocert_slot_t *sl);
 static ngx_int_t ngx_autocert_slot_path(ngx_autocert_slot_t *sl);
-static ngx_uint_t ngx_autocert_prefer_valid_path(ngx_autocert_cert_t *cert,
-    ngx_uint_t usable, ngx_str_t *host, time_t now, ngx_log_t *log);
+static ngx_uint_t ngx_autocert_prefer_valid_path(SSL *ssl_conn,
+    ngx_autocert_cert_t *cert, ngx_uint_t usable, ngx_str_t *host, time_t now,
+    ngx_log_t *log);
 static const char *ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key,
     ngx_uint_t *final);
 /*
@@ -2115,8 +2116,8 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
             return 1;                     /* no usable leaf -> bootstrap */
         }
 
-        usable = ngx_autocert_prefer_valid_path(cert, usable, &host, now,
-                                                c->log);
+        usable = ngx_autocert_prefer_valid_path(ssl_conn, cert, usable, &host,
+                                                now, c->log);
 
         /*
          * Install EVERY selected slot (EC and/or RSA) on this connection so the
@@ -2322,17 +2323,98 @@ ngx_autocert_slot_path(ngx_autocert_slot_t *sl)
 }
 
 
+/* Do both sides have a cipher that a key of this type authenticates? */
+static ngx_uint_t
+ngx_autocert_client_auth(SSL *ssl_conn, int auth)
+{
+    int                    i, j;
+    uint32_t               id;
+    const SSL_CIPHER      *cipher;
+    STACK_OF(SSL_CIPHER)  *server, *client;
+
+    server = SSL_get_ciphers(ssl_conn);
+    client = SSL_get_client_ciphers(ssl_conn);
+
+    for (i = 0; i < sk_SSL_CIPHER_num(server); i++) {
+        cipher = sk_SSL_CIPHER_value(server, i);
+
+        if (SSL_CIPHER_get_auth_nid(cipher) != auth) {
+            continue;
+        }
+
+        id = SSL_CIPHER_get_id(cipher);
+
+        for (j = 0; j < sk_SSL_CIPHER_num(client); j++) {
+            if (SSL_CIPHER_get_id(sk_SSL_CIPHER_value(client, j)) == id) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
 /*
- * Of the usable classical slots, keep those whose whole path is valid now. If
- * there is none, keep them all: a client that has the newer root does not need
- * an ended cross-signed certificate, and the alternative is the self-signed
- * bootstrap certificate. That is logged once per loaded certificate.
+ * Of `slots`, those that OpenSSL can select for this client. SSL_check_chain()
+ * reports what its own choice depends on. TLS 1.3 needs a shared signature
+ * scheme for the key (EE_SIGNATURE). TLS 1.2 and older need a shared signature
+ * algorithm (SIGN), the curve of an EC key (EE_PARAM) and a cipher for the key;
+ * there EE_SIGNATURE is about the signature on the leaf, which decides only for
+ * a client that sends signature_algorithms_cert. That case is not looked at.
  */
 static ngx_uint_t
-ngx_autocert_prefer_valid_path(ngx_autocert_cert_t *cert, ngx_uint_t usable,
-    ngx_str_t *host, time_t now, ngx_log_t *log)
+ngx_autocert_client_slots(SSL *ssl_conn, ngx_autocert_cert_t *cert,
+    ngx_uint_t slots)
 {
-    ngx_uint_t            s, valid;
+    int                   rv, need;
+    ngx_uint_t            s, tls13, found;
+    ngx_autocert_slot_t  *sl;
+
+    tls13 = SSL_version(ssl_conn) == TLS1_3_VERSION;
+    need = tls13 ? CERT_PKEY_EE_SIGNATURE
+                 : CERT_PKEY_SIGN | CERT_PKEY_EE_PARAM;
+    found = 0;
+
+    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+        if (!(slots & ((ngx_uint_t) 1U << s))) {
+            continue;
+        }
+
+        sl = &cert->slots[s];
+
+        /* The probe leaves the error queue as it found it. */
+        ERR_set_mark();
+        rv = SSL_check_chain(ssl_conn, sl->cert, sl->key, sl->chain);
+        ERR_pop_to_mark();
+
+        if ((rv & need) == need
+            && (tls13
+                || ngx_autocert_client_auth(ssl_conn,
+                                            s == NGX_AUTOCERT_SLOT_RSA
+                                            ? NID_auth_rsa : NID_auth_ecdsa)))
+        {
+            found |= (ngx_uint_t) 1U << s;
+        }
+    }
+
+    return found;
+}
+
+
+/*
+ * Of the usable classical slots, keep those whose whole path is valid now. A
+ * client that can use none of them gets the others that it can use, and if no
+ * path is valid, all are kept: a client that has the newer root does not need
+ * an ended cross-signed certificate, and the alternative is a failed handshake
+ * or the self-signed bootstrap certificate. That is logged once per loaded
+ * certificate.
+ */
+static ngx_uint_t
+ngx_autocert_prefer_valid_path(SSL *ssl_conn, ngx_autocert_cert_t *cert,
+    ngx_uint_t usable, ngx_str_t *host, time_t now, ngx_log_t *log)
+{
+    ngx_uint_t            s, valid, ended;
     ngx_autocert_slot_t  *sl;
 
     valid = 0;
@@ -2345,14 +2427,31 @@ ngx_autocert_prefer_valid_path(ngx_autocert_cert_t *cert, ngx_uint_t usable,
         }
     }
 
-    if (valid != 0) {
+    ended = usable & ~valid;
+
+    if (ended == 0) {
         return valid;
+    }
+
+    if (valid != 0) {
+        if (ngx_autocert_client_slots(ssl_conn, cert, valid) != 0) {
+            return valid;
+        }
+
+        ended = ngx_autocert_client_slots(ssl_conn, cert, ended);
+
+        if (ended == 0) {
+            return valid;
+        }
+
+        /* Not next to the valid ones: for TLS 1.2 OpenSSL can pick an RSA
+         * cipher for a client that accepts no RSA signature, and then fail. */
     }
 
     for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
         sl = &cert->slots[s];
 
-        if (!(usable & ((ngx_uint_t) 1U << s)) || sl->path_logged) {
+        if (!(ended & ((ngx_uint_t) 1U << s)) || sl->path_logged) {
             continue;
         }
 
@@ -2364,7 +2463,7 @@ ngx_autocert_prefer_valid_path(ngx_autocert_cert_t *cert, ngx_uint_t usable,
                       host, s);
     }
 
-    return usable;
+    return ended;
 }
 
 

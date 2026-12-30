@@ -486,8 +486,9 @@ sends an intermediate that has ended, the next order waits as after a failed
 one.
 
 With an EC and an RSA certificate for a name, the server offers only those whose
-whole chain is valid now. If no chain is valid, it still serves them and logs one
-error for each certificate it loaded.
+whole chain is valid now. A client that can use only a certificate whose chain has
+ended still gets that one, and the server logs the error. If no chain is valid, it
+still serves them and logs one error for each certificate it loaded.
 
 If the CA advertises ACME Renewal Information (ARI), its suggested window can
 bring renewal forward for EC, RSA and separately issued ML-DSA-65 certificates.

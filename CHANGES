@@ -28,6 +28,15 @@ Changes unreleased
        a PQ order profile cannot work with it, and "autocert_pqc hybrid" warns
        when the library lacks the group.
 
+    *) Bugfix: classical renewal looked only at the expiry of the leaf. A
+       certificate is now renewed before the first certificate of its chain
+       that clients need expires.
+
+    *) Bugfix: with an EC and an RSA certificate for a name, one whose chain
+       had expired could be served although the other was valid. If no chain
+       is valid, or the client can use only the certificate with the expired
+       chain, that certificate is still served and an error is logged.
+
     *) Bugfix: a "Retry-After" on a successful answer for an unfinished
        order, challenge or authorization was ignored: the module asked again
        after one second. Such a wait now counts for at most 300 seconds, and
