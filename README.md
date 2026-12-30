@@ -1240,17 +1240,19 @@ This needs OpenSSL support and the ClientHello hook (stock nginx 1.29.2+ or Angi
 OpenSSL's built-in `DEFAULT` list, so classical clients can still connect.
 
 The two modes differ when `openssl.cnf` sets `Groups` or `Curves` for all TLS
-contexts (`system_default`). `auto` keeps those groups and reports
-`tls=unchanged(openssl-conf-groups)`. `hybrid` replaces them.
+contexts (`system_default`). `auto` keeps those groups and says
+`key exchange unchanged, as openssl.cnf sets the groups`. `hybrid` replaces them.
 
 The preference follows the SNI-selected server, or the listener default without
 SNI. TLS 1.2 is unchanged. A non-`auto` `ssl_ecdh_curve`, or `ssl_conf_command
 Groups`/`Curves`, on the listener default or the selected server wins, also when
 inherited from `http`. Unsupported backends, `autocert_pqc off` and unmanaged
 servers keep their groups. `off` does not turn off hybrid groups you or the
-backend already enabled. At `notice`, the module reports the configuration per
-server and CA group, not the algorithms of a connection. Group selection does
-not change the CA directory or `autocert_profile`, and needs no PQ certificate.
+backend already enabled. At `notice`, the module says per server block and CA
+group which key exchange it prefers and which certificate type it orders, and
+why. A server line names its listen addresses and config line. It reports the
+configuration, not the algorithms of a connection. Group selection does not
+change the CA directory or `autocert_profile`, and needs no PQ certificate.
 In everything else, `hybrid` works like `auto`, also for account key rollover.
 
 ### `require`

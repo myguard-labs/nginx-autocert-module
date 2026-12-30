@@ -234,7 +234,7 @@ compare_classical() {
     # Offer X25519 first. With TLS 1.2, the backend fixture must still win.
     check "$run TLS 1.2 on auto SNI" \
         "$port_a" auto.example.test 12 X25519:P-256 "$classical" auto
-    grep -Fq 'acme=classic(classic-profile)' "$log" "$prefix/server.out" || fail "$run classic profile status"
+    grep -Eq 'acme=classic[(]classic-profile[)]|as autocert_profile is set' "$log" "$prefix/server.out" || fail "$run classic profile status"
 }
 
 mixed_config "$baseline_so" ''
@@ -259,7 +259,7 @@ for policy in '' 'autocert_pqc auto;'; do
         "$port_a" auto.example.test 13 "$both" "$classical" auto
     check "candidate ${policy:-implicit auto} keeps OpenSSL groups without SNI" \
         "$port_b" - 13 "$both" "$classical" bootstrap
-    grep -Fq 'mode=auto tls=unchanged(openssl-conf-groups)' "$log" "$prefix/server.out" \
+    grep -Fq '(autocert_pqc auto): key exchange unchanged, as openssl.cnf sets the groups' "$log" "$prefix/server.out" \
         || fail "candidate ${policy:-implicit auto} openssl.cnf status"
     stop
 done
@@ -269,7 +269,7 @@ done
 server_cnf=/dev/null
 mixed_config "$baseline_so" ''
 start "$baseline" unmanaged "$classical"
-if grep -Fq 'mode=auto tls=hybrid-groups-configured' "$log" "$prefix/server.out"; then
+if grep -Eq 'tls=hybrid-groups-configured|TLS 1[.]3 prefers the post-quantum' "$log" "$prefix/server.out"; then
     fail 'baseline already configures hybrid groups by default'
 fi
 stop
@@ -277,7 +277,7 @@ for policy in '' 'autocert_pqc auto;'; do
     label="candidate ${policy:-implicit auto} without openssl.cnf groups"
     mixed_config "$candidate_so" '' "$policy"
     start "$candidate" unmanaged "$classical"
-    grep -Fq 'mode=auto tls=hybrid-groups-configured' "$log" "$prefix/server.out" \
+    grep -Fq '(autocert_pqc auto): TLS 1.3 prefers the post-quantum hybrid key exchange X25519MLKEM768' "$log" "$prefix/server.out" \
         || fail "$label status"
     check "$label, SNI" "$port_a" auto.example.test 13 "$both" "$hybrid" auto
     check "$label, no SNI" "$port_b" - 13 "$both" "$hybrid" bootstrap
@@ -290,7 +290,7 @@ server_cnf=$prefix/openssl.cnf
 opt_in='autocert_pqc hybrid;'
 mixed_config "$candidate_so" "$opt_in $seed" '' 'autocert_pqc auto;'
 start "$candidate" unmanaged "$classical"
-grep -Fq 'mode=hybrid tls=hybrid-groups-configured' "$log" "$prefix/server.out" || fail "candidate hybrid status"
+grep -Fq '(autocert_pqc hybrid): TLS 1.3 prefers the post-quantum hybrid key exchange X25519MLKEM768' "$log" "$prefix/server.out" || fail "candidate hybrid status"
 preferred || fail "candidate hybrid SNI on unmanaged-default listener"
 printf 'PASS candidate hybrid SNI on unmanaged-default listener (%s)\n' "$(<"$probe_log")"
 check 'candidate hybrid default without SNI' "$port_b" - 13 "$both" "$hybrid" bootstrap
@@ -350,7 +350,7 @@ for directive in 'ssl_ecdh_curve secp384r1;' 'ssl_conf_command Groups P-384;' \
         start "$candidate" bootstrap secp384r1
         check "$scope $directive" \
             "$port_a" override.example.test 13 "P-384:$hybrid" secp384r1 override
-        grep -Fq 'tls=unchanged(operator-groups)' "$log" "$prefix/server.out" || fail "$scope $directive status"
+        grep -Fq 'key exchange unchanged, as ssl_ecdh_curve or ssl_conf_command sets the groups' "$log" "$prefix/server.out" || fail "$scope $directive status"
         stop
     done
 done
@@ -360,7 +360,7 @@ vhost tls12 "listen 127.0.0.1:$port_a ssl;" 'ssl_protocols TLSv1.2;'
 printf '}\n' >> "$conf"
 start "$candidate" bootstrap "$classical" 12
 check 'TLS 1.2-only auto server' "$port_a" tls12.example.test 12 X25519:P-256 "$classical" tls12
-grep -Fq 'tls=unchanged(tls13-disabled)' "$log" "$prefix/server.out" || fail "TLS 1.2-only policy status"
+grep -Fq 'key exchange unchanged, as TLS 1.3 is disabled' "$log" "$prefix/server.out" || fail "TLS 1.2-only policy status"
 stop
 
 mixed_config "$candidate_so" 'autocert_pqc require;'
@@ -374,7 +374,7 @@ printf 'PASS strict require rejected at config time\n'
 
 unsupported() {
     local run=$1 mode=${2:-hybrid}
-    grep -Fq "mode=$mode tls=unchanged(backend-algorithms-unavailable)" "$log" "$prefix/server.out" \
+    grep -Fq "(autocert_pqc $mode): key exchange unchanged, as the OpenSSL library offers no X25519MLKEM768" "$log" "$prefix/server.out" \
         || fail "$run did not report hybrid group unavailable"
     # Only an explicit "hybrid" warns; the default stays at notice.
     if grep -Fq '"autocert_pqc hybrid" has no effect' "$log" "$prefix/server.out"; then
