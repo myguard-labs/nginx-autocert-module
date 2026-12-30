@@ -4979,7 +4979,7 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc,
     ngx_uint_t due)
 {
     ngx_cycle_t              *cycle = order->data;
-    time_t                    until = 0;
+    time_t                    until = 0, refused;
     ngx_uint_t                fails = 0;
     ngx_autocert_conf_t       acf;
     ngx_autocert_backoff_t   *b;
@@ -5006,9 +5006,10 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc,
             ngx_autocert_refused_clear(cycle, &acf, &order->domain,
                                        order->key_type);
         } else {
-            order->retry_after = ngx_max(order->retry_after,
-                ngx_autocert_refused_record(cycle, &acf, &order->domain,
-                                            order->key_type));
+            /* Not inside ngx_max(), which evaluates its arguments twice. */
+            refused = ngx_autocert_refused_record(cycle, &acf, &order->domain,
+                                                  order->key_type);
+            order->retry_after = ngx_max(order->retry_after, refused);
         }
     }
 

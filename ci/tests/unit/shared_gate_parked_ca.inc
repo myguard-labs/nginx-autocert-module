@@ -172,7 +172,7 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
                                order->domain.len, 0, NULL) == 1;
     X509_free(cert);
     BIO_free(bio);
-    return valid ? NGX_OK : NGX_ERROR;
+    return valid ? NGX_OK : NGX_ABORT;
 }
 
 static ngx_int_t

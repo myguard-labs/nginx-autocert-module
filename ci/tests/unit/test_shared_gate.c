@@ -155,7 +155,7 @@ static struct {
     ngx_int_t   settle_rc;
     ngx_uint_t  hold_fails, node_state;
     time_t      node_hold;
-    unsigned    told_warn, told_err, told_none, told_foreign, told_lost;
+    unsigned    told_warn, told_refusals, told_err, told_none, told_foreign, told_lost;
     unsigned    told_warn_foreign;
     unsigned    told_large, told_unpublished;
 } did;
@@ -200,6 +200,7 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     (void) log; (void) err;
 
     if (strstr(fmt, "was refused; the next order waits")) {
+        did.told_refusals++;
         va_start(args, fmt);
         *ngx_vslprintf((u_char *) told_refused,
                        (u_char *) told_refused + sizeof(told_refused) - 1,
@@ -2495,6 +2496,7 @@ test_refused_pace(void)
         restart();
         CHECK(turn(runtime, 0, 1, NGX_ERROR) == 1 && has_record(),
               "a refusal is recorded");
+        CHECK(did.told_refusals == 1, "and told once");
         CHECK(states[0].pqc_retry_after == 0, "other orders of the CA go on");
         restart();
         CHECK(turn(runtime, 0, 0, NGX_OK) == 0, "the name waits");

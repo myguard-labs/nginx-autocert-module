@@ -492,7 +492,7 @@ check_cert_urls(void)
 }
 
 
-static ngx_uint_t  refuse_cert;
+static ngx_int_t  refuse_cert;
 
 
 /* Reached only past a successful download, which one case here has. */
@@ -502,7 +502,7 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
 {
     (void) order; (void) chain; (void) url; (void) validation;
     if (refuse_cert) {
-        return NGX_ERROR;
+        return refuse_cert;
     }
     abort();
 }
@@ -694,7 +694,8 @@ reply(ngx_autocert_order_t *order, ngx_autocert_acme_handler_pt callback,
 
 
 /* Only a certificate that was issued and cannot be used tells the driver to
- * wait longer; a download that fails has not shown that there is one. */
+ * wait longer; a download that fails has not shown that there is one, and a
+ * check that ran out of memory has not shown that it cannot be used. */
 static int
 check_refused_cert(void)
 {
@@ -702,8 +703,17 @@ check_refused_cert(void)
     ngx_uint_t              i;
     ngx_autocert_order_t    order;
     ngx_autocert_account_t  account = {0};
+    static const struct {
+        const char  *name;
+        ngx_uint_t   status, refused;
+        ngx_int_t    verdict;
+    } cases[] = {
+        { "download fails", 404, 0, NGX_ABORT },
+        { "issued certificate is refused", 200, 1, NGX_ABORT },
+        { "issued certificate cannot be checked", 200, 0, NGX_ERROR },
+    };
 
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         ngx_memzero(&order, sizeof(order));
         order.handler = test_order_done;
         order.log = &test_log;
@@ -712,15 +722,14 @@ check_refused_cert(void)
         assert(order.pool != NULL);
         ngx_str_set(&order.domain, "a.example.com");
 
-        refuse_cert = 1;
-        reply(&order, ngx_autocert_order_download_done, i ? 200 : 404,
+        refuse_cert = cases[i].verdict;
+        reply(&order, ngx_autocert_order_download_done, cases[i].status,
               "not a certificate", NULL, 0);
         refuse_cert = 0;
 
-        ok = actions == FAILED && order.cert_refused == i;
+        ok = actions == FAILED && order.cert_refused == cases[i].refused;
         printf("%s %s (actions=%u refused=%lu)\n", ok ? "PASS" : "FAIL",
-               i ? "issued certificate is refused" : "download fails",
-               actions, (unsigned long) order.cert_refused);
+               cases[i].name, actions, (unsigned long) order.cert_refused);
         failed |= !ok;
         ngx_destroy_pool(order.pool);
     }
