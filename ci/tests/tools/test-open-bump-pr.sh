@@ -5,6 +5,9 @@
 # open-bump-pr.sh with a gh stub: a change larger than a command line may be arrives
 # whole, a deletion is a deletion, and an unsigned commit opens no pull request.
 set -euo pipefail
+# A commit hook exports GIT_DIR: without this the fixture commits go to the real repository.
+# shellcheck disable=SC2046 # one name for each word
+unset $(git rev-parse --local-env-vars)
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 work="$(mktemp -d)"

@@ -6,6 +6,9 @@
 # matter are the ones that must NOT be: an unknown path, a deleted source, a
 # source renamed to .md, and a base that does not exist.
 set -euo pipefail
+# A commit hook exports GIT_DIR: without this the fixture commits go to the real repository.
+# shellcheck disable=SC2046 # one name for each word
+unset $(git rev-parse --local-env-vars)
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 work="$(mktemp -d)"

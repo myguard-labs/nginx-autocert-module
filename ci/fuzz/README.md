@@ -197,8 +197,8 @@ The valgrind-replay path (plain compile, no sanitizers):
 CC=clang CFLAGS='-g -O1' bash ci/fuzz/build.sh
 ```
 
-A crash leaves its input as `crash-<target>-<id>`; `./fuzz_json crash-<target>-<id>`
-repeats it. Add that file to the corpus of the target as `regress_<what>`, so that it
+A crash leaves its input as `ci/fuzz/crash-<target>-<id>`;
+`ci/fuzz/fuzz_json ci/fuzz/crash-fuzz_json-<id>` repeats it, with the target that crashed. Add that file to the corpus of the target as `regress_<what>`, so that it
 is replayed from then on.
 
 ## Corpus
