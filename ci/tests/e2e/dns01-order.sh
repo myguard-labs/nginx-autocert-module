@@ -27,9 +27,9 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 
 PREFIX="${PREFIX:-/tmp/ac-dns01-order}"
 ac_prefix_require "$PREFIX"
-NET_NAME="ac-dns01-net-$$"
-PEBBLE_NAME="ac-dns01-pebble-$$"
-DNS_NAME="ac-dns01-dns-$$"
+NET_NAME="ac-dns01-net-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+PEBBLE_NAME="ac-dns01-pebble-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+DNS_NAME="ac-dns01-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15355:-15355}}"
 MGMT_PORT=$((DNS_PORT + 1))
 ORDER_DOMAIN="dns01.example.com"

@@ -144,13 +144,14 @@ ngx_uint_t  ngx_autocert_runtime_poll_order, ngx_autocert_sched_ca,
     ngx_autocert_sched_replayed, ngx_autocert_sched_waiting,
     ngx_autocert_pqc_ca, ngx_autocert_pqc_index, ngx_autocert_pqc_revisit;
 time_t  ngx_autocert_sched_classic_at, ngx_autocert_sched_due_at,
-    ngx_autocert_sched_window, ngx_autocert_sched_sweep_start,
+    ngx_autocert_sched_window, ngx_autocert_chain_hold_tell,
+    ngx_autocert_sched_sweep_start,
     ngx_autocert_sched_hint, ngx_autocert_sched_classic_ari_wake,
     ngx_autocert_sched_classic_ari_hint;
 
 static void ngx_autocert_sched_pump(ngx_cycle_t *cycle);
 static void ngx_autocert_order_complete(ngx_autocert_order_t *done,
-    ngx_int_t rc);
+    ngx_int_t rc, ngx_uint_t due);
 
 static time_t
 ngx_autocert_order_refusal_wait(ngx_autocert_order_t *refused)
@@ -344,12 +345,13 @@ ngx_autocert_shared_publishing(ngx_autocert_shared_t *sh)
 #include "sched_rearm.inc"
 
 static void
-ngx_autocert_order_complete(ngx_autocert_order_t *done, ngx_int_t rc)
+ngx_autocert_order_complete(ngx_autocert_order_t *done, ngx_int_t rc,
+    ngx_uint_t due)
 {
     if (!ngx_autocert_sched_runtime) {
         ngx_autocert_backoff_record(
             &ngx_autocert_ca_states[ngx_autocert_sched_cur_ca],
-            ngx_autocert_sched_cur, rc == NGX_OK);
+            ngx_autocert_sched_cur, rc == NGX_OK && !due);
     }
     publishing = publishes && rc == NGX_OK;
     ngx_autocert_order = NULL;

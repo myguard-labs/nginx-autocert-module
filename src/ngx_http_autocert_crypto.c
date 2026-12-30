@@ -1651,6 +1651,196 @@ ngx_http_autocert_read_intermediates(BIO *bio, STACK_OF(X509) *chain)
 }
 
 
+/* A real path is a few certificates long. The limit bounds the work for a
+ * hostile file of many. */
+#define NGX_AUTOCERT_PATH_ROUNDS  16
+
+
+/* The issuer of `cert` in `chain`: of several, the one with the latest `end`.
+ * -1 in *out when the path ends here, also at a self-signed issuer. A
+ * self-signed certificate that did not sign `cert` is not its issuer. */
+static ngx_int_t
+ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
+    const ASN1_TIME **end, int *out)
+{
+    int        i, cmp, best = -1;
+    X509      *x;
+    EVP_PKEY  *key;
+
+    *out = -1;
+
+    for (i = 0; i < sk_X509_num(chain); i++) {
+        x = sk_X509_value(chain, i);
+
+        ERR_clear_error();
+        if (x == cert || X509_check_issued(x, cert) != X509_V_OK) {
+            /* A failed allocation must not hide an issuer. */
+            if (ngx_http_autocert_openssl_error_transient(0)) {
+                return NGX_ERROR;
+            }
+            continue;
+        }
+
+        if (X509_get_extension_flags(x) & EXFLAG_SS) {
+            /* X509_check_issued() leaves the signature alone. */
+            key = X509_get0_pubkey(x);
+            if (key != NULL && X509_verify(cert, key) == 1) {
+                return NGX_OK;
+            }
+            if (ngx_http_autocert_openssl_error_transient(0)) {
+                return NGX_ERROR;
+            }
+            continue;
+        }
+
+        if (best != -1) {
+            cmp = ASN1_TIME_compare(end[i], end[best]);
+            if (cmp == -2) {
+                return NGX_ABORT;
+            }
+            if (cmp <= 0) {
+                continue;
+            }
+        }
+        best = i;
+    }
+
+    *out = best;
+    return NGX_OK;
+}
+
+
+/* In end[i] the latest time until which a path from certificate i of `chain`
+ * lasts: its notAfter, or the earlier end of its longest-lived issuer. */
+static ngx_int_t
+ngx_http_autocert_path_ends(STACK_OF(X509) *chain, const ASN1_TIME **end)
+{
+    int         i, n, cmp, best, round;
+    ngx_int_t   rc;
+    ngx_uint_t  changed;
+
+    n = sk_X509_num(chain);
+
+    for (i = 0; i < n; i++) {
+        end[i] = X509_get0_notAfter(sk_X509_value(chain, i));
+    }
+
+    changed = 1;
+
+    for (round = 0;
+         changed && round < n && round < NGX_AUTOCERT_PATH_ROUNDS;
+         round++)
+    {
+        changed = 0;
+
+        for (i = 0; i < n; i++) {
+            rc = ngx_http_autocert_path_issuer(sk_X509_value(chain, i), chain,
+                                               end, &best);
+            if (rc != NGX_OK) {
+                return rc;
+            }
+            if (best == -1) {
+                continue;
+            }
+
+            cmp = ASN1_TIME_compare(end[best], end[i]);
+            if (cmp == -2) {
+                return NGX_ABORT;
+            }
+            if (cmp < 0) {
+                end[i] = end[best];
+                changed = 1;
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_http_autocert_path_validity(X509 *leaf, STACK_OF(X509) *chain,
+    const ASN1_TIME **before, const ASN1_TIME **after)
+{
+    int                n, cmp, best;
+    X509              *x = leaf;
+    ngx_int_t          rc;
+    const ASN1_TIME   *t, **end;
+
+    *before = X509_get0_notBefore(leaf);
+    *after = X509_get0_notAfter(leaf);
+
+    n = (chain != NULL) ? sk_X509_num(chain) : 0;
+    if (n <= 0) {
+        return NGX_OK;
+    }
+
+    end = OPENSSL_malloc((size_t) n * sizeof(*end));
+    if (end == NULL) {
+        ERR_clear_error();
+        return NGX_ERROR;
+    }
+
+    rc = ngx_http_autocert_path_ends(chain, end);
+
+    /* No path is longer than the chain, so certificates that name each other
+     * as issuer end it too. */
+    for (/* void */; rc == NGX_OK && n > 0; n--) {
+        rc = ngx_http_autocert_path_issuer(x, chain, end, &best);
+        if (rc != NGX_OK || best == -1) {
+            break;
+        }
+        x = sk_X509_value(chain, best);
+
+        t = X509_get0_notAfter(x);
+        cmp = ASN1_TIME_compare(t, *after);
+        if (cmp == -2) {
+            rc = NGX_ABORT;
+            break;
+        }
+        if (cmp < 0) {
+            *after = t;
+        }
+
+        t = X509_get0_notBefore(x);
+        cmp = ASN1_TIME_compare(t, *before);
+        if (cmp == -2) {
+            rc = NGX_ABORT;
+            break;
+        }
+        if (cmp > 0) {
+            *before = t;
+        }
+    }
+
+    OPENSSL_free(end);
+    return rc;
+}
+
+
+ngx_int_t
+ngx_http_autocert_asn1_time(const ASN1_TIME *in, time_t *out)
+{
+    time_t     t;
+    struct tm  tm;
+
+    ngx_memzero(&tm, sizeof(struct tm));
+
+    /* ASN1_TIME_to_tm fills a UTC struct tm. */
+    if (ASN1_TIME_to_tm(in, &tm) != 1) {
+        return NGX_ABORT;
+    }
+
+    t = ngx_autocert_timegm(&tm);
+    if (t == (time_t) -1) {
+        return NGX_ABORT;
+    }
+
+    *out = t;
+    return NGX_OK;
+}
+
+
 /*
  * Does the private key at `key_path` match `leaf`? Returns NGX_OK on a
  * verified match, NGX_ABORT when the key is absent, refused by the serving key
@@ -1761,7 +1951,7 @@ ngx_http_autocert_openssl_error_transient(ngx_err_t read_errno)
 
 
 /*
- * Read the leaf cert's notAfter from the PEM fullchain at `path`. See the
+ * Read when the stored PEM fullchain at `path` ends. See the
  * header for the contract. ENOENT/ENOTDIR => NGX_DECLINED (no cert yet);
  * persistent invalid states => NGX_ABORT; transient resource failures =>
  * NGX_ERROR. When `info` is non-NULL, also report the leaf's public-key
@@ -1770,9 +1960,8 @@ ngx_http_autocert_openssl_error_transient(ngx_err_t read_errno)
  */
 static ngx_int_t
 ngx_http_autocert_verify_reuse_chain(BIO *bio, X509 *leaf,
-    const ngx_str_t *anchor, ngx_log_t *log)
+    STACK_OF(X509) *untrusted, const ngx_str_t *anchor, ngx_log_t *log)
 {
-    STACK_OF(X509)  *untrusted;
     X509_STORE      *store;
     X509_STORE_CTX  *ctx;
     ngx_int_t        rc;
@@ -1803,16 +1992,11 @@ ngx_http_autocert_verify_reuse_chain(BIO *bio, X509 *leaf,
     }
 
     if (anchor == NULL || anchor->len == 0) {
-        return ngx_http_autocert_read_intermediates(bio, NULL);
+        return ngx_http_autocert_read_intermediates(bio, untrusted);
     }
 
-    untrusted = sk_X509_new_null();
     store = NULL;
     ctx = NULL;
-    rc = NGX_ERROR;
-    if (untrusted == NULL) {
-        goto done;
-    }
 
     rc = ngx_http_autocert_read_intermediates(bio, untrusted);
     if (rc != NGX_OK) {
@@ -1862,9 +2046,6 @@ ngx_http_autocert_verify_reuse_chain(BIO *bio, X509 *leaf,
 done:
     X509_STORE_CTX_free(ctx);
     X509_STORE_free(store);
-    if (untrusted != NULL) {
-        sk_X509_pop_free(untrusted, X509_free);
-    }
     ERR_clear_error();
     return rc;
 }
@@ -1966,8 +2147,8 @@ done:
 
 
 /*
- * With a pool, the whole chain is read at once and every certificate in it must
- * parse, as serving requires. `reuse` adds the checks for a retained cert.
+ * The whole chain is read at once and every certificate in it must parse, as
+ * serving requires. `reuse` adds the checks for a retained cert.
  */
 static ngx_int_t
 ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
@@ -1979,10 +2160,12 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
     int                  fd;
     BIO                 *bio;
     X509                *leaf;
+    time_t               leaf_na;
     EVP_PKEY            *pk;
-    struct tm            tm;
-    time_t               t;
     ngx_int_t            rc;
+    ngx_str_t            pem = ngx_null_string;
+    STACK_OF(X509)      *chain;
+    const ASN1_TIME     *before, *after;
     ngx_autocert_stat_t  st;
 
     /* Pin every ancestor and the final leaf; O_NOFOLLOW on open(path) alone
@@ -2017,22 +2200,13 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
         return NGX_ABORT;           /* serving refuses it too */
     }
 
-    if (pool != NULL) {
-        ngx_str_t  pem = ngx_null_string;
-
-        rc = ngx_http_autocert_read_pem(pool, fd, st.st_size, &pem);
-        (void) ngx_autocert_close(fd);
-        if (rc != NGX_OK) {
-            return rc;
-        }
-        bio = BIO_new_mem_buf(pem.data, (int) pem.len);
-
-    } else {
-        bio = BIO_new_fd(fd, BIO_CLOSE);    /* BIO owns + closes fd */
-        if (bio == NULL) {
-            (void) ngx_autocert_close(fd);
-        }
+    rc = ngx_http_autocert_read_pem(pool, fd, st.st_size, &pem);
+    (void) ngx_autocert_close(fd);
+    if (rc != NGX_OK) {
+        return rc;
     }
+
+    bio = BIO_new_mem_buf(pem.data, (int) pem.len);
     if (bio == NULL) {
         return NGX_ERROR;
     }
@@ -2048,17 +2222,20 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
         BIO_free(bio);
         return rc;
     }
-    if (pool != NULL) {
-        rc = reuse ? ngx_http_autocert_verify_reuse_chain(bio, leaf, anchor,
-                                                          log)
-                   : ngx_http_autocert_read_intermediates(bio, NULL);
-        if (rc != NGX_OK) {
-            BIO_free(bio);
-            X509_free(leaf);
-            return rc;
-        }
+
+    chain = sk_X509_new_null();
+    if (chain == NULL) {
+        rc = NGX_ERROR;
+    } else if (reuse) {
+        rc = ngx_http_autocert_verify_reuse_chain(bio, leaf, chain, anchor,
+                                                  log);
+    } else {
+        rc = ngx_http_autocert_read_intermediates(bio, chain);
     }
     BIO_free(bio);
+    if (rc != NGX_OK) {
+        goto done;
+    }
 
     /*
      * Identity check (M2): the freshness path selects the file by name+keytype,
@@ -2083,8 +2260,8 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
         cmp = ngx_autocert_cert_check(leaf, verify_name);
         transient = ngx_http_autocert_openssl_error_transient(0);
         if (transient || cmp != 1) {
-            X509_free(leaf);
-            return transient ? NGX_ERROR : NGX_ABORT;
+            rc = transient ? NGX_ERROR : NGX_ABORT;
+            goto done;
         }
     }
 
@@ -2099,42 +2276,34 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
      * asks (key_path non-NULL).
      */
     if (key_path != NULL) {
-        ngx_int_t  pair_rc;
-
-        pair_rc = ngx_http_autocert_key_pairs_with(key_path, leaf, pool, log);
-        if (pair_rc != NGX_OK) {
-            X509_free(leaf);
-            return pair_rc;
+        rc = ngx_http_autocert_key_pairs_with(key_path, leaf, pool, log);
+        if (rc != NGX_OK) {
+            goto done;
         }
     }
 
-    ngx_memzero(&tm, sizeof(struct tm));
+    /* Clients need the whole path, so it ends with its first certificate. */
+    rc = ngx_http_autocert_path_validity(leaf, chain, &before, &after);
+    if (rc != NGX_OK) {
+        goto done;
+    }
 
-    rc = NGX_ABORT;
+    rc = ngx_http_autocert_asn1_time(X509_get0_notAfter(leaf), &leaf_na);
+    if (rc == NGX_OK) {
+        rc = ngx_http_autocert_asn1_time(after, out);
+    }
 
-    /* ASN1_TIME_to_tm fills a UTC struct tm. */
-    if (ASN1_TIME_to_tm(X509_get0_notAfter(leaf), &tm) == 1) {
-        t = ngx_autocert_timegm(&tm);
-        if (t != (time_t) -1) {
-            *out = t;
-            rc = NGX_OK;
+    if (rc == NGX_OK && info != NULL) {
+        pk = X509_get0_pubkey(leaf);
+        info->key_id = (pk != NULL) ? EVP_PKEY_base_id(pk) : EVP_PKEY_NONE;
+        info->started = X509_cmp_current_time(X509_get0_notBefore(leaf)) < 0;
+        info->not_after = leaf_na;
 
-            if (info != NULL) {
-                pk = X509_get0_pubkey(leaf);
-                info->key_id =
-                    (pk != NULL) ? EVP_PKEY_base_id(pk) : EVP_PKEY_NONE;
-                info->started =
-                    X509_cmp_current_time(X509_get0_notBefore(leaf)) < 0;
-
-                info->not_before = 0;
-                ngx_memzero(&tm, sizeof(struct tm));
-                if (ASN1_TIME_to_tm(X509_get0_notBefore(leaf), &tm) == 1) {
-                    t = ngx_autocert_timegm(&tm);
-                    if (t != (time_t) -1) {
-                        info->not_before = t;
-                    }
-                }
-            }
+        if (ngx_http_autocert_asn1_time(X509_get0_notBefore(leaf),
+                                        &info->not_before)
+            != NGX_OK)
+        {
+            info->not_before = 0;
         }
     }
 
@@ -2142,7 +2311,11 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
         (void) ngx_http_autocert_leaf_certid(leaf, certid);
     }
 
+done:
+
+    sk_X509_pop_free(chain, X509_free);
     X509_free(leaf);
+    ERR_clear_error();
     return rc;
 }
 
@@ -2164,12 +2337,6 @@ ngx_http_autocert_cert_renewal_info(const char *path, time_t *out,
 {
     ngx_int_t    rc;
     ngx_pool_t  *pool;
-
-    if (key_path == NULL) {
-        return ngx_http_autocert_cert_check(NULL, 0, path, out, info,
-                                            verify_name, NULL, NULL, certid,
-                                            log);
-    }
 
     pool = ngx_create_pool(NGX_MIN_POOL_SIZE, log);
     if (pool == NULL) {

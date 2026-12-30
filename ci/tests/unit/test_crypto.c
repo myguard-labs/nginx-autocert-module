@@ -1190,13 +1190,6 @@ test_acme_tls_cert(ngx_uint_t curve, const char *domain, const char *keyauth)
 }
 
 
-/*
- * ngx_http_autocert_key_curve_name (L1's "account key stays P-384" check
- * depends on this). Was entirely untested (0/26 lines) before step42:
- * boundary cases -- NULL pkey, a non-EC key (RSA, so EVP_PKEY_base_id !=
- * EVP_PKEY_EC short-circuits before curve inspection), and both supported
- * curves round-tripping through key_generate.
- */
 /* RFC 9773 4.1 CertID of fixed serials. Expected values were made outside
  * the module: "openssl asn1parse -genstr INTEGER:0x... -out i.der", then
  * base64url of i.der without its two header bytes. */
@@ -1248,6 +1241,13 @@ test_leaf_certid(void)
 }
 
 
+/*
+ * ngx_http_autocert_key_curve_name (L1's "account key stays P-384" check
+ * depends on this). Was entirely untested (0/26 lines) before step42:
+ * boundary cases -- NULL pkey, a non-EC key (RSA, so EVP_PKEY_base_id !=
+ * EVP_PKEY_EC short-circuits before curve inspection), and both supported
+ * curves round-tripping through key_generate.
+ */
 static void
 test_key_curve_name(void)
 {

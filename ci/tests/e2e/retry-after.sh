@@ -39,7 +39,7 @@ PREFIX="${PREFIX:-/tmp/ac-retryafter}"
 ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14001:-14001}}"
-DNS_NAME="ac-ra-dns-$$"
+DNS_NAME="ac-ra-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15453:-15453}}"
 NAME="rl.example.com"
 # NGX_AUTOCERT_TEST shrinks the exponential first step to 5s (see

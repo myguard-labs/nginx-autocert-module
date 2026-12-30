@@ -29,9 +29,9 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 
 PREFIX="${PREFIX:-/tmp/ac-rsa-issue}"
 ac_prefix_require "$PREFIX"
-NET_NAME="acrsa-net-$$"
-PEBBLE_NAME="acrsa-pebble-$$"
-DNS_NAME="acrsa-dns-$$"
+NET_NAME="acrsa-net-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+PEBBLE_NAME="acrsa-pebble-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+DNS_NAME="acrsa-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 ORDER_DOMAIN="rsa.example.com"
 ALPN_PORT="${ALPN_PORT:-${AC_PORT_5001:-5001}}"                     # nginx listens ssl here; Pebble VA tlsPort
 

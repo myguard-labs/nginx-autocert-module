@@ -9,7 +9,7 @@ mkdir -p "$OUT"
 source "$ROOT/ci/tests/unit/lib/slice.sh"
 # The scheduler and metrics readers of a stored leaf are static in their
 # files: slice them, do not copy them.
-grep -E '^#define NGX_AUTOCERT_PQC_UNKNOWN_RETRY[[:space:]]' \
+grep -E '^#define NGX_AUTOCERT_(PQC_UNKNOWN_RETRY|CHAIN_HOLD_TELL)[[:space:]]' \
 	"$ROOT/src/ngx_autocert_driver.c" >"$OUT/stored_leaf.inc"
 for spec in driver:cert_read_due driver:name_paths driver:name_check metrics:metrics_read_cert; do
 	src="$ROOT/src/ngx_autocert_${spec%%:*}.c"

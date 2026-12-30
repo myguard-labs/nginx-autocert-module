@@ -8,6 +8,11 @@ Changes unreleased
        does not list the autocert_pqc_profile profile, so no ML-DSA
        certificate is ordered. It repeats at most with each new attempt.
 
+    *) Bugfix: on Windows the driver lock file took the rights of the store
+       directory, so an account that could read the store could lock the
+       file and stop renewals. It is now open only to the file's owner, the
+       store owner, the account that runs nginx, SYSTEM and Administrators.
+
     *) Bugfix: a CA that answers a newOrder carrying "replaces" with a
        server error no longer blocks renewal for good. The next scheduled
        attempt is sent without the field.
@@ -49,6 +54,17 @@ Changes unreleased
        exchange is preferred and which certificate type is ordered, name the
        server block, and no longer repeat for equal blocks.
 
+    *) Bugfix: classical renewal looked only at the expiry of the leaf. A
+       certificate is now renewed before the first certificate of its chain
+       that clients need expires. If the CA sends a chain that ends early,
+       the chain alone orders a new certificate only two days per key type
+       after the last one was issued, to stay within the limits of the CA.
+
+    *) Bugfix: with an EC and an RSA certificate for a name, one whose chain
+       had expired could be served although the other was valid. If no chain
+       is valid, or the client can use only the certificate with the expired
+       chain, that certificate is still served and an error is logged.
+
     *) Bugfix: a "Retry-After" on a successful answer for an unfinished
        order, challenge or authorization was ignored: the module asked again
        after one second. Such a wait now counts for at most 300 seconds, and
@@ -69,9 +85,10 @@ Changes unreleased
 
     *) Bugfix: with "autocert_challenge" unset, a server name that nginx
        routes on port 443 to a server with autocert off no longer selects
-       tls-alpn-01. The check stays fast with thousands of names listed
-       twice, except names whose every entry nginx ignores as conflicting
-       with a wildcard name.
+       tls-alpn-01. A server named ".example.com" counts for the name and
+       its subdomains in this choice, as in nginx. The check stays fast with
+       thousands of names listed twice, also when nginx ignores every entry
+       of them as conflicting.
 
     *) Bugfix: "autocert_pqc_profile" rejected a directory URL on a host named
        "unix" with a port and a long path.
