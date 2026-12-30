@@ -49,7 +49,8 @@ for kind in ("add", "renew", "read"):
     body = re.search(rf"ngx_autocert_shared_{kind}_script = ngx_string\((.*?)\);", source, re.S)
     assert body is not None and "NGX_AUTOCERT_SHARED_PRUNE" in body[1], kind
     (build / f"{kind}.lua").write_text(strings(prune[1]) + strings(body[1]))
-for kind in ("headers", "look", "claim", "extend", "end", "hold", "success"):
+for kind in ("headers", "look", "publish", "claim", "extend", "end", "hold",
+             "success"):
     body = re.search(rf"ngx_autocert_shared_{kind}_script = ngx_string\((.*?)\);", source, re.S)
     assert body is not None, kind
     (build / f"{kind}.lua").write_text(strings(body[1]))
@@ -163,12 +164,38 @@ with (build / "redis.log").open("w") as log:
         assert nil.strip() == "(nil)", nil
         assert script("look", "long", "131072") == [long]
         assert script("look", "long", "50") == [long[:51]]
-        try:
-            script("look", "set", "50")
-        except subprocess.CalledProcessError:
-            pass
-        else:
-            raise AssertionError("a value of another type is no error")
+        # the client reads the code of the error
+        refused = subprocess.run(
+            ["redis-cli", "-e", "--raw", "-s", str(sock), "--eval", str(build / "look.lua"),
+             "set", ",", "50"], capture_output=True, text=True, timeout=5)
+        said = (refused.stdout + refused.stderr).strip()
+        assert refused.returncode != 0, "a value of another type is no error"
+        assert said.removeprefix("(error) ").startswith("WRONGTYPE"), said
+
+        # publish: record, generation, TTL, whether seen, the 11 bytes before it
+        head, generation = "AC1" + "k" * 8, "g" * 16
+        record = head + generation + "-new"
+
+        def publish(key, seen_generation, present, seen_head):
+            return script("publish", key, seen_generation, record, "60000",
+                          present, seen_head)
+
+        # a value that is not a string counts as an empty record
+        assert redis("HSET", "hash", "field", "value") == ["1"]
+        assert publish("hash", "", "0", "") == ["0"], "seen as absent"
+        assert publish("hash", generation, "1", head) == ["0"], "seen as a record"
+        assert redis("TYPE", "hash") == ["hash"]
+        assert publish("hash", "", "1", "") == ["1"], "another type stays"
+        assert redis("GET", "hash") == [record]
+        # a record that arrived in between is kept
+        other = head + "h" * 16 + "-peer"
+        assert redis("SET", "raced", other) == ["OK"]
+        assert publish("raced", "", "1", "") == ["0"]
+        assert publish("raced", "", "0", "") == ["0"]
+        assert publish("raced", generation, "1", head) == ["0"]
+        assert redis("GET", "raced") == [other], "a publication was overwritten"
+        assert publish("raced", "h" * 16, "1", head) == ["1"]
+        assert publish("absent", "", "0", "") == ["1"]
 
         print(f"ok: {version}, claims, walk, add snapshots, renewal, lease lapse, remove, cap and idle expiry")
     finally:
