@@ -2915,10 +2915,12 @@ ngx_autocert_slot_stamp(ngx_autocert_slot_t *sl, ngx_autocert_stat_t *st)
 
 
 /* Whether server `sc` answers to the identifier `id`: the same name, ".rest"
- * for "rest", or a name under ".rest" for "*.rest". */
+ * for "rest", or a name one label under "rest" for "*.rest". A server named
+ * ".b.rest" also takes "b.rest", and one named ".rest" every such name. */
 static ngx_uint_t
 ngx_autocert_context_serves(ngx_autocert_serve_context_t *sc, ngx_str_t *id)
 {
+    u_char      *p, *last;
     ngx_str_t   *name = sc->names.elts;
     ngx_uint_t   i;
 
@@ -2939,7 +2941,20 @@ ngx_autocert_context_serves(ngx_autocert_serve_context_t *sc, ngx_str_t *id)
             && ngx_memcmp(name[i].data + name[i].len - (id->len - 1),
                           id->data + 1, id->len - 1) == 0)
         {
-            return 1;
+            p = name[i].data;
+            last = p + name[i].len - (id->len - 1);
+
+            if (p == last) {
+                return 1;
+            }
+
+            if (*p == '.') {
+                p++;
+            }
+
+            if (p < last && ngx_strlchr(p, last, '.') == NULL) {
+                return 1;
+            }
         }
     }
 
