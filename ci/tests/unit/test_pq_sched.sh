@@ -18,6 +18,9 @@ sed -n '/^#define NGX_AUTOCERT_PQC_UNKNOWN_RETRY[[:space:]]/p;
 	/^#define NGX_AUTOCERT_BACKOFF_BASE[[:space:]].*60/p;
 	/^#define NGX_AUTOCERT_BACKOFF_MAXSHIFT/,/^#define NGX_AUTOCERT_BACKOFF_CAP/p' \
 	"$DRIVER" >"$BUILD/pq_sched.inc"
+sed -n '/^#define NGX_AUTOCERT_SHARED_WAIT[[:space:]].*30 /p;
+	/^#define NGX_AUTOCERT_SHARED_ANSWER_FULL_WAIT[[:space:]]/p' \
+	"$DRIVER" >>"$BUILD/pq_sched.inc"
 : >"$BUILD/pq_state.inc"
 sed -n '/^#define NGX_AUTOCERT_RT_ARI_/p' "$DRIVER" >>"$BUILD/pq_state.inc"
 for type in ngx_autocert_pqc_attempt_t ngx_autocert_ari_ctx_t ngx_autocert_rt_ari_t; do
@@ -34,9 +37,9 @@ emit() {
 	start=$(slice_find_start "$1" "$2")
 	slice_function "$1" "$start" "$2" >>"$BUILD/pq_sched.inc"
 }
-for fn in backoff_update sched_rescan pqc_has_names ari_same_cert pqc_due \
-	ari_enabled ari_next_at ari_done ari_request ari_fetch runtime_ari_slot \
-	classic_check pqc_first_due \
+for fn in backoff_delay backoff_update sched_rescan pqc_has_names ari_same_cert \
+	pqc_due ari_enabled ari_next_at ari_done ari_request ari_fetch \
+	runtime_ari_slot classic_check pqc_first_due \
 	sched_pump_pqc; do
 	emit "$DRIVER" "ngx_autocert_$fn"
 done

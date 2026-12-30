@@ -44,6 +44,21 @@ declare -a NAMED_SEEDS=(
 	ci/fuzz/corpus_b64/short_3char
 	ci/fuzz/corpus_b64/utf8_multibyte
 	ci/fuzz/corpus_b64/very_long_valid
+	# Sealed record corpus
+	ci/fuzz/corpus_seal/record
+	ci/fuzz/corpus_seal/text
+	ci/fuzz/corpus_seal/round_trip
+	ci/fuzz/corpus_seal/key_file
+	ci/fuzz/corpus_seal/answer_record
+	ci/fuzz/corpus_seal/answer_text
+	ci/fuzz/corpus_seal/answer_round_trip
+	# Store reply corpus
+	ci/fuzz/corpus_kv_reply/array
+	ci/fuzz/corpus_kv_reply/bulk
+	ci/fuzz/corpus_kv_reply/error
+	ci/fuzz/corpus_kv_reply/integer
+	ci/fuzz/corpus_kv_reply/nil
+	ci/fuzz/corpus_kv_reply/status
 	# JSON corpus
 	ci/fuzz/corpus/account.json
 	ci/fuzz/corpus/authz.json
@@ -83,7 +98,8 @@ done
 
 # Verify hex-named files would be ignored by .gitignore.
 # Use git check-ignore to verify the gitignore policy is active for each corpus.
-for corpus_dir in ci/fuzz/corpus_http ci/fuzz/corpus_b64; do
+for corpus_dir in ci/fuzz/corpus_http ci/fuzz/corpus_b64 ci/fuzz/corpus_seal \
+	ci/fuzz/corpus_kv_reply; do
 	test_name="${corpus_dir}/0123456789abcdef0123456789abcdef01234567"
 
 	# Verify git check-ignore returns match (status 0) for the hex-named path.

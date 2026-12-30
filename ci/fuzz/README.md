@@ -1,9 +1,10 @@
 # Fuzzing
 
 LibFuzzer tests the JSON, HTTP-response and base64url parsers that read
-data from an ACME server. The `extract_*.sh` scripts take the parser code
-directly from the module sources. Run `ci/fuzz/build.sh` to build
-`fuzz_json`, `fuzz_http` and `fuzz_b64` independently of the nginx build.
+data from an ACME server, and the sealed records and replies of a shared
+certificate store. The `extract_*.sh` scripts take the code directly from the module
+sources. Run `ci/fuzz/build.sh` to build `fuzz_json`, `fuzz_http`, `fuzz_b64`,
+`fuzz_seal` and `fuzz_kv_reply` independently of the nginx build.
 
 ## Targets
 
@@ -61,7 +62,25 @@ Currently the only in-tree caller passes an operator-configured EAB HMAC key
 base64url decoder — the highest-value target for any future ACME-response-
 derived base64url field, and worth fuzzing defensively regardless of caller.
 
-Why these targets: both parsers read ACME server response bytes
+### `fuzz_seal`
+
+Exercises `ngx_autocert_seal.c`: opening a record from a store that is not
+trusted, splitting the opened text, a seal and open round trip with one changed
+bit, and the operator key file. The first byte of the input selects the mode
+(see the head of `fuzz_seal.c`), because random bytes never pass AES-GCM. It
+links the real OpenSSL libcrypto, so it needs `libssl-dev`.
+
+### `fuzz_kv_reply`
+
+Exercises `ngx_autocert_kv_parse()` and `ngx_autocert_kv_error_code()`, the
+replies of a shared certificate store, on a buffer of the exact size of the
+input. A reply that arrives in two pieces must get the same verdict as a whole
+one, and every string must lie inside the reply. With an odd first byte each LF
+of the input is sent as CR LF, so that well-formed replies are easy to reach
+and the seeds stay plain text. `extract_kv_reply.sh` slices the types and the
+functions out of `ngx_autocert_kv.[ch]`, compiled against `ngx_kv_shim.h`.
+
+Why the first two parser targets: both parsers read ACME server response bytes
 — bytes that arrive over a verified-TLS channel but are still attacker-
 influenceable (compromised CA, hostile redirect, buggy server). A single
 off-by-one in the string escape decoder, surrogate-pair branch, or
@@ -72,7 +91,7 @@ the ACME integration tests.
 
 ## No copy drift
 
-None of the three targets contains a copy of its parser. `extract_parser.sh`
+None of the targets contains a copy of the code it tests. `extract_parser.sh`
 slices the JSON parser (types from `ngx_autocert_json.h` + bodies from
 `ngx_autocert_json.c`) into `generated_json.inc`, compiled against `ngx_shim.h`.
 `extract_http.sh` slices the self-contained HTTP parser functions
@@ -85,7 +104,9 @@ slicing avoids linking the whole nginx event/SSL/resolver tree just to fuzz the
 byte crunchers.) `extract_b64.sh` slices `ngx_http_autocert_base64url_decode()`
 out of `ngx_http_autocert_crypto.c` into `generated_b64.inc`, compiled against
 `ngx_b64_shim.h` (avoiding a link against OpenSSL, which the rest of that file
-needs but the decode wrapper does not). If a signature or body changes
+needs but the decode wrapper does not). `extract_seal.sh` slices the buffer
+functions of `ngx_autocert_seal.c` into `generated_seal.inc`, compiled against
+`ngx_seal_shim.h`. If a signature or body changes
 upstream, the next build picks it up — or fails loudly rather than fuzz stale
 code.
 
@@ -161,15 +182,21 @@ Because the oracle can only fire on a document long enough to exceed its bound,
 both CI lanes run with `-max_len=32768` rather than libFuzzer's 4096-byte
 default.
 
+The CI Deep workflow defaults to 3600 seconds per target. Manual runs accept
+1 to 6000 seconds per target. At the maximum, the five targets leave 100 minutes
+of the 600-minute job limit for setup, builds, and corpus merges.
+
 ## Build & run locally
 
 ```bash
-# needs clang with libFuzzer (clang >= 6) — no nginx build tree needed
-CC=clang bash ci/fuzz/build.sh    # -> ci/fuzz/fuzz_json + ci/fuzz/fuzz_http + ci/fuzz/fuzz_b64
+# needs clang with libFuzzer (clang >= 6) and libssl-dev — no nginx build tree
+CC=clang bash ci/fuzz/build.sh    # -> the five targets in ci/fuzz/
 cd ci/fuzz
 ./fuzz_json -max_total_time=120 -print_final_stats=1 corpus/
 ./fuzz_http -max_total_time=120 -print_final_stats=1 corpus_http/
 ./fuzz_b64  -max_total_time=120 -print_final_stats=1 corpus_b64/
+./fuzz_seal -max_total_time=120 -print_final_stats=1 corpus_seal/
+./fuzz_kv_reply -max_total_time=120 -print_final_stats=1 corpus_kv_reply/
 ```
 
 The valgrind-replay path (plain compile, no sanitizers):
@@ -233,9 +260,13 @@ alphabet-boundary cases the strict decoder must reject:
 | `very_long_valid` | 4096-byte decode (size-arithmetic guard, non-overflow) |
 | `high_byte_0x80` / `utf8_multibyte` | non-ASCII bytes |
 
+`corpus_seal/` seeds the sealed record target: one input per mode (`record`,
+`text`, `round_trip`, `key_file`) and the challenge answer variants
+(`answer_*`).
+
 ## CI
 
-`.github/workflows/ci-deep.yml` runs all three targets long (14400s each)
+`.github/workflows/ci-deep.yml` runs all five targets (3600s each by default)
 monthly (1st of the month) and on manual dispatch, alongside the
 memcheck/helgrind soaks and the security scanners. `.github/workflows/fuzzing.yml`
 runs a 30s/target regression on manual dispatch (with `fuzz.dict`);

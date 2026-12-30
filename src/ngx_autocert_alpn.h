@@ -135,6 +135,12 @@ ngx_uint_t ngx_autocert_alpn_busy(ngx_shm_zone_t *shm_zone, ngx_str_t *domain);
 ngx_int_t ngx_autocert_alpn_publish(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
     ngx_str_t *cert, ngx_str_t *key, uint64_t *publication);
 
+/* Generate an ephemeral P-384 answer and publish it with the same ownership
+ * and result contract as ngx_autocert_alpn_publish(). */
+ngx_int_t ngx_autocert_alpn_publish_answer(ngx_shm_zone_t *zone,
+    ngx_str_t *identifier, ngx_str_t *keyauth, ngx_log_t *log,
+    uint64_t *publication);
+
 /* Remove the pair for this process and publication ID. Returns NGX_DECLINED
  * for an absent or different publication, NGX_ERROR for invalid input. */
 ngx_int_t ngx_autocert_alpn_release(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,

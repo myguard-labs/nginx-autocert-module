@@ -11,7 +11,7 @@ source "$ROOT/ci/tests/unit/lib/slice.sh"
 # files: slice them, do not copy them.
 grep -E '^#define NGX_AUTOCERT_PQC_UNKNOWN_RETRY[[:space:]]' \
 	"$ROOT/src/ngx_autocert_driver.c" >"$OUT/stored_leaf.inc"
-for spec in driver:cert_read_due driver:name_check metrics:metrics_read_cert; do
+for spec in driver:cert_read_due driver:name_paths driver:name_check metrics:metrics_read_cert; do
 	src="$ROOT/src/ngx_autocert_${spec%%:*}.c"
 	fn="ngx_autocert_${spec#*:}"
 	start=$(slice_find_start "$src" "$fn")

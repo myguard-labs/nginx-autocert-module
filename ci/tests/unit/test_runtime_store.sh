@@ -66,7 +66,8 @@ done
 	sed -n '/^#define NGX_AUTOCERT_SCHED_INTERVAL[[:space:]]/,+1p' "$DRIVER"
 	sed -n '/^#define NGX_AUTOCERT_SCHED_FLOOR[[:space:]].*60 \* 1000/p' "$DRIVER"
 } >>"$BUILD/runtime_store.inc"
-for fn in sweep_interval sched_tighten sched_order_done runtime_poll runtime_dir runtime_marker_write order_complete; do
+for fn in sweep_interval sched_tighten sched_order_done runtime_poll runtime_dir runtime_marker_write \
+	order_drop_slot order_end_claim order_complete; do
 	name="ngx_autocert_$fn"
 	if [[ $fn == order_complete ]]; then
 		# Count calls while forwarding to the actual marker writer.

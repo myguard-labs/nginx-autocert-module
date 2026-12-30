@@ -192,6 +192,7 @@ ngx_autocert_acme_client_create(ngx_autocert_acme_client_t *client,
                 "autocert: SSL_CTX_load_verify_locations(\"%V\") failed",
                 trusted_cert );
             ngx_ssl_cleanup_ctx(&client->ssl);
+            client->ssl.ctx = NULL;
             return NGX_ERROR;
         }
     }
@@ -220,6 +221,7 @@ ngx_autocert_acme_client_create(ngx_autocert_acme_client_t *client,
                 NGX_LOG_EMERG, cycle->log, 0,
                 "autocert: SSL_CTX_set_default_verify_paths() failed" );
             ngx_ssl_cleanup_ctx(&client->ssl);
+            client->ssl.ctx = NULL;
             return NGX_ERROR;
         }
     }

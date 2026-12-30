@@ -270,6 +270,12 @@ Longer notes follow the table.
 | `autocert_eab_hmac_key <b64url>` | http, server | (none) | EAB HMAC key, base64url. | The CA requires EAB. |
 | `autocert_account_key <file>` | http, server | (none) | ACME account key that you manage, read only. [Notes](#your-own-account-key). | Several hosts should use one account. |
 | `autocert_store_path <path>` | http | `autocert` beside `nginx.conf` | Certificate and account-key store. [Notes](#store-path). | The config directory is read-only or small. |
+| `autocert_shared_store <url>` | http | (off) | Shares classical certificates, renewal claims and challenge answers through Redis. [Setup](#shared-redis-store). | Hosts that share certificates move to another Redis database. |
+| `autocert_shared_store_key_file <file>` | http | `shared-store.key` in the local store | Key file for encrypting Redis records. | You copy the key to a peer's configured path, or restore a missing key. |
+| `autocert_shared_store_password_file <file>` | http | (none) | A single line containing a password or `user:password`. | You rotate the Redis password; then reload nginx. |
+| `autocert_shared_store_certificate <cert> <key>` | http | (none) | PEM client certificate chain and matching unencrypted private key for `rediss://`. | Redis requires a client certificate or you rotate it; then reload nginx. |
+| `autocert_shared_store_trusted_certificate <file>` | http | System trust store | PEM trust bundle for the Redis TLS endpoint. | The Redis endpoint uses a private CA. |
+| `autocert_shared_store_prefix <word>` | http | `autocert` | Redis key namespace, 1–32 ASCII letters, digits, underscores or hyphens. | You change the key namespace; the Redis user's ACL must match it. |
 | `autocert_store_layout default\|certbot` | http | `default` | On-disk layout. | Other tools expect certbot's `live/` tree. |
 | `autocert_key_type <type> [type …]` | http | `p384` | Leaf key type, or one EC plus one RSA. [Notes](#key-types). | Old clients need RSA, or you want P-256. |
 | `autocert_challenge http-01\|tls-alpn-01\|dns-01` | http | see [default](#challenge-tls-alpn-01-by-default) | How the CA validates. | A TLS terminator sits in front, or you need wildcards. |
@@ -367,6 +373,81 @@ relative path is resolved against the directory of `nginx.conf`.
 A relative path is resolved against the directory of `nginx.conf`, not the
 current directory. The default directory is
 [created at start](#default-store-directory).
+
+### Shared Redis store
+
+Keep a separate writable certificate directory on each host. Hosts that share
+certificates use the same ACME directory URL, challenge type, Redis database,
+key prefix and encryption key file. For example, add these directives to the
+`http` block on each host:
+
+```nginx
+autocert_shared_store rediss://redis.example.net:6379/0;
+autocert_shared_store_password_file /etc/nginx/autocert-redis.password;
+autocert_shared_store_key_file /etc/nginx/shared-store.key;
+autocert_shared_store_prefix autocert;
+```
+
+For `rediss://`, configure a password file, a client certificate, or both. If
+Redis requires a client certificate, set
+`autocert_shared_store_certificate /etc/nginx/redis-client-chain.pem /etc/nginx/redis-client.key;`.
+Put the leaf certificate first, followed by any intermediate certificates.
+Keep the private key at mode `0600`, owned by the user that loads the
+configuration (usually root). To rotate the client credentials, update the
+files and reload nginx. The client always verifies the Redis server's identity.
+
+With a private Redis CA, set `autocert_shared_store_trusted_certificate` to its
+PEM trust bundle. A Redis hostname needs a resolver. For a local endpoint use
+`redis://127.0.0.1:6379/0`, a literal IPv6 loopback address in brackets, or
+`unix:/run/redis/redis.sock` where Unix sockets are supported. Put any password
+in the password file so the URL contains only the address.
+
+A load balancer can send ACME validation to any host using the shared store.
+Use the same challenge type on each host. Enable `autocert on` on the server
+that handles the CA's requests on port 80 for HTTP-01 or port 443 for
+TLS-ALPN-01. Use TCP passthrough for TLS-ALPN-01. Keep the hosts' clocks within
+10 minutes of each other. HTTP-01 and TLS-ALPN-01 orders wait an extra five
+seconds after publishing the encrypted answer so peers have time to load it.
+Configured DNS-01 names use the operator's DNS hooks. Runtime names on those
+hosts use HTTP-01 and share their answers.
+
+Use Redis 5 or later. Give the Redis user access to keys matching `autocert:*`
+(substitute your prefix) and allow these commands:
+
+- Claims and certificate records: `+ping +select +eval +get +set +getrange
+  +exists +del +pexpire +pttl`.
+- Challenge answers: `+time +zadd +zcard +zrem +zremrangebyscore +zrange`.
+
+Redis applies this ACL to commands the module runs inside scripts, too.
+
+To bootstrap the encryption key, omit `autocert_shared_store_key_file` on
+the first host and start the server once. It creates `shared-store.key` in
+its local certificate store. Copy those bytes securely to the configured path
+on each peer before starting it. Both the key and password files must be owned
+by the user that loads the configuration (usually root) and kept at mode
+`0600`. Keep the default key with the certificate store. Restore it before
+restarting an existing host if the file is missing. A reload is refused when
+the loaded default key is missing at the same path. `nginx -t` creates no key
+file. The owner-private `.autocert-shared-key-stage` directory is reserved for
+unfinished default-key writes. Older temporary-looking siblings are kept
+because they may be in use as named key files. A host with a different key
+reports records it cannot open and preserves them.
+
+The driver claims a name before ordering, imports a usable newer record when
+present, and publishes successful orders to Redis. TLS handshakes use the
+local files. While Redis is unavailable, the driver defers a name with no
+certificate or with more than a quarter of its renewal window left. A
+certificate nearer expiry can be renewed without a claim. With
+`master_process off`, reload releases the old claim so another host can renew.
+Restart nginx to resume local issuance after that reload.
+
+A shared retry hold remains after reload. After fixing the cause, an
+administrator can remove the hold key `<prefix>:v1:claim:<id>` in the
+configured Redis database. The same key also represents an active renewal
+claim, so check and delete it in one step. This deletes it only when its value
+is `hold`, and prints 1 if it did and 0 if not:
+
+    redis-cli EVAL "if redis.call('get',KEYS[1])=='hold' then return redis.call('del',KEYS[1]) end return 0" 1 '<prefix>:v1:claim:<id>'
 
 ### Key types
 
