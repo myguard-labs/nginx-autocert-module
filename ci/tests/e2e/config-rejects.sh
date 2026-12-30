@@ -1017,6 +1017,8 @@ if [ "${AC_EXPERIMENTAL:-0}" = 1 ]; then
     autocert_pqc_profile https://$url p ML-DSA-65;" "$vhost"
         expect_accept "pqc directory https://$url"
     done
+    # CI greps for this line: a skipped block must not pass its step.
+    echo "experimental pqc directory cases ran"
 fi
 
 account_diagnostics=1

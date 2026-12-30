@@ -600,8 +600,37 @@ if sched_git_ init -q && sched_git_ add -A && sched_git_ commit -qm fixture; the
     sched_staged_ 0 "nothing staged"
     sched_git_ rm -q .github/workflows/nightly.yml
     sched_staged_ 1 "watched workflow deleted"
+    sched_git_ reset -q --hard
+    sched_git_ rm -q --cached .github/workflows/nightly.yml
+    sched_staged_ 1 "watched workflow deleted only in the index"
 else
     echo "FAIL ci-schedules staged: cannot build the fixture repository" >&2
+    rc=1
+fi
+rm -rf "${schedroot:?}"
+
+# Cadence: a called workflow that the commit drops, in both kinds of deletion.
+schedroot="$(mktemp -d)" || exit 2
+cadence_staged_() {
+    # shellcheck disable=SC2016  # $1 expands in the child shell
+    case_ "$1" "ci-cadence staged: $2" env -u GIT_DIR -u GIT_WORK_TREE \
+        -u GIT_INDEX_FILE -u WORKFLOW_POLICY_ROOT LINT_MODE=staged \
+        bash -c 'cd "$1" && bash ci/linter/lint-ci-cadence.sh' _ "$schedroot"
+}
+mkdir -p "$schedroot/ci/linter"
+cp ci/linter/lib.sh ci/linter/lint-ci-cadence.sh ci/linter/workflow_policy.py "$schedroot/ci/linter/"
+cp -r ci/linter/fixtures/policy/member-with-push-ok/.github "$schedroot/"
+printf 'on: pull_request\njobs:\n  build:\n    uses: ./.github/workflows/build-test.yml\n' \
+    >"$schedroot/.github/workflows/ci.yml"
+if sched_git_ init -q && sched_git_ add -A && sched_git_ commit -qm fixture; then
+    cadence_staged_ 0 "nothing staged"
+    sched_git_ rm -q --cached .github/workflows/build-test.yml
+    cadence_staged_ 1 "called workflow deleted only in the index"
+    sched_git_ reset -q --hard
+    sched_git_ rm -q .github/workflows/build-test.yml
+    cadence_staged_ 1 "called workflow deleted"
+else
+    echo "FAIL ci-cadence staged: cannot build the fixture repository" >&2
     rc=1
 fi
 rm -rf "${schedroot:?}"
