@@ -211,6 +211,13 @@ if [[ ${PQC_GROUPS_TEST_ALPN:-0} = 1 ]]; then
     seed="autocert_test_alpn auto.example.test $keyauth;"
 fi
 
+# PQC_GROUPS_REQUIRE_ALL=1 (CI): a part that would be left out is a failure.
+if [[ ${PQC_GROUPS_REQUIRE_ALL:-0} = 1 ]]; then
+    [[ -n ${PQC_GROUPS_REQUIRE_BIN:-} ]] || fail 'part skipped: require (no PQC_GROUPS_REQUIRE_BIN)'
+    [[ -n $legacy ]] || fail 'part skipped: legacy backend (no third argument)'
+    [[ -n $seed ]] || fail 'part skipped: seeded ACME ALPN (PQC_GROUPS_TEST_ALPN is not 1)'
+fi
+
 identify "$baseline" "$baseline_so"
 identify "$candidate" "$candidate_so"
 [[ $(sha256sum < "$candidate") != "$(sha256sum < "$baseline")" || \
