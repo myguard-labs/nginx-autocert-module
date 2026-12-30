@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sync-sha: 64148dbc394f8f2fd1082b8a2ac3cf0a8345945382abc4641d4598d6df10ffd6
+# sync-sha: 0ab67f55b7e4df2a7fa5b1fde87a5276693b93c9ff7c6dcdafc7948f9ee25825
 # fetch-verify.sh URL EXPECTED_SHA256 OUTFILE [nginx|angie]
 #
 # Download URL to OUTFILE and verify its sha256 against EXPECTED_SHA256.
@@ -27,7 +27,10 @@ out="${3:?missing output path}"
 
 # Refuse unsupported initial URLs even on a cache hit.
 case "$url" in
-  https://*) ;;
+  https://*) proto='=https' ;;
+  # A local file, for the controls: only with a digest, never to harvest one.
+  file:///*) [ "$want" != "-" ] || { echo "::error::a digest is required for $url" >&2; exit 1; }
+             proto='=file' ;;
   *) echo "::error::HTTPS URL required: $url" >&2; exit 1 ;;
 esac
 
@@ -43,7 +46,7 @@ fi
 echo "downloading: $url" >&2
 # -f: fail on HTTP errors; -S: show errors; -L: follow redirects; retries.
 # --connect-timeout/--max-time: a stalled upstream must not hold a runner open.
-curl --disable --proto '=https' --proto-redir '=https' -fSL --retry 3 --retry-delay 2 --retry-all-errors \
+curl --disable --proto "$proto" --proto-redir '=https' -fSL --retry 3 --retry-delay 2 --retry-all-errors \
   --connect-timeout 30 --max-time 300 -o "$out" "$url"
 
 if [ "$want" = "-" ]; then

@@ -15,6 +15,11 @@ if (cd "$scratch" && bash "$fetch" "$source_url" \
   exit 1
 fi
 grep -q 'sha256 MISMATCH' "$scratch/error"
+if (cd "$scratch" && bash "$fetch" "$source_url" - harvest nginx) >"$scratch/error" 2>&1; then
+  echo 'a digest was taken from a local file' >&2
+  exit 1
+fi
+grep -q 'a digest is required' "$scratch/error"
 python3 "$root/ci/pqc/test-shards.py"
 for shard in 0/3 4/3 1 bad; do
   if PQC_SHARD="$shard" bash "$root/ci/pqc/run.sh" >"$scratch/error" 2>&1; then
