@@ -3017,6 +3017,7 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         c->logged[slot] = stamp;
     }
     if (chain_rc != NGX_OK) {
+        c->no_answer |= chain_rc == NGX_ERROR;
         goto done;
     }
 
@@ -5387,13 +5388,19 @@ ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id, ngx_uint_t key_type,
 
     if (seg.len != 0 && pqc) {
         failed = NULL;
-        if (ngx_autocert_cache_pq_load(&held.pq[0], 0, &seg, sctx, ngx_time(),
-                                       &paid, &failed, &quiet)
-            == NGX_AGAIN)
-        {
+        rc = ngx_autocert_cache_pq_load(&held.pq[0], 0, &seg, sctx, ngx_time(),
+                                        &paid, &failed, &quiet);
+        if (rc == NGX_OK && old->cert == NULL) {
+            /* Absent, or replaced while it was opened: look once more. */
+            rc = ngx_autocert_cache_pq_load(&held.pq[0], 0, &seg, sctx,
+                                            ngx_time(), &paid, &failed,
+                                            &quiet);
+        }
+        if (rc == NGX_AGAIN) {
             rc = NGX_ERROR;
             goto done;
         }
+        rc = NGX_OK;
         failed = "out of memory";
 
     } else if (seg.len != 0) {
@@ -5401,6 +5408,7 @@ ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id, ngx_uint_t key_type,
                                               &quiet);
         if (old->cert == NULL && held.no_answer) {
             rc = NGX_ERROR;
+            failed = "the stored one could not be read";
             goto done;
         }
     }

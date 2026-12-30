@@ -49,6 +49,10 @@ static int fail_pool;
 
 static enum { CHAIN_OK, CHAIN_STAT_ERROR, CHAIN_SHORT, CHAIN_READ_ERROR }
     chain_fault;
+/* A transient failure of the next open, fstat or read of a privkey.pem. */
+static enum { KEY_OK, KEY_OPEN_ERROR, KEY_STAT_ERROR, KEY_READ_ERROR }
+    key_fault;
+static int key_fault_fd = -1;
 static int track_chain, chain_fd = -1;
 static unsigned chain_opens, chain_stats, chain_reads, chain_closes;
 static unsigned chain_rsa_opens;    /* RSA slot fullchain.rsa.pem opens */
@@ -137,7 +141,23 @@ pq_path_index(const char *path)
 static int
 cache_open_file_path(const char *path, int flags)
 {
-    int fd = ngx_autocert_open_file_path(path, flags);
+    int fd;
+    size_t len = strlen(path);
+
+    if (key_fault != KEY_OK && len > 12
+        && strcmp(path + len - 12, "/privkey.pem") == 0)
+    {
+        if (key_fault == KEY_OPEN_ERROR) {
+            key_fault = KEY_OK;
+            errno = EIO;
+            return -1;
+        }
+        fd = ngx_autocert_open_file_path(path, flags);
+        key_fault_fd = fd;
+        return fd;
+    }
+
+    fd = ngx_autocert_open_file_path(path, flags);
 
     /* Every PQ snapshot open attempt, found or not; pq_opens counts the
      * standalone variant only. */
@@ -168,6 +188,12 @@ cache_open_file_path(const char *path, int flags)
 static int
 cache_fstat(int fd, ngx_autocert_stat_t *st)
 {
+    if (fd != -1 && fd == key_fault_fd && key_fault == KEY_STAT_ERROR) {
+        key_fault = KEY_OK;
+        key_fault_fd = -1;
+        errno = EIO;
+        return -1;
+    }
     if (fd == chain_fd) {
         chain_stats++;
         if (chain_fault == CHAIN_STAT_ERROR) {
@@ -198,6 +224,12 @@ cache_fstat(int fd, ngx_autocert_stat_t *st)
 static ssize_t
 cache_read(int fd, void *buf, size_t size)
 {
+    if (fd != -1 && fd == key_fault_fd && key_fault == KEY_READ_ERROR) {
+        key_fault = KEY_OK;
+        key_fault_fd = -1;
+        errno = EIO;
+        return -1;
+    }
     if (fd != -1 && fd == pq_fd && !pq_fd_read && size <= PQ_HEAD) {
         pq_heads++;
         if (pq_short_head) {
@@ -5845,6 +5877,7 @@ check_replaceable_pq(void)
     issued_t bad, good;
     off_t bytes;
     X509 *held;
+    char path[512], next[512];
 
     if (!pq_supported("refused PQ snapshot")) {
         return;
@@ -5926,6 +5959,28 @@ check_replaceable_pq(void)
     fail_pool_at = 1;
     replaceable(REFUSED_HOST, &bad, NGX_ERROR, "(out of memory); not storing");
 
+    check_step = "PQ order: cache full";
+    pq_offset = NGX_AUTOCERT_PQ_CACHE_BYTES_MAX - ngx_autocert_cache_pq_bytes;
+    ngx_autocert_cache_pq_bytes += pq_offset;
+    replaceable(REFUSED_HOST, &bad, NGX_ERROR,
+                "(PQ cache byte budget full); not storing");
+    ngx_autocert_cache_pq_bytes -= pq_offset;
+    pq_offset = 0;
+
+    /* A working one renamed over the opened one is found by a second look. */
+    check_step = "PQ order: stored one replaced while opening";
+    write_pq_file("pqnext", "standalone", "standalone", REFUSED_HOST,
+                  REFUSED_HOST, 0);
+    snprintf(next, sizeof(next), "%s/.pqc/pqnext/standalone", root);
+    snprintf(path, sizeof(path), "%s/.pqc/%s/standalone", root, REFUSED_HOST);
+    pq_swap_from = next;
+    pq_swap_to = path;
+    pq_swaps = 0;
+    replaceable(REFUSED_HOST, &bad, NGX_DECLINED, NOT_STORED);
+    CHECK(pq_swaps == 1);
+    snprintf(next, sizeof(next), "%s/.pqc/pqnext", root);
+    CHECK(rmdir(next) == 0);
+
     check_step = "PQ order: stored one refused";
     store_pq(1, 0);
     replaceable(REFUSED_HOST, &bad, NGX_DONE, NONE_WORKS);
@@ -5970,6 +6025,7 @@ check_replaceable(void)
     u_char seg[NGX_AUTOCERT_DOMAIN_SEG_MAX];
     size_t len;
     X509 *cert;
+    unsigned fault;
     char path[512], away[512];
 
     CHECK(strict != NULL && rsa != NULL);
@@ -6052,6 +6108,14 @@ check_replaceable(void)
     replaceable(REFUSED_HOST, &bad, NGX_ERROR, "cannot check whether");
     chain_fault = 0;
     track_chain = 0;
+
+    check_step = "order: stored key cannot be read";
+    for (fault = KEY_OPEN_ERROR; fault <= KEY_READ_ERROR; fault++) {
+        key_fault = fault;
+        replaceable(REFUSED_HOST, &bad, NGX_ERROR, "cannot check whether");
+        CHECK(key_fault == KEY_OK && key_fault_fd == -1);
+    }
+    replaceable(REFUSED_HOST, &bad, NGX_DECLINED, NOT_STORED);
 
     check_step = "order: stored one cannot be opened";
     snprintf(path, sizeof(path), "%s/%s/fullchain.pem", root, REFUSED_HOST);
