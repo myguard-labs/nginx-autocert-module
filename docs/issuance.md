@@ -302,7 +302,8 @@ from the store.
 
 A certificate that the TLS library of a host refuses to present stays on that
 host when it has nothing better, but is not uploaded. A refused certificate from
-the store does not replace a working one.
+the store does not replace a working one. A certificate from the store that the
+library accepts replaces the refused one on disk, also when it is older.
 
 Use the same `autocert_renew_before` and the same key types on all hosts. With
 different values, two hosts can disagree about which certificate is due and

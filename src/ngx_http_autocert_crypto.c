@@ -2398,6 +2398,91 @@ done:
 }
 
 
+/* The end of the leaf's path in *out, and the leaf itself in `info`, which can
+ * be NULL. */
+static ngx_int_t
+ngx_http_autocert_leaf_info(X509 *leaf, STACK_OF(X509) *chain, time_t *out,
+    ngx_http_autocert_leaf_info_t *info)
+{
+    time_t            leaf_na;
+    EVP_PKEY         *pk;
+    ngx_int_t         rc;
+    const ASN1_TIME  *before, *after;
+
+    /* Clients need the whole path, so it ends with its first certificate. */
+    rc = ngx_http_autocert_path_validity(leaf, chain, &before, &after);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    rc = ngx_http_autocert_asn1_time(X509_get0_notAfter(leaf), &leaf_na);
+    if (rc == NGX_OK) {
+        rc = ngx_http_autocert_asn1_time(after, out);
+    }
+
+    if (rc == NGX_OK && info != NULL) {
+        pk = X509_get0_pubkey(leaf);
+        info->key_id = (pk != NULL) ? EVP_PKEY_base_id(pk) : EVP_PKEY_NONE;
+        info->started = X509_cmp_current_time(X509_get0_notBefore(leaf)) < 0;
+        info->not_after = leaf_na;
+
+        if (ngx_http_autocert_asn1_time(X509_get0_notBefore(leaf),
+                                        &info->not_before)
+            != NGX_OK)
+        {
+            info->not_before = 0;
+        }
+    }
+
+    return rc;
+}
+
+
+ngx_int_t
+ngx_http_autocert_chain_not_after(const ngx_str_t *pem, time_t *out,
+    ngx_http_autocert_leaf_info_t *info)
+{
+    BIO             *bio;
+    X509            *leaf = NULL;
+    ngx_int_t        rc = NGX_ERROR;
+    STACK_OF(X509)  *chain = NULL;
+
+    ERR_clear_error();
+    errno = 0;
+
+    bio = BIO_new_mem_buf(pem->data, (int) pem->len);
+    if (bio == NULL) {
+        goto done;
+    }
+
+    leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
+                             NULL);
+    if (leaf == NULL) {
+        rc = ngx_http_autocert_openssl_error_transient(errno)
+                 ? NGX_ERROR : NGX_ABORT;
+        goto done;
+    }
+
+    chain = sk_X509_new_null();
+    if (chain == NULL || ngx_http_autocert_cert_decoded(leaf) != NGX_OK) {
+        goto done;
+    }
+
+    rc = ngx_http_autocert_read_intermediates(bio, chain);
+    if (rc == NGX_OK) {
+        rc = ngx_http_autocert_leaf_info(leaf, chain, out, info);
+    }
+
+done:
+
+    sk_X509_pop_free(chain, X509_free);
+    X509_free(leaf);
+    BIO_free(bio);
+    ERR_clear_error();
+    return rc;
+}
+
+
 /*
  * The whole chain is read at once and every certificate in it must parse, as
  * serving requires. `reuse` adds the checks for a retained cert.
@@ -2412,12 +2497,9 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
     int                  fd;
     BIO                 *bio;
     X509                *leaf;
-    time_t               leaf_na;
-    EVP_PKEY            *pk;
     ngx_int_t            rc;
     ngx_str_t            pem = ngx_null_string;
     STACK_OF(X509)      *chain;
-    const ASN1_TIME     *before, *after;
     ngx_autocert_stat_t  st;
 
     /* Pin every ancestor and the final leaf; O_NOFOLLOW on open(path) alone
@@ -2536,30 +2618,7 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
         }
     }
 
-    /* Clients need the whole path, so it ends with its first certificate. */
-    rc = ngx_http_autocert_path_validity(leaf, chain, &before, &after);
-    if (rc != NGX_OK) {
-        goto done;
-    }
-
-    rc = ngx_http_autocert_asn1_time(X509_get0_notAfter(leaf), &leaf_na);
-    if (rc == NGX_OK) {
-        rc = ngx_http_autocert_asn1_time(after, out);
-    }
-
-    if (rc == NGX_OK && info != NULL) {
-        pk = X509_get0_pubkey(leaf);
-        info->key_id = (pk != NULL) ? EVP_PKEY_base_id(pk) : EVP_PKEY_NONE;
-        info->started = X509_cmp_current_time(X509_get0_notBefore(leaf)) < 0;
-        info->not_after = leaf_na;
-
-        if (ngx_http_autocert_asn1_time(X509_get0_notBefore(leaf),
-                                        &info->not_before)
-            != NGX_OK)
-        {
-            info->not_before = 0;
-        }
-    }
+    rc = ngx_http_autocert_leaf_info(leaf, chain, out, info);
 
     if (rc == NGX_OK && certid != NULL) {
         (void) ngx_http_autocert_leaf_certid(leaf, certid);

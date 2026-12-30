@@ -439,10 +439,11 @@ also compares its certificates with Redis at start, every ten minutes and after
 an outage. It takes newer ones and replaces missing, older or damaged records
 with its own valid certificates ([details](docs/issuance.md#certificates-in-the-shared-store)).
 A certificate that the TLS library refuses to present is not published, and a
-refused record of another host does not replace a working certificate. TLS
-handshakes use the local files. While Redis is unavailable, the driver
-defers a name with no certificate or with more than a quarter of its renewal
-window left. A certificate nearer expiry can be renewed without a claim. With
+refused record of another host does not replace a working certificate. A local
+certificate that the library refuses is replaced by a shared one that it
+accepts. TLS handshakes use the local files. While Redis is unavailable, the
+driver defers a name with no certificate or with more than a quarter of its
+renewal window left. A certificate nearer expiry can be renewed without a claim. With
 `master_process off`, reload releases the old claim so another host can renew.
 Restart nginx to resume local issuance after that reload.
 

@@ -158,11 +158,22 @@ static ngx_autocert_order_t        import_order;
 static ngx_str_t                   key_pem;
 static u_char                     *key_read;
 
+/* Pools with a key that are gone, and those whose key was still there. */
+static unsigned                    key_pools, key_pools_left;
+
+/* The validity of the chain file when it was read. */
+static struct {
+    time_t  not_before, not_after, ends;
+} chain_read;
+
 /* How the parts around the driver answer. */
 static struct {
     ngx_int_t   claim, start, import, issuance, publish, add_answer;
-    ngx_int_t   read_chain, read_key, present;
+    ngx_int_t   read_chain, read_key;
+    ngx_int_t   present, present_theirs;    /* our pair, that of a record */
     time_t      renew;          /* while the key is read */
+    time_t      flash;          /* only while the chain is read */
+    time_t      flash_ends;     /* the same, only the end of its path */
     ngx_uint_t  torn;
     ngx_uint_t  broken_key;
     ngx_uint_t  no_session, no_copier, alpn_busy;
@@ -186,7 +197,7 @@ static struct {
     unsigned    told_warn, told_refusals, told_err, told_none, told_foreign, told_lost;
     unsigned    told_warn_foreign;
     unsigned    told_large, told_unpublished, told_unservable;
-    unsigned    walks, told_taken, told_unusable, presents;
+    unsigned    walks, told_taken, told_unusable, presents, presents_theirs;
 } did;
 
 static char                    told_refused[1024];   /* the last such line */
@@ -680,9 +691,15 @@ ngx_autocert_order_import(ngx_autocert_order_t *order, ngx_str_t *key,
     CHECK(order->on_store == ngx_autocert_order_storable
           && order->data == &cycle, "the TLS library is asked about the pair");
     did.imports++;
-    CHECK(key->len == 3 && memcmp(key->data, "KEY", 3) == 0
-          && chain->len == 5 && memcmp(chain->data, "CHAIN", 5) == 0,
-          "the key and chain of the record");
+    if (import_header != NULL) {
+        CHECK(key->data == key_pem.data && key->len == key_pem.len
+              && chain->len == 5 && memcmp(chain->data, "THEIR", 5) == 0,
+              "the key and chain of the record");
+    } else {
+        CHECK(key->len == 3 && memcmp(key->data, "KEY", 3) == 0
+              && chain->len == 5 && memcmp(chain->data, "CHAIN", 5) == 0,
+              "the key and chain of the record");
+    }
     if (does.import == NGX_OK) {
         pair.read_rc = NGX_OK;
         pair.key_id = EVP_PKEY_EC;
@@ -765,7 +782,36 @@ ngx_http_autocert_read_pem(ngx_pool_t *pool, int fd, off_t fsize,
 {
     CHECK(pool != NULL && fd != -1 && fsize > 0, "the chain file is open");
     ngx_str_set(out, "CHAIN");
+    chain_read.not_before = pair.not_before + does.flash;
+    chain_read.not_after = pair.not_after + does.flash;
+    chain_read.ends = (pair.chain_ends != 0 ? pair.chain_ends : pair.not_after)
+                      + does.flash + does.flash_ends;
     return does.read_chain;
+}
+
+
+ngx_int_t
+ngx_http_autocert_chain_not_after(const ngx_str_t *pem, time_t *out,
+    ngx_http_autocert_leaf_info_t *info)
+{
+    CHECK(pem->len == 5 && memcmp(pem->data, "CHAIN", 5) == 0,
+          "of the chain that was read");
+    ngx_memzero(info, sizeof(ngx_http_autocert_leaf_info_t));
+    info->key_id = pair.key_id;
+    info->started = 1;
+    info->not_before = chain_read.not_before;
+    info->not_after = chain_read.not_after;
+    *out = chain_read.ends;
+    return NGX_OK;
+}
+
+
+/* The pool of a key goes: nobody can wipe the key after this. */
+static void
+key_pool_gone(void *data)
+{
+    key_pools++;
+    key_pools_left += *(u_char *) data != 0;
 }
 
 
@@ -773,6 +819,8 @@ ngx_int_t
 ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path, ngx_str_t *out,
     ngx_log_t *log)
 {
+    ngx_pool_cleanup_t  *cln;
+
     (void) path; (void) log;
     if (does.renew != 0) {      /* the files are replaced right now */
         pair.not_before += does.renew;
@@ -787,6 +835,10 @@ ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path, ngx_str_t *out,
         REQUIRE(out->data != NULL, "memory for the key");
         ngx_memcpy(out->data, key_pem.data, out->len);
         key_read = out->data;
+        cln = ngx_pool_cleanup_add(pool, 0);
+        REQUIRE(cln != NULL, "a look at the key when its pool goes");
+        cln->handler = key_pool_gone;
+        cln->data = key_read;
     }
     return does.read_key;
 }
@@ -804,13 +856,20 @@ ngx_int_t
 ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id, ngx_uint_t key_type,
     ngx_uint_t pqc, const ngx_str_t *chain_pem, EVP_PKEY *key, ngx_log_t *log)
 {
-    did.presents++;
+    ngx_uint_t  theirs = chain_pem->len == 5
+                         && memcmp(chain_pem->data, "THEIR", 5) == 0;
+
+    if (theirs) {
+        did.presents_theirs++;
+    } else {
+        did.presents++;
+    }
     CHECK(serve == conf.serve && id->len == sizeof("a.example.com") - 1
           && key_type == P256 && !pqc && chain_pem->len == 5
-          && EVP_PKEY_is_a(key, "EC"), "about our own classical pair");
+          && EVP_PKEY_is_a(key, "EC"), "about a classical pair");
     CHECK(log->log_level == 0 && test_log.log_level != 0,
           "without the messages for a new pair");
-    return does.present;
+    return theirs ? does.present_theirs : does.present;
 }
 
 
@@ -1360,6 +1419,7 @@ reset(void)
     conf_rc = NGX_OK;
     pair.not_started = 0;
     import_header = NULL;
+    key_pools = key_pools_left = 0;
     ngx_memzero(&registry, sizeof(registry));
 }
 
@@ -2672,7 +2732,8 @@ static const struct {
 };
 
 
-/* A usable pair that may not go to the store. */
+/* A pair that passes the checks of the files and may not go to the store. The
+ * walk replaces it only when the servers refuse it. */
 static const struct {
     const char  *name;
     ngx_int_t    present;
@@ -2680,7 +2741,7 @@ static const struct {
     ngx_int_t    rc;
 } presents[] = {
     { "a pair the TLS library refuses", NGX_DONE, 0, NGX_DECLINED },
-    { "a pair replaced by one that works", NGX_DECLINED, 0, NGX_DECLINED },
+    { "a pair replaced by one that works", NGX_DECLINED, 0, NGX_ERROR },
     { "no answer of the TLS library", NGX_ERROR, 0, NGX_ERROR },
     { "a key that does not parse", NGX_OK, 1, NGX_ERROR }
 };
@@ -2722,7 +2783,10 @@ test_walk_files(void)
                 && rec.header.not_after == pair.not_after
                 && rec.key.len == key_pem.len && rec.chain.len == 5
               : rec.key.len == 0, "with its validity, or no key is read");
-        CHECK(did.presents == (rc == NGX_OK), "that the servers can present");
+        CHECK(did.presents == (rc == NGX_OK ? 2 : 0),
+              "that the servers can present");
+        CHECK(key_pools == (rc == NGX_OK) && key_pools_left == 0,
+              "and its key is wiped");
     }
 
     for (i = 0; i < 2; i++) {
@@ -2762,6 +2826,28 @@ test_walk_files(void)
     does.read_key = NGX_ABORT;
     CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
           != NGX_OK && rec.key.len == 0, "a refused key");
+    CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item) == NGX_ERROR
+          && did.presents == 0, "is no refusal of the servers");
+
+    for (i = 0; i < 2; i++) {
+        at = i ? "another chain only while it is read, with the same leaf"
+               : "another pair only while the chain is read";
+        walk_to(0);
+        have_pair(DAY);
+        if (i) {
+            pair.chain_ends = T0 + 3600;
+            does.flash_ends = 3600;
+        } else {
+            does.flash = 3600;
+        }
+        key_read = NULL;
+        ngx_memzero(&rec, sizeof(rec));
+        CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
+              == NGX_DECLINED && rec.key.len == 0,
+              "is not uploaded under the dates of ours");
+        CHECK(did.presents == 0 && key_read != NULL && key_read[0] == 0,
+              "and its key is wiped");
+    }
 
     for (i = 0; i < 2; i++) {
         at = i ? "a key and a chain of two renewals"
@@ -2797,7 +2883,9 @@ test_walk_files(void)
             ngx_memzero(&rec, sizeof(rec));
             key_read = NULL;
             CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item)
-                  == NGX_OK, "is still the certificate of this host");
+                  == presents[i].rc, "is replaced only when it is refused");
+            CHECK(key_pools == j + 1 && key_pools_left == 0,
+                  "its key is wiped before the pool goes");
             CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool,
                                                    &rec)
                   == presents[i].rc && rec.key.len == 0, "is not uploaded");
@@ -2835,8 +2923,7 @@ test_walk_files(void)
 static void
 walk_import_path(time_t age, time_t left, time_t leaf)
 {
-    ngx_str_t                   key = ngx_string("KEY");
-    ngx_str_t                   chain = ngx_string("CHAIN");
+    ngx_str_t                   chain = ngx_string("THEIR");
     ngx_autocert_seal_record_t  rec;
 
     ngx_memzero(&rec, sizeof(rec));
@@ -2844,7 +2931,7 @@ walk_import_path(time_t age, time_t left, time_t leaf)
     rec.header.not_after = T0 + left;
     rec.header.leaf_after = leaf != 0 ? T0 + leaf : 0;
     ngx_memset(rec.header.generation, 'g', sizeof(rec.header.generation));
-    rec.key = key;
+    rec.key = key_pem;
     rec.chain = chain;
     import_header = &rec.header;
     ngx_autocert_walk_callbacks.import(&cycle, &walk_item, &rec);
@@ -3047,6 +3134,57 @@ test_walk_import(void)
     walk_import(5 * DAY, 65 * DAY);
     CHECK(did.told_unusable == 0 && did.told_taken == 0 && did.markers == 0,
           "is not blamed on the record");
+}
+
+
+/* Our own pair is newer than the record or not, and the servers refuse it. */
+static void
+test_walk_import_refused(void)
+{
+    ngx_uint_t  i;
+
+    static const struct {
+        const char  *name;
+        ngx_int_t    ours, theirs;      /* what the servers say */
+        time_t       age, left;         /* of the record */
+        unsigned     asked;             /* about the record */
+        unsigned     imports;
+    } cases[] = {
+        { "ours is refused, a newer record works", NGX_DONE, NGX_OK,
+          5 * DAY, 65 * DAY, 1, 1 },
+        { "ours is refused, an older record works", NGX_DONE, NGX_OK,
+          -DAY, 59 * DAY, 1, 1 },
+        { "ours is refused, a record that is due works", NGX_DONE, NGX_OK,
+          -50 * DAY, DAY, 1, 1 },
+        { "ours is refused, a newer record as well", NGX_DONE, NGX_DONE,
+          5 * DAY, 65 * DAY, 1, 0 },
+        { "ours is refused, one server refuses the record", NGX_DONE,
+          NGX_DECLINED, 5 * DAY, 65 * DAY, 1, 0 },
+        { "ours is refused, no answer about the record", NGX_DONE, NGX_ERROR,
+          5 * DAY, 65 * DAY, 1, 0 },
+        { "no answer about ours", NGX_ERROR, NGX_OK,
+          5 * DAY, 65 * DAY, 0, 0 },
+        { "ours was replaced by one that works", NGX_DECLINED, NGX_OK,
+          5 * DAY, 65 * DAY, 0, 0 },
+        { "ours works and is newer", NGX_OK, NGX_OK,
+          -DAY, 59 * DAY, 0, 0 },
+        { "ours works, a newer record comes in", NGX_OK, NGX_OK,
+          5 * DAY, 65 * DAY, 0, 1 }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        at = cases[i].name;
+        walk_to(0);
+        have_pair(60 * DAY);
+        does.present = cases[i].ours;
+        does.present_theirs = cases[i].theirs;
+        walk_import(cases[i].age, cases[i].left);
+        CHECK(did.imports == cases[i].imports
+              && did.told_taken == cases[i].imports, "taken or left");
+        CHECK(did.presents == 1 && did.presents_theirs == cases[i].asked,
+              "each pair is asked about at most once");
+        CHECK(key_pools == 1 && key_pools_left == 0, "our key is wiped");
+    }
 }
 
 
@@ -3608,9 +3746,10 @@ main(int argc, char **argv)
     test_walk_names();
     make_key();
     test_walk_files();
-    free(key_pem.data);
     test_walk_import();
     test_walk_import_path();
+    test_walk_import_refused();
+    free(key_pem.data);
     test_answer_teardown();
     test_copied_name_busy();
     test_refused_pace();

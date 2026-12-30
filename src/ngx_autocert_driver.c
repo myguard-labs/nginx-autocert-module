@@ -5631,6 +5631,127 @@ ngx_autocert_walk_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
+/* What the servers say about a pair, as ngx_autocert_serve_replaceable(). */
+static ngx_int_t
+ngx_autocert_walk_ask(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_shared_item_t *item, ngx_autocert_seal_record_t *rec)
+{
+    BIO                       *bio;
+    EVP_PKEY                  *key;
+    ngx_int_t                  rc = NGX_ERROR;
+    ngx_log_t                  quiet = *cycle->log;
+    ngx_autocert_walk_name_t  *wn = item->data;
+
+    bio = BIO_new_mem_buf(rec->key.data, (int) rec->key.len);
+    key = bio == NULL ? NULL
+          : PEM_read_bio_PrivateKey(bio, NULL,
+                                    ngx_http_autocert_no_passphrase_cb, NULL);
+
+    if (key != NULL) {
+        /* Its messages are about a pair that is not stored yet. */
+        quiet.log_level = 0;
+        rc = ngx_autocert_serve_replaceable(acf->serve, &item->name,
+                                            wn->key_type, 0, &rec->chain, key,
+                                            &quiet);
+    }
+
+    EVP_PKEY_free(key);
+    BIO_free(bio);
+    ERR_clear_error();
+
+    return rc;
+}
+
+
+/* Whether the servers can present our own pair. One the TLS library refuses is
+ * stored when nothing else works, but is of no use, here or to other hosts.
+ * NGX_DECLINED: refused. NGX_ERROR: no answer. */
+static ngx_int_t
+ngx_autocert_walk_presentable(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_shared_item_t *item, ngx_autocert_seal_record_t *rec)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_autocert_walk_ask(cycle, acf, item, rec);
+
+    if (rc == NGX_DECLINED) {
+        /* The stored pair works, so it is not the one that we have read. */
+        return NGX_ERROR;
+    }
+
+    if (rc != NGX_DONE) {
+        return rc;
+    }
+
+    if (ngx_autocert_shared_tell(&ngx_autocert_shared_told.refused)) {
+        ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                      "autocert: certificate for \"%V\" is not published to "
+                      "the shared store, as the TLS library refuses it",
+                      &item->name);
+    }
+
+    return NGX_DECLINED;
+}
+
+
+/* Read our own chain and key. After an error the pool holds no key. */
+static ngx_int_t
+ngx_autocert_walk_read(ngx_pool_t *pool, u_char *path, u_char *key_path,
+    ngx_autocert_seal_record_t *rec, ngx_log_t *log)
+{
+    int                  fd;
+    ngx_int_t            rc = NGX_ERROR;
+    ngx_autocert_stat_t  st;
+
+    fd = ngx_autocert_open_file_path((char *) path, O_RDONLY | O_NONBLOCK);
+    if (fd == -1) {
+        return NGX_ERROR;
+    }
+
+    if (ngx_autocert_fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        rc = ngx_http_autocert_read_pem(pool, fd, st.st_size, &rec->chain);
+    }
+
+    (void) ngx_autocert_close(fd);
+
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    return ngx_http_autocert_read_key(pool, (char *) key_path, &rec->key, log);
+}
+
+
+/* Ask the servers about the stored pair, which walk_check() has accepted.
+ * NGX_DECLINED: they refuse it. NGX_ERROR: no answer. */
+static ngx_int_t
+ngx_autocert_walk_servable(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_autocert_shared_item_t *item, u_char *path, u_char *key_path)
+{
+    ngx_int_t                    rc = NGX_ERROR;
+    ngx_pool_t                  *pool;
+    ngx_autocert_seal_record_t   rec;
+
+    pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, cycle->log);
+    if (pool == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_memzero(&rec, sizeof(ngx_autocert_seal_record_t));
+
+    if (ngx_autocert_walk_read(pool, path, key_path, &rec, cycle->log)
+        == NGX_OK)
+    {
+        rc = ngx_autocert_walk_presentable(cycle, acf, item, &rec);
+        ngx_http_autocert_cleanse(&rec.key);
+    }
+
+    ngx_destroy_pool(pool);
+
+    return rc;
+}
+
+
 static ngx_int_t
 ngx_autocert_walk_local(void *data, ngx_autocert_shared_item_t *item)
 {
@@ -5648,6 +5769,11 @@ ngx_autocert_walk_local(void *data, ngx_autocert_shared_item_t *item)
     }
 
     rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path, &local);
+
+    if (rc == NGX_OK) {
+        /* A pair that no client gets must not keep out one that works. */
+        rc = ngx_autocert_walk_servable(cycle, &acf, item, path, key_path);
+    }
 
     if (rc == NGX_OK) {
         item->not_before = local.not_before;
@@ -5669,7 +5795,7 @@ ngx_autocert_walk_import(void *data, ngx_autocert_shared_item_t *item,
     u_char                       key_path[NGX_MAX_PATH];
     time_t                       next_at = NGX_MAX_TIME_T_VALUE;
     ngx_int_t                    rc;
-    ngx_uint_t                   take;
+    ngx_uint_t                   take, refused = 0;
     ngx_pool_t                  *pool;
     ngx_cycle_t                 *cycle = data;
     ngx_autocert_conf_t          acf;
@@ -5688,9 +5814,19 @@ ngx_autocert_walk_import(void *data, ngx_autocert_shared_item_t *item,
     rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path, &local);
 
     if (rc == NGX_OK) {
+        rc = ngx_autocert_walk_servable(cycle, &acf, item, path, key_path);
+        refused = (rc == NGX_DECLINED);
+    }
+
+    if (rc == NGX_OK) {
         take = ngx_autocert_shared_take(acf.renew_before,
                                         ngx_autocert_key_type_count(&acf),
                                         &rec->header, &local);
+
+    } else if (refused) {
+        /* Whatever its dates, but not another one that they refuse: the next
+         * order would only bring ours back. */
+        take = ngx_autocert_walk_ask(cycle, &acf, item, rec) == NGX_OK;
 
     } else if (rc == NGX_DECLINED) {
         /* Any certificate that passes the checks of the import can replace an
@@ -5768,66 +5904,22 @@ ngx_autocert_walk_import(void *data, ngx_autocert_shared_item_t *item,
 }
 
 
-/* Whether the servers can present our own pair. One the TLS library refuses is
- * stored when nothing else works, but is of no use to other hosts.
- * NGX_DECLINED: refused. NGX_ERROR: no answer. */
-static ngx_int_t
-ngx_autocert_walk_presentable(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
-    ngx_autocert_shared_item_t *item, ngx_autocert_seal_record_t *rec)
-{
-    BIO                       *bio;
-    EVP_PKEY                  *key;
-    ngx_int_t                  rc = NGX_ERROR;
-    ngx_log_t                  quiet = *cycle->log;
-    ngx_autocert_walk_name_t  *wn = item->data;
-
-    bio = BIO_new_mem_buf(rec->key.data, (int) rec->key.len);
-    key = bio == NULL ? NULL
-          : PEM_read_bio_PrivateKey(bio, NULL,
-                                    ngx_http_autocert_no_passphrase_cb, NULL);
-
-    if (key != NULL) {
-        /* Its messages are about a pair that is not stored yet. */
-        quiet.log_level = 0;
-        rc = ngx_autocert_serve_replaceable(acf->serve, &item->name,
-                                            wn->key_type, 0, &rec->chain, key,
-                                            &quiet);
-    }
-
-    EVP_PKEY_free(key);
-    BIO_free(bio);
-    ERR_clear_error();
-
-    if (rc != NGX_DONE && rc != NGX_DECLINED) {
-        return rc;
-    }
-
-    if (ngx_autocert_shared_tell(&ngx_autocert_shared_told.refused)) {
-        ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
-                      "autocert: certificate for \"%V\" is not published to "
-                      "the shared store, as the TLS library refuses it",
-                      &item->name);
-    }
-
-    return NGX_DECLINED;
-}
-
-
 /* Read our own pair for an upload. The files can be replaced at any moment, so
- * they are judged before and after: with another validity, or a key and a chain
- * that do not belong together, this round is skipped. */
+ * they are judged before and after, and the chain that was read is compared as
+ * well: with another validity, or a key and a chain that do not belong
+ * together, this round is skipped. */
 static ngx_int_t
 ngx_autocert_walk_load(void *data, ngx_autocert_shared_item_t *item,
     ngx_pool_t *pool, ngx_autocert_seal_record_t *rec)
 {
-    int                          fd;
-    u_char                       path[NGX_MAX_PATH];
-    u_char                       key_path[NGX_MAX_PATH];
-    ngx_int_t                    rc;
-    ngx_cycle_t                 *cycle = data;
-    ngx_autocert_stat_t          st;
-    ngx_autocert_conf_t          acf;
-    ngx_autocert_seal_header_t   now;
+    time_t                          not_after;
+    u_char                          path[NGX_MAX_PATH];
+    u_char                          key_path[NGX_MAX_PATH];
+    ngx_int_t                       rc;
+    ngx_cycle_t                    *cycle = data;
+    ngx_autocert_conf_t             acf;
+    ngx_autocert_seal_header_t      now;
+    ngx_http_autocert_leaf_info_t   info;
 
     if (ngx_autocert_get_conf(cycle, &acf) != NGX_OK
         || !ngx_autocert_walk_may(&acf, item))
@@ -5841,30 +5933,24 @@ ngx_autocert_walk_load(void *data, ngx_autocert_shared_item_t *item,
         return rc;
     }
 
-    fd = ngx_autocert_open_file_path((char *) path, O_RDONLY | O_NONBLOCK);
-    if (fd == -1) {
-        return NGX_ERROR;
-    }
-
-    rc = NGX_ERROR;
-
-    if (ngx_autocert_fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-        rc = ngx_http_autocert_read_pem(pool, fd, st.st_size, &rec->chain);
-    }
-
-    (void) ngx_autocert_close(fd);
-
+    rc = ngx_autocert_walk_read(pool, path, key_path, rec, cycle->log);
     if (rc != NGX_OK) {
         return rc;
     }
 
-    rc = ngx_http_autocert_read_key(pool, (char *) key_path, &rec->key,
-                                    cycle->log);
-    if (rc != NGX_OK) {
-        return rc;
+    rc = ngx_http_autocert_chain_not_after(&rec->chain, &not_after, &info);
+
+    if (rc == NGX_OK) {
+        ngx_autocert_shared_dates(&now, &info, not_after);
+
+        if (!ngx_autocert_shared_same(&rec->header, &now)) {
+            rc = NGX_DECLINED;
+        }
     }
 
-    rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path, &now);
+    if (rc == NGX_OK) {
+        rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path, &now);
+    }
 
     if (rc == NGX_OK && !ngx_autocert_shared_same(&rec->header, &now)) {
         rc = NGX_DECLINED;
