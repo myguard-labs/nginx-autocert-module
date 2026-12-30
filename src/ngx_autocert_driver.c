@@ -5006,9 +5006,12 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc,
                 ngx_autocert_runtime_marker_write(cycle, &acf, &order->domain);
                 if (due) {
                     ngx_autocert_rt_fail_record(&order->domain, ngx_time());
+                    outcome = ngx_autocert_requests_record_due_issuance(
+                                acf.requests_zone, &order->domain);
+                } else {
+                    outcome = ngx_autocert_requests_record_issuance(
+                                acf.requests_zone, &order->domain, 0);
                 }
-                outcome = ngx_autocert_requests_record_issuance(
-                            acf.requests_zone, &order->domain, 0);
             } else {
                 /* A3.4: count a runtime failure against this host's fail
                  * window so repeated failures eventually defer the host. */
@@ -6037,6 +6040,12 @@ ngx_autocert_seed_restore_entry(void *data, ngx_str_t *host)
      * restore once set_state() has actually committed it. */
     rc = ngx_autocert_requests_ensure(acf->requests_zone, host);
     if (rc == NGX_AUTOCERT_REQ_UNKNOWN || rc == NGX_AUTOCERT_REQ_DENIED) {
+        return NGX_DECLINED;
+    }
+
+    /* The zone outlives a reload: a host it already serves needs no restore,
+     * which would end its retry hold. */
+    if (ngx_autocert_requests_available(acf->requests_zone, host)) {
         return NGX_DECLINED;
     }
 

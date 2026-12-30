@@ -486,7 +486,9 @@ the certificate itself, or of an intermediate that ends before it. A self-signed
 root in the file does not count, and neither does a certificate outside the
 chain. If a new certificate is due at once, for example because the CA still
 sends an intermediate that has ended, the next order waits as after a failed
-one.
+one, and longer each time. The new certificate is served meanwhile. For a host
+added at run time that wait starts at five minutes, doubles up to one day and
+survives a reload.
 
 With an EC and an RSA certificate for a name, the server offers only those whose
 whole chain is valid now. A client that can use only a certificate whose chain has

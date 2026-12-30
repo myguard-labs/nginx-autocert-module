@@ -975,6 +975,11 @@ test_requeue_issued(ngx_shm_zone_t *zone)
     }
 
     request->last_seen = last_seen;
+    CHECK(ngx_autocert_requests_requeue_issued(zone, &host) == NGX_DECLINED
+          && request->state == NGX_AUTOCERT_REQ_ISSUED
+          && request->next_eligible == deadline && request->fail_count == 1,
+          "requeue: issued stays as it is before its deadline");
+    request->next_eligible = now;
     CHECK(ngx_autocert_requests_requeue_issued(zone, &host) == NGX_OK
           && request->state == NGX_AUTOCERT_REQ_REQUESTED
           && request->next_eligible == 0 && request->available
@@ -1076,6 +1081,87 @@ test_issued_backoff(ngx_uint_t new_order)
     } else {
         CHECK(delay == 9600, "republication preserves the failure streak");
     }
+
+    ngx_autocert_test_zone_destroy();
+}
+
+
+/* Certificates that are due again at once: every next order waits longer, also
+ * after a reload, until one is good. The host is served all the time. */
+static void
+test_due_issuance(void)
+{
+    ngx_shm_zone_t             *zone;
+    ngx_autocert_requests_sh_t *sh;
+    ngx_autocert_request_t     *request;
+    ngx_str_t                   host = S("due.example.com");
+    ngx_str_t                   absent = S("absent-due.example.com");
+    ngx_str_t                   invalid = S("");
+    ngx_uint_t                  i;
+
+    static const time_t  delays[] = {
+        300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 76800, 86400, 86400
+    };
+
+    zone = ngx_autocert_test_zone_create();
+    if (zone == NULL
+        || ngx_autocert_requests_init_zone(zone, NULL) != NGX_OK
+        || ngx_autocert_requests_ensure(zone, &host) != NGX_AUTOCERT_REQ_REQUESTED)
+    {
+        CHECK(0, "due: seed host in a fresh zone");
+        ngx_autocert_test_zone_destroy();
+        return;
+    }
+    sh = ((ngx_slab_pool_t *) zone->shm.addr)->data;
+    request = (ngx_autocert_request_t *) sh->rbtree.root;
+
+    for (i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+        CHECK(ngx_autocert_requests_set_state(zone, &host,
+                  NGX_AUTOCERT_REQ_PENDING, 0) == NGX_OK
+              && ngx_autocert_requests_record_due_issuance(zone, &host)
+                 == NGX_OK,
+              "due: record the issuance");
+        CHECK(request->state == NGX_AUTOCERT_REQ_ISSUED
+              && ngx_autocert_requests_available(zone, &host)
+              && request->last_seen == request->last_attempt,
+              "due: issued, served and active");
+        CHECK(request->fail_count == i + 1
+              && request->next_eligible - request->last_attempt == delays[i],
+              "due: each wait is twice the last one, up to a day");
+
+        if (i == 1) {
+            zone = ngx_autocert_test_zone_reload(zone);
+            CHECK(ngx_autocert_requests_init_zone(zone, NULL) == NGX_OK
+                  && request->fail_count == i + 1
+                  && request->next_eligible - request->last_attempt
+                     == delays[i],
+                  "due: the wait survives a reload");
+        }
+
+        CHECK(ngx_autocert_requests_requeue_issued(zone, &host) == NGX_DECLINED
+              && request->state == NGX_AUTOCERT_REQ_ISSUED,
+              "due: no order before the wait ends");
+        request->next_eligible = ngx_time();
+        CHECK(ngx_autocert_requests_requeue_issued(zone, &host) == NGX_OK
+              && request->state == NGX_AUTOCERT_REQ_REQUESTED
+              && request->fail_count == i + 1,
+              "due: ordered again after it");
+    }
+
+    CHECK(ngx_autocert_requests_record_issuance(zone, &host, 0) == NGX_OK
+          && request->fail_count == 0 && request->next_eligible == 0
+          && ngx_autocert_requests_requeue_issued(zone, &host) == NGX_OK,
+          "due: a good certificate ends the wait");
+    CHECK(ngx_autocert_requests_record_due_issuance(zone, &host) == NGX_OK
+          && request->next_eligible - request->last_attempt == delays[0],
+          "due: and the next wait starts from the beginning");
+
+    CHECK(ngx_autocert_requests_record_due_issuance(zone, &absent) == NGX_OK
+          && ngx_autocert_requests_state(zone, &absent)
+             == NGX_AUTOCERT_REQ_UNKNOWN,
+          "due: an absent host is a no-op");
+    CHECK(ngx_autocert_requests_record_due_issuance(zone, &invalid)
+          == NGX_ERROR, "due: reject an invalid host");
 
     ngx_autocert_test_zone_destroy();
 }
@@ -2637,6 +2723,7 @@ main(void)
     /* suites that need a fresh (empty) zone */
     test_issued_backoff(0);
     test_issued_backoff(1);
+    test_due_issuance();
     test_cap();
     test_insert_ignores_stored_pointer();
     test_collision();

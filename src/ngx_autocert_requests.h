@@ -285,7 +285,8 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone,
 
 /* Under the slab mutex, requeue a still-ISSUED host for immediate renewal,
  * preserving availability, idle age and failure history. Returns NGX_OK if
- * requeued, NGX_DECLINED if absent or not ISSUED, NGX_ERROR on bad input. */
+ * requeued, NGX_DECLINED if absent, not ISSUED or before its deadline,
+ * NGX_ERROR on bad input. */
 NGX_AUTOCERT_REQUESTS_API ngx_int_t
 ngx_autocert_requests_requeue_issued(ngx_shm_zone_t *shm_zone, ngx_str_t *host);
 
@@ -301,6 +302,13 @@ ngx_autocert_requests_defer_reuse(ngx_shm_zone_t *shm_zone,
 NGX_AUTOCERT_REQUESTS_API ngx_int_t
 ngx_autocert_requests_record_issuance(ngx_shm_zone_t *shm_zone,
     ngx_str_t *host, time_t next_eligible);
+
+/* Successful runtime order whose certificate must be renewed at once. The host
+ * is ISSUED and served, but the streak and its delay grow as for a failure:
+ * requeue_issued() declines until that has passed. */
+NGX_AUTOCERT_REQUESTS_API ngx_int_t
+ngx_autocert_requests_record_due_issuance(ngx_shm_zone_t *shm_zone,
+    ngx_str_t *host);
 
 /*
  * Private owner identity, shared with the TLS-ALPN store. A PID alone does not

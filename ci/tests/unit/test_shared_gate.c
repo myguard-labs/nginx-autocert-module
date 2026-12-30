@@ -146,7 +146,7 @@ static struct {
     time_t      not_before, not_after;      /* as published */
     ngx_msec_t  hold_ms;
     ngx_int_t   settle_rc;
-    ngx_uint_t  hold_fails, node_state;
+    ngx_uint_t  hold_fails, node_state, node_due;
     time_t      node_hold;
     unsigned    told_warn, told_err, told_none, told_foreign, told_lost;
     unsigned    told_warn_foreign;
@@ -735,6 +735,15 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *zone, ngx_str_t *host,
     }
     return ngx_autocert_requests_set_state(zone, host, NGX_AUTOCERT_REQ_ISSUED,
                                            next_eligible);
+}
+
+
+ngx_int_t
+ngx_autocert_requests_record_due_issuance(ngx_shm_zone_t *zone,
+    ngx_str_t *host)
+{
+    did.node_due++;
+    return ngx_autocert_requests_record_issuance(zone, host, 0);
 }
 
 
@@ -1396,8 +1405,9 @@ test_success_still_due(void)
                   "the account settles successfully");
             if (runtime) {
                 CHECK(did.fail_records == 1 && did.markers == 1
-                      && did.node_state == NGX_AUTOCERT_REQ_ISSUED,
-                      "issued, and counted against the host");
+                      && did.node_state == NGX_AUTOCERT_REQ_ISSUED
+                      && did.node_due == 1,
+                      "issued, and counted against the host, which waits");
             } else {
                 CHECK(did.metrics == 1 && backoff[1].fails == i + 1
                       && backoff[1].next_eligible == T0 + (60 << i),
@@ -1412,7 +1422,8 @@ test_success_still_due(void)
         pair.chain_ends = T0 + 80 * DAY;
         ngx_autocert_order_issued(order, NGX_OK);
         is_published();
-        CHECK(did.fail_records == 0, "not due: nothing counted");
+        CHECK(did.fail_records == 0 && did.node_due == 0,
+              "not due: nothing counted");
         CHECK(runtime || (backoff[1].fails == 0
                           && backoff[1].next_eligible == 0),
               "not due: the wait ends");

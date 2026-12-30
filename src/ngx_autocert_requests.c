@@ -19,7 +19,8 @@
 
 
 /* Retry backoff: base doubled per failure, clamped. Used by set_state(FAILED)
- * only when the caller passes next_eligible == 0 (0 => "compute it for me"). */
+ * only when the caller passes next_eligible == 0 (0 => "compute it for me"),
+ * and by record_due_issuance(). */
 #define NGX_AUTOCERT_REQ_BACKOFF_BASE   300      /* 5 min */
 #define NGX_AUTOCERT_REQ_BACKOFF_MAX    86400    /* 1 day */
 
@@ -1296,9 +1297,15 @@ ngx_autocert_requests_gc(ngx_shm_zone_t *shm_zone, time_t ttl,
 }
 
 
+/* What a transition to ISSUED does to the failure streak. */
+#define NGX_AUTOCERT_REQ_STREAK_KEEP   0
+#define NGX_AUTOCERT_REQ_STREAK_RESET  1
+#define NGX_AUTOCERT_REQ_STREAK_GROW   2    /* as for FAILED */
+
+
 static ngx_int_t
 ngx_autocert_requests_transition(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
-    ngx_uint_t state, time_t next_eligible, ngx_uint_t reset_backoff,
+    ngx_uint_t state, time_t next_eligible, ngx_uint_t streak,
     ngx_uint_t expected)
 {
     ngx_slab_pool_t             *shpool;
@@ -1338,7 +1345,8 @@ ngx_autocert_requests_transition(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
 
     rn = ngx_autocert_requests_lookup(sh, &norm, hash);
     if (rn == NULL
-        || (expected != NGX_AUTOCERT_REQ_UNKNOWN && rn->state != expected))
+        || (expected != NGX_AUTOCERT_REQ_UNKNOWN
+            && (rn->state != expected || rn->next_eligible > ngx_time())))
     {
         ngx_shmtx_unlock(&shpool->mutex);
         return expected == NGX_AUTOCERT_REQ_UNKNOWN ? NGX_OK : NGX_DECLINED;
@@ -1353,14 +1361,16 @@ ngx_autocert_requests_transition(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     if (state == NGX_AUTOCERT_REQ_ISSUED) {
         rn->last_seen = rn->last_attempt;
         rn->available = 1;
-        if (reset_backoff) {
+        if (streak == NGX_AUTOCERT_REQ_STREAK_RESET) {
             rn->fail_count = 0;
         }
     } else if (state == NGX_AUTOCERT_REQ_DENIED) {
         rn->available = 0;
     }
 
-    if (state == NGX_AUTOCERT_REQ_FAILED) {
+    if (state == NGX_AUTOCERT_REQ_FAILED
+        || streak == NGX_AUTOCERT_REQ_STREAK_GROW)
+    {
         ngx_uint_t  n;
 
         rn->fail_count++;
@@ -1393,7 +1403,8 @@ ngx_autocert_requests_set_state(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     ngx_uint_t state, time_t next_eligible)
 {
     return ngx_autocert_requests_transition(shm_zone, host, state,
-                next_eligible, 0, NGX_AUTOCERT_REQ_UNKNOWN);
+                next_eligible, NGX_AUTOCERT_REQ_STREAK_KEEP,
+                NGX_AUTOCERT_REQ_UNKNOWN);
 }
 
 
@@ -1401,7 +1412,8 @@ ngx_int_t
 ngx_autocert_requests_requeue_issued(ngx_shm_zone_t *shm_zone, ngx_str_t *host)
 {
     return ngx_autocert_requests_transition(shm_zone, host,
-                NGX_AUTOCERT_REQ_REQUESTED, 0, 0, NGX_AUTOCERT_REQ_ISSUED);
+                NGX_AUTOCERT_REQ_REQUESTED, 0, NGX_AUTOCERT_REQ_STREAK_KEEP,
+                NGX_AUTOCERT_REQ_ISSUED);
 }
 
 
@@ -1410,8 +1422,8 @@ ngx_autocert_requests_defer_reuse(ngx_shm_zone_t *shm_zone, ngx_str_t *host,
     time_t next_eligible)
 {
     return ngx_autocert_requests_transition(shm_zone, host,
-                NGX_AUTOCERT_REQ_REQUESTED, next_eligible, 0,
-                NGX_AUTOCERT_REQ_UNKNOWN);
+                NGX_AUTOCERT_REQ_REQUESTED, next_eligible,
+                NGX_AUTOCERT_REQ_STREAK_KEEP, NGX_AUTOCERT_REQ_UNKNOWN);
 }
 
 
@@ -1420,6 +1432,16 @@ ngx_autocert_requests_record_issuance(ngx_shm_zone_t *shm_zone,
     ngx_str_t *host, time_t next_eligible)
 {
     return ngx_autocert_requests_transition(shm_zone, host,
-                NGX_AUTOCERT_REQ_ISSUED, next_eligible, 1,
+                NGX_AUTOCERT_REQ_ISSUED, next_eligible,
+                NGX_AUTOCERT_REQ_STREAK_RESET, NGX_AUTOCERT_REQ_UNKNOWN);
+}
+
+
+ngx_int_t
+ngx_autocert_requests_record_due_issuance(ngx_shm_zone_t *shm_zone,
+    ngx_str_t *host)
+{
+    return ngx_autocert_requests_transition(shm_zone, host,
+                NGX_AUTOCERT_REQ_ISSUED, 0, NGX_AUTOCERT_REQ_STREAK_GROW,
                 NGX_AUTOCERT_REQ_UNKNOWN);
 }

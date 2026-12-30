@@ -142,6 +142,7 @@ hook_fsync_dir(int fd)
 /* The registry and the configured names, as the seed sees them. */
 static char       restored[128];
 static ngx_uint_t restored_state;
+static ngx_uint_t served;
 
 static ngx_uint_t
 ngx_autocert_name_is_config(ngx_str_t *host, ngx_str_t **covering)
@@ -156,6 +157,14 @@ ngx_autocert_requests_ensure(ngx_shm_zone_t *zone, ngx_str_t *host)
 {
     (void) zone; (void) host;
     return NGX_AUTOCERT_REQ_REQUESTED;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_available(ngx_shm_zone_t *zone, ngx_str_t *host)
+{
+    (void) zone; (void) host;
+    return served;
 }
 
 
@@ -549,6 +558,22 @@ test_seed(void)
           && restored_state == NGX_AUTOCERT_REQ_ISSUED,
           "restored \"%s\" state %d", restored, (int) restored_state);
     CHECK(exists("h.example") && !exists("h.example.~0~"), "not put back");
+
+    /* After a reload the zone still has the host, perhaps with a retry hold. */
+    {
+        ngx_str_t  host = ngx_string("h.example");
+
+        restored_state = 0;
+        served = 1;
+        rc = ngx_autocert_seed_restore_entry(&ctx, &host);
+        CHECK(rc == NGX_DECLINED && restored_state == 0,
+              "a served host was restored again, state %d",
+              (int) restored_state);
+        served = 0;
+        rc = ngx_autocert_seed_restore_entry(&ctx, &host);
+        CHECK(rc == NGX_OK && restored_state == NGX_AUTOCERT_REQ_ISSUED,
+              "a host that is not served yet was not restored");
+    }
 }
 
 
