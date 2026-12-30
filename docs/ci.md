@@ -197,9 +197,10 @@ works. Local equivalent: `bash ci/tests/e2e/magnolia-live.sh` with
 `SERVER_BIN` set.
 
 After issuance it compares the directory, certificate and renewalInfo origins.
-A warning says when the preset's second origin is no longer needed; the job
-still passes. The certificate URL comes from the debug log, so the server needs
-`--with-debug`.
+A warning says when the certificate and renewalInfo URLs do not use the preset's
+second origin; the job still passes. Other URLs, such as newNonce, are not
+checked, so the warning alone does not show that the preset can drop it. The
+certificate URL comes from the debug log, so the server needs `--with-debug`.
 
 ## `windows-build.yml`
 
