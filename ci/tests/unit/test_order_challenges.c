@@ -1515,6 +1515,63 @@ check_replaces(const char *label, const char *directory, ngx_uint_t status,
 }
 
 
+/* One scheduled attempt: a new order up to its newOrder answer. Returns
+ * whether "replaces" was sent; *ok drops on an extra POST or a success. */
+static int
+replaces_attempt(const char *directory, ngx_uint_t status,
+    const char *problem, const char *retry_after, time_t *wait, int *ok)
+{
+    ngx_autocert_order_t    order = {0};
+    ngx_autocert_account_t  account = {0};
+    int                     sent;
+
+    ngx_str_set(&order.domain, "a.example.com");
+    ngx_str_set(&account.renewal_info_url, "https://ca.example/ari");
+    order.account = &account;
+    order.log = &test_log;
+    order.pool = ngx_create_pool(4096, &test_log);
+    assert(order.pool != NULL);
+    order.allow_replaces = 1;
+    order.handler = test_order_done;
+    posts = 0;
+
+    reply(&order, ngx_autocert_order_directory_done, 200, directory, NULL, 0);
+    sent = !!strstr(posted, "\"replaces\":\"AQID.AIE\"");
+    reply(&order, ngx_autocert_order_new_order_done, status, problem,
+          retry_after, 0);
+    *ok = *ok && posts == 1 && actions == FAILED;
+    *wait = order.retry_after;
+    ngx_destroy_pool(order.pool);
+    return sent;
+}
+
+
+/* A CA that answers "replaces" with an error gets the next attempt without
+ * it, and the one after that with it again. */
+static int
+check_replaces_next(const char *label, ngx_uint_t status, const char *type,
+    const char *retry_after, int drop)
+{
+    const char  *ari = "{\"newOrder\":\"https://ca.example/new\","
+                       "\"renewalInfo\":\"https://ca.example/ari\"}";
+    char         problem[128];
+    time_t       wait;
+    int          ok = 1, first, second, third;
+
+    snprintf(problem, sizeof(problem),
+             "{\"type\":\"urn:ietf:params:acme:error:%s\"}", type);
+    first = replaces_attempt(ari, status, problem, retry_after, &wait, &ok);
+    ok = ok && wait == (retry_after != NULL ? test_time.sec + 120 : 0);
+    /* The second answer is one that never drops the field. */
+    second = replaces_attempt(ari, 429, "{}", NULL, &wait, &ok);
+    third = replaces_attempt(ari, 429, "{}", NULL, &wait, &ok);
+    ok = ok && first && second == !drop && third;
+    printf("%s %s (replaces sent: %d %d %d)\n", ok ? "PASS" : "FAIL", label,
+           first, second, third);
+    return !ok;
+}
+
+
 static int
 check_replacement_orders(void)
 {
@@ -1542,6 +1599,36 @@ check_replacement_orders(void)
                              no_ari, 409, replaced, 0, 0, 0);
     failed |= check_replaces("directory with changed ARI origin omits replaces",
                              other, 409, replaced, 0, 0, 0);
+    failed |= check_replaces_next("500 drops replaces from the next attempt",
+                                  500, "serverInternal", NULL, 1);
+    failed |= check_replaces_next("503 keeps Retry-After and drops replaces",
+                                  503, "serverInternal", "120", 1);
+    failed |= check_replaces_next("400 malformed drops replaces", 400,
+                                  "malformed", NULL, 1);
+    failed |= check_replaces_next("403 unauthorized drops replaces", 403,
+                                  "unauthorized", NULL, 1);
+    failed |= check_replaces_next("429 keeps Retry-After and replaces", 429,
+                                  "rateLimited", "120", 0);
+    failed |= check_replaces_next("400 badNonce keeps replaces", 400,
+                                  "badNonce", NULL, 0);
+    failed |= check_replaces_next("400 rejectedIdentifier keeps replaces", 400,
+                                  "rejectedIdentifier", NULL, 0);
+    failed |= check_replaces_next("403 accountDoesNotExist keeps replaces",
+                                  403, "accountDoesNotExist", NULL, 0);
+    {
+        /* Without the field a server error changes nothing. */
+        time_t  wait;
+        int     ok = 1, sent;
+
+        sent = replaces_attempt("{\"newOrder\":\"https://ca.example/new\"}",
+                                500, "{}", NULL, &wait, &ok);
+        sent |= replaces_attempt("{\"newOrder\":\"https://ca.example/new\"}",
+                                 500, "{}", NULL, &wait, &ok);
+        ok = ok && !sent && wait == 0;
+        printf("%s 500 without replaces keeps the backoff path\n",
+               ok ? "PASS" : "FAIL");
+        failed |= !ok;
+    }
     return failed;
 }
 
