@@ -71,7 +71,10 @@ case_production() {
         grep -q "unknown directive \"$directive\"" <<<"$out" ||
             fail "a production build accepts $directive: $out"
     done
-    AC_PRODUCTION=1 SERVER_BIN="$dir/objs/nginx" bash "$e2e/config-rejects.sh"
+    # The job exports NGX_BUILD_DIR of its test build; without our own value the
+    # script would load that module.
+    AC_PRODUCTION=1 SERVER_BIN="$dir/objs/nginx" NGX_BUILD_DIR="$dir" \
+        bash "$e2e/config-rejects.sh"
 }
 
 case_abi() {
