@@ -225,7 +225,8 @@ ngx_autocert_seal_read_keys(const char *path, ngx_autocert_seal_keys_t *keys,
     ngx_log_t *log)
 {
     int                   fd;
-    u_char                buf[NGX_AUTOCERT_SEAL_FILE_MAX];
+    u_char                buf[NGX_AUTOCERT_SEAL_FILE_MAX + 1];
+    size_t                len;
     ssize_t               n;
     ngx_int_t             rc;
     const char           *err;
@@ -264,29 +265,55 @@ ngx_autocert_seal_read_keys(const char *path, ngx_autocert_seal_keys_t *keys,
         goto done;
     }
 
-    if (st.st_size > (off_t) sizeof(buf)) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
-                      "autocert: shared store key file \"%s\" is too long: "
-                      "it must hold one or two lines of 32 bytes in base64",
-                      path);
-        goto done;
+    if (st.st_size > NGX_AUTOCERT_SEAL_FILE_MAX) {
+        goto too_long;
     }
 
-    n = ngx_autocert_read(fd, buf, sizeof(buf));
+    /* Read to EOF even if the file changed size since the stat. */
+    len = 0;
+    while (len < sizeof(buf)) {
+        n = ngx_autocert_read(fd, buf + len, sizeof(buf) - len);
 
-    if (n == -1) {
-        ngx_log_error(NGX_LOG_ERR, log, errno,
-                      "autocert: cannot read shared store key file \"%s\"",
-                      path);
+        if (n == -1) {
+            if (ngx_autocert_err_is_intr(errno)) {
+                continue;
+            }
 
-    } else {
-        rc = ngx_autocert_seal_parse_keys(buf, (size_t) n, keys, &err);
-        if (rc != NGX_OK) {
-            ngx_log_error(NGX_LOG_ERR, log, 0,
-                          "autocert: shared store key file \"%s\" is not "
-                          "valid: %s", path, err);
+            ngx_log_error(NGX_LOG_ERR, log, errno,
+                          "autocert: cannot read shared store key file \"%s\"",
+                          path);
+            goto wipe;
         }
+
+        if (n == 0) {
+            break;
+        }
+
+        len += (size_t) n;
     }
+
+    /* len never exceeds sizeof(buf); ">=" states that bound for analyzers */
+    if (len >= sizeof(buf)) {
+        goto too_long;
+    }
+
+    rc = ngx_autocert_seal_parse_keys(buf, len, keys, &err);
+    if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: shared store key file \"%s\" is not "
+                      "valid: %s", path, err);
+    }
+
+    goto wipe;
+
+too_long:
+
+    ngx_log_error(NGX_LOG_ERR, log, 0,
+                  "autocert: shared store key file \"%s\" is too long: "
+                  "it must hold one or two lines of 32 bytes in base64",
+                  path);
+
+wipe:
 
     OPENSSL_cleanse(buf, sizeof(buf));
 

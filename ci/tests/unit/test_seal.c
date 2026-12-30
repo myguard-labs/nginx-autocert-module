@@ -80,6 +80,9 @@ static struct {
     int           err_dirsync;
     unsigned      intr_write, intr_fsync, intr_dirsync;
     int           short_write, zero_write, fixed_id;
+    int           err_read, flood_read;
+    unsigned      intr_read;
+    size_t        short_read;       /* cap of the next read only */
     int           crash;            /* 1: before the link, 2: after it */
     int           race;
     const char   *path;             /* of the other start */
@@ -123,6 +126,8 @@ unsigned char *__wrap_HMAC(const EVP_MD *md, const void *key, int key_len,
 unsigned char *__real_HMAC(const EVP_MD *md, const void *key, int key_len,
     const unsigned char *data, size_t n, unsigned char *out,
     unsigned int *len);
+ssize_t __wrap_read(int fd, void *buf, size_t n);
+ssize_t __real_read(int fd, void *buf, size_t n);
 ssize_t __wrap_write(int fd, const void *buf, size_t n);
 ssize_t __real_write(int fd, const void *buf, size_t n);
 int __wrap_fsync(int fd);
@@ -248,6 +253,33 @@ fail_with(int err)
 {
     errno = err;
     return -1;
+}
+
+
+ssize_t
+__wrap_read(int fd, void *buf, size_t n)
+{
+    size_t  cap;
+
+    if (io.intr_read != 0) {
+        io.intr_read--;
+        return fail_with(EINTR);
+    }
+
+    if (io.err_read != 0) {
+        return fail_with(io.err_read);
+    }
+
+    /* A file that grew after the stat: more than was asked for is there. */
+    if (io.flood_read) {
+        memset(buf, 'A', n);
+        return (ssize_t) n;
+    }
+
+    cap = io.short_read;
+    io.short_read = 0;
+
+    return __real_read(fd, buf, cap != 0 && n > cap ? cap : n);
 }
 
 
@@ -830,6 +862,39 @@ test_read_keys(void)
         CHECK(chown(path, 1, 1) == 0, "chown");
         key_file("one", NULL, 0, "not owned by");
     }
+}
+
+
+/* The key file in several reads, interrupted, failing and growing. */
+static void
+test_read_keys_io(void)
+{
+    char                      path[4096];
+    ngx_int_t                 rc;
+    ngx_autocert_seal_keys_t  keys;
+
+    (void) snprintf(path, sizeof(path), "%s/two", dir);
+
+    /* the first read returns the first line only */
+    logged[0] = '\0';
+    io.short_read = sizeof(KEY_A "\r\n") - 1;
+    rc = ngx_autocert_seal_read_keys(path, &keys, &test_log);
+    CHECK(io.short_read == 0, "read is not wrapped");
+    CHECK(rc == NGX_OK && keys.n == 2, "short read: %u keys: %s",
+          (unsigned) keys.n, logged);
+    ngx_autocert_seal_wipe_keys(&keys);
+
+    io.intr_read = 1;
+    key_file("two", NULL, 0, NULL);
+    CHECK(io.intr_read == 0, "read is not wrapped");
+
+    io.err_read = EIO;
+    key_file("two", NULL, 0, "cannot read");
+    io.err_read = 0;
+
+    io.flood_read = 1;
+    key_file("two", NULL, 0, "too long");
+    io.flood_read = 0;
 }
 
 
@@ -2170,6 +2235,7 @@ main(int argc, char **argv)
 
     test_parse_keys();
     test_read_keys();
+    test_read_keys_io();
     test_make_new();
     test_make_present();
     test_make_no_place();
