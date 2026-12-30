@@ -1,5 +1,10 @@
 Changes unreleased
 
+    *) Bugfix: on Windows the driver lock file took the rights of the store
+       directory, so an account that could read the store could lock the
+       file and stop renewals. It is now open only to the file's owner, the
+       store owner, the account that runs nginx, SYSTEM and Administrators.
+
     *) Bugfix: a CA that answers a newOrder carrying "replaces" with a
        server error no longer blocks renewal for good. The next scheduled
        attempt is sent without the field.

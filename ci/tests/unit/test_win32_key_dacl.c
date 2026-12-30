@@ -9,6 +9,12 @@
  * The control runs every time: a 0644 file in that directory takes the
  * inherited rights, so the check the key passes must fail on it.
  *
+ * The driver lock file is checked the same way: LockFileEx accepts a handle
+ * with only GENERIC_READ, so with inherited rights a reader can hold the lock,
+ * and with the rights of ngx_autocert_win32_set_lock_dacl() it cannot open the
+ * file. The reader is this account with its own SID and Administrators turned
+ * off in a restricted token, so that only the grant to Users is left.
+ *
  * It also compares the reparse point status with the SDK's ntstatus.h.
  *
  * Usage: test_win32_key_dacl NEW-DIRECTORY
@@ -247,6 +253,121 @@ owner_only(const dacl_t *d)
 }
 
 
+static HANDLE
+reader_token(void)
+{
+    BYTE                admins[SECURITY_MAX_SID_SIZE];
+    DWORD               len;
+    HANDLE              token, reader;
+    SID_AND_ATTRIBUTES  off[3];
+
+    len = sizeof(admins);
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &len)
+        || !OpenProcessToken(GetCurrentProcess(),
+                             TOKEN_DUPLICATE|TOKEN_QUERY|TOKEN_ASSIGN_PRIMARY,
+                             &token))
+    {
+        die("prepare the reader");
+    }
+
+    memset(off, 0, sizeof(off));
+    off[0].Sid = user_sid;
+    off[1].Sid = owner_sid;
+    off[2].Sid = (PSID) admins;
+
+    if (!CreateRestrictedToken(token, DISABLE_MAX_PRIVILEGE, 3, off, 0, NULL,
+                               0, NULL, &reader))
+    {
+        die("make the reader's token");
+    }
+
+    CloseHandle(token);
+
+    return reader;
+}
+
+
+/*
+ * As the reader, open the file with GENERIC_READ only and take the lock the
+ * driver takes. Returns ERROR_SUCCESS if the reader got the lock, or the
+ * error of the open or of the lock.
+ */
+static DWORD
+reader_lock(HANDLE reader, const char *path)
+{
+    DWORD       err;
+    HANDLE      h;
+    OVERLAPPED  ov;
+
+    if (!ImpersonateLoggedOnUser(reader)) {
+        die("become the reader");
+    }
+
+    err = ERROR_SUCCESS;
+
+    h = CreateFileA(path, GENERIC_READ, NGX_AUTOCERT_SHARE_ALL, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = GetLastError();
+
+    } else {
+        memset(&ov, 0, sizeof(ov));
+
+        if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,
+                        0, 1, 0, &ov))
+        {
+            err = GetLastError();
+        }
+
+        CloseHandle(h);
+    }
+
+    if (!RevertToSelf()) {
+        die("stop being the reader");
+    }
+
+    return err;
+}
+
+
+static void
+check_lock_file(int dir, const char *store)
+{
+    int     lock;
+    char    path[MAX_PATH];
+    DWORD   err;
+    dacl_t  d;
+    HANDLE  reader;
+
+    (void) snprintf(path, sizeof(path), "%s\\.driver.lock", store);
+    reader = reader_token();
+
+    lock = open_mode(dir, ".driver.lock", 0, 0644);
+    err = reader_lock(reader, path);
+    check(err == ERROR_SUCCESS,
+          "control: with inherited rights a reader can lock the file");
+
+    err = ngx_autocert_win32_set_lock_dacl(ngx_autocert_fd_handle(lock),
+                                           ngx_autocert_fd_handle(dir));
+    check(err == ERROR_SUCCESS, "the lock file gets its own rights");
+
+    d = read_dacl(lock, "lock file");
+    check(d.is_protected && d.users_read == 0,
+          "the lock file takes nothing from the directory");
+
+    err = reader_lock(reader, path);
+    check(err == ERROR_ACCESS_DENIED, "the reader is refused");
+
+    check(ngx_autocert_flock_ex_nb(lock) == 0, "the owner can still lock it");
+
+    _close(lock);
+    CloseHandle(reader);
+
+    check(ngx_autocert_unlinkat(dir, ".driver.lock", 0) == 0,
+          "the owner can remove the lock file");
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -310,6 +431,8 @@ main(int argc, char **argv)
     check(ngx_autocert_unlinkat(dir, "account.key", 0) == 0
           && ngx_autocert_unlinkat(dir, "chain.pem", 0) == 0,
           "the owner can remove both files");
+
+    check_lock_file(dir, argv[1]);
 
     _close(dir);
 
