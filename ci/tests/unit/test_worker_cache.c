@@ -5534,6 +5534,9 @@ path_first_flight(SSL *client, SSL *server, BIO *sbio, int edit)
            ? path_slot(SSL_get_certificate(server)) : PATH_NONE;
 }
 
+/* The server context that SNI selects, when not the initial one. */
+static SSL_CTX *path_sni_ctx;
+
 /* A handshake for `host` over a BIO pair with the real callback on the server
  * side. The result is the slot whose certificate the client got. */
 static ngx_uint_t
@@ -5550,6 +5553,8 @@ path_handshake(const path_client_t *peer, const char *host)
     CHECK(BIO_new_bio_pair(&cbio, 0, &sbio, 0) == 1);
     SSL_set_bio(client, cbio, cbio);
     SSL_set_bio(server, sbio, sbio);
+    CHECK(path_sni_ctx == NULL
+          || SSL_set_SSL_CTX(server, path_sni_ctx) == path_sni_ctx);
 
     ngx_memzero(&connection, sizeof(connection));
     connection.log = &connection_log;
@@ -5592,6 +5597,86 @@ path_handshake(const path_client_t *peer, const char *host)
     SSL_free(client);
     SSL_free(server);
     return got;
+}
+
+/*
+ * A context for the server that SNI selects, marked as the module marks it from
+ * `directive`: ssl_dhparam, an ssl_conf_command name, or nothing (NULL).
+ */
+static SSL_CTX *
+path_dh_ctx(const char *directive)
+{
+    ngx_http_ssl_srv_conf_t sscf;
+    ngx_keyval_t command;
+    ngx_array_t commands;
+    SSL_CTX *sni = SSL_CTX_new(TLS_method());
+
+    CHECK(sni != NULL && SSL_CTX_set_dh_auto(sni, 1) == 1);
+    ngx_memzero(&sscf, sizeof(sscf));
+    if (directive != NULL && strcmp(directive, "ssl_dhparam") == 0) {
+        sscf.dhparam = str("dh.pem");
+
+    } else if (directive != NULL) {
+        command.key = str(directive);
+        command.value = str("dh.pem");
+        ngx_memzero(&commands, sizeof(commands));
+        commands.elts = &command;
+        commands.nelts = 1;
+        sscf.conf_commands = &commands;
+    }
+    CHECK(ngx_autocert_mark_dh(sni, &sscf) == NGX_OK);
+    return sni;
+}
+
+/*
+ * A client with a DHE-RSA and an ECDHE-ECDSA cipher can use the RSA pair only
+ * when the selected server has DH parameters. The initial context has none.
+ */
+static void
+check_path_dh(time_t past, time_t late, time_t ended)
+{
+    enum { EC = NGX_AUTOCERT_SLOT_EC, RSA = NGX_AUTOCERT_SLOT_RSA };
+    static const path_client_t peer = {
+        "DHE-RSA or ECDHE-ECDSA", TLS1_2_VERSION, NULL,
+        "DHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256",
+        NULL, PATH_HELLO_FULL, { 0, 0, 0, 0 }
+    };
+    static const struct {
+        const char *directive;
+        ngx_uint_t want[4];
+    } servers[] = {
+        { "ssl_dhparam",  { RSA, RSA, EC, RSA } },
+        { "dhParameters", { RSA, RSA, EC, RSA } },
+        { "Options",      { EC, EC, EC, EC } },
+        { NULL,           { EC, EC, EC, EC } },
+    };
+    ngx_uint_t i, state, got;
+
+    for (i = 0; i < sizeof(servers) / sizeof(servers[0]); i++) {
+        path_sni_ctx = path_dh_ctx(servers[i].directive);
+
+        /* A server without the directive has no DH parameters at all. */
+        if (i >= 2) {
+            CHECK(SSL_CTX_set_dh_auto(path_sni_ctx, 0) == 1);
+        }
+
+        for (state = PATH_BOTH_VALID; state <= PATH_BOTH_ENDED; state++) {
+            write_path(EC, past, state & PATH_EC_ENDED ? ended : late, 0);
+            write_path(RSA, past, state & PATH_RSA_ENDED ? ended : late, 0);
+            check_step = servers[i].directive;
+            ngx_autocert_serve_reload();
+            got = path_handshake(&peer, "config.example.com");
+            if (got != servers[i].want[state]) {
+                fprintf(stderr, "path dh: server %u, state %u: slot %u, "
+                        "want %u\n", (unsigned) i, (unsigned) state,
+                        (unsigned) got, (unsigned) servers[i].want[state]);
+                CHECK(0);
+            }
+        }
+
+        SSL_CTX_free(path_sni_ctx);
+        path_sni_ctx = NULL;
+    }
 }
 
 /*
@@ -5652,6 +5737,12 @@ check_path_clients(void)
           TLS1_2_VERSION, NULL, "ECDHE-RSA-AES128-GCM-SHA256",
           NULL, PATH_HELLO_FULL,
           { RSA, RSA, RSA, RSA } },
+        /* No DH parameters: the RSA cipher of this client is of no use. */
+        { "TLS 1.2, DHE-RSA or ECDHE-ECDSA, no DH parameters",
+          TLS1_2_VERSION, NULL, "DHE-RSA-AES128-GCM-SHA256"
+          ":ECDHE-ECDSA-AES128-GCM-SHA256",
+          NULL, PATH_HELLO_FULL,
+          { EC, EC, EC, EC } },
         { "TLS 1.2, X25519 only",
           TLS1_2_VERSION, NULL, NULL,
           "X25519", PATH_HELLO_FULL,
@@ -5730,6 +5821,8 @@ check_path_clients(void)
 
     check_step = "path clients";
     CHECK(failed == 0);
+
+    check_path_dh(past, late, start - 600);
 
     check_step = NULL;
     remove_rsa_leaf("config.example.com");

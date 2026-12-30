@@ -302,6 +302,13 @@ typedef struct {
  */
 static int  ngx_autocert_alpn_conn_index = -1;
 
+/*
+ * SSL_CTX ex_data slot: the server has DH parameters. OpenSSL cannot be asked
+ * for them. SSL_set_SSL_CTX() takes them from the server that SNI selects, and
+ * SSL_get_SSL_CTX() then reads this flag from the same one.
+ */
+static int  ngx_autocert_dh_index = -1;
+
 
 /*
  * Per-worker cache. Static (process-global): one tree shared by every autocert
@@ -461,6 +468,8 @@ static ngx_uint_t ngx_autocert_pq_offer_tai(SSL *ssl_conn,
 static ngx_int_t ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c,
     ngx_uint_t slot, ngx_str_t *host, ngx_str_t *verify,
     ngx_autocert_serve_ctx_t *sctx, ngx_log_t *log);
+static ngx_int_t ngx_autocert_mark_dh(SSL_CTX *ctx,
+    ngx_http_ssl_srv_conf_t *sscf);
 static ngx_int_t ngx_http_autocert_install_dummy(SSL_CTX *ctx, ngx_log_t *log);
 /* What ngx_autocert_cache_admit() charged for PQ work (its *pq). */
 #define NGX_AUTOCERT_PQ_UNPAID   0   /* nothing: a warm read pays its own */
@@ -785,6 +794,46 @@ ngx_http_autocert_chain_client_hello(ngx_conf_t *cf, SSL_CTX *ctx,
 }
 
 #endif
+
+
+/*
+ * Flag a server whose configuration sets DH parameters: ssl_dhparam, or
+ * ssl_conf_command DHParameters. Without them OpenSSL picks no DHE cipher.
+ */
+static ngx_int_t
+ngx_autocert_mark_dh(SSL_CTX *ctx, ngx_http_ssl_srv_conf_t *sscf)
+{
+    ngx_uint_t     i, dh;
+    ngx_keyval_t  *cmd;
+
+    dh = sscf->dhparam.len != 0;
+
+    if (sscf->conf_commands != NULL) {
+        cmd = sscf->conf_commands->elts;
+        for (i = 0; i < sscf->conf_commands->nelts; i++) {
+            if (ngx_strcasecmp(cmd[i].key.data, (u_char *) "DHParameters")
+                == 0)
+            {
+                dh = 1;
+            }
+        }
+    }
+
+    if (!dh) {
+        return NGX_OK;
+    }
+
+    if (ngx_autocert_dh_index == -1) {
+        ngx_autocert_dh_index = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL,
+                                                         NULL);
+        if (ngx_autocert_dh_index == -1) {
+            return NGX_ERROR;
+        }
+    }
+
+    return SSL_CTX_set_ex_data(ctx, ngx_autocert_dh_index, sscf) == 1
+           ? NGX_OK : NGX_ERROR;
+}
 
 
 /*
@@ -1161,6 +1210,12 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
             || ngx_http_autocert_serve_context(cf, sctx, cscf, sscf->ssl.ctx)
                != NGX_OK)
         {
+            return NGX_ERROR;
+        }
+
+        if (ngx_autocert_mark_dh(sscf->ssl.ctx, sscf) != NGX_OK) {
+            ngx_ssl_error(NGX_LOG_EMERG, cf->log, 0,
+                          "autocert: SSL_CTX ex_data failed");
             return NGX_ERROR;
         }
 
@@ -2445,22 +2500,27 @@ ngx_autocert_slot_path(ngx_autocert_slot_t *sl)
 }
 
 
-/* Do both sides have a cipher that a key of this type authenticates? */
+/* Do both sides have a cipher that a key of this type authenticates, with a
+ * key exchange that the server can do? */
 static ngx_uint_t
 ngx_autocert_client_auth(SSL *ssl_conn, int auth)
 {
-    int                    i, j;
+    int                    i, j, dhe;
     uint32_t               id;
     const SSL_CIPHER      *cipher;
     STACK_OF(SSL_CIPHER)  *server, *client;
 
     server = SSL_get_ciphers(ssl_conn);
     client = SSL_get_client_ciphers(ssl_conn);
+    dhe = SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl_conn),
+                              ngx_autocert_dh_index) != NULL;
 
     for (i = 0; i < sk_SSL_CIPHER_num(server); i++) {
         cipher = sk_SSL_CIPHER_value(server, i);
 
-        if (SSL_CIPHER_get_auth_nid(cipher) != auth) {
+        if (SSL_CIPHER_get_auth_nid(cipher) != auth
+            || (!dhe && SSL_CIPHER_get_kx_nid(cipher) == NID_kx_dhe))
+        {
             continue;
         }
 
