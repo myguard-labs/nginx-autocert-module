@@ -179,24 +179,16 @@ records it as a crash with the offending input saved.
 allocation per input, sized directly from the input length.
 
 Because the oracle can only fire on a document long enough to exceed its bound,
-both CI lanes run with `-max_len=32768` rather than libFuzzer's 4096-byte
+`run.sh` passes `-max_len=32768` rather than libFuzzer's 4096-byte
 default.
-
-The CI Deep workflow defaults to 3600 seconds per target. Manual runs accept
-1 to 6000 seconds per target. At the maximum, the five targets leave 100 minutes
-of the 600-minute job limit for setup, builds, and corpus merges.
 
 ## Build & run locally
 
 ```bash
 # needs clang with libFuzzer (clang >= 6) and libssl-dev — no nginx build tree
 CC=clang bash ci/fuzz/build.sh    # -> the five targets in ci/fuzz/
-cd ci/fuzz
-./fuzz_json -max_total_time=120 -print_final_stats=1 corpus/
-./fuzz_http -max_total_time=120 -print_final_stats=1 corpus_http/
-./fuzz_b64  -max_total_time=120 -print_final_stats=1 corpus_b64/
-./fuzz_seal -max_total_time=120 -print_final_stats=1 corpus_seal/
-./fuzz_kv_reply -max_total_time=120 -print_final_stats=1 corpus_kv_reply/
+ci/fuzz/run.sh                    # replay the corpus
+ci/fuzz/run.sh 120                # and fuzz every target for two minutes
 ```
 
 The valgrind-replay path (plain compile, no sanitizers):
@@ -205,9 +197,11 @@ The valgrind-replay path (plain compile, no sanitizers):
 CC=clang CFLAGS='-g -O1' bash ci/fuzz/build.sh
 ```
 
-A crash drops a `crash-*` reproducer; re-run with `./fuzz_json crash-<id>` to
-reproduce. Add the reproducer to `corpus/` (named `regress_*`) so it becomes a
-permanent regression seed.
+A crash leaves its input as `ci/fuzz/crash-<target>-<id>`;
+`ci/fuzz/fuzz_json ci/fuzz/crash-fuzz_json-<id>` repeats it, with the target that crashed. Add that
+file to the corpus of the target as `regress_<what>`, so that it is replayed from then
+on: `ci/fuzz/corpus` for `fuzz_json`, `ci/fuzz/corpus_<name>` for every other
+`fuzz_<name>`.
 
 ## Corpus
 
@@ -266,10 +260,7 @@ alphabet-boundary cases the strict decoder must reject:
 
 ## CI
 
-`.github/workflows/ci-deep.yml` runs all five targets (3600s each by default)
-monthly (1st of the month) and on manual dispatch, alongside the
-memcheck/helgrind soaks and the security scanners. `.github/workflows/fuzzing.yml`
-runs a 30s/target regression on manual dispatch (with `fuzz.dict`);
-`valgrind.yml` (60s memcheck soak) and `security-scanners.yml` gate PR/push
-events. The per-change build gate is the ASan+UBSan build-test suite in
-`build-test.yml`.
+`ci/fuzz/run.sh` does both parts. On a pull request that changes a source file it
+replays the corpus, with the inputs of fixed crashes in it. In CI Deep it also fuzzes
+every target, 3600 seconds by default (`-f part=fuzz -f fuzz_seconds=600` for less),
+and uploads the minimized corpus. An input that crashes is uploaded as `fuzz-crashes`.

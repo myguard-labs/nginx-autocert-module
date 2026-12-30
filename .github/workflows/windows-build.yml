@@ -1,49 +1,16 @@
-# sync-sha: f35b1034ad1d75428f0feb61ec20bf5e315c7314c0b340e9f49da0fb0c8facbc
+# sync-sha: e175b008eb929ce2757ad2ee8d29b31f5bd9f25ef898b498ab560a39cd1d73f4
 name: Windows build
 
-# Native Windows port gate (W17). Proves the module compiles and links on
-# win32, and -- since W18a -- that its HTTP-01 challenge-serve path actually
-# works at runtime: the MSVC lane starts the built nginx.exe and asserts
-# against it (see "Runtime HTTP-01 challenge-serve test" below).
-#
-# Still NOT covered here: full ACME issuance against a CA. The Pebble e2e
-# suite runs Linux Docker containers (ci/tests/e2e/*.sh call `docker cp`
-# against the pebble image) and a windows-latest runner only supports Windows
-# containers. Pebble does ship a native windows-amd64 binary, so that gap is
-# closable without Docker -- tracked as W18b.
-#
-# Kept out of build-test.yml deliberately: that workflow's jobs are Linux
-# (self-hosted builder02 for resolve, ubuntu for the matrices) and share the
-# build-<flavor> artifact contract, none of which applies here. A separate file
-# also means a win32 failure reads as "the Windows port broke" in the checks
-# list rather than as one red cell in an otherwise Linux matrix.
-#
-# Third-party actions pinned to commit SHAs for supply-chain safety.
-# Pin table (canonical for all workflow files — keep consistent):
-# actions/checkout@v7          -> 3d3c42e5aac5ba805825da76410c181273ba90b1 (v7.0.1)
-# actions/cache@v6             -> 55cc8345863c7cc4c66a329aec7e433d2d1c52a9 (v6.1.0)
-# actions/upload-artifact@v7   -> cf430e030ddbb5b0abf93d22962f4752f3646cd9 (v7.0.2)
-# msys2/setup-msys2@v2         -> 44f5200f40cc9c28b5d3fdc83540783f92d61f5e (v2.35.0)
+# The module on win32, built with MSVC and with MinGW-w64, both static because nginx
+# for Windows loads no modules. The MSVC job also runs the server: challenges, the
+# access rights of the store, and issuance and renewal against the Windows build of
+# Pebble. Only in CI Deep.
 
 on:
-  pull_request:
-    # Only the inputs that can break a win32 build. The Linux suite already
-    # gates src/ on every PR, and duplicating that here would double the wait
-    # for changes that cannot affect this job.
-    paths:
-      - 'src/**'
-      - 'config'
-      - 'ci/tests/unit/test_tls_caps_windows.*'
-      - 'ci/tests/unit/test_win32_key_dacl.c'
-      - 'ci/tests/e2e/win32-dns-hook*'
-      - '.github/workflows/windows-build.yml'
-      - '.github/versions.env'
-  push:
-    branches: [master]
-  workflow_dispatch: {}
+  workflow_call: {}
 
 concurrency:
-  group: windows-build-${{ github.ref }}
+  group: windows-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:

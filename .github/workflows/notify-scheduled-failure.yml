@@ -1,32 +1,13 @@
-# sync-sha: 6e8fef2658c04fb689826e4ee695bafdbd79371dd596fdaf5da04e1f9ff986a4
+# sync-sha: 88ef08ffc3ee2dd4418919f96f8da94d53879f5396a81d2c030d7a81cbdac4e7
 name: Notify scheduled job failure
 
-# Split out of build-test.yml (PR #285): a job inside a workflow_call member
-# can never hold MORE permission than the caller grants it (ci.yml calls
-# build-test.yml with `permissions: contents: read` only), so `issues: write`
-# on a job living inside build-test.yml made every ci.yml run fail at
-# startup — actionlint does not check this, and it passed locally both
-# times. Moving the notifier to its own workflow_run-triggered workflow keeps
-# build-test.yml's token untouched (still just `contents: read`, for every PR
-# and push job in it) and gives this one job its own `issues: write` with no
-# blast radius on the build workflow.
+# Opens or updates an issue when a scheduled run failed. Nobody opens such a run, and
+# a step inside it cannot report a lost runner. A workflow of its own, because it
+# needs `issues: write`, which no other job should get.
 #
-# workflow_run instead of a duplicate schedule: trigger: firing on
-# build-test.yml's OWN schedule tick would need this workflow to re-derive
-# build-test.yml's cron and would drift the moment that cron changes: this
-# fires off the actual completion of the run that mattered, whatever
-# triggered it, and the `if:` below narrows to schedule-only.
-#
-# needs.*.result is NOT available under workflow_run (there is no `needs:`
-# graph — this workflow doesn't run those jobs), so per-job results are
-# queried from the Actions API instead, which needs only `actions: read`.
-#
-# The `workflows:` list below holds the exact `name:` of every workflow with a
-# `schedule:` trigger whose failure nothing else reliably reports. This also
-# covers a lost runner: no step of the lost job can run, but this workflow runs
-# on a hosted runner after the run has concluded. A scheduled workflow left out
-# needs a reason in SCHEDULE_UNWATCHED in ci/linter/workflow_policy.py;
-# ci/linter/lint-ci-schedules.sh fails otherwise.
+# `workflows:` below holds the exact `name:` of every workflow with a `schedule:`. One
+# that is left out needs a reason in SCHEDULE_UNWATCHED in
+# ci/linter/workflow_policy.py; ci/linter/lint-ci-schedules.sh fails otherwise.
 
 # workflow_run is flagged by zizmor's dangerous-triggers audit because it is
 # commonly paired with checking out and executing the triggering ref's code
@@ -37,12 +18,8 @@ name: Notify scheduled job failure
 on: # zizmor: ignore[dangerous-triggers] no checkout, no execution of triggering-ref code -- see comment above
   workflow_run:
     workflows:
-      - "Build & Test"
       - "CI Deep"
-      - "ASan"
-      - "CodeQL"
       - "Bump versions"
-      - "Magnolia live"
     types: [completed]
 
 concurrency:
@@ -83,12 +60,10 @@ jobs:
           ISSUE_TITLE="Scheduled CI job failure"
           WORKFLOW_RUN_URL="${GH_SERVER}/${GH_REPO}/actions/runs/${RUN_ID}"
 
-          # Per-job results: needs.*.result does not exist under workflow_run
-          # (this workflow never runs the triggering run's jobs itself), so
-          # query that run's jobs directly. actions: read is sufficient for
-          # this endpoint.
-          JOB_RESULTS=$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs" \
-            --jq '[.jobs[] | "\(.name)=\(.conclusion)"] | join(", ")')
+          # Only what did not pass: CI Deep has more jobs than fit in a line.
+          JOB_RESULTS=$(gh api --paginate "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "\(.name)=\(.conclusion)"' |
+            paste -sd, -)
 
           # Ensure the tracking label exists. Creation failing with "already
           # exists" is fine and expected; a transient 5xx or secondary
@@ -119,7 +94,7 @@ jobs:
 
           - Trigger: schedule
           - Commit: ${RUN_SHA}
-          - Job results: ${JOB_RESULTS}
+          - Jobs that did not pass: ${JOB_RESULTS}
           - Run: ${WORKFLOW_RUN_URL}
           EOF
           )

@@ -46,54 +46,41 @@ Two things worth knowing:
   absent from `PATH` exits 2 and `run-all.sh` reports it as a failure. A gate
   that quietly passes because its tool is not installed is worse than no gate,
   so run `install-linters.sh --check` after the install and fix what it names.
-- **`lint.yml` runs a deliberate subset** (`LINT_ONLY`). Some checkers are red
-  against conditions that predate the gate and run locally but do not block a
-  PR yet; a checker joins the blocking set in the same PR that makes it green.
-  The reasons are in `.github/workflows/lint.yml`'s header, and the full
-  checker table is in [`ci/linter/README.md`](ci/linter/README.md).
+- **`lint.yml` leaves out the C checker (`lint-c.sh`)**: the security scanners job runs
+  the same tools, and `.pre-commit-config.yaml` runs them on a commit. The full checker
+  table is in [`ci/linter/README.md`](ci/linter/README.md).
 
 Run everything over the whole tree, not just staged files, with
 `ci/linter/run-all.sh --all`.
 
 ## How CI works here
 
-`ci.yml` runs the main PR suite through reusable workflows. The separate
-Magnolia workflow runs on PRs to `master` and daily at 04:17 UTC. It skips
-issuance when the test service is unavailable and reports fixture failures
-as an advisory check.
+A pull request gets quick checks (`ci.yml`), and only those that its change needs:
 
-The CI members catch classes of bugs that C code in a web server cannot afford:
-
-- **Build & Test** — builds the module against current nginx (and, where
-  applicable, Angie) and runs the unit tests under **ASan/UBSan**.
-  AddressSanitizer and UndefinedBehaviorSanitizer are compiler
-  instrumentation that make memory bugs (use-after-free, buffer overflows,
-  signed overflow) crash loudly at the exact line instead of corrupting
-  memory silently. If ASan complains, the bug is real — fix it, don't
+- **Lint** (`lint.yml`), always: the `ci/linter/` checkers described above, the same
+  ones your pre-commit hook ran.
+- **Build & Test** (`build-test.yml`): builds the module against current nginx, loads
+  it, and runs the unit tests and a few end-to-end tests against a local ACME server.
+- **A/UBSan** (`asan.yml`): the unit tests under AddressSanitizer and
+  UndefinedBehaviorSanitizer, compiler instrumentation that makes memory bugs
+  (use-after-free, buffer overflows, signed overflow) crash at the exact line instead of
+  corrupting memory silently. If ASan complains, the bug is real: fix it, don't
   suppress it.
-- **Security scanners** (`security-scanners.yml`) — flawfinder, clang-tidy
-  (`cert-*`, `clang-analyzer-security.*`) and semgrep over the module
-  sources. Static analysis: it reads the code without running it and
-  flags dangerous patterns.
-- **Fuzzing** (`fuzzing.yml`) — a libFuzzer regression run, 30 seconds for
-  each of the module's three input parsers. Fuzzing feeds a parser millions of mutated
-  inputs and watches for crashes. Short on PRs so feedback stays fast.
-- **CodeQL** (`codeql.yml`) — data flow queries (`security-extended`) over
-  the module sources.
-- **Lint** (`lint.yml`) — the `ci/linter/` checkers described above, the same
-  ones your pre-commit hook ran. If you enabled the hook, this one should
-  never surprise you.
+- **Security scanners** (`security-scanners.yml`): cppcheck, flawfinder, clang-tidy
+  (`cert-*`, `clang-analyzer-security.*`) and semgrep read the module sources and flag
+  dangerous patterns. gitleaks looks for secrets in the history.
+- **Fuzz replay** (`fuzzing.yml`): feeds the parsers every input that once broke them,
+  and the corpus.
 
-The expensive checks — hours-long fuzzing per target, Memcheck **and**
-Helgrind (thread-race detection) soaks — run monthly, on release and on
-manual dispatch in `ci-deep.yml`, not on your PR. A short Memcheck soak,
-`valgrind.yml`, runs on manual dispatch only. Some modules also run
-an extra runtime test suite; check the repo's `.github/workflows/` and the
-badges at the top of the README for the exact set.
+They must all pass before the merge. If you believe a check failed incorrectly, include
+the evidence in the PR.
 
-Your PR must pass the required checks before merge. Investigate advisory
-failures too. If you believe a check failed incorrectly, include the
-evidence in the PR.
+Everything slow runs in CI Deep (`ci-deep.yml`), monthly and by hand: nginx stable and
+Angie, the complete end-to-end suite, clang, Valgrind, hours of fuzzing, CodeQL,
+post-quantum support, FreeBSD and Windows. If your change can break one of them, say so
+in the PR, so that a maintainer runs that part:
+`gh workflow run ci-deep.yml --ref BRANCH -f part=e2e`.
+[.github/CI.md](.github/CI.md) has the complete table.
 
 Before pushing a parser or fuzz-harness change, fuzz locally first:
 `ci/fuzz/build.sh` compiles every `ci/fuzz/fuzz_*.c` with `-Werror`, so a stale

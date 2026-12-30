@@ -28,7 +28,7 @@ updates:
       codeql:
         patterns:
           - "github/codeql-action/*"
-      # Keep the workflow and build-module composite pins on the same release.
+      # Keep the copies in the workflows on the same release.
       upload-artifact:
         group-by: dependency-name
         patterns:

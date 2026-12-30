@@ -5,7 +5,8 @@ fuzz_*
 !*.h
 generated_*.inc
 crash-*
-*-min/
+corpus-min/
+work/
 # libFuzzer-discovered corpus units (only named *.json seeds are tracked)
 corpus/*
 !corpus/*.json
@@ -61,3 +62,5 @@ corpus_kv_reply/*
 !corpus_kv_reply/bulk
 !corpus_kv_reply/nil
 !corpus_kv_reply/array
+# The input of a fixed crash, in any corpus.
+!corpus*/regress_*

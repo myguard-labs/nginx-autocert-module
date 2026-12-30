@@ -2,28 +2,21 @@
 # Copyright (C) 2026 Thijs Eilander
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# ci/linter/lint-ci-runners.sh -- fork PRs must never select the self-hosted
-# runners, and every runner selector must name labels that exist.
+# ci/linter/lint-ci-runners.sh -- every job runs on a hosted runner or through the
+# one approved selector, and pull_request_target is not used.
 #
 # The rule and the reasoning live in ci/linter/workflow_policy.py (subcommand
 # `runners`); this wrapper exists so run-all.sh picks the check up by glob and
 # LINT_ONLY=ci-runners selects it, like every other checker here.
 #
-# Why it is a GATE and not advice: the self-hosted runners are persistent and shared
-# with the Debian package builds. A pull_request-triggered job executes scripts
-# from the PR head, so one workflow missing the fork fallback hands an arbitrary
-# contributor code execution on the build host. This is a public template repo;
-# taking outside contributions is the point.
-#
-# The second half is a LABEL check, and it covers workflows the trust half does
-# not: a schedule-only workflow has no fork to keep off the build host, but a
-# typo in its pool labels is still a job that never starts. actionlint cannot
-# cover that gap -- it validates labels only for a literal `runs-on`, and every
-# self-hosted selector here is a `fromJSON(...)` ternary, on which it stays
-# silent. Silence and a pass are the same output.
+# The self-hosted runners are persistent and shared with package builds, and a job of
+# a pull request runs scripts from it. The selector gives a pull request from a fork a
+# hosted runner as long as it leaves the workflows alone; the rest is the approval
+# setting of the repository, see .github/CI.md. A typo in the selector is found here
+# too: actionlint checks a literal `runs-on` only.
 #
 # Usage: ci/linter/lint-ci-runners.sh [files...]   Env: LINT_MODE=staged|all
-# Extend: approved runner selectors are the TRUST_SPLITS set in workflow_policy.py.
+# Extend: the approved selector is APPROVED_SELECTOR in workflow_policy.py.
 
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"

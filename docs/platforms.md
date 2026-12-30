@@ -26,8 +26,8 @@ are in `src/ngx_autocert_shared.h`, next to the POSIX ones.
 
 | Platform | How a renewed pair goes live | Differences | Tested by |
 |---|---|---|---|
-| Linux 3.15 or later | the directory is swapped in one `renameat2` call | the reference platform | `build-test.yml` and others |
-| FreeBSD (amd64) | two renames; for a short time there is no live directory | other BSDs are untested | `ci.yml`, on FreeBSD 14.5 and 15.2 |
+| Linux 3.15 or later | the directory is swapped in one `renameat2` call | the reference platform | `build-test.yml`, `e2e.yml` and others |
+| FreeBSD (amd64) | two renames; for a short time there is no live directory | other BSDs are untested | `ci-deep.yml`, on FreeBSD 14.5 and 15.2 |
 | Windows (x64) | file by file, key before chain | static linking only; hooks run in a Job Object | `windows-build.yml`, with MinGW-w64 and MSVC |
 
 What a crash can leave on each platform, and the rules that follow from it, are
@@ -40,13 +40,12 @@ in [Store layout and crash safety](runtime.md#store-layout-and-crash-safety).
   build without it.
 - Angie has its own native `acme` module. The `autocert` directives do not depend
   on it, and both can run side by side.
-- CI builds nginx mainline and Angie on pull requests, and nginx stable weekly or
+- CI builds nginx mainline on pull requests, and nginx stable and Angie monthly or
   on request. The exact versions and their checksums are in
   `.github/versions.env`, so that a move to a new release is a reviewed change
   (see [Version pins](ci.md#version-pins)).
-- The full ACME test suite runs against nginx on pull requests, and against Angie
-  monthly. On pull requests Angie is also built, and its module load and serve
-  tests run.
+- The full ACME test suite runs against nginx and Angie monthly or on request. A
+  pull request runs a few of its tests, on nginx.
 - Hybrid key exchange needs stock nginx 1.29.2 or later, or Angie 1.12.0 or
   later.
 

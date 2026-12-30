@@ -1,8 +1,6 @@
 ---
-# Schedule-only, so nothing a fork can reach -- and until 2026-08-02 that meant
-# the runner selector was not read at all. The pool label below is misspelled
-# (`buidler02`); the shape is otherwise the approved trust split byte for byte,
-# so only the label check can tell this apart from a correct file.
+# Schedule-only, so nothing a fork can reach. The variable is misspelled (`POLL`);
+# the rest is the approved selector byte for byte.
 name: nightly
 on:
   schedule:
@@ -11,6 +9,6 @@ on:
 permissions: {}
 jobs:
   soak:
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","buidler02","lxc"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POLL || '["ubuntu-latest"]') }}
     steps:
       - run: echo soak

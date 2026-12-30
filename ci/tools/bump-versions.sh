@@ -11,16 +11,6 @@
 #                              sha256s, rewritten wholesale by
 #                              .github/scripts/compute-versions.sh
 #
-# ADAPTED FROM THE SKELETON (nginx-skeleton-module, 2026-08-09). The reference
-# version also bumps GitHub Action sha pins (ci/tools/bump-actions.sh), pinned
-# linter versions (ci/tools/bump-tools.sh) and a vendored ci/vendor/nginx-tests
-# submodule. This repo has none of those three: no bump-actions.sh, no
-# bump-tools.sh, and no submodules at all (`git submodule status` is empty), so
-# adopting those lanes would mean inventing tooling, not porting it. Each is a
-# separate, independently reviewable change; they are recorded in the memory
-# mirror's TODO.md rather than stubbed here. Keeping the script honest about
-# what it actually does beats a copy with three dead branches in it.
-#
 # Version and digest are written on adjacent lines by one writer, so a version
 # cannot move while its digest stays behind.
 #

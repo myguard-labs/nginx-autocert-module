@@ -44,6 +44,17 @@ fi
 # every compile/link invocation alongside SANITIZE_CFLAGS. Empty by default.
 EXTRA_CFLAGS="${EXTRA_CFLAGS:-}"
 
+# UNIT_QUICK=1 leaves out the tests that take most of the time under a sanitizer.
+# CI uses it for the ASan run of a pull request, which also runs the complete suite
+# without a sanitizer; CI Deep runs everything with one.
+slow() {
+	if [ "${UNIT_QUICK:-0}" = 1 ]; then
+		echo "- left out by UNIT_QUICK: ${*: -1}"
+		return 0
+	fi
+	"$@"
+}
+
 # This standalone unit uses real OpenSSL objects and models nginx event and
 # connection operations. Slice the shipped functions to avoid a copied body or
 # pulling in the rest of the ACME client. The private include and binary are
@@ -340,7 +351,7 @@ done
 
 # Runtime store/swap/cleanup and completion-marker helpers, including
 # consecutive secure/certbot renewals and failed-transaction/trust controls.
-env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+slow env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_runtime_store.sh"
 
 # ML-DSA-65 failure history and the next renewalInfo fetch.
@@ -586,7 +597,7 @@ cd "$WORKSPACE"
 	"$WORKSPACE/ci/tests/unit/test_cert_time.c" \
 	"$WORKSPACE/src/ngx_autocert_tls_caps.c" \
 	$INET_OBJS -lssl -lcrypto
-"$BUILD_DIR/test_cert_time"
+slow "$BUILD_DIR/test_cert_time"
 
 # Renewal read verdict: slice the driver's pure four-way certificate-read
 # decision so missing/invalid pairs issue while transient I/O backs off.
@@ -706,7 +717,7 @@ env NGX_BUILD_DIR="$NGX" CC="$CC" SANITIZE_CFLAGS="$SANITIZE_CFLAGS" \
     EXTRA_CFLAGS="$EXTRA_CFLAGS" \
     bash "$WORKSPACE/ci/tests/unit/test_worker_cache.sh"
 if [ "${WORKER_CACHE_STRICT:-0}" = 1 ]; then
-    env NGX_BUILD_DIR="$NGX" CC="$CC" SANITIZE_CFLAGS="$SANITIZE_CFLAGS" \
+    slow env NGX_BUILD_DIR="$NGX" CC="$CC" SANITIZE_CFLAGS="$SANITIZE_CFLAGS" \
         EXTRA_CFLAGS="$EXTRA_CFLAGS -DCACHE_TEST_EXPECT_STRICT=1 -DNGX_AUTOCERT_TEST=1 -DNGX_AUTOCERT_TEST_PQC_REQUIRE=1 -DNGX_AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1" \
         bash "$WORKSPACE/ci/tests/unit/test_worker_cache.sh"
 fi

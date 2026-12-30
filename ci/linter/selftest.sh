@@ -32,7 +32,6 @@ if [ "${1:-}" = "--hook-parity" ]; then
 	exec bash ci/linter/test-hook-parity.sh
 fi
 
-python3 ci/tests/unit/test_build_artifact_contract.py || exit 1
 
 rc=0
 
@@ -541,6 +540,10 @@ policy_msg_ action-inline-port-collision-plain ports \
 # tree.
 policy_ 0 action-inline-port-prefixed-identifier ports
 
+# The jobs bind most ports through scripts, so a script counts as a claimant.
+policy_msg_ script-port-collision ports \
+    'ci/tools/check\.sh claims AC_TEST_PORT 18500 and ci\.yml:build claims AC_TEST_PORT 18500'
+
 # `env VAR=val cmd` is idiomatic for setting a port for one invocation and
 # must be counted. An assignment introduced by a shell keyword is the
 # documented limitation of walking only each line's assignment prefix; the
@@ -563,12 +566,15 @@ policy_msg_ action-inline-port-quoted-value ports \
 policy_absent_ action-inline-port-quoted-value ports '\b18500\b'
 policy_ 0 action-inline-port-keyword-lead ports
 
-# Direct master `push:` and `schedule:` are deliberate member entry points;
-# neither duplicates the PR invocation. These green controls ensure cadence
-# remains focused on a second `pull_request:` trigger.
-policy_ 0 member-with-push cadence
-policy_ 0 member-with-push-ok cadence
+# A called workflow with a trigger of its own runs twice for the same change. The
+# -ok fixture is the same file with `schedule:`, which is allowed.
+policy_ 1 member-with-push cadence
 policy_ 1 member-with-pull-request cadence
+policy_ 0 member-with-push-ok cadence
+
+# A manual run passes numbers as text, and the called workflow then never starts.
+policy_msg_ inputs-number-as-text inputs '2 finding'
+policy_ 0 inputs-number-ok inputs
 
 # A scheduled workflow is watched by the notifier or listed with a reason, and
 # a watched name that no workflow has is silently ignored by GitHub.
@@ -679,14 +685,9 @@ policy_ 1 secrets-undeclared secrets
 policy_ 1 secrets-required-not-wired secrets
 policy_ 0 secrets-typed-ok secrets
 
-# A mistyped pool label in a schedule-only workflow. The trust half of the
-# runners check does not apply to a workflow no fork can reach, and skipping it
-# used to skip the LABEL membership test with it -- while actionlint, the only
-# other thing that reads runner labels, stays silent on the `fromJSON(...)`
-# selectors this repo uses everywhere. Six selectors in bump.yml and ci-deep.yml
-# had no label checking at all. These two run as a PAIR: the -ok fixture is the
-# same file spelled correctly, and without it the red below is equally
-# consistent with "every non-PR-reachable workflow is now flagged".
+# A mistyped selector in a workflow that no pull request can reach. Nothing else
+# reads it (actionlint stays silent on an expression), and the job then waits for a
+# runner that does not exist. The -ok fixture is the same file spelled right.
 policy_ 1 schedule-only-runner-labels runners
 policy_ 0 schedule-only-runner-labels-ok runners
 
@@ -1022,6 +1023,12 @@ pemcb_case 0 "lint-nginx pem-cb: parameter read takes no callback" \
 pemcb_case 0 "lint-nginx pem-cb: comment and string are not calls" \
     '/* PEM_read_bio_X509(bio, NULL, NULL, NULL) */
     s = "PEM_read_bio_X509(bio, NULL, NULL, NULL)";'
+
+# grep takes such a file for binary, so the line rules cannot be trusted to see it.
+printf 'int x;\0\n' > "$calogroot/src/fixture.c"
+case_ 0 "lint-nginx: a NUL byte is a finding" \
+    bash -c "cd '$calogroot' && out=\$(bash '$ROOT/ci/linter/lint-nginx.sh' src/fixture.c); \
+        [ \$? -eq 1 ] && grep -q 'fixture.c:.*NUL byte' <<<\"\$out\""
 
 # A message with a slash in it once broke the report.
 printf 'void f(void) {\n    p = malloc(1);\n}\n' > "$calogroot/src/fixture.c"

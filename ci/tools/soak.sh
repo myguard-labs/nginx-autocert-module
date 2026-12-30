@@ -30,6 +30,7 @@ set -euo pipefail
 NGINX="${1:?usage: soak.sh <nginx-binary> [duration] [concurrency]}"
 DURATION="${2:-60}"
 CONC="${3:-8}"
+[[ "$DURATION" =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: the duration must be 1 second or more: $DURATION"; exit 2; }
 
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$NGINX")/.." && pwd)}"
 HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
@@ -178,7 +179,9 @@ fail=0
 worker() {
     local wid="$1"
     local i=0
-    while [ "$(date +%s)" -lt "$END" ]; do
+    # The time is checked after a request: with whole seconds a soak of 1 s could
+    # otherwise end before its first one.
+    while :; do
         i=$((i + 1))
         local r=$((RANDOM % 6))
         case "$r" in
@@ -214,6 +217,7 @@ worker() {
                 2>/dev/null || true)
             [ "$got" = "$KEYAUTH" ] || { echo "BAD body-GET keyauth"; return 1; } ;;
         esac
+        [ "$(date +%s)" -lt "$END" ] || break
     done
 }
 

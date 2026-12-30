@@ -8,8 +8,11 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 from ci.tools import dependabot_automerge as gate
 
+ROOT = Path(__file__).resolve().parents[3]
 BASE, BOT, HEAD, MERGED = (ch * 40 for ch in "abcd")
 OLD = b"    uses: actions/cache@" + b"1" * 40 + b"  # v6.1.0\n"
 NEW = b"    uses: actions/cache@" + b"2" * 40 + b"  # v6.1.1\n"
@@ -40,14 +43,8 @@ PR = {
     "changed_files": 1,
 }
 PR_RULE = {"type": "pull_request"}
-CI_JOBS = (
-    gate.CI_FIXED
-    | gate.CI_SKIPS
-    | {
-        "Build&Test / Build & load (angie 1.12.6)",
-        "Build&Test / Build & load (nginx 1.31.10)",
-    }
-)
+CI_JOBS = gate.CI_FIXED | set(gate.CI_SOURCE.values())
+WINDOWS = ".github/workflows/windows-build.yml"
 
 
 def commit(sha, parents, actor, actor_id=None, *, valid=True):
@@ -69,7 +66,7 @@ def jobs(names):
         {
             "name": name,
             "status": "completed",
-            "conclusion": "skipped" if name in gate.CI_SKIPS else "success",
+            "conclusion": "skipped" if name in gate.CI_SOURCE else "success",
         }
         for name in sorted(names)
     ]
@@ -249,13 +246,6 @@ class CandidateTest(unittest.TestCase):
 class CheckTest(unittest.TestCase):
     def setUp(self):
         self.ci = jobs(CI_JOBS)
-        self.windows = jobs(gate.WINDOWS_JOBS)
-        self.codeql = {
-            "name": "CodeQL",
-            "app": {"slug": "github-advanced-security"},
-            "head_sha": HEAD,
-        }
-        self.codeql |= {"status": "completed", "conclusion": "success"}
         self.run = {
             "id": 28,
             "head_sha": HEAD,
@@ -269,43 +259,99 @@ class CheckTest(unittest.TestCase):
         self.responses = {
             "rules/branches/master": [copy.deepcopy(STRICT_RULE), PR_RULE]
         }
-        for filename, run_id, roster in (
-            ("ci.yml", 28, self.ci),
-            ("windows-build.yml", 29, self.windows),
-        ):
-            run = self.run if run_id == 28 else copy.deepcopy(self.run)
-            run |= {"id": run_id, "path": f".github/workflows/{filename}"}
-            self.responses[
-                f"actions/workflows/{filename}/runs?head_sha={HEAD}&event=pull_request&per_page=100"
-            ] = {
+        self.run["path"] = ".github/workflows/ci.yml"
+        self.deep = copy.deepcopy(self.run) | {
+            "id": 29,
+            "path": ".github/workflows/ci-deep.yml",
+            "event": "workflow_dispatch",
+            "display_title": "CI Deep (windows)",
+        }
+        self.deep_runs = {"total_count": 1, "workflow_runs": [self.deep]}
+        query = f"runs?head_sha={HEAD}&event="
+        self.responses |= {
+            f"actions/workflows/ci.yml/{query}pull_request&per_page=100": {
                 "total_count": 1,
-                "workflow_runs": [run],
-            }
-            self.responses[f"actions/runs/{run_id}/attempts/3/jobs?per_page=100"] = {
-                "total_count": len(roster),
-                "jobs": roster,
-            }
-            self.responses[f"actions/runs/{run_id}"] = copy.deepcopy(run)
-        self.responses[f"commits/{HEAD}/check-runs?per_page=100"] = {
-            "total_count": 1,
-            "check_runs": [self.codeql],
+                "workflow_runs": [self.run],
+            },
+            f"actions/workflows/ci-deep.yml/{query}workflow_dispatch&per_page=100": (
+                self.deep_runs
+            ),
+            "actions/runs/28/attempts/3/jobs?per_page=100": {
+                "total_count": len(self.ci),
+                "jobs": self.ci,
+            },
+            "actions/runs/28": copy.deepcopy(self.run),
+            "actions/runs/29": copy.deepcopy(self.deep),
         }
         self.responses["pulls/339/reviews?per_page=100"] = []
         override = patch.object(gate, "get", side_effect=self.responses.__getitem__)
         override.start()
         self.addCleanup(override.stop)
 
-    def test_success_and_affected_windows_jobs(self):
-        gate.merge_gate(PR, {PATH, gate.WINDOWS})
-        self.windows[0]["conclusion"] = "failure"
+    def test_a_pin_that_only_ci_deep_uses_needs_a_run_of_that_part(self):
+        gate.merge_gate(PR, {PATH, WINDOWS})
+        self.deep["display_title"] = "CI Deep (all)"
+        gate.merge_gate(PR, {WINDOWS})
+        self.deep["display_title"] = "CI Deep (fuzz)"
         gate.merge_gate(PR, {PATH})
-        with self.assertRaisesRegex(gate.Hold, "Windows"):
-            gate.merge_gate(PR, {gate.WINDOWS})
+        with self.assertRaisesRegex(gate.Hold, r"needed: CI Deep \(windows\)"):
+            gate.merge_gate(PR, {WINDOWS})
+        self.deep |= {"display_title": "CI Deep (windows)", "conclusion": "failure"}
+        with self.assertRaisesRegex(gate.Hold, "ci-deep.yml has not passed"):
+            gate.merge_gate(PR, {WINDOWS})
+        self.deep_runs.update(total_count=0, workflow_runs=[])
+        with self.assertRaisesRegex(gate.Hold, "no run of ci-deep.yml"):
+            gate.merge_gate(PR, {WINDOWS})
 
-    def test_windows_attempt_that_changes_during_read_is_held(self):
+    def test_a_newer_failed_run_replaces_an_older_success(self):
+        newer = self.deep | {"id": 30, "conclusion": "failure"}
+        self.deep_runs.update(total_count=2, workflow_runs=[self.deep, newer])
+        with self.assertRaisesRegex(gate.Hold, "has not passed"):
+            gate.merge_gate(PR, {WINDOWS})
+
+    def test_deep_attempt_that_changes_during_read_is_held(self):
         self.responses["actions/runs/29"]["run_attempt"] = 4
         with self.assertRaisesRegex(gate.Hold, "rerun"):
-            gate.merge_gate(PR, {gate.WINDOWS})
+            gate.merge_gate(PR, {WINDOWS})
+
+    def test_names_match_the_workflows(self):
+        def load(name):
+            text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            return yaml.safe_load(text)
+
+        deep = load("ci-deep.yml")
+        self.assertEqual(deep["run-name"], "CI Deep (${{ inputs.part || 'all' }})")
+        parts = deep[True]["workflow_dispatch"]["inputs"]["part"]["options"]
+        self.assertLessEqual(set(gate.DEEP.values()), set(parts))
+        for path in gate.PATHS | gate.DEEP.keys():
+            self.assertTrue((ROOT / path).is_file(), path)
+
+        expected = set()
+        for caller in load("ci.yml")["jobs"].values():
+            if "uses" not in caller:
+                expected.add(caller["name"])
+                continue
+            member = load(caller["uses"].rsplit("/", 1)[1])
+            for job in member["jobs"].values():
+                name = job["name"].replace("${{ inputs.server }}", "NGINX_VERSION")
+                if name.startswith("${{ inputs.fuzz_seconds"):
+                    name = "Replay"
+                expected.add(f"{caller['name']} / {name}")
+        self.assertEqual(expected, CI_JOBS)
+
+    def test_a_job_that_the_change_does_not_need_is_skipped(self):
+        match = self.responses["actions/runs/28/attempts/3/jobs?per_page=100"]
+        skipped = jobs(gate.CI_FIXED | gate.CI_SOURCE.keys())
+        match.update(total_count=len(skipped), jobs=skipped)
+        gate.merge_gate(PR, {PATH})
+        caller = next(job for job in skipped if job["name"] == "A/UBSan")
+        caller["conclusion"] = "failure"
+        with self.assertRaisesRegex(gate.Hold, "roster"):
+            gate.merge_gate(PR, {PATH})
+        extra = jobs(CI_JOBS | {"Another job"})
+        match.update(total_count=len(extra), jobs=extra)
+        with self.assertRaisesRegex(gate.Hold, "roster"):
+            gate.merge_gate(PR, {PATH})
 
     def test_missing_skipped_failed_or_pending_required_job(self):
         self.ci.pop()
@@ -325,15 +371,11 @@ class CheckTest(unittest.TestCase):
                 with self.assertRaisesRegex(gate.Hold, "not successful"):
                     gate.merge_gate(PR, {PATH})
 
-    def test_stale_runs_and_required_security_status(self):
+    def test_stale_runs_and_a_blocking_review(self):
         self.run["head_sha"] = BOT
-        with self.assertRaisesRegex(gate.Hold, "exact-head workflow"):
+        with self.assertRaisesRegex(gate.Hold, "exact-head run"):
             gate.merge_gate(PR, {PATH})
         self.run["head_sha"] = HEAD
-        self.codeql["head_sha"] = BOT
-        with self.assertRaisesRegex(gate.Hold, "CodeQL"):
-            gate.merge_gate(PR, {PATH})
-        self.codeql["head_sha"] = HEAD
         self.responses["pulls/339/reviews?per_page=100"] = [
             {
                 "id": 4,

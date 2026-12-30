@@ -15,6 +15,7 @@
 #   tabs         hard tab in source              -> nginx style is 4 spaces
 #   width        line >80 columns                -> nginx style limit
 #   trailing     trailing whitespace
+#   nul          a NUL byte, which hides the file from git and rg
 #   include      .c must include ngx_config.h before ngx_core.h
 #   pem-cb       NULL passphrase callback in a PEM read (pem_callback.py)
 #
@@ -54,6 +55,12 @@ rule libc-io    '(^|[^_[:alnum:]])(printf|fprintf|perror)[[:space:]]*\(' \
 rule tabs       $'\t' 'nginx style is 4 spaces, no hard tabs'
 rule trailing   '[[:space:]]+$' 'trailing whitespace'
 rule width      '^.{81,}$' 'nginx style limit is 80 columns'
+
+# With a NUL byte git and rg take the file for binary, and it drops out of source
+# search and review.
+if LC_ALL=C grep -laP '\x00' "${FILES[@]}" | sed 's/$/:    [nul: NUL byte in a C file]/' | grep '^'; then
+    rc=1
+fi
 
 # Calls span lines, so this one is token based, not a grep rule.
 need python3 "apt-get install python3"

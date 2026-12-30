@@ -1,26 +1,16 @@
-# sync-sha: 00aa9f308dc5fdcd6901b6ef1cac1c43921de434ed56195d49907e8e75a2d922
+# sync-sha: 81bce57ef0835c148285b89e366a8d4c9b25db9cc01df374efc1f6ff078bb755
 name: Fuzzing
 
-# Fast fuzz regression — 30s/target on the JSON + HTTP + base64url ACME parsers
-# and on the sealed records and the replies of a shared store (+ fuzz.dict).
-# Called by ci.yml on every PR, and dispatchable standalone.
-#
-# Deep coverage (FUZZ_SECS, 3600s default) lives in ci-deep.yml, on the
-# path only. This member carries no `needs:`, so it runs in the first wave beside
-# the ~471-494s e2e critical path and adds nothing to the merge budget. Measured
-# 171s at 3 targets on run 31332902290 (the older 74s figure predates fuzz_b64).
-#
-# Was dispatch-only and called by nobody until step 48 (2026-08-09): its last
-# run was 2026-07-11 under a `pull_request:` trigger it no longer had, leaving a
-# month-stale green badge. A member reached by no caller never goes red.
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  NGINX_VERSION: ""
+# CI calls this for source changes: replay the corpus, with the inputs of past
+# crashes in it. CI Deep also fuzzes every target (`fuzz_seconds`).
 
 on:
-  workflow_dispatch: {}
-  workflow_call: {}
+  workflow_call:
+    inputs:
+      fuzz_seconds:
+        description: 0 only replays; at most 14400 fits in the time limit
+        type: number
+        default: 0
 
 concurrency:
   group: fuzzing-${{ github.workflow }}-${{ github.ref }}
@@ -30,75 +20,49 @@ permissions:
   contents: read
 
 jobs:
-  # ── Short fuzz regression — all five targets, 30s each ────────────
-  fuzz-regression:
-    name: Fuzz regression (30s/target)
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 30
+  fuzz:
+    name: ${{ inputs.fuzz_seconds > 0 && 'Fuzz' || 'Replay' }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 330
     steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Check the corpus gitignore policy
+      - name: The corpus is committed
         run: bash ci/tests/unit/test_corpus_policies.sh
 
-      - name: Install clang + libFuzzer
+      - name: Install dependencies
+        uses: ./.github/actions/setup # zizmor: ignore[self-repository] -- actionlint rejects $/
+        with:
+          packages: build-essential clang libssl-dev
+
+      - name: Build
+        run: CC=clang bash ci/fuzz/build.sh
+
+      - name: Replay and fuzz
+        timeout-minutes: ${{ inputs.fuzz_seconds > 0 && 300 || 10 }}
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libssl-dev
+          # More does not fit in the time limit of this step.
+          [ "$FUZZ_SECONDS" -le 14400 ]
+          ci/fuzz/run.sh "$FUZZ_SECONDS"
 
-      - name: Build fuzz targets
-        run: bash ci/fuzz/build.sh "$GITHUB_WORKSPACE/fuzz"
-
-      # -max_len=32768 (libFuzzer's default is 4096). The shims carry an
-      # allocation-budget oracle that abort()s when a parser's total allocation
-      # count or byte total exceeds a linear bound in the input length, so a
-      # superlinear blowup is only visible if the fuzzer can generate a document
-      # long enough to exceed that bound. 4096 bytes is too short to leave much
-      # margin, so 32768 buys the length the oracle needs. It is not free for
-      # every target: measured here over 12s runs against an empty corpus,
-      # raising 4096 -> 32768 moves fuzz_json +13% (3.34M -> 3.79M execs) and
-      # fuzz_b64 -2%, but costs fuzz_http -18% (2.22M -> 1.82M). That 18% is
-      # accepted deliberately -- an oracle that cannot see the blowup is worth
-      # less than the executions it costs. The 30s lane still gets on the order
-      # of millions of executions per target. Re-measure before retuning; these
-      # figures are host-specific.
-      - name: Run each target 30s
-        run: |
-          set -euo pipefail
-          # build.sh puts only the BINARIES in $GITHUB_WORKSPACE/fuzz (the
-          # OSS-Fuzz $OUT convention); the corpora and fuzz.dict stay tracked in
-          # ci/fuzz. Resolve each from where it actually lives -- a bare
-          # `cd fuzz` finds the binaries but no corpus, which is what made this
-          # workflow fail the moment it was reconnected to CI (step 48).
-          BIN="$GITHUB_WORKSPACE/fuzz"
-          DATA="$GITHUB_WORKSPACE/ci/fuzz"
-          cd "$DATA"
-          for t in json:corpus http:corpus_http b64:corpus_b64 seal:corpus_seal kv_reply:corpus_kv_reply; do
-            name=${t%%:*}; corp=${t##*:}
-            [ -d "$DATA/${corp}" ] || { echo "❌ corpus $DATA/${corp} missing"; exit 1; }
-            echo "== fuzz_${name} (30s) =="
-            set +e
-            "$BIN/fuzz_${name}" \
-              -max_total_time=30 \
-              -max_len=32768 \
-              -dict="$DATA/fuzz.dict" \
-              -print_final_stats=1 \
-              -artifact_prefix="crash-${name}-" \
-              "$DATA/${corp}/"
-            rc=$?
-            set -e
-            [ $rc -eq 0 ] || { echo "❌ fuzz_${name} crash (exit $rc)"; exit 1; }
-            echo "✓ no crashes in fuzz_${name} 30s"
-          done
-
-      - name: Upload crash artifacts
+      # The input that crashed is the only way to reproduce it.
+      - name: Upload crashes
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-fast-crashes
-          path: |
-            ${{ github.workspace }}/ci/fuzz/crash-*
-          retention-days: 14
+          name: fuzz-crashes
+          path: ci/fuzz/crash-*
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload the minimized corpus
+        if: ${{ inputs.fuzz_seconds > 0 }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus
+          path: ci/fuzz/corpus-min
+          retention-days: 30

@@ -28,8 +28,7 @@
 # build host -- so the security pass is not optional here.
 #
 # --persona=pedantic, not the default: the default already passes on this tree,
-# so gating on it would never go red. Pedantic is what caught the matrix
-# interpolations in ci-deep.yml and the undocumented CodeQL permissions. Findings
+# so gating on it would never go red. Findings
 # that are genuinely inapplicable get a `# zizmor: ignore[rule]` at the line,
 # with the reason -- never a blanket rule disable in zizmor.yml.
 #

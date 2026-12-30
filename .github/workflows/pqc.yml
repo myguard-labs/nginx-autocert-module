@@ -1,0 +1,79 @@
+# sync-sha: de0416e511b5725080f21ed84131171b0adbd7de6f6b6a09ec129b539227870c
+name: PQC
+
+# The experimental post-quantum support, against OpenSSL versions that are newer than
+# the ones of the runners. ci/pqc/README.md describes the fixtures. Only in CI Deep.
+
+on:
+  workflow_call: {}
+
+concurrency:
+  group: pqc-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    name: Fixture (${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        uses: ./.github/actions/setup # zizmor: ignore[self-repository] -- actionlint rejects $/
+        with:
+          packages: build-essential libpcre2-dev zlib1g-dev perl python3 curl ripgrep
+      - name: Test pin and input controls
+        if: ${{ matrix.shard == 1 }}
+        run: bash ci/pqc/test-controls.sh
+      - name: Build and verify local fixture
+        env:
+          PQC_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: bash ci/pqc/run.sh
+
+  package:
+    name: Package fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        uses: ./.github/actions/setup # zizmor: ignore[self-repository] -- actionlint rejects $/
+        with:
+          packages: build-essential libpcre2-dev zlib1g-dev perl python3 curl ripgrep
+      - name: Verify package input controls
+        run: bash ci/pqc/test-package-controls.sh
+      - name: Build and verify package fixture
+        run: bash ci/pqc/run-package.sh
+
+  distro:
+    name: Distro OpenSSL policy
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+    timeout-minutes: 30
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential libpcre2-dev zlib1g-dev \
+            libssl-dev openssl python3 curl ca-certificates git perl
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check distro MTC policy
+        env:
+          PQC_DISTRO_OUT: /tmp/pqc-distro-candidate
+        run: bash ci/pqc/run-distro.sh
+      - name: Check key exchange groups
+        run: bash ci/pqc/run-groups.sh /tmp/pqc-distro-candidate/nginx

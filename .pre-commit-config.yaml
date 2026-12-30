@@ -173,7 +173,7 @@ repos:
         pass_filenames: true
         require_serial: true
 
-      # Mirrors the CI "Static analysis" step in build-test.yml: same enable
+      # Mirrors the CI "cppcheck" step in security-scanners.yml: same enable
       # set, same suppressions, same -I. Any of those diverging makes local
       # green stop predicting remote green, which is this file's whole job.
       #
@@ -191,7 +191,7 @@ repos:
       # Unlike clang-tidy this needs NO configured nginx tree, which is why it
       # can gate here at all.
       # The trailing flags are harvested from this repo's own
-      # .github/workflows/build-test.yml cppcheck step, so the "same
+      # .github/workflows/security-scanners.yml cppcheck step, so the "same
       # suppressions as CI" promise above holds by construction instead of by
       # hand. Do not hand-edit them here -- change the workflow and re-run
       # tools/gen-precommit-config.py, or local green stops predicting remote.

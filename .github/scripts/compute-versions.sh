@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sync-sha: 55454323b70d3864163bf1cde5ede114f2c3e32bffecdcb676460dadd2ca34c0
+# sync-sha: 126dd492f3039f260379cb9f655b7ff841a446cefefc9efdff70c84c73b0b949
 # compute-versions.sh -- resolve the latest upstream versions + their sha256 and
 # rewrite .github/versions.env in place. Used by bump.yml (weekly). Prints a
 # short summary of what it resolved to stdout, which bump.yml quotes into the
@@ -18,7 +18,7 @@
 # Run locally to preview a bump:  bash .github/scripts/compute-versions.sh
 # (it rewrites versions.env; `git diff` to review, `git checkout` to discard).
 #
-# Requires: curl, jq, sha256sum. GITHUB_TOKEN honoured for API rate limits --
+# Requires: curl, jq, sha256sum, gpg. GITHUB_TOKEN honoured for API rate limits --
 # unauthenticated api.github.com from a shared runner IP gets 403-throttled.
 set -euo pipefail
 
@@ -31,9 +31,10 @@ api() {
   local url="$1"
   # Same resilience budget as fetch-verify.sh: a transient blip or a stalled
   # connection must retry, not fail the weekly bump job or hang the runner.
-  local -a opts=(-fsSL --retry 3 --retry-delay 2 --connect-timeout 30 --max-time 300)
+  local -a opts=(--disable --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 30 --max-time 300)
   if [ -n "${GITHUB_TOKEN:-}" ]; then
-    curl "${opts[@]}" -H "Authorization: Bearer $GITHUB_TOKEN" "$url"
+    # From stdin: the arguments of a process are readable by every other one.
+    curl "${opts[@]}" -H @- "$url" <<<"Authorization: Bearer $GITHUB_TOKEN"
   else
     curl "${opts[@]}" "$url"
   fi
@@ -41,12 +42,16 @@ api() {
 
 # sha256 of a URL (download to scratch, hash). Fails the job on download error.
 sha_of_url() {
-  local url="$1" out="$tmp/dl.$RANDOM" sha
+  local url="$1" upstream="$2" out="$tmp/dl.$RANDOM" sha result
   # In "-" mode fetch-verify.sh sends progress text to stderr, so stdout is
   # exactly one "SHA  OUTFILE" line. Read the first field directly rather than
   # picking the last line out of mixed output -- an extra stdout line there
   # would otherwise be captured as a digest with no error.
-  read -r sha _ < <(bash "$FV" "$url" - "$out")
+  #
+  # Captured, not read through `< <(...)`: that discards the exit status, and
+  # the exit status is the signature verdict.
+  result="$(bash "$FV" "$url" - "$out" "$upstream")" || return 1
+  read -r sha _ <<<"$result"
   # Validate the shape rather than trusting position. Moving the progress text
   # to stderr fixes today's contamination; this catches the next one, because a
   # non-digest silently written into versions.env would pin every future build
@@ -59,7 +64,7 @@ sha_of_url() {
 }
 
 echo "resolving nginx versions from nginx.org..."
-dl_html="$(curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 30 --max-time 300 \
+dl_html="$(curl --disable --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 30 --max-time 300 \
   https://nginx.org/en/download.html)"
 # nginx numbers mainline with an odd minor and stable with an even one. Take
 # the highest of each rather than trusting page order.
@@ -79,16 +84,16 @@ if ! printf '%s' "$ANGIE" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
   exit 1
 fi
 
-echo "hashing archives..."
-NGX_MAINLINE_SHA="$(sha_of_url "https://nginx.org/download/nginx-${NGX_MAINLINE}.tar.gz")"
-NGX_STABLE_SHA="$(sha_of_url "https://nginx.org/download/nginx-${NGX_STABLE}.tar.gz")"
-ANGIE_SHA="$(sha_of_url "https://download.angie.software/files/angie-${ANGIE}.tar.gz")"
+echo "authenticating and hashing archives..."
+NGX_MAINLINE_SHA="$(sha_of_url "https://nginx.org/download/nginx-${NGX_MAINLINE}.tar.gz" nginx)"
+NGX_STABLE_SHA="$(sha_of_url "https://nginx.org/download/nginx-${NGX_STABLE}.tar.gz" nginx)"
+ANGIE_SHA="$(sha_of_url "https://download.angie.software/files/angie-${ANGIE}.tar.gz" angie)"
 
 cat > "$VERSIONS_FILE" <<EOF
 # Central version + sha256 pins for all CI workflows.
 #
-# SINGLE SOURCE OF TRUTH. Every workflow loads this file into \$GITHUB_ENV as its
-# first step (via .github/scripts/load-versions.sh); the weekly bump.yml job
+# SINGLE SOURCE OF TRUTH. Workflows load this file into \$GITHUB_ENV (via
+# .github/scripts/load-versions.sh); the weekly bump.yml job
 # rewrites it and opens a PR. Tarballs are pinned by version string (release
 # archives are immutable) AND verified against the sha256 recorded here, so a
 # compromised or changed upstream archive fails the build instead of being
@@ -107,18 +112,17 @@ cat > "$VERSIONS_FILE" <<EOF
 NGINX_MAINLINE=${NGX_MAINLINE}
 NGINX_MAINLINE_SHA256=${NGX_MAINLINE_SHA}
 
-# nginx stable (even minor) -- only build-nginx-stable in build-test.yml
-# (weekly or on request).
+# nginx stable (even minor), only in CI Deep.
 NGINX_STABLE=${NGX_STABLE}
 NGINX_STABLE_SHA256=${NGX_STABLE_SHA}
 
-# nginx version used by every single-version job (build-test, asan, valgrind,
-# codeql, fuzzing, security-scanners, ci-deep memcheck). Tracks mainline.
+# nginx version of every pull request check, and of every job in CI Deep that
+# tests one server. Tracks mainline.
 NGINX_VERSION=${NGX_MAINLINE}
 NGINX_VERSION_SHA256=${NGX_MAINLINE_SHA}
 
-# Angie (webserver-llc) -- used by build-test.yml and ci-deep.yml. Pinned to the
-# tarball from download.angie.software, NOT the GitHub tag archive: different bytes,
+# Angie (webserver-llc), only in CI Deep. Pinned to the tarball from
+# download.angie.software, NOT the GitHub tag archive: different bytes,
 # so this digest is not interchangeable with a github.com/webserver-llc one.
 # ANGIE_VERSION is the bare version; the upstream release tag is "Angie-<ver>".
 ANGIE_VERSION=${ANGIE}

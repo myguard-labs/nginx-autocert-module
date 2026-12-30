@@ -1,4 +1,4 @@
-# sync-sha: 0359340386dabdd7591f59fe1c5dd17a75769d4c7d4c310ba0b266895803045f
+# sync-sha: 14615f43a67abde4306af862f604d53d88256cac540fc16ded60c55443d6055c
 name: Dependabot update verification
 
 'on':
@@ -11,8 +11,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  actions: read  # Inspect exact-head CI run attempts and jobs.
-  checks: read  # Verify the separate CodeQL status.
+  actions: read  # Inspect the runs of CI and CI Deep on the exact head.
   contents: read
   pull-requests: read  # Inspect provenance and requested changes.
 

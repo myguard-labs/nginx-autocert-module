@@ -1,6 +1,6 @@
 ---
-# Byte-for-byte the sibling fixture's file with the pool label spelled right.
-# Schedule-only and therefore outside the fork-trust question, but the label
+# Byte-for-byte the sibling fixture's file with the variable spelled right.
+# Schedule-only and therefore outside the fork-trust question, but the selector
 # half of the check still runs over it -- and must stay silent here.
 name: nightly
 on:
@@ -10,6 +10,6 @@ on:
 permissions: {}
 jobs:
   soak:
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     steps:
       - run: echo soak

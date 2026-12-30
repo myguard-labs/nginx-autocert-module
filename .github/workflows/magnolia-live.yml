@@ -1,11 +1,12 @@
-# sync-sha: 406cdc825dc5e2c82ae234f4fc39d629873367b7cfc9d4fed1f681ada455a207
+# sync-sha: 9e3ca49d1a5777b4fcd2298a2d614a8ca4bcdbbc46835b72b75928dfc921df86
 name: Magnolia live
 
+# Issue a certificate from the Magnolia test service. Only in CI Deep: a service on
+# the internet must not decide about a pull request. The script passes, with a
+# message, when the service cannot be reached.
+
 on:
-  pull_request:
-    branches: [master]
-  schedule:
-    - cron: '17 4 * * *'
+  workflow_call: {}
 
 concurrency:
   group: magnolia-${{ github.workflow }}-${{ github.ref }}
@@ -14,29 +15,29 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 jobs:
   magnolia:
     name: Magnolia issuance
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install build and fixture dependencies
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+
+      - name: Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+      - name: Build
+        uses: ./.github/actions/build-module # zizmor: ignore[self-repository] -- actionlint rejects $/
         with:
-          packages: >-
-            build-essential ca-certificates curl libpcre2-dev libssl-dev
-            openssl python3 python3-cryptography wget zlib1g-dev
-      - name: Build nginx and module
-        run: bash ci/tools/ci-build.sh release
+          flavor: nginx
+          version: ${{ env.NGINX_VERSION }}
+
+      - name: Install test dependencies
+        uses: ./.github/actions/setup # zizmor: ignore[self-repository] -- actionlint rejects $/
+        with:
+          packages: ca-certificates openssl python3 python3-cryptography
+
       - name: Magnolia issuance
-        env:
-          SERVER_BIN: ${{ github.workspace }}/nginx-${{ env.NGINX_VERSION }}/objs/nginx
-          NGX_BUILD_DIR: ${{ github.workspace }}/nginx-${{ env.NGINX_VERSION }}
         run: bash ci/tests/e2e/magnolia-live.sh

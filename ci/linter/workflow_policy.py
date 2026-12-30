@@ -6,9 +6,10 @@
     ci/linter/workflow_policy.py runners     runner trust boundary + pool labels
     ci/linter/workflow_policy.py ports       per-job test port bands
     ci/linter/workflow_policy.py docs        .github/CI.md <-> workflows drift
-    ci/linter/workflow_policy.py cadence     one PR entry point per member
+    ci/linter/workflow_policy.py cadence     called workflows have no own trigger
     ci/linter/workflow_policy.py secrets     typed per-member secrets, no inherit
     ci/linter/workflow_policy.py schedules   scheduled failures reach the notifier
+    ci/linter/workflow_policy.py inputs      numbers of a manual run go through fromJSON
 
 Each subcommand is wrapped by a ci/linter/lint-*.sh so run-all.sh picks it up by
 glob and a human can select it with LINT_ONLY. Exit: 0 clean, 1 findings,
@@ -17,11 +18,11 @@ glob and a human can select it with LINT_ONLY. Exit: 0 clean, 1 findings,
 WHY THESE ARE NOT actionlint OR zizmor RULES. Both of those read a workflow
 against GENERAL knowledge -- syntax, and a catalogue of known attack shapes.
 The checks here encode facts about THIS repo that no general tool can know:
-which self-hosted labels exist, that the runners are persistent and shared with
-package builds, which port band each job owns, which files document the
-pipeline, that ci.yml is the single orchestrator, and that a member's secret
-surface is declared at the member. They are the checks that go red when a NEW
-workflow is added without the property every existing one happens to have --
+which runner selector is approved, that the runners are persistent and shared
+with package builds, which port band each job owns, which files document the
+pipeline, that ci.yml and ci-deep.yml start everything else, and that a member's
+secret surface is declared at the member. They are the checks that go red when a
+NEW workflow is added without the property every existing one happens to have --
 the case where
 copying an existing file is the only thing standing between the repo and a
 regression, and nothing enforces the copy.
@@ -64,44 +65,17 @@ class PolicyError(Exception):
     """Could not run the check (exit 2) -- never confused with "clean"."""
 
 
-def _trust_split(labels: list[str]) -> str:
-    """The one approved runner selector shape, for a given self-hosted label set.
-
-    Built rather than pasted three times: the FORK ARM is the security-relevant
-    half and must be byte-identical in every accepted form. Three hand-written
-    copies drift, and a drifted copy is silently accepted by the membership test
-    below while meaning something slightly different.
-    """
-    inner = ",".join(f'"{label}"' for label in labels)
-    return (
-        "${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || "
-        + f"fromJSON('[{inner}]') }}}}"
-    )
-
-
-# Accepted self-hosted label sets. Each keeps FORK pull requests on a
-# GitHub-hosted runner and everything else on the self-hosted pool.
-#
-# Why the split matters here specifically: a `pull_request`-triggered job checks
-# out and EXECUTES scripts from the PR head. The self-hosted runners are persistent
-# and shared with the Debian package builds, so running a fork's code on them is
-# arbitrary code execution on the build host, with whatever the previous job
-# left behind still on disk. The hosted arm is what makes this repo safe to
-# accept outside contributions to -- which a public template repo exists to do.
-#
-# Widening the label set only changes WHICH slots are eligible, so a new entry
-# here is fine. Changing the fork arm is not, which is why it is not a parameter.
-TRUST_SPLITS = frozenset(
-    _trust_split(labels)
-    for labels in (
-        ["self-hosted", "builder02", "lxc"],
-        ["self-hosted", "builder02"],
-        ["self-hosted", "builder02", "docker"],
-    )
+# The pool label lives in the POOL variable, with a hosted fallback where it is not
+# set. A pull request from a fork gets a hosted runner, as long as it leaves the
+# workflows alone: GitHub runs its copy of them. So the approval setting for fork
+# pull requests must be "all external contributors", and a reviewer reads the
+# workflow changes before approving. `pull_request_target` stays forbidden below.
+APPROVED_SELECTOR = (
+    "${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL"
+    " || '[\"ubuntu-latest\"]') }}"
 )
 
-# GitHub-hosted Windows jobs do not need a fork split: they never select the
-# persistent build pool. Keep them accepted alongside the Ubuntu fork arm.
+# GitHub-hosted jobs never select the pool, so they need no selector.
 HOSTED = re.compile(r"(?:ubuntu-(?:latest|[0-9]+\.[0-9]+)|windows-latest)")
 
 # The runtime driver. A job that starts it is a "runtime-bearing" job and owes
@@ -301,47 +275,35 @@ def check_runners() -> int:
                     )
                 continue
             runner = selector(node["runs-on"])
-            if runner in TRUST_SPLITS or HOSTED.fullmatch(runner):
+            if runner == APPROVED_SELECTOR or HOSTED.fullmatch(runner):
                 continue
             if pr_reachable:
                 errors.append(
                     f"{path.name}:{job} has runs-on: {runner} -- must be "
-                    "GitHub-hosted or an approved fork-aware trust split "
-                    "(see TRUST_SPLITS in ci/linter/workflow_policy.py)"
+                    "GitHub-hosted or the approved vars.POOL selector "
+                    "(see APPROVED_SELECTOR in ci/linter/workflow_policy.py)"
                 )
                 continue
             # NOT PR-reachable, so there is no fork-trust question to answer --
             # but the membership test still runs, because nothing else in the
             # toolchain checks these labels at all.
             #
-            # actionlint validates runner labels only for a LITERAL `runs-on`.
-            # Every self-hosted selector in this repo is a `fromJSON(...)`
-            # ternary, so actionlint goes QUIET on all of them regardless of
-            # what .github/actionlint.yaml declares -- and silence reads exactly
-            # like a pass. The exact-string membership test above is what
-            # actually catches a mistyped pool label, so skipping it for
-            # schedule-only workflows left bump.yml and ci-deep.yml (six
-            # selectors) with no label checking anywhere. Measured 2026-08-02:
-            # `builder02` -> `buidler02` in build-test.yml was reported, the
-            # same edit in bump.yml and ci-deep.yml was silent on both this
-            # check and actionlint.
-            #
-            # A typo here does not fail at lint time or at dispatch time. It
-            # fails as a queued job that never picks up a runner, on a weekly
-            # schedule nobody is watching.
+            # actionlint validates runner labels only for a literal `runs-on`, so it
+            # says nothing about a typo in an expression. Such a job is queued and
+            # never starts.
             errors.append(
                 f"{path.name}:{job} has runs-on: {runner} -- not an approved "
                 "selector. This workflow is not PR-reachable, so the finding is "
                 "about the LABELS, not fork trust: nothing else validates them "
                 "(actionlint skips non-literal runs-on) and an unknown label is "
                 "a job that never starts "
-                "(see TRUST_SPLITS in ci/linter/workflow_policy.py)"
+                "(see APPROVED_SELECTOR in ci/linter/workflow_policy.py)"
             )
     errors += _inputs_in_run()
     return report(
         "lint-ci-runners",
         errors,
-        "fork PRs stay on hosted runners; trusted events reach self-hosted",
+        "no pull_request_target; every runs-on is hosted or the vars.POOL selector",
     )
 
 
@@ -750,6 +712,21 @@ def check_ports() -> int:
             where, runs, _body(runs), bands, errors, "ALL workflows and actions"
         )
 
+    # The scripts of ci/tools bind ports for the jobs that call them.
+    for path in sorted((ROOT / "ci" / "tools").glob("*.sh")):
+        rel = str(path.relative_to(ROOT))
+        claims = _inline_ports(path.read_text(encoding="utf-8"))
+        for name, port in dict.fromkeys(claims):
+            if port in bands:
+                other_where, other_name = bands[port]
+                errors.append(
+                    f"{rel} claims {name} {port} and {other_where} claims "
+                    f"{other_name} {port} -- bands must be disjoint across "
+                    "workflows, actions and scripts"
+                )
+            else:
+                bands[port] = (rel, name)
+
     return report(
         "lint-ci-ports",
         errors,
@@ -894,25 +871,14 @@ def check_docs() -> int:
 
 
 def check_cadence() -> int:
-    """A `workflow_call` member carries no second PR entry point of its own.
+    """A workflow that others call has no trigger of its own for a change.
 
-    `workflow_call` does not suppress a member's own triggers. A member reached
-    from ci.yml that ALSO carries `pull_request:` runs twice for the same PR.
-    The two runs get different concurrency keys, so `cancel-in-progress` does
-    not collapse them, and BOTH are green -- the only symptoms are the bill and
-    a README that no longer describes what runs when.
+    `workflow_call` does not suppress other triggers. With `pull_request:` as well,
+    the same tests run twice for one pull request; with `push:` they run again on a
+    merge, against a tree that already passed. The two runs have different concurrency
+    keys, so neither cancels the other, and both are green.
 
-    Nothing else catches this. Every member here is correct today, but that
-    correctness is asserted only by a comment in each file ("No pull_request
-    trigger here on purpose"), and a comment does not survive the next workflow
-    copied in from a repo with a different topology.
-
-    `push:` is explicitly allowed: build-test.yml, codeql.yml, and
-    security-scanners.yml retain direct master coverage after a merge, even
-    though ci.yml already called them for the PR head. `schedule:` is likewise
-    allowed for bounded drift and scanner jobs. This is the deliberate policy
-    settled for ci-cadence on 2026-08-15; only a second PR entry point is a
-    duplicate invocation of the same PR.
+    `schedule:` is allowed: it does not repeat the run of a change.
     """
     errors: list[str] = []
     for path in workflows():
@@ -953,17 +919,17 @@ def check_cadence() -> int:
         trigger = events(doc)
         if "workflow_call" not in trigger:
             continue
-        for dupe in sorted(trigger & {"pull_request"}):
+        for dupe in sorted(trigger & {"push", "pull_request"}):
             errors.append(
                 f"{path.name} is a workflow_call member and also carries "
                 f"`{dupe}:` -- it would run twice per change, on two "
                 "concurrency keys that cannot cancel each other. Reach it "
-                "from ci.yml only (push: and schedule: are allowed)"
+                "from ci.yml or ci-deep.yml only (schedule: is allowed)"
             )
     return report(
         "lint-ci-cadence",
         errors,
-        "every workflow_call member has ci.yml as its only pull-request entry point",
+        "no called workflow has a push or pull_request trigger of its own",
     )
 
 
@@ -1202,6 +1168,54 @@ def check_schedules() -> int:
     )
 
 
+def check_inputs() -> int:
+    """A number from `workflow_dispatch` reaches a member through fromJSON().
+
+    GitHub hands the inputs of a manual run over as strings, `type: number`
+    included. A member that declares the input as a number then refuses to
+    start: the run shows no job and no log for that call.
+
+    One shape only, a single fromJSON() around the whole value, also where an
+    input is just a condition: an expression is not worth parsing here.
+    """
+    errors: list[str] = []
+    numbers: dict[str, set[str]] = {}
+
+    for path in workflows():
+        node = (data := load(path)).get("on", data.get(True))
+        call = node.get("workflow_call") if isinstance(node, dict) else None
+        inputs = call.get("inputs") if isinstance(call, dict) else None
+        numbers[path.name] = {
+            name
+            for name, spec in (inputs or {}).items()
+            if isinstance(spec, dict) and spec.get("type") == "number"
+        }
+
+    for path in workflows():
+        data = load(path)
+        if "workflow_dispatch" not in events(data):
+            continue
+        for job, spec in jobs(data):
+            uses = spec.get("uses")
+            if not isinstance(uses, str) or not uses.startswith("./"):
+                continue
+            passed = spec.get("with") or {}
+            for name in sorted(
+                numbers.get(uses.rsplit("/", 1)[1], set()) & set(passed)
+            ):
+                value = str(passed[name])
+                wrapped = re.fullmatch(r"\$\{\{\s*fromJSON\([^()]*\)\s*\}\}", value)
+                if re.search(r"\binputs\b", value) and not wrapped:
+                    errors.append(
+                        f"{path.name} job `{job}` passes `{name}` as text -- "
+                        "wrap the whole expression in fromJSON()"
+                    )
+
+    return report(
+        "lint-ci-inputs", errors, "every number of a manual run goes through fromJSON"
+    )
+
+
 COMMANDS = {
     "runners": check_runners,
     "ports": check_ports,
@@ -1209,6 +1223,7 @@ COMMANDS = {
     "cadence": check_cadence,
     "secrets": check_secrets,
     "schedules": check_schedules,
+    "inputs": check_inputs,
 }
 
 

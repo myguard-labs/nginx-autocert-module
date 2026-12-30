@@ -2,22 +2,16 @@
 # ci-build.sh -- single chokepoint for building a mainline nginx + the
 # autocert dynamic module under a given CI profile.
 #
-# WHY. Every sanitizer/debug lane (asan.yml, valgrind.yml, and eventually
-# codeql.yml) inlined the same shape: resolve latest mainline nginx from
-# nginx.org -> wget+untar -> AUTOCERT_TEST=1 ./configure --with-compat
-# --with-debug --with-threads --with-http_ssl_module <profile cc/ld opts>
-# --add-dynamic-module="$GITHUB_WORKSPACE" -> make -j"$(nproc)" [target]. The
-# only thing that ever varied between callers was the cc-opt/ld-opt profile
-# and the make target. Centralizing it here means a build-flag or configure
-# fix lands once instead of N times across workflows.
+# Every workflow builds through this file, so that a change of the configure
+# arguments lands once. ci/tools/build-server.sh calls it for the servers under
+# test; guard-suite.sh and build-clang.sh configure unusual builds themselves.
 #
 # USAGE:
 #   ci/tools/ci-build.sh <profile> [make-target]
 #   AC_BUILD_PROFILE=<profile> ci/tools/ci-build.sh [make-target]
 #
 #   make-target "none" runs configure only and skips make entirely -- for a
-#   scanner-setup lane (security-scanners.yml) that only needs a configured
-#   nginx source tree (e.g. for clang-tidy headers), never a build.
+#   caller that only needs a configured source tree, never a build.
 #
 # PROFILES:
 #   asan      -fsanitize=address,undefined + UBSan, no recover, -O1 -g3
@@ -43,6 +37,7 @@
 #                    rejection checks; defaults to 1 for CI builds.
 #   AC_BUILD_WITH_HTTP_ACME_MODULE=1 adds Angie's native acme module.
 #   AC_BUILD_EXTRA_CC_OPT appends lane-specific compiler warnings/options.
+#   AC_BUILD_CC      compiler (default: cc).
 #
 # OUTPUT LAYOUT (unchanged from the pre-existing inline blocks):
 #   tarball:    $PWD/nginx-$NGINX_VERSION.tar.gz
@@ -81,6 +76,7 @@ Env:
   AC_BUILD_AUTOCERT_TEST=0  omit test-only directives (default: 1)
   AC_BUILD_WITH_HTTP_ACME_MODULE=1  enable Angie's native acme module
   AC_BUILD_EXTRA_CC_OPT  extra compiler options for this lane
+  AC_BUILD_CC            compiler (default: cc)
 
 Examples:
   ci/tools/ci-build.sh asan
@@ -156,7 +152,7 @@ if [ -z "${NGINX_VERSION:-}" ] || [ -z "${NGINX_VERSION_SHA256:-}" ]; then
     exit 1
   fi
   # Only adopt what the caller did not already pin, so an explicit
-  # NGINX_VERSION (build-nginx-stable in build-test.yml) still wins.
+  # NGINX_VERSION still wins.
   _pin_ver=$(sed -n 's/^NGINX_VERSION=//p' "$versions_env" | head -1)
   _pin_sha=$(sed -n 's/^NGINX_VERSION_SHA256=//p' "$versions_env" | head -1)
   # A caller that pinned only the version (for example
@@ -229,13 +225,13 @@ fi
     --with-http_v2_module
   )
   # nginx's configure ignores a bare CC=, so --with-cc is the only way to get
-  # a warm ccache hit rate. Only pass it when ccache is actually on PATH:
-  # ci-deep.yml, asan.yml, valgrind.yml, security-scanners.yml and codeql.yml
-  # all call this script without .github/actions/setup and their apt-get
-  # lists do not install ccache, so an unconditional --with-cc="ccache cc"
-  # would make configure/make invoke a binary that does not exist.
+  # a warm ccache hit rate. Only name ccache when it is on PATH: codeql.yml
+  # leaves it out, because the tracer sees nothing when ccache answers.
+  compiler="${AC_BUILD_CC:-cc}"
   if command -v ccache >/dev/null 2>&1; then
-    configure_args+=(--with-cc="ccache cc")
+    configure_args+=(--with-cc="ccache $compiler")
+  elif [ "$compiler" != cc ]; then
+    configure_args+=(--with-cc="$compiler")
   fi
   if [ -n "${AC_BUILD_EXTRA_CC_OPT:-}" ]; then
     cc_opt="${cc_opt:+$cc_opt }${AC_BUILD_EXTRA_CC_OPT}"

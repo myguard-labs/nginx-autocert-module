@@ -1,27 +1,13 @@
-# sync-sha: d1b88b564b76aca2745ad93caec08f4d658d57ae9f5222b4ae8e25187235f633
+# sync-sha: 8623e8ce9ecf871db41c8612dc98ec248cf274c909b8408931db53b97094fb66
 name: Security scanners
 
-# Static / security scanners gate on every PR/push — flawfinder, clang-tidy
-# (cert-*, security.*) and semgrep over src/. Same job as the ci-deep.yml
-# scanners job, promoted to a PR gate.
-#
-# Action pins are tracked by .github/dependabot.yml, not a hand-maintained
-# table here.
-#
-# gitleaks pin (own job below, hosted runner, no self-hosted deps):
-# gitleaks v8.30.1 linux_x64 tarball, sha256 verified against the upstream
-# release checksums file -- see the "Install gitleaks" step.
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  NGINX_VERSION: ""
+# Static analysis of src/. Every tool blocks:
+#   cppcheck    warning, performance, portability
+#   flawfinder  severity 4 and up; below that it only lists risky names
+#   clang-tidy  cert-* and security.*
+#   semgrep     WARNING and up
 
 on:
-  push:
-    branches: [master]
-  # No pull_request: — ci.yml is the sole PR entry point and calls this
-  # workflow. push: is kept so master still gets direct coverage.
-  workflow_dispatch: {}
   workflow_call: {}
 
 concurrency:
@@ -34,147 +20,63 @@ permissions:
 jobs:
   scanners:
     name: Security scanners
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 20
     steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Setup scanner deps + ccache
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+
+      - name: Setup scanner deps
+        uses: ./.github/actions/setup # zizmor: ignore[self-repository] -- actionlint rejects $/
         with:
           packages: >-
-            build-essential ccache clang-tidy flawfinder libpcre2-dev libssl-dev
-            nginx-dev pipx python3 python3-pip zlib1g-dev
+            build-essential ccache clang-tidy cppcheck flawfinder libpcre2-dev
+            libssl-dev pipx python3 wget zlib1g-dev
           ccache-key: security-scanners
+
+      # The version is repeated in other files; ci/linter/README.md lists them.
+      # Without --force an older semgrep in a kept venv stays, with exit 0.
       - name: Install semgrep
         run: |
-          # semgrep: isolate via pipx (PEP 668 blocks a bare pip3 install into the
-          # system Python on the Ubuntu 24.04 self-hosted runner). Fall back to a
-          # user pip install with --break-system-packages if pipx is unavailable.
-          # Version pinned to match ci/linter/install-linters.sh — bump every
-          # site together; ci/linter/README.md lists them.
-          if command -v pipx >/dev/null; then
-            pipx install --quiet 'semgrep==1.169.0'
-          else
-            pip3 install --quiet --user --break-system-packages 'semgrep==1.169.0'
-          fi
+          pipx install --force --quiet 'semgrep==1.169.0'
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Configure nginx src tree (clang-tidy headers)
-        run: |
-          set -euo pipefail
-          bash ci/tools/ci-build.sh debug none >/dev/null
-          # ci-build.sh appends NGINX_VERSION to $GITHUB_ENV, which only takes
-          # effect in a LATER step -- source it here so this step can use it too.
-          # shellcheck disable=SC1090
-          source "$GITHUB_ENV"
-          echo "NGINX_SRC_TREE=$GITHUB_WORKSPACE/nginx-${NGINX_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Configure nginx for its headers
+        run: bash ci/tools/ci-build.sh debug none
+
+      - name: cppcheck
+        run: >-
+          cppcheck --enable=warning,performance,portability --error-exitcode=1
+          -DOPENSSL_VERSION_NUMBER=0x30000000L
+          --suppress=missingIncludeSystem --suppress=normalCheckLevelMaxBranches
+          --suppress=unusedFunction src/*.c
+
+      # The log keeps the lower severities. Keep these limits equal to
+      # .pre-commit-config.yaml and ci/linter/lint-c.sh.
       - name: flawfinder
         run: |
-          set -u
-          # --minlevel=1 so the log keeps the low-severity hits for the uploaded
-          # report, --error-level=4 so only level >= 4 fails the job. Same floor
-          # as the local .pre-commit-config.yaml hook; if the two drift, local
-          # green stops predicting remote green.
-          #
-          # The status comes from PIPESTATUS[0], not the pipeline: piping into
-          # tee makes tee's exit status the pipeline's, which silently discarded
-          # flawfinder's for as long as this step has existed. `set -o pipefail`
-          # alone would not do either: the log must still be written for the
-          # "Upload reports" step when the tool fails.
-          flawfinder --minlevel=1 --error-level=4 \
-            "$GITHUB_WORKSPACE/src/" 2>&1 | tee flawfinder.log
-          exit "${PIPESTATUS[0]}"
-      - name: clang-tidy (cert-*, security.*)
-        run: |
-          set -euo pipefail
-          N="$NGINX_SRC_TREE"
-          INCLUDES="-I$N/src/core -I$N/src/event -I$N/src/event/modules -I$N/src/event/quic \
-            -I$N/src/os/unix -I$N/objs -I$N/src/http -I$N/src/http/modules -I$N/src/http/v2 \
-            -I$GITHUB_WORKSPACE/src -I/usr/include"
-          status=0
-          # All 12 translation units under src/ -- was hardcoded to 3 files
-          # (ngx_autocert_json.c, ngx_autocert_acme.c, ngx_autocert_challenge.c),
-          # leaving 9 with no clang-tidy coverage at all. Verified locally
-          # (clang-tidy 19.1.7, this check set) clean on all 12 against a
-          # properly configured tree (--with-http_ssl_module, so NGX_OPENSSL
-          # is defined and the SSL-touching files parse).
-          for f in "$GITHUB_WORKSPACE"/src/*.c; do
-            # shellcheck disable=SC2086
-            clang-tidy "$f" \
-              --checks='-*,cert-*,clang-analyzer-security.*,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling' \
-              --warnings-as-errors='*' \
-              -- $INCLUDES 2>&1 | tee -a clang-tidy.log || status=1
-          done
-          exit "$status"
+          set -o pipefail
+          flawfinder --minlevel=1 --error-level=4 src/ 2>&1 | tee flawfinder.log
+
+      - name: clang-tidy
+        run: ci/tools/clang-tidy.sh "nginx-$NGINX_VERSION"
+
+      # --jobs=1: with more, semgrep runs out of io_uring memory on a busy host and
+      # exits 2.
       - name: semgrep
         run: |
-          set -u
-          # --severity + --error mirror the local .pre-commit-config.yaml hook:
-          # block on WARNING and ERROR, ignore the INFO tier. Previously this
-          # step was advisory twice over -- `| tee` handed the pipeline tee's
-          # exit status, and a trailing `|| true` discarded even that -- so CI
-          # accepted findings the local hook rejects.
-          #
-          # Status via PIPESTATUS[0] rather than pipefail so semgrep.log is
-          # still written for "Upload reports" when the scan fails.
-          #
-          # --jobs=1: correctness flag (io_uring/RLIMIT_MEMLOCK contention), not
-          # speed; see .pre-commit-config.yaml for the full rationale.
-          # --metrics=off: skip telemetry POST to semgrep.dev.
+          set -o pipefail
           semgrep scan --jobs=1 --metrics=off --config p/c --config p/security-audit \
-            --severity=WARNING --severity=ERROR --error \
-            "$GITHUB_WORKSPACE/src/" 2>&1 | tee semgrep.log
-          exit "${PIPESTATUS[0]}"
+            --severity=WARNING --severity=ERROR --error src/ 2>&1 | tee semgrep.log
+
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: security-reports
           path: |
-            ${{ github.workspace }}/flawfinder.log
-            ${{ github.workspace }}/clang-tidy.log
-            ${{ github.workspace }}/semgrep.log
+            flawfinder.log
+            clang-tidy.log
+            semgrep.log
           retention-days: 14
-
-  gitleaks:
-    name: gitleaks (full history)
-    # Independent of the self-hosted `scanners` job above: no build tree, no
-    # ccache, no nginx source needed -- a hosted runner is both sufficient and
-    # keeps a scanner-supply-chain issue from taking a self-hosted slot.
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout module (full history)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          # Full history, not just HEAD: a secret committed and later removed
-          # is still a leak. gitleaks' own default scan mode walks history,
-          # but only if the clone has it.
-          fetch-depth: 0
-      - name: Install gitleaks
-        run: |
-          set -euo pipefail
-          # Pinned CLI binary + checksum, not a floating action tag or a
-          # `latest` release fetch. gitleaks/gitleaks-action is EULA-licensed
-          # (Gitleaks LLC commercial terms) and does not expose a clean CLI
-          # version pin, so this repo runs the open-source CLI directly --
-          # same pattern as the Pebble binary pin in windows-build.yml.
-          ver=8.30.1
-          sha=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-          curl -fsSL -o gitleaks.tar.gz \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz"
-          echo "${sha}  gitleaks.tar.gz" | sha256sum -c -
-          tar -xzf gitleaks.tar.gz gitleaks
-          install -m 0755 gitleaks /usr/local/bin/gitleaks
-          rm -f gitleaks.tar.gz gitleaks
-          gitleaks version
-      - name: gitleaks (full history scan)
-        run: |
-          set -euo pipefail
-          # .gitleaks.toml at the repo root is auto-discovered; it allowlists
-          # only the module's own ACME test fixtures (see that file's header)
-          # -- nothing broadened here to force a green run.
-          gitleaks git --no-banner --redact -v "$GITHUB_WORKSPACE"

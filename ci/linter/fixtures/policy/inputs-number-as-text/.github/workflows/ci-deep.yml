@@ -1,0 +1,16 @@
+name: CI Deep
+on:
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        type: number
+        default: 60
+jobs:
+  fuzz:
+    uses: ./.github/workflows/fuzzing.yml
+    with:
+      fuzz_seconds: ${{ inputs.fuzz_seconds }}
+  half:
+    uses: ./.github/workflows/fuzzing.yml
+    with:
+      fuzz_seconds: ${{ fromJSON('0') || inputs['fuzz_seconds'] }}

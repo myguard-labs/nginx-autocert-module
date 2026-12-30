@@ -2,34 +2,24 @@
 # Copyright (C) 2026 Thijs Eilander
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# ci/linter/lint-ci-cadence.sh -- a workflow_call member has ci.yml as its only
-# PR entry point, and does not carry a second `pull_request:` of its own.
+# ci/linter/lint-ci-cadence.sh -- a workflow that others call has no `push:` or
+# `pull_request:` of its own.
 #
 # The rule and the reasoning live in ci/linter/workflow_policy.py (subcommand
 # `cadence`); this wrapper exists so run-all.sh picks the check up by glob and
 # LINT_ONLY=ci-cadence selects it.
 #
-# The failure it prevents is invisible in the one place people look. Both runs
-# are GREEN: the member runs once on the PR and once on the merge commit, over a
-# tree identical to the head that just passed. Different concurrency keys, so
-# cancel-in-progress cannot collapse them. Nothing goes red, nothing is slower,
-# and the only evidence is the runner bill plus a README whose description of
-# what runs when has quietly stopped being true.
-#
-# `push:` is allowed for deliberate direct master coverage, and `schedule:` is
-# allowed for bounded drift/scanner jobs. Both differ from a second PR trigger.
+# The failure it prevents is invisible: the same tests run twice for one change, and
+# both runs are green. `schedule:` is allowed, it does not repeat such a run.
 #
 # Usage: ci/linter/lint-ci-cadence.sh
 # Always runs: arguments are ignored, because a staged deletion of a called
 # workflow leaves no file to select. LINT_MODE=staged reads the index.
-# Extend: the single-orchestrator topology this assumes is ci.yml; a module that
-# keeps a member on pull_request: wants the policy changed in workflow_policy.py,
-# not a bypass here.
+# Extend: the rule assumes that ci.yml and ci-deep.yml start everything else.
 
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
 
 need python3 "apt-get install python3"
-# Whole-tree by nature: the question is which workflows are members of the
-# ci.yml tree.
+# Whole-tree by nature: the question is which workflows others call.
 lint_workflow_policy cadence
