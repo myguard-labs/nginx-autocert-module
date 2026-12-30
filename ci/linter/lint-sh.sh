@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # ci/linter/lint-sh.sh -- shellcheck over every *.sh / *.bash in the tree.
 #
-# No -S floor, same as the Validation job's `shellcheck -x` in build-test.yml:
-# info and style findings fail here too, so a gate that is green locally is
+# No -S floor: info and style findings fail here too, so a gate that is green locally is
 # green in CI. Sources are followed with -x. The actionlint hook's shellcheck
 # runs inside `run:` blocks at -Swarning, a narrower check than this one.
 #

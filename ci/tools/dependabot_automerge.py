@@ -16,7 +16,17 @@ REPO_ID = 1272653477
 BASE = "master"
 BOT = "dependabot[bot]"
 BOT_ID = 49699333
-WINDOWS = ".github/workflows/windows-build.yml"
+# Pins that no pull request run uses, and the part of CI Deep that does. The part name
+# is an input of ci-deep.yml, whose run-name repeats it.
+DEEP = {
+    ".github/workflows/asan.yml": "asan",
+    ".github/workflows/codeql.yml": "codeql",
+    ".github/workflows/e2e.yml": "e2e",
+    ".github/workflows/fuzzing.yml": "fuzz",
+    ".github/workflows/pqc.yml": "pqc",
+    ".github/workflows/valgrind.yml": "valgrind",
+    ".github/workflows/windows-build.yml": "windows",
+}
 PATHS = frozenset(
     f".github/workflows/{name}.yml"
     for name in (
@@ -24,15 +34,16 @@ PATHS = frozenset(
         "build-test",
         "ci",
         "codeql",
+        "e2e",
         "fuzzing",
         "lint",
+        "pqc",
         "security-scanners",
         "valgrind",
         "windows-build",
     )
 ) | frozenset(
-    f".github/actions/{name}/action.yml"
-    for name in ("build-module", "run-e2e", "setup")
+    f".github/actions/{name}/action.yml" for name in ("build-module", "setup")
 )
 ACTIONS = frozenset(
     f"actions/{name}"
@@ -53,42 +64,20 @@ PIN = re.compile(
 )
 CI_FIXED = frozenset(
     (
+        "Build&Test / Build and test (NGINX_VERSION)",
         "Build&Test / Validation",
-        "Build&Test / Resolve nginx + angie versions",
-        "Build&Test / Guard suite",
-        "Build&Test / Unit tests",
-        "Build&Test / Unit tests (ASan+UBSan)",
-        "Build&Test / e2e shards complete",
-        "Build&Test / e2e suite (Pebble) [nginx 1/4]",
-        "Build&Test / e2e suite (Pebble) [nginx 2/4]",
-        "Build&Test / e2e suite (Pebble) [nginx 3/4]",
-        "Build&Test / e2e suite (Pebble) [nginx 4/4]",
-        "CodeQL / Analyze C",
-        "Experimental PQC fixture",
-        "Experimental PQC package fixture",
-        "Experimental PQC shard (1)",
-        "Experimental PQC shard (2)",
-        "Experimental PQC shard (3)",
-        "Fuzzing / Fuzz regression (30s/target)",
+        "Changes",
         "Lint / Linters",
-        "PQC distro OpenSSL policy",
+        "Lint / gitleaks (full history)",
         "Security scanners / Security scanners",
-        "Security scanners / gitleaks (full history)",
+        "gate",
     )
 )
-CI_BUILD = re.compile(
-    r"Build&Test / Build & load \((angie|nginx) [0-9]+(?:\.[0-9]+){1,2}\)"
-)
-CI_SKIPS = frozenset(
-    (
-        "Build&Test / Resolve nginx stable version (scheduled / opt-in)",
-        (
-            "Build&Test / Build & load (nginx stable "
-            "${{ needs.resolve-stable.outputs.nginx_stable_version }})"
-        ),
-    )
-)
-WINDOWS_JOBS = {"MSVC x64 static-link build", "MinGW-w64 x64 build"}
+# These run when the change can affect them. A skipped call has the name of its caller.
+CI_SOURCE = {
+    "A/UBSan": "A/UBSan / ASan and UBSan",
+    "Fuzz replay": "Fuzz replay / Replay",
+}
 REQUIRED_CHECK = {"context": "Build&Test / Validation", "integration_id": 15368}
 COMMIT = """
 mutation($input: CreateCommitOnBranchInput!) {
@@ -382,67 +371,84 @@ def candidate(pr, base, app_login):
     return paths, repairs
 
 
-def job_gate(jobs, *, windows):
+def job_gate(jobs):
     names = {
         job["name"]: job["conclusion"] for job in jobs if job["status"] == "completed"
     }
     require(len(names) == len(jobs), "incomplete or duplicate job")
-    if windows:
-        require(
-            names == dict.fromkeys(WINDOWS_JOBS, "success"),
-            "Windows job missing or not successful",
-        )
-        return
-    builds = {}
-    for name in names.keys() - CI_FIXED - CI_SKIPS:
-        match = CI_BUILD.fullmatch(name)
-        require(match and match[1] not in builds, "unexpected CI job roster")
-        builds[match[1]] = name
-    require(set(builds) == {"angie", "nginx"}, "required CI build missing")
-    for name in CI_FIXED | set(builds.values()):
-        require(
-            names.get(name) == "success", "required CI job missing or not successful"
-        )
+    required = set(CI_FIXED)
+    for caller, name in CI_SOURCE.items():
+        if caller in names:
+            require(names.pop(caller) == "skipped", "unexpected CI job roster")
+        else:
+            required.add(name)
+    require(names.keys() <= required, "unexpected CI job roster")
     require(
-        all(names.get(name) == "skipped" for name in CI_SKIPS),
-        "unexpected scheduled job result",
+        all(names.get(name) == "success" for name in required),
+        "required CI job missing or not successful",
     )
 
 
-def workflow_gate(pr, *, windows):
-    name = "windows-build.yml" if windows else "ci.yml"
+def newest_run(pr, workflow, event, titles=None):
+    """The newest run on exactly this head. It must have passed."""
     sha, branch = pr["head"]["sha"], pr["head"]["ref"]
     runs = get(
-        f"actions/workflows/{name}/runs?head_sha={sha}&event=pull_request&per_page=100"
+        f"actions/workflows/{workflow}/runs?head_sha={sha}&event={event}&per_page=100"
     )
     require(
-        0 < runs["total_count"] == len(runs["workflow_runs"]) < 100,
-        "missing or incomplete workflow history",
+        runs["total_count"] == len(runs["workflow_runs"]) < 100,
+        "incomplete workflow history",
     )
-    run = max(runs["workflow_runs"], key=lambda item: item["id"])
+    found = [
+        run
+        for run in runs["workflow_runs"]
+        if titles is None or run["display_title"] in titles
+    ]
+    require(found, f"no run of {workflow} on this head" + deep_hint(titles))
+    run = max(found, key=lambda item: item["id"])
     require(
         run["head_sha"] == sha
         and run["head_branch"] == branch
         and run["head_repository"]["id"] == REPO_ID
-        and run["event"] == "pull_request"
-        and run["path"] == f".github/workflows/{name}"
+        and run["event"] == event
+        and run["path"] == f".github/workflows/{workflow}"
         and run["status"] == "completed"
         and run["conclusion"] == "success",
-        "the latest exact-head workflow has not passed",
+        f"the latest exact-head run of {workflow} has not passed" + deep_hint(titles),
     )
-    data = get(
-        f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
-    )
-    require(data["total_count"] == len(data["jobs"]) < 100, "incomplete job roster")
-    job_gate(data["jobs"], windows=windows)
+    return run
+
+
+def deep_hint(titles):
+    return f", needed: {' or '.join(titles)}" if titles else ""
+
+
+def unchanged(run):
     current = get(f"actions/runs/{run['id']}")
     require(
-        current["head_sha"] == sha
+        current["head_sha"] == run["head_sha"]
         and current["run_attempt"] == run["run_attempt"]
         and current["status"] == "completed"
         and current["conclusion"] == "success",
         "CI was rerun during verification",
     )
+
+
+def ci_gate(pr):
+    run = newest_run(pr, "ci.yml", "pull_request")
+    data = get(
+        f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
+    )
+    require(data["total_count"] == len(data["jobs"]) < 100, "incomplete job roster")
+    job_gate(data["jobs"])
+    unchanged(run)
+
+
+def deep_gate(pr, paths):
+    """A pin that only CI Deep uses needs a run of that part on this head."""
+    for part in sorted({DEEP[path] for path in paths if path in DEEP}):
+        titles = (f"CI Deep ({part})", "CI Deep (all)")
+        unchanged(newest_run(pr, "ci-deep.yml", "workflow_dispatch", titles))
 
 
 def server_merge_gate():
@@ -493,28 +499,8 @@ def merge_gate(pr, paths):
         "not ready on GitHub",
     )
     server_merge_gate()
-    workflow_gate(pr, windows=False)
-    if WINDOWS in paths:
-        workflow_gate(pr, windows=True)
-    head = pr["head"]["sha"]
-    checks = get(f"commits/{head}/check-runs?per_page=100")
-    require(
-        checks["total_count"] == len(checks["check_runs"]) < 100,
-        "incomplete check rollup",
-    )
-    codeql = [
-        check
-        for check in checks["check_runs"]
-        if check["name"] == "CodeQL"
-        and check["app"]["slug"] == "github-advanced-security"
-    ]
-    require(
-        len(codeql) == 1
-        and codeql[0]["head_sha"] == head
-        and codeql[0]["status"] == "completed"
-        and codeql[0]["conclusion"] == "success",
-        "exact-head CodeQL result is not successful",
-    )
+    ci_gate(pr)
+    deep_gate(pr, paths)
     review_gate(pr["number"])
 
 

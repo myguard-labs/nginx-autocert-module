@@ -1,56 +1,16 @@
-# sync-sha: 650d00bb48099436ead91d820252148d7b6cb92b43ee092095ac33537279322a
+# sync-sha: 7432632cf42ce7147bf75134e2ffb12c4da101cdb217cbf043c443a3f17571c8
 name: CI
 
-# Single entry point for the PR suite (skeleton standard, ci/PROMPT.md step 17).
+# The only workflow that a pull request starts: quick checks of what the change
+# touches, on nginx mainline. Angie, nginx stable, the complete e2e suite, soaks,
+# Valgrind, CodeQL, PQC, FreeBSD, Windows and coverage run in CI Deep (monthly and
+# by hand).
 #
-# Step 18 landed for the PR path: build-test.yml, lint.yml, codeql.yml and
-# security-scanners.yml no longer carry a standalone `pull_request:`, so ci.yml
-# is the sole PR entry point and each member runs exactly once per PR.
-# build-test.yml, codeql.yml and security-scanners.yml deliberately retain
-# `push:` for direct master coverage; their bounded `schedule:` triggers cover
-# drift/scanner jobs. `ci-cadence` permits both and rejects only a duplicate
-# `pull_request:` trigger on a workflow_call member (policy decision
-# 2026-08-15).
+# `code` is false for a documentation change, `source` also for a change that
+# cannot affect the module or its tests (ci/tools/ci-changes.sh). `gate` is red when
+# a selected job did not pass.
 #
-# Lane map (step 37/38, ci/PROMPT.md): The experimental PQC job is
-# independent and hosted; the existing self-hosted lane structure remains. The
-# lane structure already exists as build-test.yml's internal `needs:` graph
-# (validation/resolve -> build-nginx/build-angie/guard-suite -> unit-tests,
-# e2e), and it fits within the 6 ephemeral self-hosted runner slots (measured
-# peak concurrency: 4). Rule 1 (nothing chained behind the longest job): e2e
-# (471s, the budget) already has nothing downstream. Rule 5 (hosted jobs never
-# laned): lint and codeql run on ubuntu-latest, take no self-hosted slot, and
-# already carry no `needs:` here -- correct as-is. Rule 3 doesn't fire: it
-# fits without one. Adding `needs:` between ci.yml's four members would only
-# delay results while conserving nothing -- the constraint is the 471s e2e
-# job, not slot count.
-#
-# Since then the suite grew to 34 minutes and e2e became four shards, about 13
-# minutes of tests each, so the numbers below describe the old shape.
-#
-# Headroom, honestly stated: the fullest self-hosted chain is
-# validation/resolve (59s) -> build-nginx (76s) -> e2e (471s) = 606s against
-# the 471s budget, i.e. 135s OVER budget. That overage is inherent
-# serialization inside build-test.yml (e2e can't start before its inputs
-# exist), not a lane-arrangement defect.
-#
-# Measured from run 31325771926 (myguard-labs/nginx-autocert-module,
-# branch ci/semgrep-flag-parity, 2026-08-09, all jobs success), wall-clock
-# 612s, budget = longest job = 471s (e2e suite [nginx]). Slots: 6 ephemeral
-# runners (ci-ephemeral@docker-01, docker-02, runner-01..04); peak self-hosted
-# concurrency observed = 4 -- no slot starvation, staggered starts are
-# `needs:` dependencies, not queueing. Re-derive with:
-#   gh run view 31325771926 -R myguard-labs/nginx-autocert-module --json jobs \
-#     -q '.jobs[] | [.name, .conclusion, (((.completedAt|fromdate)-(.startedAt|fromdate))|tostring)+"s", .startedAt, .completedAt] | @tsv'
-#
-# The FreeBSD job is hosted too and needs no other job.
-#
-# The experimental fixture adds separate hosted jobs (matrix shards and one job
-# that gates on them) without changing the dependencies or runner allocation of
-# those members.
-#
-# ci.yml itself takes no `push:` trigger: the merge commit is identical to the
-# tested PR head, so a second run would prove nothing.
+# No push trigger: the merge commit is the tree that was tested here.
 
 on:
   pull_request:
@@ -58,10 +18,8 @@ on:
   workflow_dispatch: {}
 
 concurrency:
-  # "orchestrator-", not "ci-": build-test.yml already uses
-  # ci-${{ github.workflow }}-${{ github.ref }}, and a called workflow inherits
-  # the caller's github.workflow/github.ref -- an identical group string would
-  # make the member cancel its own caller.
+  # A called workflow has the same github.workflow. Its group needs another
+  # prefix, or it would cancel this run.
   group: orchestrator-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
@@ -69,149 +27,77 @@ permissions:
   contents: read
 
 jobs:
-  build-test:
-    name: Build&Test
-    permissions:
-      contents: read
-    uses: ./.github/workflows/build-test.yml  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-
-  security-scanners:
-    name: Security scanners
-    permissions:
-      contents: read
-    uses: ./.github/workflows/security-scanners.yml  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-
-  fuzzing:
-    name: Fuzzing
-    permissions:
-      contents: read
-    uses: ./.github/workflows/fuzzing.yml  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+      source: ${{ steps.changes.outputs.source }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # the merge commit and its base
+      - id: changes
+        run: ci/tools/ci-changes.sh
 
   lint:
     name: Lint
-    permissions:
-      contents: read
-    uses: ./.github/workflows/lint.yml  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+    uses: ./.github/workflows/lint.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
 
-  codeql:
-    name: CodeQL
-    permissions:
-      contents: read
-      # Granted per-job, not at workflow level: no other job here needs either.
-      security-events: write  # CodeQL uploads its SARIF to code scanning
-      actions: read  # the CodeQL action reads run metadata to attribute results
-    uses: ./.github/workflows/codeql.yml  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+  build-test:
+    name: Build&Test
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    uses: ./.github/workflows/build-test.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
 
-  pqc-shard:
-    name: Experimental PQC shard
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install build dependencies
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-        with:
-          packages: build-essential libpcre2-dev zlib1g-dev perl python3 curl ripgrep
-      - name: Test pin and input controls
-        if: ${{ matrix.shard == 1 }}
-        run: bash ci/pqc/test-controls.sh
-      - name: Build and verify local fixture
-        env:
-          PQC_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-        run: bash ci/pqc/run.sh
+  security-scanners:
+    name: Security scanners
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    uses: ./.github/workflows/security-scanners.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
 
-  # Keeps the check name stable: red unless every shard succeeded.
-  pqc-fixture:
-    name: Experimental PQC fixture
-    needs: pqc-shard
+  asan:
+    name: A/UBSan
+    needs: changes
+    if: ${{ needs.changes.outputs.source == 'true' }}
+    uses: ./.github/workflows/asan.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
+
+  fuzz-replay:
+    name: Fuzz replay
+    needs: changes
+    if: ${{ needs.changes.outputs.source == 'true' }}
+    uses: ./.github/workflows/fuzzing.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
+
+  gate:
+    name: gate
+    needs: [changes, lint, build-test, security-scanners, asan, fuzz-replay]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # Not used by the check below; the log then names the tested commit.
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Require every shard
+      - name: Every selected job passed
         env:
-          SHARDS: ${{ needs.pqc-shard.result }}
-        run: test "$SHARDS" = success
+          NEEDS: ${{ toJSON(needs) }}
+        run: >-
+          printf '%s' "$NEEDS" | ci/tools/ci-gate.py
+          build-test=code security-scanners=code asan=source fuzz-replay=source
 
-  pqc-package:
-    name: Experimental PQC package fixture
+  # Branch protection requires this name, so it repeats the verdict of `gate`. It
+  # always runs: a skipped check counts as passed. Remove it when branch protection
+  # requires `gate`; ci/tools/dependabot_automerge.py names it too.
+  required:
+    name: Build&Test / Validation
+    needs: gate
+    if: ${{ always() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install build dependencies
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-        with:
-          packages: build-essential libpcre2-dev zlib1g-dev perl python3 curl ripgrep
-      - name: Verify package input controls
-        run: bash ci/pqc/test-package-controls.sh
-      - name: Build and verify package fixture
-        run: bash ci/pqc/run-package.sh
-
-  pqc-distro:
-    name: PQC distro OpenSSL policy
-    runs-on: ubuntu-latest
-    container: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
-    timeout-minutes: 30
-    steps:
-      - name: Install build dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential libpcre2-dev zlib1g-dev \
-            libssl-dev openssl python3 curl ca-certificates git perl
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-          # run-groups.sh builds its baseline from an earlier commit.
-          fetch-depth: 0
-      - name: Check distro MTC policy
+      - name: The gate passed
         env:
-          PQC_DISTRO_OUT: /tmp/pqc-distro-candidate
-        run: bash ci/pqc/run-distro.sh
-      - name: Check key exchange groups
-        run: bash ci/pqc/run-groups.sh /tmp/pqc-distro-candidate/nginx
-
-  # FreeBSD has no renameat2(), so the store takes another path there.
-  # ci/tests/freebsd/run.sh does the work; "prepare" runs on the runner first and
-  # ci/tests/freebsd/vm.sh boots the VM for the rest.
-  freebsd:
-    name: FreeBSD (${{ matrix.release }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        release: ['14.5', '15.2']
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install QEMU
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-        with:
-          packages: qemu-system-x86 qemu-utils xorriso
-      - name: Fetch nginx and build Pebble for FreeBSD
-        run: bash ci/tests/freebsd/run.sh prepare
-      - name: Build, unit tests, issue and renew in a FreeBSD VM
-        env:
-          RELEASE: ${{ matrix.release }}
-        run: bash ci/tests/freebsd/vm.sh "$RELEASE"
+          GATE: ${{ needs.gate.result }}
+        run: test "$GATE" = success

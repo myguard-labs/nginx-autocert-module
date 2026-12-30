@@ -1,80 +1,69 @@
-# Continuous integration
+# CI
 
-`ci.yml` is the main pull request entry point. It calls `build-test.yml`,
-`security-scanners.yml`, `fuzzing.yml`, `lint.yml` and `codeql.yml` once
-per PR.
+Two workflows start on their own, plus the weekly version bump and two helpers.
+Everything else is a `workflow_call` file that both of them use, so no job exists
+twice.
 
-GitHub enforces one check on `master`: `Build&Test / Validation`, bound to
-the GitHub Actions App (`integration_id: 15368`). A check with the same name
-from another app does not satisfy it. The branch
-must also be up to date with `master` before it can merge. GitHub does not
-block a merge on any other check, so look at the full list and fix failures
-before you merge.
+- **`ci.yml`, on a pull request:** quick checks of what the change touches, on nginx
+  mainline. A documentation change runs only the linters.
+- **`ci-deep.yml`, monthly and by hand:** everything slow, on every supported
+  server and platform. Run it on a branch before a release or a risky merge:
+  `gh workflow run ci-deep.yml --ref BRANCH`, with `-f part=e2e` for one part.
+
+| Workflow | Pull request | CI Deep |
+|---|---|---|
+| `lint.yml` | always: the `ci/linter/` checks, the tests of the CI tooling and gitleaks over the full history | |
+| `build-test.yml` | nginx mainline: strict `-Werror` build, the module loads, bad config is refused, unit tests, a production build has no test directives, ten e2e tests against Pebble | also nginx stable and Angie |
+| `security-scanners.yml` | cppcheck, flawfinder (4 and up), clang-tidy, semgrep (WARNING and up); all block | the same, with newer rules |
+| `asan.yml` | source changes: the unit tests under ASan and UBSan, without the three slowest | all unit tests, the shared store reload cases and a 600s request storm |
+| `fuzzing.yml` | source changes: replay past crashes and the corpus, seconds | and an hour per target |
+| `e2e.yml` | | the complete Pebble suite on nginx, on Angie and on a clang build of nginx |
+| `valgrind.yml` | | 600s request storms under Memcheck and Helgrind, and a worker cache reload under Memcheck |
+| `pqc.yml` | | the experimental post-quantum support against newer OpenSSL versions |
+| `codeql.yml` | | CodeQL, the module's own sources only |
+| `windows-build.yml` | | MSVC and MinGW-w64 builds; the MSVC build also issues and renews |
+| `magnolia-live.yml` | | EC and RSA issuance from a live test service |
+| in `ci-deep.yml` | | guard suite (ABI drift, experimental directives, slow ACME server, QUIC, renewal without `renameat2`), clang and LTO builds, FreeBSD, coverage report |
+| `bump.yml` | | weekly instead: opens a pull request with newer pins |
+| `notify-scheduled-failure.yml` | | opens an issue when a scheduled run fails |
+| `dependabot-automerge.yml` | | every half hour: verifies updates of action pins, see below |
+
+What each check proves, and how to run it locally, is in
+[docs/ci.md](../docs/ci.md).
+
+`ci/tools/ci-changes.sh` decides what a change touches; a path it does not know runs
+everything. The check `gate` is red when a selected job did not pass or did not run,
+and its name stays when jobs change. Branch protection requires
+`Build&Test / Validation`, which repeats the verdict of `gate` and always runs,
+because GitHub counts a skipped check as passed. The branch must also be up to date
+with `master`.
+
+Nothing slow runs on a pull request or on `master`. So run the part of CI Deep that a
+change can break: `windows` or `freebsd` for the store and the hooks, `e2e` for the
+ACME client, `pqc` for key exchange and certificate selection.
+
+## Runners
+
+`runs-on` is a hosted runner, or the pool in the organization variable `POOL`. A pull
+request from a fork gets a hosted runner as long as it leaves the workflows alone:
+GitHub runs its copy of them. So the repository must require approval for all external
+contributors, and a reviewer reads workflow changes before approving a run. The pool
+runners keep their state between jobs and also build packages.
+
+A hosted runner has OpenSSL 3.0. The strict worker cache cases need 3.5, so a pull
+request from a fork leaves them out.
 
 ## Notifications
 
-- A failed run shows as a red check and uploads its artifacts. Nothing else
-  notifies on pull request failures.
-- `ci-deep.yml` posts to Discord when a job of a scheduled run fails, except
-  the `scanners` job, which has no such step. Manual and release runs do not
-  post.
-- `notify-scheduled-failure.yml` opens or comments on a tracking issue labelled
-  `ci-scheduled-failure` when a scheduled run of `build-test.yml`,
-  `ci-deep.yml`, `asan.yml`, `codeql.yml`, `bump.yml` or `magnolia-live.yml`
-  fails or times out (cancelled runs are skipped). It also reports a lost
-  runner, where no step in the job can. `dependabot-automerge.yml` is not
-  watched: it runs every half hour and a held update stays visible as an open
-  pull request. `ci/linter/lint-ci-schedules.sh` fails on a scheduled workflow
-  that is neither watched nor listed. It is a separate `workflow_run` workflow,
-  so its `issues: write` never reaches the jobs it watches.
+A failed run is red and uploads its logs. In addition:
 
-## Runs on every PR (via ci.yml)
-
-| Workflow | Check name on GitHub | Coverage |
-|---|---|---|
-| `build-test.yml` | `Build&Test / Validation` (required) | shell syntax, ShellCheck, cppcheck, whitespace, workflow lint; also runs daily at 03:17 UTC |
-| `build-test.yml` | `Build&Test / Resolve nginx + angie versions` | output plumbing only — pins the mainline nginx and Angie versions the build jobs consume |
-| `build-test.yml` | `Build&Test / Build & load (nginx …)` † | latest mainline nginx build, module load, config rejection, no-network serve/lifecycle tests |
-| `build-test.yml` | `Build&Test / Build & load (angie …)` † | latest Angie API compile drift guard |
-| `build-test.yml` | `Build&Test / Guard suite` | config-rejection and lifecycle guard assertions, ABI-drift guard, `-Werror` strict compile, hidden-symbol check, experimental directive config checks on nginx and Angie |
-| `build-test.yml` | `Build&Test / Unit tests` | JOSE, JWK, thumbprint, JWS signing, ACME JSON parser happy paths and malformed-input rejection |
-| `build-test.yml` | `Build&Test / Unit tests (ASan+UBSan)` | the same unit suite under AddressSanitizer and UBSan |
-| `build-test.yml` | `Build&Test / e2e suite (Pebble) [nginx 1/4]` to `[nginx 4/4]` | Pebble account/order/issuance/renewal/backoff/rate-limit flows, divided over four jobs |
-| `build-test.yml` | `Build&Test / e2e shards complete` | every e2e task ran exactly once and none failed |
-| `security-scanners.yml` | `Security scanners / Security scanners`, `Security scanners / gitleaks (full history)` | flawfinder gate (`--error-level=4`, so only level 4 and above fails), Semgrep gate (WARNING and ERROR fail) and clang-tidy report |
-| `fuzzing.yml` | `Fuzzing / Fuzz regression (30s/target)` | 30s/target libFuzzer run of the JSON/HTTP/base64url ACME parsers and the shared store sealed records and replies |
-| `lint.yml` | `Lint / Linters` | ci/linter/ shell, nginx-convention and workflow-syntax checks (excludes the C lens; that's `security-scanners.yml`'s job) |
-| `codeql.yml` | `CodeQL / Analyze C` | CodeQL security-extended C/C++ queries, SARIF uploaded to code scanning; also runs monthly (2nd of the month, 04:47 UTC) |
-| `ci.yml` | `Experimental PQC shard (1)`, `(2)`, `(3)` | isolated pinned OpenSSL and nginx build with a local test CA, one third of the module-order scenarios each (shard 1 also the other fixtures); no MTC interoperability claim |
-| `ci.yml` | `Experimental PQC fixture` | red unless every PQC shard succeeded |
-| `ci.yml` | `Experimental PQC package fixture` | pinned shared package backend, nginx and local interoperability controls |
-| `ci.yml` | `PQC distro OpenSSL policy` | the unverified-MTC acceptance policy against Ubuntu 26.04's OpenSSL |
-| `ci.yml` | `FreeBSD (14.5)`, `FreeBSD (15.2)` | in a FreeBSD VM: build and load the module, store unit tests, issue and renew against Pebble, and a broken store must fail |
-
-† These two job names contain the resolved nginx or Angie version, so the
-check name changes with the pin. A ruleset cannot match a name that moves, so
-do not add them as required checks.
-
-`build-test.yml`, `codeql.yml` and `security-scanners.yml` also carry their own
-bounded `push:`/`schedule:` triggers for direct master coverage; they
-deliberately do not carry a standalone `pull_request:` since `ci.yml` already
-calls them.
-
-## Outside the `ci.yml` PR gate
-
-| Workflow | Cadence | Coverage |
-|---|---|---|
-| `magnolia-live.yml` | PRs to `master` + daily 04:17 UTC | Advisory EC and RSA issuance |
-| `ci-deep.yml` | monthly (day 2, 03:30 UTC) + release/dispatch | exhaustive fuzz (`FUZZ_SECS`, 3600s default), memcheck/helgrind soak, scanners, non-blocking coverage, angie Pebble e2e, clang (nginx and Angie, dynamic and static, module load, unit suite; dynamic nginx with `-flto` under GCC and clang) and Pebble e2e on the clang build of nginx |
-| `valgrind.yml` | manual dispatch | 30s Memcheck-lite soak of the HTTP-01 serve path |
-| `asan.yml` | weekly (Sunday 03:45 UTC) + manual | 30s ASan/UBSan soak of the HTTP-01 serve path. ODR and LSan are off: nginx generates `ngx_module_names` into both the binary and the `.so`, and worker shutdown orphans stock event arrays, while the self-hosted LXC runner blocks LSan's `ptrace`. Valgrind owns leak detection; UAF, overflow and all UBSan checks stay armed. The settings are in `ci/tools/sanitizer-env.sh` |
-| `bump.yml` | weekly (Monday 04:00 UTC), manual | regenerates the pins in [`versions.env`](versions.env) and opens a PR. Not a gate: it produces a reviewable change instead of letting builds drift onto a new upstream on their own |
-| `dependabot-automerge.yml` | every 30 minutes (13 and 43 past the hour), manual | verifies pending Dependabot action-pin updates and repairs their stamps. Never merges (see below) |
-| `windows-build.yml` | PRs touching `src/**`, `config`, `ci/tests/unit/test_tls_caps_windows.*`, `ci/tests/unit/test_win32_key_dacl.c`, `ci/tests/e2e/win32-dns-hook*`, the workflow or `.github/versions.env`; push to `master`; manual | native win32 gate, not a required check. MSVC x64 static link against the pinned nginx, then the module must reach `objs/ngx_modules.c`, `nginx -t` must accept `autocert_store_path` and reject a bogus directive. Then `nginx.exe` is started and checked: HTTP-01 challenge serve (exact key authorization, 404s for unknown and nested tokens, `Content-Length`, keepalive framing after a GET with a body), the multi-worker singleton guarantee, RFC 8738 IPv4-literal issuance and a second-issuance renewal that requires a changed certificate serial. All of it runs against a native `pebble-windows-amd64` binary, no Docker. win32 has no `RENAME_EXCHANGE`, so the renewal commit path differs from POSIX and has its own lane. A dns-01 lane lets the add hook overrun `autocert_dns_hook_timeout`: it must be killed with its child, and the remove hook must still succeed. A separate test program checks that a new private key file is owner-only before anything is written to it, in a directory that lets Users read |
-
-The PR gate runs `fuzzing.yml` for 30 seconds per target. The long
-campaign runs in `ci-deep.yml`, with `FUZZ_SECS` set to 3600 seconds by
-default.
+- A scheduled run of CI Deep that fails posts one message to Discord.
+- `notify-scheduled-failure.yml` opens or comments on an issue labelled
+  `ci-scheduled-failure` when a scheduled run of `ci-deep.yml` or `bump.yml` fails or
+  times out. It also reports a lost runner, where no step in the job can. It is a
+  separate workflow, so its `issues: write` never reaches the jobs it watches.
+  `ci/linter/lint-ci-schedules.sh` fails on a scheduled workflow that is neither
+  watched nor listed.
 
 ## Dependabot verification
 
@@ -106,9 +95,10 @@ without that binding is not enough. The repair App must not bypass branch
 rules.
 
 The workflow handles only the admitted action pins and does not change the
-organization's action allowlist. It waits for fresh CI after a stamp repair,
-including the Windows jobs when the Windows workflow changes. A held update
-stays open for a maintainer. If `master` moves after the App repairs a stamp,
+organization's action allowlist. It waits for fresh CI after a stamp repair.
+Some pins are used only in CI Deep, such as those of the Windows workflow. Then it
+also waits for a run of that part by hand on the same commit, and says which one. A
+held update stays open for a maintainer. If `master` moves after the App repairs a stamp,
 ask Dependabot to recreate the PR after verifying that it contains no
 contributor changes to preserve. If CI was retried with only failed jobs,
 rerun all jobs so the latest attempt contains the full job roster.
@@ -117,30 +107,19 @@ Missing upstream release tags hold only the affected PR. Other API failures
 stop the scan, because a status such as 403 or 503 does not establish that the
 failure is limited to one PR.
 
-## Action pins
-
-Third-party actions are pinned to immutable commit SHAs. Check the
-`uses:` lines in `.github/workflows/` and `.github/actions/*` for the
-effective pins. The settings in `.github/dependabot.yml` control the
-update PRs.
-
 ## Version pins
 
-[`versions.env`](versions.env) is the single source of truth for the nginx and
-Angie versions and their tarball sha256 digests. `build-test.yml` (`resolve`),
-the angie and clang jobs of `ci-deep.yml` and `ci/tools/ci-build.sh` all read it, and
-every fetch is checked against the recorded digest. Builds therefore no longer
-track whatever upstream happens to be serving: an upstream release used to turn
-a green PR red with no diff, and two jobs in one run could disagree about the
-version. Read the file for the current values; this page does not repeat them.
+[`versions.env`](versions.env) is the only place with the nginx and Angie versions and
+their digests: `NGINX_VERSION` (mainline), `NGINX_STABLE` and `ANGIE_VERSION`. Every
+download is checked against its digest. `bump.yml` moves the pins once a week, after
+it verified the signature of the release with the keys in
+[`scripts/release-keys/`](scripts/release-keys/), and opens a pull request. That run
+tests nginx mainline only; run CI Deep on the branch when the change is more than a
+patch release.
 
-The file holds three nginx keys: the single version used by every
-single-version job, which tracks mainline; stable, which only the
-`build-nginx-stable` job of `build-test.yml` builds (weekly or on request); and
-mainline, which `compute-versions.sh` writes and no job reads. Angie is pinned to the
-tarball from download.angie.software, not the GitHub tag archive, so its digest
-is not interchangeable with a github.com one. `bump.yml` owns moving the pins,
-using `.github/scripts/compute-versions.sh`.
+Actions are pinned to commit SHAs, and `.github/dependabot.yml` updates them. A file
+under `.github/` with a `# sync-sha:` line needs `ci/tools/sync-stamp.sh` after an
+edit.
 
 ## Port bands
 
@@ -160,15 +139,40 @@ the division of the suite, at the start of every e2e job.
 
 Workflows default to `contents: read`. Write scopes are limited to these:
 
-- `codeql.yml` and the CodeQL job in `ci.yml`: `security-events: write`, to
-  upload SARIF to code scanning.
+- the CodeQL job: `security-events: write`, to upload SARIF to code scanning.
 - `notify-scheduled-failure.yml`: `issues: write`, in its own workflow.
 - `dependabot-automerge.yml`: the App token is minted only in the `apply` job,
   inside the `dependabot-automerge` environment, with `contents` and
   `workflows` write.
 
 `bump.yml` opens its PR with the organization secret `GH_SUBMODULE_TOKEN`, not
-with the workflow token.
+with the workflow token: checks do not start on a pull request of the latter.
+
+## Traps
+
+Each of these hid a real failure once. Change them only on purpose.
+
+**A number of a manual run is text.** Pass it on as one `${{ fromJSON(...) }}`, or the
+called workflow never starts. `ci/linter/lint-ci-inputs.sh` checks this.
+
+**UBSan of GCC writes to stderr, not to `log_path`.** `ci/tools/sanitizer-env.sh` sets
+the options and `ci/tools/soak.sh` also reads the error log of the server. A missing
+log is a failure there.
+
+**The unit tests link objects of nginx without a sanitizer.** nginx calls `memcpy()`
+with NULL and a length of zero, which UBSan stops at. So `asan.yml` has two builds, and
+`NGX_BUILD_DIR` must name the right one: with the wrong one the server under ASan loads
+a module without it.
+
+**Test binaries need `AUTOCERT_TEST=1` at configure time,** and a release must not have
+it. `ci/tools/guard-suite.sh production` checks that build.
+
+**A test that does not apply exits 77.** `run-all.sh` counts it as skipped, and
+`ci/tests/e2e/shard.py check` compares the records of all jobs with the declared
+tasks, so a task cannot drop out silently.
+
+**Leak detection is off under ASan.** Valgrind looks for leaks. ODR checks are off too:
+nginx puts `ngx_module_names` in both the binary and the module.
 
 ## Windows builds
 
@@ -226,19 +230,11 @@ for IPv4 answers and is not part of the default test suite.
 ## Local validation
 
 ```bash
-bash -n ci/tests/e2e/*.sh ci/fuzz/*.sh ci/tests/unit/*.sh
-shellcheck ci/tests/e2e/*.sh ci/fuzz/*.sh ci/tests/unit/*.sh
-cppcheck \
-  --enable=warning,performance,portability \
-  --error-exitcode=1 \
-  --suppress=missingIncludeSystem \
-  --suppress=normalCheckLevelMaxBranches \
-  --suppress=unusedFunction \
-  src/*.c
-git diff --check
+ci/linter/run-all.sh                 # what the pre-commit hook and lint.yml run
+bash ci/tests/tools/run.sh           # tests of the CI tooling
+ci/tools/build-server.sh nginx "$NGINX_VERSION"   # then check-module.sh and guard-suite.sh
 ```
 
-Or run the same checks the pre-commit hook and `lint.yml` run:
-`ci/linter/run-all.sh` (enable it locally with
-`git config core.hooksPath .githooks`). The linter table is in
+The scripts read the versions from the environment:
+`set -a; . .github/versions.env; set +a`. The linter table is in
 [`../ci/linter/README.md`](../ci/linter/README.md).

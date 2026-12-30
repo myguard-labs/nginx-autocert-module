@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Negative test for pre-store certificate validation (order.c). Each CI matrix
-# case returns a leaf that must be refused before it can replace the store:
+# Negative test for pre-store certificate validation (order.c). Each
+# CERT_CASE returns a leaf that must be refused before it can replace the store:
 # mismatched key, wrong DNS SAN, expired, not-yet-valid, or (untrusted-chain)
 # a leaf that is valid in every other respect but does not chain to the
 # configured autocert_ca_issuance_certificate anchor.

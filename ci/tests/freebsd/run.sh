@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Thijs Eilander
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# The FreeBSD CI job (.github/workflows/ci.yml). Docker and the Pebble images do
+# The FreeBSD job of CI Deep (.github/workflows/ci-deep.yml). Docker and the Pebble images do
 # not exist there, so this runs in two parts.
 #
 #   run.sh prepare   on the Linux runner, before the VM starts: fetch and verify

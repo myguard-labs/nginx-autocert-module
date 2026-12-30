@@ -1,8 +1,6 @@
 # fixture: member-with-pull-request
 
-A `workflow_call` member that also carries `pull_request:`. That invokes the
-same PR both through `ci.yml` and directly, so `cadence` must go red. Its
-neighbours prove that direct default-branch `push:` and `schedule:` remain
-intentional, permitted entry points.
+A `workflow_call` member that also carries `pull_request:`. The same pull request
+then runs it twice, through `ci.yml` and directly, so `cadence` must go red.
 
 Workflow: `.github/workflows/build-test.yml`.

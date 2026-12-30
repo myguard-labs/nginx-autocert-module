@@ -24,8 +24,7 @@ Without it `run.sh` runs everything. `DEFAULT_SCENARIOS` in
 `test-module-order.py` is the only scenario list; the parts are computed from it,
 balanced by `SCENARIO_WEIGHTS`, and `test-shards.py` checks that they cover it.
 The `TIME` lines in a CI log give the figures for rebalancing. To change the
-shard count, edit the workflow matrix and the job names in
-`ci/tools/dependabot_automerge.py`.
+shard count, edit the matrix in `.github/workflows/pqc.yml`.
 
 The OpenSSL feature branch's own MTC fixtures use `plants-06` with experimental
 OIDs. The pinned IETF demo configuration specifies `plants-07`; this lane
@@ -257,7 +256,7 @@ ticket settings. Operator groups, a TLS 1.2-only server and an unsupported
 backend are rejected at configuration time. PQ credential and trust-path
 selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
 
-CI runs every part in the `PQC distro OpenSSL policy` job:
+CI Deep runs every part in the `Distro OpenSSL policy` job of `pqc.yml`:
 `ci/pqc/run-groups.sh` takes the candidate that `run-distro.sh` built and
 builds the baseline, the `require` test server and a legacy server against
 OpenSSL 3.4. `PQC_GROUPS_REQUIRE_ALL=1` makes a left-out part a failure.
@@ -269,7 +268,7 @@ For `pq-select-strict`, `pq-strict-routing`, `pq-strict-credentials`,
 configure the pinned nginx build
 with `AUTOCERT_TEST=1`, `AUTOCERT_EXPERIMENTAL=1`,
 `AUTOCERT_TEST_PQC_REQUIRE=1` and `AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1`.
-The experimental CI job runs these scenarios against its separate standalone
+The `Fixture` job of CI Deep runs these scenarios against its separate standalone
 test build. For a focused local run, use the matching OpenSSL CLI in an offline
 container.
 

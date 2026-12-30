@@ -130,24 +130,24 @@ refuse "no records" "no shard record"
 : > "$work/bad"
 refuse "an empty record" "not a shard record" "$work/r1" "$work/bad" "$work/r3"
 
-# --- the workflow: 1..N shards, and the same names in the list of expected checks
-flow="$root/.github/workflows/build-test.yml"
-if [ -f "$flow" ]; then
-    shards="$(sed -n '/^  e2e:$/,/^  e2e-check:$/s/^        shard: \[\(.*\)\]$/\1/p' "$flow" | tr -d ,)"
-    count="$(wc -w <<< "$shards")"
-    [ "$count" -gt 0 ] && [ "$shards" = "$(seq -s ' ' "$count")" ] ||
-        die "e2e matrix is '$shards'"
-    names="$(grep -oE '\[nginx [0-9]+/[0-9]+\]' "$root/ci/tools/dependabot_automerge.py" || true)"
-    [ "$names" = "$(for i in $shards; do echo "[nginx $i/$count]"; done)" ] ||
-        die "dependabot_automerge.py expects other e2e shards: $names"
-fi
+# --- the workflow: 1..N shards
+flow="$root/.github/workflows/e2e.yml"
+shards="$(sed -n '/^  e2e:$/,/^  complete:$/s/^        shard: \[\(.*\)\]$/\1/p' "$flow" | tr -d ,)"
+count="$(wc -w <<< "$shards")"
+[ "$count" -gt 0 ] && [ "$shards" = "$(seq -s ' ' "$count")" ] ||
+    die "e2e matrix is '$shards'"
 
-# --- ports: every block and table that run-all.sh can hand out
+# --- the quick tasks, and every block and table of ports that run-all.sh can hand out
 (
     export AC_E2E_MAX_PORT_ONLY=1 SERVER_BIN=none NGX_BUILD_DIR=none
     set +u
     # shellcheck source=ci/tests/e2e/run-all.sh
     . "$here/run-all.sh"
+
+    # A renamed task would silently not run.
+    unknown="$(printf '%s\n' "${QUICK[@]}" | grep -vxF -f "$work/tasks" || true)"
+    [ -z "$unknown" ] || die "quick tasks that are not in the suite: $unknown"
+
     for ((block = 0; block < PORT_LANES; block++)); do
         PORT_BLOCK=$((PORT_START + block * PORT_SIZE))
         for ((slot = 0; slot < PORT_TABLES; slot++)); do

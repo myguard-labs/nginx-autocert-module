@@ -2,17 +2,17 @@
 #
 # run-all.sh — batched Pebble e2e runner for ONE flavor.
 #
-# The build artifact is downloaded once, then the scripts run one after another
-# against it. CI divides the suite over a few jobs ("shards"); without a shard
-# this runs everything.
+# The scripts run one after another against one build. CI divides the suite over
+# a few jobs ("shards"); without a shard this runs everything.
 #
 # Each e2e script owns its own /tmp/ac-<name> prefix with a `trap cleanup EXIT`,
 # so sequential execution is safe — no shared state, no cross-test leakage.
 #
 # Usage: run-all.sh          run the suite
+#        run-all.sh --quick  run one task of each kind (QUICK), for a pull request
 #        run-all.sh --list   print the name of every task, one per line
 #
-# Env (same contract as .github/actions/run-e2e):
+# Env:
 #   SERVER_BIN     path to the built nginx/angie binary (required)
 #   NGX_BUILD_DIR  unpacked build dir (required; scripts read it too)
 #   FLAVOR         nginx | angie (default: basename of SERVER_BIN)
@@ -26,8 +26,8 @@
 # Several runs can share a host: every run takes its own block of ports (see
 # PORT_START below), and names its containers after the run and the shard.
 #
-# Exit non-zero if ANY script fails; runs them all first (fail-fast off, matching
-# the old matrix `fail-fast: false`) and prints a summary table at the end.
+# Exit non-zero if ANY script fails; runs them all first and prints a summary
+# table at the end.
 
 set -uo pipefail
 
@@ -44,11 +44,13 @@ set -uo pipefail
 umask 0022
 
 LIST_ONLY=
+QUICK_ONLY=
 case "$#:${1:-}" in
     0:) ;;
+    1:--quick) QUICK_ONLY=1 ;;
     1:--list) LIST_ONLY=1; SERVER_BIN=none; NGX_BUILD_DIR=none ;;
     *) [ -n "${AC_E2E_MAX_PORT_ONLY:-}" ] || {
-           echo "usage: run-all.sh [--list]" >&2; exit 2; } ;;
+           echo "usage: run-all.sh [--quick|--list]" >&2; exit 2; } ;;
 esac
 
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
@@ -126,6 +128,7 @@ set_ports() {   # set_ports <slot>
 # job's cleanup from killing another job's live resources. Format: GITHUB_RUN_ID
 # (set by GitHub Actions) or local+PID for local test runs, then the shard.
 AC_E2E_SHARD="${AC_E2E_SHARD:-1/1}"
+[ -z "$QUICK_ONLY" ] || AC_E2E_SHARD=1/1
 if ! [[ "$AC_E2E_SHARD" =~ ^([1-9][0-9]?)/([1-9][0-9]?)$ ]] ||
    [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
     echo "::error::AC_E2E_SHARD must be INDEX/COUNT such as 1/3, not '$AC_E2E_SHARD'" >&2
@@ -133,12 +136,11 @@ if ! [[ "$AC_E2E_SHARD" =~ ^([1-9][0-9]?)/([1-9][0-9]?)$ ]] ||
 fi
 SHARD_INDEX="${BASH_REMATCH[1]}"
 SHARD_COUNT="${BASH_REMATCH[2]}"
-AC_E2E_RUN_TAG="${GITHUB_RUN_ID:-local$$}-s${SHARD_INDEX}"
+AC_E2E_RUN_TAG="${GITHUB_RUN_ID:-local$$}-${QUICK_ONLY:+q}s${SHARD_INDEX}"
 export AC_E2E_RUN_TAG
 
 # The Pebble e2e suite, in a sensible order (cheap config/lint first, heavy
-# issuance later). Keep in sync with build-test.yml's e2e set: a script here but
-# not built into the module, or vice versa, is the drift to catch. Each entry:
+# issuance later). Each entry:
 #   <script>[:sudo]
 # sudo means the test binds a privileged port (:80) or needs root for the store
 # and the unprivileged runner must elevate. Harmless to over-request; scripts
@@ -213,6 +215,21 @@ REAL_PORT_LOCK=19999
 # cert-validate-reject.sh exercises one rejection fixture per CERT_CASE; run all
 # of them. Always sudo (root-owned store).
 CERT_CASES=(key-mismatch expired future wrong-san untrusted-chain intermediate-anchor)
+
+# One task of each kind: configuration, the three challenge types, the serve path,
+# the certificate stores and a reload. Together about two minutes.
+QUICK=(
+  config-rejects.sh
+  pqc-policy.sh
+  order-authz.sh
+  tls-alpn-issue.sh
+  runtime-issue.sh
+  dual-cert-serve.sh
+  store-certbot.sh
+  worker-cache-reload.sh
+  single-process-reload.sh
+  "cert-validate-reject.sh [wrong-san]"
+)
 
 # Every task the suite declares. The shards divide this list, before anything
 # looks at the disk, so that a missing script fails in the shard that has it.
@@ -331,10 +348,14 @@ chmod +x "$SERVER_BIN" 2>/dev/null || true
 TASK_LABEL=(); TASK_MODE=(); TASK_PATH=(); TASK_ENV=()
 MISSING=()
 
-MINE="$(list_tasks | python3 "$HERE/shard.py" plan "$AC_E2E_SHARD" "$HERE/weights.tsv")" || {
-    echo "cannot divide the suite; refusing to run it" >&2
-    exit 1
-}
+if [ -n "$QUICK_ONLY" ]; then
+    MINE="$(printf '%s\n' "${QUICK[@]}")"
+else
+    MINE="$(list_tasks | python3 "$HERE/shard.py" plan "$AC_E2E_SHARD" "$HERE/weights.tsv")" || {
+        echo "cannot divide the suite; refusing to run it" >&2
+        exit 1
+    }
+fi
 mine() { grep -qxF -e "$1" <<< "$MINE"; }
 
 for entry in "${SCRIPTS[@]}"; do

@@ -10,13 +10,14 @@ check on its own. The `.githooks/pre-commit` hook calls
 |---|---|---|
 | `lint-c.sh` | `src/*.[ch]` | flawfinder ≥4, cppcheck (warning/performance/portability), semgrep ≥WARNING (`p/c`, `p/security-audit`) |
 | `lint-ca-log-safety.sh` | `src/*.[ch]` | CA-controlled values are wrapped before they are logged (`ca_log_safety.py`; debug logging exempt) |
-| `lint-nginx.sh` | `src/*.[ch]` | nginx conventions: libc alloc/str/num/io instead of `ngx_*`, hard tabs, >80 columns, trailing whitespace, `ngx_config.h` include order, `NULL` passphrase callback in OpenSSL PEM reads (`pem_callback.py`) |
+| `lint-nginx.sh` | `src/*.[ch]` | nginx conventions: libc alloc/str/num/io instead of `ngx_*`, hard tabs, >80 columns, trailing whitespace, NUL bytes, `ngx_config.h` include order, `NULL` passphrase callback in OpenSSL PEM reads (`pem_callback.py`) |
 | `lint-sh.sh` | `*.sh`, `*.bash`, `.githooks/*` | shellcheck `-x`, no severity floor (info and style fail too) |
 | `lint-yaml.sh` | `*.yml`, `*.yaml` | yamllint (errors block, warnings visible), actionlint + zizmor (`--persona=pedantic`) on `.github/workflows/` |
-| `lint-ci-runners.sh` | `.github/workflows/` | fork PRs never select the self-hosted pool; `pull_request_target` forbidden; every `runs-on` names labels that exist, including on workflows no pull request can reach |
-| `lint-ci-ports.sh` | `.github/workflows/`, `.github/actions/` | every port-binding job or composite action declares a distinct `TEST_BASE_PORT` band (or inline `AC_TEST_PORT*`), binds it, and verifies it above the FIRST binding step |
-| `lint-ci-cadence.sh` | `.github/workflows/` | a `workflow_call` member carries no `push:`/`pull_request:` of its own, so it runs once per change rather than twice on two uncancellable concurrency keys (`schedule:` allowed), and every local workflow a job calls exists; staged mode reads the index |
+| `lint-ci-runners.sh` | `.github/workflows/` | `pull_request_target` forbidden; every `runs-on` is hosted or exactly the one selector that reads `vars.POOL` and gives a pull request from a fork a hosted runner, also in workflows no pull request can reach |
+| `lint-ci-ports.sh` | `.github/workflows/`, `.github/actions/`, `ci/tools/*.sh` | every port-binding job or composite action declares a distinct `TEST_BASE_PORT` band (or inline `AC_TEST_PORT*`), binds it, and verifies it above the FIRST binding step |
+| `lint-ci-cadence.sh` | `.github/workflows/` | a `workflow_call` member carries no `push:`/`pull_request:` of its own, so it runs once per change (`schedule:` allowed), and every local workflow a job calls exists; staged mode reads the index |
 | `lint-ci-schedules.sh` | `.github/workflows/` | every workflow with a `schedule:` trigger is watched by `notify-scheduled-failure.yml` or has a reason in `SCHEDULE_UNWATCHED` (`workflow_policy.py`), and every watched name belongs to a workflow; staged mode reads the index |
+| `lint-ci-inputs.sh` | `.github/workflows/` | a number of a manual run reaches a called workflow through one `fromJSON()`, or that workflow never starts |
 | `lint-ci-secrets.sh` | `.github/workflows/` | a `workflow_call` member declares the secrets it needs with `required: true`; callers wire them by name and never use `secrets: inherit` |
 | `lint-sync-stamp.sh` | `.github/workflows/`, `.github/scripts/`, `.github/actions/` | every skeleton-shared file carries a current `# sync-sha:` stamp, so an adopter can diff two repos' `--list` output and see exactly what drifted |
 | `lint-docs-drift.sh` | `.github/workflows/`, `.github/CI.md`, `README.md`, `docs/`, `src/` | every workflow documented in `.github/CI.md`, every documented workflow exists; README dead workflow links; `docs/README.md` names every file in `src/`, `docs/ci.md` names every workflow, and the relative links of every `docs/*.md` resolve |
@@ -25,7 +26,7 @@ check on its own. The `.githooks/pre-commit` hook calls
 | `run-all.sh` | all of the above | runs every check, reports once |
 | `install-linters.sh` | — | apt-get → pipx → cpan → upstream binary |
 | `lib.sh` | — | sourced helpers (file selection, missing-tool failure) |
-| `workflow_policy.py` | — | the repo-policy checks the `ci-*`/`docs-drift` wrappers call (`runners`, `ports`, `docs`, `cadence`, `secrets`, `schedules`) |
+| `workflow_policy.py` | — | the repo-policy checks the `ci-*`/`docs-drift` wrappers call (`runners`, `ports`, `docs`, `cadence`, `secrets`, `schedules`, `inputs`) |
 | `selftest.sh` | — | negative controls for the gate itself; run before the linters in `lint.yml` |
 | `fixtures/policy/` | — | trees the policy checks must go RED on — the known bypasses, the runner-label and step-ordering cases, and the four ways a `secrets:` declaration goes wrong; `clean/` and the `-ok` trees must stay GREEN |
 
@@ -41,9 +42,9 @@ The `ci-*`, `docs-drift` and `sync-stamp` rows are **repo-policy** checks, not
 general linters, which is why they live here rather than being left to
 actionlint or zizmor. Those two tools read a workflow against general
 knowledge: syntax, and a catalogue of known attack shapes. These encode facts
-that only this repo knows: which self-hosted labels exist, that the runners are
+that only this repo knows: which runner selector is approved, that the runners are
 persistent and shared with the Debian package builds, which port band each job
-owns, that `ci.yml` is the single orchestrator, that a member's secret surface
+owns, that `ci.yml` and `ci-deep.yml` start everything else, that a member's secret surface
 is declared at the member, which files an adopter copies, and which file
 documents the pipeline, and which scheduled failures are reported. Each one goes red when a NEW workflow is added without
 a property that every existing workflow happens to have - the case where
@@ -86,9 +87,8 @@ pipx install 'semgrep==1.169.0'     # pinned to the CI version on purpose
 `ruff` and `semgrep` are pinned because an unpinned upgrade changes findings
 under you and local stops matching CI. Bump each here and in EVERY CI consumer
 together -- `ruff` in `install-linters.sh`; `semgrep` in `install-linters.sh`,
-`lint-c.sh`, and BOTH `.github/workflows/security-scanners.yml` and
-`.github/workflows/ci-deep.yml` (two install lines each: the pipx path and the
-pip3 fallback). `install-linters.sh` is the canonical pin.
+`lint-c.sh` and `.github/workflows/security-scanners.yml`.
+`install-linters.sh` is the canonical pin.
 
 `grep -rn 'semgrep==' ci/ .github/` lists them, plus two lines of this file --
 the example just above, which does need bumping, and this instruction, which
@@ -127,8 +127,6 @@ tar -xzf actionlint.tgz actionlint && sudo install -m0755 actionlint /usr/local/
 Do not pipe the tarball straight into `tar`: that installs whatever the network
 returned. The digest is from the release's `actionlint_${ver}_checksums.txt` and
 is pinned beside the version in `install-linters.sh` too — bump both together.
-The `Lint workflows` step of `.github/workflows/build-test.yml` pins the same
-actionlint version; bump it there as well.
 
 Make sure `~/.local/bin` is on `PATH` for the pipx-installed tools.
 
@@ -270,14 +268,13 @@ jobs:
     steps:
       - run: python3 ci/tools/test_runtime.py --nginx x --module y
 EOF
-LINT_ONLY=ci-runners  ci/linter/run-all.sh    # -> runs-on is not a trust split
+LINT_ONLY=ci-runners  ci/linter/run-all.sh    # -> runs-on is not the approved selector
 LINT_ONLY=ci-ports    ci/linter/run-all.sh    # -> starts the driver, no band
 LINT_ONLY=docs-drift  ci/linter/run-all.sh    # -> workflow not in .github/CI.md
 rm .github/workflows/_probe.yml
 
-# Runner LABELS, on a workflow no pull request can reach. Nothing else reads
-# these: actionlint validates labels for a literal `runs-on` only, and every
-# self-hosted selector here is a fromJSON(...) ternary it stays silent on.
+# The runner selector, on a workflow no pull request can reach. Nothing else reads
+# it: actionlint checks the labels of a literal `runs-on` only.
 cat > .github/workflows/_probe.yml <<'EOF'
 name: probe
 on:
@@ -285,11 +282,11 @@ on:
     - cron: "0 4 * * 1"
 jobs:
   p:
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","buidler02","lxc"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POLL || '["ubuntu-latest"]') }}
     steps:
       - run: echo probe
 EOF
-LINT_ONLY=ci-runners  ci/linter/run-all.sh    # -> not an approved selector (label typo)
+LINT_ONLY=ci-runners  ci/linter/run-all.sh    # -> not the approved selector (typo)
 rm .github/workflows/_probe.yml
 
 # a secret wired at the caller that the member never declared -- both halves
@@ -371,7 +368,7 @@ Never a blanket disable in a `zizmor.yml`.
 nginx python sh spelling sync-stamp yaml" run-all.sh` — the same entry point as the hook, so a
 clone that never enabled `core.hooksPath` still cannot land a regression.
 `c` is left out of that list: `security-scanners.yml` already runs the same
-flawfinder / clang-tidy / semgrep passes over `src/` on every PR and push, so
+flawfinder / clang-tidy / semgrep passes over `src/` on every PR that changes code, so
 including it here would pay for the scan twice and report each C finding in
 two places. `lint-c.sh` still runs locally and in the hook.
 
@@ -383,8 +380,8 @@ goes red on the gap; `c` is the one deliberate exclusion, for the reason below.
 Before that control existed, `ci-cadence` shipped and had never run remotely.
 A derived module's list will legitimately differ from this one.
 
-`lint.yml` is wired into the `ci.yml` orchestrator and runs on `ubuntu-latest`,
-taking no self-hosted slot.
+`ci.yml` always calls `lint.yml`, which runs on `ubuntu-latest` and takes no
+self-hosted slot.
 
 The `c` checker is left out there because `security-scanners.yml` already runs
 flawfinder/clang-tidy/semgrep over `src/` at the same thresholds. That is also

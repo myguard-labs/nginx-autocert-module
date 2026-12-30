@@ -1,828 +1,87 @@
-# sync-sha: ea454b242d1cbd34de4c4c6ce148f55f65309441fd752fbfca076bdd53a03b76
-name: Build & Test
+# sync-sha: 97bfb24eb5682daddaf23cbdc7e99cb97cf96226b989cd38d793ab4528b0d46c
+name: Build&Test
 
-# Third-party actions pinned to commit SHAs for supply-chain safety.
-# Action pins are tracked by .github/dependabot.yml, not a hand-maintained
-# table here.
+# Build one server with the module and test it. CI calls this for nginx mainline,
+# CI Deep for each supported server. The complete e2e suite is in e2e.yml.
 #
-# Local composite actions:
-#   ./.github/actions/setup         apt deps + optional ccache restore.
-#   ./.github/actions/build-module  fetch+build one flavor, run the no-network
-#                                   load/serve tests, upload build-<flavor>.
-#   ./.github/actions/run-e2e       restore build-nginx + run one e2e script
-#                                   Pebble e2e (optionally under sudo).
-
-# Both nginx and angie are PINNED: the `resolve` job reads
-# .github/versions.env (version + sha256 on adjacent lines) instead of scraping
-# nginx.org/download.angie.software at run time, and every tarball fetch is
-# verified against the recorded digest. .github/workflows/bump.yml regenerates
-# the file weekly and opens a PR, so moving to a new upstream is a reviewable
-# commit rather than something a build picks up on its own.
-#   - build-nginx and build-angie both fully build the flavor + the module, run
-#     the no-network load/serve/lifecycle/USR2 tests, and upload the tree as
-#     build-<flavor>. The unit jobs download build-nginx (the C they test is
-#     flavor-independent); the Pebble e2e suite runs against nginx here, and
-#     against angie monthly in ci-deep.yml (~7.5min/flavor after the #151 timer
-#     shrink, and still the longest PR job). angie ships its own native `acme`
-#     directive, but this module's `autocert` directive is independent and
-#     coexists with it — so the module is fully supported + tested on angie,
-#     not just compiled. (Reverses
-#     the earlier compile-only stance, PR #26 — see history.md 2026-06-20.)
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+# No job here may be called "Validation": branch protection requires the check
+# "Build&Test / Validation", which is a job in ci.yml.
 
 on:
-  push:
-    branches: [master]
-  # No pull_request: — ci.yml is the sole PR entry point and calls this
-  # workflow. push: is kept so master still gets direct coverage, as does the
-  # daily Validation schedule below.
-  workflow_dispatch:
-    inputs:
-      build_stable:
-        description: Also build the NGINX_STABLE pin (normally weekly-scheduled only).
-        type: boolean
-        default: false
   workflow_call:
     inputs:
-      build_stable:
-        description: Also build the NGINX_STABLE pin (normally weekly-scheduled only).
-        type: boolean
-        default: false
-        required: false
-  # This CI is otherwise PR-only, so a self-hosted-runner toolchain drift (e.g.
-  # a cppcheck upgrade on builder02) goes unnoticed on master until the next
-  # innocent PR eats the blame (#144/#145, 2026-08-08: a README-only PR failed
-  # the Validation gate because master had been latently red for two weeks).
-  # Run just the Validation job daily so drift surfaces same-day against
-  # master, not against whichever PR happens to open next. The other jobs
-  # (build/unit/e2e matrices) stay PR-only to keep self-hosted runner cost
-  # down: `resolve` skips on any schedule tick (every other PR-matrix job
-  # transitively `needs:` it, so they cascade-skip too), while `resolve-stable`
-  # carries its own separate schedule guard and opts in only on the Monday
-  # tick. Validation has no `needs:` and no `if:`, so it runs on both ticks.
-  schedule:
-    # 03:17 UTC daily — off-peak, staggered vs ci-deep's 03:30 monthly run.
-    - cron: '17 3 * * *'
-    # 03:41 UTC weekly (Mondays) — stable-branch build only (resolve-stable /
-    # build-nginx-stable below). NGINX_STABLE only moves weekly (bump.yml), so
-    # gating those two jobs to this tick instead of the daily one above keeps
-    # the ~20min self-hosted stable build from running 7x more often than its
-    # pin can even change; the daily tick stays Validation-only.
-    - cron: '41 3 * * 1'
+      server:
+        description: "A key of .github/versions.env: NGINX_VERSION, NGINX_STABLE or ANGIE_VERSION"
+        type: string
+        default: NGINX_VERSION
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: build-test-${{ github.workflow }}-${{ github.ref }}-${{ inputs.server }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-
-  # Fast lint gate (adapted from nginx-error-abuse-module): static-check the C,
-  # the shell test harness and the workflows before the build matrix spins up.
-  validation:
-    name: Validation
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 15
+  test:
+    name: Build and test (${{ inputs.server }})
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
     steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install validation tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cppcheck shellcheck
+      - name: Load version pins
+        run: bash .github/scripts/load-versions.sh
 
-      - name: Validate scripts and source
-        run: |
-          bash -n ci/tests/e2e/*.sh ci/fuzz/*.sh ci/tests/unit/*.sh
-          # -x so shellcheck follows `# shellcheck source=` directives into
-          # sourced libraries (ci/tests/unit/lib/slice.sh). Without it every
-          # `source "$VAR"` is an SC1091, which is INFO -- and this invocation
-          # has no -S floor, so INFO is fatal here. ci/linter/lint-sh.sh runs
-          # the same `shellcheck -x` with no -S floor; this keeps the two gates agreeing.
-          shellcheck -x ci/tests/e2e/*.sh ci/fuzz/*.sh ci/tests/unit/*.sh \
-            ci/tools/sync-stamp.sh
-          # Each stamped .github/ file carries a `# sync-sha:` of its own
-          # content, so a `--list` diff against nginx-skeleton-module names
-          # exactly which copies have drifted. The stamps are only worth
-          # reading if they cannot go stale, hence this gate: edit a workflow
-          # or a composite action without running ci/tools/sync-stamp.sh and the
-          # PR goes red here.
-          bash ci/tools/sync-stamp.sh --check
-          # Reject literal NUL bytes in tracked C sources: they make git/rg treat
-          # the file as binary and silently drop it from source search / review.
-          if LC_ALL=C grep -laP '\x00' src/*.c src/*.h; then
-            echo "::error::NUL byte in tracked C source (listed above)"; exit 1
-          fi
-          # Tell cppcheck the OpenSSL version so it takes the satisfied branch
-          # of the >= 3.0.0 floor guard instead of evaluating the intentional
-          # `#error` with the macro undefined (cppcheck doesn't parse the system
-          # opensslv.h). The real build enforces the same floor at compile time.
-          cppcheck \
-            --enable=warning,performance,portability \
-            --error-exitcode=1 \
-            -DOPENSSL_VERSION_NUMBER=0x30000000L \
-            --suppress=missingIncludeSystem \
-            --suppress=normalCheckLevelMaxBranches \
-            --suppress=unusedFunction \
-            src/*.c
-          git diff --check
-
-      - name: Lint workflows
-        run: |
-          version=1.7.7
-          base="https://github.com/rhysd/actionlint/releases/download/v${version}"
-          tarball="actionlint_${version}_linux_amd64.tar.gz"
-          # Verify the asset against the checksums published in the same release
-          # before executing it, so a tampered download fails closed.
-          curl -fsSL -o /tmp/actionlint.tgz "${base}/${tarball}"
-          curl -fsSL -o /tmp/actionlint.checksums \
-            "${base}/actionlint_${version}_checksums.txt"
-          ( cd /tmp && grep " ${tarball}\$" actionlint.checksums \
-              | sed 's#'"${tarball}"'#actionlint.tgz#' | sha256sum -c - )
-          tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
-          /tmp/actionlint -color .github/workflows/*.yml
-
-  resolve:
-    name: Resolve nginx + angie versions
-    # Scheduled runs exist only to catch toolchain drift in `validation`; skip
-    # the rest of the matrix here to keep self-hosted runner cost down.
-    if: github.event_name != 'schedule'
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 5
-    outputs:
-      nginx_version: ${{ steps.v.outputs.nginx_version }}
-      nginx_dir: ${{ steps.v.outputs.nginx_dir }}
-      nginx_url: ${{ steps.v.outputs.nginx_url }}
-      angie_version: ${{ steps.v.outputs.angie_version }}
-      angie_dir: ${{ steps.v.outputs.angie_dir }}
-      angie_url: ${{ steps.v.outputs.angie_url }}
-      nginx_sha256: ${{ steps.v.outputs.nginx_sha256 }}
-      angie_sha256: ${{ steps.v.outputs.angie_sha256 }}
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # Pins, not a live lookup. Builds used to track whatever nginx.org and
-      # download.angie.software happened to be serving at the moment the job
-      # ran, so an upstream release turned a green PR red with no diff, and two
-      # jobs in the same run could disagree about the version. The versions
-      # live in .github/versions.env with their sha256 on the adjacent line;
-      # .github/workflows/bump.yml regenerates both weekly and opens a PR, so
-      # moving to a new upstream is a reviewable commit rather than a surprise.
-      - name: Read pinned nginx + angie versions
-        id: v
-        run: |
-          set -euo pipefail
-          f=.github/versions.env
-          [ -f "$f" ] || { echo "::error::$f not found"; exit 1; }
-          # shellcheck disable=SC1090
-          . "$f"
-          for k in NGINX_VERSION NGINX_VERSION_SHA256 ANGIE_VERSION ANGIE_SHA256; do
-            eval "v=\${$k:-}"
-            [ -n "$v" ] || { echo "::error::$k missing from $f"; exit 1; }
-          done
-          echo "Pinned nginx: $NGINX_VERSION  angie: $ANGIE_VERSION"
-          {
-            echo "nginx_version=$NGINX_VERSION"
-            echo "nginx_dir=nginx-$NGINX_VERSION"
-            echo "nginx_url=https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz"
-            echo "nginx_sha256=$NGINX_VERSION_SHA256"
-            echo "angie_version=$ANGIE_VERSION"
-            echo "angie_dir=angie-$ANGIE_VERSION"
-            echo "angie_url=https://download.angie.software/files/angie-$ANGIE_VERSION.tar.gz"
-            echo "angie_sha256=$ANGIE_SHA256"
-          } >> "$GITHUB_OUTPUT"
-
-  # Builds the NGINX_STABLE pin (weekly schedule, or an explicit opt-in via
-  # the build_stable input; never pull_request/push), which nothing built
-  # after ci-deep's "stable" matrix cell was cut
-  # (mem_d12cfa8625434f889ac88a76cf8d5438).
-  resolve-stable:
-    name: Resolve nginx stable version (scheduled / opt-in)
-    # Weekly tick only (see the '41 3 * * 1' cron above), not the daily one --
-    # NGINX_STABLE only moves weekly, so a daily build here would be 7x more
-    # runs than the pin can ever change. `inputs.build_stable` is an explicit
-    # opt-in for on-demand runs: a reusable workflow inherits the CALLING
-    # event (github.event_name/github.event are not rewritten to
-    # workflow_call), so ci.yml's own `workflow_dispatch: {}` trigger would
-    # otherwise make every manual orchestrator run look like
-    # `event_name == 'workflow_dispatch'` here too and silently turn this job
-    # on. `inputs` always resolves (declared inputs default when the caller
-    # supplies none), so this is safe on schedule/push where no inputs exist.
-    if: github.event.schedule == '41 3 * * 1' || inputs.build_stable
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 5
-    outputs:
-      nginx_stable_version: ${{ steps.v.outputs.nginx_stable_version }}
-      nginx_stable_dir: ${{ steps.v.outputs.nginx_stable_dir }}
-      nginx_stable_url: ${{ steps.v.outputs.nginx_stable_url }}
-      nginx_stable_sha256: ${{ steps.v.outputs.nginx_stable_sha256 }}
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Read pinned nginx stable version
-        id: v
-        run: |
-          set -euo pipefail
-          # Mirrors `resolve` above, not .github/scripts/load-versions.sh:
-          # that script only dumps every KEY=value from versions.env into
-          # $GITHUB_ENV -- it produces no step outputs, so it can't yield the
-          # derived nginx_stable_dir/url this job's downstream steps need.
-          f=.github/versions.env
-          [ -f "$f" ] || { echo "::error::$f not found"; exit 1; }
-          # shellcheck disable=SC1090
-          . "$f"
-          for k in NGINX_STABLE NGINX_STABLE_SHA256; do
-            eval "v=\${$k:-}"
-            [ -n "$v" ] || { echo "::error::$k missing from $f"; exit 1; }
-          done
-          echo "Pinned nginx stable: $NGINX_STABLE"
-          {
-            echo "nginx_stable_version=$NGINX_STABLE"
-            echo "nginx_stable_dir=nginx-$NGINX_STABLE"
-            echo "nginx_stable_url=https://nginx.org/download/nginx-$NGINX_STABLE.tar.gz"
-            echo "nginx_stable_sha256=$NGINX_STABLE_SHA256"
-          } >> "$GITHUB_OUTPUT"
-
-  build-nginx-stable:
-    name: Build & load (nginx stable ${{ needs.resolve-stable.outputs.nginx_stable_version }})
-    needs: [validation, resolve-stable]
-    if: github.event.schedule == '41 3 * * 1' || inputs.build_stable
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 20
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build module + load/serve tests
-        uses: ./.github/actions/build-module  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-        with:
-          flavor: nginx
-          version: ${{ needs.resolve-stable.outputs.nginx_stable_version }}
-          url: ${{ needs.resolve-stable.outputs.nginx_stable_url }}
-          dir: ${{ needs.resolve-stable.outputs.nginx_stable_dir }}
-          sha256: ${{ needs.resolve-stable.outputs.nginx_stable_sha256 }}
-          # ci-build.sh resolves NGINX_VERSION from the mainline pin unless
-          # the caller presets it -- pin it explicitly so the job actually
-          # builds stable, not mainline.
-          nginx_version: ${{ needs.resolve-stable.outputs.nginx_stable_version }}
-          nginx_version_sha256: ${{ needs.resolve-stable.outputs.nginx_stable_sha256 }}
-      - name: Assert built binary reports the stable version
-        # build-module's nginx_version override makes ci-build.sh compile
-        # NGINX_STABLE instead of the mainline pin, but nothing before this
-        # confirmed the resulting binary actually reports that version --
-        # catch a resolve-stable/ci-build.sh drift here instead of shipping a
-        # mainline binary silently mislabeled "stable".
-        # WANT comes in via env:, not interpolated into the script, so the
-        # resolved version string is never expanded as shell/template code.
-        shell: bash
+      - name: Select the server
         env:
-          WANT: ${{ needs.resolve-stable.outputs.nginx_stable_version }}
-        run: |
-          set -euo pipefail
-          # An EMPTY WANT would degenerate the case pattern below to `**`,
-          # which matches any output and silently passes -- the exact drift
-          # this step exists to catch. set -u does not fire on set-but-empty.
-          : "${WANT:?resolve-stable produced an empty stable version}"
-          : "${SERVER_BIN:?build-module did not export SERVER_BIN}"
-          got="$("$SERVER_BIN" -v 2>&1)"
-          case "$got" in
-            "nginx version: nginx/$WANT"|"nginx version: nginx/$WANT "*) \
-              echo "✓ $SERVER_BIN reports stable version $WANT" ;;
-            *) echo "::error::expected nginx -v to report $WANT, got: $got"; exit 1 ;;
-          esac
+          SERVER: ${{ inputs.server }}
+        run: ci/tools/select-server.sh "$SERVER"
 
-  build-nginx:
-    name: Build & load (nginx ${{ needs.resolve.outputs.nginx_version }})
-    needs: [validation, resolve]
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 20
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build
+        uses: ./.github/actions/build-module # zizmor: ignore[self-repository] -- actionlint rejects $/
         with:
-          persist-credentials: false
-      - name: Build module + load/serve tests
-        uses: ./.github/actions/build-module  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-        with:
-          flavor: nginx
-          version: ${{ needs.resolve.outputs.nginx_version }}
-          url: ${{ needs.resolve.outputs.nginx_url }}
-          dir: ${{ needs.resolve.outputs.nginx_dir }}
-          sha256: ${{ needs.resolve.outputs.nginx_sha256 }}
+          flavor: ${{ env.FLAVOR }}
+          version: ${{ env.VERSION }}
 
-  # angie ships its own native `acme` directive, but this module's `autocert`
-  # directive is independent and coexists with it (the operator chooses), so we
-  # build + run the FULL no-network suite on angie just like nginx and publish a
-  # build-angie artifact for the Pebble e2e matrix. (Reverses PR #26's
-  # compile-only stance — see history.md 2026-06-20.)
-  build-angie:
-    name: Build & load (angie ${{ needs.resolve.outputs.angie_version }})
-    needs: [validation, resolve]
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 20
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build module + load/serve tests
-        uses: ./.github/actions/build-module  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-        with:
-          flavor: angie
-          version: ${{ needs.resolve.outputs.angie_version }}
-          url: ${{ needs.resolve.outputs.angie_url }}
-          dir: ${{ needs.resolve.outputs.angie_dir }}
-          sha256: ${{ needs.resolve.outputs.angie_sha256 }}
+      - name: Module loads, refuses bad values, serves challenges and certificates
+        run: ci/tools/check-module.sh
 
-  # ABI-drift regression. The prod crash was a struct-offset mismatch: the .so
-  # was built against vanilla angie, but our packaged angie carries
-  # nginx_dynamic_tls_records (adds ngx_ssl_dyn_rec_t to ngx_ssl_s, +32B,
-  # shifting ngx_http_ssl_srv_conf_t.certificates 208->240). This builds the
-  # module against vanilla AND a synthetically-enlarged ngx_ssl_s tree and
-  # proves: matched builds work, mismatched builds are refused by the module's
-  # ABI guard (clean [emerg], never SIGSEGV). Self-contained — no dependency on
-  # our private deb patches.
-  guard-suite:
-    name: Guard suite
-    needs: [validation, resolve]
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","docker"]') }}
-    timeout-minutes: 35
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install test dependencies
+        uses: ./.github/actions/setup # zizmor: ignore[self-repository] -- actionlint rejects $/
         with:
-          persist-credentials: false
+          packages: python3-cryptography redis-server redis-tools
 
-      - name: Setup build deps
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-        with:
-          ccache-key: guard-${{ needs.resolve.outputs.nginx_version }}-${{ needs.resolve.outputs.angie_version }}
-
-      - name: Restore source tarball cache
-        id: tarball-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/src-tarballs
-          key: src-tarball-guard-${{ needs.resolve.outputs.nginx_version }}-${{ needs.resolve.outputs.angie_version }}
-
-      - name: Fetch nginx + angie tarballs
-        # Do NOT gate on cache-hit: on self-hosted runners actions/cache can
-        # report a hit while the path is empty, so always ensure the file is
-        # actually present (idempotent — curl only when missing).
+      # They link nginx's own objects, so not on Angie. The strict worker cache cases
+      # need OpenSSL 3.5, which the hosted runner of a fork does not have.
+      - name: Unit tests
+        if: env.FLAVOR == 'nginx'
         env:
-          ANGIE_SHA256: ${{ needs.resolve.outputs.angie_sha256 }}
-          ANGIE_URL: ${{ needs.resolve.outputs.angie_url }}
-          ANGIE_VERSION: ${{ needs.resolve.outputs.angie_version }}
-          NGINX_SHA256: ${{ needs.resolve.outputs.nginx_sha256 }}
-          NGINX_URL: ${{ needs.resolve.outputs.nginx_url }}
-          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
-        run: |
-          set -euo pipefail
-          mkdir -p ~/.cache/src-tarballs
-          nginx_tar=~/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz
-          angie_tar=~/.cache/src-tarballs/angie-${ANGIE_VERSION}.tar.gz
-          [ -s "$nginx_tar" ] || curl -fsSL -o "$nginx_tar" "$NGINX_URL"
-          [ -s "$angie_tar" ] || curl -fsSL -o "$angie_tar" "$ANGIE_URL"
-          # Now that the versions are pinned, the digest can be enforced: a
-          # changed upstream archive (or a poisoned runner cache, which is why
-          # this also covers the cache-hit path) fails here instead of being
-          # compiled. Digests come from .github/versions.env via `resolve`.
-          echo "$NGINX_SHA256  $nginx_tar" | sha256sum -c -
-          echo "$ANGIE_SHA256  $angie_tar" | sha256sum -c -
-
-      - name: ABI-drift guard (matched OK, mismatch refused)
-        env:
-          ANGIE_URL: ${{ needs.resolve.outputs.angie_url }}
-        run: |
-          set -euo pipefail
-          WORKSPACE="$GITHUB_WORKSPACE" bash ci/tests/e2e/abi-build-and-check.sh
-
-      - name: Test-only directives rejected in prod build
-        env:
-          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
-        run: |
-          set -euo pipefail
-          tar -xzf "$HOME/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz" \
-            -C "$GITHUB_WORKSPACE"
-          # AUTOCERT_TEST=0: the test-only directives must be absent.
-          AC_BUILD_DIR="nginx-${NGINX_VERSION}" \
-            AC_BUILD_AUTOCERT_TEST=0 \
-            AC_BUILD_EXTRA_CC_OPT="-Wall -Wextra -Werror" \
-            bash ci/tools/ci-build.sh release
-          cd "nginx-${NGINX_VERSION}"
-          # ci-build.sh performed a full build: `nginx -t` below needs the
-          # server binary, not just the .so.
-          test -f objs/ngx_http_autocert_module.so
-
-          # ABI guard: the runtime-cert helpers must NOT be dynamic symbols.
-          # nginx dlopen()s modules with RTLD_GLOBAL, and a consumer module
-          # vendors a COPY of ngx_autocert_requests.c — if both .so files export
-          # these names, ELF interposition binds BOTH modules to whichever loaded
-          # first, so an N/N+1 version skew would run one version's code against
-          # the other's shm layout and defeat the api_version fail-safe. They are
-          # declared NGX_AUTOCERT_REQUESTS_API (hidden visibility) to prevent it.
-          # Dump the dynamic symbols ONCE, to a file, and check nm's OWN exit
-          # status. Piping nm straight into `grep -c ... || true` is unsound: if
-          # nm fails, grep reads empty stdin, prints "0", `|| true` masks the
-          # failure, and the gate reports "0 exported" having inspected NOTHING.
-          # Requiring a non-empty dump also catches a stripped/empty .so.
-          nm -D objs/ngx_http_autocert_module.so > /tmp/dynsyms.txt
-          test -s /tmp/dynsyms.txt
-
-          exported="$(grep -c ' T ngx_autocert_requests_' /tmp/dynsyms.txt || true)"
-          if [ "$exported" != "0" ]; then
-            echo "✗ $exported ngx_autocert_requests_* helper(s) exported from the .so;" \
-                 "they must be hidden (NGX_AUTOCERT_REQUESTS_API)"
-            grep ' T ngx_autocert_requests_' /tmp/dynsyms.txt
-            exit 1
-          fi
-          echo "✓ runtime-cert helpers are hidden (0 exported, no interposition)"
-
-          # The inverse gate: the cert_cb delegation hook is a DELIBERATE export
-          # (default visibility). A consumer module resolves it with
-          # dlsym(RTLD_DEFAULT, "ngx_autocert_cert_cb_register") and FAILS SAFE to
-          # installing its own cert_cb when the lookup returns NULL. So losing this
-          # export breaks delegation SILENTLY -- every consumer stops chaining and
-          # starts clobbering our cert_cb again, which is exactly the bug the hook
-          # exists to fix, and nothing else in CI would notice.
-          if ! grep -q ' T ngx_autocert_cert_cb_register$' /tmp/dynsyms.txt; then
-            echo "✗ ngx_autocert_cert_cb_register is NOT exported from the .so;" \
-                 "consumer dlsym() would return NULL and delegation would silently" \
-                 "fall back to clobbering our cert_cb"
-            exit 1
-          fi
-          echo "✓ cert_cb delegation hook is exported (consumers can dlsym it)"
-
-          BIN=objs/nginx
-          test -x "$BIN"
-          PREFIX=/tmp/guard; mkdir -p "$PREFIX/conf" "$PREFIX/logs"
-          for dir in autocert_test_challenge autocert_test_alpn autocert_test_resolv_conf autocert_test_kv; do
-            cat > "$PREFIX/conf/nginx.conf" <<EOF
-          load_module $PWD/objs/ngx_http_autocert_module.so;
-          events {}
-          http { $dir a b; server { listen 8099; autocert on; } }
-          EOF
-            out="$("$BIN" -t -p "$PREFIX" -c "$PREFIX/conf/nginx.conf" 2>&1 || true)"
-            if printf '%s\n' "$out" | grep -q "unknown directive \"$dir\""; then
-              echo "✓ prod build rejects $dir"
-            else
-              echo "::error::$dir was NOT rejected by a no-flag prod build"
-              printf '%s\n' "$out" | sed 's/^/    /'
-              exit 1
-            fi
-          done
-          # Deprecated and lab-only directives in the same prod build.
-          AC_PRODUCTION=1 SERVER_BIN="$PWD/$BIN" \
-            bash "$GITHUB_WORKSPACE/ci/tests/e2e/config-rejects.sh"
-          ccache -s || true
-
-      # config-rejects.sh runs its experimental directive cases only with
-      # AC_EXPERIMENTAL=1, and they need a build with the lab directives.
-      - name: Experimental directive config checks
-        env:
-          ANGIE_VERSION: ${{ needs.resolve.outputs.angie_version }}
-          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
-        run: |
-          set -euo pipefail
-          run_experimental() {
-            local flavor="$1" version="$2" dir="experimental-$1" bin
-            rm -rf "$dir" && mkdir "$dir"
-            tar -xzf "$HOME/.cache/src-tarballs/${flavor}-${version}.tar.gz" \
-              -C "$dir" --strip-components=1
-            cd "$dir"
-            AUTOCERT_TEST=1 AUTOCERT_EXPERIMENTAL=1 ./configure \
-              --with-compat --with-threads --with-http_ssl_module \
-              --with-cc="ccache cc" --with-cc-opt="-Wall -Wextra -Werror" \
-              --add-dynamic-module="$GITHUB_WORKSPACE" > configure.log 2>&1 \
-              || { tail -40 configure.log; exit 1; }
-            make -j"$(nproc)" > make.log 2>&1 || { tail -40 make.log; exit 1; }
-            bin="objs/${flavor}"; [ -x "$bin" ] || bin=objs/nginx
-            AC_EXPERIMENTAL=1 SERVER_BIN="$PWD/$bin" NGX_BUILD_DIR="$PWD" \
-              bash "$GITHUB_WORKSPACE/ci/tests/e2e/config-rejects.sh" 2>&1 \
-              | tee config-rejects.log
-            grep -qxF 'experimental pqc directory cases ran' config-rejects.log ||
-              { echo "::error::${flavor}: experimental cases were skipped"; exit 1; }
-            cd "$GITHUB_WORKSPACE"
-          }
-          run_experimental nginx "$NGINX_VERSION"
-          run_experimental angie "$ANGIE_VERSION"
-
-      - name: Slow-drip total-read budget (#37)
-        env:
-          ANGIE_VERSION: ${{ needs.resolve.outputs.angie_version }}
-          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
-        run: |
-          set -euo pipefail
-          run_slowloris() {
-            local flavor="$1" version="$2" tarball="$3"
-            local dir="slow-${flavor}"
-            rm -rf "$dir"; mkdir -p "$dir"
-            tar -xzf "$tarball" -C "$dir" --strip-components=1
-            cd "$dir"
-            # -DNGX_AUTOCERT_READ_TOTAL=2000 shrinks the 60s budget to 2s so the
-            # slow-drip abort is observable in a few seconds, not a minute.
-            # REQUEST_TOTAL=4000 does the same for the whole-request limit.
-            AUTOCERT_TEST=1 ./configure --with-compat --with-http_ssl_module \
-              --with-cc="ccache cc" \
-              --with-cc-opt="-Wall -Wextra -Werror -DNGX_AUTOCERT_READ_TOTAL=2000 -DNGX_AUTOCERT_REQUEST_TOTAL=4000" \
-              --add-dynamic-module="$GITHUB_WORKSPACE" > "/tmp/conf-${flavor}.log" 2>&1 \
-              || { tail -40 "/tmp/conf-${flavor}.log"; exit 1; }
-            make > "/tmp/make-${flavor}.log" 2>&1 || { tail -40 "/tmp/make-${flavor}.log"; exit 1; }
-            test -f objs/ngx_http_autocert_module.so
-            BIN=objs/${flavor}; [ -x "$BIN" ] || BIN=objs/nginx
-            test -x "$BIN"
-            SERVER_BIN="$PWD/$BIN" NGX_BUILD_DIR="$PWD" \
-              bash "$GITHUB_WORKSPACE/ci/tests/e2e/slowloris-read.sh"
-            SERVER_BIN="$PWD/$BIN" NGX_BUILD_DIR="$PWD" \
-              python3 "$GITHUB_WORKSPACE/ci/tests/e2e/acme-request-limits.py"
-            cd "$GITHUB_WORKSPACE"
-            echo "✓ slowloris budget guard passed for ${flavor} ${version}"
-          }
-          run_slowloris nginx "$NGINX_VERSION" \
-            "$HOME/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz"
-          run_slowloris angie "$ANGIE_VERSION" \
-            "$HOME/.cache/src-tarballs/angie-${ANGIE_VERSION}.tar.gz"
-
-      # The shared build has no http_v3, so the QUIC cases get their own build.
-      - name: QUIC cases (http_v3 build)
-        env:
-          FORK_PR: ${{ github.event.pull_request.head.repo.fork }}
-          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
-        run: |
-          set -euo pipefail
-          rm -rf quic && mkdir quic
-          tar -xzf "$HOME/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz" \
-            -C quic --strip-components=1
-          cd quic
-          AUTOCERT_TEST=1 ./configure --with-compat --with-threads \
-            --with-http_ssl_module --with-http_v2_module --with-http_v3_module \
-            --with-cc="ccache cc" --with-cc-opt="-Wall -Wextra -Werror" \
-            --add-dynamic-module="$GITHUB_WORKSPACE" > configure.log 2>&1 \
-            || { tail -40 configure.log; exit 1; }
-          make -j"$(nproc)" > make.log 2>&1 || { tail -40 make.log; exit 1; }
-          BIN="$PWD/objs/nginx"
-          # zero-config binds 80 and 443; its skip must not pass unnoticed. Port
-          # 19999 is the lock that e2e/run-all.sh takes for the same reason.
-          python3 "$GITHUB_WORKSPACE/ci/tests/e2e/port-lane.py" \
-            exclusive --port 19999 -- \
-            sudo env SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" \
-            bash "$GITHUB_WORKSPACE/ci/tests/e2e/zero-config.sh" 2>&1 | tee zero.log
-          if grep -q '^SKIP 443 quic' zero.log; then
-            echo "::error::zero-config.sh skipped the quic cases"; exit 1
-          fi
-          rc=0
-          SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" \
-            bash "$GITHUB_WORKSPACE/ci/tests/e2e/quic-seed.sh" || rc=$?
-          # A fork runs on a hosted image whose openssl may lack QUIC.
-          [ "$rc" -eq 0 ] || { [ "$rc" -eq 77 ] && [ "$FORK_PR" = true ]; }
-          # HTTP/3 authority parity, then its negative control.
-          SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" AC_TEST_PORT=18398 \
-            PREFIX=/tmp/ac-http01-authority-h3 \
-            bash "$GITHUB_WORKSPACE/ci/tests/e2e/http01-authority.sh" 2>&1 \
-            | tee authority.log
-          SERVER_BIN="$BIN" NGX_BUILD_DIR="$PWD" AC_TEST_PORT=18399 \
-            PREFIX=/tmp/ac-http01-authority-h3-control \
-            AC_AUTHORITY_AUTOCERT_ON=1 \
-            bash "$GITHUB_WORKSPACE/ci/tests/e2e/http01-authority.sh" 2>&1 \
-            | tee authority-control.log
-          if grep -q -- '-- (f) SKIPPED' authority.log authority-control.log; then
-            [ "$FORK_PR" = true ] ||
-              { echo "::error::http01-authority.sh skipped the HTTP/3 case"; exit 1; }
-          fi
-
-      # Linux has renameat2(), so the store path used on FreeBSD needs its own
-      # build. Host ports below 5001 stay clear of a concurrent e2e job.
-      - name: Renewal without renameat2 (FreeBSD store path)
-        env:
-          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y python3-cryptography
-          rm -rf norenameat2 && mkdir norenameat2
-          tar -xzf "$HOME/.cache/src-tarballs/nginx-${NGINX_VERSION}.tar.gz" \
-            -C norenameat2 --strip-components=1
-          cd norenameat2
-          AUTOCERT_TEST=1 AUTOCERT_TEST_NO_RENAMEAT2=1 ./configure \
-            --with-compat --with-threads --with-http_ssl_module \
-            --with-cc="ccache cc" --with-cc-opt="-Wall -Wextra -Werror" \
-            --add-dynamic-module="$GITHUB_WORKSPACE" > configure.log 2>&1 \
-            || { tail -40 configure.log; exit 1; }
-          make -j"$(nproc)" > make.log 2>&1 || { tail -40 make.log; exit 1; }
-          sudo env SERVER_BIN="$PWD/objs/nginx" NGX_BUILD_DIR="$PWD" \
-            AC_E2E_NO_RENAMEAT2=1 PREFIX=/tmp/ac-renewal-norenameat2 \
-            AC_PORT_5001=4443 AC_PORT_5002=4002 AC_PORT_14000=4000 \
-            AC_PORT_15000=4001 AC_PORT_15353=4053 \
-            bash "$GITHUB_WORKSPACE/ci/tests/e2e/renewal.sh"
-
-  unit-tests:
-    name: Unit tests
-    needs: [resolve, build-nginx, guard-suite]
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 15
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup build deps
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-        with:
-          packages: build-essential libssl-dev redis-server redis-tools
-
-      - name: Test coverage workload paths and failures
-        run: python3 ci/tests/unit/test_coverage_workload.py
-
-      - name: Download nginx build
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: build-nginx
-          path: ${{ needs.resolve.outputs.nginx_dir }}
-
-      - name: Build + run unit tests
-        env:
-          NGX_BUILD_DIR: ${{ github.workspace }}/${{ needs.resolve.outputs.nginx_dir }}
-          WORKER_CACHE_STRICT: ${{ github.event.pull_request.head.repo.fork && '0' || '1' }}
-          # Run the Lua scripts of the shared store against a real Redis.
           SHARED_STORE_REDIS: "1"
+          WORKER_CACHE_STRICT: ${{ github.event.pull_request.head.repo.fork && '0' || '1' }}
         run: bash ci/tests/unit/run.sh
 
-      - name: Run the seal unit test as root
+      # Only root can make the files of another owner that some cases need. Its
+      # files go too, or the next checkout on this runner cannot remove them.
+      - name: Seal unit test as root
+        if: env.FLAVOR == 'nginx'
         env:
-          NGX_BUILD_DIR: ${{ github.workspace }}/${{ needs.resolve.outputs.nginx_dir }}
           UNIT_BUILD_DIR: ${{ runner.temp }}/seal-root-build
         run: |
-          # The wrong-owner check in test_seal.c runs only as root. Its build
-          # dir is outside the workspace and is removed here, so no root-owned
-          # file stays where later steps or checkouts look.
           rc=0
           sudo env NGX_BUILD_DIR="$NGX_BUILD_DIR" UNIT_BUILD_DIR="$UNIT_BUILD_DIR" \
             bash ci/tests/unit/test_seal.sh || rc=$?
           sudo rm -rf "$UNIT_BUILD_DIR"
           exit "$rc"
 
-  # Same 12-binary unit suite as `unit-tests` above, rebuilt and relinked
-  # under ASan+UBSan (SANITIZE=1, ci/tests/unit/run.sh) so a heap/UB defect
-  # on the merge path is caught on every PR rather than only in the weekly
-  # asan.yml soak (which exercises the SERVE path, not this suite). The
-  # nginx objects it links against are the plain (unsanitized) build-nginx
-  # artifact -- ASan's interceptors work at runtime and do not require the
-  # linked objects to be sanitizer-built themselves.
-  unit-tests-asan:
-    name: Unit tests (ASan+UBSan)
-    needs: [resolve, build-nginx, guard-suite]
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 15
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: A production build has no test directives
+        if: inputs.server == 'NGINX_VERSION'
+        run: ci/tools/guard-suite.sh production
 
-      - name: Setup build deps
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-        with:
-          packages: build-essential libssl-dev redis-server redis-tools
-
-      - name: Download nginx build
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: build-nginx
-          path: ${{ needs.resolve.outputs.nginx_dir }}
-
-      - name: Build + run unit tests under ASan+UBSan
-        env:
-          NGX_BUILD_DIR: ${{ github.workspace }}/${{ needs.resolve.outputs.nginx_dir }}
-          WORKER_CACHE_STRICT: ${{ github.event.pull_request.head.repo.fork && '0' || '1' }}
-          # Run the Lua scripts of the shared store against a real Redis.
-          SHARED_STORE_REDIS: "1"
-          SANITIZE: "1"
-        run: bash ci/tests/unit/run.sh
-
-  # ------------------------------------------------------------------ nginx e2e
-  # The full Pebble issuance/renewal suite against nginx.
-  #
-  # The angie leg used to run here too. At ~11.5 minutes per flavor it WAS the
-  # wall-clock of every PR on this repo, and the two legs cover the same module
-  # logic — angie's divergence is in the surrounding server, which build-angie
-  # already exercises with the full no-network load/serve/lifecycle/USR2 suite.
-  # The angie Pebble e2e now runs monthly in ci-deep.yml (+ workflow_dispatch),
-  # so the flavor is still fully tested, just not on the per-PR path.
-
-  # ci/tests/e2e/run-all.sh runs the suite. One job took 34 minutes, so four jobs
-  # share it: run-all.sh gives each task to exactly one shard, by the measured
-  # seconds in ci/tests/e2e/weights.tsv, and e2e-check below proves that every task
-  # ran. To change the number of shards, edit the matrix and the names in
-  # ci/tools/dependabot_automerge.py; shard-selftest.sh compares the two.
-  #
-  # Shards of one run, and of several pull requests, can land on the same host.
-  # Each takes its own block of ports before its first test (port-lane.py).
-  e2e:
-    name: e2e suite (Pebble) [nginx ${{ matrix.shard }}/${{ strategy.job-total }}]
-    needs: [resolve, build-nginx]
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","docker"]') }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup runtime deps
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
-        with:
-          packages: libpcre2-8-0
-
-      - name: Install python cryptography for the mock CAs and redis-server
+      # One test of each kind against a local ACME server. Needs docker.
+      - name: Quick e2e tests
         run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y python3-cryptography redis-server
-
-      - name: Test mock CA readiness with runner proxy settings
-        run: python3 ci/tests/e2e/test-mock-ca-readiness.py
-
-      - name: Download nginx build
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: build-nginx
-          path: ${{ needs.resolve.outputs.nginx_dir }}
-
-      - name: Run this shard of the e2e suite
-        env:
-          NGINX_DIR: ${{ needs.resolve.outputs.nginx_dir }}
-          AC_E2E_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-          AC_E2E_TIMINGS: ${{ github.workspace }}/e2e-timings.tsv
-          AC_E2E_RECORD: ${{ github.workspace }}/e2e-record.tsv
-        run: |
-          set -uo pipefail
-          NGX="$GITHUB_WORKSPACE/$NGINX_DIR"
-          # Artifacts don't preserve the exec bit.
-          chmod +x "$NGX/objs/nginx"
-          SERVER_BIN="$NGX/objs/nginx" NGX_BUILD_DIR="$NGX" FLAVOR=nginx \
-            bash ci/tests/e2e/run-all.sh
-
-      # The record says which tasks ran and how they ended, for e2e-check. The
-      # timings are the source for weights.tsv. A failing shard uploads both too;
-      # overwrite lets a rerun of one shard replace its own.
-      - name: Upload the record and the timings
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-shard-${{ matrix.shard }}
-          path: |
-            e2e-record.tsv
-            e2e-timings.tsv
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-  # A shard can only report on the tasks it was given. This job compares the
-  # records of all shards with the list run-all.sh declares: a task that is missing,
-  # ran twice or failed, or a shard without a record, makes it red. always(),
-  # because a skipped job would count as a success. The scheduled runs have no e2e.
-  e2e-check:
-    name: e2e shards complete
-    needs: [e2e]
-    if: always() && github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download the shard records
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: e2e-shard-*
-          path: e2e-records
-
-      - name: Compare the records with the declared tasks
-        env:
-          SHARDS: ${{ needs.e2e.result }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          bash ci/tests/e2e/run-all.sh --list \
-            | python3 ci/tests/e2e/shard.py check e2e-records/*/e2e-record.tsv
-          [ "$SHARDS" = success ] || { echo "::error::e2e ended as $SHARDS"; exit 1; }
+          python3 ci/tests/e2e/test-mock-ca-readiness.py
+          bash ci/tests/e2e/run-all.sh --quick

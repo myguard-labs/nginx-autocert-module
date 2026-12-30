@@ -5,7 +5,7 @@
 #   flawfinder  gate at >=4   (below 4 is risky-API grep noise; gating on it
 #                              trains everyone to --no-verify)
 #   semgrep     gate at >=WARNING with p/c + p/security-audit
-# plus cppcheck, which CI does not run and which is cheap enough locally.
+# plus cppcheck with a smaller set of checks than CI, cheap enough locally.
 #
 # If a threshold moves in that workflow, move it here in the SAME commit --
 # otherwise local-green stops predicting remote-green, which is the only

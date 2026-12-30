@@ -58,28 +58,13 @@ def check_shards():
 
 
 def check_workflow():
-    """The matrix is 1..N, and the roster names exactly these shard jobs."""
-    text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    job = text.split("\n  pqc-shard:\n")[1].split("\n  pqc-fixture:\n")[0]
+    """The matrix in the workflow is 1..N."""
+    text = (ROOT / ".github/workflows/pqc.yml").read_text(encoding="utf-8")
+    job = text.split("\n  fixture:\n")[1].split("\n  package:\n")[0]
     matrix = re.search(r"^        shard: \[([0-9, ]+)\]$", job, re.M)
     shards = [int(value) for value in matrix[1].split(",")]
     assert shards == list(range(1, len(shards) + 1)), shards
     assert "PQC_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}" in job
-    roster = (ROOT / "ci/tools/dependabot_automerge.py").read_text(encoding="utf-8")
-    listed = re.findall(r'"Experimental PQC shard \((\d+)\)"', roster)
-    assert [int(value) for value in listed] == shards, (listed, shards)
-    for name in re.findall(r"^    name: (.*PQC.*)$", text, re.M):
-        if name != "Experimental PQC shard":
-            assert f'"{name}"' in roster, ("job not in the roster", name)
-    aggregate = text.split("\n  pqc-fixture:\n")[1].split("\n  pqc-package:\n")[0]
-    for line in (
-        "    name: Experimental PQC fixture",
-        "    needs: pqc-shard",
-        "    if: ${{ always() }}",
-        "          SHARDS: ${{ needs.pqc-shard.result }}",
-        '        run: test "$SHARDS" = success',
-    ):
-        assert line in aggregate.split("\n"), line
 
 
 def main():

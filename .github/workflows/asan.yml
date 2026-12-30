@@ -1,32 +1,21 @@
-# sync-sha: e8bc2e9acb077944f33b270c436dee4c1fe83afc15d6c730e13e1055e87aa78b
-name: ASan
+# sync-sha: a486f034232979c160bff19ca3fc9b04b67d9205d86df3fcdd7bb6b09a8563e0
+name: A/UBSan
 
-# Manual ASan+UBSan soak — 30s mixed-load soak of the HTTP-01 serve path with an
-# nginx built under -fsanitize=address,undefined. Catches use-after-free / heap
-# overflow / lifetime bugs that survive a request and that NGX_DEBUG_PALLOC +
-# valgrind (see valgrind.yml) can miss because the request pool is freed whole.
-# soak.sh already writes ASan reports to logs/asan* and fails on any report; here
-# the sanitizer is compiled into the binary rather than run as an external tool.
-#
-# PR/release memory-debug coverage lives in ci-deep.yml + valgrind.yml so normal
-# pushes do not steal self-hosted runner lanes from Build & Test.
-#
-# Cadence: weekly, Sunday 03:45 UTC. Staggered against the two other scheduled
-# builder02 jobs so soaks don't pile up on the shared self-hosted pool:
-# build-test.yml's Validation tick is daily 03:17 UTC, ci-deep.yml is monthly
-# (day 2) 03:30 UTC. Weekly, not daily, because this is a from-scratch mainline
-# nginx build + ASan/UBSan compile + 30s soak on a single shared self-hosted
-# runner — daily would burn builder02 time disproportionate to the bug class
-# it catches (long-lived lifetime/UAF bugs, not per-commit regressions).
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  NGINX_VERSION: ""
+# The unit tests with ASan and UBSan. CI calls this for source changes, without the
+# slowest of them. CI Deep (`full`) runs all, and also a whole server built with both
+# sanitizers: reloads with a shared store, and a request storm.
 
 on:
-  workflow_dispatch: {}
-  schedule:
-    - cron: '45 3 * * 0'
+  workflow_call:
+    inputs:
+      full:
+        description: Also run the slow unit tests and the server tests
+        type: boolean
+        default: false
+      soak_seconds:
+        description: How long the request storm of a full run lasts
+        type: number
+        default: 600
 
 concurrency:
   group: asan-${{ github.workflow }}-${{ github.ref }}
@@ -36,70 +25,75 @@ permissions:
   contents: read
 
 jobs:
-  # ── ASan+UBSan soak — 30s mixed load, sanitizer compiled into the binary ───
-  asan-soak:
-    name: ASan+UBSan (30s soak)
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 45
+  asan:
+    name: ASan and UBSan
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 60
     steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Setup build deps + ccache
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+      - name: Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+      # nginx's own objects stay without sanitizers: its memcpy() calls of zero bytes
+      # from NULL would end the first unit test.
+      - name: Build
+        uses: ./.github/actions/build-module # zizmor: ignore[self-repository] -- actionlint rejects $/
         with:
-          packages: >-
-            build-essential ccache curl libpcre2-dev libssl-dev pkg-config wget
-            zlib1g-dev openssl python3 python3-cryptography redis-server
-          ccache-key: asan
+          flavor: nginx
+          version: ${{ env.NGINX_VERSION }}
 
-      - name: Build ASan+UBSan nginx + autocert module (dynamic, AUTOCERT_TEST=1)
-        run: bash ci/tools/ci-build.sh asan
+      - name: Install test dependencies
+        uses: ./.github/actions/setup # zizmor: ignore[self-repository] -- actionlint rejects $/
+        with:
+          packages: openssl python3-cryptography redis-server redis-tools
 
-      # The script deletes the directory of a case that passed, so the reports
-      # go to one of their own and any file there fails the step.
-      - name: Shared store reload cases under ASan+UBSan
-        run: |
-          reports="$GITHUB_WORKSPACE/asan-kv"
-          rm -rf "$reports"
-          mkdir -p "$reports"
-          cases="reload-with-master reload-single-process"
-          cases+=" reload-single-process-observer-disabled"
-          cases+=" reload-single-process-observer-reenabled"
-          cases+=" reload-single-process-in-handshake"
-          cases+=" reload-single-process-in-lookup"
-          rc=0
-          ASAN_OPTIONS="detect_leaks=1:log_path=$reports/asan" \
-          UBSAN_OPTIONS="print_stacktrace=1:log_path=$reports/ubsan" \
-          SERVER_BIN="$GITHUB_WORKSPACE/nginx-${NGINX_VERSION}/objs/nginx" \
-          CASES="$cases" \
-            bash ci/tests/e2e/shared-store-client.sh || rc=$?
-          if [ -n "$(ls -A "$reports")" ]; then
-              cat "$reports"/*
-              exit 1
-          fi
-          exit "$rc"
-
-      - name: Soak harness regression controls
+      # The strict worker cache cases need OpenSSL 3.5, which the hosted runner of a
+      # fork does not have.
+      - name: Unit tests
         env:
-          NGX_BUILD_DIR: ${{ github.workspace }}/nginx-${{ env.NGINX_VERSION }}
-        run: |
-          bash ci/tools/soak-selftest.sh \
-            "$GITHUB_WORKSPACE/nginx-${NGINX_VERSION}/objs/nginx"
+          SANITIZE: "1"
+          UNIT_QUICK: ${{ inputs.full && '0' || '1' }}
+          SHARED_STORE_REDIS: "1"
+          WORKER_CACHE_STRICT: ${{ github.event.pull_request.head.repo.fork && '0' || '1' }}
+        run: bash ci/tests/unit/run.sh
 
-      - name: ASan+UBSan soak (30s)
+      - name: Build the server with sanitizers
+        if: inputs.full
         env:
-          NGX_BUILD_DIR: ${{ github.workspace }}/nginx-${{ env.NGINX_VERSION }}
+          AC_BUILD_DIR: asan-server
+        run: |
+          ci/tools/server-source.sh nginx "$NGINX_VERSION" "$AC_BUILD_DIR"
+          bash ci/tools/ci-build.sh asan
+          # Tests also pass on a build without sanitizers.
+          nm -D "$AC_BUILD_DIR/objs/ngx_http_autocert_module.so" >symbols.txt
+          grep -q __asan_report symbols.txt
+          grep -q __ubsan_handle symbols.txt
+
+      - name: Shared store reload cases
+        if: inputs.full
+        run: ci/tools/asan-shared-store.sh asan-server
+
+      # NGX_BUILD_DIR: the first build set it to its own tree, and the server would
+      # load the module without sanitizers from there.
+      - name: The soak can fail
+        if: inputs.full
+        env:
+          NGX_BUILD_DIR: ${{ github.workspace }}/asan-server
+        run: bash ci/tools/soak-selftest.sh "$PWD/asan-server/objs/nginx"
+
+      - name: Request storm
+        if: inputs.full
+        env:
+          SECONDS_TO_SOAK: ${{ inputs.soak_seconds }}
+          NGX_BUILD_DIR: ${{ github.workspace }}/asan-server
           AC_SOAK_LOG_DIR: ${{ github.workspace }}/soak-logs
-        run: |
-          bash ci/tools/soak.sh \
-            "$GITHUB_WORKSPACE/nginx-${NGINX_VERSION}/objs/nginx" 30 4
+        run: bash ci/tools/soak.sh "$PWD/asan-server/objs/nginx" "$SECONDS_TO_SOAK" 4
 
-      # if: always() — the whole point is to capture the logs of a FAILED soak.
-      - name: Upload soak logs (sanitizer reports, error.log)
-        if: always()
+      - name: Upload the logs of the storm
+        if: ${{ always() && inputs.full }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: asan-soak-logs

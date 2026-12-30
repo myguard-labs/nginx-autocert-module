@@ -1,0 +1,8 @@
+name: ci
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          AC_TEST_PORT=18500 bash ci/tests/one.sh

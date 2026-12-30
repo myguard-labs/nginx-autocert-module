@@ -1,16 +1,16 @@
-# sync-sha: ae779b1db42609f8d7de03e5c0d4881c9e211b13c9af6140d6ce10a1ad9fd916
+# sync-sha: fafb776b62fd0ac6c18a303bc94d4cbb4059f36cb7519bc6566b84405e275f79
 name: Valgrind
 
-# Manual Valgrind memcheck lite soak — 30s soak of the HTTP-01 serve path, no
-# helgrind. PR/release coverage lives in ci-deep.yml so normal pushes do not
-# steal self-hosted runner lanes from Build & Test.
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  NGINX_VERSION: ""
+# A request storm under Memcheck and one under Helgrind. Only in CI Deep. Memcheck
+# also finds the leaks and the reads of uninitialised memory that the ASan job does
+# not look for; Helgrind the races between the threads and workers.
 
 on:
-  workflow_dispatch: {}
+  workflow_call:
+    inputs:
+      soak_seconds:
+        type: number
+        default: 600
 
 concurrency:
   group: valgrind-${{ github.workflow }}-${{ github.ref }}
@@ -20,37 +20,56 @@ permissions:
   contents: read
 
 jobs:
-  # ── Short memcheck soak — 30s, no helgrind (helgrind = deep only) ─────────
-  memcheck-lite:
-    name: Memcheck lite (30s soak)
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","builder02","lxc"]') }}
-    timeout-minutes: 45
+  soak:
+    name: ${{ matrix.tool }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tool: Memcheck
+            switch: USE_VALGRIND
+            port: '18289'
+          - tool: Helgrind
+            switch: USE_HELGRIND
+            port: '18290'
     steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Setup build deps + ccache
-        uses: ./.github/actions/setup  # zizmor: ignore[self-repository] actionlint rejects $/ (actionlint#711)
+      - name: Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+      - name: Setup build deps
+        uses: ./.github/actions/setup # zizmor: ignore[self-repository] -- actionlint rejects $/
         with:
           packages: >-
             build-essential ccache curl libpcre2-dev libssl-dev pkg-config
             valgrind wget zlib1g-dev
           ccache-key: valgrind
 
-      - name: Build debug nginx + autocert module (dynamic, AUTOCERT_TEST=1)
+      - name: The suppressions hide no thread race
+        if: matrix.tool == 'Helgrind'
+        run: bash ci/tools/helgrind-selftest.sh
+
+      - name: Build debug nginx and module
         run: bash ci/tools/ci-build.sh valgrind
 
-      - name: Memcheck soak (30s)
+      # soak.sh passes the suppressions and --error-exitcode=99, and fails without
+      # a report of Valgrind.
+      - name: Request storm
         env:
-          USE_VALGRIND: "1"
-          NGX_BUILD_DIR: ${{ github.workspace }}/nginx-${{ env.NGINX_VERSION }}
+          SWITCH: ${{ matrix.switch }}
+          AC_SOAK_PORT: ${{ matrix.port }}
+          SECONDS_TO_SOAK: ${{ inputs.soak_seconds }}
         run: |
-          bash ci/tools/soak.sh \
-            "$GITHUB_WORKSPACE/nginx-${NGINX_VERSION}/objs/nginx" 30 4
+          export "$SWITCH=1"
+          bash ci/tools/soak.sh "$PWD/nginx-$NGINX_VERSION/objs/nginx" "$SECONDS_TO_SOAK" 4
 
-      - name: Worker cache disconnect and single-process reload
+      - name: Worker cache, disconnect and reload in a single process
+        if: matrix.tool == 'Memcheck'
         env:
           SERVER_BIN: ${{ github.workspace }}/nginx-${{ env.NGINX_VERSION }}/objs/nginx
           NGX_BUILD_DIR: ${{ github.workspace }}/nginx-${{ env.NGINX_VERSION }}

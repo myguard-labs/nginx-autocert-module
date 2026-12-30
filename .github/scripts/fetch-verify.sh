@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# sync-sha: 6e84b7c8cb73f9c86aa7362a7aa923b82eea4044d86a1987f20854d576975279
-# fetch-verify.sh URL EXPECTED_SHA256 OUTFILE
+# sync-sha: 64148dbc394f8f2fd1082b8a2ac3cf0a8345945382abc4641d4598d6df10ffd6
+# fetch-verify.sh URL EXPECTED_SHA256 OUTFILE [nginx|angie]
 #
 # Download URL to OUTFILE and verify its sha256 against EXPECTED_SHA256.
 # On mismatch: print the actual sha and exit 1 (fails the CI job — a changed
 # or tampered upstream archive never reaches the build).
 #
-# Pass EXPECTED_SHA256="-" to skip verification and just print the computed
-# sha (used by bump.yml to harvest fresh hashes for a version bump).
+# Pass EXPECTED_SHA256="-" with an upstream name to authenticate the archive
+# against its pinned release key and print the computed sha (used by bump.yml to
+# harvest digests for a version bump). The sha256 pin only proves that a later
+# build gets the bytes the bump saw; the signature is what says those bytes came
+# from upstream. Without it the bump would pin whatever the mirror served.
+#
+# WHEN UPSTREAM CHANGES SIGNER the bump fails with "signer not allowed". nginx
+# has done so several times. Check the new key against https://nginx.org/en/pgp_keys.html
+# or https://angie.software/keys/, export it to release-keys/<name>.gpg and
+# replace the fingerprint below in the same reviewed commit.
 #
 # If OUTFILE already exists with the right sha (warm actions/cache hit) the
 # download is skipped — the sha check still runs, so a poisoned cache is caught.
@@ -16,6 +24,12 @@ set -euo pipefail
 url="${1:?usage: fetch-verify.sh URL SHA256 OUTFILE}"
 want="${2:?missing expected sha256}"
 out="${3:?missing output path}"
+
+# Refuse unsupported initial URLs even on a cache hit.
+case "$url" in
+  https://*) ;;
+  *) echo "::error::HTTPS URL required: $url" >&2; exit 1 ;;
+esac
 
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 
@@ -29,8 +43,52 @@ fi
 echo "downloading: $url" >&2
 # -f: fail on HTTP errors; -S: show errors; -L: follow redirects; retries.
 # --connect-timeout/--max-time: a stalled upstream must not hold a runner open.
-curl -fSL --retry 3 --retry-delay 2 \
+curl --disable --proto '=https' --proto-redir '=https' -fSL --retry 3 --retry-delay 2 --retry-all-errors \
   --connect-timeout 30 --max-time 300 -o "$out" "$url"
+
+if [ "$want" = "-" ]; then
+  # Only reviewed repository keys are eligible. Never fetch keys at runtime or
+  # use the caller's keyring/configuration/keyservers to establish trust.
+  case "${4:-}" in
+    nginx) fingerprint=43387825DDB1BB97EC36BA5D007C8D7C15D87369 ;;
+    angie) fingerprint=EB8EAF3D4EF1B1ECF34865A2617AB978CB849A76 ;;
+    *) echo "::error::hash harvest requires nginx or angie release trust" >&2; exit 1 ;;
+  esac
+  key="$(dirname "${BASH_SOURCE[0]}")/release-keys/$4.gpg"
+  verify_dir="$(mktemp -d)"
+  trap 'rm -rf "$verify_dir"' EXIT
+  # mktemp's private directory also isolates gpg's trustdb and keyring.
+  gpg_opts=(--no-options --homedir "$verify_dir" --batch --no-tty
+    --no-auto-key-retrieve --auto-key-locate clear)
+  if ! gpg "${gpg_opts[@]}" --import "$key" >&2; then
+    echo "::error::release key unavailable for $4" >&2
+    exit 1
+  fi
+  curl --disable --proto '=https' --proto-redir '=https' -fSL --retry 3 --retry-delay 2 --retry-all-errors \
+    --connect-timeout 30 --max-time 300 -o "$verify_dir/release.asc" "$url.asc"
+  if ! gpg "${gpg_opts[@]}" --status-fd 1 --verify "$verify_dir/release.asc" "$out" \
+    > "$verify_dir/status"; then
+    echo "::error::release signature verification failed for $url" >&2
+    exit 1
+  fi
+  # gpg can return zero and emit VALIDSIG alongside an expired/revoked key
+  # status. Reject those statuses explicitly before accepting signer identity.
+  if ! awk '
+    $1 == "[GNUPG:]" && $2 ~ /^(EXPSIG|EXPKEYSIG|REVKEYSIG|KEYEXPIRED|SIGEXPIRED|KEYREVOKED)$/ { exit 1 }
+  ' "$verify_dir/status"; then
+    echo "::error::release signature is expired or revoked for $url" >&2
+    exit 1
+  fi
+  # VALIDSIG binds a signing subkey to its validated full primary fingerprint.
+  # GOODSIG/key IDs/issuer packets alone do not authenticate an allowed signer.
+  if ! awk -v want="$fingerprint" '
+    $1 == "[GNUPG:]" && $2 == "VALIDSIG" && $NF == want { valid++ }
+    END { exit (valid != 1) }
+  ' "$verify_dir/status"; then
+    echo "::error::release signature signer not allowed for $4" >&2
+    exit 1
+  fi
+fi
 
 got="$(sha_of "$out")"
 if [ "$want" = "-" ]; then

@@ -72,7 +72,7 @@ lint_workflow_policy() {
     tmp=$(mktemp -d) || die "mktemp failed"
     # shellcheck disable=SC2064  # tmp is local: expand it now
     trap "rm -rf -- '$tmp'" EXIT
-    git -C "$root" ls-files -z -- .github \
+    git -C "$root" ls-files -z -- .github ci/tools \
         | git -C "$root" checkout-index -z --stdin --prefix="$tmp/" \
         || die "cannot read the index"
     WORKFLOW_POLICY_ROOT="$tmp" python3 "$root/ci/linter/workflow_policy.py" "$1"
