@@ -252,6 +252,43 @@ challenge "unset, other 443 listener does not list the name" tls-alpn-01 none \
 challenge "explicit tls-alpn-01, shadowed name" tls-alpn-01 none \
 	"autocert_challenge tls-alpn-01; $quiet $on443"
 
+# "*.a.example.com" first makes nginx drop ".a.example.com" and every later
+# "a.example.com": the default server then gets the name.
+busy="server { listen 443 ssl; server_name *.a.example.com; $own }
+	server { listen 443 ssl; server_name .a.example.com; $own }
+	server { listen 443 ssl; server_name a.example.com; autocert on; }"
+challenge "unset, every entry of a name conflicts, default answers" tls-alpn-01 none \
+	"server { listen 443 ssl default_server; server_name b.example.com; autocert on; } $busy"
+challenge "unset, every entry of a name conflicts, default does not" http-01 \
+	routed=a.example.com+no80 \
+	"server { listen 443 ssl default_server; server_name b.example.com; $own } $busy"
+
+# Many names listed twice on one address: the choice must not build a table of
+# all of them for every name.  Four times the names must not cost eight times as
+# long (a table per name costs about sixteen); the fastest of three runs counts.
+config_us() {
+	local n="$1" names best=0 start us
+	names=$(seq -f 'n%g.example.com' 1 "$n" | tr '\n' ' ')
+	write_config "server_names_hash_max_size 65536; server_names_hash_bucket_size 128;
+	server { listen 443 ssl; server_name $names; autocert on; }
+	server { listen 443 ssl; server_name $names; ssl_reject_handshake on; }"
+	for _ in 1 2 3; do
+		start=${EPOCHREALTIME/[^0-9]/}
+		config_test || return 1
+		us=$((${EPOCHREALTIME/[^0-9]/} - start))
+		if [ "$best" -eq 0 ] || [ "$us" -lt "$best" ]; then best=$us; fi
+	done
+	[ "$(count "$FALLBACK_NOTICE")" -eq 0 ] || return 1
+	echo "$best"
+}
+if few=$(config_us 1000) && many=$(config_us 4000); then
+	echo "names listed twice: 1000 take ${few} us, 4000 take ${many} us"
+	[ "$many" -lt $((8 * few)) ] ||
+		fail "4000 names listed twice take ${many} us, 1000 take ${few} us"
+else
+	fail "names listed twice: config rejected or http-01 chosen"
+fi
+
 # The CA sends the reverse name of an IP address as SNI, so the server on port
 # 443 that nginx picks for that name decides (the default server unless a
 # server_name matches it), not the server that has the address as name.
