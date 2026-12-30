@@ -10,8 +10,8 @@
  * loop, with an openat/fstat/read per entry — from BOTH init_process and the
  * relock handler. On a large multi-tenant store that stalls worker 0 at
  * exactly the moment an operator reloads. The walk is now bounded: at most
- * NGX_AUTOCERT_SEED_CHUNK entries per event-loop tick, then a 0 ms yield,
- * resuming from the live DIR* cursor.
+ * NGX_AUTOCERT_SEED_CHUNK entries per event-loop iteration, then a posted-next
+ * yield, resuming from the live DIR* cursor (test_seed_pass.c runs that yield).
  *
  * The correctness risk a chunked walk introduces is that the ENTRY SET it
  * visits stops matching the one-shot walk's — an entry dropped at a chunk
@@ -68,8 +68,7 @@
  * than a link; it is locked to production code, with no copy drift.
  *
  * WHAT THIS DOES NOT COVER: ngx_autocert_runtime_seed_step()'s wrapper around
- * the loop — the shutdown guard, the per-tick config re-fetch and the
- * ngx_add_timer re-arm — and the shm half of each entry's decision
+ * the loop (see test_seed_pass.c) and the shm half of each entry's decision
  * (ngx_autocert_name_is_config / ngx_autocert_name_due /
  * ngx_autocert_requests_ensure), which sits behind the loop's handler hook in
  * the driver's ngx_autocert_seed_restore_entry(). Those need a live cycle, an

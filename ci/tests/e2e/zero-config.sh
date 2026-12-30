@@ -97,7 +97,8 @@ ZONE_CLASH='"autocert_tls_alpn" is already'
 # messages: none, or fallback, magnolia, only80 and no80 joined with "+". The
 # fallback notice names no server; fallback=<name> wants it to name that server
 # name, and ip=<address> wants the notice about the server that answers for that
-# address.
+# address. routed=<name> wants the notice that port 443 gives that name to
+# another server.
 challenge() {
 	local label="$1" want="$2" message="$3" body="$4" got=http-01
 	local fallback=0 only80=0 no80=0 named='' part
@@ -128,6 +129,10 @@ challenge() {
 		fallback=*)
 			fallback=1
 			named="using http-01 because server name \"${part#*=}\" has no \"listen 443 ssl\" in a server with autocert on; set \"autocert_challenge\" to choose another challenge (server in "
+			;;
+		routed=*)
+			fallback=1
+			named="using http-01 because server name \"${part#*=}\" is routed on port 443 to a server with autocert off or \"ssl_reject_handshake on\"; set \"autocert_challenge\" to choose another challenge (server in "
 			;;
 		ip=*)
 			fallback=1
@@ -223,6 +228,29 @@ if [[ $("$SERVER_BIN" -V 2>&1) == *--with-http_v3_module* ]]; then
 else
 	echo "SKIP 443 quic: built without --with-http_v3_module"
 fi
+
+# nginx gives a name that several servers list to one of them only.
+shadow='server { listen 443 ssl; server_name a.example.com; ssl_reject_handshake on; }'
+quiet="server { listen 443 ssl; server_name a.example.com; $own }"
+challenge "unset, name shadowed by an earlier server with autocert off" http-01 \
+	routed=a.example.com+no80 "$quiet $on443"
+challenge "unset, name shadowed by an earlier .name" http-01 routed=a.example.com+no80 \
+	"server { listen 443 ssl; server_name .a.example.com; $own } $on443"
+challenge "unset, name shadowed by an earlier rejecting server" http-01 \
+	routed=a.example.com+no80 "$shadow $on443"
+challenge "unset, later server with autocert off does not shadow" tls-alpn-01 none \
+	"$on443 $quiet"
+challenge "unset, default_server with autocert off does not shadow" tls-alpn-01 none \
+	"$on443 server { listen 443 ssl default_server; server_name b.example.com; $own }"
+challenge "unset, name shadowed on one of two 443 listeners" http-01 \
+	routed=a.example.com+no80 \
+	"server { listen 127.0.0.1:443 ssl; server_name a.example.com; $own }
+	server { listen 127.0.0.1:443 ssl; listen 127.0.0.2:443 ssl; $on }"
+challenge "unset, other 443 listener does not list the name" tls-alpn-01 none \
+	"server { listen 127.0.0.1:443 ssl; server_name b.example.com; $own }
+	server { listen 127.0.0.2:443 ssl; $on }"
+challenge "explicit tls-alpn-01, shadowed name" tls-alpn-01 none \
+	"autocert_challenge tls-alpn-01; $quiet $on443"
 
 # The CA sends the reverse name of an IP address as SNI, so the server on port
 # 443 that nginx picks for that name decides (the default server unless a

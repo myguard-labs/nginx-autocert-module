@@ -1934,6 +1934,11 @@ watch_done(void *data, ngx_uint_t n, ngx_autocert_shared_answer_t *answers)
         CHECK(answers[i].name.len < sizeof(seen->names[i])
               && answers[i].keyauth.len < sizeof(seen->keyauth[i]),
               "watch returned oversized fields");
+        /* A length that takes in a NUL would pass the strcmp() checks. */
+        CHECK(memchr(answers[i].name.data, '\0', answers[i].name.len) == NULL
+              && memchr(answers[i].keyauth.data, '\0',
+                        answers[i].keyauth.len) == NULL,
+              "watch returned a field with a NUL inside its length");
         snprintf(seen->names[i], sizeof(seen->names[i]), "%.*s",
                  (int) answers[i].name.len, (char *) answers[i].name.data);
         snprintf(seen->keyauth[i], sizeof(seen->keyauth[i]), "%.*s",

@@ -1,0 +1,9 @@
+name: Weekly
+"on":
+  schedule:
+    - cron: '0 4 * * 1'
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: 'true'

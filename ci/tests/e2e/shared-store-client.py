@@ -738,7 +738,10 @@ def test_count_range(run):
         path.write_text(f"""{module}
 pid {run.dir}/nginx.pid;
 events {{}}
-http {{ autocert_test_kv host={LIVE} {option}; }}
+http {{
+    autocert_ca https://127.0.0.1:1/directory;  # no server orders: never used
+    autocert_test_kv host={LIVE} {option};
+}}
 """)
         proc = subprocess.run(
             (SERVER, "-t", "-p", run.dir, "-e", "stderr", "-c", str(path)),
@@ -756,7 +759,7 @@ http {{ autocert_test_kv host={LIVE} {option}; }}
                 proc.stderr,
             )
         else:
-            diagnostic = f'"autocert_test_kv" directive {why} in {path}:4'
+            diagnostic = f'"autocert_test_kv" directive {why} in {path}:6'
             expect(diagnostic in proc.stderr, proc.stderr)
 
 
@@ -769,7 +772,10 @@ def test_port_range(run):
         path.write_text(f"""{module}
 pid {run.dir}/nginx.pid;
 events {{}}
-http {{ autocert_test_kv host={LIVE} {option}; }}
+http {{
+    autocert_ca https://127.0.0.1:1/directory;  # no server orders: never used
+    autocert_test_kv host={LIVE} {option};
+}}
 """)
         proc = subprocess.run(
             (SERVER, "-t", "-p", run.dir, "-e", "stderr", "-c", str(path)),

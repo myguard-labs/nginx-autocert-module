@@ -79,7 +79,7 @@ so they cannot be required checks.
 | `valgrind.yml` | manual | kept off pull requests so it does not occupy the shared runners |
 | `asan.yml` | weekly, manual | weekly because it builds from scratch on a shared runner |
 | `bump.yml` | weekly, manual | not a gate: it proposes new version pins |
-| `notify-scheduled-failure.yml` | after a scheduled `build-test.yml` run fails | separate, so pull request jobs never get `issues: write` |
+| `notify-scheduled-failure.yml` | after a watched scheduled run fails | separate, so pull request jobs never get `issues: write` |
 | `dependabot-automerge.yml` | every 30 minutes, manual | verifies dependency updates; never merges |
 
 Pull requests from forks run on GitHub-hosted runners. The self-hosted runners
@@ -117,6 +117,8 @@ On every change it runs:
   timeouts for slow clients, QUIC cases, and the HTTP-01 authority check.
 - **Unit tests**, once plain and once with ASan and UBSan, so that sanitizer
   findings show on the pull request and not only in the weekly soak.
+  Both jobs install a Redis server and set `SHARED_STORE_REDIS=1`, so the Lua
+  scripts of the shared store run against it. Without Redis the job fails.
 - **End-to-end tests** of nginx against the Pebble test CA. The cases run one
   after another because their port ranges overlap.
 
@@ -133,8 +135,10 @@ a second run of the HTTP-01 authority test with `autocert on` also set on the
 comparison server (`AC_AUTHORITY_AUTOCERT_ON=1`). Its "must not leak"
 assertions then have to flip, which shows that they are wired to something.
 
-Local equivalent: `bash ci/tests/unit/run.sh` (add `SANITIZE=1` for ASan and
-UBSan), `bash ci/tests/e2e/run-all.sh` with `SERVER_BIN` set (needs Docker for Pebble).
+Local equivalent: `bash ci/tests/unit/run.sh` (add `SHARED_STORE_REDIS=1` to
+run the Lua scripts, which needs `redis-server`; add `SANITIZE=1` for ASan and
+UBSan), `bash ci/tests/e2e/run-all.sh` with `SERVER_BIN` set (needs Docker for
+Pebble).
 
 ## `security-scanners.yml`
 
@@ -239,8 +243,9 @@ Neither run covers more than the paths it drives.
   `GITHUB_TOKEN` cannot open pull requests there. Preview locally with
   `--dry-run`.
 - `notify-scheduled-failure.yml` opens or comments on an issue labelled
-  `ci-scheduled-failure` when a scheduled "Build & Test" run fails or times
-  out.
+  `ci-scheduled-failure` when a scheduled run of a watched workflow fails or
+  times out. The watched list is in the workflow file; see
+  [.github/CI.md](../.github/CI.md#notifications).
 - `dependabot-automerge.yml` verifies pending updates of pinned actions and,
   when enabled, repairs their sync stamps. It never merges. The reason is in
   [.github/CI.md](../.github/CI.md). Its tool is
@@ -252,6 +257,7 @@ Neither run covers more than the paths it drives.
 [ci/linter/README.md](../ci/linter/README.md) lists each checker. Besides
 general linters there are checks of rules that only this repository knows:
 runner labels, port ranges, triggers and secrets of reusable workflows,
+reporting of scheduled failures,
 documentation drift and sync stamps. Shared files under `.github/` carry a
 content hash (`ci/tools/sync-stamp.sh`) so that drift from the common project
 skeleton is visible.

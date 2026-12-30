@@ -365,8 +365,36 @@ static int                          ngx_autocert_lock_fd = -1;
 #endif
 
 static ngx_event_t                  ngx_autocert_relock_timer;
+
+#define NGX_AUTOCERT_LOCK_ERRORS  8
+
+/* The step of taking the lock that failed; with its errno it names an error. */
+typedef enum {
+    NGX_AUTOCERT_LOCK_PATH,
+    NGX_AUTOCERT_LOCK_DIR,
+    NGX_AUTOCERT_LOCK_STAT,
+    NGX_AUTOCERT_LOCK_DIR_MODE,
+    NGX_AUTOCERT_LOCK_OWNER,
+    NGX_AUTOCERT_LOCK_MUTEX_PATH,       /* win32 mutex, one per failure */
+    NGX_AUTOCERT_LOCK_MUTEX_NAME,
+    NGX_AUTOCERT_LOCK_MUTEX_UTF16,
+    NGX_AUTOCERT_LOCK_MUTEX_CREATE,
+    NGX_AUTOCERT_LOCK_MUTEX_WAIT,
+    NGX_AUTOCERT_LOCK_OPEN,
+    NGX_AUTOCERT_LOCK_FLOCK
+} ngx_autocert_lock_step_e;
+
+typedef struct {
+    ngx_autocert_lock_step_e  step;
+    ngx_err_t                 err;
+    ngx_msec_t                at;       /* when it was last logged */
+} ngx_autocert_lock_error_t;
+
+/* The failure of this attempt, and the ones logged lately. */
+static ngx_autocert_lock_error_t    ngx_autocert_lock_error;
+static ngx_autocert_lock_error_t
+    ngx_autocert_lock_errors[NGX_AUTOCERT_LOCK_ERRORS];
 static ngx_uint_t                   ngx_autocert_lock_error_logged;
-static ngx_msec_t                   ngx_autocert_lock_error_at;
 
 #if (NGX_WIN32)
 /*
@@ -376,6 +404,9 @@ static ngx_msec_t                   ngx_autocert_lock_error_at;
  * that would open a window where two workers could both hold it briefly.
  */
 static HANDLE                       ngx_autocert_win32_mutex = NULL;
+
+static ngx_log_t *ngx_autocert_lock_log(ngx_log_t *log,
+    ngx_autocert_lock_step_e step, ngx_err_t err);
 #endif
 
 
@@ -3389,8 +3420,11 @@ ngx_autocert_shared_gate(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 
     if (ngx_autocert_shared_tell(&ngx_autocert_shared_told.order)) {
         ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
-                      "autocert: shared store is down, ordering \"%V\" "
-                      "without a claim", &order->domain);
+                      rc == NGX_AUTOCERT_SHARED_FOREIGN
+                      ? "autocert: the record in the shared store cannot be "
+                        "opened, ordering \"%V\" without a claim"
+                      : "autocert: shared store is down, ordering \"%V\" "
+                        "without a claim", &order->domain);
     }
 
     return NGX_DONE;
@@ -5796,20 +5830,21 @@ ngx_autocert_seed_walk_chunk(ngx_autocert_dir_t *dh, int cfd,
  */
 static ngx_autocert_dir_t          *ngx_autocert_seed_dh;
 static int                          ngx_autocert_seed_cfd = -1;
-static ngx_event_t                  ngx_autocert_seed_timer;
+static ngx_event_t                  ngx_autocert_seed_event;
 static ngx_uint_t                   ngx_autocert_seed_key_type;
 
 
 /*
  * Release the walk. Idempotent, and safe to call when no walk is in flight.
- * Cancels the resume timer first so a stop from inside teardown cannot leave
- * a timer pointing at a freed cycle, then drops the DIR* (which closes cfd).
+ * Removes the posted resume event first so a stop from inside teardown cannot
+ * leave an event pointing at a freed cycle, then drops the DIR* (which closes
+ * cfd).
  */
 static void
 ngx_autocert_runtime_seed_stop(void)
 {
-    if (ngx_autocert_seed_timer.timer_set) {
-        ngx_del_timer(&ngx_autocert_seed_timer);
+    if (ngx_autocert_seed_event.posted) {
+        ngx_delete_posted_event(&ngx_autocert_seed_event);
     }
 
     if (ngx_autocert_seed_dh != NULL) {
@@ -5855,7 +5890,12 @@ ngx_autocert_runtime_seed_stop(void)
  * synchronously, inline on worker 0's event loop, from BOTH callers. On a
  * large multi-tenant store that stalls worker 0 at exactly the moment an
  * operator reloads. It now processes at most NGX_AUTOCERT_SEED_CHUNK entries
- * per tick and yields with a 0 ms timer, resuming from the live DIR* cursor.
+ * per event-loop iteration and yields with a posted-next event, resuming from
+ * the live DIR* cursor. A 0 ms timer does not yield: a handler that re-adds one
+ * is expired again in the same ngx_event_expire_timers() pass. The posted-next
+ * queue runs after the next poll, without the delay a 1 ms timer would add to
+ * every chunk and without depending on the cached clock. A posted event does
+ * not keep an exiting worker alive; the teardown paths remove it.
  * Per-entry decisions, their ordering-independence and their logging are
  * byte-identical to the one-shot walk — only WHEN each entry is visited
  * changes.
@@ -5938,21 +5978,19 @@ ngx_autocert_runtime_seed(ngx_cycle_t *cycle)
       ? ((ngx_uint_t *) acf.cert_key_types->elts)[0]
       : NGX_HTTP_AUTOCERT_KEY_P256;
 
-    ngx_memzero(&ngx_autocert_seed_timer, sizeof(ngx_event_t));
-    ngx_autocert_seed_timer.handler = ngx_autocert_runtime_seed_step;
-    ngx_autocert_seed_timer.data = cycle;
-    ngx_autocert_seed_timer.log = cycle->log;
-    /* never pin a shutting-down worker */
-    ngx_autocert_seed_timer.cancelable = 1;
+    ngx_memzero(&ngx_autocert_seed_event, sizeof(ngx_event_t));
+    ngx_autocert_seed_event.handler = ngx_autocert_runtime_seed_step;
+    ngx_autocert_seed_event.data = cycle;
+    ngx_autocert_seed_event.log = cycle->log;
 
     /*
-     * Run the first chunk inline rather than only arming the timer. On a small
+     * Run the first chunk inline rather than only posting the event. On a small
      * store (the overwhelmingly common case) the whole walk then completes
      * before this function returns, exactly as the one-shot version did — no
-     * behavioural change and no wasted timer dispatch. Only a store larger
+     * behavioural change and no wasted event dispatch. Only a store larger
      * than one chunk pays for a yield.
      */
-    ngx_autocert_runtime_seed_step(&ngx_autocert_seed_timer);
+    ngx_autocert_runtime_seed_step(&ngx_autocert_seed_event);
 }
 
 
@@ -6022,8 +6060,9 @@ ngx_autocert_seed_restore_entry(void *data, ngx_str_t *host)
 
 /*
  * One chunk of the A6 seed walk. Processes up to NGX_AUTOCERT_SEED_CHUNK
- * entries from the live DIR* cursor, then either re-arms at 0 ms (more
- * entries pending) or stops and releases the walk (enumeration exhausted).
+ * entries from the live DIR* cursor, then either posts itself for the next
+ * event-loop iteration (more entries pending) or stops and releases the walk
+ * (enumeration exhausted).
  */
 static void
 ngx_autocert_runtime_seed_step(ngx_event_t *ev)
@@ -6034,7 +6073,7 @@ ngx_autocert_runtime_seed_step(ngx_event_t *ev)
     u_char                   hostbuf[NGX_AUTOCERT_REQUEST_NAME_MAX];
 
     if (ngx_autocert_seed_dh == NULL) {
-        return;                          /* no walk in flight (stale timer) */
+        return;                          /* no walk in flight (stale event) */
     }
 
     /*
@@ -6098,11 +6137,10 @@ ngx_autocert_runtime_seed_step(ngx_event_t *ev)
 
     /*
      * Chunk budget spent with entries still pending: yield to the event loop
-     * and resume from the DIR* cursor on the next tick. 0 ms (not 1) so the
-     * walk continues on the very next loop iteration — this is a fairness
-     * yield, not a delay.
+     * and resume from the DIR* cursor on the next loop iteration, after I/O
+     * has been polled and timers expired.
      */
-    ngx_add_timer(&ngx_autocert_seed_timer, 0);
+    ngx_post_event(&ngx_autocert_seed_event, &ngx_posted_next_events);
 }
 
 
@@ -6140,7 +6178,10 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
 
     canon = ngx_autocert_win32_canon_store_path(dfd, log);
     if (canon == NULL) {
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+        err = ngx_errno;
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_PATH, err), err,
                       "autocert: could not canonicalize store dir path "
                       "for singleton mutex name");
         return NGX_ERROR;
@@ -6151,7 +6192,9 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
     ngx_free(canon);
 
     if (rc != 0) {
-        ngx_log_error(NGX_LOG_ERR, log, err,
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_NAME, err), err,
                       "autocert: could not build singleton mutex name");
         return NGX_ERROR;
     }
@@ -6159,16 +6202,22 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
     n = MultiByteToWideChar(CP_UTF8, 0, name, -1, wname,
                              (int) (sizeof(wname) / sizeof(wname[0])));
     if (n <= 0) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        err = GetLastError();
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_UTF16, err), 0,
                       "autocert: could not convert singleton mutex name "
                       "\"%s\" to UTF-16, GetLastError=%ui",
-                      name, (ngx_uint_t) GetLastError());
+                      name, (ngx_uint_t) err);
         return NGX_ERROR;
     }
 
     h = ngx_autocert_win32_mutex_open_and_wait(wname, &wait_rc);
     if (h == NULL) {
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+        err = ngx_errno;
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_CREATE, err), err,
                       "autocert: CreateMutexW(\"%s\") failed", name);
         return NGX_ERROR;
     }
@@ -6187,7 +6236,9 @@ ngx_autocert_win32_driver_trylock(int dfd, ngx_log_t *log)
                                * overwrite the thread's last-error */
 
         CloseHandle(h);
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log,
+                          NGX_AUTOCERT_LOCK_MUTEX_WAIT, err), 0,
                       "autocert: WaitForSingleObject on singleton mutex "
                       "\"%s\" failed, GetLastError=%ui",
                       name, (ngx_uint_t) err);
@@ -6292,12 +6343,66 @@ ngx_autocert_win32_driver_unlock(ngx_log_t *log)
 #endif /* NGX_WIN32 */
 
 /*
+ * The slot of the logged errors that matches the failure of this attempt, or
+ * NULL. *mute is set while that slot is younger than NGX_AUTOCERT_RELOCK_LOG.
+ */
+static ngx_autocert_lock_error_t *
+ngx_autocert_lock_error_find(ngx_uint_t *mute)
+{
+    ngx_uint_t                  i;
+    ngx_autocert_lock_error_t  *e;
+
+    *mute = 0;
+
+    for (i = 0; i < ngx_autocert_lock_error_logged; i++) {
+        e = &ngx_autocert_lock_errors[i];
+
+        if (e->step == ngx_autocert_lock_error.step
+            && e->err == ngx_autocert_lock_error.err)
+        {
+            *mute = ngx_current_msec - e->at < NGX_AUTOCERT_RELOCK_LOG;
+            return e;
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * Record the step and errno of a failure where it is logged. Returns the log
+ * to write it to: a muted copy of `log` if the same error was logged lately.
+ */
+static ngx_log_t *
+ngx_autocert_lock_log(ngx_log_t *log, ngx_autocert_lock_step_e step,
+    ngx_err_t err)
+{
+    static ngx_log_t  muted;
+    ngx_uint_t        mute;
+
+    ngx_autocert_lock_error.step = step;
+    ngx_autocert_lock_error.err = err;
+
+    (void) ngx_autocert_lock_error_find(&mute);
+
+    if (!mute) {
+        return log;
+    }
+
+    muted = *log;
+    muted.log_level = NGX_LOG_STDERR;
+
+    return &muted;
+}
+
+
+/*
  * Try to acquire the interprocess singleton lock: open (creating) the lock file
  * in the store dir and take a non-blocking exclusive flock. Returns NGX_OK if
  * this process now holds it, NGX_AGAIN if another process holds it (retry
  * later), NGX_DECLINED if nothing is configured, NGX_ERROR on any other failure
  * (can't build path / open failed for a reason other than contention; retry
- * later, more slowly). Failures go to `log`, which the caller may mute.
+ * later, more slowly). Failures go to `log` through ngx_autocert_lock_log().
  *
  * The fd is kept open for the driver's lifetime (the lock lives as long as an
  * open fd holding it); exit_process / a crash closes it and the kernel
@@ -6312,6 +6417,9 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
     u_char               path[NGX_MAX_PATH];
     int                  bfd;
     ngx_err_t            err;
+    ngx_autocert_stat_t  st;
+
+    ngx_autocert_lock_step_e  step;
 
     if (ngx_autocert_lock_fd != -1) {
         return NGX_OK;                      /* already held */
@@ -6322,7 +6430,8 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
     }
 
     if (acf.path.len >= NGX_MAX_PATH) {
-        ngx_log_error(NGX_LOG_ERR, log, 0,
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_PATH, 0), 0,
                       "autocert: store path too long");
         return NGX_ERROR;
     }
@@ -6336,8 +6445,11 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
 
     bfd = ngx_autocert_open_dir_path((char *) path, 1, 0700);
     if (bfd == -1) {
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
-                      "autocert: cannot open/create store dir \"%s\"", path);
+        err = ngx_errno;
+        ngx_log_error(NGX_LOG_ERR,
+                      ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_DIR, err),
+                      err, "autocert: cannot open/create store dir \"%s\"",
+                      path);
         return NGX_ERROR;
     }
 
@@ -6348,7 +6460,20 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
      * would otherwise be adopted silently, letting that user plant or swap
      * certificate material underneath us. Refuse before taking the lock.
      */
-    if (ngx_autocert_check_owner_mode(bfd, log, "store directory", 0)
+    /* The check logs its own refusal, so tell which one it can be first. */
+    err = 0;
+    if (ngx_autocert_fstat(bfd, &st) == -1) {
+        err = ngx_errno;
+        step = NGX_AUTOCERT_LOCK_STAT;
+
+    } else {
+        step = (st.st_mode & (S_IWGRP | S_IWOTH)) ? NGX_AUTOCERT_LOCK_DIR_MODE
+                                                  : NGX_AUTOCERT_LOCK_OWNER;
+    }
+
+    if (ngx_autocert_check_owner_mode(bfd,
+                                      ngx_autocert_lock_log(log, step, err),
+                                      "store directory", 0)
         != NGX_OK)
     {
         (void) ngx_autocert_close(bfd);
@@ -6384,6 +6509,7 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
     err = (ngx_autocert_lock_fd == -1) ? ngx_errno : 0;
     (void) ngx_autocert_close(bfd);
     if (ngx_autocert_lock_fd == -1) {
+        log = ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_OPEN, err);
         ngx_log_error(NGX_LOG_ERR, log, err,
                       "autocert: open lock file in store \"%s\" failed", path);
 #if (NGX_WIN32)
@@ -6411,7 +6537,9 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
             ngx_autocert_lock_fd = -1;
             return NGX_AGAIN;
         }
-        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+        err = ngx_errno;
+        log = ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_FLOCK, err);
+        ngx_log_error(NGX_LOG_ERR, log, err,
                       "autocert: flock() lock file \"%s\" failed", path);
         (void) ngx_autocert_close(ngx_autocert_lock_fd);
         ngx_autocert_lock_fd = -1;
@@ -6476,28 +6604,17 @@ ngx_autocert_driver_arm(ngx_cycle_t *cycle)
 
 /*
  * Take the singleton lock and arm the driver, or schedule the next try. A
- * lasting error is logged once per NGX_AUTOCERT_RELOCK_LOG, not on every try.
+ * lasting error is logged once per NGX_AUTOCERT_RELOCK_LOG, not on every try;
+ * a different step or errno is logged at once.
  */
 static ngx_int_t
 ngx_autocert_driver_start(ngx_cycle_t *cycle)
 {
-    ngx_int_t   rc;
-    ngx_log_t   muted, *log;
-    ngx_uint_t  mute;
+    ngx_int_t                   rc;
+    ngx_uint_t                  i, mute;
+    ngx_autocert_lock_error_t  *e;
 
-    mute = ngx_autocert_lock_error_logged
-           && ngx_current_msec - ngx_autocert_lock_error_at
-              < NGX_AUTOCERT_RELOCK_LOG;
-
-    log = cycle->log;
-
-    if (mute) {
-        muted = *log;
-        muted.log_level = NGX_LOG_STDERR;
-        log = &muted;
-    }
-
-    rc = ngx_autocert_driver_trylock(cycle, log);
+    rc = ngx_autocert_driver_trylock(cycle, cycle->log);
 
     switch (rc) {
 
@@ -6520,10 +6637,32 @@ ngx_autocert_driver_start(ngx_cycle_t *cycle)
         break;
 
     case NGX_ERROR:
+        e = ngx_autocert_lock_error_find(&mute);
+
         if (!mute) {
-            ngx_autocert_lock_error_logged = 1;
-            ngx_autocert_lock_error_at = ngx_current_msec;
-            ngx_log_error(NGX_LOG_ERR, log, 0,
+            if (e == NULL) {
+                if (ngx_autocert_lock_error_logged < NGX_AUTOCERT_LOCK_ERRORS) {
+                    e = &ngx_autocert_lock_errors[
+                             ngx_autocert_lock_error_logged++];
+
+                } else {
+                    /* full: replace the one logged longest ago */
+                    e = &ngx_autocert_lock_errors[0];
+
+                    for (i = 1; i < NGX_AUTOCERT_LOCK_ERRORS; i++) {
+                        if (ngx_current_msec - ngx_autocert_lock_errors[i].at
+                            > ngx_current_msec - e->at)
+                        {
+                            e = &ngx_autocert_lock_errors[i];
+                        }
+                    }
+                }
+            }
+
+            *e = ngx_autocert_lock_error;
+            e->at = ngx_current_msec;
+
+            ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                           "autocert: ACME driver not started, retrying every "
                           "%M ms", (ngx_msec_t) NGX_AUTOCERT_RELOCK_ERROR);
         }
@@ -6637,11 +6776,11 @@ ngx_autocert_driver_cancel_timers(void)
         ngx_del_timer(&ngx_autocert_relock_timer);
     }
 
-    /* The A6 seed walk is a timer too, and it additionally owns a live DIR*
-     * (and the store-container fd inside it) between ticks. Cancelling the
-     * timer alone would leak that descriptor for the life of the process, so
-     * route through the stop helper, which cancels AND releases. Covers both
-     * callers of this function: exit_process and the master_process-off
+    /* The A6 seed walk has a posted event, and it additionally owns a live DIR*
+     * (and the store-container fd inside it) between steps. Deleting the event
+     * alone would leak that descriptor for the life of the process, so route
+     * through the stop helper, which removes the event AND releases. Covers
+     * both callers of this function: exit_process and the master_process-off
      * reload. */
     ngx_autocert_runtime_seed_stop();
 

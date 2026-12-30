@@ -29,11 +29,14 @@
  *     (reload) keeps them; sync drops removed names, keeps the others and
  *     adds new ones; a full zone, a 255-byte and a 256-byte name
  *   - order families: absent without entries, counters typed "counter"
+ *   - collect pass: the certificate array is sized to the names in use (zero,
+ *     one, mixed PQ, over-limit), the omission limit is unchanged
  *
  * Exit 0 = all pass; non-zero on first failure.
  */
 
 #include "../../../src/ngx_autocert_metrics_fmt.h"
+#include "../../../src/ngx_autocert_ratecap.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -838,8 +841,10 @@ test_order_table(void)
 }
 
 
-/* Only the fields the sliced sync pass reads. */
+/* Only the fields the sliced sync and collect passes read. */
 typedef struct {
+    time_t        renew_before;
+    ngx_str_t     path;
     ngx_array_t  *key_types;
     ngx_uint_t    key_type;
     ngx_array_t  *names;
@@ -892,7 +897,234 @@ ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
     return leaf_rc;
 }
 
+/*
+ * What the sliced collect pass reaches besides the store: the registry copy,
+ * the leaf readers, and ngx_palloc(), whose sizes are recorded.
+ */
+typedef struct {
+    ngx_pool_t        *pool;
+    ngx_connection_t  *connection;
+} ngx_http_request_t;
+
+enum {
+    NGX_HTTP_AUTOCERT_KEY_P256 = 0,
+    NGX_HTTP_AUTOCERT_KEY_P384,
+    NGX_HTTP_AUTOCERT_KEY_RSA2048,
+    NGX_HTTP_AUTOCERT_KEY_RSA3072,
+    NGX_HTTP_AUTOCERT_KEY_RSA4096
+};
+
+#define NGX_AUTOCERT_DOMAIN_SEG_MAX  288
+
+static void                       *allocs[4];
+static size_t                      alloc_sizes[4];
+static ngx_uint_t                  nallocs;
+static ngx_uint_t                  alloc_limit = 4;  /* then NULL */
+static ngx_autocert_metrics_rt_t  *registry;
+static ngx_uint_t                  registry_n;
+
+void *
+ngx_palloc(ngx_pool_t *pool, size_t size)
+{
+    (void) pool;
+    if (nallocs == alloc_limit) {
+        return NULL;
+    }
+    alloc_sizes[nallocs] = size;
+    allocs[nallocs] = malloc(size);       /* exact: ASan sees an overrun */
+    return allocs[nallocs++];
+}
+
+static ngx_int_t
+ngx_autocert_metrics_registry(ngx_http_request_t *r,
+    ngx_http_autocert_main_conf_t *amcf, ngx_autocert_metrics_snapshot_t *s)
+{
+    (void) r;
+    (void) amcf;
+    s->rt = registry;
+    s->nrt = registry_n;
+    return NGX_OK;
+}
+
+static ngx_slab_pool_t *
+ngx_autocert_metrics_pool(ngx_http_autocert_main_conf_t *amcf)
+{
+    (void) amcf;
+    return NULL;
+}
+
+static void
+ngx_autocert_metrics_read_cert(ngx_http_autocert_main_conf_t *amcf,
+    ngx_autocert_metrics_cert_t *c, ngx_uint_t key_type, ngx_log_t *log)
+{
+    (void) amcf;
+    (void) key_type;
+    (void) log;
+    c->status = NGX_AUTOCERT_METRICS_CERT_MISSING;
+    c->not_after = 0;
+    c->renew_at = 0;
+}
+
+static size_t
+ngx_autocert_fs_segment(u_char *buf, size_t cap, ngx_str_t *name)
+{
+    (void) buf;
+    (void) cap;
+    (void) name;
+    return 0;                       /* no stored PQ snapshot to read */
+}
+
+static ngx_int_t
+ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
+    time_t *not_before, time_t *not_after, ngx_log_t *log)
+{
+    (void) root;
+    (void) store;
+    (void) not_before;
+    (void) not_after;
+    (void) log;
+    return NGX_DECLINED;
+}
+
 #include "generated_metrics_sync.inc"
+
+
+static ngx_int_t
+collect_rc(ngx_http_autocert_main_conf_t *amcf,
+    ngx_autocert_metrics_snapshot_t *s)
+{
+    ngx_log_t           log;
+    ngx_connection_t    c;
+    ngx_http_request_t  r;
+
+    ngx_memzero(&log, sizeof(log));
+    ngx_memzero(&c, sizeof(c));
+    c.log = &log;
+    r.pool = NULL;
+    r.connection = &c;
+
+    while (nallocs != 0) {
+        free(allocs[--nallocs]);
+    }
+
+    return ngx_autocert_metrics_collect(&r, amcf, s);
+}
+
+
+static void
+collect(ngx_http_autocert_main_conf_t *amcf,
+    ngx_autocert_metrics_snapshot_t *s)
+{
+    CHECK(collect_rc(amcf, s) == NGX_OK, "collect: ok");
+}
+
+
+static void
+test_collect_size(void)
+{
+    static ngx_str_t                  many[1500];
+    ngx_str_t                         one[1] = { ngx_string("a.example") };
+    ngx_str_t                         two[2] = { ngx_string("a.example"),
+                                                 ngx_string("b.example") };
+    ngx_uint_t                        kts[2] = { NGX_HTTP_AUTOCERT_KEY_P256,
+                                            NGX_HTTP_AUTOCERT_KEY_RSA2048 };
+    ngx_uint_t                        i;
+    ngx_array_t                       names, types, cas;
+    ngx_autocert_ca_entry_t           ca;
+    ngx_autocert_metrics_rt_t         rt;
+    ngx_autocert_metrics_snapshot_t   s;
+    ngx_http_autocert_main_conf_t     amcf;
+    char                             *body;
+    size_t                            len;
+    size_t                            sz = sizeof(ngx_autocert_metrics_cert_t);
+
+    ngx_memzero(&amcf, sizeof(amcf));
+    ngx_memzero(&names, sizeof(names));
+    ngx_memzero(&types, sizeof(types));
+    ngx_memzero(&cas, sizeof(cas));
+    ngx_memzero(&ca, sizeof(ca));
+    ngx_memzero(&rt, sizeof(rt));
+    registry = NULL;
+    registry_n = 0;
+
+    /* Nothing configured, nothing registered: no certificate array. */
+    collect(&amcf, &s);
+    CHECK(nallocs == 0 && s.ncerts == 0 && s.omitted == 0,
+          "collect: zero names allocate no certificate array");
+    body = render(&s, &len);
+    CHECK(body != NULL
+          && strstr(body, "autocert_metrics_names_omitted 0\n") != NULL,
+          "collect: zero names render");
+    free(body);
+
+    names.elts = one;
+    names.nelts = 1;
+    amcf.names = &names;
+    collect(&amcf, &s);
+    CHECK(nallocs == 1 && alloc_sizes[0] == sz,
+          "collect: one name and key type take one slot");
+    CHECK(s.ncerts == 1 && s.omitted == 0, "collect: one certificate entry");
+    body = render(&s, &len);
+    CHECK(body != NULL && strstr(body, "a.example") != NULL,
+          "collect: one name renders");
+    free(body);
+
+    /* Two names, two key types, one runtime name, PQ for both names. */
+    names.elts = two;
+    names.nelts = 2;
+    types.elts = kts;
+    types.nelts = 2;
+    amcf.key_types = &types;
+    rt.name = (ngx_str_t) ngx_string("r.example");
+    rt.available = 1;
+    registry = &rt;
+    registry_n = 1;
+    ca.pqc_profile = (ngx_str_t) ngx_string("mldsa65");
+    ca.names = &names;
+    cas.elts = &ca;
+    cas.nelts = 1;
+    amcf.ca_list = &cas;
+    collect(&amcf, &s);
+    CHECK(nallocs == 2 && alloc_sizes[0] == 5 * sz,
+          "collect: names by key types plus runtime names");
+    CHECK(alloc_sizes[1] == (NGX_AUTOCERT_METRICS_ENTRIES_MAX - 5)
+                            * sizeof(ngx_autocert_metrics_pq_t),
+          "collect: PQ array keeps the rest of the shared cap");
+    CHECK(s.ncerts == 5 && s.npq == 2 && s.omitted == 0,
+          "collect: mixed PQ entries");
+    body = render(&s, &len);
+    CHECK(body != NULL && strstr(body, "r.example") != NULL
+          && strstr(body, "b.example") != NULL, "collect: mixed PQ renders");
+    free(body);
+
+    /* The certificate array is refused: an error, and nothing written. */
+    alloc_limit = 0;
+    CHECK(collect_rc(&amcf, &s) == NGX_ERROR,
+          "collect: a refused certificate array is an error");
+    CHECK(nallocs == 0 && s.certs == NULL && s.ncerts == 0
+          && s.pq == NULL && s.npq == 0 && s.omitted == 0,
+          "collect: a refused certificate array leaves nothing");
+    alloc_limit = 4;
+
+    /* Over the limit: the array and the omission count stop at the cap. */
+    for (i = 0; i < 1500; i++) {
+        many[i] = (ngx_str_t) ngx_string("m.example");
+    }
+    names.elts = many;
+    names.nelts = 1500;
+    amcf.ca_list = NULL;
+    collect(&amcf, &s);
+    CHECK(nallocs == 1
+          && alloc_sizes[0] == NGX_AUTOCERT_METRICS_ENTRIES_MAX * sz,
+          "collect: over-limit saturates at the cap");
+    CHECK(s.ncerts == NGX_AUTOCERT_METRICS_ENTRIES_MAX
+          && s.omitted == 3001 - NGX_AUTOCERT_METRICS_ENTRIES_MAX,
+          "collect: over-limit entries are counted as omitted");
+
+    while (nallocs != 0) {
+        free(allocs[--nallocs]);
+    }
+}
 
 
 static uint64_t
@@ -1155,6 +1387,7 @@ main(void)
     test_sync_pass_full_zone();
     test_order_families();
     test_pq_certid();
+    test_collect_size();
 
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);

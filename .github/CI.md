@@ -19,9 +19,14 @@ before you merge.
   the `scanners` job, which has no such step. Manual and release runs do not
   post.
 - `notify-scheduled-failure.yml` opens or comments on a tracking issue labelled
-  `ci-scheduled-failure` when a scheduled `build-test.yml` run fails (cancelled
-  runs are skipped). It is a separate `workflow_run` workflow, so its
-  `issues: write` never reaches the PR and push jobs in `build-test.yml`.
+  `ci-scheduled-failure` when a scheduled run of `build-test.yml`,
+  `ci-deep.yml`, `asan.yml`, `codeql.yml`, `bump.yml` or `magnolia-live.yml`
+  fails or times out (cancelled runs are skipped). It also reports a lost
+  runner, where no step in the job can. `dependabot-automerge.yml` is not
+  watched: it runs every half hour and a held update stays visible as an open
+  pull request. `ci/linter/lint-ci-schedules.sh` fails on a scheduled workflow
+  that is neither watched nor listed. It is a separate `workflow_run` workflow,
+  so its `issues: write` never reaches the jobs it watches.
 
 ## Runs on every PR (via ci.yml)
 

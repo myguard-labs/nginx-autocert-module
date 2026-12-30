@@ -17,7 +17,7 @@ for path in src/core src/event src/os/unix objs; do
 done
 WRAP=()
 for name in ngx_pnalloc RAND_bytes HMAC SHA256 EVP_CIPHER_CTX_new \
-	EVP_CipherFinal_ex OPENSSL_cleanse write fsync fchmod close linkat \
+	EVP_CipherFinal_ex OPENSSL_cleanse read write fsync fchmod close linkat \
 	unlinkat; do
 	WRAP+=("-Wl,--wrap=$name")
 done
