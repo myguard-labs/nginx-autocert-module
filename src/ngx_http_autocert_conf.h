@@ -243,6 +243,21 @@ ngx_autocert_ca_only_require(const ngx_autocert_ca_entry_t *entry, ngx_uint_t i)
 }
 
 
+/* Whether every server of this group uses "autocert_pqc require". A name that
+ * is not in the configuration then has no use for a classical certificate.
+ * Always 0 in a build that does not enforce PQ authentication. */
+static ngx_inline ngx_uint_t
+ngx_autocert_ca_all_require(const ngx_autocert_ca_entry_t *entry)
+{
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    return entry->pqc_modes == NGX_AUTOCERT_PQC_REQUIRE;
+#else
+    (void) entry;
+    return 0;
+#endif
+}
+
+
 /* Per-server config: the on/off switch + optional contact (M0). */
 typedef struct {
     ngx_flag_t   enable;    /* autocert on|off; NGX_CONF_UNSET until set */

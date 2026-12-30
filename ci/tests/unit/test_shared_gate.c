@@ -2108,6 +2108,30 @@ test_no_store(void)
 }
 
 
+/* Only the PQ order of a strict group asks for a proven PQ validation. */
+static void
+test_strict(void)
+{
+    ngx_str_t   host = ngx_string("a.example.com");
+    ngx_uint_t  strict, pqc;
+
+    at = "strict";
+    for (strict = 0; strict < 2; strict++) {
+        for (pqc = 0; pqc < 2; pqc++) {
+            reset();
+            entry.pqc_strict = strict;
+            CHECK(ngx_autocert_start_order_for(&cycle, &conf, &states[0],
+                                               &host, P256, 0, pqc) == NGX_OK
+                  && running_order()->pqc == pqc
+                  && running_order()->pqc_strict == (strict && pqc),
+                  "strict for a PQ order of a strict group only");
+            clean();
+        }
+    }
+    entry.pqc_strict = 0;
+}
+
+
 /* The record in the store: a pair of 90 days that has `left` seconds to go. In
  * the pool of the job, as the session opens it. */
 static void
@@ -3768,6 +3792,7 @@ main(int argc, char **argv)
     test_refused();
     test_launch();
     test_no_store();
+    test_strict();
     test_import();
     test_retiring();
     test_teardown();

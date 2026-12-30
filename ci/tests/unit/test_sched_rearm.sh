@@ -30,8 +30,11 @@ for fn in shared_later order_publishing backoff_hold sched_classic_note sched_re
 	slice_function "$DRIVER" "$start" "$name" >>"$BUILD/sched_rearm.inc"
 done
 sed -n '/^#define NGX_AUTOCERT_SHARED_WAIT[[:space:]].*30 /p;
-	/^#define NGX_AUTOCERT_SHARED_PUBLISH_WAIT[[:space:]]/p' "$DRIVER" >"$BUILD/runtime_pump.inc"
-for fn in shared_later order_publishing sched_pump_runtime; do
+	/^#define NGX_AUTOCERT_SHARED_PUBLISH_WAIT[[:space:]]/p
+	/^#define NGX_AUTOCERT_SHARED_TELL[[:space:]]/p' "$DRIVER" >"$BUILD/runtime_pump.inc"
+awk '/^static struct \{$/{block=""} {block=block $0 "\n"}
+	/^} ngx_autocert_shared_told;/{printf "%s", block}' "$DRIVER" >>"$BUILD/runtime_pump.inc"
+for fn in shared_later shared_tell order_publishing sched_pump_runtime; do
 	name="ngx_autocert_$fn"
 	start=$(slice_find_start "$DRIVER" "$name")
 	slice_function "$DRIVER" "$start" "$name" >>"$BUILD/runtime_pump.inc"
@@ -46,11 +49,22 @@ SAN_FLAGS=()
 if [[ -n ${SANITIZE:-} ]]; then
 	SAN_FLAGS=("-fsanitize=address,undefined" -fno-sanitize-recover=all)
 fi
-for t in sched_rearm runtime_pump; do
+run_test() {
+	local t=$1
+	shift
 	# Without NGX_DEBUG some callbacks do not use their cycle; nginx builds so too.
 	# shellcheck disable=SC2086
 	"${CC:-gcc}" -O2 ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -Wall -Wextra -Werror \
-		-Wno-unused-parameter \
+		-Wno-unused-parameter "$@" \
 		"${INC[@]}" "$DIR/test_$t.c" -lcrypto -o "$BUILD/test_$t"
 	"$BUILD/test_$t"
-done
+}
+
+run_test sched_rearm
+# As shipped, a test build that accepts "autocert_pqc require" for the key
+# exchange only, and one that enforces PQ authentication too.
+REQUIRE=(-DNGX_AUTOCERT_TEST=1 -DNGX_AUTOCERT_TEST_PQC_REQUIRE=1)
+run_test runtime_pump
+run_test runtime_pump "${REQUIRE[@]}"
+run_test runtime_pump "${REQUIRE[@]}" -DNGX_AUTOCERT_TEST_PQC_REQUIRE_STANDALONE=1 \
+	-DPUMP_TEST_EXPECT_REFUSAL=1

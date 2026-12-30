@@ -555,6 +555,43 @@ test_order(ngx_cycle_t *cycle, ngx_uint_t cas, ngx_uint_t n, ngx_uint_t nkt)
     expect(cycle, 900, "R01R01R01", "two deadlines go before a runtime order");
 }
 
+/* A name that only "autocert_pqc require" servers use has no classical order,
+ * whatever its key type. Any other server that uses it keeps its orders. */
+static void
+test_only_require(ngx_cycle_t *cycle)
+{
+    static ngx_uint_t  modes[] = {
+        NGX_AUTOCERT_PQC_REQUIRE,
+        NGX_AUTOCERT_PQC_REQUIRE | NGX_AUTOCERT_PQC_AUTO,
+        NGX_AUTOCERT_PQC_AUTO,
+        NGX_AUTOCERT_PQC_REQUIRE
+    };
+    ngx_array_t               name_modes;
+    ngx_autocert_ca_entry_t  *entry;
+
+    ngx_memzero(&name_modes, sizeof(name_modes));
+    name_modes.elts = modes;
+    name_modes.nelts = 4;
+
+    layout(1, 4, 1);
+    entry = ca_state[0].entry;
+    ngx_memzero(due_at, sizeof(due_at));
+    expect(cycle, 1, "0123", "a build without the modes orders every name");
+
+    layout(1, 4, 1);
+    entry->pqc_name_modes = &name_modes;
+    ngx_memzero(due_at, sizeof(due_at));
+    expect(cycle, 1, "12", "a name of require servers only is not ordered");
+    CHECK(slots[0].next_eligible == 0 && slots[3].next_eligible == 0,
+          "it has no failure either");
+
+    layout(1, 2, 2);
+    ngx_memzero(due_at, sizeof(due_at));
+    expect(cycle, 1, "23", "none of its key types is");
+
+    entry->pqc_name_modes = NULL;
+}
+
 /* Every certificate falls due again during the next order. The orders until
  * the last slot is served may grow with the slots, not with their square. */
 static void
@@ -999,6 +1036,7 @@ main(void)
     test_order(&cycle, 1, 2, 2);
     test_order(&cycle, 2, 2, 1);
     test_order(&cycle, 2, 1, 2);
+    test_only_require(&cycle);
 
     test_late_ca(&cycle, 0);
     test_late_ca(&cycle, 1);

@@ -317,12 +317,14 @@ static ngx_autocert_answers_t      *ngx_autocert_answers;
 static ngx_autocert_order_answer_t  ngx_autocert_order_answers[2];
 /* Set only during the synchronous finish of a refused HTTP/ALPN answer. */
 static ngx_autocert_order_t        *ngx_autocert_answer_full;
-/* When to log each kind of trouble with the shared store again. */
+/* When to log each kind of trouble with the shared store, or the refusal of a
+ * runtime host, again. */
 static struct {
     time_t                          order;      /* ordered without a claim */
     time_t                          wait;       /* no certificate, no order */
     time_t                          foreign;    /* a key we lack */
     time_t                          refused;    /* not presentable, kept here */
+    time_t                          require;    /* host of a require group */
 } ngx_autocert_shared_told;
 /*
  * PQC-11c: a renewalInfo GET shares the scheduler cursors with the order:
@@ -1946,6 +1948,11 @@ ngx_autocert_sched_try_variant(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_uint_t   slot = i * state->backoff_nkt + k;
     time_t       until, next_at = NGX_MAX_TIME_T_VALUE;
     ngx_int_t    rc;
+
+    /* No server presents a classical certificate for this name. */
+    if (ngx_autocert_ca_only_require(state->entry, i)) {
+        return 0;
+    }
 
     /* Per-(name,keytype) failure backoff before any disk/clock
      * check. */
@@ -3595,6 +3602,7 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     order->store_path = acf->path;
     order->pqc = pqc;
     order->pqc_alg = pqc ? state->entry->pqc_alg : NULL;
+    order->pqc_strict = pqc && state->entry->pqc_strict;
     order->profile = pqc ? state->entry->pqc_profile : acf->profile;
     if (pqc) {
         order->pqc_mtc_ca = state->entry->pqc_mtc_ca;
@@ -4759,6 +4767,20 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                                                           h, ngx_time() + 5);
                 continue;
             }
+        }
+
+        /* A runtime order is a classical one, and no server would present its
+         * certificate. FAILED sets the backoff of the node. */
+        if (ngx_autocert_ca_all_require(state->entry)) {
+            if (ngx_autocert_shared_tell(&ngx_autocert_shared_told.require)) {
+                ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                              "autocert: no certificate is ordered for the "
+                              "runtime host \"%V\", as all servers of its CA "
+                              "use autocert_pqc require", h);
+            }
+            (void) ngx_autocert_requests_set_state(acf->requests_zone, h,
+                                                   NGX_AUTOCERT_REQ_FAILED, 0);
+            continue;
         }
 
         /*
