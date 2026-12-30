@@ -103,9 +103,7 @@ fi
 PREFIX="${PREFIX:-${AC_E2E_PREFIX:-/tmp/ac-http01-authority}}"
 ac_prefix_require "$PREFIX"
 # action.yml passes AC_TEST_PORT explicitly. This script is not in run-all.sh's
-# SCRIPTS list, so run-all.sh never dispatches it and never exports a per-slot
-# AC_PORT_* for it; its ports are registered in PORT_BASES only so max-port.sh's
-# budget ceiling stays honest.
+# SCRIPTS list; its ports 18396-18399 are below the blocks run-all.sh uses.
 PORT="${AC_TEST_PORT:-18396}"
 TOKEN="autHtok0123456789ABCDEFGHIJKLMNOPQ"
 KEYAUTH="$TOKEN.authorityParityThumbprintXYZ"

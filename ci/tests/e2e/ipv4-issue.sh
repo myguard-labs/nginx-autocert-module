@@ -47,9 +47,9 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 
 PREFIX="${PREFIX:-/tmp/ac-ipv4-issue}"
 ac_prefix_require "$PREFIX"
-NET_NAME="acip4-net-$$"
-PEBBLE_NAME="acip4-pebble-$$"
-DNS_NAME="acip4-dns-$$"
+NET_NAME="acip4-net-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+PEBBLE_NAME="acip4-pebble-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+DNS_NAME="acip4-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 
 # The VA dials http-01 at <identifier>:<httpPort>. The identifier IS the host's
 # gateway IP, so nginx must listen on that same port for the challenge to land.

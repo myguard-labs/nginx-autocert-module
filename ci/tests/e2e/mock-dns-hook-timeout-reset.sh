@@ -64,7 +64,7 @@ PREFIX="${PREFIX:-/tmp/ac-dnshook-timeout-reset}"
 ac_prefix_require "$PREFIX"
 CA_HOST="mockca-timeout.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14021:-14021}}"
-DNS_NAME="ac-dnshto-dns-$$"
+DNS_NAME="ac-dnshto-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15357:-15357}}"
 NAME="dnshooktimeout.example.com"
 HOOK_TIMEOUT=1

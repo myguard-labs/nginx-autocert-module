@@ -33,8 +33,8 @@ MODULE_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 PREFIX="${PREFIX:-/tmp/ac-shared-store}"
 ac_prefix_require "$PREFIX"
 
-PORT="${AC_PORT_8080:-$((8080 + ${AC_PORT_OFFSET:-0}))}"
-PORT2="${AC_PORT_8081:-$((8081 + ${AC_PORT_OFFSET:-0}))}"
+PORT="${AC_PORT_8080:-8080}"
+PORT2="${AC_PORT_8081:-8081}"
 
 ME=$(id -u)
 WORKER_UID=$ME

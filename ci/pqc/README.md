@@ -254,6 +254,11 @@ ticket settings. Operator groups, a TLS 1.2-only server and an unsupported
 backend are rejected at configuration time. PQ credential and trust-path
 selection (PQC-13/14) and ACME policy (PQC-16–18) are not covered here.
 
+CI runs every part in the `PQC distro OpenSSL policy` job:
+`ci/pqc/run-groups.sh` takes the candidate that `run-distro.sh` built and
+builds the baseline, the `require` test server and a legacy server against
+OpenSSL 3.4. `PQC_GROUPS_REQUIRE_ALL=1` makes a left-out part a failure.
+
 ## Standalone authentication under `autocert_pqc require`
 
 For `pq-select-strict`, `pq-strict-routing`, `pq-strict-credentials`,
