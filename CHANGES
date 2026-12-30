@@ -63,6 +63,16 @@ Changes unreleased
        with an issuer that is not valid yet; a chain read that runs out of
        memory is retried.
 
+    *) Bugfix: among several intermediates of one name the one that signed
+       the certificate is used for the renewal date.
+
+    *) Bugfix: running out of memory while the stored key is compared with
+       the certificate is retried instead of causing a new order.
+
+    *) Bugfix: a rollover certificate with equal names that the previous key
+       signed was taken for a root, so its end was left out of the path and
+       the renewal date could be too late.
+
     *) Bugfix: with an EC and an RSA certificate for a name, one whose chain
        had expired could be served although the other was valid. If no chain
        is valid, or the client can use only the certificate with the expired

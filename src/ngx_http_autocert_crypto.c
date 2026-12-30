@@ -1781,7 +1781,9 @@ ngx_http_autocert_signed_by(X509 *cert, X509 *x, ngx_uint_t *checks,
  * that did not, then the one with the best `path`. A lone issuer is taken on
  * its name, so a key type that cannot be verified does not end the path there.
  * -1 in *out when the path ends here, also at a self-signed issuer. A
- * self-signed certificate that did not sign `cert` is not its issuer. */
+ * self-signed certificate that did not sign `cert` is not its issuer. One is
+ * self-signed when its own signature verifies: a rollover certificate, with
+ * the same names but signed by the previous key, is an ordinary issuer. */
 static ngx_int_t
 ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
     const ngx_http_autocert_path_t *path, ngx_uint_t *checks, int *out)
@@ -1806,15 +1808,25 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
         }
 
         if (X509_get_extension_flags(x) & EXFLAG_SS) {
-            /* X509_check_issued() leaves the signature alone. */
-            key = X509_get0_pubkey(x);
-            if (key != NULL && X509_verify(cert, key) == 1) {
-                return NGX_OK;
+            /* EXFLAG_SS comes from names and extensions only. */
+            errno = 0;
+            if (X509_self_signed(x, 1) == 1) {
+                /* X509_check_issued() leaves the signature alone. */
+                key = X509_get0_pubkey(x);
+                if (key != NULL && X509_verify(cert, key) == 1) {
+                    return NGX_OK;
+                }
+                if (ngx_http_autocert_openssl_error_transient(0)) {
+                    return NGX_ERROR;
+                }
+                continue;
             }
-            if (ngx_http_autocert_openssl_error_transient(0)) {
+            if (ngx_http_autocert_openssl_error_transient(errno == ENOMEM
+                                                          ? errno : 0))
+            {
                 return NGX_ERROR;
             }
-            continue;
+            ERR_clear_error();
         }
 
         if (best == -1) {

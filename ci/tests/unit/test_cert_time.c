@@ -1744,14 +1744,18 @@ typedef struct {
 
 /* A NULL issuer makes a self-signed certificate with its own key, unrelated to
  * the certificates of the chain but for its name. A subject that starts with
- * '*' has its own key too: an issuer of that name which did not sign. */
+ * '*' has its own key too: an issuer of that name which did not sign. One
+ * that starts with '+' has the key of the chain and is signed by a previous
+ * key: a rollover certificate. */
 static X509 *
 make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
 {
     int         other = c->subject[0] == '*';
-    const char *cn = c->subject + other;
+    int         rollover = c->subject[0] == '+';
+    const char *cn = c->subject + other + rollover;
     const char *issuer_cn = c->issuer != NULL ? c->issuer : cn;
     EVP_PKEY   *own = c->issuer != NULL && !other ? NULL : gen_ec_key();
+    EVP_PKEY   *old = rollover ? gen_ec_key() : NULL;
     int         ca = strcmp(cn, "leaf") != 0;
     X509       *x = X509_new();
     X509_NAME  *subject = X509_NAME_new(), *issuer = X509_NAME_new();
@@ -1785,10 +1789,13 @@ make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
         X509_EXTENSION_free(ext);
     }
 
-    if (X509_sign(x, c->issuer != NULL ? key : own, EVP_sha256()) == 0) {
+    if (X509_sign(x, rollover ? old : c->issuer != NULL ? key : own,
+                  EVP_sha256()) == 0)
+    {
         abort();
     }
     EVP_PKEY_free(own);
+    EVP_PKEY_free(old);
     X509_NAME_free(subject);
     X509_NAME_free(issuer);
     return x;
@@ -1998,6 +2005,9 @@ test_cert_chain_end(void)
           { { "I", "R", -99 * DAYS, 200 * DAYS },
             { "R", "S", -99 * DAYS, 4 * DAYS },
             { "R", "R", -99 * DAYS, 5 * DAYS } }, 80 * DAYS },
+        { "self-signed names, signed by the previous key",
+          { { "I", "R", -99 * DAYS, 200 * DAYS },
+            { "+R", "R", -99 * DAYS, 20 * DAYS } }, 20 * DAYS },
         { "two issuers, the longer one last",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "I", "S", -99 * DAYS, 60 * DAYS } }, 60 * DAYS },
