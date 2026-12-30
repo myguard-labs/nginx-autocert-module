@@ -1710,11 +1710,18 @@ ngx_http_autocert_cert_decoded(X509 *x)
 #define NGX_AUTOCERT_PATH_CHECKS  1024
 
 
+/* Does the own signature of a certificate verify? */
+#define NGX_AUTOCERT_SELF_UNKNOWN  0
+#define NGX_AUTOCERT_SELF_PROVEN   1
+#define NGX_AUTOCERT_SELF_REFUTED  2
+
+
 /* The best paths from a certificate of the chain to the top. A path ends when
  * its first certificate does. */
 typedef struct {
     const ASN1_TIME  *end;        /* of the path that lasts longest */
     const ASN1_TIME  *valid_end;  /* of the longest one valid now, or NULL */
+    ngx_uint_t        self;       /* NGX_AUTOCERT_SELF_*, checked once */
 } ngx_http_autocert_path_t;
 
 
@@ -1791,6 +1798,25 @@ ngx_http_autocert_signed_by(X509 *cert, X509 *x, ngx_uint_t *checks,
 }
 
 
+/* *by is 1 when `x` is known to be signed with its own key. Its `path` keeps
+ * the answer for when no check is left; without one it stays unknown. */
+static ngx_int_t
+ngx_http_autocert_self_signed(X509 *x, ngx_http_autocert_path_t *path,
+    ngx_uint_t *checks, ngx_uint_t *by)
+{
+    if (path->self == NGX_AUTOCERT_SELF_UNKNOWN && *checks != 0) {
+        if (ngx_http_autocert_signed_by(x, x, checks, by) != NGX_OK) {
+            return NGX_ERROR;
+        }
+        path->self = *by ? NGX_AUTOCERT_SELF_PROVEN
+                         : NGX_AUTOCERT_SELF_REFUTED;
+    }
+
+    *by = path->self == NGX_AUTOCERT_SELF_PROVEN;
+    return NGX_OK;
+}
+
+
 /* The issuer of `cert` in `chain`: of several, one that signed it before one
  * that did not, then the one with the best `path`, see path_better for `valid`.
  * A lone issuer is taken on its name, so a key type that cannot be verified
@@ -1801,7 +1827,7 @@ ngx_http_autocert_signed_by(X509 *cert, X509 *x, ngx_uint_t *checks,
  * the same names but signed by the previous key, is an ordinary issuer. */
 static ngx_int_t
 ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
-    const ngx_http_autocert_path_t *path, ngx_uint_t valid, ngx_uint_t *checks,
+    ngx_http_autocert_path_t *path, ngx_uint_t valid, ngx_uint_t *checks,
     int *out)
 {
     int          i, cmp, best = -1;
@@ -1826,9 +1852,12 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
         }
 
         if (X509_get_extension_flags(x) & EXFLAG_SS) {
-            /* EXFLAG_SS comes from names and extensions only. With no check
-             * left it stays an issuer, ranked like any other unchecked one. */
-            if (ngx_http_autocert_signed_by(x, x, checks, &by) != NGX_OK) {
+            /* EXFLAG_SS comes from names and extensions only. One that no check
+             * was left for stays an issuer, ranked like any other unchecked
+             * one. */
+            if (ngx_http_autocert_self_signed(x, &path[i], checks, &by)
+                != NGX_OK)
+            {
                 return NGX_ERROR;
             }
             if (by) {
@@ -1907,6 +1936,7 @@ ngx_http_autocert_paths(STACK_OF(X509) *chain, time_t now,
         path[i].end = X509_get0_notAfter(x);
         path[i].valid_end = ngx_http_autocert_valid_at(x, now) ? path[i].end
                                                                : NULL;
+        path[i].self = NGX_AUTOCERT_SELF_UNKNOWN;
     }
 
     changed = 1;

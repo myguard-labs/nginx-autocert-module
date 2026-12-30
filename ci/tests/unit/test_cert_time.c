@@ -1671,6 +1671,7 @@ test_cert_pair_check(void)
     }
 
     f = fopen(cert_p, "wb");
+    CHECK(f != NULL, "opened the pair fixture leaf");
     if (f == NULL || PEM_write_X509(f, leaf) != 1) {
         if (f != NULL) { fclose(f); }
         CHECK(0, "could not write the pair fixture leaf");
@@ -1881,6 +1882,17 @@ make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
 }
 
 
+static void
+put_chain_cert(FILE *f, const chain_cert_t *c, time_t now, EVP_PKEY *key,
+    long serial)
+{
+    X509  *x = make_chain_cert(c, now, key, serial);
+
+    CHECK(PEM_write_X509(f, x) == 1, "wrote a certificate of the chain");
+    X509_free(x);
+}
+
+
 #define DAYS  86400L
 #define CHAIN_MAX  5
 
@@ -1895,6 +1907,7 @@ check_walk_alloc_failure(const char *cert_path)
     ngx_int_t         rc = NGX_ABORT;
     int               n, retried = 0, wrong = 0;
 
+    CHECK(f != NULL, "opened the chain for a walk without memory");
     if (f != NULL && chain != NULL) {
         leaf = PEM_read_X509(f, NULL, NULL, NULL);
         while ((x = PEM_read_X509(f, NULL, NULL, NULL)) != NULL) {
@@ -2014,6 +2027,7 @@ check_chain_verifies(const char *cert_path, const chain_cert_t *root,
 
     anchor = make_chain_cert(root, now, key, 99);
 
+    CHECK(f != NULL, "opened the chain for a client");
     if (f != NULL && store != NULL && ctx != NULL && untrusted != NULL) {
         leaf = PEM_read_X509(f, NULL, NULL, NULL);
         while ((x = PEM_read_X509(f, NULL, NULL, NULL)) != NULL) {
@@ -2049,7 +2063,7 @@ test_cert_chain_end(void)
     time_t                         now, out;
     size_t                         i, j;
     ngx_int_t                      rc;
-    ngx_uint_t                     with_key;
+    ngx_uint_t                     with_key, proven;
     EVP_PKEY                      *key;
     ngx_http_autocert_leaf_info_t  info;
 
@@ -2174,6 +2188,11 @@ test_cert_chain_end(void)
     };
     chain_cert_t               leaf = { "leaf", "I", -10 * DAYS, 80 * DAYS };
     static const chain_cert_t  root = { "S", "S", -99 * DAYS, 300 * DAYS };
+    static const chain_cert_t  below = { "I", "S", -99 * DAYS, 60 * DAYS };
+    static const chain_cert_t  top = { "S", "S", -99 * DAYS, 20 * DAYS };
+    static const chain_cert_t  rollover = { "+S", "S", -99 * DAYS, 20 * DAYS };
+    static const chain_cert_t  stranger = { "J", NULL, -99 * DAYS, 60 * DAYS };
+    static const chain_cert_t  unchecked = { "I", NULL, -99 * DAYS, 60 * DAYS };
 
     key = gen_ec_key();
     if (key == NULL || mkdtemp(dir) == NULL) {
@@ -2245,6 +2264,7 @@ test_cert_chain_end(void)
 
     /* Many issuers of one name, every other one not valid yet. */
     f = fopen(cert, "wb");
+    CHECK(f != NULL, "opened the fixture with many issuers");
     if (f != NULL) {
         x = make_chain_cert(&leaf, now, key, 1);
         CHECK(PEM_write_X509(f, x) == 1, "wrote the leaf");
@@ -2272,6 +2292,7 @@ test_cert_chain_end(void)
     /* The signature checks of one walk are bounded: a signer behind more
      * issuers of its name than that ranks by its path alone. */
     f = fopen(cert, "wb");
+    CHECK(f != NULL, "opened the signature limit fixture");
     if (f != NULL) {
         x = make_chain_cert(&leaf, now, key, 1);
         CHECK(PEM_write_X509(f, x) == 1, "wrote the leaf");
@@ -2295,19 +2316,25 @@ test_cert_chain_end(void)
               "signature checks stop at their limit");
     }
 
-    /* The same for self-signed certificates, each with two checks. */
-    f = fopen(cert, "wb");
-    CHECK(f != NULL, "opened the self-signed limit fixture");
-    if (f != NULL) {
-        x = make_chain_cert(&leaf, now, key, 1);
-        CHECK(PEM_write_X509(f, x) == 1, "wrote the leaf");
-        X509_free(x);
+    /* The same for self-signed certificates. Strangers use up the checks. The
+     * issuer of the leaf is then a root signed by itself that was not checked,
+     * or an intermediate below one that was proven before. */
+    for (proven = 0; proven < 2; proven++) {
+        f = fopen(cert, "wb");
+        CHECK(f != NULL, "opened the self-signed limit fixture");
+        if (f == NULL) {
+            break;
+        }
+        put_chain_cert(f, &leaf, now, key, 1);
+        if (proven) {
+            put_chain_cert(f, &below, now, key, 2);
+            put_chain_cert(f, &top, now, key, 3);
+        }
         for (j = 0; j < 40; j++) {
-            chain_cert_t  c = { "I", NULL, -99 * DAYS, 60 * DAYS };
-
-            x = make_chain_cert(&c, now, key, 2 + (long) j);
-            CHECK(PEM_write_X509(f, x) == 1, "wrote a self-signed certificate");
-            X509_free(x);
+            put_chain_cert(f, &stranger, now, key, 4 + (long) j);
+        }
+        if (!proven) {
+            put_chain_cert(f, &unchecked, now, key, 44);
         }
         CHECK(fclose(f) == 0, "closed the chain fixture");
         test_verify_calls = 0;
@@ -2318,14 +2345,32 @@ test_cert_chain_end(void)
                  "against the limit (%lu)", (unsigned long) test_verify_calls);
         CHECK(rc == NGX_OK && test_verify_calls == NGX_AUTOCERT_PATH_CHECKS,
               msg);
-        /* It may be a rollover certificate or the root: the end of the
-         * leaf alone could be too late. */
+        /* An unchecked one may be a rollover certificate or the root: the end
+         * of the leaf alone could be too late. */
         CHECK(out == now + 60 * DAYS,
-              "an unchecked self-signed certificate stays an issuer");
+              proven ? "a root proven before the checks ran out ends the path"
+                     : "an unchecked self-signed certificate stays an issuer");
+    }
+
+    /* The other answer is kept too. */
+    f = fopen(cert, "wb");
+    CHECK(f != NULL, "opened the rollover fixture");
+    if (f != NULL) {
+        put_chain_cert(f, &leaf, now, key, 1);
+        put_chain_cert(f, &below, now, key, 2);
+        put_chain_cert(f, &rollover, now, key, 3);
+        CHECK(fclose(f) == 0, "closed the chain fixture");
+        test_verify_calls = 0;
+        out = 0;
+        rc = ngx_http_autocert_cert_not_after(cert, &out, NULL, NULL, NULL,
+                                              &test_log);
+        CHECK(rc == NGX_OK && out == now + 20 * DAYS && test_verify_calls == 1,
+              "the signature of a rollover certificate is checked once");
     }
 
     /* Serving refuses such a file, also when no key is asked for. */
     f = fopen(cert, "ab");
+    CHECK(f != NULL, "opened the chain for a malformed tail");
     if (f != NULL) {
         CHECK(fputs("-----BEGIN CERTIFICATE-----\nAAAA\n"
                     "-----END CERTIFICATE-----\n", f) >= 0,
