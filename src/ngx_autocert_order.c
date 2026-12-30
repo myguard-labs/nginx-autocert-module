@@ -829,6 +829,44 @@ ngx_autocert_order_pqc_profile_matches(ngx_autocert_json_value_t *root,
 }
 
 
+/*
+ * "replaces" is optional (RFC 9773 5), and a CA that fails on it must not
+ * block renewal. `remember` notes a CertID a newOrder failed with; without it,
+ * answer whether the CertID was noted, and forget it: one attempt goes without
+ * the field. Worker-local; a CertID names one certificate, so a renewed one is
+ * sent again.
+ */
+static ngx_uint_t
+ngx_autocert_order_replaces_skip(const ngx_str_t *id, ngx_uint_t remember)
+{
+    static uint64_t    skip[4096];
+    static ngx_uint_t  next;
+    uint64_t           hash = 14695981039346656037ULL;    /* FNV-1a */
+    ngx_uint_t         i;
+
+    for (i = 0; i < id->len; i++) {
+        hash = (hash ^ id->data[i]) * 1099511628211ULL;
+    }
+    hash |= 1;                                      /* 0 is a free slot */
+
+    for (i = 0; i < sizeof(skip) / sizeof(skip[0]); i++) {
+        if (skip[i] == hash) {
+            if (!remember) {
+                skip[i] = 0;
+            }
+            return 1;
+        }
+    }
+
+    if (remember) {
+        skip[next] = hash;
+        next = (next + 1) % (sizeof(skip) / sizeof(skip[0]));
+    }
+
+    return 0;
+}
+
+
 static void
 ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
     ngx_int_t rc)
@@ -883,6 +921,11 @@ ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
                        &order->account->renewal_info_url))
             {
                 ngx_autocert_order_load_replaces(order, req->pool);
+                if (order->replaces.len != 0
+                    && ngx_autocert_order_replaces_skip(&order->replaces, 0))
+                {
+                    ngx_str_null(&order->replaces);
+                }
             }
 
             ngx_log_debug1(NGX_LOG_DEBUG_CORE, order->log, 0,
@@ -1128,6 +1171,36 @@ ngx_autocert_order_new_order_done(ngx_autocert_acme_request_t *req,
         }
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: newOrder failed, status %ui", req->status);
+
+        /* A server error, or a problem that can be about the field. The
+         * scheduled retry omits it: no extra request now. */
+        if (rc == NGX_OK && order->replaces.len != 0) {
+            ngx_uint_t  drop = req->status >= 500 && req->status < 600;
+
+            if (req->status >= 400 && req->status < 500
+                && req->status != 429)
+            {
+                static const ngx_str_t  malformed =
+                    ngx_string("urn:ietf:params:acme:error:malformed");
+                static const ngx_str_t  unauthorized =
+                    ngx_string("urn:ietf:params:acme:error:unauthorized");
+
+                root = ngx_autocert_json_parse(req->pool, req->body_out.data,
+                                               req->body_out.len);
+                drop = ngx_autocert_order_member_is(root, &type_key,
+                                                    &malformed)
+                       || ngx_autocert_order_member_is(root, &type_key,
+                                                       &unauthorized);
+            }
+
+            if (drop) {
+                (void) ngx_autocert_order_replaces_skip(&order->replaces, 1);
+                ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                              "autocert: newOrder with \"replaces\" for "
+                              "\"%V\" failed, the next attempt omits it",
+                              &order->domain);
+            }
+        }
     }
 
     ngx_destroy_pool(req->pool);

@@ -260,6 +260,10 @@ unavailable or mismatched record, or insufficient runtime order budget uses an
 ordinary `newOrder`.
 On ACME `409 alreadyReplaced`, the module sends one more `newOrder` without
 `replaces`. Both POSTs count against the runtime order budget when it applies.
+If a `newOrder` with `replaces` fails with a server error, or with a
+`malformed` or `unauthorized` problem, no extra request is sent: the next
+scheduled attempt omits `replaces`, and the one after it may send it again.
+The CA's `Retry-After` and the retry backoff apply as usual.
 
 ## Certificate keys when a CA refuses one
 
