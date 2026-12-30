@@ -2049,7 +2049,7 @@ ngx_http_autocert_key_pairs_with(const char *key_path, X509 *leaf,
     ngx_pool_t *pool, ngx_log_t *log)
 {
     BIO        *bio;
-    int         ok;
+    int         ok, err;
     EVP_PKEY   *key;
     ngx_int_t   rc, transient;
     ngx_str_t   pem;
@@ -2089,12 +2089,17 @@ ngx_http_autocert_key_pairs_with(const char *key_path, X509 *leaf,
         return NGX_ERROR;
     }
 
+    /* The comparison allocates too, and then answers "no match". */
+    errno = 0;
     ok = X509_check_private_key(leaf, key);
+    err = errno;
     EVP_PKEY_free(key);
 
     if (ok != 1) {
-        ERR_clear_error();              /* mismatch queues an error */
-        return NGX_ABORT;
+        /* A mismatch queues an error. */
+        return ngx_http_autocert_openssl_error_transient(err == ENOMEM ? err
+                                                                       : 0)
+               ? NGX_ERROR : NGX_ABORT;
     }
 
     return NGX_OK;

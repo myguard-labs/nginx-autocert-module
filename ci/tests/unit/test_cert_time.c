@@ -1852,9 +1852,8 @@ done:
 }
 
 
-/* Fail each OpenSSL allocation of one read of the stored chain in turn, with
- * and without an entry on the error queue. With a key path a refusal is left
- * alone: a private key that fails to decode is another matter. */
+/* Fail each OpenSSL allocation of one read of the stored chain and key in turn,
+ * with and without an entry on the error queue. */
 static void
 check_read_alloc_failure(const char *name, const char *cert_path,
     const char *key_path, time_t want)
@@ -1891,7 +1890,7 @@ check_read_alloc_failure(const char *name, const char *cert_path,
                 break;                  /* the read makes fewer than n */
             }
             retried += (rc == NGX_ERROR);
-            if ((rc == NGX_ABORT && key_path == NULL)
+            if (rc == NGX_ABORT
                 || (rc == NGX_OK
                     && (out != want || info.key_id != good.key_id)))
             {
