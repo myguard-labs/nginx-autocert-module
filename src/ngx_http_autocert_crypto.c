@@ -1652,15 +1652,23 @@ ngx_http_autocert_read_intermediates(BIO *bio, STACK_OF(X509) *chain)
 }
 
 
-/* The issuer of `cert` in `chain`: of several, the one that ends last. NULL in
- * *out when the path ends here, also at a self-signed issuer. */
-static ngx_int_t
-ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain, X509 **out)
-{
-    int    i, cmp;
-    X509  *x, *best = NULL;
+/* A real path is a few certificates long. The limit bounds the work for a
+ * hostile file of many. */
+#define NGX_AUTOCERT_PATH_ROUNDS  16
 
-    *out = NULL;
+
+/* The issuer of `cert` in `chain`: of several, the one with the latest `end`.
+ * -1 in *out when the path ends here, also at a self-signed issuer. A
+ * self-signed certificate that did not sign `cert` is not its issuer. */
+static ngx_int_t
+ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
+    const ASN1_TIME **end, int *out)
+{
+    int        i, cmp, best = -1;
+    X509      *x;
+    EVP_PKEY  *key;
+
+    *out = -1;
 
     for (i = 0; i < sk_X509_num(chain); i++) {
         x = sk_X509_value(chain, i);
@@ -1675,12 +1683,19 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain, X509 **out)
         }
 
         if (X509_get_extension_flags(x) & EXFLAG_SS) {
-            return NGX_OK;
+            /* X509_check_issued() leaves the signature alone. */
+            key = X509_get0_pubkey(x);
+            if (key != NULL && X509_verify(cert, key) == 1) {
+                return NGX_OK;
+            }
+            if (ngx_http_autocert_openssl_error_transient(0)) {
+                return NGX_ERROR;
+            }
+            continue;
         }
 
-        if (best != NULL) {
-            cmp = ASN1_TIME_compare(X509_get0_notAfter(x),
-                                    X509_get0_notAfter(best));
+        if (best != -1) {
+            cmp = ASN1_TIME_compare(end[i], end[best]);
             if (cmp == -2) {
                 return NGX_ABORT;
             }
@@ -1688,10 +1703,58 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain, X509 **out)
                 continue;
             }
         }
-        best = x;
+        best = i;
     }
 
     *out = best;
+    return NGX_OK;
+}
+
+
+/* In end[i] the latest time until which a path from certificate i of `chain`
+ * lasts: its notAfter, or the earlier end of its longest-lived issuer. */
+static ngx_int_t
+ngx_http_autocert_path_ends(STACK_OF(X509) *chain, const ASN1_TIME **end)
+{
+    int         i, n, cmp, best, round;
+    ngx_int_t   rc;
+    ngx_uint_t  changed;
+
+    n = sk_X509_num(chain);
+
+    for (i = 0; i < n; i++) {
+        end[i] = X509_get0_notAfter(sk_X509_value(chain, i));
+    }
+
+    changed = 1;
+
+    for (round = 0;
+         changed && round < n && round < NGX_AUTOCERT_PATH_ROUNDS;
+         round++)
+    {
+        changed = 0;
+
+        for (i = 0; i < n; i++) {
+            rc = ngx_http_autocert_path_issuer(sk_X509_value(chain, i), chain,
+                                               end, &best);
+            if (rc != NGX_OK) {
+                return rc;
+            }
+            if (best == -1) {
+                continue;
+            }
+
+            cmp = ASN1_TIME_compare(end[best], end[i]);
+            if (cmp == -2) {
+                return NGX_ABORT;
+            }
+            if (cmp < 0) {
+                end[i] = end[best];
+                changed = 1;
+            }
+        }
+    }
+
     return NGX_OK;
 }
 
@@ -1700,29 +1763,41 @@ ngx_int_t
 ngx_http_autocert_path_validity(X509 *leaf, STACK_OF(X509) *chain,
     const ASN1_TIME **before, const ASN1_TIME **after)
 {
-    int               n, cmp;
-    X509             *x = leaf;
-    ngx_int_t         rc;
-    const ASN1_TIME  *t;
+    int                n, cmp, best;
+    X509              *x = leaf;
+    ngx_int_t          rc;
+    const ASN1_TIME   *t, **end;
 
     *before = X509_get0_notBefore(leaf);
     *after = X509_get0_notAfter(leaf);
 
+    n = (chain != NULL) ? sk_X509_num(chain) : 0;
+    if (n <= 0) {
+        return NGX_OK;
+    }
+
+    end = OPENSSL_malloc((size_t) n * sizeof(*end));
+    if (end == NULL) {
+        ERR_clear_error();
+        return NGX_ERROR;
+    }
+
+    rc = ngx_http_autocert_path_ends(chain, end);
+
     /* No path is longer than the chain, so certificates that name each other
      * as issuer end it too. */
-    for (n = (chain != NULL) ? sk_X509_num(chain) : 0; n > 0; n--) {
-        rc = ngx_http_autocert_path_issuer(x, chain, &x);
-        if (rc != NGX_OK) {
-            return rc;
-        }
-        if (x == NULL) {
+    for (/* void */; rc == NGX_OK && n > 0; n--) {
+        rc = ngx_http_autocert_path_issuer(x, chain, end, &best);
+        if (rc != NGX_OK || best == -1) {
             break;
         }
+        x = sk_X509_value(chain, best);
 
         t = X509_get0_notAfter(x);
         cmp = ASN1_TIME_compare(t, *after);
         if (cmp == -2) {
-            return NGX_ABORT;
+            rc = NGX_ABORT;
+            break;
         }
         if (cmp < 0) {
             *after = t;
@@ -1731,14 +1806,16 @@ ngx_http_autocert_path_validity(X509 *leaf, STACK_OF(X509) *chain,
         t = X509_get0_notBefore(x);
         cmp = ASN1_TIME_compare(t, *before);
         if (cmp == -2) {
-            return NGX_ABORT;
+            rc = NGX_ABORT;
+            break;
         }
         if (cmp > 0) {
             *before = t;
         }
     }
 
-    return NGX_OK;
+    OPENSSL_free(end);
+    return rc;
 }
 
 

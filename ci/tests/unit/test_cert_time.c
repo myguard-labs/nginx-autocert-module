@@ -1736,14 +1736,18 @@ cleanup:
 /* One certificate of a stored chain. The times are seconds from now. */
 typedef struct {
     const char  *subject;               /* NULL: no more */
-    const char  *issuer;
+    const char  *issuer;                /* NULL: a stranger, see below */
     long         start, end;
 } chain_cert_t;
 
 
+/* A NULL issuer makes a self-signed certificate with its own key, unrelated to
+ * the certificates of the chain but for its name. */
 static X509 *
 make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
 {
+    const char *issuer_cn = c->issuer != NULL ? c->issuer : c->subject;
+    EVP_PKEY   *own = c->issuer != NULL ? NULL : gen_ec_key();
     int         ca = strcmp(c->subject, "leaf") != 0;
     X509       *x = X509_new();
     X509_NAME  *subject = X509_NAME_new(), *issuer = X509_NAME_new();
@@ -1753,7 +1757,7 @@ make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
                                       (const unsigned char *) c->subject, -1,
                                       -1, 0) != 1
         || X509_NAME_add_entry_by_txt(issuer, "CN", MBSTRING_ASC,
-                                      (const unsigned char *) c->issuer, -1,
+                                      (const unsigned char *) issuer_cn, -1,
                                       -1, 0) != 1
         || X509_set_version(x, 2) != 1
         || ASN1_INTEGER_set(X509_get_serialNumber(x), serial) != 1
@@ -1761,7 +1765,7 @@ make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
         || X509_set_issuer_name(x, issuer) != 1
         || ASN1_TIME_set(X509_getm_notBefore(x), now + c->start) == NULL
         || ASN1_TIME_set(X509_getm_notAfter(x), now + c->end) == NULL
-        || X509_set_pubkey(x, key) != 1)
+        || X509_set_pubkey(x, own != NULL ? own : key) != 1)
     {
         abort();
     }
@@ -1777,9 +1781,10 @@ make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
         X509_EXTENSION_free(ext);
     }
 
-    if (X509_sign(x, key, EVP_sha256()) == 0) {
+    if (X509_sign(x, own != NULL ? own : key, EVP_sha256()) == 0) {
         abort();
     }
+    EVP_PKEY_free(own);
     X509_NAME_free(subject);
     X509_NAME_free(issuer);
     return x;
@@ -1787,6 +1792,98 @@ make_chain_cert(const chain_cert_t *c, time_t now, EVP_PKEY *key, long serial)
 
 
 #define DAYS  86400L
+
+/* Fail each OpenSSL allocation of one walk of the loaded chain in turn. */
+static void
+check_walk_alloc_failure(const char *cert_path)
+{
+    X509             *leaf = NULL, *x;
+    FILE             *f = fopen(cert_path, "rb");
+    STACK_OF(X509)   *chain = sk_X509_new_null();
+    const ASN1_TIME  *before, *after, *want_before, *want_after;
+    ngx_int_t         rc = NGX_ABORT;
+    int               n, retried = 0, wrong = 0;
+
+    if (f != NULL && chain != NULL) {
+        leaf = PEM_read_X509(f, NULL, NULL, NULL);
+        while ((x = PEM_read_X509(f, NULL, NULL, NULL)) != NULL) {
+            sk_X509_push(chain, x);
+        }
+        ERR_clear_error();
+    }
+
+    if (leaf == NULL
+        || ngx_http_autocert_path_validity(leaf, chain, &want_before,
+                                           &want_after) != NGX_OK)
+    {
+        CHECK(0, "walked the chain without a failure");
+        goto done;
+    }
+
+    for (n = 1; n < 100000; n++) {
+        test_cert_alloc_fail_calls = 0;
+        test_cert_alloc_fail_armed = n;
+        rc = ngx_http_autocert_path_validity(leaf, chain, &before, &after);
+        test_cert_alloc_fail_armed = 0;
+        if (test_cert_alloc_fail_calls == 0) {
+            break;                      /* the walk makes fewer than n */
+        }
+        retried += (rc == NGX_ERROR);
+        wrong += (rc == NGX_ABORT
+                  || (rc == NGX_OK && ASN1_TIME_compare(after, want_after)));
+        ERR_clear_error();
+    }
+    test_cert_alloc_fail_calls = 0;
+
+    CHECK(rc == NGX_OK && retried > 0,
+          "allocation failures in a chain walk are retried");
+    CHECK(wrong == 0, "no allocation failure changes the end of a chain");
+
+done:
+    if (f != NULL) {
+        fclose(f);
+    }
+    sk_X509_pop_free(chain, X509_free);
+    X509_free(leaf);
+}
+
+
+/* A client that has the root S accepts the stored chain of `cert_path`. */
+static void
+check_chain_verifies(const char *cert_path, const chain_cert_t *root,
+    time_t now, EVP_PKEY *key)
+{
+    X509            *leaf = NULL, *x, *anchor;
+    FILE            *f = fopen(cert_path, "rb");
+    X509_STORE      *store = X509_STORE_new();
+    X509_STORE_CTX  *ctx = X509_STORE_CTX_new();
+    STACK_OF(X509)  *untrusted = sk_X509_new_null();
+
+    anchor = make_chain_cert(root, now, key, 99);
+
+    if (f != NULL && store != NULL && ctx != NULL && untrusted != NULL) {
+        leaf = PEM_read_X509(f, NULL, NULL, NULL);
+        while ((x = PEM_read_X509(f, NULL, NULL, NULL)) != NULL) {
+            sk_X509_push(untrusted, x);
+        }
+        ERR_clear_error();
+    }
+
+    CHECK(leaf != NULL && X509_STORE_add_cert(store, anchor) == 1
+          && X509_STORE_CTX_init(ctx, store, leaf, untrusted) == 1
+          && X509_verify_cert(ctx) == 1,
+          "a client verifies the chain through its valid branch");
+
+    if (f != NULL) {
+        fclose(f);
+    }
+    sk_X509_pop_free(untrusted, X509_free);
+    X509_free(leaf);
+    X509_free(anchor);
+    X509_STORE_CTX_free(ctx);
+    X509_STORE_free(store);
+}
+
 
 /* The stored chain ends with the first certificate that clients need. */
 static void
@@ -1843,9 +1940,33 @@ test_cert_chain_end(void)
             { "I", "R", -99 * DAYS, 20 * DAYS } }, 60 * DAYS },
         { "issuers of each other",
           { { "I", "J", -99 * DAYS, 50 * DAYS },
-            { "J", "I", -99 * DAYS, 40 * DAYS } }, 40 * DAYS }
+            { "J", "I", -99 * DAYS, 40 * DAYS } }, 40 * DAYS },
+        { "issuers of each other beside another issuer",
+          { { "I", "J", -99 * DAYS, 70 * DAYS },
+            { "J", "I", -99 * DAYS, -1 * DAYS },
+            { "I", "R", -99 * DAYS, 60 * DAYS } }, 60 * DAYS },
+        { "ended certificate above the longer issuer",
+          { { "I", "S", -99 * DAYS, 60 * DAYS },
+            { "I", "U", -99 * DAYS, 200 * DAYS },
+            { "U", "R", -99 * DAYS, -1 * DAYS } }, 60 * DAYS },
+        { "both branches valid, the longer issuer ends first",
+          { { "I", "U", -99 * DAYS, 200 * DAYS },
+            { "U", "R", -99 * DAYS, 30 * DAYS },
+            { "I", "S", -99 * DAYS, 60 * DAYS } }, 60 * DAYS },
+        { "both branches valid, the longer path above",
+          { { "I", "S", -99 * DAYS, 60 * DAYS },
+            { "I", "U", -99 * DAYS, 200 * DAYS },
+            { "U", "R", -99 * DAYS, 70 * DAYS } }, 70 * DAYS },
+        { "both branches ended",
+          { { "I", "S", -99 * DAYS, -2 * DAYS },
+            { "I", "U", -99 * DAYS, 200 * DAYS },
+            { "U", "R", -99 * DAYS, -1 * DAYS } }, -1 * DAYS },
+        { "unrelated self-signed certificate with the issuer name",
+          { { "I", "R", -99 * DAYS, -1 * DAYS },
+            { "I", NULL, -99 * DAYS, 200 * DAYS } }, -1 * DAYS }
     };
     static const chain_cert_t  leaf = { "leaf", "I", -10 * DAYS, 80 * DAYS };
+    static const chain_cert_t  root = { "S", "S", -99 * DAYS, 300 * DAYS };
 
     key = gen_ec_key();
     if (key == NULL || mkdtemp(dir) == NULL) {
@@ -1875,6 +1996,17 @@ test_cert_chain_end(void)
         }
         CHECK(fclose(f) == 0, "closed the chain fixture");
 
+        /* A failed allocation in the walk is retried, never an answer. */
+        if (strstr(cases[i].name, "self-signed") != NULL) {
+            check_walk_alloc_failure(cert);
+        }
+
+        if (strcmp(cases[i].name,
+                   "ended certificate above the longer issuer") == 0)
+        {
+            check_chain_verifies(cert, &root, now, key);
+        }
+
         for (with_key = 0; with_key < 2; with_key++) {
             out = 0;
             ngx_memzero(&info, sizeof(info));
@@ -1885,6 +2017,7 @@ test_cert_chain_end(void)
                      cases[i].name, with_key ? ", with key" : "",
                      (long) (out - now), cases[i].end);
             CHECK(rc == NGX_OK && out == now + cases[i].end, msg);
+            CHECK(ERR_peek_error() == 0, "the chain walk leaves no error");
             CHECK(info.not_after == now + leaf.end
                   && info.not_before == now + leaf.start && info.started,
                   "the validity of the leaf stays its own");
