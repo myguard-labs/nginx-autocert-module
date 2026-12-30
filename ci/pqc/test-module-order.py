@@ -11022,10 +11022,10 @@ def check_rollover_failure_log(scenario, notes):
     if scenario == "roll-no-algorithms":
         assert "badSignatureAlgorithm, CA algorithms: (none usable)" in notes
     if scenario == "roll-no-provider":
-        assert "acme=classic(backend-algorithms-unavailable)" in notes
+        assert "as the OpenSSL library lacks ML-KEM or ML-DSA" in notes
     if scenario == "roll-no-threads":
         assert "autocert_pqc_account_rollover needs nginx threads" in notes
-        assert "acme=classic(not-implemented)" in notes
+        assert "as post-quantum orders need a server built with threads" in notes
 
 
 def check_rollover_posts(case):
@@ -11543,7 +11543,7 @@ http {{
             [*nginx_args, "-t"], capture_output=True, timeout=10, check=True
         )
         notes = checked.stderr.decode() + log.read_text()
-        assert "acme=classic(backend-algorithms-unavailable)" in notes, notes
+        assert "as the OpenSSL library lacks ML-KEM or ML-DSA" in notes, notes
     if scenario == "pq-alt-publish-fail":
         reserved = pq_snapshot(path).with_name("standalone.tmp")
         reserved.parent.parent.mkdir(mode=0o700)

@@ -3280,11 +3280,90 @@ ngx_http_autocert_pqc_reason(ngx_autocert_pqc_status_e status)
         "not-implemented",
         "pq-order-configured",
         "hybrid-groups-configured",
-        "hybrid-opt-in-off",
-        "require-groups-enforced"
+        "openssl-conf-groups",
+        "require-groups-enforced",
+        "no-threads"
     };
 
     return reasons[status];
+}
+
+
+/* The key exchange part of a start-up notice. */
+static const char *
+ngx_http_autocert_pqc_key_text(ngx_autocert_pqc_status_e status)
+{
+    switch (status) {
+
+    case NGX_AUTOCERT_PQC_HYBRID_GROUPS:
+        return "TLS 1.3 prefers the post-quantum hybrid key exchange "
+               "X25519MLKEM768";
+
+    case NGX_AUTOCERT_PQC_DISABLED:
+        return "key exchange unchanged";
+
+    case NGX_AUTOCERT_PQC_OPERATOR_GROUPS:
+        return "key exchange unchanged, as ssl_ecdh_curve or "
+               "ssl_conf_command sets the groups";
+
+    case NGX_AUTOCERT_PQC_OPENSSL_CONF_GROUPS:
+        return "key exchange unchanged, as openssl.cnf sets the groups "
+               "(\"autocert_pqc hybrid\" replaces them)";
+
+    case NGX_AUTOCERT_PQC_TLS13_DISABLED:
+        return "key exchange unchanged, as TLS 1.3 is disabled and "
+               "X25519MLKEM768 needs it";
+
+    case NGX_AUTOCERT_PQC_NO_ALGORITHMS:
+        return "key exchange unchanged, as the OpenSSL library offers no "
+               "X25519MLKEM768";
+
+    case NGX_AUTOCERT_PQC_NO_EARLY_SNI:
+        return "key exchange unchanged, as this server lacks the "
+               "ClientHello hook (nginx 1.29.2+ or Angie 1.12.0+)";
+
+    default:
+        return "key exchange unchanged, as there is no TLS context";
+    }
+}
+
+
+/* The certificate part of a start-up notice: what is ordered and why. */
+static const char *
+ngx_http_autocert_pqc_cert_text(ngx_autocert_pqc_status_e status)
+{
+    switch (status) {
+
+    case NGX_AUTOCERT_PQC_ORDER_CONFIGURED:
+        return "autocert_pqc_profile names this CA, so ML-DSA-65 "
+               "(post-quantum) certificates can be ordered besides classical "
+               "ones (see the CA group line)";
+
+    case NGX_AUTOCERT_PQC_NOT_IMPLEMENTED:
+        return "classical (RSA or ECDSA) certificates are ordered, as the "
+               "module orders no post-quantum certificates from "
+               "Let's Encrypt";
+
+    case NGX_AUTOCERT_PQC_NO_THREADS:
+        return "classical (RSA or ECDSA) certificates are ordered, as "
+               "post-quantum orders need a server built with threads";
+
+    case NGX_AUTOCERT_PQC_NO_ALGORITHMS:
+        return "classical (RSA or ECDSA) certificates are ordered, as the "
+               "OpenSSL library lacks ML-KEM or ML-DSA";
+
+    case NGX_AUTOCERT_PQC_CUSTOM_CA:
+        return "classical (RSA or ECDSA) certificates are ordered, as this "
+               "CA is not set up for post-quantum orders";
+
+    case NGX_AUTOCERT_PQC_CLASSIC_PROFILE:
+        return "classical (RSA or ECDSA) certificates are ordered, as "
+               "autocert_profile is set";
+
+    default:
+        return "classical (RSA or ECDSA) certificates are ordered, as "
+               "autocert_pqc is off or require";
+    }
 }
 
 
@@ -3550,6 +3629,165 @@ ngx_http_autocert_has_groups(SSL_CTX *ctx, const char *groups)
 }
 
 
+/* What a ClientHello says about the groups of its SSL_CTX. */
+typedef struct {
+    u_char    groups[512];
+    size_t    groups_len;
+    size_t    key_share_len;
+} ngx_http_autocert_hello_groups_t;
+
+
+static void
+ngx_http_autocert_read_hello(int write_p, int version, int content_type,
+    const void *buf, size_t len, SSL *ssl, void *arg)
+{
+    ngx_http_autocert_hello_groups_t  *hello = arg;
+
+    size_t         n;
+    ngx_uint_t     type;
+    const u_char  *p, *last;
+
+    (void) version;
+    (void) ssl;
+
+    p = buf;
+
+    if (!write_p || content_type != SSL3_RT_HANDSHAKE || len < 39
+        || p[0] != SSL3_MT_CLIENT_HELLO)
+    {
+        return;
+    }
+
+    /* Skip the header, version, random, session ID, ciphers, compression
+     * and the length of the extension block. OpenSSL just wrote these. */
+    last = p + len;
+    p += 38;
+    p += 1 + p[0];
+
+    if (last - p < 2) {
+        return;
+    }
+
+    p += 2 + ((size_t) p[0] << 8 | p[1]);
+
+    if (last - p < 1) {
+        return;
+    }
+
+    p += 1 + p[0] + 2;
+
+    while (last - p >= 4) {
+        type = (ngx_uint_t) p[0] << 8 | p[1];
+        n = (size_t) p[2] << 8 | p[3];
+        p += 4;
+
+        if (n > (size_t) (last - p)) {
+            return;
+        }
+
+        if (type == TLSEXT_TYPE_supported_groups
+            && n <= sizeof(hello->groups))
+        {
+            ngx_memcpy(hello->groups, p, n);
+            hello->groups_len = n;
+
+        } else if (type == TLSEXT_TYPE_key_share) {
+            hello->key_share_len = n;
+        }
+
+        p += n;
+    }
+}
+
+
+/* Write a ClientHello to memory with the groups of ctx, or with "groups". */
+static ngx_int_t
+ngx_http_autocert_probe_hello(SSL_CTX *ctx, const char *groups,
+    ngx_http_autocert_hello_groups_t *hello)
+{
+    BIO  *rbio, *wbio;
+    SSL  *ssl;
+
+    ngx_memzero(hello, sizeof(ngx_http_autocert_hello_groups_t));
+
+    ssl = SSL_new(ctx);
+    if (ssl == NULL) {
+        return NGX_ERROR;
+    }
+
+    rbio = BIO_new(BIO_s_mem());
+    wbio = BIO_new(BIO_s_mem());
+
+    if (rbio == NULL || wbio == NULL) {
+        BIO_free(rbio);
+        BIO_free(wbio);
+        SSL_free(ssl);
+        return NGX_ERROR;
+    }
+
+    SSL_set_bio(ssl, rbio, wbio);
+
+    if (groups == NULL || SSL_set1_groups_list(ssl, groups) == 1) {
+        SSL_set_msg_callback(ssl, ngx_http_autocert_read_hello);
+        SSL_set_msg_callback_arg(ssl, hello);
+
+        /* No peer answers, so this always stops after the ClientHello. */
+        (void) SSL_connect(ssl);
+    }
+
+    SSL_free(ssl);
+
+    return hello->groups_len != 0 && hello->key_share_len != 0
+           ? NGX_OK : NGX_ERROR;
+}
+
+
+/* OpenSSL has no getter for configured groups. A new context has the groups
+ * of openssl.cnf, if any: compare its ClientHello with one for the built-in
+ * list. Returns 1 as well if that fails, as replacing them would lose them. */
+static ngx_flag_t
+ngx_http_autocert_openssl_conf_groups(void)
+{
+    int                                marked;
+    SSL_CTX                           *ctx;
+    ngx_flag_t                         changed;
+    ngx_http_autocert_hello_groups_t   own, builtin;
+
+    marked = ERR_set_mark();
+    changed = 1;
+
+    ctx = SSL_CTX_new(TLS_method());
+
+    if (ctx != NULL) {
+        /* Other openssl.cnf settings must not hide a group. */
+        SSL_CTX_set_security_level(ctx, 0);
+        SSL_CTX_clear_options(ctx, SSL_OP_NO_TLSv1_2|SSL_OP_NO_TLSv1_3);
+
+        if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) == 1
+            && SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) == 1
+            && ngx_http_autocert_probe_hello(ctx, NULL, &own) == NGX_OK
+            && ngx_http_autocert_probe_hello(ctx, "DEFAULT", &builtin)
+               == NGX_OK)
+        {
+            changed = own.groups_len != builtin.groups_len
+                      || own.key_share_len != builtin.key_share_len
+                      || ngx_memcmp(own.groups, builtin.groups,
+                                    own.groups_len) != 0;
+        }
+
+        SSL_CTX_free(ctx);
+    }
+
+    if (marked) {
+        ERR_pop_to_mark();
+    } else {
+        ERR_clear_error();
+    }
+
+    return changed;
+}
+
+
 static ngx_autocert_pqc_status_e
 ngx_http_autocert_pqc_tls(ngx_http_ssl_srv_conf_t *sscf, const char *groups)
 {
@@ -3607,7 +3845,7 @@ ngx_http_autocert_pqc_acme(ngx_http_autocert_main_conf_t *amcf,
                ? NGX_AUTOCERT_PQC_ORDER_CONFIGURED
                : NGX_AUTOCERT_PQC_NO_ALGORITHMS;
 #else
-        return NGX_AUTOCERT_PQC_NOT_IMPLEMENTED;
+        return NGX_AUTOCERT_PQC_NO_THREADS;
 #endif
     }
 
@@ -3630,19 +3868,103 @@ ngx_http_autocert_pqc_acme(ngx_http_autocert_main_conf_t *amcf,
 }
 
 
+static ngx_int_t ngx_http_autocert_listen_text(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_http_core_srv_conf_t *cscf,
+    ngx_str_t *text);
+
+
+/*
+ * One notice per server block, at notice level.  Blocks with the same name,
+ * listen addresses and result log once.
+ */
+static ngx_int_t
+ngx_http_autocert_pqc_notice(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_http_autocert_srv_conf_t *ascf,
+    ngx_http_core_srv_conf_t *cscf)
+{
+    size_t                      len;
+    u_char                     *p;
+    ngx_str_t                   listen, text, *seen;
+    const char                 *key, *cert, *mode;
+    ngx_uint_t                  i;
+    ngx_http_core_main_conf_t  *cmcf;
+
+    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+
+    if (ngx_http_autocert_listen_text(cf, cmcf, cscf, &listen) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    mode = ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF ? "off"
+           : ascf->pqc_mode == NGX_AUTOCERT_PQC_HYBRID ? "hybrid" : "auto";
+
+    if (ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF) {
+        key = ngx_http_autocert_pqc_key_text(NGX_AUTOCERT_PQC_DISABLED);
+        cert = ngx_http_autocert_pqc_cert_text(NGX_AUTOCERT_PQC_DISABLED);
+
+    } else {
+        key = ngx_http_autocert_pqc_key_text(ascf->pqc_tls);
+        cert = ngx_http_autocert_pqc_cert_text(ascf->pqc_acme);
+    }
+
+    if (!ascf->tls_managed) {
+        key = "no HTTPS listener in this block, so no key exchange to set";
+    }
+
+    len = cscf->server_name.len + listen.len + ngx_strlen(key)
+          + ngx_strlen(cert) + 128;
+
+    text.data = ngx_pnalloc(cf->pool, len);
+    if (text.data == NULL) {
+        return NGX_ERROR;
+    }
+
+    p = ngx_snprintf(text.data, len,
+                     "autocert: pqc server \"%V\" (autocert_pqc %s): %s; %s; "
+                     "listens on %V", &cscf->server_name, mode, key, cert,
+                     &listen);
+    text.len = p - text.data;
+
+    if (amcf->pqc_notices == NULL) {
+        amcf->pqc_notices = ngx_array_create(cf->pool, 4, sizeof(ngx_str_t));
+        if (amcf->pqc_notices == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    seen = amcf->pqc_notices->elts;
+    for (i = 0; i < amcf->pqc_notices->nelts; i++) {
+        if (seen[i].len == text.len
+            && ngx_memcmp(seen[i].data, text.data, text.len) == 0)
+        {
+            return NGX_OK;
+        }
+    }
+
+    seen = ngx_array_push(amcf->pqc_notices);
+    if (seen == NULL) {
+        return NGX_ERROR;
+    }
+    *seen = text;
+
+    ngx_log_error(NGX_LOG_NOTICE, cf->log, 0, "%V, server at %s:%ui", &text,
+                  cscf->file_name ? cscf->file_name : (u_char *) "(unknown)",
+                  cscf->line);
+
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf, ngx_http_autocert_srv_conf_t *ascf,
     ngx_http_core_srv_conf_t *cscf, ngx_autocert_tls_caps_t *caps,
-    ngx_flag_t *probed)
+    ngx_flag_t *probed, ngx_flag_t *conf_groups)
 {
     ngx_http_ssl_srv_conf_t  *sscf;
 
     if (ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF) {
-        ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                      "autocert: pqc server \"%V\" mode=off tls=disabled "
-                      "acme=disabled", &cscf->server_name);
-        return NGX_OK;
+        return ngx_http_autocert_pqc_notice(cf, amcf, ascf, cscf);
     }
 
     if (!*probed) {
@@ -3653,14 +3975,24 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     }
 
     sscf = cscf->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
-    /* OpenSSL's system-wide group policy is not inspectable here. Only
-     * replace it when explicitly requested. Keep diagnostics for require. */
-    ascf->pqc_tls = ascf->pqc_mode == NGX_AUTOCERT_PQC_AUTO
-                    ? NGX_AUTOCERT_PQC_HYBRID_OPT_IN_OFF
-                    : ngx_http_autocert_pqc_tls(sscf,
-                          ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE
-                          ? NGX_AUTOCERT_REQUIRE_GROUPS
-                          : NGX_AUTOCERT_HYBRID_GROUPS);
+    ascf->pqc_tls = ngx_http_autocert_pqc_tls(sscf,
+                        ascf->pqc_mode == NGX_AUTOCERT_PQC_REQUIRE
+                        ? NGX_AUTOCERT_REQUIRE_GROUPS
+                        : NGX_AUTOCERT_HYBRID_GROUPS);
+
+    /* The default keeps groups set in openssl.cnf, "hybrid" replaces them. */
+    if (ascf->pqc_mode == NGX_AUTOCERT_PQC_AUTO
+        && ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS)
+    {
+        if (*conf_groups == NGX_CONF_UNSET) {
+            *conf_groups = ngx_http_autocert_openssl_conf_groups();
+        }
+
+        if (*conf_groups) {
+            ascf->pqc_tls = NGX_AUTOCERT_PQC_OPENSSL_CONF_GROUPS;
+        }
+    }
+
     ascf->pqc_acme = ngx_http_autocert_pqc_acme(amcf, &ascf->ca_conf, caps);
 
     /* The PQ order profile of this CA cannot work without ML-DSA-65. */
@@ -3730,20 +4062,7 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
                            OpenSSL_version(OPENSSL_VERSION));
     }
 
-    ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                  "autocert: pqc server \"%V\" mode=%s tls=%s%s%s "
-                  "acme=%s(%s)", &cscf->server_name,
-                  ascf->pqc_mode == NGX_AUTOCERT_PQC_HYBRID
-                  ? "hybrid" : "auto",
-                  ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS
-                  ? "" : "unchanged(",
-                  ngx_http_autocert_pqc_reason(ascf->pqc_tls),
-                  ascf->pqc_tls == NGX_AUTOCERT_PQC_HYBRID_GROUPS ? "" : ")",
-                  ascf->pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
-                  ? "candidate" : "classic",
-                  ngx_http_autocert_pqc_reason(ascf->pqc_acme));
-
-    return NGX_OK;
+    return ngx_http_autocert_pqc_notice(cf, amcf, ascf, cscf);
 }
 
 
@@ -5720,13 +6039,15 @@ ngx_http_autocert_add_server_names(ngx_conf_t *cf,
 
 /*
  * One server with autocert on: resolve its CA and PQC settings and collect its
- * names.  pqc_caps and pqc_probed cache the TLS probe across servers.
+ * names.  pqc_caps, pqc_probed and conf_groups cache the TLS probes across
+ * servers.
  */
 static ngx_int_t
 ngx_http_autocert_add_server(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf, ngx_http_core_main_conf_t *cmcf,
     ngx_http_core_srv_conf_t *cscf, ngx_http_autocert_srv_conf_t *ascf,
-    ngx_autocert_tls_caps_t *pqc_caps, ngx_flag_t *pqc_probed)
+    ngx_autocert_tls_caps_t *pqc_caps, ngx_flag_t *pqc_probed,
+    ngx_flag_t *conf_groups)
 {
     ngx_uint_t               n, placeholders, underscores, issued;
     ngx_array_t             *wc;
@@ -5762,7 +6083,7 @@ ngx_http_autocert_add_server(ngx_conf_t *cf,
     }
 
     if (ngx_http_autocert_resolve_pqc(cf, amcf, ascf, cscf, pqc_caps,
-                                     pqc_probed)
+                                     pqc_probed, conf_groups)
         != NGX_OK)
     {
         return NGX_ERROR;
@@ -5882,11 +6203,14 @@ ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf, ngx_http_core_main_conf_t *cmcf)
 {
     ngx_uint_t                n;
+    ngx_str_t                 url;
     ngx_autocert_ca_entry_t  *entries;
 
     ngx_http_autocert_pqc_group_policy(amcf->ca_list, &cmcf->servers);
     entries = amcf->ca_list->elts;
     for (n = 0; n < amcf->ca_list->nelts; n++) {
+        url = ngx_autocert_acme_log_url(cf->pool, &entries[n].ca_conf.ca);
+
         if (entries[n].pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
             && entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO)
         {
@@ -5896,27 +6220,28 @@ ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
             entries[n].pqc_mtc_landmarks = amcf->pqc_mtc_landmarks;
             entries[n].pqc_mtc_subtrees = amcf->pqc_mtc_subtrees;
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                          "autocert: pqc CA group %ui mode=auto "
-                          "acme=pq-order-configured", n + 1);
+                          "autocert: pqc CA group %ui (\"%V\"): classical and "
+                          "ML-DSA-65 (post-quantum) certificates are ordered, "
+                          "as autocert_pqc_profile names this CA",
+                          n + 1, &url);
 
         } else if (entries[n].pqc_modes == NGX_AUTOCERT_PQC_OFF) {
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                          "autocert: pqc CA group %ui mode=off acme=disabled",
-                          n + 1);
+                          "autocert: pqc CA group %ui (\"%V\"): classical "
+                          "(RSA or ECDSA) certificates are ordered, as "
+                          "autocert_pqc is off", n + 1, &url);
+
         } else {
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
-                          "autocert: pqc CA group %ui mode=%s acme=classic(%s)",
-                          n + 1,
-                          entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO
-                          ? "auto"
-                          : entries[n].pqc_modes == NGX_AUTOCERT_PQC_REQUIRE
-                          ? "require"
-                          : (entries[n].pqc_modes & NGX_AUTOCERT_PQC_REQUIRE)
-                          ? "mixed+require" : "auto+off",
+                          "autocert: pqc CA group %ui (\"%V\"): %s",
+                          n + 1, &url,
                           entries[n].pqc_acme
                           == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
-                          ? "mixed-policy"
-                          : ngx_http_autocert_pqc_reason(entries[n].pqc_acme));
+                          ? "classical (RSA or ECDSA) certificates are "
+                            "ordered, as the servers of this CA group do not "
+                            "all use autocert_pqc auto or hybrid"
+                          : ngx_http_autocert_pqc_cert_text(
+                                entries[n].pqc_acme));
         }
     }
 }
@@ -6095,6 +6420,7 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
 {
     ngx_uint_t                      s;
     ngx_flag_t                      pqc_probed = 0;
+    ngx_flag_t                      conf_groups = NGX_CONF_UNSET;
     ngx_pool_cleanup_t             *cln;
     ngx_autocert_tls_caps_t          pqc_caps;
     ngx_http_autocert_srv_conf_t   *ascf;
@@ -6168,7 +6494,8 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
         }
 
         if (ngx_http_autocert_add_server(cf, amcf, cmcf, cscf, ascf,
-                                         &pqc_caps, &pqc_probed)
+                                         &pqc_caps, &pqc_probed,
+                                         &conf_groups)
             != NGX_OK)
         {
             return NGX_ERROR;
