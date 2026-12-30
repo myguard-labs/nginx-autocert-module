@@ -376,6 +376,8 @@ ngx_autocert_alpn_store(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
 
 published:
 
+    an->strict = 0;
+
     if (publication == NULL) {
         an->owner_pid = 0;
         an->publication = 0;
@@ -558,6 +560,65 @@ ngx_autocert_alpn_release(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
     }
 
     return ngx_autocert_alpn_delete(shm_zone, domain, publication);
+}
+
+
+ngx_int_t
+ngx_autocert_alpn_restrict(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
+    uint64_t publication)
+{
+    ngx_slab_pool_t           *shpool;
+    ngx_autocert_alpn_node_t  *an;
+    uint32_t                   hash;
+    ngx_int_t                  rc;
+
+    if (domain->len == 0 || domain->len > NGX_AUTOCERT_ALPN_DOMAIN_MAX
+        || publication == 0)
+    {
+        return NGX_ERROR;
+    }
+
+    shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
+    hash = ngx_crc32_long(domain->data, domain->len);
+    rc = NGX_DECLINED;
+
+    ngx_shmtx_lock(&shpool->mutex);
+
+    an = ngx_autocert_alpn_lookup(shpool->data, domain, hash);
+    if (an != NULL && an->publication == publication
+        && an->owner_pid == ngx_pid)
+    {
+        an->strict = 1;
+        rc = NGX_OK;
+    }
+
+    ngx_shmtx_unlock(&shpool->mutex);
+
+    return rc;
+}
+
+
+ngx_uint_t
+ngx_autocert_alpn_strict(ngx_shm_zone_t *shm_zone, ngx_str_t *domain)
+{
+    ngx_slab_pool_t           *shpool;
+    ngx_autocert_alpn_node_t  *an;
+    uint32_t                   hash;
+    ngx_uint_t                 strict;
+
+    if (domain->len == 0 || domain->len > NGX_AUTOCERT_ALPN_DOMAIN_MAX) {
+        return 0;
+    }
+
+    shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
+    hash = ngx_crc32_long(domain->data, domain->len);
+
+    ngx_shmtx_lock(&shpool->mutex);
+    an = ngx_autocert_alpn_lookup(shpool->data, domain, hash);
+    strict = an != NULL && an->strict;
+    ngx_shmtx_unlock(&shpool->mutex);
+
+    return strict;
 }
 
 

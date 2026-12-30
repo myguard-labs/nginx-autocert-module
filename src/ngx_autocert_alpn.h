@@ -76,6 +76,7 @@ typedef struct {
                                         a counter in the low 32 */
     ngx_pid_t           owner_pid;
     u_short             domain_len;
+    u_char              strict;      /* see ngx_autocert_alpn_restrict() */
     u_char              domain[1];   /* domain_len bytes, inline */
 } ngx_autocert_alpn_node_t;
 
@@ -140,6 +141,24 @@ ngx_int_t ngx_autocert_alpn_publish(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
 ngx_int_t ngx_autocert_alpn_publish_answer(ngx_shm_zone_t *zone,
     ngx_str_t *identifier, ngx_str_t *keyauth, ngx_log_t *log,
     uint64_t *publication);
+
+/*
+ * Mark the pair of this process and publication ID as strict: only a
+ * connection limited to TLS 1.3 and the hybrid groups may get it. A pair is
+ * published without the mark and a replacement drops it, so call this before
+ * the CA is told to validate. Returns NGX_DECLINED for an absent or different
+ * publication, NGX_ERROR for invalid input.
+ */
+ngx_int_t ngx_autocert_alpn_restrict(ngx_shm_zone_t *shm_zone,
+    ngx_str_t *domain, uint64_t publication);
+
+/*
+ * Whether the domain has a strict pair now. A reader calls this after
+ * ngx_autocert_alpn_get(): asked before, a strict pair that arrives in between
+ * would be served as an ordinary one.
+ */
+ngx_uint_t ngx_autocert_alpn_strict(ngx_shm_zone_t *shm_zone,
+    ngx_str_t *domain);
 
 /* Remove the pair for this process and publication ID. Returns NGX_DECLINED
  * for an absent or different publication, NGX_ERROR for invalid input. */

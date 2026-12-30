@@ -10,6 +10,7 @@
  *   - remove -> get returns NGX_DECLINED; remove of an absent domain is OK
  *   - result allocation runs unlocked and rechecks the current pair
  *   - order publication and removal honor ownership across zone reuse
+ *   - the strict mark follows one publication and never outlives it
  *   - bounds: domain / cert / key each rejected at len 0 and len > MAX
  *   - three domains incl. a forced crc32 collision pair, all retrievable
  *
@@ -820,6 +821,97 @@ test_owner_incarnation(void)
 }
 
 
+/* The mark of a strict order belongs to one publication: only its owner sets
+ * it, and every way of replacing or removing the pair drops it. */
+static void
+test_strict(void)
+{
+    ngx_shm_zone_t            *zone;
+    ngx_autocert_alpn_node_t  *node;
+    ngx_str_t                  d = S("strict.example.com");
+    ngx_str_t                  other = S("other.example.com");
+    ngx_str_t                  c = S("first cert"), k = S("first key");
+    ngx_str_t                  c2 = S("second cert"), k2 = S("second key");
+    ngx_str_t                  empty = ngx_null_string, oc, ok, longest;
+    u_char                     big[NGX_AUTOCERT_ALPN_DOMAIN_MAX + 1];
+    uint64_t                   id = 0, next = 0, seen;
+
+    zone = ngx_autocert_test_zone_create();
+    if (zone == NULL || ngx_autocert_alpn_init_zone(zone, NULL) != NGX_OK
+        || ngx_autocert_alpn_publish(zone, &other, &c, &k, &next) != NGX_OK
+        || ngx_autocert_alpn_publish(zone, &d, &c, &k, &id) != NGX_OK)
+    {
+        CHECK(0, "strict: prepare fixture");
+        return;
+    }
+    node = test_alpn_lookup(((ngx_slab_pool_t *) zone->shm.addr)->data, &d,
+                            ngx_crc32_long(d.data, d.len));
+
+    CHECK(!ngx_autocert_alpn_strict(zone, &d),
+          "strict: a published pair is not strict");
+    CHECK(ngx_autocert_alpn_restrict(zone, &d, id + 1) == NGX_DECLINED
+          && ngx_autocert_alpn_restrict(zone, &d, next) == NGX_DECLINED
+          && !ngx_autocert_alpn_strict(zone, &d),
+          "strict: a wrong publication changes nothing");
+    node->owner_pid = ngx_pid + 1;
+    CHECK(ngx_autocert_alpn_restrict(zone, &d, id) == NGX_DECLINED
+          && !ngx_autocert_alpn_strict(zone, &d),
+          "strict: the pair of another process is left alone");
+    node->owner_pid = ngx_pid;
+
+    seen = node->publication;
+    CHECK(ngx_autocert_alpn_restrict(zone, &d, id) == NGX_OK
+          && ngx_autocert_alpn_strict(zone, &d),
+          "strict: the owner restricts its pair");
+    CHECK(ngx_autocert_alpn_restrict(zone, &d, id) == NGX_OK
+          && ngx_autocert_alpn_strict(zone, &d) && node->publication == seen,
+          "strict: restricting twice is harmless");
+    CHECK(!ngx_autocert_alpn_strict(zone, &other),
+          "strict: another domain is not affected");
+    oc = empty;
+    ok = empty;
+    CHECK(ngx_autocert_alpn_get(zone, &d, pool, &oc, &ok) == NGX_OK
+          && eq(&oc, &c) && eq(&ok, &k),
+          "strict: the pair can still be read");
+
+    /* Replaced in place: the old owner is gone. */
+    node->owner_pid = 0;
+    CHECK(ngx_autocert_alpn_publish(zone, &d, &c2, &k2, &next) == NGX_OK
+          && next != id && !ngx_autocert_alpn_strict(zone, &d),
+          "strict: a replaced entry is not strict");
+    CHECK(ngx_autocert_alpn_restrict(zone, &d, id) == NGX_DECLINED
+          && !ngx_autocert_alpn_strict(zone, &d),
+          "strict: the replaced publication cannot restrict the new pair");
+
+    /* Released and published again, in a block that held a strict entry. */
+    CHECK(ngx_autocert_alpn_restrict(zone, &d, next) == NGX_OK
+          && ngx_autocert_alpn_release(zone, &d, next) == NGX_OK
+          && !ngx_autocert_alpn_strict(zone, &d)
+          && ngx_autocert_alpn_restrict(zone, &d, next) == NGX_DECLINED,
+          "strict: a released entry is absent");
+    CHECK(ngx_autocert_alpn_publish(zone, &d, &c, &k, &id) == NGX_OK
+          && !ngx_autocert_alpn_strict(zone, &d),
+          "strict: a new entry is not strict");
+
+    /* A pair seeded without an owner has publication 0. */
+    CHECK(ngx_autocert_alpn_release(zone, &d, id) == NGX_OK
+          && ngx_autocert_alpn_set(zone, &d, &c, &k) == NGX_OK
+          && ngx_autocert_alpn_restrict(zone, &d, 0) == NGX_ERROR
+          && !ngx_autocert_alpn_strict(zone, &d),
+          "strict: an unowned pair cannot be restricted");
+
+    ngx_memset(big, 'a', sizeof(big));
+    longest = SL(big, sizeof(big));
+    CHECK(ngx_autocert_alpn_restrict(zone, &empty, id) == NGX_ERROR
+          && ngx_autocert_alpn_restrict(zone, &longest, id) == NGX_ERROR
+          && !ngx_autocert_alpn_strict(zone, &empty)
+          && !ngx_autocert_alpn_strict(zone, &longest),
+          "strict: bounds");
+
+    ngx_autocert_test_zone_destroy();
+}
+
+
 int
 main(void)
 {
@@ -870,6 +962,7 @@ main(void)
 
     test_reload_preserves_certs();   /* owns its own zone */
     test_owner_incarnation();        /* likewise */
+    test_strict();                   /* likewise */
 
     ngx_destroy_pool(pool);
 
