@@ -481,6 +481,31 @@ lifetime if that is less. It must be above `0` and at most `89d`, or the load
 fails. Public certificates live about 90 days at most, so a larger value is a
 mistake.
 
+The window counts back from the first `notAfter` on the stored chain: that of
+the certificate itself, or of an intermediate that ends before it. A self-signed
+root in the file does not count, and neither does a certificate outside the
+chain.
+
+A CA can keep sending an intermediate that ends early, and then every new
+certificate would be due at once. To stay within the limits of the CA, the chain
+alone does not make a certificate due until two days per key type of the name
+have passed since its `notBefore`: two days with one key type, four with an EC
+and an RSA certificate. The certificate's own window still applies during that
+time, and a restart or reload does not reset it. The order starts at the first
+renewal sweep after that, up to 12 hours later. A chain that has already ended
+is served until then, and the server logs a warning that names the file.
+
+To repair the chain sooner, put a valid issuer in the stored `fullchain.pem`
+(`fullchain.rsa.pem` for an RSA certificate next to an EC one) and reload.
+Removing the file also makes the name due, but costs one of the CA's orders and
+leaves the bootstrap certificate in use meanwhile; with a shared store the same
+certificate can come back from it.
+
+With an EC and an RSA certificate for a name, the server offers only those whose
+whole chain is valid now. A client that can use only a certificate whose chain has
+ended still gets that one, and the server logs the error. If no chain is valid, it
+still serves them and logs one error for each certificate it loaded.
+
 If the CA advertises ACME Renewal Information (ARI), its suggested window can
 bring renewal forward for EC, RSA and separately issued ML-DSA-65 certificates.
 The scheduler takes the earlier date and uses the local window on its own when

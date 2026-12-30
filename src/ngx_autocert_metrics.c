@@ -268,6 +268,7 @@ ngx_autocert_metrics_read_cert(ngx_http_autocert_main_conf_t *amcf,
     u_char                         *p;
     int                             want_id;
     size_t                          need;
+    time_t                          chain_ends;
     ngx_int_t                       rc;
     ngx_str_t                       seg, chain;
     ngx_http_autocert_leaf_info_t   info;
@@ -324,21 +325,21 @@ ngx_autocert_metrics_read_cert(ngx_http_autocert_main_conf_t *amcf,
 
     info.key_id = EVP_PKEY_NONE;
     info.started = 0;
-    rc = ngx_http_autocert_cert_not_after((const char *) path, &c->not_after,
+    rc = ngx_http_autocert_cert_not_after((const char *) path, &chain_ends,
                                           &info, &c->name, NULL, log);
 
     switch (rc) {
     case NGX_OK:
         if (info.key_id != want_id) {
             c->status = NGX_AUTOCERT_METRICS_CERT_INVALID;
-            c->not_after = 0;           /* the driver reissues this slot */
-            break;
+            break;                      /* the driver reissues this slot */
         }
         c->status = NGX_AUTOCERT_METRICS_CERT_VALID;
-        c->renew_at = c->not_after
-                      - ngx_autocert_renew_window(amcf->renew_before,
-                                                  info.not_before,
-                                                  c->not_after);
+        c->not_after = info.not_after;
+        c->renew_at = ngx_autocert_renew_at(amcf->renew_before,
+                          info.not_before, info.not_after, chain_ends,
+                          amcf->key_types != NULL
+                          ? amcf->key_types->nelts : 1);
         break;
     case NGX_DECLINED:
         c->status = NGX_AUTOCERT_METRICS_CERT_MISSING;

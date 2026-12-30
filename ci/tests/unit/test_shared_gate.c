@@ -117,12 +117,14 @@ static ngx_event_t ngx_autocert_kick_timer, ngx_autocert_sched_timer,
     ngx_autocert_runtime_timer;
 static ngx_cycle_t               *ngx_autocert_cycle;
 static time_t                     ngx_autocert_sched_window;
+static time_t                     ngx_autocert_chain_hold_tell;
 static int                        ngx_autocert_lock_fd = -1;
 ngx_pid_t                         ngx_pid;
 
 /* The stored pair, and how it reads. */
 static struct {
     time_t      not_before, not_after;
+    time_t      chain_ends;                 /* 0: with the leaf */
     ngx_int_t   read_rc, path_rc;
     int         key_id;
 } pair;
@@ -610,6 +612,7 @@ ngx_autocert_order_import(ngx_autocert_order_t *order, ngx_str_t *key,
         pair.key_id = EVP_PKEY_EC;
         pair.not_before = header->not_before;
         pair.not_after = header->not_after;
+        pair.chain_ends = 0;
     }
     return does.import;
 }
@@ -658,7 +661,8 @@ ngx_http_autocert_cert_not_after(const char *path, time_t *out,
     ngx_memzero(info, sizeof(ngx_http_autocert_leaf_info_t));
     info->key_id = pair.key_id;
     info->not_before = pair.not_before;
-    *out = pair.not_after;
+    info->not_after = pair.not_after;
+    *out = pair.chain_ends != 0 ? pair.chain_ends : pair.not_after;
     return NGX_OK;
 }
 
@@ -667,9 +671,9 @@ static ngx_uint_t
 ngx_autocert_name_due(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
     ngx_str_t *name, ngx_uint_t key_type, time_t *next_at)
 {
-    time_t  due = pair.not_after
-                  - ngx_autocert_renew_window(acf->renew_before,
-                                              pair.not_before, pair.not_after);
+    time_t  ends = pair.chain_ends != 0 ? pair.chain_ends : pair.not_after;
+    time_t  due = ngx_autocert_renew_at(acf->renew_before, pair.not_before,
+                                        pair.not_after, ends, 1);
 
     (void) c; (void) name; (void) key_type;
     if (pair.read_rc != NGX_OK || due <= ngx_time()) {
@@ -1018,6 +1022,7 @@ have_pair(time_t left)
     pair.key_id = EVP_PKEY_EC;
     pair.not_after = T0 + left;
     pair.not_before = pair.not_after - 90 * DAY;
+    pair.chain_ends = 0;
 }
 
 
@@ -1236,6 +1241,24 @@ test_short_pair(void)
 }
 
 
+/* The leaf has 68 days left. The chain that ends in 2 days counts: its window
+ * is a third of the 24 days since the start of the leaf. */
+static void
+test_short_chain(void)
+{
+    at = "chain that ends before the leaf";
+    reset();
+    have_pair(68 * DAY);
+    does.claim = NGX_DECLINED;
+    CHECK(launch(0) == NGX_DECLINED, "the leaf alone can wait");
+    pair.chain_ends = T0 + 2 * DAY + 1;
+    CHECK(launch(0) == NGX_DECLINED, "above a quarter of 8 days");
+    pair.chain_ends--;
+    CHECK(launch(0) == NGX_OK && did.starts == 1, "a quarter of 8 days");
+    clean();
+}
+
+
 /* Each kind of trouble is logged once an hour, for all names together. */
 static void
 test_tell(void)
@@ -1349,6 +1372,51 @@ test_success(void)
         } else {
             CHECK(backoff[1].fails == 0 && did.metrics == 1, "counts end");
         }
+    }
+}
+
+
+/* A new certificate that is due at once by its own dates must not be ordered
+ * again on every sweep. The other hosts still get it. If only its chain has
+ * ended it is not due yet, and nothing is counted. */
+static void
+test_success_still_due(void)
+{
+    ngx_uint_t             i, runtime;
+    ngx_autocert_order_t  *order;
+
+    for (runtime = 0; runtime < 2; runtime++) {
+        at = runtime ? "issued but due, runtime" : "issued but due";
+        for (i = 0; i < 3; i++) {
+            order = claimed(runtime, 0);
+            backoff[1].fails = i;
+            have_pair(DAY);
+            ngx_autocert_order_issued(order, NGX_OK);
+            is_published();
+            CHECK(did.settles == 1 && did.settle_rc == NGX_OK,
+                  "the account settles successfully");
+            if (runtime) {
+                CHECK(did.fail_records == 1 && did.markers == 1
+                      && did.node_state == NGX_AUTOCERT_REQ_ISSUED,
+                      "issued, and counted against the host");
+            } else {
+                CHECK(did.metrics == 1 && backoff[1].fails == i + 1
+                      && backoff[1].next_eligible == T0 + (60 << i),
+                      "each time a longer wait");
+            }
+        }
+
+        order = claimed(runtime, 0);
+        backoff[1].fails = 3;
+        backoff[1].next_eligible = T0 + 240;
+        have_pair(90 * DAY);
+        pair.chain_ends = T0;
+        ngx_autocert_order_issued(order, NGX_OK);
+        is_published();
+        CHECK(did.fail_records == 0, "not due: nothing counted");
+        CHECK(runtime || (backoff[1].fails == 0
+                          && backoff[1].next_eligible == 0),
+              "not due: the wait ends");
     }
 }
 
@@ -2203,9 +2271,11 @@ main(void)
     test_gate();
     test_busy_wait();
     test_short_pair();
+    test_short_chain();
     test_tell();
     test_may_commit();
     test_success();
+    test_success_still_due();
     test_publish();
     test_failure();
     test_parked();

@@ -244,13 +244,31 @@ typedef struct {
     int         key_id;
     ngx_uint_t  started;
     time_t      not_before;   /* 0: unreadable */
+    time_t      not_after;
 } ngx_http_autocert_leaf_info_t;
 
 
 /*
- * Read the leaf certificate's notAfter from a PEM fullchain file at `path`
- * (NUL-terminated C string) and convert it to a Unix `time_t` in *out. The
- * leaf is the FIRST certificate in the file (per the store layout). Returns
+ * The time in which every certificate on the path of the leaf is valid: the
+ * leaf, its issuer in `chain` (nullable), the issuer of that one, and so on. Of
+ * several paths, the one that lasts longest. A self-signed issuer is the
+ * client's own copy and does not count, and neither does a certificate outside
+ * the path. Issuers are matched as OpenSSL does when it builds a chain; only a
+ * self-signed one has its signature checked. The times belong to the
+ * certificates. NGX_ABORT: a malformed time; NGX_ERROR: out of memory.
+ */
+ngx_int_t ngx_http_autocert_path_validity(X509 *leaf, STACK_OF(X509) *chain,
+    const ASN1_TIME **before, const ASN1_TIME **after);
+
+/* NGX_ABORT for a time that is malformed or does not fit. */
+ngx_int_t ngx_http_autocert_asn1_time(const ASN1_TIME *in, time_t *out);
+
+
+/*
+ * Read the time at which the first certificate on the leaf's path ends (see
+ * path_validity) from a PEM fullchain file at `path` (NUL-terminated C string)
+ * and convert it to a Unix `time_t` in *out. The leaf is the FIRST certificate
+ * in the file (per the store layout), and its own notAfter is in *info. Returns
  * NGX_OK on success; NGX_DECLINED if the file is absent (ENOENT/ENOTDIR);
  * NGX_ABORT if the stored chain is persistently invalid (including malformed
  * PEM, malformed notAfter, or an entry that is a symlink, not a regular file,
@@ -259,7 +277,8 @@ typedef struct {
  * decide whether a stored cert is inside its renew window.
  *
  * info (nullable): on success, returns the leaf public key's EVP_PKEY family
- * (EVP_PKEY_NONE if unreadable) and whether its validity period has started.
+ * (EVP_PKEY_NONE if unreadable), its validity period and whether that has
+ * started.
  *
  * verify_name (nullable): when non-NULL and non-empty, the stored leaf must
  * cover this host (X509_check_host) or the call returns NGX_ABORT — used by the
@@ -275,7 +294,7 @@ typedef struct {
  * A missing, unparsable or mismatched key all report NGX_ABORT (=> reissue),
  * and so does a key serving refuses: not readable (EACCES/EPERM), not a regular
  * file, accessible by group/other, not owned by our euid, or over 1 MiB. The
- * whole chain is then held to serving's rules too: at most 1 MiB, and every
+ * whole chain is always held to serving's rules too: at most 1 MiB, and every
  * certificate after the leaf must parse. Transient open, BIO/system read, or
  * allocation errors report NGX_ERROR, as for the chain. The scheduler backs off
  * rather than letting the chain's age force an ACME reissue. `log` is used to

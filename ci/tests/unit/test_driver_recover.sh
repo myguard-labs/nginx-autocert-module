@@ -15,7 +15,7 @@ BUILD="$(cd "$BUILD" && pwd)"
 DRIVER="$ROOT/src/ngx_autocert_driver.c"
 
 {
-	grep -E '^#define NGX_AUTOCERT_(PQC_UNKNOWN_RETRY|SEED_CHUNK)[[:space:]]' "$DRIVER"
+	grep -E '^#define NGX_AUTOCERT_(PQC_UNKNOWN_RETRY|CHAIN_HOLD_TELL|SEED_CHUNK)[[:space:]]' "$DRIVER"
 	grep -E '^typedef .*\(\*ngx_autocert_seed_entry_pt\)' "$DRIVER"
 	sed -n '/^typedef struct {$/{N;N;N;/} ngx_autocert_seed_ctx_t;/p}' "$DRIVER"
 	for name in mkdirat_secure flush_account_dirs move_account_key \
