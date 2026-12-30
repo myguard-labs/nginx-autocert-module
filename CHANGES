@@ -1,5 +1,9 @@
 Changes unreleased
 
+    *) Bugfix: a CA that answers a newOrder carrying "replaces" with a
+       server error no longer blocks renewal for good. The next scheduled
+       attempt is sent without the field.
+
     *) Feature: a CA-provided ACME Renewal Information window can bring
        classical EC and RSA renewal forward. The local renewal window
        remains the deadline. Replacement orders can identify a stored
@@ -31,6 +35,15 @@ Changes unreleased
        names the directive and the library when an explicit P-384 key type or
        a PQ order profile cannot work with it, and "autocert_pqc hybrid" warns
        when the library lacks the group.
+
+    *) Change: "autocert_pqc auto", the default, prefers the X25519MLKEM768
+       group for TLS 1.3 handshakes. Groups set in openssl.cnf are kept;
+       "autocert_pqc hybrid" replaces them. Without support for the group
+       the server keeps its groups.
+
+    *) Change: the post-quantum start-up notices say in plain words which key
+       exchange is preferred and which certificate type is ordered, name the
+       server block, and no longer repeat for equal blocks.
 
     *) Bugfix: a "Retry-After" on a successful answer for an unfinished
        order, challenge or authorization was ignored: the module asked again

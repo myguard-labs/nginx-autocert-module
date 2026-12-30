@@ -495,6 +495,34 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
 
 
 static void
+test_stage_path(void)
+{
+    size_t      i;
+    ngx_str_t   path;
+
+    static const struct {
+        const char  *path;
+        ngx_uint_t   reserved;
+    } cases[] = {
+        { "/store/" NGX_AUTOCERT_SEAL_STAGE_DIR "/k", 1 },
+        /* the file is opened with '\\' folded to '/' on every platform */
+        { "/store/" NGX_AUTOCERT_SEAL_STAGE_DIR "\\k", 1 },
+        { "/store\\" NGX_AUTOCERT_SEAL_STAGE_DIR "\\k", 1 },
+        { "/store/" NGX_AUTOCERT_SEAL_STAGE_DIR, 0 },
+        { "/store/" NGX_AUTOCERT_SEAL_STAGE_DIR "x\\k", 0 },
+        { "/store/x" NGX_AUTOCERT_SEAL_STAGE_DIR "\\k", 0 },
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        path.data = (u_char *) cases[i].path;
+        path.len = strlen(cases[i].path);
+        CHECK(ngx_autocert_seal_stage_path(&path) == cases[i].reserved,
+              "stage path %s", cases[i].path);
+    }
+}
+
+
+static void
 test_log_capacity(void)
 {
     char  text[sizeof(logged) + 1];
@@ -2257,6 +2285,7 @@ main(int argc, char **argv)
     test_header_times();
     test_newer();
     test_log_capacity();
+    test_stage_path();
 
     if (failures != 0) {
         printf("%u of %u checks failed\n", failures, checks);

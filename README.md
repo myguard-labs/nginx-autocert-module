@@ -283,7 +283,7 @@ Longer notes follow the table.
 | `autocert_runtime_ttl <time>` | http | (none) | Deprecated, no effect. [Notes](#deprecated-directives). | Never. |
 | `autocert_handshake_load_limit <n>` | http | `64` | Certificate loads per worker per second. `0` = no limit. [Notes](#handshake-load-limit). | More than about 80 busy names start at once. |
 | `autocert_profile <name>` | http | (none) | ACME profile asked for in every order. [Notes](#profile). | The CA offers a profile you need. |
-| `autocert_pqc auto\|hybrid\|off` | http, server | `auto` | Post-quantum policy. [Details](#post-quantum-pqc). | You want the hybrid TLS group preferred. |
+| `autocert_pqc auto\|hybrid\|off` | http, server | `auto` | Post-quantum policy; `auto` prefers hybrid key exchange. [Details](#post-quantum-pqc). | You want the TLS groups left alone (`off`), or preferred over `openssl.cnf` (`hybrid`). |
 | `autocert_resolver <addr> [addr…]` | http | see [resolver](#default-resolver) | DNS servers to reach the CA. Same `address[:port] valid= ipv6=` syntax as `resolver`. | The system resolver cannot see the CA, or you are on Windows. |
 | `autocert_resolver_timeout <time>` | http | `30s` | Timeout for that lookup, at most `3600s` (rejected at load). | Your DNS is slow. |
 | `autocert_dns_hook_add <path> [end_of_options]` | http | (none) | Program that publishes the TXT record. Absolute path. `end_of_options` passes `--` before the record name. [Notes](#dns-01-hook-contract). | You use `dns-01`. |
@@ -445,9 +445,12 @@ window left. A certificate nearer expiry can be renewed without a claim. With
 Restart nginx to resume local issuance after that reload.
 
 A shared retry hold remains after reload. After fixing the cause, an
-administrator can use `redis-cli DEL <prefix>:v1:claim:<id>` on the hold key
-in the configured Redis database. Confirm the value is `hold` before deleting
-it, since this key also represents an active renewal claim.
+administrator can remove the hold key `<prefix>:v1:claim:<id>` in the
+configured Redis database. The same key also represents an active renewal
+claim, so check and delete it in one step. This deletes it only when its value
+is `hold`, and prints 1 if it did and 0 if not:
+
+    redis-cli EVAL "if redis.call('get',KEYS[1])=='hold' then return redis.call('del',KEYS[1]) end return 0" 1 '<prefix>:v1:claim:<id>'
 
 ### Key types
 
@@ -1293,8 +1296,9 @@ names. Example consumer:
 ## Post-quantum (PQC)
 
 A server setting overrides the `http` setting. The default `autocert_pqc auto`
-leaves OpenSSL's group selection as it is. `off` disables the module's PQ
-features.
+prefers [hybrid key exchange](#hybrid-key-exchange) where the TLS library and the
+server support it. `off` disables the module's PQ features and leaves the TLS
+groups alone.
 
 When a server has `autocert on`, each configuration load logs at `notice` the
 OpenSSL version and whether it offers X25519MLKEM768, ML-DSA-65 and P-384.
@@ -1303,24 +1307,37 @@ OpenSSL version and whether it offers X25519MLKEM768, ML-DSA-65 and P-384.
 `autocert_pqc_mtc_ca` needs the MTC proof and landmark APIs. Both are checked
 whenever they are set. `autocert_pqc_profile` needs ML-DSA-65, checked only when
 a server with `autocert on` uses the CA of that profile. `autocert_pqc hybrid`
-without X25519MLKEM768 only warns and keeps the library's groups. `auto` needs
-none of these.
+without X25519MLKEM768 only warns and keeps the library's groups. `auto` does the
+same with a notice instead of a warning.
 
 ### Hybrid key exchange
 
-On a managed server, `autocert_pqc hybrid;` prefers `X25519MLKEM768` for TLS 1.3.
-It needs OpenSSL support and the ClientHello hook (stock nginx 1.29.2+ or Angie
+On a managed server, `autocert_pqc auto;` (the default) and `autocert_pqc hybrid;`
+prefer `X25519MLKEM768` for TLS 1.3, also for a client that prefers a classical
+group. A client that supports the hybrid but sends only a classical key share
+needs one more round trip. OpenSSL's built-in group list (3.5 and later) already
+has this preference. The module sets it itself, so it does not depend on that
+list.
+
+This needs OpenSSL support and the ClientHello hook (stock nginx 1.29.2+ or Angie
 1.12.0+). It replaces the connection's group list with the hybrid preference plus
-OpenSSL's built-in `DEFAULT` list, so classical clients can still connect. It does
-not keep OpenSSL-wide group tuning such as a `Groups` setting in `openssl.cnf`.
-It follows the SNI-selected server, or the listener default without SNI. TLS 1.2
-is unchanged. A non-`auto` `ssl_ecdh_curve`, or `ssl_conf_command
-Groups`/`Curves`, on the listener default or the selected server wins, also when
+OpenSSL's built-in `DEFAULT` list, so classical clients can still connect.
+
+The two modes differ when `openssl.cnf` sets `Groups` or `Curves` for all TLS
+contexts (`system_default`). `auto` keeps those groups and says
+`key exchange unchanged, as openssl.cnf sets the groups`. `hybrid` replaces them.
+
+The preference follows the SNI-selected server, or the listener default without
+SNI. TLS 1.2 is unchanged. A non-`auto` `ssl_ecdh_curve`, or `ssl_conf_command
+Groups`/`Curves`/`ECDHParameters` (except the value `automatic` or
+`+automatic`), on the listener default or the selected server wins, also when
 inherited from `http`. Unsupported backends, `autocert_pqc off` and unmanaged
 servers keep their groups. `off` does not turn off hybrid groups you or the
-backend already enabled. At `notice`, the module reports the configuration per
-server and CA group, not the algorithms of a connection. Group selection does
-not change the CA directory or `autocert_profile`, and needs no PQ certificate.
+backend already enabled. At `notice`, the module says per server block and CA
+group which key exchange it prefers and which certificate type it orders, and
+why. A server line names its listen addresses and config line. It reports the
+configuration, not the algorithms of a connection. Group selection does not
+change the CA directory or `autocert_profile`, and needs no PQ certificate.
 In everything else, `hybrid` works like `auto`, also for account key rollover.
 
 ### `require`

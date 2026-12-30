@@ -86,6 +86,17 @@ ngx_http_autocert_pqc_operator_groups(const ngx_str_t *curve,
             {
                 return 1;
             }
+
+            /* The old name sets one group. "automatic" sets nothing. */
+            if (ngx_strcasecmp(cmd[i].key.data,
+                               (u_char *) "ECDHParameters") == 0
+                && ngx_strcasecmp(cmd[i].value.data,
+                                  (u_char *) "automatic") != 0
+                && ngx_strcasecmp(cmd[i].value.data,
+                                  (u_char *) "+automatic") != 0)
+            {
+                return 1;
+            }
         }
     }
 
@@ -139,8 +150,9 @@ typedef enum {
     NGX_AUTOCERT_PQC_NOT_IMPLEMENTED,
     NGX_AUTOCERT_PQC_ORDER_CONFIGURED,
     NGX_AUTOCERT_PQC_HYBRID_GROUPS,
-    NGX_AUTOCERT_PQC_HYBRID_OPT_IN_OFF,
-    NGX_AUTOCERT_PQC_REQUIRE_GROUPS
+    NGX_AUTOCERT_PQC_OPENSSL_CONF_GROUPS,
+    NGX_AUTOCERT_PQC_REQUIRE_GROUPS,
+    NGX_AUTOCERT_PQC_NO_THREADS
 } ngx_autocert_pqc_status_e;
 
 /* ca_conf.staging of a CA selected by the name "magnolia", else 0. */
@@ -275,6 +287,7 @@ typedef struct {
      * Not set (data NULL): IP names use "shortlived" if the CA lists it. */
     ngx_str_t    profile;
     ngx_str_t    pqc_directory;
+    ngx_array_t *pqc_notices;   /* ngx_str_t, start-up lines already logged */
     ngx_str_t    pqc_profile;
     ngx_flag_t   pqc_account_rollover;
     /* autocert_pqc_mtc_ca: PEM MTC CA anchors that verify the MTC proof of

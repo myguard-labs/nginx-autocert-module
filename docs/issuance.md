@@ -261,6 +261,10 @@ unavailable or mismatched record, or insufficient runtime order budget uses an
 ordinary `newOrder`.
 On ACME `409 alreadyReplaced`, the module sends one more `newOrder` without
 `replaces`. Both POSTs count against the runtime order budget when it applies.
+If a `newOrder` with `replaces` fails with a server error, or with a
+`malformed` or `unauthorized` problem, no extra request is sent: the next
+scheduled attempt omits `replaces`, and the one after it may send it again.
+The CA's `Retry-After` and the retry backoff apply as usual.
 
 ## Certificates in the shared store
 
@@ -421,17 +425,18 @@ and does not add to its hold.
 
 | `autocert_pqc` | Effect |
 |---|---|
-| `auto` (default) | The group selection of the library stays as it is. |
+| `auto` (default) | Prefers `X25519MLKEM768` for TLS 1.3, unless `openssl.cnf` sets the groups. Classical clients can still connect. |
 | `off` | The PQC features of the module are disabled. Groups that the library or the operator enabled stay on. |
-| `hybrid` | Prefers `X25519MLKEM768` for TLS 1.3. Classical clients can still connect. |
+| `hybrid` | Like `auto`, but also replaces groups set in `openssl.cnf`. |
 | `require` | `nginx -t` fails for managed servers, because strict PQC cannot be enforced in a normal build. |
 
 Rules:
 
 - `require` must never fall back to classical for a managed certificate. This is
   why it is refused when it cannot be enforced.
-- An `ssl_ecdh_curve` other than `auto`, or `ssl_conf_command Groups` or
-  `Curves`, must win over `hybrid`.
+- An `ssl_ecdh_curve` other than `auto`, or `ssl_conf_command Groups`,
+  `Curves` or `ECDHParameters`, must win over `auto` and `hybrid`.
+  `ECDHParameters automatic` and `+automatic` set no group and do not count.
 - A PQC order has a lower priority than an ordinary renewal. While it waits on a
   timer it must release the order slot, and it must not send a second `newOrder`
   when it goes on (`ngx_autocert_order_pause`).
@@ -440,9 +445,9 @@ Rules:
   valid and covers the name. Every other case uses EC or RSA.
 
 **What the library offers.** `nginx -t` fails when the library lacks what a
-setting needs. `hybrid` without `X25519MLKEM768` only warns. When a server has
-`autocert on`, each load of the configuration logs what the library offers
-(`ngx_http_autocert_log_tls_report`; the probe is
+setting needs. `hybrid` without `X25519MLKEM768` only warns, and `auto` only
+logs a notice. When a server has `autocert on`, each load of the configuration
+logs what the library offers (`ngx_http_autocert_log_tls_report`; the probe is
 `src/ngx_autocert_tls_caps.c`).
 
 **PQC certificates (experimental).** The directives `autocert_pqc_profile`,

@@ -275,6 +275,19 @@ challenge_digest_matches(X509_EXTENSION *ext, const char *keyauth)
            && memcmp(der + 2, digest, sizeof(digest)) == 0;
 }
 
+/* The throwaway certificate a managed server presents without a stored leaf. */
+static int
+is_bootstrap(X509 *leaf)
+{
+    char       cn[32];
+    EVP_PKEY  *key = X509_get0_pubkey(leaf);
+
+    return X509_NAME_get_text_by_NID(X509_get_subject_name(leaf), NID_commonName,
+                                     cn, sizeof(cn)) > 0
+           && strcmp(cn, "localhost") == 0
+           && key != NULL && X509_verify(leaf, key) == 1;
+}
+
 static void
 record_alert(const SSL *ssl, int event, int value)
 {
@@ -301,7 +314,7 @@ main(int argc, char **argv)
     unsigned char alpn_offer[256];
     char *end;
     long port;
-    int fd = -1, version, rc = 1, hs, ext, group_matches;
+    int fd = -1, version, rc = 1, hs, ext, group_matches, bootstrap;
 
     if (argc < 8 || argc > 9
         || (strcmp(argv[6], "challenge") == 0
@@ -309,10 +322,12 @@ main(int argc, char **argv)
             : argc != 8))
     {
         fprintf(stderr, "usage: %s PORT SNI|- 12|13 GROUPS GROUP|alert|internal|protocol "
-                "LEAF|challenge ALPN|- [KEY_AUTHORIZATION for challenge]\n",
+                "LEAF|bootstrap|challenge ALPN|- [KEY_AUTHORIZATION for challenge]\n",
                 argv[0]);
         return 1;
     }
+
+    bootstrap = strcmp(argv[6], "bootstrap") == 0;
 
     errno = 0;
     port = strtol(argv[1], &end, 10);
@@ -338,7 +353,7 @@ main(int argc, char **argv)
     }
     SSL_CTX_set_info_callback(ctx, record_alert);
 
-    if (strcmp(argv[6], "challenge") != 0) {
+    if (!bootstrap && strcmp(argv[6], "challenge") != 0) {
         pem = BIO_new_file(argv[6], "r");
         if (pem == NULL || (expected = PEM_read_bio_X509(pem, NULL, NULL, NULL)) == NULL
             || !X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), expected))
@@ -406,6 +421,11 @@ main(int argc, char **argv)
             fprintf(stderr, "unexpected TLS leaf\n");
             goto done;
         }
+    } else if (bootstrap) {
+        if (!is_bootstrap(leaf)) {
+            fprintf(stderr, "unexpected TLS leaf, not the bootstrap certificate\n");
+            goto done;
+        }
     } else {
         challenge_oid = OBJ_txt2obj("1.3.6.1.5.5.7.1.31", 1);
         ext = challenge_oid == NULL ? -1 : X509_get_ext_by_OBJ(leaf, challenge_oid, -1);
@@ -440,14 +460,16 @@ main(int argc, char **argv)
     } else if (!group_matches) {
         fprintf(stderr, "%s group-mismatch expected=%s actual=%s leaf=%s\n",
                 SSL_get_version(ssl), argv[5], group != NULL ? group : "(none)",
-                challenge_ext != NULL ? "challenge" : "verified");
+                challenge_ext != NULL ? "challenge"
+                : bootstrap ? "bootstrap" : "verified");
         rc = 3;
     } else if (env_flag("PQC_GROUPS_EXPECT_HRR") && !saw_hrr) {
         fprintf(stderr, "%s group=%s without HelloRetryRequest\n",
                 SSL_get_version(ssl), group);
     } else {
         printf("%s group=%s leaf=%s alpn=%s\n", SSL_get_version(ssl), group,
-               expected != NULL ? "verified" : "challenge", want_alpn);
+               expected != NULL ? "verified" : bootstrap ? "bootstrap" : "challenge",
+               want_alpn);
         rc = 0;
         if (env_flag("PQC_GROUPS_RESUME")) {
             rc = resume_check(ctx, ssl, &addr, argv[2], argv[4], argv[5]);

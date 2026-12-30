@@ -140,7 +140,7 @@ assertions then have to flip, which shows that they are wired to something.
 Local equivalent: `bash ci/tests/unit/run.sh` (add `SHARED_STORE_REDIS=1` to
 run the Lua scripts, which needs `redis-server`; add `SANITIZE=1` for ASan and
 UBSan), `bash ci/tests/e2e/run-all.sh` with `SERVER_BIN` set (needs Docker for
-Pebble).
+Pebble and `redis-server` for the shared store cases).
 
 ## `security-scanners.yml`
 
