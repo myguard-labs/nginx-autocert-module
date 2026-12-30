@@ -1652,6 +1652,49 @@ ngx_http_autocert_read_intermediates(BIO *bio, STACK_OF(X509) *chain)
 }
 
 
+/*
+ * OpenSSL decodes the public key while it reads a certificate, and the
+ * extensions on their first use. It keeps the certificate without the key, or
+ * marks it invalid, when that fails, also when memory ran out. It is then
+ * nobody's issuer, has no issuer or pairs with no private key.
+ * NGX_ERROR: a fresh copy decodes better, or memory ran out again, so the read
+ * is to be retried. NGX_OK: the certificate is whole, or never will be.
+ */
+static ngx_int_t
+ngx_http_autocert_cert_decoded(X509 *x)
+{
+    X509       *copy;
+    uint32_t    invalid;
+    EVP_PKEY   *key;
+    ngx_int_t   better;
+
+    ERR_clear_error();
+    key = X509_get0_pubkey(x);
+    invalid = X509_get_extension_flags(x) & EXFLAG_INVALID;
+    if (key != NULL && !invalid) {
+        return NGX_OK;
+    }
+    ERR_clear_error();
+
+    copy = X509_dup(x);
+    if (copy == NULL) {
+        ERR_clear_error();
+        return NGX_ERROR;
+    }
+
+    better = (key == NULL && X509_get0_pubkey(copy) != NULL)
+             || (invalid
+                 && !(X509_get_extension_flags(copy) & EXFLAG_INVALID));
+    X509_free(copy);
+
+    if (ngx_http_autocert_openssl_error_transient(0) || better) {
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
 /* A real path is a few certificates long. The limit bounds the work for a
  * hostile file of many. */
 #define NGX_AUTOCERT_PATH_ROUNDS  16
@@ -1763,8 +1806,8 @@ ngx_int_t
 ngx_http_autocert_path_validity(X509 *leaf, STACK_OF(X509) *chain,
     const ASN1_TIME **before, const ASN1_TIME **after)
 {
-    int                n, cmp, best;
-    X509              *x = leaf;
+    int                i, n, cmp, best;
+    X509              *x;
     ngx_int_t          rc;
     const ASN1_TIME   *t, **end;
 
@@ -1775,6 +1818,15 @@ ngx_http_autocert_path_validity(X509 *leaf, STACK_OF(X509) *chain,
     if (n <= 0) {
         return NGX_OK;
     }
+
+    /* A certificate decoded in part would end the path unnoticed. */
+    for (i = -1; i < n; i++) {
+        x = (i < 0) ? leaf : sk_X509_value(chain, i);
+        if (ngx_http_autocert_cert_decoded(x) != NGX_OK) {
+            return NGX_ERROR;
+        }
+    }
+    x = leaf;
 
     end = OPENSSL_malloc((size_t) n * sizeof(*end));
     if (end == NULL) {
@@ -2225,7 +2277,7 @@ ngx_http_autocert_cert_check(ngx_pool_t *pool, ngx_uint_t reuse,
     }
 
     chain = sk_X509_new_null();
-    if (chain == NULL) {
+    if (chain == NULL || ngx_http_autocert_cert_decoded(leaf) != NGX_OK) {
         rc = NGX_ERROR;
     } else if (reuse) {
         rc = ngx_http_autocert_verify_reuse_chain(bio, leaf, chain, anchor,

@@ -56,6 +56,7 @@ static int  test_cert_bio_fail_after;
 static int  test_cert_bio_gets_calls;
 static int  test_cert_alloc_fail_armed;
 static int  test_cert_alloc_fail_calls;
+static int  test_cert_alloc_fail_quiet;     /* nothing on the error queue */
 static int  test_purpose_alloc_fail;
 static int  test_purpose_fail_calls;
 static int  test_purpose_alloc_in_progress;
@@ -74,7 +75,7 @@ test_crypto_malloc(size_t size, const char *file, int line)
     {
         test_cert_alloc_fail_calls++;
         errno = ENOMEM;
-        if (!test_purpose_alloc_in_progress) {
+        if (!test_purpose_alloc_in_progress && !test_cert_alloc_fail_quiet) {
             ERR_raise(ERR_LIB_SYS, ENOMEM);
         }
         return NULL;
@@ -99,7 +100,7 @@ test_crypto_realloc(void *ptr, size_t size, const char *file, int line)
     {
         test_cert_alloc_fail_calls++;
         errno = ENOMEM;
-        if (!test_purpose_alloc_in_progress) {
+        if (!test_purpose_alloc_in_progress && !test_cert_alloc_fail_quiet) {
             ERR_raise(ERR_LIB_SYS, ENOMEM);
         }
         return NULL;
@@ -1848,6 +1849,69 @@ done:
 }
 
 
+/* Fail each OpenSSL allocation of one read of the stored chain in turn, with
+ * and without an entry on the error queue. With a key path a refusal is left
+ * alone: a private key that fails to decode is another matter. */
+static void
+check_read_alloc_failure(const char *name, const char *cert_path,
+    const char *key_path, time_t want)
+{
+    int                            n, quiet, retried, wrong;
+    char                           msg[200];
+    time_t                         out;
+    ngx_int_t                      rc;
+    ngx_http_autocert_leaf_info_t  info, good;
+
+    ngx_memzero(&good, sizeof(good));
+    if (ngx_http_autocert_cert_not_after(cert_path, &out, &good, NULL,
+                                         key_path, &test_log)
+        != NGX_OK)
+    {
+        CHECK(0, "read the chain without a failure");
+        return;
+    }
+
+    for (quiet = 0; quiet < 2; quiet++) {
+        test_cert_alloc_fail_quiet = quiet;
+        retried = wrong = 0;
+        rc = NGX_ABORT;
+
+        for (n = 1; n < 100000; n++) {
+            out = 0;
+            ngx_memzero(&info, sizeof(info));
+            test_cert_alloc_fail_calls = 0;
+            test_cert_alloc_fail_armed = n;
+            rc = ngx_http_autocert_cert_not_after(cert_path, &out, &info, NULL,
+                                                  key_path, &test_log);
+            test_cert_alloc_fail_armed = 0;
+            if (test_cert_alloc_fail_calls == 0) {
+                break;                  /* the read makes fewer than n */
+            }
+            retried += (rc == NGX_ERROR);
+            if ((rc == NGX_ABORT && key_path == NULL)
+                || (rc == NGX_OK
+                    && (out != want || info.key_id != good.key_id)))
+            {
+                if (wrong++ == 0) {
+                    fprintf(stderr, "allocation %d: rc %d, off by %ld, "
+                            "key %ld\n", n, (int) rc, (long) (out - want),
+                            (long) info.key_id);
+                }
+            }
+            ERR_clear_error();
+        }
+        test_cert_alloc_fail_calls = 0;
+
+        snprintf(msg, sizeof(msg), "%s%s: allocation failures are retried%s "
+                 "(%d wrong)", name, key_path != NULL ? ", with key" : "",
+                 quiet ? ", quiet" : "", wrong);
+        CHECK(rc == NGX_OK && retried > 0 && wrong == 0, msg);
+    }
+
+    test_cert_alloc_fail_quiet = 0;
+}
+
+
 /* A client that has the root S accepts the stored chain of `cert_path`. */
 static void
 check_chain_verifies(const char *cert_path, const chain_cert_t *root,
@@ -2000,6 +2064,11 @@ test_cert_chain_end(void)
         if (strstr(cases[i].name, "self-signed") != NULL) {
             check_walk_alloc_failure(cert);
         }
+
+        check_read_alloc_failure(cases[i].name, cert, NULL,
+                                 now + cases[i].end);
+        check_read_alloc_failure(cases[i].name, cert, key_path,
+                                 now + cases[i].end);
 
         if (strcmp(cases[i].name,
                    "ended certificate above the longer issuer") == 0)
