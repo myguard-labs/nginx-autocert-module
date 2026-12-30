@@ -129,8 +129,10 @@ typedef struct {
      * (ngx_autocert_slot_validity). not_after 0: never usable. */
     time_t              not_before;      /* the leaf */
     time_t              not_after;
-    time_t              path_not_before; /* the leaf and every intermediate */
-    time_t              path_not_after;
+    time_t              path_not_before; /* PQ: the leaf and every */
+    time_t              path_not_after;  /* intermediate; classical: those a
+                                          * client needs (slot_path) */
+    ngx_uint_t          path_logged;     /* served with an ended path */
 } ngx_autocert_slot_t;
 
 /*
@@ -380,6 +382,9 @@ ngx_autocert_log_level(ngx_autocert_log_stamp_t *stamp, ngx_uint_t kind,
 static int ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg);
 static ngx_int_t ngx_autocert_slot_usable(ngx_autocert_slot_t *sl, time_t now);
 static ngx_int_t ngx_autocert_slot_validity(ngx_autocert_slot_t *sl);
+static ngx_int_t ngx_autocert_slot_path(ngx_autocert_slot_t *sl);
+static ngx_uint_t ngx_autocert_prefer_valid_path(ngx_autocert_cert_t *cert,
+    ngx_uint_t usable, ngx_str_t *host, time_t now, ngx_log_t *log);
 static const char *ngx_autocert_pq_keyless_leaf(X509 *leaf, EVP_PKEY *key,
     ngx_uint_t *final);
 /*
@@ -2110,8 +2115,11 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
             return 1;                     /* no usable leaf -> bootstrap */
         }
 
+        usable = ngx_autocert_prefer_valid_path(cert, usable, &host, now,
+                                                c->log);
+
         /*
-         * Install EVERY usable slot (EC and/or RSA) on this connection so the
+         * Install EVERY selected slot (EC and/or RSA) on this connection so the
          * handshake selects by the client's offered sigalgs/ciphers.
          *
          * set1_chain acts on the SSL's "current" certificate, which is the one
@@ -2276,6 +2284,87 @@ ngx_autocert_slot_validity(ngx_autocert_slot_t *sl)
     }
 
     return NGX_OK;
+}
+
+
+/*
+ * Narrow the path bounds of a classical slot to the certificates a client needs
+ * to verify the leaf: a stored root or an unrelated certificate does not count.
+ * A malformed time leaves a path that is never valid. NGX_AGAIN: out of memory.
+ */
+static ngx_int_t
+ngx_autocert_slot_path(ngx_autocert_slot_t *sl)
+{
+    time_t            not_before, not_after;
+    ngx_int_t         rc;
+    const ASN1_TIME  *before, *after;
+
+    sl->path_not_before = 0;
+    sl->path_not_after = 0;
+
+    rc = ngx_http_autocert_path_validity(sl->cert, sl->chain, &before, &after);
+    if (rc != NGX_OK) {
+        return rc == NGX_ERROR ? NGX_AGAIN : NGX_OK;
+    }
+
+    rc = ngx_autocert_time_parse(before, &not_before);
+    if (rc == NGX_OK) {
+        rc = ngx_autocert_time_parse(after, &not_after);
+    }
+    if (rc != NGX_OK) {
+        return rc == NGX_AGAIN ? NGX_AGAIN : NGX_OK;
+    }
+
+    sl->path_not_before = not_before;
+    sl->path_not_after = not_after;
+
+    return NGX_OK;
+}
+
+
+/*
+ * Of the usable classical slots, keep those whose whole path is valid now. If
+ * there is none, keep them all: a client that has the newer root does not need
+ * an ended cross-signed certificate, and the alternative is the self-signed
+ * bootstrap certificate. That is logged once per loaded certificate.
+ */
+static ngx_uint_t
+ngx_autocert_prefer_valid_path(ngx_autocert_cert_t *cert, ngx_uint_t usable,
+    ngx_str_t *host, time_t now, ngx_log_t *log)
+{
+    ngx_uint_t            s, valid;
+    ngx_autocert_slot_t  *sl;
+
+    valid = 0;
+
+    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+        sl = &cert->slots[s];
+
+        if (sl->path_not_before <= now && sl->path_not_after > now) {
+            valid |= usable & ((ngx_uint_t) 1U << s);
+        }
+    }
+
+    if (valid != 0) {
+        return valid;
+    }
+
+    for (s = 0; s < NGX_AUTOCERT_NSLOTS; s++) {
+        sl = &cert->slots[s];
+
+        if (!(usable & ((ngx_uint_t) 1U << s)) || sl->path_logged) {
+            continue;
+        }
+
+        sl->path_logged = 1;
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "autocert: the chain of the certificate for \"%V\" "
+                      "(slot %ui) has expired or is not valid yet; serving it, "
+                      "no certificate with a valid chain is available",
+                      host, s);
+    }
+
+    return usable;
 }
 
 
@@ -2879,7 +2968,9 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     next.cert = leaf;
     next.chain = chain;
 
-    if (ngx_autocert_slot_validity(&next) != NGX_OK) {
+    if (ngx_autocert_slot_validity(&next) != NGX_OK
+        || ngx_autocert_slot_path(&next) != NGX_OK)
+    {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "autocert: out of memory reading the validity period "
                       "for \"%V\"", host);
@@ -2904,6 +2995,7 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
     sl->not_after = next.not_after;
     sl->path_not_before = next.path_not_before;
     sl->path_not_after = next.path_not_after;
+    sl->path_logged = 0;
     sl->mtime = st.st_mtime;
     sl->size = st.st_size;
     sl->uniq = st.st_ino;
