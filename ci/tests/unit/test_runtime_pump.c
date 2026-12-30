@@ -97,6 +97,10 @@ static ngx_uint_t   launches, issued_lists, hold_ari;
 static ngx_uint_t   order_cap, fail_cap;
 static ngx_autocert_parked_t   ticket, *waiting;
 
+/* The end of the hold after a refused certificate; test_shared_gate.c has the
+ * file it comes from. */
+static time_t       refused_until;
+
 ngx_array_t *
 ngx_array_create(ngx_pool_t *p, ngx_uint_t n, size_t size)
 {
@@ -347,6 +351,17 @@ ngx_autocert_shared_publishing(ngx_autocert_shared_t *sh)
     return publishing;
 }
 
+static time_t
+ngx_autocert_refused_until(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type)
+{
+    (void) cycle;
+    (void) acf;
+    CHECK(name->data == node_host.data
+          && key_type == NGX_HTTP_AUTOCERT_KEY_P256, "the claimed host");
+    return refused_until;
+}
+
 #include "runtime_pump.inc"
 
 static void
@@ -430,6 +445,25 @@ capped(ngx_uint_t orders, ngx_uint_t fails, const char *what)
     CHECK(launches == 1, "a waiting order goes on");
     waiting = NULL;
     order_cap = fail_cap = 0;
+}
+
+/* A new order waits after a refused certificate, one that the CA has does not. */
+static void
+refused(void)
+{
+    refused_until = ngx_time() + 3600;
+    launches = 0;
+    pump(NGX_AUTOCERT_REQ_REQUESTED, 0, TTL, 0, NGX_OK,
+         NGX_AUTOCERT_REQ_REQUESTED, "a host whose certificate was refused");
+    CHECK(launches == 0 && node_hold == refused_until, "waits until then");
+
+    waiting = &ticket;
+    ticket.retry_after = ngx_time();
+    pump(NGX_AUTOCERT_REQ_REQUESTED, 0, TTL, 0, NGX_OK,
+         NGX_AUTOCERT_REQ_PENDING, "an order that the CA already has");
+    CHECK(launches == 1, "goes on");
+    waiting = NULL;
+    refused_until = 0;
 }
 
 /* The idle collection removes the node, and with it the hold of the node; the
@@ -523,6 +557,7 @@ main(void)
     capped(1, 0, "the cap on new orders");
     capped(0, 1, "the cap on failures of the host");
 
+    refused();
     evicted();
 
     covered(1, 0, NGX_AUTOCERT_REQ_ISSUED, "a fresh configured pair");

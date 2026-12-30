@@ -1,4 +1,4 @@
-# sync-sha: cef4fa04c12d152a68dbc86f82bc0051608d9ac6079ee26bd7b58856095595f3
+# sync-sha: ea454b242d1cbd34de4c4c6ce148f55f65309441fd752fbfca076bdd53a03b76
 name: Build & Test
 
 # Third-party actions pinned to commit SHAs for supply-chain safety.
@@ -723,7 +723,7 @@ jobs:
   # The angie Pebble e2e now runs monthly in ci-deep.yml (+ workflow_dispatch),
   # so the flavor is still fully tested, just not on the per-PR path.
 
-  # ci/tests/e2e/run-all.sh runs the suite. One job took 34 minutes, so three jobs
+  # ci/tests/e2e/run-all.sh runs the suite. One job took 34 minutes, so four jobs
   # share it: run-all.sh gives each task to exactly one shard, by the measured
   # seconds in ci/tests/e2e/weights.tsv, and e2e-check below proves that every task
   # ran. To change the number of shards, edit the matrix and the names in
@@ -739,7 +739,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - name: Checkout module
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

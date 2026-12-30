@@ -495,6 +495,7 @@ ngx_autocert_order_open(ngx_autocert_order_t *order)
     order->download_retried = 0;
     order->retry_after = 0;
     order->refused = 0;
+    order->cert_refused = 0;
     order->alt_n = 0;
     order->alt_cur = 0;
     ngx_str_null(&order->order_url);
@@ -4823,7 +4824,8 @@ done:
  * public key must match the private key we generated for this order. This is
  * the same contract the serve path enforces at load time (serve.c), pulled
  * forward so a bad CA response is rejected before order_store() commits it.
- * Returns NGX_OK if usable, NGX_ERROR otherwise.
+ * Returns NGX_OK if usable, NGX_ABORT if not and NGX_ERROR when memory or
+ * descriptors ran out, which says nothing about the certificate.
  */
 static ngx_int_t
 ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
@@ -4838,8 +4840,12 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
     leaf = NULL;
     untrusted = NULL;
 
+    ERR_clear_error();
+    errno = 0;
+
     bio = BIO_new_mem_buf(chain->data, (int) chain->len);
     if (bio == NULL) {
+        ERR_clear_error();
         return NGX_ERROR;
     }
 
@@ -4935,7 +4941,15 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
     rc = NGX_OK;
 
 done:
-    /* Both callers use only rc; leave no rejection reason queued. */
+    /* The helpers clear the error queue, and OpenSSL 3.5 queues nothing when
+     * an allocation grows and fails, but errno keeps the reason. */
+    if (rc != NGX_OK
+        && errno != ENOMEM && errno != EMFILE && errno != ENFILE)
+    {
+        rc = NGX_ABORT;
+    }
+
+    /* The callers use only rc; leave no rejection reason queued. */
     ERR_clear_error();
     if (untrusted) {
         sk_X509_pop_free(untrusted, X509_free);
@@ -5046,17 +5060,28 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
      * the renewal backoff, so workers would fail to load on the next reload/
      * restart. Reject here instead: the live cert stays, renewal retries.
      */
-    if (ngx_autocert_order_validate_cert(order, &order->cert_chain,
-                                        &order->cert_url,
-                                        order->pqc ? &validation : NULL)
-        != NGX_OK)
-    {
+    rc = ngx_autocert_order_validate_cert(order, &order->cert_chain,
+                                          &order->cert_url,
+                                          order->pqc ? &validation : NULL);
+    if (rc == NGX_ERROR) {
+        /* No verdict on the certificate, so no hold for a refused one. */
+        ngx_destroy_pool(req->pool);
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: out of memory or file descriptors while "
+                      "checking the downloaded certificate for \"%V\"; "
+                      "keeping the existing cert and deferring renewal",
+                      &order->domain);
+        ngx_autocert_order_finish(order, NGX_ERROR);
+        return;
+    }
+    if (rc != NGX_OK) {
         ngx_destroy_pool(req->pool);
         ngx_log_error(
             NGX_LOG_ERR, order->log, 0,
             "autocert: downloaded certificate for \"%V\" is not usable; "
             "keeping the existing cert and deferring renewal",
             &order->domain );
+        order->cert_refused = 1;
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
     }
