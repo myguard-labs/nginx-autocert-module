@@ -32,9 +32,9 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 PREFIX="${PREFIX:-/tmp/ac-tls-alpn-issue}"
 ac_prefix_require "$PREFIX"
 RUN_LABEL="${AC_E2E_RUN_TAG:-local}-tls-alpn-$$"
-NET_NAME="acalpn-net-$$"
-PEBBLE_NAME="acalpn-pebble-$$"
-DNS_NAME="acalpn-dns-$$"
+NET_NAME="acalpn-net-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+PEBBLE_NAME="acalpn-pebble-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+DNS_NAME="acalpn-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 ORDER_DOMAIN="alpn.example.com"
 ALPN_PORT="${ALPN_PORT:-${AC_PORT_5001:-5001}}"                     # nginx listens ssl here; Pebble VA tlsPort
 

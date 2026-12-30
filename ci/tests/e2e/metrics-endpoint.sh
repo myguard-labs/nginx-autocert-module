@@ -57,9 +57,9 @@ if [ -z "${PREFIX:-}" ]; then
 fi
 ac_prefix_require "$PREFIX"
 
-NET_NAME="acmet-net-$$"
-PEBBLE_NAME="acmet-pebble-$$"
-DNS_NAME="acmet-dns-$$"
+NET_NAME="acmet-net-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+PEBBLE_NAME="acmet-pebble-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+DNS_NAME="acmet-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 
 HTTP_PORT="${AC_PORT_5002:-5002}"
 TLS_PORT="${AC_PORT_5998:-5998}"

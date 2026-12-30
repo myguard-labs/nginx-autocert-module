@@ -42,7 +42,7 @@ ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14071:-14071}}"
 EVIL_PORT="${EVIL_PORT:-${AC_PORT_14072:-14072}}"
-DNS_NAME="ac-origin-dns-$$"
+DNS_NAME="ac-origin-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15487:-15487}}"
 NAME="originpin.example.com"
 

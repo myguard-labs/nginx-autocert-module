@@ -34,9 +34,9 @@ NGX_BUILD_DIR="$NGX_BUILD_DIR" SERVER_BIN="$SERVER_BIN" \
 
 PREFIX="${PREFIX:-/tmp/ac-dns01-hook}"
 ac_prefix_require "$PREFIX"
-NET_NAME="ac-dns01h-net-$$"
-PEBBLE_NAME="ac-dns01h-pebble-$$"
-DNS_NAME="ac-dns01h-dns-$$"
+NET_NAME="ac-dns01h-net-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+PEBBLE_NAME="ac-dns01h-pebble-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+DNS_NAME="ac-dns01h-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15356:-15356}}"
 MGMT_PORT="${MGMT_PORT:-${AC_PORT_8055:-8055}}"
 ORDER_DOMAIN="dns01hook.example.com"

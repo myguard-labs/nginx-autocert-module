@@ -41,8 +41,8 @@ mkdir -p "$PREFIX"
 
 read -r -a cases <<<"${CASES:-}"
 export SERVER_BIN MODULE_SO
-# run-all.sh exports the shifted base; the cases count up from it.
-export PORT_BASE="${AC_PORT_16000:-$((16000 + ${AC_PORT_OFFSET:-0}))}"
+# run-all.sh exports the start of a free range; the cases count up from it.
+export PORT_BASE="${AC_PORT_16000:-16000}"
 # detect_odr_violation=0: nginx generates ngx_modules into both the binary and
 # the module .so, so ASan would stop every start of such a build.
 export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}:detect_odr_violation=0"

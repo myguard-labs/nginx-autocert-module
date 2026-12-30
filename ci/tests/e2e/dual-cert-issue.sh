@@ -32,9 +32,9 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 
 PREFIX="${PREFIX:-/tmp/ac-dual-issue}"
 ac_prefix_require "$PREFIX"
-NET_NAME="acdual-net-$$"
-PEBBLE_NAME="acdual-pebble-$$"
-DNS_NAME="acdual-dns-$$"
+NET_NAME="acdual-net-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+PEBBLE_NAME="acdual-pebble-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+DNS_NAME="acdual-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 ORDER_DOMAIN="dual.example.com"
 ALPN_PORT="${ALPN_PORT:-${AC_PORT_5021:-5021}}"                     # nginx listens ssl here; Pebble VA tlsPort
 
