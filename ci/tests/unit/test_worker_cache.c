@@ -433,12 +433,14 @@ cache_sk_x509_new_null(void)
  */
 static unsigned crypto_fail_at, crypto_mallocs_failed, crypto_reallocs_failed;
 static int crypto_fail_on, crypto_failing;
+static unsigned crypto_mallocs_made, crypto_reallocs_made;
 
 static void *
 crypto_malloc(size_t size, const char *file, int line)
 {
     (void) file;
     (void) line;
+    crypto_mallocs_made++;
     if (crypto_fail_at != 0 && --crypto_fail_at == 0) {
         crypto_failing = crypto_fail_on;
         crypto_mallocs_failed++;
@@ -453,6 +455,7 @@ crypto_realloc(void *ptr, size_t size, const char *file, int line)
 {
     (void) file;
     (void) line;
+    crypto_reallocs_made++;
     if (crypto_failing || (crypto_fail_at != 0 && --crypto_fail_at == 0)) {
         crypto_failing = crypto_fail_on;
         crypto_reallocs_failed++;
@@ -3335,6 +3338,7 @@ check_pq_name_check(void)
     const char *reason;
     time_t now = time(NULL);
     unsigned i, r;
+    int cn_read;
 
     check_step = "PQ name check";
     CHECK(key != NULL && cert != NULL);
@@ -3349,6 +3353,13 @@ check_pq_name_check(void)
     X509_EXTENSION_free(ext);
     CHECK(X509_sign(cert, key, EVP_sha256()) > 0);
 
+    /* Whether the library still matches a subject CN: 4.2 no longer does. */
+    cn_leaf = pq_cn_leaf(key, ids[0], 0);
+    cn_read = X509_check_host(cn_leaf, ids[0], 0,
+                              X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, NULL) == 1;
+    CHECK(cn_read || OPENSSL_version_major() >= 4);
+    X509_free(cn_leaf);
+
     for (i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
         id = str(ids[i]);
         final = 1;
@@ -3358,8 +3369,8 @@ check_pq_name_check(void)
         for (r = 0; r < 2; r++) {       /* no SAN, then duplicate SANs */
             cn_leaf = pq_cn_leaf(key, ids[i], r);
             if (i == 0) {
-                /* The classical check still takes the CN here. */
-                CHECK(ngx_autocert_cert_check(cn_leaf, &id) == 1);
+                /* The classical check takes the CN if the library does. */
+                CHECK(ngx_autocert_cert_check(cn_leaf, &id) == cn_read);
             }
             ERR_clear_error();
             final = 1;
@@ -6343,6 +6354,8 @@ check_refused_leaf(void)
 
     /* The next steps need a handshake that fails on the refused one. */
     if (!library_judges) {
+        puts("SKIP refused-leaf handshake failures: the library presents a "
+             "certificate with a weak signature");
         store_pair(1, rsa, 203, 0);
         goto servers;
     }
@@ -7163,10 +7176,18 @@ static void
 silent_sweep_mode(const char *what, int (*call)(void), int retries, int lasting)
 {
     unsigned  n, retried = 0, judged = 0, first = 0;
+    unsigned  mallocs, reallocs;
     int       rc;
 
     check_step = what;
     CHECK(call() == GOOD);              /* also OpenSSL's one-time setup */
+    /* The library is asked what this call allocates: 4.2 does less. */
+    crypto_mallocs_made = crypto_reallocs_made = 0;
+    CHECK(call() == GOOD);
+    mallocs = crypto_mallocs_made;
+    reallocs = crypto_reallocs_made;
+    /* Version check: 3.5 reallocates in every swept call, and must. */
+    CHECK(reallocs > 0 || OPENSSL_version_major() >= 4);
     crypto_mallocs_failed = crypto_reallocs_failed = 0;
 
     for (n = 1; ; n++) {
@@ -7194,8 +7215,14 @@ silent_sweep_mode(const char *what, int (*call)(void), int retries, int lasting)
            crypto_mallocs_failed, crypto_reallocs_failed, retried, judged,
            first);
     CHECK(rc == GOOD);
-    CHECK(crypto_reallocs_failed > 0);
-    CHECK(!retries || retried > 0);
+    CHECK(reallocs > 0 ? crypto_reallocs_failed > 0
+                       : crypto_reallocs_failed == 0);
+    CHECK(!retries || mallocs + reallocs == 0 || retried > 0);
+    if (reallocs == 0 && !lasting) {
+        printf("SKIP %s, %s: the library makes no such allocation in this "
+               "call\n", what,
+               mallocs ? "realloc failures" : "allocation failures");
+    }
     CHECK(judged == 0);
     check_step = NULL;
 }
