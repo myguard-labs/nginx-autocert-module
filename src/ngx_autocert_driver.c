@@ -5552,10 +5552,11 @@ ngx_autocert_walk_import(void *data, ngx_autocert_shared_item_t *item,
                                             &local);
 
     } else if (rc == NGX_DECLINED) {
-        /* Even a certificate that is due can replace an unusable pair. */
+        /* Any certificate that passes the checks of the import can replace an
+         * unusable pair, but not the same one again. */
         ngx_autocert_shared_local(cycle, &acf, &item->name, wn->key_type,
                                   &local);
-        better = ngx_autocert_seal_newer(&rec->header, &local);
+        better = 1;
 
     } else {
         return;

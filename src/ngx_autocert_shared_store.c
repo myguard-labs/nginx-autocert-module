@@ -2284,7 +2284,7 @@ ngx_autocert_shared_headers_handler(void *data, ngx_int_t rc,
 {
     ngx_autocert_shared_t       *sh = data;
 
-    ngx_uint_t                   i, n;
+    ngx_uint_t                   i, n, whole;
     ngx_autocert_kv_value_t     *value;
     ngx_autocert_seal_header_t   header;
     ngx_autocert_shared_item_t  *item;
@@ -2310,6 +2310,12 @@ ngx_autocert_shared_headers_handler(void *data, ngx_int_t rc,
         return;
     }
 
+    /*
+     * A header does not show damage behind it. Of each batch, open one record
+     * that seems to be ours as well.
+     */
+    whole = w->first + (ngx_uint_t) ngx_random() % (w->next - w->first);
+
     for (i = w->first, n = 0; i < w->next; i++) {
         item = &w->items[i];
 
@@ -2327,6 +2333,9 @@ ngx_autocert_shared_headers_handler(void *data, ngx_int_t rc,
 
         case NGX_AUTOCERT_SEAL_OK:
             item->todo = ngx_autocert_shared_walk_judge(sh, item, &header);
+            if (item->todo == 0 && item->valid && i == whole) {
+                item->todo = NGX_AUTOCERT_SHARED_FETCH;
+            }
             break;
 
         case NGX_AUTOCERT_SEAL_BAD:

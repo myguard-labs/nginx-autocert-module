@@ -1187,6 +1187,44 @@ def backdated_replacement(ca, c):
 
 
 @case
+def early_local(ca, c):
+    """A certificate that is not valid yet does not block the shared one."""
+    name = "early.example.com"
+    key = c.key_file("shared")
+    a = Host(c, "a", [name], key=key).start()
+    a.wait_log(PUBLISHED.format(name))
+    b = Host(c, "b", [name], key=key)
+    seed(ca, b, [(name, 24, 2160)])
+    b.start()
+    b.wait_log(TAKEN.format(name))
+    expect(b.serial(name) == a.serial(name), "B did not get the certificate of A")
+    time.sleep(7)  # one more walk
+    expect(b.count(TAKEN.format(name)) == 1, "B took the certificate twice")
+    expect(c.orders.count() == 1, f"{c.orders.count()} newOrder, not 1")
+    a.stop()
+    b.stop()
+
+
+@case
+def damaged_settled(ca, c):
+    """A replaces the record of its own certificate after damage to its end."""
+    name = "settled.example.com"
+    a = Host(c, "a", [name], key=c.key_file("shared")).start()
+    a.wait_log(PUBLISHED.format(name))
+    target = only_key(c.redis, "*:cert:*")
+    record = c.redis.bulk(target)
+    serial = a.serial(name)
+    broken = record[:-1] + bytes([record[-1] ^ 1])
+    c.redis.command("SET", target, broken, "PX", "600000")
+    a.wait_log(PUBLISHED.format(name), 2)
+    a.wait_log(REJECTED.format(name))
+    expect(c.redis.bulk(target) != broken, "the damaged record stayed")
+    expect(a.serial(name) == serial, "the files of A changed")
+    expect(c.orders.count() == 1, f"{c.orders.count()} newOrder, not 1")
+    a.stop()
+
+
+@case
 def emptied_store(ca, c):
     """A fills an emptied store from its files, and B needs no order either."""
     name = "emptied.example.com"

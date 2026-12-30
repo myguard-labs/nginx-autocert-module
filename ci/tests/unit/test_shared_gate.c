@@ -2496,6 +2496,20 @@ test_walk_import(void)
     walk_import(0, 60 * DAY);
     CHECK(did.imports == 1 && did.told_taken == 1, "is filled");
 
+    at = "no usable pair here, though it starts later than the record";
+    walk_to(0);
+    have_pair(60 * DAY);
+    pair.not_started = 1;
+    walk_import(-DAY, 70 * DAY);
+    CHECK(did.imports == 1 && did.told_taken == 1, "is replaced");
+
+    at = "an unusable pair with the validity of the record";
+    walk_to(0);
+    have_pair(60 * DAY);
+    pair.not_started = 1;
+    walk_import(0, 60 * DAY);
+    CHECK(did.imports == 0, "is not stored again");
+
     at = "a record that is refused";
     walk_to(0);
     have_pair(60 * DAY);

@@ -272,9 +272,16 @@ when its own is not due yet. When a record is missing, older or damaged, the hos
 replaces it with its own valid certificate after a random wait of at most 30
 seconds. None of this needs an order or a reachable CA.
 
+The comparison reads only the start of each record. To find damage behind it, the
+host opens one record per 64 names completely, chosen at random at each
+comparison. With many names it can therefore take hours before such a record is
+replaced.
+
 Newer means a later start date. But a certificate that is due for renewal by
 `autocert_renew_before` never replaces one that is not due, neither on disk nor in
-the store. A CA can give a replacement an earlier start date than the certificate
+the store, and an expired one never replaces a valid one. When the pair on disk
+cannot be used, for example because it is not valid yet, the host takes any usable
+certificate from the store. A CA can give a replacement an earlier start date than the certificate
 it replaces. Use the same `autocert_renew_before` on all hosts. With different
 values, two hosts can disagree about which certificate is due and replace each
 other's record at every comparison, until it is due for both. The certificates on

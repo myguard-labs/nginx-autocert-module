@@ -77,6 +77,19 @@ typedef struct {
 typedef struct ngx_autocert_shared_s  ngx_autocert_shared_t;
 
 
+/* 0: expired, 1: due for renewal, 2: neither. */
+static ngx_inline ngx_uint_t
+ngx_autocert_shared_rank(time_t renew_before, ngx_autocert_seal_header_t *h)
+{
+    if (h->not_after <= ngx_time()) {
+        return 0;
+    }
+
+    return ngx_autocert_renew_due(ngx_time(), renew_before, h->not_before,
+                                  h->not_after) ? 1 : 2;
+}
+
+
 /*
  * Whether to keep `a` rather than `b`. Every choice between a local certificate
  * and a record uses this, so that hosts with the same autocert_renew_before
@@ -86,15 +99,13 @@ static ngx_inline ngx_uint_t
 ngx_autocert_shared_better(time_t renew_before, ngx_autocert_seal_header_t *a,
     ngx_autocert_seal_header_t *b)
 {
-    ngx_uint_t  due;
+    ngx_uint_t  ra, rb;
 
-    due = ngx_autocert_renew_due(ngx_time(), renew_before, a->not_before,
-                                 a->not_after);
+    ra = ngx_autocert_shared_rank(renew_before, a);
+    rb = ngx_autocert_shared_rank(renew_before, b);
 
-    if (due != ngx_autocert_renew_due(ngx_time(), renew_before, b->not_before,
-                                      b->not_after))
-    {
-        return !due;
+    if (ra != rb) {
+        return ra > rb;
     }
 
     return ngx_autocert_seal_newer(a, b);

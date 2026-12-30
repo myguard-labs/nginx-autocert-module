@@ -2871,6 +2871,8 @@ test_walk_due(void)
           -20 * DAY, 2 * DAY, -10 * DAY, 2 * DAY, 1, 0 },
         { "both are due, ours is newer",
           -10 * DAY, 2 * DAY, -20 * DAY, 2 * DAY, 0, 1 },
+        { "both are due, the newer record has expired",
+          -20 * DAY, 2 * DAY, -10 * DAY, -HOUR, 0, 1 },
         { "none here, and the record is due",
           0, 0, -10 * DAY, 2 * DAY, 1, 0 }
     };
@@ -2916,7 +2918,7 @@ test_walk_compare(void)
     walk_run(PERIOD - JITTER - 2 * SECOND);
     TRACE("bl");
     walk_run(4 * SECOND);
-    TRACE("blb");
+    TRACE("blbl");
     CHECK(imports == 1, "%u imports", imports);
     stop();
 
@@ -2932,15 +2934,15 @@ test_walk_compare(void)
           uploads);
     CHECK(count("published to the shared store") == 1, "log: %s", logged);
     walk_run(PERIOD);
-    TRACE("blpb");
+    TRACE("blpbl");
     stop();
 
     walk_start(1);
     sites[0].local = NEW;
     store(0, NEW);
     walk_run(JITTER + SECOND);
-    TRACE("b");
-    CHECK(locals == 1 && loads == 0 && imports == 0, "work for nothing");
+    TRACE("bl");
+    CHECK(locals == 2 && loads == 0 && imports == 0, "work for nothing");
     stop();
 
     /* the same start is not enough to be ours: look at the whole record */
@@ -3004,7 +3006,7 @@ test_walk_many(void)
     }
     CHECK(held == HOSTS, "%u records", held);
     walk_run(PERIOD);
-    CHECK(uploads == HOSTS && nreqs == 8 + 2 * HOSTS, "%u requests", nreqs);
+    CHECK(uploads == HOSTS && nreqs == 12 + 2 * HOSTS, "%u requests", nreqs);
     stop();
 
     /* exactly one batch, and none */
@@ -3050,7 +3052,7 @@ test_walk_refill(void)
     walk_run(SECOND);
     store(0, 0);
     walk_run(PERIOD + SECOND);
-    TRACE("bblp");
+    TRACE("blblp");
     CHECK(sites[0].record.data != NULL, "no record");
     stop();
 }
@@ -3060,6 +3062,8 @@ test_walk_refill(void)
 static void
 test_walk_second_look(void)
 {
+    unsigned  turns;
+
     walk_start(1);
     sites[0].local = NEW;
     random_value = 20 * SECOND;
@@ -3088,12 +3092,13 @@ test_walk_second_look(void)
     walk_start(1);
     sites[0].local = NEW;
     walk_run(2);
-    while (loads == 0) {
+    for (turns = 0; loads == 0 && turns < 1000; turns++) {
         pass(1);
         if (loads == 0 && answered < nreqs) {
             walk_reply();
         }
     }
+    REQUIRE(loads == 1, "no upload, requests are \"%s\"", trace());
     TRACE("blp");
     store(0, NEW);
     walk_run(JITTER);
@@ -3194,7 +3199,7 @@ test_walk_outage(void)
     store(0, 0);
     is_down = 0;
     walk_run(2 * SECOND);
-    TRACE("bblp");
+    TRACE("blblp");
     stop();
 }
 
@@ -3280,6 +3285,7 @@ test_walk_refused(void)
 static void
 test_walk_records(void)
 {
+    unsigned                  i, n;
     ngx_str_t                 text;
     ngx_autocert_seal_keys_t  other;
 
@@ -3295,8 +3301,38 @@ test_walk_records(void)
     CHECK(imports == 0 && uploads == 1, "%u imports", imports);
     CHECK(count("was rejected") == 1, "log: %s", logged);
     walk_run(PERIOD);
-    TRACE("bllpb");
+    TRACE("bllpbl");
     stop();
+
+    /* damaged behind the header, which still shows what we have */
+    walk_start(1);
+    sites[0].local = NEW;
+    store(0, NEW);
+    sites[0].record.data[sites[0].record.len - 1] ^= 1;
+    walk_run(SECOND);
+    TRACE("bllp");
+    CHECK(imports == 0 && uploads == 1, "%u uploads", uploads);
+    walk_run(PERIOD);
+    TRACE("bllpbl");
+    CHECK(uploads == 1, "%u uploads", uploads);
+    stop();
+
+    /* one such look per batch, at any of its names */
+    for (i = 0; i < 3; i++) {
+        walk_start(3);
+        for (n = 0; n < 3; n++) {
+            sites[n].local = NEW;
+            store(n, NEW);
+            sites[n].record.data[sites[n].record.len - 1] ^= 1;
+        }
+        random_value = i;
+        walk_run(SECOND);
+        TRACE("bllp");
+        CHECK(uploads == 1
+              && ngx_memcmp(ARG(1, 3).data, sites[i].key.data,
+                            sites[i].key.len) == 0, "not record %u", i);
+        stop();
+    }
 
     /* damaged, and we have nothing better */
     walk_start(1);
