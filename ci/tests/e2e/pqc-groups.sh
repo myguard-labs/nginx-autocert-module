@@ -311,7 +311,8 @@ mixed_config "$candidate_so" "server {
         listen 127.0.0.1:$port_c;
         autocert off;
         location = /metrics { autocert_metrics; }
-    }" 'ssl_session_tickets on;'
+    }
+    ssl_early_data on;" 'ssl_session_tickets on;'
 start "$candidate" unmanaged "$classical"
 scrape
 hybrid_before=$(handshakes hybrid ecdsa)
@@ -325,6 +326,47 @@ hybrid_after=$(handshakes hybrid ecdsa)
 classical_after=$(handshakes classical ecdsa)
 (( hybrid_after - hybrid_before == 1 && classical_after - classical_before == 2 )) \
     || fail "handshake counts: hybrid $hybrid_before->$hybrid_after classical $classical_before->$classical_after"
+# OpenSSL reports a handshake twice when it pauses for early data, and once
+# only when nginx closes after answering that data. Each still counts once.
+printf 'GET / HTTP/1.0\r\nHost: auto.example.test\r\n\r\n' > "$prefix/closing"
+printf 'GET / HTTP/1.1\r\nHost: auto.example.test\r\n\r\n' > "$prefix/keepalive"
+all_handshakes() {
+    awk '/^autocert_tls_handshakes_total[{]/ { sum += $2 } END { print sum + 0 }' "$prefix/metrics.txt"
+}
+# counts_once LABEL AUTHENTICATION EXPECTED_CLIENT_OUTPUT INPUT [s_client arguments]
+counts_once() {
+    local label="metrics: $1" authentication=$2 expected=$3 input=$4 series total
+    shift 4
+    scrape
+    series=$(handshakes classical "$authentication")
+    total=$(all_handshakes)
+    OPENSSL_CONF=/dev/null timeout 5 openssl s_client -connect "127.0.0.1:$port_a" \
+        -servername auto.example.test -ign_eof "$@" < "$input" > "$probe_log" 2>&1 \
+        || fail "$label: handshake"
+    grep -Fq "$expected" "$probe_log" || fail "$label: client did not report '$expected'"
+    scrape
+    series=$(( $(handshakes classical "$authentication") - series ))
+    total=$(( $(all_handshakes) - total ))
+    (( series == 1 && total == 1 )) \
+        || fail "$label: counted $series times as $authentication, $total times in all"
+    printf 'PASS %s counts once\n' "$label"
+}
+ticket=$prefix/session.pem
+counts_once 'full TLS 1.3 handshake' ecdsa 'New, TLSv1.3' "$prefix/closing" \
+    -tls1_3 -groups P-256 -sess_out "$ticket"
+counts_once 'resumption without early data' resumed 'Early data was not sent' "$prefix/closing" \
+    -tls1_3 -groups P-256 -sess_in "$ticket"
+counts_once 'accepted early data, then close' resumed 'Early data was accepted' /dev/null \
+    -tls1_3 -groups P-256 -sess_in "$ticket" -early_data "$prefix/closing"
+counts_once 'accepted early data, then a second request' resumed 'Early data was accepted' \
+    "$prefix/closing" -tls1_3 -groups P-256 -sess_in "$ticket" -early_data "$prefix/keepalive"
+# The key share of the first group makes the server ask for another one.
+counts_once 'rejected early data' resumed 'Early data was rejected' "$prefix/closing" \
+    -tls1_3 -groups brainpoolP256r1tls13:P-256 -sess_in "$ticket" -early_data "$prefix/closing"
+counts_once 'full TLS 1.2 handshake' ecdsa 'New, TLSv1.2' "$prefix/closing" \
+    -tls1_2 -groups P-256 -sess_out "$ticket"
+counts_once 'TLS 1.2 resumption' resumed 'Reused, TLSv1.2' "$prefix/closing" \
+    -tls1_2 -groups P-256 -sess_in "$ticket"
 for line in 'autocert_pqc_servers{mode="auto",key_exchange="hybrid-groups-configured"} 1' \
             'autocert_pqc_servers{mode="off",key_exchange="disabled"} 1' \
             'autocert_pqc_ca_groups{certificates="classic-profile"} 1'; do

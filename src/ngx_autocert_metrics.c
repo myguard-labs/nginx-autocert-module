@@ -694,6 +694,17 @@ ngx_autocert_hs_info(const SSL *ssl, int where, int ret)
         return;
     }
 
+    /*
+     * With "ssl_early_data on" the event occurs at the early data pause and
+     * again at the end. Accepted early data counts at the pause, as nginx may
+     * answer it and close before the end. All else counts at the end.
+     */
+    if ((SSL_get_state(s) == TLS_ST_EARLY_DATA)
+        != (SSL_get_early_data_status(s) == SSL_EARLY_DATA_ACCEPTED))
+    {
+        return;
+    }
+
     /* A CA's tls-alpn-01 validation is not a client's handshake. */
     SSL_get0_alpn_selected(ssl, &alpn, &len);
     if (len == sizeof("acme-tls/1") - 1

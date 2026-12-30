@@ -102,7 +102,7 @@ runtime; `key_type` is one of `p256`, `p384`, `rsa2048`, `rsa3072`, `rsa4096`.
 | `autocert_pq_renewal_window_end_timestamp_seconds` | `name` | End of that window. |
 | `autocert_pqc_servers` | `mode`, `key_exchange` | Managed HTTPS server blocks with this `autocert_pqc` mode and configured key exchange status. This is the configuration, not a handshake. |
 | `autocert_pqc_ca_groups` | `certificates` | CA groups by post-quantum certificate order status. |
-| `autocert_tls_handshakes_total` | `group`, `authentication` | Completed handshakes on managed servers. `group` is `hybrid`, `pq`, `classical` or `other`; `authentication` is `mldsa`, `ecdsa`, `rsa`, `resumed` or `other`. |
+| `autocert_tls_handshakes_total` | `group`, `authentication` | Completed handshakes on managed servers. `group` is `hybrid`, `pq`, `classical` or `other`; `authentication` is `mldsa`, `ecdsa`, `rsa`, `resumed` or `other`. A resumption with accepted early data counts when that data is accepted. |
 | `autocert_runtime_requests` | `state` | Runtime registry size by state: `requested`, `pending`, `issued`, `failed`, `denied`. Present while the registry is active. |
 | `autocert_runtime_request_state` | `name`, `state` | One series per runtime name, value `1`. |
 | `autocert_runtime_request_failures` | `name` | Consecutive failed orders since the name's last issuance. |
