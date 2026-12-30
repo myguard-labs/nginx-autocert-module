@@ -18,6 +18,7 @@
 #include "ngx_autocert_pqdue.h"
 #include "ngx_autocert_ari.h"
 #include "ngx_autocert_order.h"     /* NGX_AUTOCERT_ORDER_ALT_MAX */
+#include "ngx_autocert_metrics.h"
 
 #include <ngx_http_ssl_module.h>
 #if (NGX_HTTP_V2)
@@ -1165,6 +1166,14 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
         }
 
         SSL_CTX_set_cert_cb(sscf->ssl.ctx, ngx_http_autocert_cert_cb, vhost);
+
+        if (amcf->metrics_zone != NULL
+            && ngx_autocert_metrics_watch_handshakes(cf, amcf->metrics_zone,
+                                                     sscf->ssl.ctx)
+               != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, cf->log, 0,
                        "autocert: installed cert_cb for \"%V\"",
                        &cscf->server_name);

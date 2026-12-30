@@ -1,5 +1,16 @@
 Changes unreleased
 
+    *) Feature: "autocert_metrics" now tells post-quantum states apart:
+       server blocks by "autocert_pqc" mode and key exchange status, CA
+       groups by certificate order status, and completed handshakes by
+       negotiated group class and authentication.
+
+    *) Feature: an error line now says that a CA answered the finalize
+       request of an ML-DSA order with no usable order.
+
+    *) Bugfix: the startup notice of an "autocert_pqc require" server named
+       the mode "auto".
+
     *) Feature: "autocert_pqc_profile" also accepts ML-DSA-44 as the
        algorithm of the certificate. Account keys are
        unchanged.

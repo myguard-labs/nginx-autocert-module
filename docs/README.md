@@ -409,6 +409,7 @@ All sources are in `src/`. A `.c` file with a header has its contract in that he
 | `ngx_autocert_metrics.c` | `autocert_metrics` handler and the order table behind it. |
 | `ngx_autocert_metrics.h` | Metrics contract. |
 | `ngx_autocert_metrics_fmt.h` | Prometheus text writer, free of HTTP types so it can be unit tested. |
+| `ngx_autocert_pqc_status.h` | Post-quantum state names for the metrics series and the handshake counters. |
 | `ngx_autocert_ident.h` | Classifies names and IP addresses and maps them to store directory names. |
 | `ngx_autocert_ratecap.h` | Pure rate-limit and wildcard-cover helpers used by the driver. |
 | `ngx_autocert_loadcap.h` | Cap on certificate loads per second per worker on the handshake path. |

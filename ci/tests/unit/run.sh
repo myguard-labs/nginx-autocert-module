@@ -310,6 +310,12 @@ done
 			slice_function "$src" "$start" "$fn" || exit 1
 	done
 ) >"$WORKSPACE/ci/tests/unit/generated_metrics_sync.inc"
+# The PQC enums, so the name lists are checked against the real values.
+awk '/^typedef enum \{$/ { buf = ""; on = 1 }
+	on { buf = buf $0 "\n" }
+	on && /^\}/ { if (buf ~ /NGX_AUTOCERT_PQC_/) printf "%s", buf; on = 0 }' \
+	"$WORKSPACE/src/ngx_http_autocert_conf.h" \
+	>"$WORKSPACE/ci/tests/unit/generated_pqc_enums.inc"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_metrics.c" \

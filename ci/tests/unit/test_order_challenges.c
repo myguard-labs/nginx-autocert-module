@@ -1116,6 +1116,65 @@ check_waits(void)
 }
 
 
+/* The log an operator reads tells an order the CA is still working on from an
+ * answer it cannot use: only the second logs an error. error NULL: none. */
+static int
+check_answer_log(const char *name, int step, ngx_uint_t pqc,
+    ngx_uint_t status, const char *body, unsigned want, const char *error)
+{
+    int   failed;
+    char  level[8];
+
+    failed = check_wait(name, step, pqc, step == ORDER, status, body, NULL,
+                        want, want == PAUSED ? PLAIN_DELAY : 0, 0);
+    snprintf(level, sizeof(level), "%d:", NGX_LOG_ERR);
+
+    if (error == NULL
+        ? strncmp(logged, level, strlen(level)) == 0
+          || strstr(logged, "finalize failed") != NULL
+          || strstr(logged, "did not become valid") != NULL
+        : strncmp(logged, level, strlen(level)) != 0
+          || strstr(logged, error) == NULL)
+    {
+        printf("FAIL log: %s (\"%s\")\n", name, logged);
+        return 1;
+    }
+    printf("PASS log: %s\n", name);
+    return failed;
+}
+
+
+static int
+check_status_logs(void)
+{
+    int  failed;
+
+    failed = check_answer_log("order still processing", ORDER, 0, 200,
+                              STATUS("processing"), PAUSED, NULL);
+    failed |= check_answer_log("PQ order still processing", ORDER, 1, 200,
+                               STATUS("processing"), PAUSED, NULL);
+    failed |= check_answer_log("PQ finalize accepted, processing", FINALIZE, 1,
+                               200, STATUS("processing"), PAUSED, NULL);
+    failed |= check_answer_log("suspicious order status", ORDER, 0, 200,
+                               STATUS("surprise"), FAILED,
+                               "order did not become valid");
+    failed |= check_answer_log("suspicious PQ order status", ORDER, 1, 200,
+                               STATUS("surprise"), FAILED,
+                               "order did not become valid");
+    failed |= check_answer_log("suspicious PQ finalize answer", FINALIZE, 1,
+                               200, STATUS("surprise"), FAILED,
+                               "no usable ML-DSA order");
+    failed |= check_answer_log("PQ finalize answered without JSON", FINALIZE,
+                               1, 200, "", FAILED, "no usable ML-DSA order");
+    /* The CA's words stay out of the line. */
+    if (strstr(logged, "surprise") != NULL) {
+        printf("FAIL log: CA text quoted\n");
+        failed = 1;
+    }
+    return failed;
+}
+
+
 /* An order that stays unfinished for ever: run its real timers and answer each
  * poll with the same wait until it gives up. `seconds` is what it armed. */
 static int
@@ -2562,6 +2621,7 @@ main(void)
            | check_lost_account() | check_refused_cert() | check_stores()
            | check_holds() | check_waits()
            | check_wait_cap() | check_budgets() | check_resumes()
+           | check_status_logs()
            | check_refinalize() | check_profiles() | check_replacement_orders()
            | check_gates() | check_shared_answers();
 }
