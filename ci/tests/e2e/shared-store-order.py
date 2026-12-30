@@ -615,13 +615,11 @@ def publish_older(ca, c, *, reject_import):
         b.wait_log("in the shared store cannot be used, ordering another")
         b.wait_log(PUBLISHED.format(name))
     else:
-        b.wait_log(f'the shared store has a newer certificate for "{name}"')
+        # The record starts later than the new certificate, but it is due.
+        b.wait_order(name)
     expect(c.orders.count(name) == 2, "the newer observed certificate was not due")
     expect(b.serial(name) != serial, "the second certificate was not stored locally")
-    expect(
-        (c.redis.bulk(target) != original) == reject_import,
-        "ordinary publish changed the wrong record",
-    )
+    expect(c.redis.bulk(target) != original, "the due record is still in the store")
     b.stop()
 
 
@@ -1143,6 +1141,46 @@ def older_record(ca, c):
     a.start()
     a.wait_log(TAKEN.format(name))
     expect(a.serial(name) == local, "A did not get the certificate of B")
+    expect(c.orders.count() == 1, f"{c.orders.count()} newOrder, not 1")
+    a.stop()
+    b.stop()
+
+
+@case
+def backdated_replacement(ca, c):
+    """B keeps a fresh certificate, though the due record starts later."""
+    name = "backdated.example.com"
+    key = c.key_file("shared")
+    c.orders.validity = (-DAY, HOUR)
+    a = Host(c, "a", [name], key=key, extra="autocert_renew_before 60s;").start()
+    a.wait_log(PUBLISHED.format(name))
+    target = only_key(c.redis, "*:cert:*")
+    due = c.redis.bulk(target)
+    a.stop()
+
+    b = Host(c, "b", [name], key=key)
+    seed(ca, b, [(name, -48, 2160)])
+    local = b.serial(name)
+    b.start()
+    published = PUBLISHED.format(name)
+    taken = TAKEN.format(name)
+    wait_for(
+        f"{b.dir}: the due record is taken or replaced",
+        lambda: b.count(published) or b.count(taken),
+    )
+    expect(b.count(taken) == 0, "the due certificate came back")
+    expect(b.serial(name) == local, "the due certificate replaced the local one")
+    expect(c.redis.bulk(target) != due, "the due record is still in the store")
+
+    # A has the due certificate on its disk and takes the one of B.
+    a = Host(c, "a", [name], key=key).start()
+    a.wait_log(TAKEN.format(name))
+    expect(a.serial(name) == local, "A did not get the certificate of B")
+    record = c.redis.bulk(target)
+    time.sleep(12)  # two more walks of each host
+    expect(c.redis.bulk(target) == record, "the hosts replace each other's record")
+    expect(a.serial(name) == b.serial(name) == local, "a certificate changed again")
+    expect(b.count(taken) == 0, "B took a certificate")
     expect(c.orders.count() == 1, f"{c.orders.count()} newOrder, not 1")
     a.stop()
     b.stop()

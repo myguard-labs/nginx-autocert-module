@@ -397,9 +397,10 @@ ngx_autocert_shared_publish(ngx_autocert_shared_t *sh,
 
 ngx_autocert_shared_t *
 ngx_autocert_shared_create(ngx_cycle_t *c, ngx_autocert_shared_conf_t *config,
-    ngx_resolver_t *resolver)
+    ngx_resolver_t *resolver, time_t renew_before)
 {
-    CHECK(c == &cycle && config == conf.shared && resolver == conf.resolver,
+    CHECK(c == &cycle && config == conf.shared && resolver == conf.resolver
+          && renew_before == conf.renew_before,
           "session uses the active config");
     return does.no_session ? NULL : &session;
 }
@@ -1836,6 +1837,22 @@ test_import(void)
     }
     }
 
+    /* A due record that starts later is no replacement; a fresh one that
+     * starts earlier is, and saves the order. */
+    for (i = 0; i < 2; i++) {
+        at = i ? "a fresh record that starts before ours"
+               : "a due record that starts after ours";
+        reset();
+        have_pair(i ? DAY : 60 * DAY);
+        CHECK(launch(0) == NGX_OK, "a claim is asked");
+        read_record(i ? 70 * DAY : 2 * DAY);
+        session.job->rec.header.not_before = pair.not_before
+                                             + (i ? -DAY : 25 * DAY);
+        answer(NGX_AUTOCERT_SHARED_RECORD, 0, 0);
+        CHECK(did.imports == i && did.starts == !i, "stored or ordered");
+        clean();
+    }
+
     at = "a node that cannot be issued";
     reset();
     have_pair(DAY);
@@ -2445,6 +2462,32 @@ test_walk_import(void)
     at = "an older certificate";
     walk_import(-DAY, 70 * DAY);
     CHECK(did.imports == 0 && did.told_taken == 0, "is never stored");
+
+    at = "a later certificate that is due, while ours is not";
+    walk_to(0);
+    have_pair(60 * DAY);
+    walk_import(25 * DAY, 2 * DAY);
+    CHECK(did.imports == 0 && did.told_taken == 0, "does not come back");
+
+    at = "an earlier certificate that is not due, while ours is";
+    walk_to(0);
+    have_pair(DAY);
+    walk_import(-DAY, 70 * DAY);
+    CHECK(did.imports == 1 && did.told_taken == 1, "is stored");
+
+    at = "a pair that cannot be read now";
+    walk_to(0);
+    have_pair(60 * DAY);
+    pair.read_rc = NGX_ERROR;
+    walk_import(5 * DAY, 65 * DAY);
+    CHECK(did.imports == 0 && did.told_taken == 0, "stays");
+
+    at = "no usable pair here, and a record that is due";
+    walk_to(0);
+    have_pair(60 * DAY);
+    pair.read_rc = NGX_DECLINED;
+    walk_import(25 * DAY, 2 * DAY);
+    CHECK(did.imports == 1 && did.told_taken == 1, "is filled");
 
     at = "no usable pair here";
     walk_to(0);

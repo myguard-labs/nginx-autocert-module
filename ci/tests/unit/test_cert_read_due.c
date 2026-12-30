@@ -54,6 +54,12 @@ test_renew_window(void)
                                     NGX_MAX_TIME_T_VALUE) == 7 * DAY,
           "extreme dates fall back without overflow");
 
+    CHECK(!ngx_autocert_renew_due(NB + 4 * DAY - 1, 7 * DAY, NB, NB + 6 * DAY),
+          "a second before the window is not due");
+    CHECK(ngx_autocert_renew_due(NB + 4 * DAY, 7 * DAY, NB, NB + 6 * DAY),
+          "due from the start of the window");
+    CHECK(ngx_autocert_renew_due(NB, 7 * DAY, 0, 0), "no certificate is due");
+
     w = ngx_autocert_renew_window(7 * DAY, NB, NB + 6 * DAY);
     CHECK(ngx_autocert_sweep_interval(CEILING, w) == CEILING,
           "6d certificate sweeps at the 12h ceiling, inside its 2d window");

@@ -434,10 +434,13 @@ because they may be in use as named key files. A host with a different key
 reports records it cannot open and preserves them.
 
 The driver claims a name before ordering, imports a usable newer record when
-present, and publishes successful orders to Redis. TLS handshakes use the
-local files. While Redis is unavailable, the driver defers a name with no
-certificate or with more than a quarter of its renewal window left. A
-certificate nearer expiry can be renewed without a claim. With
+present, and publishes successful orders to Redis. Without an order, each host
+also compares its certificates with Redis at start, every ten minutes and after
+an outage. It takes newer ones and replaces missing, older or damaged records
+with its own valid certificates ([details](docs/issuance.md#certificates-in-the-shared-store)).
+TLS handshakes use the local files. While Redis is unavailable, the driver
+defers a name with no certificate or with more than a quarter of its renewal
+window left. A certificate nearer expiry can be renewed without a claim. With
 `master_process off`, reload releases the old claim so another host can renew.
 Restart nginx to resume local issuance after that reload.
 

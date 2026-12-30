@@ -27,6 +27,8 @@
 #define CHAIN   "-----CHAIN-----"
 #define NOW     1800000000
 #define DAY     86400
+#define HOUR    3600
+#define WINDOW  (7 * DAY)    /* renew_before */
 #define SECOND  1000
 #define MAXREQ  1024
 #define MAXARG  (3 + 64)     /* a batch of the walk */
@@ -659,7 +661,8 @@ start(void)
 
     pass(SECOND);
 
-    sh = ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle);
+    sh = ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle,
+                                    WINDOW);
     REQUIRE(sh != NULL, "no session");
     new_job();
 }
@@ -706,7 +709,8 @@ claimed(ngx_str_t *record)
 
 /* Seal a record as another host would, from its own notBefore. */
 static ngx_str_t *
-record_of(const char *for_name, time_t not_before, ngx_autocert_seal_keys_t *k)
+record_until(const char *for_name, time_t not_before, time_t not_after,
+    ngx_autocert_seal_keys_t *k)
 {
     u_char                      *p;
     ngx_str_t                    prefix = ngx_string(PREFIX);
@@ -725,7 +729,7 @@ record_of(const char *for_name, time_t not_before, ngx_autocert_seal_keys_t *k)
     rec.key = key_pem;
     rec.chain = chain;
     rec.header.not_before = not_before;
-    rec.header.not_after = not_before + 90 * DAY;
+    rec.header.not_after = not_after;
 
     if (ngx_autocert_seal_store_key(pool, &prefix, NGX_AUTOCERT_SEAL_CERT, &ca,
                                     0, &who, &store_key)
@@ -745,6 +749,13 @@ record_of(const char *for_name, time_t not_before, ngx_autocert_seal_keys_t *k)
     ngx_destroy_pool(pool);
 
     return &result_str;
+}
+
+
+static ngx_str_t *
+record_of(const char *for_name, time_t not_before, ngx_autocert_seal_keys_t *k)
+{
+    return record_until(for_name, not_before, not_before + 90 * DAY, k);
 }
 
 
@@ -1165,21 +1176,23 @@ test_create(void)
     TRACE("");
 
     fail_create = 1;
-    CHECK(ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle)
+    CHECK(ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle,
+                                     WINDOW)
           == NULL, "session without a client");
     fail_create = 0;
 
     for (i = 1; i <= 4; i++) {
         fail_alloc = i;
         CHECK(ngx_autocert_shared_create(&cycle, &conf,
-                                         (ngx_resolver_t *) &cycle)
+                                         (ngx_resolver_t *) &cycle, WINDOW)
               == NULL, "session without memory");
     }
     fail_alloc = 0;
 
     i = conf.keys.n;
     conf.keys.n = 0;
-    CHECK(ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle)
+    CHECK(ngx_autocert_shared_create(&cycle, &conf, (ngx_resolver_t *) &cycle,
+                                     WINDOW)
           == NULL, "session without a key");
     conf.keys.n = i;
 
@@ -1303,14 +1316,21 @@ test_hold(void)
 
 
 static void
-publish(ngx_int_t want)
+publish_from(time_t not_before, ngx_int_t want)
 {
     ngx_int_t  rc;
 
-    rc = ngx_autocert_shared_publish(sh, job, &key_pem, &chain, NOW,
-                                     NOW + 90 * DAY);
+    rc = ngx_autocert_shared_publish(sh, job, &key_pem, &chain, not_before,
+                                     not_before + 90 * DAY);
     REQUIRE(rc == want, "publish: %d", (int) rc);
     free_job();             /* the order ends at once */
+}
+
+
+static void
+publish(ngx_int_t want)
+{
+    publish_from(NOW, want);
 }
 
 
@@ -1400,6 +1420,21 @@ test_observed_record(void)
     TRACE("cgfp");
     CHECK(ARG(3, 4).len == NGX_AUTOCERT_SEAL_GENERATION_LEN,
           "replacement lost the generation check");
+    answer_int(1);
+    TRACE("cgfpd");
+    answer_int(1);
+    stop();
+
+    /* it was due, and the CA gave its replacement an earlier start */
+    start();
+    claimed(record_until(NAME, NOW - DAY, NOW + HOUR, &conf.keys));
+    CHECK(result == RECORD, "an observed certificate");
+    ngx_autocert_seal_wipe(&job->rec);
+    publish_from(NOW - 2 * DAY, NGX_OK);
+    TRACE("cgfp");
+    CHECK(ARG(3, 4).len == NGX_AUTOCERT_SEAL_GENERATION_LEN
+          && count("has a newer certificate") == 0,
+          "the record that is due stays: \"%s\"", logged);
     answer_int(1);
     TRACE("cgfpd");
     answer_int(1);
@@ -1520,6 +1555,18 @@ test_conflict(void)
     answer_str(record_of(NAME, NOW + 1, &conf.keys));
     TRACE("cgfpgd");
     CHECK(count("has a newer certificate") == 1, "log \"%s\"", logged);
+    stop();
+
+    /* theirs starts later, but is due */
+    start();
+    claimed(NULL);
+    publish_from(NOW - 2 * DAY, NGX_OK);
+    answer_int(0);
+    answer_str(record_until(NAME, NOW - DAY, NOW + HOUR, &conf.keys));
+    TRACE("cgfpgp");
+    CHECK(count("has a newer certificate") == 0, "log \"%s\"", logged);
+    answer_int(1);
+    TRACE("cgfpgpd");
     stop();
 
     /* gone, or bad */
@@ -2467,6 +2514,7 @@ test_challenge_no_read(void)
 typedef struct {
     char        name[32];
     time_t      local;              /* notBefore of our files, 0: none */
+    time_t      until;              /* their notAfter, 0: after 90 days */
     ngx_uint_t  busy;               /* an order has the name */
     ngx_str_t   key;
     ngx_str_t   record;             /* data NULL: none */
@@ -2543,6 +2591,13 @@ walk_names(void *data, ngx_pool_t *pool, ngx_autocert_shared_item_t **items,
 }
 
 
+static time_t
+local_until(site_t *s)
+{
+    return s->until != 0 ? s->until : s->local + 90 * DAY;
+}
+
+
 static ngx_int_t
 walk_local(void *data, ngx_autocert_shared_item_t *item)
 {
@@ -2559,7 +2614,7 @@ walk_local(void *data, ngx_autocert_shared_item_t *item)
     }
 
     item->not_before = s->local;
-    item->not_after = s->local + 90 * DAY;
+    item->not_after = local_until(s);
 
     return NGX_OK;
 }
@@ -2578,6 +2633,7 @@ walk_import(void *data, ngx_autocert_shared_item_t *item,
     imports++;
     s->imports++;
     s->local = rec->header.not_before;
+    s->until = rec->header.not_after;
 }
 
 
@@ -2604,7 +2660,7 @@ walk_load(void *data, ngx_autocert_shared_item_t *item, ngx_pool_t *pool,
     memset(rec->chain.data, 'c', load_size);
     memcpy(rec->key.data, key_pem.data, key_pem.len);
     rec->header.not_before = s->local + load_shift;
-    rec->header.not_after = s->local + load_shift + 90 * DAY;
+    rec->header.not_after = local_until(s) + load_shift;
 
     return NGX_OK;
 }
@@ -2783,6 +2839,62 @@ walk_run(ngx_msec_t ms)
             CHECK(imports + loads - asked <= 1, "%u files in one turn",
                   imports + loads - asked);
         }
+    }
+}
+
+
+/*
+ * A certificate that is due never replaces one that is not, whatever their
+ * start dates say. Two hosts that differ settle on one certificate.
+ */
+static void
+test_walk_due(void)
+{
+    time_t    now;
+    unsigned  i;
+
+    static const struct {
+        const char  *name;
+        time_t       ours, ours_end;        /* from now, 0: none */
+        time_t       theirs, theirs_end;
+        unsigned     import, upload;
+    } cases[] = {
+        { "record starts later, but is due",
+          -20 * DAY, 70 * DAY, -10 * DAY, 2 * DAY, 0, 1 },
+        { "ours starts later, but is due",
+          -10 * DAY, 2 * DAY, -20 * DAY, 70 * DAY, 1, 0 },
+        { "due since this second",
+          -20 * DAY, 70 * DAY, -10 * DAY, 5 * DAY, 0, 1 },
+        { "due within the hour",
+          -20 * DAY, 70 * DAY, -10 * DAY, 5 * DAY + HOUR, 1, 0 },
+        { "both are due, the record is newer",
+          -20 * DAY, 2 * DAY, -10 * DAY, 2 * DAY, 1, 0 },
+        { "both are due, ours is newer",
+          -10 * DAY, 2 * DAY, -20 * DAY, 2 * DAY, 0, 1 },
+        { "none here, and the record is due",
+          0, 0, -10 * DAY, 2 * DAY, 1, 0 }
+    };
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        walk_start(1);
+        now = ngx_time();       /* the cases before took time */
+        if (cases[i].ours != 0) {
+            sites[0].local = now + cases[i].ours;
+            sites[0].until = now + cases[i].ours_end;
+        }
+        set_record(&sites[0], record_until(sites[0].name,
+                                           now + cases[i].theirs,
+                                           now + cases[i].theirs_end,
+                                           &conf.keys));
+        walk_run(JITTER + SECOND);
+        CHECK(imports == cases[i].import && uploads == cases[i].upload,
+              "%s: %u imports, %u uploads", cases[i].name, imports, uploads);
+
+        walk_run(2 * PERIOD);
+        CHECK(imports == cases[i].import && uploads == cases[i].upload,
+              "%s: not settled, %u imports, %u uploads", cases[i].name,
+              imports, uploads);
+        stop();
     }
 }
 
@@ -3425,6 +3537,7 @@ main(void)
     test_challenge_refresh();
     test_challenge_no_read();
     test_walk_compare();
+    test_walk_due();
     test_walk_many();
     test_walk_refill();
     test_walk_second_look();

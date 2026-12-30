@@ -269,4 +269,14 @@ ngx_autocert_renew_window(time_t renew_before, time_t not_before,
 }
 
 
+/* Whether a classical certificate is within that window at `now`. */
+static ngx_inline ngx_uint_t
+ngx_autocert_renew_due(time_t now, time_t renew_before, time_t not_before,
+    time_t not_after)
+{
+    return now >= not_after - ngx_autocert_renew_window(renew_before,
+                                                        not_before, not_after);
+}
+
+
 #endif /* NGX_AUTOCERT_PQDUE_H_INCLUDED */
