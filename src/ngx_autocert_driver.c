@@ -354,15 +354,11 @@ static ngx_event_t                  ngx_autocert_kick_timer;
 static int                          ngx_autocert_lock_fd = -1;
 
 /*
- * On win32 mode 0600 would create the lock file for this account only, and a
- * service and a console of another account share it. It holds no data, so it
- * keeps the rights the store directory hands down.
+ * On win32 a new lock file is for this account only until
+ * ngx_autocert_win32_set_lock_dacl() adds the other accounts that may drive
+ * the store, so no reader can open it in between.
  */
-#if (NGX_WIN32)
-#define NGX_AUTOCERT_LOCK_MODE  0644
-#else
 #define NGX_AUTOCERT_LOCK_MODE  0600
-#endif
 
 static ngx_event_t                  ngx_autocert_relock_timer;
 
@@ -6542,6 +6538,19 @@ ngx_autocert_driver_trylock(ngx_cycle_t *cycle, ngx_log_t *log)
                                   O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
                                   NGX_AUTOCERT_LOCK_MODE);
     err = (ngx_autocert_lock_fd == -1) ? ngx_errno : 0;
+#if (NGX_WIN32)
+    /* Also on a lock file that is there already: it may have inherited rights
+     * that let a reader hold the lock. */
+    if (ngx_autocert_lock_fd != -1) {
+        err = ngx_autocert_win32_set_lock_dacl(
+                  ngx_autocert_fd_handle(ngx_autocert_lock_fd),
+                  ngx_autocert_fd_handle(bfd));
+        if (err != ERROR_SUCCESS) {
+            (void) ngx_autocert_close(ngx_autocert_lock_fd);
+            ngx_autocert_lock_fd = -1;
+        }
+    }
+#endif
     (void) ngx_autocert_close(bfd);
     if (ngx_autocert_lock_fd == -1) {
         log = ngx_autocert_lock_log(log, NGX_AUTOCERT_LOCK_OPEN, err);
