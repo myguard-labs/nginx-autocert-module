@@ -38,6 +38,7 @@ REQUIRED = {
         "EVP_PKEY_paramgen_init",
         "EVP_PKEY_CTX_set_group_name",
         "EVP_PKEY_paramgen",
+        "EVP_PKEY_is_a",
         "EVP_PKEY_free",
         "EVP_PKEY_CTX_free",
     ),
