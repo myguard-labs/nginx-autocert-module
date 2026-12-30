@@ -422,6 +422,8 @@ directory, one profile and `ML-DSA-65`.
 - Renewal follows the lifetime of the stored certificate and
   [ARI](#renewal-information-ari), not `autocert_renew_before`.
 - A CA that declines the profile is not asked again for that name for 12 hours.
+  When its directory does not list the profile, the log says so at `notice`,
+  with the CA and the profile.
 
 Limits:
 

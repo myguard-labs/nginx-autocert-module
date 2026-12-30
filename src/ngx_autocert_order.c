@@ -854,6 +854,23 @@ ngx_autocert_order_directory_done(ngx_autocert_acme_request_t *req,
                  ? ngx_autocert_order_profile_advertised(root, &order->profile)
                  : NGX_OK;
 
+            /* Without this line only the classical certificate appears, and
+             * nothing says why. The caller holds the name after a decline,
+             * which bounds the repeats. */
+            if (ok == NGX_DECLINED) {
+                ngx_str_t  ca, name = order->profile;
+
+                ca = ngx_autocert_acme_log_url(req->pool,
+                                               &order->directory_url);
+                name.len = ngx_min(name.len, NGX_AUTOCERT_LOG_PROFILE_MAX);
+                ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
+                              "autocert: CA \"%V\" does not list a usable "
+                              "profile \"%V%s\"; no ML-DSA certificate is "
+                              "ordered for \"%V\"", &ca, &name,
+                              name.len < order->profile.len ? "..." : "",
+                              &order->domain);
+            }
+
             if (!order->pqc && order->profile.len != 0) {
                 ngx_autocert_order_warn_profile(order, req->pool, root);
             }

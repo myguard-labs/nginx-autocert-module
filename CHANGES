@@ -1,5 +1,9 @@
 Changes unreleased
 
+    *) Feature: a "notice" line now names the CA and the profile when the CA
+       does not list the autocert_pqc_profile profile, so no ML-DSA
+       certificate is ordered. It repeats at most with each new attempt.
+
     *) Feature: a CA-provided ACME Renewal Information window can bring
        classical EC and RSA renewal forward. The local renewal window
        remains the deadline. Replacement orders can identify a stored

@@ -1434,13 +1434,16 @@ ngx_autocert_order_load_replaces(ngx_autocert_order_t *order, ngx_pool_t *scratc
 }
 
 
+static unsigned  keygens;
+
 #if (NGX_THREADS)
 /* Only a PQ order generates its key this early. */
 static ngx_int_t
 ngx_autocert_keygen_post(ngx_autocert_order_t *order, ngx_uint_t kind)
 {
     (void) order; (void) kind;
-    abort();
+    keygens++;
+    return NGX_AGAIN;
 }
 #endif
 
@@ -1633,6 +1636,59 @@ check_profile(const char *name, const char *domain, const char *configured,
 }
 
 
+/* A PQ order for a profile the CA does not list says so, once, and stops. */
+static int
+check_pqc_profile(const char *name, const char *json, int listed)
+{
+    int                          ok;
+    const char                  *notice;
+    ngx_autocert_order_t         order = {0};
+    ngx_autocert_account_t       account = {0};
+    ngx_autocert_acme_request_t  req = {0};
+
+    order.log = &test_log;
+    order.account = &account;
+    order.pool = ngx_create_pool(4096, &test_log);
+    order.pqc = 1;
+    ngx_str_set(&order.domain, "a.example.com");
+    ngx_str_set(&order.directory_url, "https://ca.example/directory?hidden");
+    ngx_str_set(&order.profile, "mldsa");
+    req.pool = ngx_create_pool(4096, &test_log);
+    assert(order.pool != NULL && req.pool != NULL);
+    req.data = &order;
+    req.status = 200;
+    req.body_out.data = (u_char *) json;
+    req.body_out.len = strlen(json);
+    retry_after_header.len = 0;
+    actions = keygens = 0;
+    logged[0] = posted[0] = '\0';
+
+    ngx_autocert_order_directory_done(&req, NGX_OK);
+
+    notice = strstr(logged, "does not list a usable profile \"mldsa\"");
+    if (listed) {
+        /* The key is generated first; without threads that fails. */
+        ok = notice == NULL && posted[0] == '\0';
+#if (NGX_THREADS)
+        ok = ok && actions == 0 && keygens == 1;
+#else
+        ok = ok && actions == FAILED;
+#endif
+    } else {
+        ok = actions == FAILED && keygens == 0 && posted[0] == '\0'
+             && notice != NULL
+             && strstr(notice + 1, "does not list") == NULL
+             && strstr(logged, "CA \"https://ca.example/directory") != NULL
+             && strstr(logged, "hidden") == NULL
+             && strstr(logged, "for \"a.example.com\"") != NULL;
+    }
+
+    printf("%s %s (actions=%u)\n", ok ? "PASS" : "FAIL", name, actions);
+    ngx_destroy_pool(order.pool);
+    return !ok;
+}
+
+
 static int
 check_profiles(void)
 {
@@ -1687,6 +1743,13 @@ check_profiles(void)
                             "\"h3\":\"a\",\"h4\":\"a\",\"h5\":\"a\","
                             "\"h6\":\"a\",\"private\":\"description\"}"),
                             "private");
+    failed |= check_pqc_profile("PQ profile, directory without profiles",
+                                DIRECTORY(""), 0);
+    failed |= check_pqc_profile("PQ profile, another profile only",
+                                LISTED, 0);
+    failed |= check_pqc_profile("PQ profile listed",
+                                PROFILES("{\"mldsa\":\"m\"}"), 1);
+
     failed |= check_profile_log("configured profile above member cap",
                             "a.example.com", "private",
                             PROFILES("{" NORMAL_MEMBERS_8("a") NORMAL_MEMBERS_8("b")
