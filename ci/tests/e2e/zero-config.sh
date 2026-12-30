@@ -250,6 +250,31 @@ challenge "unset, rejecting wildcard default does not take a listed name" \
 	tls-alpn-01 none \
 	"server { listen 443 ssl default_server; server_name *.example.com; ssl_reject_handshake on; }
 	$on443 $dot"
+# An enabled ".name" stands for the name and its subdomains, as in nginx.
+wide="server { listen 443 ssl; server_name .example.com; autocert on; }"
+bare="server { listen 443 ssl; server_name example.com; $own }"
+sub="server { listen 80; server_name a.example.com; autocert on; }"
+challenge "unset, .name alone" tls-alpn-01 none "$wide"
+challenge "unset, .name whose bare name a server with autocert off took" http-01 \
+	routed=.example.com+no80 "$bare $wide"
+challenge "unset, .name before a server with autocert off on the bare name" \
+	tls-alpn-01 none "$wide $bare"
+challenge "unset, .name covers its name and a subdomain on port 80" \
+	tls-alpn-01 none \
+	"server { listen 80; server_name example.com a.example.com; autocert on; } $wide"
+challenge "unset, .name does not cover a name that only ends alike" http-01 \
+	fallback=notexample.com \
+	"server { listen 80; server_name notexample.com; autocert on; } $wide"
+challenge "unset, subdomain of a .name listed by a server with autocert off" \
+	http-01 routed=a.example.com "$sub $wide $quiet"
+challenge "unset, subdomain of a .name under a longer wildcard" http-01 \
+	routed=b.a.example.com \
+	"server { listen 80; server_name b.a.example.com; autocert on; } $wide
+	server { listen 443 ssl; server_name *.a.example.com; $own }"
+challenge "unset, subdomain of a .name that nginx ignores as conflicting" \
+	http-01 routed=a.example.com \
+	"$sub server { listen 443 ssl default_server; server_name b.test; $own }
+	server { listen 443 ssl; server_name example.com; autocert on; } $wide"
 challenge "unset, default_server with autocert off does not shadow" tls-alpn-01 none \
 	"$on443 server { listen 443 ssl default_server; server_name b.example.com; $own }"
 challenge "unset, name shadowed on one of two 443 listeners" http-01 \
@@ -272,16 +297,22 @@ challenge "unset, every entry of a name conflicts, default answers" tls-alpn-01 
 challenge "unset, every entry of a name conflicts, default does not" http-01 \
 	routed=a.example.com+no80 \
 	"server { listen 443 ssl default_server; server_name b.example.com; $own } $busy"
+# Before the default: a leading wildcard, a trailing one, then a regex.
+on_default="server { listen 443 ssl default_server; server_name b.example.com; autocert on; }"
+for other in '*.example.com' 'a.example.*' '~^a[.]example'; do
+	challenge "unset, every entry of a name conflicts, $other answers" http-01 \
+		routed=a.example.com+no80 \
+		"$on_default $busy server { listen 443 ssl; server_name $other; $own }"
+done
 
-# Many names listed twice on one address: the choice must not build a table of
-# all of them for every name.  Four times the names must not cost eight times as
-# long (a table per name costs about sixteen); the fastest of three runs counts.
+# Many names on one address: the choice must not build a table of all of them
+# for every name.  Four times the names must not cost eight times as long (a
+# table per name costs about sixteen); the fastest of three runs counts.
+# config_us <count> <servers for the names n1.example.com to n<count>...>
 config_us() {
-	local n="$1" names best=0 start us
-	names=$(seq -f 'n%g.example.com' 1 "$n" | tr '\n' ' ')
+	local n="$1" best=0 start us
 	write_config "server_names_hash_max_size 65536; server_names_hash_bucket_size 128;
-	server { listen 443 ssl; server_name $names; autocert on; }
-	server { listen 443 ssl; server_name $names; ssl_reject_handshake on; }"
+	$("$2" "$n")"
 	for _ in 1 2 3; do
 		start=${EPOCHREALTIME/[^0-9]/}
 		config_test || return 1
@@ -291,13 +322,28 @@ config_us() {
 	[ "$(count "$FALLBACK_NOTICE")" -eq 0 ] || return 1
 	echo "$best"
 }
-if few=$(config_us 1000) && many=$(config_us 4000); then
-	echo "names listed twice: 1000 take ${few} us, 4000 take ${many} us"
-	[ "$many" -lt $((8 * few)) ] ||
-		fail "4000 names listed twice take ${many} us, 1000 take ${few} us"
-else
-	fail "names listed twice: config rejected or http-01 chosen"
-fi
+# names <count> <prefix>
+names() { seq -f "$2n%g.example.com" 1 "$1" | tr '\n' ' '; }
+listed_twice() {
+	echo "server { listen 443 ssl; server_name $(names "$1" ''); autocert on; }
+	server { listen 443 ssl; server_name $(names "$1" ''); ssl_reject_handshake on; }"
+}
+# "*.nK" first makes nginx ignore ".nK" and every later "nK".
+all_conflict() {
+	echo "server { listen 443 ssl default_server; server_name b.example.com; autocert on; }
+	server { listen 443 ssl; server_name $(names "$1" '*.'); ssl_reject_handshake on; }
+	server { listen 443 ssl; server_name $(names "$1" .); ssl_reject_handshake on; }
+	server { listen 443 ssl; server_name $(names "$1" ''); autocert on; }"
+}
+for shape in listed_twice all_conflict; do
+	if few=$(config_us 1000 "$shape") && many=$(config_us 4000 "$shape"); then
+		echo "names $shape: 1000 take ${few} us, 4000 take ${many} us"
+		[ "$many" -lt $((8 * few)) ] ||
+			fail "4000 names $shape take ${many} us, 1000 take ${few} us"
+	else
+		fail "names $shape: config rejected or http-01 chosen"
+	fi
+done
 
 # The CA sends the reverse name of an IP address as SNI, so the server on port
 # 443 that nginx picks for that name decides (the default server unless a
