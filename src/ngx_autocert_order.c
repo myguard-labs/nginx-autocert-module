@@ -495,6 +495,7 @@ ngx_autocert_order_open(ngx_autocert_order_t *order)
     order->download_retried = 0;
     order->retry_after = 0;
     order->refused = 0;
+    order->cert_refused = 0;
     order->alt_n = 0;
     order->alt_cur = 0;
     ngx_str_null(&order->order_url);
@@ -5080,6 +5081,7 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             "autocert: downloaded certificate for \"%V\" is not usable; "
             "keeping the existing cert and deferring renewal",
             &order->domain );
+        order->cert_refused = 1;
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
     }
@@ -5120,10 +5122,20 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 
     ngx_destroy_pool(req->pool);
 
+    if (order->on_store != NULL) {
+        rc = order->on_store(order);
+
+        if (rc != NGX_OK) {
+            /* Only a refusal is final. Without an answer (out of memory, no
+             * configuration) the next order may well succeed. */
+            order->cert_refused = rc == NGX_DECLINED;
+            ngx_autocert_order_finish(order, NGX_ERROR);
+            return;
+        }
+    }
+
     /* M6b step 10: persist to disk. */
-    if ((order->on_store != NULL && order->on_store(order) != NGX_OK)
-        || ngx_autocert_order_store(order) != NGX_OK)
-    {
+    if (ngx_autocert_order_store(order) != NGX_OK) {
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
     }

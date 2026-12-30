@@ -187,7 +187,9 @@ struct ngx_autocert_order_s {
     /* Classical orders: called with the validated pair (cert_chain, cert_key)
      * before it replaces the stored one, also for a pair of the shared store.
      * Any result but NGX_OK keeps the stored pair and fails the order or the
-     * import. */
+     * import. NGX_DECLINED: the pair is refused, which sets `cert_refused` for
+     * an order but not for an import, as that has cost no order at the CA.
+     * NGX_ERROR: no answer. */
     ngx_int_t                      (*on_store)(ngx_autocert_order_t *order);
 
     /* Asked right before newOrder, after the wait before the CA is told to
@@ -218,6 +220,9 @@ struct ngx_autocert_order_s {
     time_t                           retry_after;
 
     ngx_uint_t                       refused;        /* local refusal */
+    /* The CA has issued the certificate, but it cannot be used: it is not valid
+     * for the order, or on_store refused it. */
+    ngx_uint_t                       cert_refused;
     ngx_uint_t                       unservable;     /* the TLS library refuses
                                                         the pair on_store saw */
 

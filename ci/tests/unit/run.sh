@@ -399,6 +399,12 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_kv_reply.sh"
 
+# The connection to a shared certificate store: login, lost and late answers,
+# retry, name lookup and destruction, against a scripted server.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" KV_CLIENT_TEST_BUILD_DIR="$PWD/kv-client" \
+	bash "$WORKSPACE/ci/tests/unit/test_kv_client.sh"
+
 # The claim of a renewal in a shared certificate store, and publishing under
 # it, with a store that answers as it likes.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \

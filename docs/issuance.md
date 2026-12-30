@@ -124,6 +124,7 @@ hours.
 |---|---|---|---|
 | Order for one configured name and key type | 60 seconds, doubling, at most 1 hour (`ngx_autocert_backoff_update`) | `Retry-After` on `429` or `503` can make it longer | a successful order |
 | Order for one runtime name | 5 minutes, doubling, at most 1 day (`ngx_autocert_requests_set_state`) | a wait named on `429` or `503` replaces it | a successful order |
+| Order whose issued certificate was refused, one name and key type | 2 days per key type of the name, stored in `<store>/.autocert-refused/<name>` (`.autocert-refused.rsa` for RSA) | none | a successful order, or removing the file and restarting |
 | Registration of an account at one CA | 30 seconds, doubling, at most 1 hour; at most 60 seconds while the CA sends no HTTP answer | `Retry-After` in the error of the CA can make it longer | an issued certificate |
 
 Rules:
@@ -136,6 +137,10 @@ Rules:
   so that a CA that limits the rate is not hammered. A `503` without one keeps
   the normal hold (`ngx_autocert_order_note_retry_after`).
 - The same applies when the answer to a `newNonce` request is `429` or `503`.
+- A certificate that the CA issued and the module refused counts against the
+  limits of the CA, so the wait for it must survive a restart. To end it early,
+  repair the cause, remove the file named in the error log, remove the
+  shared-store hold if there is one, and restart.
 - An outage must not push the hold of a registration to an hour, because a retry
   that gets no answer costs the CA little.
 

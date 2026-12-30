@@ -39,7 +39,7 @@ before you merge.
 | `build-test.yml` | `Build&Test / Guard suite` | config-rejection and lifecycle guard assertions, ABI-drift guard, `-Werror` strict compile, hidden-symbol check, experimental directive config checks on nginx and Angie |
 | `build-test.yml` | `Build&Test / Unit tests` | JOSE, JWK, thumbprint, JWS signing, ACME JSON parser happy paths and malformed-input rejection |
 | `build-test.yml` | `Build&Test / Unit tests (ASan+UBSan)` | the same unit suite under AddressSanitizer and UBSan |
-| `build-test.yml` | `Build&Test / e2e suite (Pebble) [nginx 1/3]` to `[nginx 3/3]` | Pebble account/order/issuance/renewal/backoff/rate-limit flows, divided over three jobs |
+| `build-test.yml` | `Build&Test / e2e suite (Pebble) [nginx 1/4]` to `[nginx 4/4]` | Pebble account/order/issuance/renewal/backoff/rate-limit flows, divided over four jobs |
 | `build-test.yml` | `Build&Test / e2e shards complete` | every e2e task ran exactly once and none failed |
 | `security-scanners.yml` | `Security scanners / Security scanners`, `Security scanners / gitleaks (full history)` | flawfinder gate (`--error-level=4`, so only level 4 and above fails), Semgrep gate (WARNING and ERROR fail) and clang-tidy report |
 | `fuzzing.yml` | `Fuzzing / Fuzz regression (30s/target)` | 30s/target libFuzzer run of the JSON/HTTP/base64url ACME parsers and the shared store sealed records and replies |

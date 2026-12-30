@@ -470,6 +470,24 @@ ngx_autocert_order_unshare(ngx_autocert_order_t *order)
 }
 
 
+/* A certificate that is refused or replaces one is in test_shared_gate.c. */
+static time_t
+ngx_autocert_refused_record(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type)
+{
+    (void) cycle; (void) acf; (void) name; (void) key_type;
+    abort();
+}
+
+
+static void
+ngx_autocert_refused_clear(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type)
+{
+    (void) cycle; (void) acf; (void) name; (void) key_type;
+}
+
+
 #include "parked_type.inc"
 #define ngx_alloc(size, log)  test_alloc(size, log)
 #include "parked.inc"

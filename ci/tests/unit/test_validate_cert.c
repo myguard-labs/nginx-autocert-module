@@ -560,6 +560,7 @@ check_import(ngx_uint_t key_type, ngx_uint_t pqc, const char *key,
         ok = rc == want && store_calls == stores
              && import_asked == (import_answer != NULL)
              && order.cert_key == NULL
+             && order.cert_refused == 0     /* it cost no order at the CA */
              && order.pool == pool
              && order.cert_key_pem.len == 0
              && all_zero((u_char *) key_buf, key_len)

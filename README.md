@@ -509,6 +509,15 @@ Removing the file also makes the name due, but costs one of the CA's orders and
 leaves the bootstrap certificate in use meanwhile; with a shared store the same
 certificate can come back from it.
 
+The same wait applies when the CA issued a certificate that the module then
+refused: it counts against the limits of the CA like any other. The next order
+for that name and key type waits two days per key type of the name, also after a
+restart. The time is kept in `<store>/.autocert-refused/<name>`
+(`.autocert-refused.rsa/<name>` for RSA), where `<name>` is the directory name of
+the store, such as `_wildcard_.example.com`. To order sooner, repair the cause,
+remove that file, remove the [shared-store retry hold](#shared-redis-store) if there
+is one, and restart; a reload is not enough for a runtime name.
+
 With an EC and an RSA certificate for a name, the server offers only those whose
 whole chain is valid now. A client that can use only a certificate whose chain has
 ended still gets that one, and the server logs the error. If no chain is valid, it
@@ -1197,7 +1206,9 @@ entry opens to another account, so check them: `icacls C:\path\to\store /t`.
    1 MiB; if any certificate in it is malformed; if the first one is inside the
    [renewal window](#renewal-window) (`7d` by default); or if the private key is
    missing, does not match or is refused (see
-   [Store permissions](#store-permissions)). Sweeps run between 60 seconds and 12
+   [Store permissions](#store-permissions)). A name whose last issued
+   certificate was refused waits first ([renewal window](#renewal-window)).
+   Sweeps run between 60 seconds and 12
    hours apart. After a failure the module backs off from 60 seconds, doubling up
    to one hour. It honours a CA's `Retry-After` on `429` and `503`, up to 24
    hours. A `429` without a usable one holds the name for 60 seconds. On a

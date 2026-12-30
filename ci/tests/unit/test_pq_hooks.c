@@ -420,6 +420,35 @@ check_candidates(const ngx_autocert_mldsa_t *alg)
     conf_result = NGX_OK;
 }
 
+/* Its answer about a classical pair: a refusal, which ends the order for days,
+ * is told apart from no answer. */
+static void
+check_storable(void)
+{
+    ngx_autocert_order_t  order;
+
+    ngx_memzero(&order, sizeof(order));
+    order.data = &cycle;
+    ngx_str_set(&order.domain, "ec");
+    ngx_str_set(&order.cert_chain, "chain");
+    published = 0;
+
+    replaceable = NGX_DECLINED;
+    CHECK(ngx_autocert_order_storable(&order) == NGX_DECLINED,
+          "a refused classical pair is declined");
+    replaceable = NGX_ERROR;
+    CHECK(ngx_autocert_order_storable(&order) == NGX_ERROR,
+          "no answer about a classical pair is an error");
+    replaceable = NGX_DONE;
+    CHECK(ngx_autocert_order_storable(&order) == NGX_OK && order.unservable,
+          "a refused pair is stored when none works");
+    replaceable = NGX_DECLINED;
+    conf_result = NGX_ERROR;
+    CHECK(ngx_autocert_order_storable(&order) == NGX_ERROR,
+          "no configuration is no refusal");
+    conf_result = NGX_OK;
+}
+
 int
 main(void)
 {
@@ -527,6 +556,7 @@ main(void)
     CHECK(counts(1, 2, 1), "window hooks leave the counters alone");
 
     check_candidates(entry.pqc_alg);
+    check_storable();
 
     if (failures != 0) {
         printf("%u PQ metric hook checks failed\n", failures);

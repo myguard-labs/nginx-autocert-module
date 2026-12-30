@@ -253,11 +253,14 @@ typedef struct {
 /*
  * The time in which every certificate on the path of the leaf is valid: the
  * leaf, its issuer in `chain` (nullable), the issuer of that one, and so on. Of
- * several paths, the one that lasts longest. A self-signed issuer is the
- * client's own copy and does not count, and neither does a certificate outside
- * the path. Issuers are matched as OpenSSL does when it builds a chain; only a
- * self-signed one has its signature checked. The times belong to the
- * certificates. NGX_ABORT: a malformed time; NGX_ERROR: out of memory.
+ * several paths, one that is valid now, and among those or with none the one
+ * that lasts longest. A self-signed issuer is the client's own copy and does
+ * not count, and neither does a certificate outside the path. Issuers are
+ * matched as OpenSSL does when it builds a chain. The signature is checked for
+ * a self-signed issuer, and to rank several issuers of one certificate: one
+ * that signed it goes first, within a limit of checks for the walk. A lone
+ * issuer is taken without that check. The times belong to the certificates.
+ * NGX_ABORT: a malformed time; NGX_ERROR: out of memory.
  */
 ngx_int_t ngx_http_autocert_path_validity(X509 *leaf, STACK_OF(X509) *chain,
     const ASN1_TIME **before, const ASN1_TIME **after);
