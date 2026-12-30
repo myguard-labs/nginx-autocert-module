@@ -164,6 +164,8 @@ static u_char                     *key_read;
 static struct {
     ngx_int_t   claim, start, import, issuance, publish, add_answer;
     ngx_int_t   read_chain, read_key, present;
+    time_t      renew;          /* while the key is read */
+    ngx_uint_t  torn;
     ngx_uint_t  broken_key;
     ngx_uint_t  no_session, no_copier, alpn_busy;
     ngx_uint_t  end_inline, parked, park_fails, native_ca;
@@ -774,6 +776,13 @@ ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path, ngx_str_t *out,
     ngx_log_t *log)
 {
     (void) path; (void) log;
+    if (does.renew != 0) {      /* the files are replaced right now */
+        pair.not_before += does.renew;
+        pair.not_after += does.renew;
+    }
+    if (does.torn) {
+        pair.read_rc = NGX_ABORT;
+    }
     if (does.read_key == NGX_OK) {
         out->len = does.broken_key ? 3 : key_pem.len;
         out->data = ngx_pnalloc(pool, out->len);
@@ -2769,6 +2778,28 @@ test_walk_files(void)
     does.read_key = NGX_ABORT;
     CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
           != NGX_OK && rec.key.len == 0, "a refused key");
+
+    for (i = 0; i < 2; i++) {
+        at = i ? "a key and a chain of two renewals"
+               : "a renewal while the pair is read";
+        walk_to(0);
+        have_pair(DAY);
+        does.renew = i ? 0 : 3600;
+        does.torn = i;
+        key_read = NULL;
+        ngx_memzero(&rec, sizeof(rec));
+        CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
+              == NGX_DECLINED && rec.key.len == 0, "is not uploaded");
+        CHECK(did.presents == 0 && key_read != NULL && key_read[0] == 0,
+              "and its key is wiped");
+        does.renew = 0;
+        does.torn = 0;
+        pair.read_rc = NGX_OK;
+        ngx_memzero(&rec, sizeof(rec));
+        CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
+              == NGX_OK && rec.header.not_after == pair.not_after,
+              "until the next round");
+    }
 
     for (i = 0; i < sizeof(presents) / sizeof(presents[0]); i++) {
         at = presents[i].name;

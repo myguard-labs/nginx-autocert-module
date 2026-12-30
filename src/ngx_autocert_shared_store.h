@@ -136,7 +136,9 @@ static ngx_inline ngx_uint_t
 ngx_autocert_shared_same(ngx_autocert_seal_header_t *a,
     ngx_autocert_seal_header_t *b)
 {
-    return a->not_before == b->not_before && a->not_after == b->not_after;
+    return a->not_before == b->not_before && a->not_after == b->not_after
+           && ngx_autocert_shared_leaf_ends(a)
+              == ngx_autocert_shared_leaf_ends(b);
 }
 
 

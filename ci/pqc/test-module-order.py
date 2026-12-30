@@ -257,9 +257,9 @@ ALT_EXPECT = {
 # ecdsa-with-SHA256 and the MTC proof OID 1.3.6.1.5.5.7.6.67 share a length.
 ECDSA_SHA256_OID = bytes.fromhex("06082a8648ce3d040302")
 MTC_PROOF_OID = bytes.fromhex("06082b06010505070643")
-# Same length as ECDSA_SHA256_OID and known to no library.
-UNKNOWN_SIGNATURE_OID = bytes.fromhex("06088837010101010101")
 CLASSIC_REFUSED = ("classical-refused", "classical-refused-first")
+# NGX_AUTOCERT_CHAIN_HOLD of src/ngx_autocert_pqdue.h, for one key type.
+REFUSED_HOLD = 2 * 86400
 # The same proof under the experimental arc, 1.3.6.1.4.1.44363.47.0, which
 # the pinned backend also accepts and a backend without MTC support has no
 # name for.
@@ -648,6 +648,31 @@ def openssl(*args, data=None):
 class CA(HTTPServer):
     timeout = 0.1
 
+    def weak_issuer(self):
+        """An intermediate with a 1024-bit key. The leaf is as ordered, but
+        SSL_set1_chain() refuses the chain at the default security level.
+
+        OpenSSL 4.2 no longer looks at the signature of a certificate there,
+        so a weak or unknown one is refused by older libraries only."""
+        issuer, key = self.path / "weak-issuer.pem", self.path / "weak-issuer.key"
+        if not issuer.is_file():
+            request, extensions = self.path / "weak.csr", self.path / "weak.ext"
+            extensions.write_text(
+                "basicConstraints=critical,CA:TRUE\n"
+                "keyUsage=critical,keyCertSign,cRLSign\n",
+                encoding="ascii",
+            )
+            openssl(
+                "req", "-new", "-newkey", "rsa:1024", "-nodes",
+                "-subj", "/CN=Weak intermediate", "-keyout", key, "-out", request,
+            )  # fmt: skip
+            openssl(
+                "x509", "-req", "-in", request, "-CA", self.cert, "-CAkey", self.key,
+                "-set_serial", 9002, "-days", 2, "-extfile", extensions,
+                "-out", issuer,
+            )  # fmt: skip
+        return issuer, key
+
     def handle_timeout(self):
         # handle_request() found no connection to accept within its timeout.
         self.idle += 1
@@ -1008,6 +1033,8 @@ class CA(HTTPServer):
                     "-out",
                     issuer,
                 )
+        if not pq and self.scenario in CLASSIC_REFUSED:
+            issuer, issuer_key = self.weak_issuer()
         if scenario == "pq-anchor-mismatch":
             issuer, issuer_key = self.path / "wrong-ca.pem", self.path / "wrong-ca.key"
             openssl(
@@ -1054,12 +1081,6 @@ class CA(HTTPServer):
             der = pem_der(leaf)
             assert der.count(ECDSA_SHA256_OID) == 2, der.hex()
             leaf = der_pem(der.replace(ECDSA_SHA256_OID, MTC_PROOF_OID))
-        if not pq and self.scenario in CLASSIC_REFUSED:
-            # A signature algorithm no TLS library knows: loading the leaf
-            # into a server context fails, everything else is as ordered.
-            der = pem_der(leaf)
-            assert der.count(ECDSA_SHA256_OID) == 2, der.hex()
-            leaf = der_pem(der.replace(ECDSA_SHA256_OID, UNKNOWN_SIGNATURE_OID))
         chain = leaf + issuer.read_bytes()
         if pq and scenario in ARI_CASES:
             self.pq_leaves.append(leaf)
@@ -2708,8 +2729,13 @@ def check_pq_cache(path, ca, nginx_args, proc):
         ),
         (
             "algorithm",
-            pq_snapshot_rebuild(valid, algorithm="ML-DSA-44"),
+            pq_snapshot_rebuild(valid, algorithm="ML-DSA-45"),
             "unsupported algorithm",
+        ),
+        (
+            "algorithm-key",
+            pq_snapshot_rebuild(valid, algorithm="ML-DSA-44"),
+            "private key does not match the header algorithm",
         ),
         (
             "identifier",
@@ -11377,10 +11403,28 @@ def plant_working_classical(path, ca):
 
 def check_classical_refused(path, ca, nginx_args, proc, cleanup):
     """The CA issues a certificate the TLS library refuses. A working stored
-    pair stays and is served; with none stored the refused one is kept."""
+    pair stays and is served, and the next order waits for the hold; with none
+    stored the refused one is kept."""
     log = path / "error.log"
     stored = path / "store" / NAME
     files = (stored / "fullchain.pem", stored / "privkey.pem")
+    record = path / "store" / ".autocert-refused" / NAME
+    reason = "(ca key too small)"
+
+    def no_order_in(sweeps, orders, when):
+        """That many more sweeps start, so all but the last are complete."""
+        start = "autocert: scheduler sweep starting"
+        seen = log.read_text().count(start)
+
+        def swept():
+            assert len(ca.classic_orders) == orders, (
+                f"another order {when}",
+                ca.classic_orders,
+            )
+            return log.read_text().count(start) >= seen + sweeps
+
+        wait_for(swept, proc, ca, log, f"no sweeps {when}", timeout=30)
+
     if ca.scenario == "classical-refused-first":
         wait_for(
             lambda: f'certificate issued and stored for "{NAME}"' in log.read_text(),
@@ -11389,15 +11433,15 @@ def check_classical_refused(path, ca, nginx_args, proc, cleanup):
             log,
             "the only certificate was not stored",
         )
-        assert "storing it, as no stored one works" in log.read_text()
-        der = pem_der(files[0].read_bytes())
-        assert der.count(UNKNOWN_SIGNATURE_OID) == 2, der.hex()
-        time.sleep(3)
-        assert len(ca.classic_orders) == 1, ca.classic_orders
-        print("PASS classical-refused-first: stored with a warning")
+        assert f"{reason}; storing it, as no stored one works" in log.read_text()
+        chain = files[0].read_bytes()
+        assert chain.endswith((path / "weak-issuer.pem").read_bytes()), chain
+        no_order_in(3, 1, "after the refused certificate was stored")
+        assert not record.exists(), "a stored certificate left a refusal record"
+        print("PASS classical-refused-first: stored with a warning, one order")
         return
     before = [file.read_bytes() for file in files]
-    refusal = "not storing it, the stored one works"
+    refusal = f"{reason}; not storing it, the stored one works"
 
     def unchanged(when):
         assert [file.read_bytes() for file in files] == before, (
@@ -11406,53 +11450,70 @@ def check_classical_refused(path, ca, nginx_args, proc, cleanup):
         )
         classical_tls(path / "nginx.sock", ca, before[0])
 
+    def refused(count, when):
+        wait_for(
+            lambda: (
+                log.read_text().count(refusal) >= count
+                or files[0].read_bytes() != before[0]
+            ),
+            proc,
+            ca,
+            log,
+            f"no certificate was refused {when}",
+        )
+        unchanged(when)
+        # The record follows the message.
+        ordered = int(ca.classic_orders[-1][1])
+        wait_for(
+            lambda: record.is_file() and int(record.read_bytes()) >= ordered,
+            proc,
+            ca,
+            log,
+            f"the refusal was not recorded {when}",
+        )
+        assert int(record.read_bytes()) <= time.time(), record.read_bytes()
+
     wait_for(
         (path / "nginx.sock").exists, proc, ca, log, "nginx did not start listening"
     )
-    # Test backoff: 5 s, then 10 s.
-    wait_for(
-        lambda: len(ca.classic_orders) >= 1 and len(ca.downloads) >= 1,
-        proc,
-        ca,
-        log,
-        "the renewal was not ordered",
-    )
-    wait_for(
-        lambda: refusal in log.read_text() or files[0].read_bytes() != before[0],
-        proc,
-        ca,
-        log,
-        "the refused certificate was neither rejected nor stored",
-    )
-    unchanged("by the refused order")
-    wait_for(
-        lambda: log.read_text().count(refusal) >= 3,
-        proc,
-        ca,
-        log,
-        "the refused order was not retried",
-        timeout=30,
-    )
-    times = [at for _, at in ca.classic_orders]
-    assert len(times) == 3, ("order loop", times)
-    first, second = times[1] - times[0], times[2] - times[1]
-    # The deadline is in whole seconds: up to one is lost.
-    assert first >= 4 and second >= 9, ("order loop", first, second)
-    unchanged("after three refused orders")
+    refused(1, "by the first order")
+    # The test backoff alone would allow the next order after 5 s.
+    no_order_in(3, 1, "during the hold")
+    unchanged("during the hold")
+
     stop_nginx(proc)
     ca.account_again = True
+    kept = record.read_bytes()
+    proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
+    cleanup.callback(stop_nginx, proc)
+    no_order_in(2, 1, "after the restart")
+    unchanged("after the restart")
+    assert record.read_bytes() == kept, "the restart changed the refusal record"
+
+    # The same refusal, but its hold ends soon after this restart.
+    stop_nginx(proc)
+    ends = int(time.time()) + 8
+    record.write_text(str(ends - REFUSED_HOLD), encoding="ascii")
     proc = subprocess.Popen(nginx_args, stdout=subprocess.DEVNULL)
     cleanup.callback(stop_nginx, proc)
     wait_for(
-        lambda: log.read_text().count(refusal) >= 4,
+        lambda: len(ca.classic_orders) >= 2,
         proc,
         ca,
         log,
-        "no renewal after the restart",
+        "no order after the hold",
+        timeout=30,
     )
-    unchanged("after the restart")
+    late = ca.classic_orders[1][1] - ends
+    assert late >= 0, ("ordered before the hold ended", late)
+    refused(2, "by the order after the hold")
+    no_order_in(2, 2, "during the second hold")
+    assert log.read_text().count(refusal) == 2, "a refusal without an order"
     assert f'certificate issued and stored for "{NAME}"' not in log.read_text()
-    print(f"PASS classical-refused: stored pair kept, gaps {first:.1f}s {second:.1f}s")
+    print(
+        "PASS classical-refused: stored pair kept, one order per hold, "
+        f"the next {late:.1f}s after its end"
+    )
 
 
 def check_classical_hold(path, ca, other, proc, log):
@@ -12273,7 +12334,8 @@ SCENARIO_WEIGHTS = {
     **{name: 20 for name in DEFAULT_SCENARIOS if name.startswith("pq-store-no")},
     **dict.fromkeys(("pq-store-recovery", "pq-store-first-crash"), 20),
     "pq-store-damaged": 35,
-    "classical-refused": 25,
+    "classical-refused": 50,
+    "classical-refused-first": 20,
 }
 # Shard 1 of run.sh also runs the other fixtures and builds.
 FIRST_SHARD_EXTRA = 120
