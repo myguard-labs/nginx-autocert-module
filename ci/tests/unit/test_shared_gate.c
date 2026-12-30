@@ -4,7 +4,8 @@
  *
  * Execute the shipped code between the scheduler and the shared store: who may
  * order, what a record of another host does, and how each order ends its claim.
- * The session, the requests to the CA, the registry and the files are modelled.
+ * The session, the requests to the CA, the registry and the stored pair are
+ * modelled. The record of a refused certificate is a real file.
  */
 #include <ngx_config.h>
 #include <ngx_core.h>
@@ -29,6 +30,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define T0      1700000000
 #define DAY     86400
@@ -50,6 +54,7 @@ typedef struct ngx_autocert_ca_state_s ngx_autocert_ca_state_t;
 struct ngx_autocert_ca_state_s {
     ngx_autocert_ca_entry_t     *entry;
     ngx_autocert_account_t      *account;
+    ngx_uint_t                   account_live;
     time_t                       pqc_retry_after;
     ngx_autocert_backoff_t      *backoff;
     ngx_uint_t                   backoff_n, backoff_nkt;
@@ -94,6 +99,7 @@ static ngx_autocert_backoff_t    backoff[3];
 static ngx_autocert_pqc_attempt_t attempt;
 static ngx_autocert_ca_state_t   states[1];
 static ngx_autocert_ca_state_t  *ngx_autocert_ca_states = states;
+static ngx_uint_t                ngx_autocert_ca_states_n = 1;
 static ngx_autocert_order_t     *ngx_autocert_order, *ngx_autocert_pqc_paused;
 static ngx_pool_t  *ngx_autocert_order_pool, *ngx_autocert_pqc_paused_pool;
 static ngx_pool_t  *ngx_autocert_ari_pool, *ngx_autocert_pqc_account_pool;
@@ -154,6 +160,7 @@ static struct {
     unsigned    told_large, told_unpublished;
 } did;
 
+static char                    told_refused[1024];   /* the last such line */
 static ngx_autocert_shared_t   session;
 static unsigned                checks, failures;
 static const char             *at = "";
@@ -188,8 +195,17 @@ void
 ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...)
 {
+    va_list  args;
+
     (void) log; (void) err;
 
+    if (strstr(fmt, "was refused; the next order waits")) {
+        va_start(args, fmt);
+        *ngx_vslprintf((u_char *) told_refused,
+                       (u_char *) told_refused + sizeof(told_refused) - 1,
+                       fmt, args) = '\0';
+        va_end(args);
+    }
     if (strstr(fmt, "shared store is down, ordering \"%V\" without a claim")) {
         did.told_warn++;
         CHECK(level == NGX_LOG_WARN, "an order without a claim is a warning");
@@ -971,6 +987,121 @@ ngx_autocert_driver_init_process(ngx_cycle_t *c)
     CHECK(c == &cycle && ngx_autocert_lock_fd == -1,
           "reloaded driver starts after releasing its old lock");
 }
+
+
+/* What the runtime pump asks. The one node of the registry is in `did`: it is
+ * absent (0) until the host is asked for, which is at once here. */
+
+ngx_int_t
+ngx_autocert_requests_drain_idle_driver(ngx_shm_zone_t *zone, ngx_pool_t *pool,
+    ngx_array_t *out, time_t ttl)
+{
+    ngx_str_t  *host;
+
+    (void) zone; (void) pool; (void) ttl;
+    if (did.node_state == NGX_AUTOCERT_REQ_PENDING
+        || did.node_hold > ngx_time())
+    {
+        return 0;
+    }
+    host = ngx_array_push(out);
+    REQUIRE(host != NULL, "room for a host");
+    ngx_str_set(host, "a.example.com");
+    did.node_state = NGX_AUTOCERT_REQ_PENDING;
+    return 1;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_gc(ngx_shm_zone_t *zone, time_t ttl, ngx_pool_t *pool,
+    ngx_array_t *out)
+{
+    (void) zone; (void) ttl; (void) pool; (void) out;
+    return 0;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_list_issued(ngx_shm_zone_t *zone, ngx_pool_t *pool,
+    ngx_array_t *out, ngx_uint_t max)
+{
+    (void) zone; (void) pool; (void) out; (void) max;
+    return 0;
+}
+
+
+ngx_int_t
+ngx_autocert_requests_requeue_issued(ngx_shm_zone_t *zone, ngx_str_t *host)
+{
+    (void) zone; (void) host;
+    return NGX_DECLINED;
+}
+
+
+static void
+ngx_autocert_runtime_marker_remove(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_str_t *host)
+{
+    (void) c; (void) acf; (void) host;
+}
+
+
+static ngx_uint_t
+ngx_autocert_name_is_config(ngx_str_t *host, ngx_str_t **covering)
+{
+    (void) host; (void) covering;
+    return 0;
+}
+
+
+static ngx_int_t
+ngx_autocert_name_check(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, ngx_uint_t *available,
+    ngx_pool_t *reuse_pool, const ngx_str_t *issuance_anchor,
+    ngx_int_t *read_result, time_t *next_at, ngx_autocert_ari_leaf_t *leaf)
+{
+    (void) c; (void) acf; (void) name; (void) key_type; (void) available;
+    (void) reuse_pool; (void) issuance_anchor; (void) read_result;
+    (void) next_at; (void) leaf;
+    abort();
+}
+
+
+static ngx_int_t
+ngx_autocert_runtime_reuse(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_str_t *host, ngx_uint_t key_type)
+{
+    (void) c; (void) acf; (void) host; (void) key_type;
+    return NGX_DECLINED;
+}
+
+
+/* No rate cap: only the hold under test may keep the orders apart. */
+static ngx_uint_t
+ngx_autocert_rt_order_at_cap(time_t now)
+{
+    (void) now;
+    return 0;
+}
+
+
+static ngx_uint_t
+ngx_autocert_rt_fail_at_cap(ngx_str_t *host, time_t now)
+{
+    (void) host; (void) now;
+    return 0;
+}
+
+
+static ngx_autocert_rt_fail_t *
+ngx_autocert_rt_fail_find(ngx_str_t *host)
+{
+    (void) host;
+    return NULL;
+}
+
+
+#include "shared_gate_refused.inc"
 
 
 static int
@@ -2141,6 +2272,299 @@ test_copied_name_busy(void)
 }
 
 
+#define HOST  "a.example.com"
+
+static char         store[] = "refused-store.XXXXXX";
+static char         refused_file[sizeof(store) + 64];
+static ngx_uint_t   node_fails;
+
+
+static ngx_uint_t
+has_record(void)
+{
+    struct stat  st;
+
+    return lstat(refused_file, &st) == 0;
+}
+
+
+/* A new process with fresh shared memory. */
+static void
+restart(void)
+{
+    reset();
+    ngx_autocert_shared = NULL;
+    node_fails = 0;
+}
+
+
+/* Let the scheduler look at the name, and end an order that it starts. */
+static ngx_uint_t
+turn(ngx_uint_t runtime, ngx_uint_t k, ngx_uint_t refused, ngx_int_t rc)
+{
+    if (runtime) {
+        ngx_autocert_sched_pump_runtime(&cycle, &conf, 0);
+    } else {
+        ngx_autocert_sched_kt = k + 1;
+        (void) ngx_autocert_sched_try_variant(&cycle, &conf, &states[0], 0, k);
+    }
+    if (ngx_autocert_order == NULL) {
+        return 0;
+    }
+
+    ngx_autocert_order->cert_refused = refused;
+    ngx_autocert_order_issued(ngx_autocert_order, rc);
+    if (did.node_state == NGX_AUTOCERT_REQ_FAILED && did.node_hold == 0) {
+        /* The node's own backoff, as in ngx_autocert_requests_set_state(). */
+        did.node_hold = ngx_time()
+                        + ngx_min(300 << ngx_min(node_fails, 9), DAY);
+        node_fails++;
+    }
+    return 1;
+}
+
+
+/* The orders of a week in which each certificate is refused, with a restart
+ * every `every` seconds. */
+static ngx_uint_t
+refused_week(ngx_uint_t runtime, time_t every)
+{
+    time_t      t;
+    ngx_uint_t  k, orders = 0;
+
+    (void) unlink(refused_file);
+    restart();
+    for (t = 0; t < 7 * DAY; t += 60) {
+        clock_now.sec = T0 + t;
+        if (t != 0 && t % every == 0) {
+            restart();
+        }
+        for (k = 0; k < (runtime ? 1 : conf.cert_key_types->nelts); k++) {
+            orders += turn(runtime, k, 1, NGX_ERROR);
+        }
+    }
+    clock_now.sec = T0;
+    return orders;
+}
+
+
+static void
+put_record(const char *text)
+{
+    int      fd;
+    ssize_t  len = (ssize_t) strlen(text);
+
+    (void) unlink(refused_file);
+    fd = open(refused_file, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    REQUIRE(fd != -1 && write(fd, text, len) == len && close(fd) == 0,
+            "a record is written");
+}
+
+
+/* Only a plain file with a past time holds a name. */
+static void
+test_refused_file(void)
+{
+    char         target[sizeof(store) + 16], dir[sizeof(store) + 32];
+    time_t       until;
+    ngx_uint_t   i;
+    ngx_str_t    host = ngx_string(HOST);
+    ngx_str_t    wild = ngx_string("*.example.com");
+    ngx_str_t    base = ngx_string("example.com");
+    struct stat  st;
+
+    static const struct {
+        const char  *text;
+        time_t       until;
+    } files[] = {
+        { "1700000000", T0 + 2 * DAY },
+        { "1699827201", T0 + 1 },
+        { "1699827200", 0 },            /* over */
+        { "1700000001", 0 },            /* in the future */
+        { "", 0 },
+        { "17", 0 },                    /* cut short */
+        { "17000x0000", 0 },
+        { "1700000000\n", 0 },
+        { "-1700000000", 0 },
+        { "99999999999999999999", 0 },
+        { "000000000000000000001700000000", 0 }
+    };
+
+    at = "the record of a refused certificate";
+    restart();
+    for (i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        put_record(files[i].text);
+        until = ngx_autocert_refused_until(&cycle, &conf, &host, P256);
+        if (until != files[i].until) {
+            printf("\"%s\": %ld\n", files[i].text, (long) until);
+        }
+        CHECK(until == files[i].until, "the time in the file counts");
+    }
+
+    snprintf(target, sizeof(target), "%s/target", store);
+    snprintf(dir, sizeof(dir), "%s/%s", store, NGX_AUTOCERT_REFUSED_DIR);
+    put_record("1700000000");
+    REQUIRE(rename(refused_file, target) == 0
+            && symlink("../target", refused_file) == 0, "a link");
+    CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256) == 0,
+          "a link is not read");
+    CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256)
+          == T0 + 2 * DAY && strstr(told_refused, "cannot be stored") != NULL,
+          "nor written, and that is logged");
+    CHECK(stat(target, &st) == 0 && st.st_size == 10, "its target stays");
+
+    REQUIRE(unlink(refused_file) == 0 && mkfifo(refused_file, 0600) == 0,
+            "a FIFO");
+    CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256) == 0
+          && ngx_autocert_refused_record(&cycle, &conf, &host, P256)
+             == T0 + 2 * DAY, "a FIFO does not block");
+
+    REQUIRE(unlink(refused_file) == 0 && link(target, refused_file) == 0,
+            "a second name");
+    clock_now.sec = T0 + 5;
+    (void) ngx_autocert_refused_record(&cycle, &conf, &host, P256);
+    clock_now.sec = T0;
+    CHECK(strstr(told_refused, "cannot be stored") != NULL,
+          "a file with two names is not written");
+    REQUIRE(unlink(refused_file) == 0, "the second name goes");
+
+    REQUIRE(rmdir(dir) == 0 && symlink(".", dir) == 0, "a linked directory");
+    (void) ngx_autocert_refused_record(&cycle, &conf, &host, P256);
+    CHECK(strstr(told_refused, "cannot be stored") != NULL,
+          "a linked directory is not used");
+    REQUIRE(unlink(dir) == 0 && unlink(target) == 0, "the links go");
+
+    until = ngx_autocert_refused_record(&cycle, &conf, &wild, P256);
+    CHECK(until == T0 + 2 * DAY
+          && ngx_autocert_refused_until(&cycle, &conf, &wild, P256) == until
+          && ngx_autocert_refused_until(&cycle, &conf, &base, P256) == 0
+          && ngx_autocert_refused_until(&cycle, &conf, &wild,
+                                        NGX_HTTP_AUTOCERT_KEY_RSA2048) == 0,
+          "a wildcard has its own record, for this key type");
+    CHECK(stat(dir, &st) == 0 && (st.st_mode & 0777) == 0700,
+          "the directory is private");
+    ngx_autocert_refused_clear(&cycle, &conf, &wild, P256);
+    CHECK(ngx_autocert_refused_until(&cycle, &conf, &wild, P256) == 0,
+          "and it can be removed");
+}
+
+
+/* The certificates that a CA issues and we refuse are few, also over restarts;
+ * a success or the operator ends the wait, and other failures do not start
+ * it. */
+static void
+test_refused_pace(void)
+{
+    char                  *from, *to;
+    ngx_uint_t             runtime, both, n;
+    ngx_autocert_order_t  *order;
+    ngx_autocert_conf_t    original = conf;
+    ngx_str_t              host = ngx_string(HOST);
+    ngx_array_t            names = { .elts = &host, .nelts = 1 };
+    ngx_uint_t             key[] = { P256, NGX_HTTP_AUTOCERT_KEY_RSA2048 };
+    ngx_array_t            keys = { .elts = key, .nelts = 1 };
+
+    REQUIRE(mkdtemp(store) != NULL, "a store");
+    snprintf(refused_file, sizeof(refused_file), "%s/%s/%s", store,
+             NGX_AUTOCERT_REFUSED_DIR, HOST);
+    conf.path.data = (u_char *) store;
+    conf.path.len = strlen(store);
+    conf.shared = NULL;
+    conf.cert_key_types = &keys;
+    entry.names = &names;
+    states[0].account_live = 1;
+    have_pair(0);
+    pair.read_rc = NGX_DECLINED;
+
+    for (runtime = 0; runtime < 2; runtime++) {
+        for (both = 0; both < 2; both++) {
+            keys.nelts = states[0].backoff_nkt = 1 + both;
+            at = runtime ? "refused for a week, runtime" : "refused for a week";
+            n = refused_week(runtime, 36 * 3600);
+            printf("%s, %u key types: %u orders\n", at, (unsigned) both + 1,
+                   (unsigned) n);
+            CHECK(n >= 1 && n <= 4, "at most four orders");
+            n = refused_week(runtime, 3600);
+            CHECK(n >= 1 && n <= 4, "also with a restart every hour");
+        }
+        keys.nelts = states[0].backoff_nkt = 1;
+
+        at = runtime ? "after a refusal, runtime" : "after a refusal";
+        (void) unlink(refused_file);
+        restart();
+        CHECK(turn(runtime, 0, 1, NGX_ERROR) == 1 && has_record(),
+              "a refusal is recorded");
+        CHECK(states[0].pqc_retry_after == 0, "other orders of the CA go on");
+        restart();
+        CHECK(turn(runtime, 0, 0, NGX_OK) == 0, "the name waits");
+        CHECK(runtime ? did.node_hold == T0 + 2 * DAY
+                        && did.node_state == NGX_AUTOCERT_REQ_REQUESTED
+                      : backoff[0].next_eligible == T0 + 2 * DAY
+                        && ngx_autocert_sched_classic_at == T0 + 2 * DAY,
+              "until the hold ends");
+
+        /* What the log tells the operator to do. */
+        from = strstr(told_refused, "remove \"");
+        REQUIRE(from != NULL, "the log names the file");
+        from += sizeof("remove \"") - 1;
+        to = strchr(from, '"');
+        REQUIRE(to != NULL && strcmp(to, "\" and restart") == 0,
+                "and the restart");
+        *to = '\0';
+        CHECK(unlink(from) == 0, "that file is there");
+        restart();
+        CHECK(turn(runtime, 0, 1, NGX_ERROR) == 1, "it ends the wait");
+
+        clock_now.sec = T0 + 2 * DAY;
+        CHECK(has_record() && turn(runtime, 0, 0, NGX_OK) == 1
+              && !has_record(), "a usable certificate removes the record");
+        clock_now.sec = T0;
+
+        restart();
+        CHECK(turn(runtime, 0, 0, NGX_ERROR) == 1 && !has_record(),
+              "a failure before the CA has issued leaves no record");
+        CHECK(runtime ? did.node_hold == T0 + 300
+                      : backoff[0].next_eligible == T0 + 60,
+              "and waits as before");
+        restart();
+        CHECK(turn(runtime, 0, 0, NGX_ERROR) == 1, "not over a restart");
+
+        at = runtime ? "refused with a claim, runtime" : "refused with a claim";
+        conf.shared = original.shared;
+        order = claimed(runtime, 0);
+        order->cert_refused = 1;
+        ngx_autocert_order_issued(order, NGX_ERROR);
+        CHECK(did.holds == 1 && did.hold_ms == 2 * DAY * 1000,
+              "the other hosts wait as long");
+        CHECK(strstr(told_refused, "\" and the retry hold in the shared store "
+                                   "and restart") != NULL,
+              "the log names that hold too");
+        conf.shared = NULL;
+        have_pair(0);
+        pair.read_rc = NGX_DECLINED;
+    }
+
+    test_refused_file();
+
+    clean();
+    (void) unlink(refused_file);
+    snprintf(refused_file, sizeof(refused_file), "%s/%s", store,
+             NGX_AUTOCERT_REFUSED_DIR);
+    (void) rmdir(refused_file);
+    snprintf(refused_file, sizeof(refused_file), "%s/%s/%s", store,
+             NGX_AUTOCERT_REFUSED_DIR_RSA, HOST);
+    (void) unlink(refused_file);
+    snprintf(refused_file, sizeof(refused_file), "%s/%s", store,
+             NGX_AUTOCERT_REFUSED_DIR_RSA);
+    (void) rmdir(refused_file);
+    CHECK(rmdir(store) == 0, "nothing else is left in the store");
+    entry.names = NULL;
+    states[0].account_live = 0;
+    states[0].backoff_nkt = 1;
+    conf = original;
+}
+
+
 /* The calls of the driver, in its order. */
 static void
 teardown(ngx_uint_t reload)
@@ -2292,6 +2716,7 @@ main(void)
     test_shared_watch();
     test_answer_teardown();
     test_copied_name_busy();
+    test_refused_pace();
 
     printf("shared gate: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

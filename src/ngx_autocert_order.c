@@ -495,6 +495,7 @@ ngx_autocert_order_open(ngx_autocert_order_t *order)
     order->download_retried = 0;
     order->retry_after = 0;
     order->refused = 0;
+    order->cert_refused = 0;
     order->alt_n = 0;
     order->alt_cur = 0;
     ngx_str_null(&order->order_url);
@@ -5057,6 +5058,7 @@ ngx_autocert_order_download_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             "autocert: downloaded certificate for \"%V\" is not usable; "
             "keeping the existing cert and deferring renewal",
             &order->domain );
+        order->cert_refused = 1;
         ngx_autocert_order_finish(order, NGX_ERROR);
         return;
     }

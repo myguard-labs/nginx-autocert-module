@@ -342,6 +342,15 @@ ngx_autocert_shared_publishing(ngx_autocert_shared_t *sh)
     return publishing;
 }
 
+/* The hold after a refused certificate is in test_shared_gate.c. */
+static time_t
+ngx_autocert_refused_until(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type)
+{
+    (void) cycle; (void) acf; (void) name; (void) key_type;
+    return 0;
+}
+
 #include "sched_rearm.inc"
 
 static void

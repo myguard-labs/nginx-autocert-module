@@ -492,12 +492,18 @@ check_cert_urls(void)
 }
 
 
-/* Reached only past a successful download, which no case here has. */
+static ngx_uint_t  refuse_cert;
+
+
+/* Reached only past a successful download, which one case here has. */
 static ngx_int_t
 ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
     ngx_str_t *url, ngx_autocert_pqc_validation_t *validation)
 {
     (void) order; (void) chain; (void) url; (void) validation;
+    if (refuse_cert) {
+        return NGX_ERROR;
+    }
     abort();
 }
 
@@ -684,6 +690,42 @@ reply(ngx_autocert_order_t *order, ngx_autocert_acme_handler_pt callback,
     timer = 0;
 
     callback(&req, status && !reply_broken ? NGX_OK : NGX_ERROR);
+}
+
+
+/* Only a certificate that was issued and cannot be used tells the driver to
+ * wait longer; a download that fails has not shown that there is one. */
+static int
+check_refused_cert(void)
+{
+    int                     ok, failed = 0;
+    ngx_uint_t              i;
+    ngx_autocert_order_t    order;
+    ngx_autocert_account_t  account = {0};
+
+    for (i = 0; i < 2; i++) {
+        ngx_memzero(&order, sizeof(order));
+        order.handler = test_order_done;
+        order.log = &test_log;
+        order.account = &account;
+        order.pool = ngx_create_pool(4096, &test_log);
+        assert(order.pool != NULL);
+        ngx_str_set(&order.domain, "a.example.com");
+
+        refuse_cert = 1;
+        reply(&order, ngx_autocert_order_download_done, i ? 200 : 404,
+              "not a certificate", NULL, 0);
+        refuse_cert = 0;
+
+        ok = actions == FAILED && order.cert_refused == i;
+        printf("%s %s (actions=%u refused=%lu)\n", ok ? "PASS" : "FAIL",
+               i ? "issued certificate is refused" : "download fails",
+               actions, (unsigned long) order.cert_refused);
+        failed |= !ok;
+        ngx_destroy_pool(order.pool);
+    }
+
+    return failed;
 }
 
 
@@ -2322,7 +2364,8 @@ main(void)
     failed |= check("valid authorization", "{\"status\":\"valid\",\"challenges\":[]}",
                     0, 0, FINALIZED, 0, NULL);
     return failed | check_offers() | check_poll_holds() | check_cert_urls()
-           | check_lost_account() | check_holds() | check_waits()
+           | check_lost_account() | check_refused_cert()
+           | check_holds() | check_waits()
            | check_wait_cap() | check_budgets() | check_resumes()
            | check_refinalize() | check_profiles() | check_replacement_orders()
            | check_gates() | check_shared_answers();

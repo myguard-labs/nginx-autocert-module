@@ -260,6 +260,12 @@ static void ngx_autocert_order_complete(ngx_autocert_order_t *order,
     ngx_int_t rc, ngx_uint_t due);
 static void ngx_autocert_runtime_marker_remove(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_str_t *host);
+static time_t ngx_autocert_refused_until(ngx_cycle_t *cycle,
+    ngx_autocert_conf_t *acf, ngx_str_t *name, ngx_uint_t key_type);
+static time_t ngx_autocert_refused_record(ngx_cycle_t *cycle,
+    ngx_autocert_conf_t *acf, ngx_str_t *name, ngx_uint_t key_type);
+static void ngx_autocert_refused_clear(ngx_cycle_t *cycle,
+    ngx_autocert_conf_t *acf, ngx_str_t *name, ngx_uint_t key_type);
 static void ngx_autocert_runtime_marker_write(ngx_cycle_t *cycle,
     ngx_autocert_conf_t *acf, ngx_str_t *host);
 static void ngx_autocert_runtime_seed(ngx_cycle_t *cycle);
@@ -1937,7 +1943,7 @@ ngx_autocert_sched_try_variant(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_str_t   *name = (ngx_str_t *) state->entry->names->elts + i;
     ngx_uint_t   key_type = ((ngx_uint_t *) acf->cert_key_types->elts)[k];
     ngx_uint_t   slot = i * state->backoff_nkt + k;
-    time_t       next_at = NGX_MAX_TIME_T_VALUE;
+    time_t       until, next_at = NGX_MAX_TIME_T_VALUE;
     ngx_int_t    rc;
 
     /* Per-(name,keytype) failure backoff before any disk/clock
@@ -1965,6 +1971,14 @@ ngx_autocert_sched_try_variant(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
             ngx_min(ngx_autocert_sched_due_at, next_at);
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                        "autocert: name \"%V\" not due", name);
+        return 0;
+    }
+
+    /* After a restart only the store still knows this hold. */
+    until = ngx_autocert_refused_until(cycle, acf, name, key_type);
+    if (until != 0) {
+        ngx_autocert_backoff_hold(state, slot, until);
+        ngx_autocert_sched_classic_note(until);
         return 0;
     }
 
@@ -4718,7 +4732,15 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         parked = slot != NULL;
         {
             time_t  now = ngx_time();
-            time_t  oldest;
+            time_t  oldest, until;
+
+            until = parked ? 0 : ngx_autocert_refused_until(cycle, acf, h,
+                                                            key_type);
+            if (until != 0) {
+                (void) ngx_autocert_requests_set_state(acf->requests_zone, h,
+                           NGX_AUTOCERT_REQ_REQUESTED, until);
+                continue;
+            }
 
             if (!parked && ngx_autocert_rt_order_at_cap(now)) {
                 oldest = ngx_autocert_rt_window_oldest(
@@ -4963,6 +4985,7 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc,
     ngx_cycle_t              *cycle = order->data;
     time_t                    until = 0;
     ngx_uint_t                fails = 0;
+    ngx_autocert_conf_t       acf;
     ngx_autocert_backoff_t   *b;
     ngx_autocert_ca_state_t  *state;
 
@@ -4975,6 +4998,22 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc,
     }
     if (order->retry_after > state->pqc_retry_after) {
         state->pqc_retry_after = order->retry_after;
+    }
+
+    /* A certificate that cannot be used counts against the limits of the CA
+     * like any other, so the next order waits as for an early chain end. Only
+     * this name waits: this comes after the CA-wide hold above. */
+    if ((rc == NGX_OK || order->cert_refused)
+        && ngx_autocert_get_conf(cycle, &acf) == NGX_OK)
+    {
+        if (rc == NGX_OK) {
+            ngx_autocert_refused_clear(cycle, &acf, &order->domain,
+                                       order->key_type);
+        } else {
+            order->retry_after = ngx_max(order->retry_after,
+                ngx_autocert_refused_record(cycle, &acf, &order->domain,
+                                            order->key_type));
+        }
     }
 
     /* From here NGX_AGAIN means parked: held back like a failed name, but not
@@ -5016,8 +5055,6 @@ ngx_autocert_order_complete(ngx_autocert_order_t *order, ngx_int_t rc,
          * the outcome there, NOT in a CA's per-config-name backoff array
          * (no slot for it).
          */
-        ngx_autocert_conf_t  acf;
-
         if (ngx_autocert_get_conf(cycle, &acf) == NGX_OK
             && acf.requests_zone != NULL)
         {
@@ -5512,6 +5549,191 @@ ngx_autocert_runtime_dir(ngx_autocert_conf_t *acf, ngx_str_t *host,
     *p = '\0';
 
     return need;
+}
+
+
+/*
+ * A refused certificate leaves nothing in the store that could date the hold
+ * for an early chain end (ngx_autocert_renew_at()). These directories of the
+ * store root have a file per name instead, with the time of the refusal. They
+ * are not in the directory of the name: a first order has none, and an update
+ * of the other key type would replace it.
+ */
+#define NGX_AUTOCERT_REFUSED_DIR      ".autocert-refused"
+#define NGX_AUTOCERT_REFUSED_DIR_RSA  ".autocert-refused.rsa"
+
+
+/* Open that directory and put the file name of `name` in `seg`; -1 if there is
+ * none. */
+static int
+ngx_autocert_refused_dir(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, u_char *seg, ngx_uint_t create)
+{
+    int          pfd, dfd;
+    size_t       len;
+    u_char       path[NGX_MAX_PATH], *p;
+    const char  *dir;
+
+    len = ngx_autocert_fs_segment(seg, NGX_AUTOCERT_DOMAIN_SEG_MAX, name);
+    if (len == 0 || acf->path.len == 0 || acf->path.len >= sizeof(path)) {
+        return -1;
+    }
+    seg[len] = '\0';
+
+    p = ngx_cpymem(path, acf->path.data, acf->path.len);
+    *p = '\0';
+
+    pfd = ngx_autocert_open_dir_path((const char *) path, 0, 0);
+    if (pfd == -1) {
+        return -1;
+    }
+
+    dir = ngx_http_autocert_keytype_is_rsa(key_type)
+          ? NGX_AUTOCERT_REFUSED_DIR_RSA : NGX_AUTOCERT_REFUSED_DIR;
+    dfd = create
+          ? ngx_autocert_mkdirat_secure(cycle, pfd, dir)
+          : ngx_autocert_openat(pfd, dir,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    (void) ngx_autocert_close(pfd);
+
+    return dfd;
+}
+
+
+/* The end of the hold for a refusal at `at`: the same time, for the same
+ * reason, as for a stored certificate whose chain ends early. */
+static time_t
+ngx_autocert_refused_end(ngx_autocert_conf_t *acf, time_t at)
+{
+    return at + NGX_AUTOCERT_CHAIN_HOLD
+                * (time_t) (acf->cert_key_types != NULL
+                            ? acf->cert_key_types->nelts : 1);
+}
+
+
+/* When the hold after a refused certificate ends, 0 if there is none. A file
+ * that cannot be read or has a time in the future holds nothing. */
+static time_t
+ngx_autocert_refused_until(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type)
+{
+    int                  dfd, fd;
+    u_char               seg[NGX_AUTOCERT_DOMAIN_SEG_MAX + 1];
+    u_char               buf[NGX_TIME_T_LEN];
+    time_t               at, until, now = ngx_time();
+    ssize_t              n = -1;
+    ngx_autocert_stat_t  st;
+
+    dfd = ngx_autocert_refused_dir(cycle, acf, name, key_type, seg, 0);
+    if (dfd == -1) {
+        return 0;
+    }
+
+    fd = ngx_autocert_openat(dfd, (char *) seg, NGX_AUTOCERT_MARKER_OPEN_READ);
+    (void) ngx_autocert_close(dfd);
+    if (fd == -1) {
+        return 0;
+    }
+
+    if (ngx_autocert_fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
+        && st.st_size > 0 && st.st_size <= (off_t) sizeof(buf))
+    {
+        n = ngx_autocert_read(fd, buf, sizeof(buf));
+    }
+    (void) ngx_autocert_close(fd);
+
+    at = n > 0 ? ngx_atotm(buf, (size_t) n) : NGX_ERROR;
+    if (at <= 0 || at > now) {
+        return 0;
+    }
+
+    until = ngx_autocert_refused_end(acf, at);
+    if (until <= now) {
+        return 0;
+    }
+
+    ngx_log_debug2(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                   "autocert: \"%V\" waits until %T after a refused "
+                   "certificate", name, until);
+    return until;
+}
+
+
+/* Record that the certificate for `name` was refused now. Returns the end of
+ * the hold; without the file only this process knows it. */
+static time_t
+ngx_autocert_refused_record(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type)
+{
+    int                  dfd, fd = -1;
+    u_char               seg[NGX_AUTOCERT_DOMAIN_SEG_MAX + 1];
+    u_char               buf[NGX_TIME_T_LEN], *p;
+    time_t               now = ngx_time();
+    time_t               until = ngx_autocert_refused_end(acf, now);
+    ngx_uint_t           ok = 0;
+    ngx_autocert_stat_t  st;
+
+    dfd = ngx_autocert_refused_dir(cycle, acf, name, key_type, seg, 1);
+    if (dfd != -1) {
+        fd = ngx_autocert_openat_mode(dfd, (char *) seg,
+                                      NGX_AUTOCERT_MARKER_OPEN_WRITE, 0600);
+        (void) ngx_autocert_close(dfd);
+    }
+
+    /* As for the runtime marker: only a plain file with one link. */
+    if (fd != -1) {
+        p = ngx_snprintf(buf, sizeof(buf), "%T", now);
+        ok = ngx_autocert_fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
+             && st.st_nlink == 1 && ngx_autocert_ftruncate(fd, 0) == 0
+             && ngx_autocert_write(fd, buf, p - buf) == p - buf;
+        (void) ngx_autocert_close(fd);
+    }
+
+    if (ok) {
+        ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                      "autocert: the CA issued a certificate for \"%V\" that "
+                      "was refused; the next order waits until %T to stay "
+                      "within the limits of the CA. To order sooner, repair "
+                      "the cause, remove \"%V/%s/%s\"%s and restart",
+                      name, until, &acf->path,
+                      ngx_http_autocert_keytype_is_rsa(key_type)
+                      ? NGX_AUTOCERT_REFUSED_DIR_RSA : NGX_AUTOCERT_REFUSED_DIR,
+                      seg, acf->shared != NULL
+                      ? " and the retry hold in the shared store" : "");
+    } else {
+        ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                      "autocert: the CA issued a certificate for \"%V\" that "
+                      "was refused; the next order waits until %T, but that "
+                      "cannot be stored and a restart will order again",
+                      name, until);
+    }
+
+    return until;
+}
+
+
+/* A usable certificate has come: forget the last refusal. */
+static void
+ngx_autocert_refused_clear(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type)
+{
+    int     dfd;
+    u_char  seg[NGX_AUTOCERT_DOMAIN_SEG_MAX + 1];
+
+    dfd = ngx_autocert_refused_dir(cycle, acf, name, key_type, seg, 0);
+    if (dfd == -1) {
+        return;
+    }
+
+    if (ngx_autocert_unlinkat(dfd, (char *) seg, 0) == -1
+        && ngx_errno != NGX_ENOENT)
+    {
+        ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_errno,
+                      "autocert: cannot remove the record of a refused "
+                      "certificate for \"%V\"", name);
+    }
+
+    (void) ngx_autocert_close(dfd);
 }
 
 

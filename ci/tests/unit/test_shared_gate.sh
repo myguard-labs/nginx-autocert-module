@@ -28,17 +28,18 @@ driver="$root/src/ngx_autocert_driver.c"
 	sed -n '/^#define NGX_AUTOCERT_BACKOFF_BASE    60/p
 		/^#define NGX_AUTOCERT_KICK[[:space:]]/p
 		/^#define NGX_AUTOCERT_PQC_\(DECLINED_HOLD\|UNKNOWN_RETRY\)[[:space:]]/p' "$driver"
-	awk '/^typedef struct \{$/{block=""} {block=block $0 "\n"}
-		/^} ngx_autocert_(pqc_attempt|order_answer)_t;/{printf "%s", block}' "$driver"
 	sed -n '/^#define NGX_AUTOCERT_BACKOFF_MAXSHIFT/,/^#define NGX_AUTOCERT_SHARED_TELL/p' "$driver"
 	sed -n '/^#define NGX_AUTOCERT_PARKED_MAX[[:space:]]/,/^} ngx_autocert_parked_t;/p' "$driver"
 	# The new-order window of runtime names.
 	sed -n '/^#define NGX_AUTOCERT_RT_ORDER_MAX[[:space:]]/,/^static time_t   ngx_autocert_rt_order_ring/p' "$driver"
+	awk '/^typedef struct \{$/{block=""} {block=block $0 "\n"}
+		/^} ngx_autocert_(pqc_attempt|order_answer|rt_fail)_t;/{printf "%s", block}' "$driver"
 	sed -n '/^#define NGX_AUTOCERT_RT_ARI_BUCKETS[[:space:]]/,/^static ngx_autocert_rt_ari_t  \*ngx_autocert_rt_ari;/p' "$driver"
 	awk '/^static struct \{$/{block=""} {block=block $0 "\n"}
 		/^} ngx_autocert_(runtime_scan|shared_told);/{printf "%s", block}' "$driver"
 } >"$build/shared_gate_defs.inc"
 for want in 'BACKOFF_BASE ' 'SHARED_TELL ' ' ngx_autocert_parked_t;' ' ngx_autocert_shared_told;' \
+	' ngx_autocert_rt_fail_t;' \
 	'RT_ORDER_WINDOW' ' ngx_autocert_runtime_scan;' '\*ngx_autocert_rt_ari;'; do
 	grep -q "$want" "$build/shared_gate_defs.inc"
 done
@@ -50,13 +51,20 @@ done
 		order_claim order_may_commit own_token order_share_done \
 		order_share order_share_confirmed order_share_ready \
 		order_unshare order_refusal_wait start_order_for \
-		order_launch order_publishing sched_try_variant \
+		order_launch order_publishing sched_try_variant sched_pump_runtime \
 		pqc_pause pqc_resume pqc_complete order_publish order_drop_slot order_end_claim \
 		order_complete order_held \
 		order_imported order_issued shared_import shared_claimed \
 		driver_arm driver_drop_shared driver_drop_order \
 		driver_exit_process driver_reload
 } >"$build/shared_gate.inc"
+
+# The hold after a refused certificate, with real files.
+{
+	grep -E '^#define NGX_AUTOCERT_REFUSED_DIR(_RSA)? ' "$driver"
+	slice "$driver" mkdirat_secure refused_dir refused_end refused_until \
+		refused_record refused_clear
+} >"$build/shared_gate_refused.inc"
 
 # The combined outage/parked case needs real tickets, resume and CA callbacks;
 # the ordinary gate cases model those boundaries instead.
@@ -98,6 +106,6 @@ fi
 	-I"$ngx/src/http/v2" -I"$ngx/src/http/v3" \
 	"$dir/test_shared_gate.c" "$root/src/ngx_autocert_json.c" \
 	"$ngx/objs/src/core/ngx_palloc.o" "$ngx/objs/src/core/ngx_string.o" \
-	"$ngx/objs/src/core/ngx_inet.o" \
+	"$ngx/objs/src/core/ngx_inet.o" "$ngx/objs/src/core/ngx_array.o" \
 	"$ngx/objs/src/os/unix/ngx_alloc.o" -lcrypto -o "$build/test_shared_gate"
-"$build/test_shared_gate"
+(cd "$build" && ./test_shared_gate)

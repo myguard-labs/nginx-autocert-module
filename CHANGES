@@ -47,6 +47,13 @@ Changes unreleased
        the chain alone orders a new certificate only two days per key type
        after the last one was issued, to stay within the limits of the CA.
 
+    *) Bugfix: a certificate that the CA issued and the module refused was
+       ordered again after the ordinary retry hold, and again after every
+       restart. The next order for that name and key type now waits two
+       days per key type of the name. The wait is stored in
+       "<store>/.autocert-refused/<name>" (".autocert-refused.rsa" for
+       RSA); the error log says how to end it early.
+
     *) Bugfix: with an EC and an RSA certificate for a name, one whose chain
        had expired could be served although the other was valid. If no chain
        is valid, or the client can use only the certificate with the expired

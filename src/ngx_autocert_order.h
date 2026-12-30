@@ -209,6 +209,8 @@ struct ngx_autocert_order_s {
     time_t                           retry_after;
 
     ngx_uint_t                       refused;        /* local refusal */
+    /* The CA has issued the certificate, but it cannot be used. */
+    ngx_uint_t                       cert_refused;
 
     /* internals */
     ngx_pool_t                      *pool;           /* whole-order pool */
