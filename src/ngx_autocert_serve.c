@@ -2296,7 +2296,7 @@ ngx_autocert_slot_validity(ngx_autocert_slot_t *sl)
 static ngx_int_t
 ngx_autocert_slot_path(ngx_autocert_slot_t *sl)
 {
-    time_t            not_before, not_after;
+    time_t            not_before = 0, not_after = 0;
     ngx_int_t         rc;
     const ASN1_TIME  *before, *after;
 
