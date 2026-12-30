@@ -5813,18 +5813,21 @@ ngx_autocert_walk_presentable(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
 }
 
 
-/* Read our own pair for an upload. */
+/* Read our own pair for an upload. The files can be replaced at any moment, so
+ * they are judged before and after: with another validity, or a key and a chain
+ * that do not belong together, this round is skipped. */
 static ngx_int_t
 ngx_autocert_walk_load(void *data, ngx_autocert_shared_item_t *item,
     ngx_pool_t *pool, ngx_autocert_seal_record_t *rec)
 {
-    int                   fd;
-    u_char                path[NGX_MAX_PATH];
-    u_char                key_path[NGX_MAX_PATH];
-    ngx_int_t             rc;
-    ngx_cycle_t          *cycle = data;
-    ngx_autocert_stat_t   st;
-    ngx_autocert_conf_t   acf;
+    int                          fd;
+    u_char                       path[NGX_MAX_PATH];
+    u_char                       key_path[NGX_MAX_PATH];
+    ngx_int_t                    rc;
+    ngx_cycle_t                 *cycle = data;
+    ngx_autocert_stat_t          st;
+    ngx_autocert_conf_t          acf;
+    ngx_autocert_seal_header_t   now;
 
     if (ngx_autocert_get_conf(cycle, &acf) != NGX_OK
         || !ngx_autocert_walk_may(&acf, item))
@@ -5861,7 +5864,16 @@ ngx_autocert_walk_load(void *data, ngx_autocert_shared_item_t *item,
         return rc;
     }
 
-    rc = ngx_autocert_walk_presentable(cycle, &acf, item, rec);
+    rc = ngx_autocert_walk_check(cycle, &acf, item, path, key_path, &now);
+
+    if (rc == NGX_OK && !ngx_autocert_shared_same(&rec->header, &now)) {
+        rc = NGX_DECLINED;
+    }
+
+    if (rc == NGX_OK) {
+        rc = ngx_autocert_walk_presentable(cycle, &acf, item, rec);
+    }
+
     if (rc != NGX_OK) {
         /* Nobody else wipes it after an error. */
         ngx_http_autocert_cleanse(&rec->key);

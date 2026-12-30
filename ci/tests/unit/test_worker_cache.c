@@ -6437,6 +6437,17 @@ check_refused_leaf(void)
     CHECK(ngx_autocert_context_serves(sc, &id) == 0);
     id = str("*.ample.com");
     CHECK(ngx_autocert_context_serves(sc, &id) == 0);
+    /* A wildcard covers one label. */
+    id = str("*.example.com");
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, strict, "a.b.example.com", ".a.b.example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 0);
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, strict, "*.b.example.com", "..example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 0);
+    ctx.contexts->nelts = 0;
+    serve_context(&cf, strict, "a.b.example.com", ".b.example.com");
+    CHECK(ngx_autocert_context_serves(sc, &id) == 1);
 
     check_step = NULL;
     connection_log.log_level = 0;

@@ -28,6 +28,8 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/prefix-guard.sh"
 # shellcheck source=ci/tests/e2e/magnolia-origin.sh
 . "$(dirname "${BASH_SOURCE[0]}")/magnolia-origin.sh"
+# shellcheck source=ci/tests/e2e/magnolia-handshake.sh
+. "$(dirname "${BASH_SOURCE[0]}")/magnolia-handshake.sh"
 
 SERVER_BIN="${SERVER_BIN:?set SERVER_BIN to the built nginx/angie binary}"
 NGX_BUILD_DIR="${NGX_BUILD_DIR:-$(cd "$(dirname "$SERVER_BIN")/.." && pwd)}"
@@ -128,35 +130,6 @@ except ssl.SSLError as error:
 else:
     print("accepts")
 PYTHON
-}
-
-# check_handshake <port> <name> <chain> <key> <sigalgs>
-# Sets HANDSHAKE to "served" or "refused"; fails when the server does not do
-# what its library allows. The server may need a moment to load a new file.
-check_handshake() {
-    local verdict want got out try
-    verdict=$(library_verdict "$3" "$4") || return 1
-    want=$(openssl x509 -in "$3" -noout -fingerprint -sha256)
-    for try in 1 2 3 4 5 6 7 8 9 10; do
-        out=$(timeout 15 openssl s_client -connect "127.0.0.1:$1" \
-            -servername "$2" -sigalgs "$5" </dev/null 2>&1) || true
-        got=$(printf '%s\n' "$out" |
-            openssl x509 -noout -fingerprint -sha256 2>/dev/null) || got=""
-        if [ "$verdict" = accepts ] && [ "$got" = "$want" ]; then
-            HANDSHAKE=served
-            return 0
-        fi
-        if [ "$verdict" = refuses ] && [ -z "$got" ] &&
-            grep -q 'alert' <<<"$out"; then
-            HANDSHAKE=refused
-            return 0
-        fi
-        sleep 2
-    done
-    echo "::error::$3: the library $verdict this certificate, but after" \
-        "$try handshakes the server sent ${got:-no certificate}"
-    tail -n 15 <<<"$out"
-    return 1
 }
 
 PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/ac-magnolia.XXXXXX")
