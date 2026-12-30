@@ -2052,6 +2052,71 @@ check_chain_verifies(const char *cert_path, const chain_cert_t *root,
 }
 
 
+/* The issuer of the leaf when the checks run out before a proven root. */
+static void
+check_root_without_checks(time_t now, EVP_PKEY *key)
+{
+    X509                      *leaf;
+    size_t                     i;
+    int                        j, best;
+    ngx_int_t                  rc;
+    ngx_uint_t                 checks;
+    STACK_OF(X509)            *chain;
+    ngx_http_autocert_path_t   path[3];
+
+    static const chain_cert_t  below = { "leaf", "I", -10 * DAYS, 80 * DAYS };
+    static const struct {
+        const char    *name;
+        chain_cert_t   chain[3];
+        ngx_uint_t     checks;
+        int            best;
+    } cases[] = {
+        { "a proven root goes before an unchecked issuer",
+          { { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 0, -1 },
+        { "a proven root with the key of a known signer ends the path",
+          { { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 2, -1 },
+        { "a proven root with another key than a known signer is no issuer",
+          { { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 2, 0 },
+        { "the last check still refutes a proven root",
+          { { "I", "R", -99 * DAYS, 20 * DAYS },
+            { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "I", NULL, -99 * DAYS, 5 * DAYS } }, 3, 0 }
+    };
+
+    leaf = make_chain_cert(&below, now, key, 1);
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        chain = sk_X509_new_null();
+        for (j = 0; j < 3; j++) {
+            X509  *x = make_chain_cert(&cases[i].chain[j], now, key, 2 + j);
+
+            if (chain == NULL || sk_X509_push(chain, x) == 0) {
+                abort();
+            }
+            path[j].end = path[j].valid_end = X509_get0_notAfter(x);
+            path[j].self = NGX_AUTOCERT_SELF_UNKNOWN;
+        }
+        path[2].self = NGX_AUTOCERT_SELF_PROVEN;
+
+        checks = cases[i].checks;
+        test_verify_calls = 0;
+        rc = ngx_http_autocert_path_issuer(leaf, chain, path, 1, &checks,
+                                           &best);
+        CHECK(rc == NGX_OK && best == cases[i].best
+              && test_verify_calls == cases[i].checks, cases[i].name);
+        sk_X509_pop_free(chain, X509_free);
+    }
+
+    X509_free(leaf);
+}
+
+
 /* The stored chain ends with the first certificate that clients need. */
 static void
 test_cert_chain_end(void)
@@ -2063,7 +2128,7 @@ test_cert_chain_end(void)
     time_t                         now, out;
     size_t                         i, j;
     ngx_int_t                      rc;
-    ngx_uint_t                     with_key, proven;
+    ngx_uint_t                     with_key, proven, first;
     EVP_PKEY                      *key;
     ngx_http_autocert_leaf_info_t  info;
 
@@ -2193,6 +2258,9 @@ test_cert_chain_end(void)
     static const chain_cert_t  rollover = { "+S", "S", -99 * DAYS, 20 * DAYS };
     static const chain_cert_t  stranger = { "J", NULL, -99 * DAYS, 60 * DAYS };
     static const chain_cert_t  unchecked = { "I", NULL, -99 * DAYS, 60 * DAYS };
+    static const chain_cert_t  own = { "I", "I", -99 * DAYS, 5 * DAYS };
+    static const chain_cert_t  cross = { "I", "R", -99 * DAYS, 20 * DAYS };
+    static const chain_cert_t  child = { "K", "I", -99 * DAYS, 60 * DAYS };
 
     key = gen_ec_key();
     if (key == NULL || mkdtemp(dir) == NULL) {
@@ -2351,6 +2419,36 @@ test_cert_chain_end(void)
               proven ? "a root proven before the checks ran out ends the path"
                      : "an unchecked self-signed certificate stays an issuer");
     }
+
+    /* The leaf is issued by a root proven for `child`, which stands beside a
+     * cross-signed certificate of the same key that ends earlier. */
+    for (first = 0; first < 2; first++) {
+        f = fopen(cert, "wb");
+        CHECK(f != NULL, "opened the cross-signed limit fixture");
+        if (f == NULL) {
+            break;
+        }
+        put_chain_cert(f, &leaf, now, key, 1);
+        put_chain_cert(f, first ? &own : &cross, now, key, 2);
+        put_chain_cert(f, first ? &cross : &own, now, key, 3);
+        put_chain_cert(f, &child, now, key, 4);
+        for (j = 0; j < 40; j++) {
+            put_chain_cert(f, &stranger, now, key, 5 + (long) j);
+        }
+        CHECK(fclose(f) == 0, "closed the chain fixture");
+        test_verify_calls = 0;
+        out = 0;
+        rc = ngx_http_autocert_cert_not_after(cert, &out, NULL, NULL, NULL,
+                                              &test_log);
+        snprintf(msg, sizeof(msg), "without a check left a proven root %s a "
+                 "cross-signed one ends the path: ends at %ld, want %ld",
+                 first ? "before" : "after", (long) (out - now), 80 * DAYS);
+        CHECK(rc == NGX_OK && out == now + 80 * DAYS, msg);
+        CHECK(test_verify_calls == NGX_AUTOCERT_PATH_CHECKS,
+              "a proven root buys no check above the limit");
+    }
+
+    check_root_without_checks(now, key);
 
     /* The other answer is kept too. */
     f = fopen(cert, "wb");

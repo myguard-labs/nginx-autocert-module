@@ -1822,7 +1822,9 @@ ngx_http_autocert_self_signed(X509 *x, ngx_http_autocert_path_t *path,
  * A lone issuer is taken on its name, so a key type that cannot be verified
  * does not end the path there.
  * -1 in *out when the path ends here, also at a self-signed issuer. A
- * self-signed certificate that did not sign `cert` is not its issuer. One is
+ * self-signed certificate that did not sign `cert` is not its issuer. With no
+ * check left to tell, it is the issuer unless another key is known to have
+ * signed: like among other unchecked issuers the longest path counts. One is
  * self-signed when its own signature verifies: a rollover certificate, with
  * the same names but signed by the previous key, is an ordinary issuer. */
 static ngx_int_t
@@ -1859,6 +1861,17 @@ ngx_http_autocert_path_issuer(X509 *cert, STACK_OF(X509) *chain,
                 != NGX_OK)
             {
                 return NGX_ERROR;
+            }
+            if (by && *checks == 0) {
+                /* The same key as in a cross-signed `best` signed too. */
+                if (best_by
+                    && ASN1_STRING_cmp(X509_get0_pubkey_bitstr(x),
+                           X509_get0_pubkey_bitstr(sk_X509_value(chain, best)))
+                       != 0)
+                {
+                    continue;
+                }
+                return NGX_OK;
             }
             if (by) {
                 /* X509_check_issued() leaves the signature alone. */
