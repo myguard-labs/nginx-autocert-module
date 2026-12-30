@@ -2306,6 +2306,19 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 
 
 /*
+ * Whether the OpenSSL call that just failed may succeed on a retry. A failed
+ * realloc inside OpenSSL 3.5 queues nothing and only sets errno, so `err` is
+ * the errno the call left. The caller sets errno to 0 right before the call:
+ * an older ENOMEM must not turn a bad certificate into an endless retry.
+ */
+static ngx_inline ngx_int_t
+ngx_autocert_openssl_transient(ngx_err_t err)
+{
+    return ngx_http_autocert_openssl_error_transient(err == ENOMEM ? err : 0);
+}
+
+
+/*
  * One validity bound as seconds since 1970, clamped to 0 ..
  * NGX_MAX_TIME_T_VALUE. X509_cmp_time() keeps its strict format rules.
  * NGX_DECLINED: the time does not parse; NGX_AGAIN: out of memory.
@@ -2319,11 +2332,11 @@ ngx_autocert_time_parse(const ASN1_TIME *t, time_t *out)
     struct tm  epoch, tm;
 
     ERR_clear_error();
+    errno = 0;
 
     /* 0 is an error, not "equal"; only an allocation failure is transient. */
     if (X509_cmp_time(t, &zero) == 0) {
-        return ngx_http_autocert_openssl_error_transient(0) ? NGX_AGAIN
-                                                            : NGX_DECLINED;
+        return ngx_autocert_openssl_transient(errno) ? NGX_AGAIN : NGX_DECLINED;
     }
 
     ngx_memzero(&epoch, sizeof(struct tm));
@@ -3229,9 +3242,12 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         goto done;
     }
 
+    /* A failed realloc leaves only errno: read it before anything else. */
+    errno = 0;
     leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
                              NULL);
     if (leaf == NULL) {
+        c->no_answer |= errno == ENOMEM;
         level = ngx_autocert_log_level(&c->logged[slot], 2, NGX_LOG_ERR);
         ngx_log_error(level, log, 0,
                       "autocert: no leaf cert in \"%s\"", chain_path);
@@ -3261,9 +3277,11 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         goto done;
     }
 
+    errno = 0;
     key = PEM_read_bio_PrivateKey(bio, NULL,
                                    ngx_http_autocert_no_passphrase_cb, NULL);
     if (key == NULL) {
+        c->no_answer |= errno == ENOMEM;
         level = ngx_autocert_log_level(&c->logged[slot], 4, NGX_LOG_ERR);
         ngx_log_error(level, log, 0,
                       "autocert: bad private key in \"%s\"", key_path);
@@ -3322,7 +3340,9 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
      * for one subdomain must not be served to all. An IP identifier is
      * carried in an iPAddress SAN; ngx_autocert_cert_covers dispatches by
      * identifier type. */
+    errno = 0;
     if (!ngx_autocert_cert_covers(leaf, verify)) {
+        c->no_answer |= errno == ENOMEM;
         level = ngx_autocert_log_level(&c->logged[slot], 8, NGX_LOG_ERR);
         ngx_log_error(level, log, 0,
                       "autocert: certificate identity mismatch for \"%V\" "
@@ -3335,9 +3355,11 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
      * malformed notBefore/notAfter as valid. Reject that alongside an
      * out-of-window certificate.
      */
+    errno = 0;
     if (X509_cmp_current_time(X509_get0_notBefore(leaf)) >= 0
         || X509_cmp_current_time(X509_get0_notAfter(leaf)) <= 0)
     {
+        c->no_answer |= errno == ENOMEM;
         level = ngx_autocert_log_level(&c->logged[slot], 9, NGX_LOG_ERR);
         ngx_log_error(level, log, 0,
                       "autocert: certificate for \"%V\" is not currently valid",
@@ -3871,13 +3893,14 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
     wildcard = identifier->len > 2 && identifier->data[0] == '*';
 
     ERR_clear_error();
+    errno = 0;
     cmp = wildcard ? ngx_autocert_wildcard_check(leaf, identifier)
                    : ngx_autocert_pq_name_check(leaf, identifier);
     if (cmp != 1 || ERR_peek_error() != 0) {
         reason = wildcard ? "leaf does not carry the wildcard identifier"
                           : "leaf does not cover the identifier";
 
-        if (ngx_http_autocert_openssl_error_transient(0)) {
+        if (ngx_autocert_openssl_transient(errno)) {
             *final = 0;
             reason = "leaf identifier check failed";
         }
@@ -3888,10 +3911,11 @@ ngx_autocert_pq_leaf_check(X509 *leaf, EVP_PKEY *key, ngx_str_t *identifier,
     /* 0 is an error, not "now": fail closed on both bounds. An expired or
      * malformed bound stays final, as it never becomes valid. 0 is also the
      * result when the comparison's own allocation fails, which queues an
-     * allocation reason (the queue is empty here): that clears *final. */
+     * allocation reason or sets errno (both empty here): that clears *final. */
+    errno = 0;
     cmp = X509_cmp_time(X509_get0_notBefore(leaf), &now);
     if (cmp == 0 || X509_cmp_time(X509_get0_notAfter(leaf), &now) <= 0) {
-        if (ngx_http_autocert_openssl_error_transient(0)) {
+        if (ngx_autocert_openssl_transient(errno)) {
             *final = 0;
             return "leaf validity check failed";
         }
@@ -3986,9 +4010,10 @@ ngx_autocert_pq_payload(u_char *data, ngx_autocert_pq_header_t *h,
     }
 
     ERR_clear_error();
+    errno = 0;
     leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
                              NULL);
-    rc = leaf == NULL ? (ngx_http_autocert_openssl_error_transient(0)
+    rc = leaf == NULL ? (ngx_autocert_openssl_transient(errno)
                          ? NGX_ERROR : NGX_ABORT)
                       : ngx_http_autocert_read_intermediates(bio, chain);
     if (rc != NGX_OK) {
@@ -4014,10 +4039,11 @@ ngx_autocert_pq_payload(u_char *data, ngx_autocert_pq_header_t *h,
     }
 
     ERR_clear_error();
+    errno = 0;
     key = PEM_read_bio_PrivateKey(bio, NULL,
                                   ngx_http_autocert_no_passphrase_cb, NULL);
     if (key == NULL) {
-        if (ngx_http_autocert_openssl_error_transient(0)) {
+        if (ngx_autocert_openssl_transient(errno)) {
             goto oom;
         }
         reason = "malformed private key";
@@ -4388,6 +4414,7 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     /* A proof has no signature scheme. */
     if (reason == NULL && !h.mtc) {
         ERR_clear_error();
+        errno = 0;
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
         if (credential != NULL) {
             cert_schemes = ngx_autocert_pq_read_path_schemes(&sl);
@@ -4398,7 +4425,7 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
                                                 sk_X509_value(sl.chain, 0));
         }
 
-        if (ngx_http_autocert_openssl_error_transient(0)) {
+        if (ngx_autocert_openssl_transient(errno)) {
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
             if (credential != NULL) {
                 ngx_autocert_credential_api.release(credential);
@@ -5070,11 +5097,12 @@ ngx_autocert_pq_snapshot_certid(ngx_str_t *root, ngx_str_t *store,
     }
 
     ERR_clear_error();
+    errno = 0;
     leaf = PEM_read_bio_X509(bio, NULL, ngx_http_autocert_no_passphrase_cb,
                              NULL);
     if (leaf == NULL) {
-        rc = ngx_http_autocert_openssl_error_transient(0) ? NGX_ERROR
-                                                          : NGX_DECLINED;
+        rc = ngx_autocert_openssl_transient(errno) ? NGX_ERROR
+                                                   : NGX_DECLINED;
         goto done;
     }
 
@@ -5371,12 +5399,13 @@ ngx_autocert_cache_pq_purge(ngx_autocert_cert_t *c, ngx_str_t *store,
         }
 
         ERR_clear_error();
+        errno = 0;
         cmp = X509_cmp_time(X509_get0_notAfter(pv->slot.cert), &now);
 
         /* 0 is a time parse error, not "now": the purge fails closed too,
-         * unless the comparison queued an allocation failure. */
+         * unless the comparison ran out of memory. */
         if (cmp < 0
-            || (cmp == 0 && !ngx_http_autocert_openssl_error_transient(0)))
+            || (cmp == 0 && !ngx_autocert_openssl_transient(errno)))
         {
             ngx_autocert_cache_pq_drop(pv);
             ngx_log_error(NGX_LOG_NOTICE, log, 0,
