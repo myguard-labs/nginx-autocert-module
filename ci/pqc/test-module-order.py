@@ -9397,6 +9397,13 @@ ROLLOVER_HELD = {
     "roll-hold-serves": "account rollover keygen thread unavailable",
     "roll-hold-other-ca": "account rollover keygen thread unavailable",
 }
+# A library without ML-DSA-65: nginx refuses the named directive. These hide the
+# algorithm with a preload, so the server must load libcrypto dynamically:
+# run-distro.sh runs them, run.sh (static OpenSSL) cannot.
+NO_MLDSA = {
+    "unavailable": "autocert_pqc_profile",
+    "roll-no-provider": "autocert_pqc_account_rollover",
+}
 ROLLOVER_CONFIG_ERRORS = {
     "roll-no-profile": "autocert_pqc_account_rollover requires autocert_pqc_profile",
     "roll-require": '"autocert_pqc require" cannot be enforced',
@@ -10178,6 +10185,54 @@ def check_rollover_config_refused(case):
     print(f"PASS {scenario}: nginx configuration refused")
 
 
+def check_no_mldsa(scenario, args, path, config):
+    """nginx -t and a start both refuse a PQ setting without ML-DSA-65."""
+    log = path / "error.log"
+    preload = path / "hide-mldsa.so"
+    source = Path(__file__).with_name("hide-mldsa.c")
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-o", preload]
+        + [source, "-ldl"],
+        check=True,
+        timeout=15,
+    )
+    env = os.environ | {
+        "LD_PRELOAD": str(preload),
+        "ASAN_OPTIONS": os.environ.get("ASAN_OPTIONS", "")
+        + ":verify_asan_link_order=0",
+    }
+
+    def run(*extra):
+        log.write_text("")
+        done = subprocess.run(
+            [*args, *extra], capture_output=True, timeout=10, check=False, env=env
+        )
+        return done.returncode, done.stderr.decode() + log.read_text()
+
+    original = config.read_text()
+    # Precondition: without the PQ settings the same server loads and reports
+    # that ML-DSA-65 is missing.
+    config.write_text(
+        re.sub(r"autocert_pqc_(profile|account_rollover) [^;]*;", "", original)
+    )
+    status, notes = run("-t")
+    assert status == 0 and "ML-DSA-65 not available" in notes, (
+        "precondition not met: ML-DSA-65 is not hidden from this server "
+        f"(a static libcrypto ignores LD_PRELOAD): {notes}"
+    )
+    directive = NO_MLDSA[scenario]
+    if directive == "autocert_pqc_account_rollover":
+        # An ML-DSA-44 profile is usable; the account key is still ML-DSA-65.
+        assert " ML-DSA-65;" in original
+        original = original.replace(" ML-DSA-65;", " ML-DSA-44;")
+    config.write_text(original)
+    for extra in (("-t",), ()):
+        status, notes = run(*extra)
+        refusal = f'"{directive}" needs ML-DSA-65, which '
+        assert status != 0 and refusal in notes, notes
+    print(f"PASS {scenario}: {directive} refused without ML-DSA-65")
+
+
 def check_publish_collision(case):
     """An existing pending file blocks the bootstrap."""
     ca = case.ca
@@ -10934,12 +10989,7 @@ def check_rollover_account(case, expected):
         assert stage.read_bytes() == b"incomplete pending key"
     assert public_spki(ca.key_file) == ca.account[2]
     assert ca.key_authorizations, "no verified HTTP-01 key authorization"
-    changes = (
-        0
-        if scenario in ROLLOVER_DISABLED
-        or scenario in {"roll-no-provider", "roll-no-threads"}
-        else 1
-    )
+    changes = 0 if scenario in ROLLOVER_DISABLED or scenario == "roll-no-threads" else 1
     if scenario in {
         "roll-bad-nonce",
         "roll-error",
@@ -11021,8 +11071,6 @@ def check_rollover_failure_log(scenario, notes):
         assert "open or sync key dir component failed" not in notes
     if scenario == "roll-no-algorithms":
         assert "badSignatureAlgorithm, CA algorithms: (none usable)" in notes
-    if scenario == "roll-no-provider":
-        assert "acme=classic(backend-algorithms-unavailable)" in notes
     if scenario == "roll-no-threads":
         assert "autocert_pqc_account_rollover needs nginx threads" in notes
         assert "acme=classic(not-implemented)" in notes
@@ -11128,6 +11176,9 @@ def run_rollover_case(nginx, root, cert, tls_key, scenario):
             )
         config = rollover_config(path, cert, ca, case.other)
         case.args = [nginx, "-p", path, "-c", config, "-e", log]
+        if scenario in NO_MLDSA:
+            check_no_mldsa(scenario, case.args, path, config)
+            return
         if scenario in ROLLOVER_CONFIG_ERRORS:
             check_rollover_config_refused(case)
             return
@@ -11538,12 +11589,9 @@ http {{
     ):
         check_mtc_config(scenario, nginx_args, log, anchor)
         return
-    if scenario == "unavailable":
-        checked = subprocess.run(
-            [*nginx_args, "-t"], capture_output=True, timeout=10, check=True
-        )
-        notes = checked.stderr.decode() + log.read_text()
-        assert "acme=classic(backend-algorithms-unavailable)" in notes, notes
+    if scenario in NO_MLDSA:
+        check_no_mldsa(scenario, nginx_args, path, config)
+        return
     if scenario == "pq-alt-publish-fail":
         reserved = pq_snapshot(path).with_name("standalone.tmp")
         reserved.parent.parent.mkdir(mode=0o700)

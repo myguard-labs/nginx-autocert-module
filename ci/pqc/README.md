@@ -191,6 +191,9 @@ functions directly. It must run with the libcrypto it was built against, the
 same one as the nginx binary. Loading it with a libcrypto that lacks them
 fails at load time; it does not fall back to the unverified path.
 
+`unavailable` and `roll-no-provider` hide ML-DSA-65 with a preload and check that
+`nginx -t` and a start refuse the PQ setting; only `run-distro.sh` runs them.
+
 ## TLS groups on real vhosts
 
 Run the focused checks for each nginx/Angie flavor in a disposable Linux
