@@ -65,6 +65,22 @@ typedef struct {
     unsigned  available_apis; /* Compiled APIs the live backend provides */
 } ngx_autocert_tls_caps_t;
 
+/* An ML-DSA parameter set that a leaf certificate may use. */
+typedef struct {
+    const char  *name;        /* OpenSSL name, configuration and snapshot */
+    unsigned     bit;         /* in ngx_autocert_tls_caps_t.mldsa */
+    unsigned     scheme;      /* TLS SignatureScheme, draft-ietf-tls-mldsa */
+} ngx_autocert_mldsa_t;
+
+/*
+ * The one list of leaf parameter sets: ML-DSA-44 and ML-DSA-65. The lookups
+ * return a row with static lifetime, or NULL for ML-DSA-87 and all others.
+ * Names are compared byte for byte. Both are safe on a thread-pool thread.
+ */
+const ngx_autocert_mldsa_t *ngx_autocert_mldsa_by_name(
+    const unsigned char *name, size_t len);
+const ngx_autocert_mldsa_t *ngx_autocert_mldsa_by_key(const EVP_PKEY *key);
+
 /*
  * Use the caller's library context and property query (NULL means OpenSSL's
  * defaults). Recompute on demand using the existing provider configuration.

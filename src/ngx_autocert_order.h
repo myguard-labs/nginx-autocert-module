@@ -46,6 +46,7 @@
 #include <openssl/evp.h>
 
 #include "ngx_autocert_account.h"
+#include "ngx_autocert_tls_caps.h"
 
 
 typedef struct ngx_autocert_order_s  ngx_autocert_order_t;
@@ -132,7 +133,8 @@ struct ngx_autocert_order_s {
      * field; data NULL (not configured) lets an IP order use "shortlived" if
      * the CA's directory lists it. */
     ngx_str_t                        profile;
-    ngx_uint_t                       pqc;            /* ML-DSA-65 order */
+    ngx_uint_t                       pqc;            /* ML-DSA order */
+    const ngx_autocert_mldsa_t      *pqc_alg;        /* its leaf algorithm */
     ngx_uint_t                       pqc_created;    /* CA accepted newOrder */
     ngx_uint_t                       authz_reused;   /* CA already said valid */
     ngx_uint_t                       authz_uncertain; /* recovery poll valid */
@@ -182,6 +184,12 @@ struct ngx_autocert_order_s {
     ngx_int_t                      (*on_candidate)(ngx_autocert_order_t *order,
         ngx_uint_t variant, const ngx_autocert_pqc_validation_t *validation);
 
+    /* Classical orders: called with the validated pair (cert_chain, cert_key)
+     * before it replaces the stored one, also for a pair of the shared store.
+     * Any result but NGX_OK keeps the stored pair and fails the order or the
+     * import. */
+    ngx_int_t                      (*on_store)(ngx_autocert_order_t *order);
+
     /* Asked right before newOrder, after the wait before the CA is told to
      * validate, and before the CSR is sent. Anything but NGX_OK ends the
      * order as failed, with `refused` set. NULL = always. */
@@ -210,6 +218,8 @@ struct ngx_autocert_order_s {
     time_t                           retry_after;
 
     ngx_uint_t                       refused;        /* local refusal */
+    ngx_uint_t                       unservable;     /* the TLS library refuses
+                                                        the pair on_store saw */
 
     /* internals */
     ngx_pool_t                      *pool;           /* whole-order pool */

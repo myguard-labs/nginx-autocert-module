@@ -3335,7 +3335,7 @@ ngx_http_autocert_pqc_cert_text(ngx_autocert_pqc_status_e status)
     switch (status) {
 
     case NGX_AUTOCERT_PQC_ORDER_CONFIGURED:
-        return "autocert_pqc_profile names this CA, so ML-DSA-65 "
+        return "autocert_pqc_profile names this CA, so ML-DSA "
                "(post-quantum) certificates can be ordered besides classical "
                "ones (see the CA group line)";
 
@@ -3424,6 +3424,7 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_autocert_main_conf_t  *amcf = conf;
     ngx_str_t                    *value = cf->args->elts;
+    const ngx_autocert_mldsa_t   *alg;
     ngx_url_t                     url;
     ngx_int_t                     port;
     size_t                        n;
@@ -3510,10 +3511,9 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return "contains an invalid profile character";
     }
 
-    if (value[3].len != sizeof("ML-DSA-65") - 1
-        || ngx_memcmp(value[3].data, "ML-DSA-65", value[3].len) != 0)
-    {
-        return "supports only ML-DSA-65";
+    alg = ngx_autocert_mldsa_by_name(value[3].data, value[3].len);
+    if (alg == NULL) {
+        return "supports only ML-DSA-44 and ML-DSA-65";
     }
 
 #if (NGX_THREADS)
@@ -3526,6 +3526,7 @@ ngx_http_autocert_pqc_profile(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     amcf->pqc_directory = value[1];
     amcf->pqc_profile = value[2];
+    amcf->pqc_alg = alg;
     return NGX_CONF_OK;
 }
 
@@ -3841,7 +3842,7 @@ ngx_http_autocert_pqc_acme(ngx_http_autocert_main_conf_t *amcf,
         && ngx_memcmp(amcf->pqc_directory.data, cac->ca.data, cac->ca.len) == 0)
     {
 #if (NGX_THREADS)
-        return (caps->mldsa & NGX_AUTOCERT_MLDSA_65) != 0
+        return (caps->mldsa & amcf->pqc_alg->bit) != 0
                ? NGX_AUTOCERT_PQC_ORDER_CONFIGURED
                : NGX_AUTOCERT_PQC_NO_ALGORITHMS;
 #else
@@ -3961,6 +3962,7 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
     ngx_http_core_srv_conf_t *cscf, ngx_autocert_tls_caps_t *caps,
     ngx_flag_t *probed, ngx_flag_t *conf_groups)
 {
+    ngx_uint_t                missing;
     ngx_http_ssl_srv_conf_t  *sscf;
 
     if (ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF) {
@@ -3995,16 +3997,22 @@ ngx_http_autocert_resolve_pqc(ngx_conf_t *cf,
 
     ascf->pqc_acme = ngx_http_autocert_pqc_acme(amcf, &ascf->ca_conf, caps);
 
-    /* The PQ order profile of this CA cannot work without ML-DSA-65. */
+    /* The PQ order profile of this CA cannot work without its algorithm, and
+     * account rollover always makes an ML-DSA-65 key. */
     if (amcf->pqc_directory.len != 0
         && amcf->pqc_directory.len == ascf->ca_conf.ca.len
         && ngx_memcmp(amcf->pqc_directory.data, ascf->ca_conf.ca.data,
                       ascf->ca_conf.ca.len) == 0
-        && !(caps->mldsa & NGX_AUTOCERT_MLDSA_65))
+        && (!(caps->mldsa & amcf->pqc_alg->bit)
+            || (amcf->pqc_account_rollover
+                && !(caps->mldsa & NGX_AUTOCERT_MLDSA_65))))
     {
+        missing = !(caps->mldsa & amcf->pqc_alg->bit);
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                           "\"autocert_pqc_profile\" needs ML-DSA-65, which "
-                           "%s does not offer",
+                           "\"%s\" needs %s, which %s does not offer",
+                           missing ? "autocert_pqc_profile"
+                                   : "autocert_pqc_account_rollover",
+                           missing ? amcf->pqc_alg->name : "ML-DSA-65",
                            OpenSSL_version(OPENSSL_VERSION));
         return NGX_ERROR;
     }
@@ -5181,13 +5189,32 @@ typedef struct {
     ngx_uint_t                 order;
     /* the server the name hash gives it to; NULL if every entry conflicts */
     ngx_http_core_srv_conf_t  *server;
+    /* listed as ".name" */
+    ngx_uint_t                 dot;
 } ngx_http_autocert_route_t;
 
 
-/* The names of one listener, sorted and unique. */
+#if (NGX_PCRE)
+/* A regex server_name of one listener. */
+typedef struct {
+    ngx_regex_t               *regex;
+    ngx_http_core_srv_conf_t  *server;
+} ngx_http_autocert_route_re_t;
+#endif
+
+
+/*
+ * The names of one listener. names and wild are sorted and unique; wild holds
+ * the accepted wildcards as ".suffix" (leading) and "prefix." (trailing).
+ */
 typedef struct {
     ngx_http_autocert_route_t  *names;
     ngx_uint_t                  n;
+    ngx_http_autocert_route_t  *wild;
+    ngx_uint_t                  nwild;
+#if (NGX_PCRE)
+    ngx_array_t                 regex;
+#endif
 } ngx_http_autocert_routes_t;
 
 
@@ -5234,6 +5261,32 @@ ngx_http_autocert_scratch(ngx_conf_t *cf, ngx_pool_t **scratch)
 
     return NGX_OK;
 }
+
+
+#if (NGX_PCRE)
+/* NGX_DECLINED is no match; NGX_ABORT an execution error, which is logged. */
+static ngx_int_t
+ngx_http_autocert_regex_match(ngx_conf_t *cf, ngx_regex_t *regex,
+    ngx_str_t *host)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_regex_exec(regex, host, NULL, 0);
+    if (rc >= 0) {
+        return NGX_OK;
+    }
+
+    if (rc == NGX_REGEX_NO_MATCHED) {
+        return NGX_DECLINED;
+    }
+
+    ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+        "autocert: " ngx_regex_exec_n " failed (%i) "
+        "while selecting a server for reverse SNI \"%V\"", rc, host);
+
+    return NGX_ABORT;
+}
+#endif
 
 
 /*
@@ -5371,17 +5424,14 @@ ngx_http_autocert_sni_server(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
                     continue;
                 }
 
-                rc = ngx_regex_exec(sn[n].regex->regex, host, NULL, 0);
-                if (rc >= 0) {
+                rc = ngx_http_autocert_regex_match(cf, sn[n].regex->regex,
+                                                   host);
+                if (rc == NGX_OK) {
                     *server = cscfp[s];
                     return NGX_OK;
                 }
 
-                if (rc != NGX_REGEX_NO_MATCHED) {
-                    ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
-                        "autocert: " ngx_regex_exec_n " failed (%i) "
-                        "while selecting a server for reverse SNI \"%V\"",
-                        rc, host);
+                if (rc == NGX_ABORT) {
                     return NGX_DECLINED;
                 }
             }
@@ -5572,6 +5622,39 @@ ngx_http_autocert_route_cmp(const void *one, const void *two)
 
 
 /*
+ * Sort a route table and merge equal names: the first accepted one has the
+ * server.  Return the number of names left.
+ */
+static ngx_uint_t
+ngx_http_autocert_route_unique(ngx_http_autocert_route_t *r, ngx_uint_t n)
+{
+    ngx_uint_t  i, last;
+
+    if (n == 0) {
+        return 0;
+    }
+
+    ngx_qsort(r, n, sizeof(ngx_http_autocert_route_t),
+              ngx_http_autocert_route_cmp);
+
+    last = 0;
+    for (i = 1; i < n; i++) {
+        if (ngx_http_autocert_route_name_cmp(&r[last], &r[i]) != 0) {
+            r[++last] = r[i];
+            continue;
+        }
+
+        if (r[last].server == NULL) {
+            r[last].server = r[i].server;
+        }
+        r[last].dot |= r[i].dot;
+    }
+
+    return last + 1;
+}
+
+
+/*
  * Tabulate once, for one listener, which literal names it lists and which
  * server the name hash gives each of them to, so that looking a name up does
  * not register every name of the listener again.
@@ -5580,12 +5663,17 @@ static ngx_int_t
 ngx_http_autocert_routes(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
     ngx_pool_t **scratch, ngx_http_autocert_routes_t *routes)
 {
-    ngx_int_t                   rc;
-    ngx_uint_t                  s, n, total, i, last;
-    ngx_hash_keys_arrays_t      ha;
-    ngx_http_server_name_t     *sn;
-    ngx_http_core_srv_conf_t  **cscfp;
-    ngx_http_autocert_route_t  *r;
+    size_t                         len;
+    u_char                        *name;
+    ngx_int_t                      rc;
+    ngx_uint_t                     s, n, total, i, w;
+    ngx_hash_keys_arrays_t         ha;
+    ngx_http_server_name_t        *sn;
+    ngx_http_core_srv_conf_t     **cscfp;
+    ngx_http_autocert_route_t     *r, *wild;
+#if (NGX_PCRE)
+    ngx_http_autocert_route_re_t  *re;
+#endif
 
     cscfp = addr->servers.elts;
     total = 0;
@@ -5595,9 +5683,22 @@ ngx_http_autocert_routes(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
 
     r = ngx_palloc(cf->temp_pool,
                    ngx_max(total, 1) * sizeof(ngx_http_autocert_route_t));
-    if (r == NULL || ngx_http_autocert_scratch(cf, scratch) != NGX_OK) {
+    wild = ngx_palloc(cf->temp_pool,
+                      ngx_max(total, 1) * sizeof(ngx_http_autocert_route_t));
+    if (r == NULL || wild == NULL
+        || ngx_http_autocert_scratch(cf, scratch) != NGX_OK)
+    {
         return NGX_ERROR;
     }
+
+#if (NGX_PCRE)
+    if (ngx_array_init(&routes->regex, cf->temp_pool, 1,
+                       sizeof(ngx_http_autocert_route_re_t))
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+#endif
 
     ngx_memzero(&ha, sizeof(ngx_hash_keys_arrays_t));
     ha.pool = *scratch;
@@ -5611,11 +5712,18 @@ ngx_http_autocert_routes(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
     }
 
     i = 0;
+    w = 0;
     for (s = 0; s < addr->servers.nelts; s++) {
         sn = cscfp[s]->server_names.elts;
         for (n = 0; n < cscfp[s]->server_names.nelts; n++) {
 #if (NGX_PCRE)
             if (sn[n].regex != NULL) {
+                re = ngx_array_push(&routes->regex);
+                if (re == NULL) {
+                    return NGX_ERROR;
+                }
+                re->regex = sn[n].regex->regex;
+                re->server = cscfp[s];
                 continue;
             }
 #endif
@@ -5629,35 +5737,174 @@ ngx_http_autocert_routes(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
             r[i].name = sn[n].name;
             r[i].order = i;
             r[i].server = (rc == NGX_OK) ? cscfp[s] : NULL;
+            r[i].dot = 0;
 
             /* ".name" lists the bare name too */
             if (r[i].name.len != 0 && r[i].name.data[0] == '.') {
                 r[i].name.data++;
                 r[i].name.len--;
+                r[i].dot = 1;
             }
 
             i++;
-        }
-    }
 
-    ngx_qsort(r, i, sizeof(ngx_http_autocert_route_t),
-              ngx_http_autocert_route_cmp);
+            if (rc != NGX_OK) {
+                continue;
+            }
 
-    /* Of equal names, the first accepted one has the server. */
-    last = 0;
-    for (n = 1; n < i; n++) {
-        if (ngx_http_autocert_route_name_cmp(&r[last], &r[n]) != 0) {
-            r[++last] = r[n];
+            /* the wildcard forms, as in ngx_http_autocert_sni_server() */
+            name = sn[n].name.data;
+            len = sn[n].name.len;
 
-        } else if (r[last].server == NULL) {
-            r[last].server = r[n].server;
+            if (len > 2 && name[0] == '*' && name[1] == '.') {
+                name++;
+                len--;
+            }
+
+            if (len > 1 && name[0] == '.') {
+                /* kept as is */
+            } else if (len > 2 && name[len - 1] == '*' && name[len - 2] == '.')
+            {
+                len--;
+
+            } else {
+                continue;
+            }
+
+            wild[w].name.data = name;
+            wild[w].name.len = len;
+            wild[w].order = w;
+            wild[w].server = cscfp[s];
+            wild[w].dot = 0;
+            w++;
         }
     }
 
     routes->names = r;
-    routes->n = i != 0 ? last + 1 : 0;
+    routes->n = ngx_http_autocert_route_unique(r, i);
+    routes->wild = wild;
+    routes->nwild = ngx_http_autocert_route_unique(wild, w);
 
     return NGX_OK;
+}
+
+
+static ngx_http_autocert_route_t *
+ngx_http_autocert_route_find(ngx_http_autocert_route_t *r, ngx_uint_t n,
+    u_char *data, size_t len)
+{
+    ngx_http_autocert_route_t  key;
+
+    ngx_memzero(&key, sizeof(ngx_http_autocert_route_t));
+    key.name.data = data;
+    key.name.len = len;
+
+    return bsearch(&key, r, n, sizeof(ngx_http_autocert_route_t),
+                   ngx_http_autocert_route_name_cmp);
+}
+
+
+/* The longest leading wildcard of a listener that matches host, or NULL. */
+static ngx_http_autocert_route_t *
+ngx_http_autocert_route_head(ngx_http_autocert_routes_t *routes,
+    ngx_str_t *host)
+{
+    size_t                      i;
+    ngx_http_autocert_route_t  *found;
+
+    for (i = 1; i + 1 < host->len; i++) {
+        if (host->data[i] != '.') {
+            continue;
+        }
+
+        found = ngx_http_autocert_route_find(routes->wild, routes->nwild,
+                                             host->data + i, host->len - i);
+        if (found != NULL) {
+            return found;
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * ngx_http_autocert_sni_server() for a literal host that no accepted entry
+ * names: wildcard, regex or default server, from the tables of the listener.
+ */
+static ngx_int_t
+ngx_http_autocert_route_other(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
+    ngx_http_autocert_routes_t *routes, ngx_str_t *host,
+    ngx_http_core_srv_conf_t **server)
+{
+    size_t                         i;
+    ngx_http_autocert_route_t     *found;
+#if (NGX_PCRE)
+    ngx_int_t                      rc;
+    ngx_uint_t                     n;
+    ngx_http_autocert_route_re_t  *re;
+#endif
+
+    found = ngx_http_autocert_route_head(routes, host);
+
+    for (i = host->len; found == NULL && i > 2; i--) {
+        /* a trailing wildcard: the prefix of i - 1 bytes ends in a dot */
+        if (host->data[i - 2] != '.') {
+            continue;
+        }
+
+        found = ngx_http_autocert_route_find(routes->wild, routes->nwild,
+                                             host->data, i - 1);
+    }
+
+    if (found != NULL) {
+        *server = found->server;
+        return NGX_OK;
+    }
+
+#if (NGX_PCRE)
+    re = routes->regex.elts;
+    for (n = 0; n < routes->regex.nelts; n++) {
+        rc = ngx_http_autocert_regex_match(cf, re[n].regex, host);
+        if (rc == NGX_OK) {
+            *server = re[n].server;
+            return NGX_OK;
+        }
+
+        if (rc == NGX_ABORT) {
+            return NGX_DECLINED;
+        }
+    }
+#endif
+
+    *server = addr->default_server;
+    return NGX_OK;
+}
+
+
+/* Does the listener list a ".suffix" or "*.suffix" that covers host? */
+static ngx_uint_t
+ngx_http_autocert_route_suffix(ngx_http_autocert_routes_t *routes,
+    ngx_str_t *host)
+{
+    size_t                      i;
+    ngx_http_autocert_route_t  *found;
+
+    for (i = 0; i + 1 < host->len; i++) {
+        if (host->data[i] != '.') {
+            continue;
+        }
+
+        /* also a ".suffix" that nginx ignores as conflicting */
+        found = ngx_http_autocert_route_find(routes->names, routes->n,
+                                             host->data + i + 1,
+                                             host->len - i - 1);
+        if (found != NULL && found->dot) {
+            return 1;
+        }
+    }
+
+    return ngx_http_autocert_route_head(routes, host) != NULL;
 }
 
 
@@ -5665,22 +5912,24 @@ ngx_http_autocert_routes(ngx_conf_t *cf, ngx_http_conf_addr_t *addr,
  * Does every "443 ssl" listener that lists this literal DNS name route it to a
  * server that can answer?  nginx gives a name listed by several servers to one
  * of them only.  The address that a CA connects to is not known here, so one
- * listener that routes the name elsewhere is enough to say no.  The tables of
- * the listeners are built on first use and kept in cache, in listener order.
+ * listener that routes the name elsewhere is enough to say no.  A name that is
+ * dotted, covered by a ".name" of an enabled server, is also checked on the
+ * listeners that reach it by a suffix only.  The tables of the listeners are
+ * built on first use and kept in cache, in listener order.
  */
 static ngx_int_t
 ngx_http_autocert_name_routed443(ngx_conf_t *cf,
-    ngx_http_core_main_conf_t *cmcf, ngx_str_t *name, ngx_array_t *cache,
-    ngx_pool_t **scratch)
+    ngx_http_core_main_conf_t *cmcf, ngx_str_t *name, ngx_uint_t dotted,
+    ngx_array_t *cache, ngx_pool_t **scratch)
 {
     ngx_int_t                    ok;
     ngx_uint_t                   p, a, i;
     ngx_http_conf_port_t        *port;
     ngx_http_conf_addr_t        *addr;
-    ngx_http_autocert_route_t    key, *found;
+    ngx_http_core_srv_conf_t    *server;
+    ngx_http_autocert_route_t   *found;
     ngx_http_autocert_routes_t  *routes;
 
-    key.name = *name;
     i = 0;
 
     port = cmcf->ports->elts;
@@ -5707,10 +5956,11 @@ ngx_http_autocert_name_routed443(ngx_conf_t *cf,
 
             routes = (ngx_http_autocert_routes_t *) cache->elts + i++;
 
-            found = bsearch(&key, routes->names, routes->n,
-                            sizeof(ngx_http_autocert_route_t),
-                            ngx_http_autocert_route_name_cmp);
-            if (found == NULL) {
+            found = ngx_http_autocert_route_find(routes->names, routes->n,
+                                                 name->data, name->len);
+            if (found == NULL
+                && !(dotted && ngx_http_autocert_route_suffix(routes, name)))
+            {
                 continue;
             }
 
@@ -5723,17 +5973,19 @@ ngx_http_autocert_name_routed443(ngx_conf_t *cf,
             {
                 ok = ngx_http_autocert_server_answers(addr[a].default_server);
 
-            } else if (found->server != NULL) {
+            } else if (found != NULL && found->server != NULL) {
                 ok = ngx_http_autocert_server_answers(found->server);
 
             } else {
-                /* every entry conflicts: wildcard, regex or default decide */
-                ok = ngx_http_autocert_listener_answers(cf, &addr[a], name,
-                                                        scratch);
+                /* no accepted entry: wildcard, regex or default decide */
+                ok = (ngx_http_autocert_route_other(cf, &addr[a], routes, name,
+                                                    &server)
+                      == NGX_OK)
+                     && ngx_http_autocert_server_answers(server);
             }
 
             if (ok != 1) {
-                return ok;
+                return 0;
             }
         }
     }
@@ -5742,23 +5994,62 @@ ngx_http_autocert_name_routed443(ngx_conf_t *cf,
 }
 
 
+/* Does a ".name" in dots, stored without the dot, cover this literal name? */
+static ngx_uint_t
+ngx_http_autocert_dot_covered(ngx_array_t *dots, ngx_str_t *host)
+{
+    size_t                  i;
+    ngx_http_autocert_sn_t  key;
+
+    if (dots->nelts == 0) {
+        return 0;
+    }
+
+    key.regex = 0;
+    key.name = *host;
+
+    for (i = 0; i < host->len; i++) {
+        if (i != 0) {
+            if (host->data[i - 1] != '.') {
+                continue;
+            }
+            key.name.data = host->data + i;
+            key.name.len = host->len - i;
+        }
+
+        if (bsearch(&key, dots->elts, dots->nelts, dots->size,
+                    ngx_http_autocert_sn_cmp)
+            != NULL)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
 /*
  * Find the first name of an enabled server that tls-alpn-01 cannot validate. A
  * DNS name needs an enabled server with a "443 ssl" listener that also has it
- * (the names in tls). A name may be split over several server blocks, so this
- * is decided per name. A literal name that a server which cannot answer also
- * lists on "443 ssl" (the names in mute) must be routed past that server
- * (*shadowed is set if not); wildcard and regex names are not routed. An IP
- * address (*ip is set) depends on the server that gets its reverse name
- * instead. The catch-all "_" and "" get no certificate and are ignored.
+ * (the names in tls, or a ".name" in dots that covers it). A name may be split
+ * over several server blocks, so this is decided per name. ".name" stands for
+ * the name and its subdomains, as in nginx. A literal name that a server which
+ * cannot answer also lists on "443 ssl" (the names in mute), or that only a
+ * ".name" covers, must be routed to a server that can (*shadowed is set if
+ * not); wildcard and regex names are not routed. An IP address (*ip is set)
+ * depends on the server that gets its reverse name instead. The catch-all "_"
+ * and "" get no certificate and are ignored.
  */
 static ngx_int_t
 ngx_http_autocert_name_without_tls443(ngx_conf_t *cf,
-    ngx_http_core_main_conf_t *cmcf, ngx_array_t *tls, ngx_array_t *mute,
-    ngx_http_server_name_t **lacking, ngx_http_core_srv_conf_t **server,
-    int *ip, ngx_uint_t *shadowed, ngx_pool_t **scratch)
+    ngx_http_core_main_conf_t *cmcf, ngx_array_t *tls, ngx_array_t *dots,
+    ngx_array_t *mute, ngx_http_server_name_t **lacking,
+    ngx_http_core_srv_conf_t **server, int *ip, ngx_uint_t *shadowed,
+    ngx_pool_t **scratch)
 {
-    ngx_uint_t                      n, s;
+    ngx_str_t                       host;
+    ngx_uint_t                      n, s, literal, dotted;
     ngx_int_t                       covered;
     ngx_array_t                    *cache;
     struct in6_addr                 v6;
@@ -5770,6 +6061,7 @@ ngx_http_autocert_name_without_tls443(ngx_conf_t *cf,
     *lacking = NULL;
     *shadowed = 0;
     ngx_qsort(tls->elts, tls->nelts, tls->size, ngx_http_autocert_sn_cmp);
+    ngx_qsort(dots->elts, dots->nelts, dots->size, ngx_http_autocert_sn_cmp);
     ngx_qsort(mute->elts, mute->nelts, mute->size, ngx_http_autocert_sn_cmp);
 
     cache = ngx_array_create(cf->temp_pool, 4,
@@ -5807,22 +6099,37 @@ ngx_http_autocert_name_without_tls443(ngx_conf_t *cf,
                                      ngx_http_autocert_sn_cmp)
                              != NULL;
 
-                if (covered && !key.regex && key.name.data[0] != '.'
-                    && mute->nelts != 0
+                if (!key.regex
                     && ngx_strlchr(key.name.data,
                                    key.name.data + key.name.len, '*')
-                       == NULL
-                    && bsearch(&key, mute->elts, mute->nelts, mute->size,
-                               ngx_http_autocert_sn_cmp)
-                       != NULL)
+                       == NULL)
                 {
-                    covered = ngx_http_autocert_name_routed443(cf, cmcf,
-                                                              &key.name,
-                                                              cache, scratch);
-                    if (covered == NGX_ERROR) {
-                        return NGX_ERROR;
+                    literal = covered;
+                    host = key.name;
+                    if (host.len > 1 && host.data[0] == '.') {
+                        host.data++;
+                        host.len--;
+                        literal = 0;
                     }
-                    *shadowed = !covered;
+
+                    dotted = !literal
+                             && ngx_http_autocert_dot_covered(dots, &host);
+                    covered = literal || dotted;
+                    key.name = host;
+
+                    if (dotted
+                        || (literal && mute->nelts != 0
+                            && bsearch(&key, mute->elts, mute->nelts,
+                                       mute->size, ngx_http_autocert_sn_cmp)
+                               != NULL))
+                    {
+                        covered = ngx_http_autocert_name_routed443(cf, cmcf,
+                                          &host, dotted, cache, scratch);
+                        if (covered == NGX_ERROR) {
+                            return NGX_ERROR;
+                        }
+                        *shadowed = !covered;
+                    }
                 }
             }
 
@@ -5883,7 +6190,7 @@ ngx_http_autocert_challenge_servers(ngx_http_core_main_conf_t *cmcf,
 /* Add the names of one server to names; with bare, ".name" adds "name" too. */
 static ngx_int_t
 ngx_http_autocert_push_names(ngx_array_t *names,
-    ngx_http_core_srv_conf_t *cscf, ngx_uint_t bare)
+    ngx_http_core_srv_conf_t *cscf, ngx_uint_t bare, ngx_array_t *dots)
 {
     ngx_uint_t               n;
     ngx_http_server_name_t  *sn;
@@ -5897,10 +6204,10 @@ ngx_http_autocert_push_names(ngx_array_t *names,
         }
         *key = ngx_http_autocert_sn(&sn[n]);
 
-        if (bare && !key->regex && key->name.len != 0
+        if ((bare || dots != NULL) && !key->regex && key->name.len > 1
             && key->name.data[0] == '.')
         {
-            key = ngx_array_push(names);
+            key = ngx_array_push(bare ? names : dots);
             if (key == NULL) {
                 return NGX_ERROR;
             }
@@ -5916,13 +6223,14 @@ ngx_http_autocert_push_names(ngx_array_t *names,
 
 /*
  * What the listeners offer: any plain port 80, one of an enabled server, and
- * a TLS port 443 of one.  The names of those 443 servers go to tls, and the
- * names of 443 servers that cannot answer a handshake to mute.
+ * a TLS port 443 of one.  The names of those 443 servers go to tls (the bare
+ * name of each ".name" also to dots), and the names of 443 servers that cannot
+ * answer a handshake to mute.
  */
 static ngx_int_t
 ngx_http_autocert_challenge_listens(ngx_http_core_main_conf_t *cmcf,
-    ngx_array_t *tls, ngx_array_t *mute, ngx_uint_t *port80,
-    ngx_uint_t *enabled80, ngx_uint_t *tls443)
+    ngx_array_t *tls, ngx_array_t *dots, ngx_array_t *mute,
+    ngx_uint_t *port80, ngx_uint_t *enabled80, ngx_uint_t *tls443)
 {
     ngx_uint_t                      p, a, s, plain;
     ngx_http_conf_port_t           *port;
@@ -5954,7 +6262,7 @@ ngx_http_autocert_challenge_listens(ngx_http_core_main_conf_t *cmcf,
 
                 if (addr[a].opt.ssl && port[p].port == 443
                     && (ascf->enable != 1 || sscf->reject_handshake)
-                    && ngx_http_autocert_push_names(mute, cscfp[s], 1)
+                    && ngx_http_autocert_push_names(mute, cscfp[s], 1, NULL)
                        != NGX_OK)
                 {
                     return NGX_ERROR;
@@ -5972,7 +6280,7 @@ ngx_http_autocert_challenge_listens(ngx_http_core_main_conf_t *cmcf,
                 } else if (addr[a].opt.ssl && port[p].port == 443) {
                     *tls443 = 1;
 
-                    if (ngx_http_autocert_push_names(tls, cscfp[s], 0)
+                    if (ngx_http_autocert_push_names(tls, cscfp[s], 0, dots)
                         != NGX_OK)
                     {
                         return NGX_ERROR;
@@ -6007,13 +6315,14 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
     ngx_int_t                       rc;
     int                             ip;
     ngx_pool_t                     *scratch = NULL;
-    ngx_array_t                    *tls, *mute;
+    ngx_array_t                    *tls, *dots, *mute;
     ngx_http_server_name_t         *lacking;
     ngx_http_core_srv_conf_t       *server, *magnolia;
 
     tls = ngx_array_create(cf->temp_pool, 8, sizeof(ngx_http_autocert_sn_t));
+    dots = ngx_array_create(cf->temp_pool, 1, sizeof(ngx_http_autocert_sn_t));
     mute = ngx_array_create(cf->temp_pool, 8, sizeof(ngx_http_autocert_sn_t));
-    if (tls == NULL || mute == NULL) {
+    if (tls == NULL || dots == NULL || mute == NULL) {
         return NGX_ERROR;
     }
 
@@ -6021,7 +6330,7 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
 
     ngx_http_autocert_challenge_servers(cmcf, &enabled, &wildcard, &magnolia);
 
-    if (ngx_http_autocert_challenge_listens(cmcf, tls, mute, &port80,
+    if (ngx_http_autocert_challenge_listens(cmcf, tls, dots, mute, &port80,
                                             &enabled80, &tls443)
         != NGX_OK)
     {
@@ -6033,8 +6342,8 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
              : NGX_AUTOCERT_HTTP01_PORT80_NONE;
 
     if (amcf->challenge == NGX_CONF_UNSET_UINT) {
-        rc = ngx_http_autocert_name_without_tls443(cf, cmcf, tls, mute,
-                                                  &lacking, &server, &ip,
+        rc = ngx_http_autocert_name_without_tls443(cf, cmcf, tls, dots,
+                                                  mute, &lacking, &server, &ip,
                                                   &shadowed, &scratch);
         if (scratch != NULL) {
             ngx_destroy_pool(scratch);
@@ -6388,15 +6697,16 @@ ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
             && entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO)
         {
             entries[n].pqc_profile = amcf->pqc_profile;
+            entries[n].pqc_alg = amcf->pqc_alg;
             entries[n].pqc_account_rollover = amcf->pqc_account_rollover;
             entries[n].pqc_mtc_ca = amcf->pqc_mtc_ca;
             entries[n].pqc_mtc_landmarks = amcf->pqc_mtc_landmarks;
             entries[n].pqc_mtc_subtrees = amcf->pqc_mtc_subtrees;
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                           "autocert: pqc CA group %ui (\"%V\"): classical and "
-                          "ML-DSA-65 (post-quantum) certificates are ordered, "
+                          "%s (post-quantum) certificates are ordered, "
                           "as autocert_pqc_profile names this CA",
-                          n + 1, &url);
+                          n + 1, &url, amcf->pqc_alg->name);
 
         } else if (entries[n].pqc_modes == NGX_AUTOCERT_PQC_OFF) {
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,

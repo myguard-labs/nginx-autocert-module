@@ -22,6 +22,7 @@
 #include "ngx_autocert_pqdue.h"
 #include "ngx_autocert_ratecap.h"
 #include "ngx_autocert_requests.h"
+#include "ngx_autocert_serve.h"
 #include "ngx_autocert_shared_store.h"
 #include "ngx_autocert_json.h"
 #include <openssl/pem.h>
@@ -91,6 +92,7 @@ static ngx_autocert_conf_t    conf;
 static ngx_int_t              conf_rc;
 
 static ngx_autocert_ca_entry_t   entry;
+static ngx_autocert_mldsa_t      mldsa = { .name = "ML-DSA-65" };
 static ngx_autocert_account_t    account;
 static ngx_autocert_backoff_t    backoff[3];
 static ngx_autocert_pqc_attempt_t attempt;
@@ -147,10 +149,15 @@ static struct {
 static ngx_autocert_seal_header_t *import_header;
 static ngx_autocert_order_t        import_order;
 
+/* What a key file holds, and where the last one was read to. */
+static ngx_str_t                   key_pem;
+static u_char                     *key_read;
+
 /* How the parts around the driver answer. */
 static struct {
     ngx_int_t   claim, start, import, issuance, publish, add_answer;
-    ngx_int_t   read_chain, read_key;
+    ngx_int_t   read_chain, read_key, present;
+    ngx_uint_t  broken_key;
     ngx_uint_t  no_session, no_copier, alpn_busy;
     ngx_uint_t  end_inline, parked, park_fails, native_ca;
     ngx_uint_t  quit, terminate, exiting;
@@ -171,8 +178,8 @@ static struct {
     time_t      node_hold;
     unsigned    told_warn, told_err, told_none, told_foreign, told_lost;
     unsigned    told_warn_foreign;
-    unsigned    told_large, told_unpublished;
-    unsigned    walks, told_taken, told_unusable;
+    unsigned    told_large, told_unpublished, told_unservable;
+    unsigned    walks, told_taken, told_unusable, presents;
 } did;
 
 static ngx_autocert_shared_t   session;
@@ -257,6 +264,10 @@ ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     if (strstr(fmt, "could not be published to the shared store")) {
         did.told_unpublished++;
         CHECK(level == NGX_LOG_WARN, "a publish that fails is a warning");
+    }
+    if (strstr(fmt, "as the TLS library refuses it")) {
+        did.told_unservable++;
+        CHECK(level == NGX_LOG_WARN, "a refused certificate is a warning");
     }
     did.told_err += level == NGX_LOG_ERR;
 }
@@ -560,6 +571,7 @@ ngx_autocert_shared_destroy(ngx_autocert_shared_t *sh)
 static void ngx_autocert_order_issued(ngx_autocert_order_t *order,
     ngx_int_t rc);
 static ngx_int_t ngx_autocert_order_launch(ngx_autocert_order_t *order);
+static ngx_int_t ngx_autocert_order_storable(ngx_autocert_order_t *order);
 static void ngx_autocert_order_unpublish(ngx_autocert_order_t *order);
 static void ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc);
 static void ngx_autocert_pqc_pause(ngx_autocert_order_t *order);
@@ -647,6 +659,8 @@ ngx_autocert_order_import(ngx_autocert_order_t *order, ngx_str_t *key,
                                  : &ngx_autocert_order_job.rec.header;
 
     import_order = *order;
+    CHECK(order->on_store == ngx_autocert_order_storable
+          && order->data == &cycle, "the TLS library is asked about the pair");
     did.imports++;
     CHECK(key->len == 3 && memcmp(key->data, "KEY", 3) == 0
           && chain->len == 5 && memcmp(chain->data, "CHAIN", 5) == 0,
@@ -741,11 +755,37 @@ ngx_int_t
 ngx_http_autocert_read_key(ngx_pool_t *pool, const char *path, ngx_str_t *out,
     ngx_log_t *log)
 {
-    (void) pool; (void) path; (void) log;
+    (void) path; (void) log;
     if (does.read_key == NGX_OK) {
-        ngx_str_set(out, "KEY");
+        out->len = does.broken_key ? 3 : key_pem.len;
+        out->data = ngx_pnalloc(pool, out->len);
+        REQUIRE(out->data != NULL, "memory for the key");
+        ngx_memcpy(out->data, key_pem.data, out->len);
+        key_read = out->data;
     }
     return does.read_key;
+}
+
+
+int
+ngx_http_autocert_no_passphrase_cb(char *buf, int size, int rwflag, void *u)
+{
+    (void) buf; (void) size; (void) rwflag; (void) u;
+    return -1;
+}
+
+
+ngx_int_t
+ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id, ngx_uint_t key_type,
+    ngx_uint_t pqc, const ngx_str_t *chain_pem, EVP_PKEY *key, ngx_log_t *log)
+{
+    did.presents++;
+    CHECK(serve == conf.serve && id->len == sizeof("a.example.com") - 1
+          && key_type == P256 && !pqc && chain_pem->len == 5
+          && EVP_PKEY_is_a(key, "EC"), "about our own classical pair");
+    CHECK(log->log_level == 0 && test_log.log_level != 0,
+          "without the messages for a new pair");
+    return does.present;
 }
 
 
@@ -961,10 +1001,19 @@ ngx_autocert_metrics_pq_order_done(ngx_cycle_t *c, ngx_str_t *name, ngx_int_t rc
 
 static ngx_uint_t
 ngx_autocert_pqc_due(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
-    ngx_str_t *name, ngx_autocert_pqc_attempt_t *try)
+    ngx_str_t *name, const ngx_autocert_mldsa_t *alg,
+    ngx_autocert_pqc_attempt_t *try)
 {
-    (void) c; (void) acf; (void) name; (void) try;
+    (void) c; (void) acf; (void) name; (void) alg; (void) try;
     return NGX_AUTOCERT_PQC_NOT_DUE;
+}
+
+
+static ngx_int_t
+ngx_autocert_order_storable(ngx_autocert_order_t *order)
+{
+    (void) order;
+    return NGX_OK;
 }
 
 
@@ -1495,6 +1544,52 @@ test_success(void)
         } else {
             CHECK(backoff[1].fails == 0 && did.metrics == 1, "counts end");
         }
+    }
+}
+
+
+/* A certificate our TLS library refuses was stored, as none here works. It
+ * stays on this host, and the others wait as after a failure. */
+static void
+test_unservable(void)
+{
+    ngx_uint_t             runtime;
+    ngx_autocert_order_t  *order;
+
+    for (runtime = 0; runtime < 2; runtime++) {
+        at = runtime ? "unservable, runtime" : "unservable";
+        order = claimed(runtime, 3);
+        backoff[1].fails = 2;
+        have_pair(90 * DAY);
+        order->unservable = 1;
+        ngx_autocert_order_issued(order, NGX_OK);
+        is_ended(0, 1);
+        CHECK(did.hold_fails == 4 && did.hold_ms == 480 * 1000,
+              "the other hosts wait");
+        CHECK(did.told_unservable == 1 && did.told_err == 0, "the log says it");
+        CHECK(did.settles == 1 && did.settle_rc == NGX_OK,
+              "the CA did its part");
+        if (runtime) {
+            CHECK(did.node_state == NGX_AUTOCERT_REQ_ISSUED,
+                  "the node is issued");
+        } else {
+            CHECK(backoff[1].fails == 0, "no failure of this host");
+        }
+
+        /* It must also be renewed at once: held back here and there. */
+        at = runtime ? "unservable and due, runtime" : "unservable and due";
+        order = claimed(runtime, 3);
+        backoff[1].fails = 2;
+        have_pair(DAY);
+        order->unservable = 1;
+        ngx_autocert_order_issued(order, NGX_OK);
+        is_ended(0, 1);
+        CHECK(did.hold_fails == 4 && did.told_unservable == 1,
+              "the other hosts wait");
+        CHECK(runtime ? did.fail_records == 1
+                      : backoff[1].fails == 3
+                        && backoff[1].next_eligible == T0 + 240,
+              "and this host waits longer");
     }
 }
 
@@ -2248,6 +2343,25 @@ static ngx_autocert_walk_name_t    walk_name;
 static ngx_autocert_shared_item_t  walk_item;
 
 
+static void
+make_key(void)
+{
+    BIO       *bio = BIO_new(BIO_s_mem());
+    char      *data;
+    EVP_PKEY  *key = EVP_EC_gen("P-256");
+
+    REQUIRE(bio != NULL && key != NULL
+            && PEM_write_bio_PrivateKey(bio, key, NULL, NULL, 0, NULL, NULL)
+               == 1, "a key");
+    key_pem.len = BIO_get_mem_data(bio, &data);
+    key_pem.data = malloc(key_pem.len);
+    REQUIRE(key_pem.data != NULL, "memory for the key");
+    memcpy(key_pem.data, data, key_pem.len);
+    EVP_PKEY_free(key);
+    BIO_free(bio);
+}
+
+
 /* The walk has come to a name; `runtime` as registry.state, 0: configured. */
 static void
 walk_to(ngx_uint_t runtime)
@@ -2370,11 +2484,25 @@ static const struct {
 };
 
 
+/* A usable pair that may not go to the store. */
+static const struct {
+    const char  *name;
+    ngx_int_t    present;
+    ngx_uint_t   broken_key;
+    ngx_int_t    rc;
+} presents[] = {
+    { "a pair the TLS library refuses", NGX_DONE, 0, NGX_DECLINED },
+    { "a pair replaced by one that works", NGX_DECLINED, 0, NGX_DECLINED },
+    { "no answer of the TLS library", NGX_ERROR, 0, NGX_ERROR },
+    { "a key that does not parse", NGX_OK, 1, NGX_ERROR }
+};
+
+
 static void
 test_walk_files(void)
 {
     ngx_int_t                    rc;
-    ngx_uint_t                   i;
+    ngx_uint_t                   i, j;
     ngx_pool_t                  *pool;
     ngx_autocert_conf_t          original = conf;
     ngx_autocert_seal_record_t   rec;
@@ -2404,8 +2532,9 @@ test_walk_files(void)
         CHECK(rc == NGX_OK
               ? rec.header.not_before == pair.not_before
                 && rec.header.not_after == pair.not_after
-                && rec.key.len == 3 && rec.chain.len == 5
+                && rec.key.len == key_pem.len && rec.chain.len == 5
               : rec.key.len == 0, "with its validity, or no key is read");
+        CHECK(did.presents == (rc == NGX_OK), "that the servers can present");
     }
 
     for (i = 0; i < 2; i++) {
@@ -2446,7 +2575,32 @@ test_walk_files(void)
     CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool, &rec)
           != NGX_OK && rec.key.len == 0, "a refused key");
 
+    for (i = 0; i < sizeof(presents) / sizeof(presents[0]); i++) {
+        at = presents[i].name;
+        walk_to(0);
+        have_pair(DAY);
+        does.present = presents[i].present;
+        does.broken_key = presents[i].broken_key;
+
+        /* Twice: the log has one line an hour. */
+        for (j = 0; j < 2; j++) {
+            ngx_memzero(&rec, sizeof(rec));
+            key_read = NULL;
+            CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item)
+                  == NGX_OK, "is still the certificate of this host");
+            CHECK(ngx_autocert_walk_callbacks.load(&cycle, &walk_item, pool,
+                                                   &rec)
+                  == presents[i].rc && rec.key.len == 0, "is not uploaded");
+            CHECK(key_read != NULL && key_read[0] == 0 && key_read[2] == 0,
+                  "and its key is wiped");
+        }
+
+        CHECK(did.told_unservable == (presents[i].rc == NGX_DECLINED),
+              "the log says it once");
+    }
+
     at = "no store path";
+    walk_to(0);
     conf.path.len = 0;
     CHECK(ngx_autocert_walk_callbacks.local(&cycle, &walk_item) == NGX_ERROR,
           "nothing to judge");
@@ -2848,6 +3002,7 @@ main(int argc, char **argv)
     ngx_str_set(&conf.path, "/store");
     conf.renew_before = WINDOW;
     ngx_str_set(&entry.ca_conf.ca, "https://ca.example/dir");
+    entry.pqc_alg = &mldsa;
     states[0].entry = &entry;
     states[0].account = &account;
     states[0].backoff = backoff;
@@ -2863,6 +3018,7 @@ main(int argc, char **argv)
     test_tell();
     test_may_commit();
     test_success();
+    test_unservable();
     test_success_still_due();
     test_publish();
     test_failure();
@@ -2879,7 +3035,9 @@ main(int argc, char **argv)
     test_share_owners();
     test_shared_watch();
     test_walk_names();
+    make_key();
     test_walk_files();
+    free(key_pem.data);
     test_walk_import();
     test_walk_import_path();
     test_answer_teardown();

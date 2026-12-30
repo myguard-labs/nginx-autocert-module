@@ -699,6 +699,104 @@ ngx_autocert_win32_set_owner_dacl(HANDLE h, DWORD mask, DWORD inherit)
 
 
 /*
+ * Give the driver lock file its own rights: full access for the file's owner,
+ * the token user, the store directory's owner, SYSTEM and Administrators, and
+ * nothing inherited. LockFileEx accepts a handle that has only GENERIC_READ,
+ * so anyone who could read the file could stop renewals. Those named here are
+ * the accounts that may drive the store: a service and a console of another
+ * account share it through SYSTEM, Administrators or the store's owner.
+ *
+ * Returns ERROR_SUCCESS or the raw Win32 error.
+ */
+static ngx_inline DWORD
+ngx_autocert_win32_set_lock_dacl(HANDLE h, HANDLE dir)
+{
+    BYTE                  user_buf[SECURITY_MAX_SID_SIZE];
+    BYTE                  system_buf[SECURITY_MAX_SID_SIZE];
+    BYTE                  admins_buf[SECURITY_MAX_SID_SIZE];
+    PSID                  sid[5];
+    PSECURITY_DESCRIPTOR  file_sd, dir_sd;
+    EXPLICIT_ACCESS_W     ea[5];
+    PACL                  dacl;
+    DWORD                 err, len;
+    ULONG                 i;
+
+    file_sd = NULL;
+    dir_sd = NULL;
+    dacl = NULL;
+    sid[0] = NULL;
+    sid[1] = NULL;
+
+    err = GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                          &sid[0], NULL, NULL, NULL, &file_sd);
+    if (err != ERROR_SUCCESS) {
+        goto done;
+    }
+
+    err = GetSecurityInfo(dir, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                          &sid[1], NULL, NULL, NULL, &dir_sd);
+    if (err != ERROR_SUCCESS) {
+        goto done;
+    }
+
+    if (sid[0] == NULL || sid[1] == NULL) {
+        err = ERROR_INVALID_OWNER;
+        goto done;
+    }
+
+    err = ngx_autocert_win32_token_sid(TokenUser, user_buf, sizeof(user_buf));
+    if (err != ERROR_SUCCESS) {
+        goto done;
+    }
+    sid[2] = (PSID) user_buf;
+
+    len = sizeof(system_buf);
+    if (!CreateWellKnownSid(WinLocalSystemSid, NULL, system_buf, &len)) {
+        err = GetLastError();
+        goto done;
+    }
+    sid[3] = (PSID) system_buf;
+
+    len = sizeof(admins_buf);
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins_buf,
+                            &len))
+    {
+        err = GetLastError();
+        goto done;
+    }
+    sid[4] = (PSID) admins_buf;
+
+    /* SetEntriesInAclW() merges entries that name the same account. */
+    ngx_memzero(ea, sizeof(ea));
+    for (i = 0; i < 5; i++) {
+        ea[i].grfAccessPermissions = FILE_ALL_ACCESS;
+        ea[i].grfAccessMode = SET_ACCESS;
+        ea[i].grfInheritance = NO_INHERITANCE;
+        ea[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea[i].Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+        ea[i].Trustee.ptstrName = (LPWSTR) sid[i];
+    }
+
+    err = SetEntriesInAclW(5, ea, NULL, &dacl);
+    if (err != ERROR_SUCCESS) {
+        goto done;
+    }
+
+    err = SetSecurityInfo(h, SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                NULL, NULL, dacl, NULL);
+
+done:
+
+    LocalFree(dacl);
+    LocalFree(file_sd);
+    LocalFree(dir_sd);
+
+    return err;
+}
+
+
+/*
  * Fill `sd` with a descriptor for a new object that gives full access to the
  * token's default owner, which the kernel stamps on the object, and to the
  * token user, and nothing to anyone else. Applied by the kernel at creation,

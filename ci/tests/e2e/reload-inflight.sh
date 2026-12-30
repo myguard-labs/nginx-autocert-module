@@ -66,7 +66,7 @@ ac_prefix_require "$PREFIX"
 PORT="${AC_TEST_PORT:-${AC_PORT_8466:-8466}}"
 CA_HOST="mockca.example.com"
 CA_PORT="${AC_CA_PORT:-${AC_PORT_14066:-14066}}"
-DNS_NAME="ac-reload-dns-$$"
+DNS_NAME="ac-reload-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${AC_DNS_PORT:-${AC_PORT_15466:-15466}}"
 NAME="reloadinflight.example.com"
 

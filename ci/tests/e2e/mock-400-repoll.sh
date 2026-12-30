@@ -47,7 +47,7 @@ PREFIX="${PREFIX:-/tmp/ac-400-repoll}"
 ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14011:-14011}}"
-DNS_NAME="ac-400-dns-$$"
+DNS_NAME="ac-400-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15463:-15463}}"
 NAME="repoll.example.com"
 

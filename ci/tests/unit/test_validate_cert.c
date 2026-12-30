@@ -480,6 +480,19 @@ all_zero(const u_char *p, size_t len)
     return 1;
 }
 
+/* The driver's answer about an imported pair. NULL: nobody asks. */
+static const ngx_int_t  *import_answer;
+static ngx_uint_t        import_asked;
+
+static ngx_int_t
+import_storable(ngx_autocert_order_t *order)
+{
+    import_asked++;
+    CHECK(store_calls == 0 && order->cert_key != NULL
+          && order->cert_chain.len != 0, "asked with the pair, before a store");
+    return *import_answer;
+}
+
 /* Import `key` with `chain` into a slot of `key_type`, once into an order with
  * no pool and once into one that has a pool. */
 static void
@@ -498,7 +511,8 @@ check_import(ngx_uint_t key_type, ngx_uint_t pqc, const char *key,
     ngx_int_t             rc;
     int                   ok;
 
-    stores = (want == NGX_OK || want == NGX_ERROR);
+    stores = (want == NGX_OK || want == NGX_ERROR)
+             && (import_answer == NULL || *import_answer == NGX_OK);
     key_len = strlen(key);
     assert(key_len < sizeof(key_buf) && strlen(chain) < sizeof(chain_buf));
 
@@ -510,6 +524,8 @@ check_import(ngx_uint_t key_type, ngx_uint_t pqc, const char *key,
         ngx_str_set(&order.domain, "host.example.com");
         order.key_type = key_type;
         order.pqc = pqc;
+        order.on_store = import_answer != NULL ? import_storable : NULL;
+        import_asked = 0;
         if (anchor != NULL) {
             order.issuance_certificate.data = (u_char *) anchor;
             order.issuance_certificate.len = strlen(anchor);
@@ -542,6 +558,8 @@ check_import(ngx_uint_t key_type, ngx_uint_t pqc, const char *key,
         rc = ngx_autocert_order_import(&order, &key_str, &chain_str);
 
         ok = rc == want && store_calls == stores
+             && import_asked == (import_answer != NULL)
+             && order.cert_key == NULL
              && order.pool == pool
              && order.cert_key_pem.len == 0
              && all_zero((u_char *) key_buf, key_len)
@@ -633,6 +651,16 @@ check_imports(void)
     char       wrong[] = "/tmp/autocert-anchor-XXXXXX";
     char       path[sizeof(store_dir) + 16];
     int        store_created = 0, anchor_created = 0, wrong_created = 0;
+    size_t     i;
+
+    static const struct {
+        ngx_int_t    rc;
+        const char  *msg;
+    } answers[] = {
+        { NGX_OK, "a pair the driver accepts" },
+        { NGX_DECLINED, "a refused pair does not replace a working one" },
+        { NGX_ERROR, "no answer about the pair, so it is not stored" }
+    };
 
     ec = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
     other_ec = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
@@ -700,6 +728,14 @@ check_imports(void)
                  "a PQ order refused");
     check_import(EC_SLOT, 0, ec_pem, good, NULL, NGX_ERROR, NGX_ERROR,
                  "a store failure reported");
+
+    /* The TLS library may refuse a pair another host published. */
+    for (i = 0; i < sizeof(answers) / sizeof(answers[0]); i++) {
+        import_answer = &answers[i].rc;
+        check_import(EC_SLOT, 0, ec_pem, good, NULL, NGX_OK, answers[i].rc,
+                     answers[i].msg);
+    }
+    import_answer = NULL;
 
 done:
     if (store_created) {

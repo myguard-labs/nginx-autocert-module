@@ -34,7 +34,7 @@ PREFIX="${PREFIX:-/tmp/ac-certbot}"
 ac_prefix_require "$PREFIX"
 CA_HOST="mockca.example.com"
 CA_PORT="${CA_PORT:-${AC_PORT_14041:-14041}}"
-DNS_NAME="ac-cb-dns-$$"
+DNS_NAME="ac-cb-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 DNS_PORT="${DNS_PORT:-${AC_PORT_15493:-15493}}"
 NAME="certbot.example.com"
 

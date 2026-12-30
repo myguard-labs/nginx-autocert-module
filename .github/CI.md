@@ -39,7 +39,8 @@ before you merge.
 | `build-test.yml` | `Build&Test / Guard suite` | config-rejection and lifecycle guard assertions, ABI-drift guard, `-Werror` strict compile, hidden-symbol check, experimental directive config checks on nginx and Angie |
 | `build-test.yml` | `Build&Test / Unit tests` | JOSE, JWK, thumbprint, JWS signing, ACME JSON parser happy paths and malformed-input rejection |
 | `build-test.yml` | `Build&Test / Unit tests (ASan+UBSan)` | the same unit suite under AddressSanitizer and UBSan |
-| `build-test.yml` | `Build&Test / e2e suite (Pebble) [nginx]` | Pebble account/order/issuance/renewal/backoff/rate-limit flows |
+| `build-test.yml` | `Build&Test / e2e suite (Pebble) [nginx 1/3]` to `[nginx 3/3]` | Pebble account/order/issuance/renewal/backoff/rate-limit flows, divided over three jobs |
+| `build-test.yml` | `Build&Test / e2e shards complete` | every e2e task ran exactly once and none failed |
 | `security-scanners.yml` | `Security scanners / Security scanners`, `Security scanners / gitleaks (full history)` | flawfinder gate (`--error-level=4`, so only level 4 and above fails), Semgrep gate (WARNING and ERROR fail) and clang-tidy report |
 | `fuzzing.yml` | `Fuzzing / Fuzz regression (30s/target)` | 30s/target libFuzzer run of the JSON/HTTP/base64url ACME parsers and the shared store sealed records and replies |
 | `lint.yml` | `Lint / Linters` | ci/linter/ shell, nginx-convention and workflow-syntax checks (excludes the C lens; that's `security-scanners.yml`'s job) |
@@ -143,14 +144,17 @@ using `.github/scripts/compute-versions.sh`.
 
 ## Port bands
 
-The e2e jobs derive `AC_PORT_OFFSET` from the run ID plus a per-flavour offset.
-`PORT_BASES` in `ci/tests/e2e/run-all.sh` lists the base port of each test, and
-each parallel slot strides 100 ports above its base. `ci/tests/e2e/max-port.sh`
-computes the ceiling of the whole suite, `max(PORT_BASES) + offset + slot * 100`,
-and CI checks it before `run-all.sh` binds anything. The `build-test.yml` run
-offset is kept small enough that the ceiling stays below 32768, the start of
-the Linux ephemeral range. Two concurrent jobs on the same builder therefore do
-not collide on a port.
+`ci/tests/e2e/run-all.sh` takes one of twelve blocks of 1000 ports, from 20000 to
+31999, below the Linux ephemeral range that starts at 32768. Where a run starts
+looking follows from its run ID and shard; `ci/tests/e2e/port-lane.py` passes
+over a block that another run holds or in which something listens, before the
+first test, and keeps the block until the run ends. `PORT_BASES` in `run-all.sh`
+lists the names scripts use for their ports, and every name maps to a port in
+the block. Two concurrent jobs on one host therefore do not share a port.
+
+Three scripts need the real ports 80 or 443. They hold port 19999 as a lock, so
+they wait for each other. `ci/tests/e2e/shard-selftest.sh` tests all of this, and
+the division of the suite, at the start of every e2e job.
 
 ## Permissions
 
@@ -210,7 +214,10 @@ backoff test reads retry times from the debug log. The experimental directives
 need `AUTOCERT_EXPERIMENTAL=1`, set the same way.
 
 The opt-in `ci/tests/e2e/magnolia-live.sh` fixture checks live EC and RSA
-issuance. It needs outbound HTTPS and Python 3 with the `cryptography` package.
+issuance, then tries a TLS handshake with each certificate. A library with MTC
+support must present it. One without (for example OpenSSL 3.5) must end the
+handshake, which the job reports as a warning and never as served. It needs
+outbound HTTPS and Python 3 with the `cryptography` package.
 nginx sends DNS queries to the literal nameservers in the runner's
 `/etc/resolv.conf`; they must resolve the CA hosts and be reachable. Set
 `MAGNOLIA_RESOLV_CONF` to another resolver file when needed. The fixture asks

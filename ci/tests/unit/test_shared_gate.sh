@@ -54,7 +54,7 @@ done
 		pqc_pause pqc_resume pqc_complete order_publish order_drop_slot order_end_claim \
 		order_complete order_held \
 		order_imported order_issued shared_import shared_claimed \
-		walk_names walk_may walk_check walk_local walk_import walk_load
+		walk_names walk_may walk_check walk_local walk_import walk_presentable walk_load
 	sed -n '/^static ngx_autocert_shared_walk_cb_t /,/^};/p' "$driver"
 	slice "$driver" \
 		driver_arm driver_drop_shared driver_drop_order \

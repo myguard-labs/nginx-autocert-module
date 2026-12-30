@@ -47,9 +47,9 @@ HTTP_SO="$NGX_BUILD_DIR/objs/ngx_http_autocert_module.so"
 
 PREFIX="${PREFIX:-/tmp/ac-runtime-zero}"
 ac_prefix_require "$PREFIX"
-NET_NAME="ac-z-net-$$"
-PEBBLE_NAME="ac-z-pebble-$$"
-DNS_NAME="ac-z-dns-$$"
+NET_NAME="ac-z-net-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+PEBBLE_NAME="ac-z-pebble-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
+DNS_NAME="ac-z-dns-${AC_E2E_RUN_TAG:+$AC_E2E_RUN_TAG-}$$"
 
 # The ONLY hostname in this test. It appears in NO server_name, in NO
 # autocert_wildcard -- it exists solely as a runtime request.

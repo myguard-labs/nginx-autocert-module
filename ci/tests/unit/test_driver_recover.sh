@@ -49,7 +49,8 @@ FLAGS=(-O2 -DNGX_AUTOCERT_TEST_NO_RENAMEAT2=1 -ffunction-sections
 # shellcheck disable=SC2086
 "${CC:-gcc}" "${FLAGS[@]}" ${EXTRA_CFLAGS:-} "${SAN_FLAGS[@]}" -Wall -Wextra \
 	-Werror "${INC[@]}" "$DIR/test_driver_recover.c" "$BUILD/order.o" \
-	"$ROOT/src/ngx_http_autocert_crypto.c" "${OBJS[@]}" -Wl,--gc-sections \
+	"$ROOT/src/ngx_http_autocert_crypto.c" \
+	"$ROOT/src/ngx_autocert_tls_caps.c" "${OBJS[@]}" -Wl,--gc-sections \
 	-lssl -lcrypto -o "$BUILD/test_driver_recover"
 
 STORE="$(mktemp -d "$BUILD/store.XXXXXX")"

@@ -743,8 +743,8 @@ def redis_stopped(ca, c):
     a.wait_log(BUSY.format(name))
     # A also reads the answers and the records. Such a request times out after 5 s
     # and then the retry is not sent, so stop Redis shortly before the retry.
-    retry = int(re.findall(re.escape(BUSY.format(name)) + r" (\d+)", a.log())[-1])
-    wait_for("the time of the retry", lambda: time.time() > retry - 2)
+    again = re.findall(re.escape(BUSY.format(name)) + r" (\d+)", a.log())[-1]
+    time.sleep(max(0, int(again) - 2 - time.time()))
     c.redis.pause()
     queued = f'autocert: shared store claim of "{name}" queued'
     expect(a.count(queued) == 1, "the retry queued before Redis was stopped")

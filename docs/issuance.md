@@ -162,7 +162,7 @@ decided yet. This is a hint about the next poll, not a failure.
   [polls](#retries-holds-and-retry-after): 10 seconds spend ten of the 180. So
   an authorization, or an order the CA has not accepted yet, gives up the slot
   after about three minutes, as with one-second polls.
-- No other ML-DSA-65 order starts while a PQC order waits, so its waits count
+- No other ML-DSA order starts while a PQC order waits, so its waits count
   too: 20 seconds, begun or full, spend one of the 180 polls. Hinted waits thus
   end a poll phase after at most about one hour. A hold from `429` or `503`
   spends one poll, whatever its length.
@@ -213,7 +213,7 @@ Rules:
 Limits:
 
 - A reload or restart drops all kept orders, and a new order follows.
-- ML-DSA-65 orders are not kept this way.
+- ML-DSA orders are not kept this way.
 
 ## Renewal information (ARI)
 
@@ -222,7 +222,7 @@ Limits:
 Information (ARI, RFC 9773) is how it says so.
 
 **Choice.** The scheduler fetches ARI for stored classical certificates and
-for the ML-DSA-65 certificate of the separate
+for the ML-DSA certificate of the separate
 [PQC](#post-quantum-cryptography-pqc) order. Classical hints are tracked
 separately for each CA, name and key family.
 
@@ -294,6 +294,10 @@ A certificate that has ended, or whose chain has ended, is not uploaded by the
 comparison and not taken from the store. When the pair on disk cannot be used,
 for example because it is not valid yet, the host takes any usable certificate
 from the store.
+
+A certificate that the TLS library of a host refuses to present stays on that
+host when it has nothing better, but is not uploaded. A refused certificate from
+the store does not replace a working one.
 
 Use the same `autocert_renew_before` and the same key types on all hosts. With
 different values, two hosts can disagree about which certificate is due and
@@ -433,7 +437,7 @@ client and by CA. Most clients and CAs still need classical keys.
 
 **Choice.** Classical ECDSA and RSA certificates stay the base. PQC is added
 beside them: hybrid key exchange, and in experimental builds a second, separate
-ML-DSA-65 order.
+ML-DSA order.
 
 **Consequence.** A client without PQC support keeps getting the classical
 certificate. A PQC order that fails does not replace the classical certificate
@@ -456,8 +460,8 @@ Rules:
 - A PQC order has a lower priority than an ordinary renewal. While it waits on a
   timer it must release the order slot, and it must not send a second `newOrder`
   when it goes on (`ngx_autocert_order_pause`).
-- A PQC certificate must only be served to a TLS 1.3 client that supports
-  ML-DSA-65 and signals trust in the path, and only while the certificate is
+- A PQC certificate must only be served to a TLS 1.3 client that supports its
+  ML-DSA algorithm and signals trust in the path, and only while the certificate is
   valid and covers the name. Every other case uses EC or RSA.
 
 **What the library offers.** `nginx -t` fails when the library lacks what a
@@ -469,7 +473,8 @@ logs what the library offers (`ngx_http_autocert_log_tls_report`; the probe is
 **PQC certificates (experimental).** The directives `autocert_pqc_profile`,
 `autocert_pqc_account_rollover` and `autocert_pqc_mtc_ca` exist only in a module
 configured with `AUTOCERT_EXPERIMENTAL=1`. `autocert_pqc_profile` names one ACME
-directory, one profile and `ML-DSA-65`.
+directory, one profile and `ML-DSA-44` or `ML-DSA-65`. After a change of the
+algorithm, every stored certificate of the other one is due at once.
 
 - The order needs a build with threads and a CA that advertises the profile.
 - The certificate itself is stored first. Up to two alternate chains, offered
@@ -478,12 +483,14 @@ directory, one profile and `ML-DSA-65`.
 - Renewal follows the lifetime of the stored certificate and
   [ARI](#renewal-information-ari), not `autocert_renew_before`.
 - A CA that declines the profile is not asked again for that name for 12 hours.
+  When its directory does not list the profile, the log says so at `notice`,
+  with the CA and the profile.
 
 Limits:
 
-- The module orders ML-DSA-65 only, no other ML-DSA parameter set.
+- The module orders ML-DSA-44 and ML-DSA-65, not ML-DSA-87.
 - At the time of writing (December 2026), none of the preset CAs is known to
-  issue ML-DSA-65 certificates.
+  issue ML-DSA certificates.
 - Runtime names stay classical.
 - Hybrid key exchange needs stock nginx 1.29.2 or later, or Angie 1.12.0 or
   later. It does not change TLS 1.2.
