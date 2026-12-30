@@ -2472,12 +2472,14 @@ ngx_autocert_order_delay_timer(ngx_event_t *ev)
         return;
     }
 
+    /* Another host may have taken the claim during the wait. */
+    if (ngx_autocert_order_gate(order) != NGX_OK) {
+        ngx_autocert_order_finish(order, NGX_ERROR);
+        return;
+    }
+
     if (order->answer_shared && order->on_share_ready != NULL) {
-        if (ngx_autocert_order_gate(order) != NGX_OK) {
-            ngx_autocert_order_finish(order, NGX_ERROR);
-        } else {
-            order->on_share_ready(order);
-        }
+        order->on_share_ready(order);
         return;
     }
 

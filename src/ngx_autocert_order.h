@@ -182,8 +182,9 @@ struct ngx_autocert_order_s {
     ngx_int_t                      (*on_candidate)(ngx_autocert_order_t *order,
         ngx_uint_t variant, const ngx_autocert_pqc_validation_t *validation);
 
-    /* Asked right before newOrder and before the CSR is sent. Anything but
-     * NGX_OK ends the order as failed, with `refused` set. NULL = always. */
+    /* Asked right before newOrder, after the wait before the CA is told to
+     * validate, and before the CSR is sent. Anything but NGX_OK ends the
+     * order as failed, with `refused` set. NULL = always. */
     ngx_int_t                      (*may_commit)(ngx_autocert_order_t *order);
 
     /* Optional hooks for a locally published HTTP-01 or TLS-ALPN-01 answer.

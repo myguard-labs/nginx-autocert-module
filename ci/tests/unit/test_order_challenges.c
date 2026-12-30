@@ -256,13 +256,17 @@ ngx_autocert_keygen_abandon(ngx_autocert_order_t *order)
 #endif
 
 
-/* Reached only by a dns-01 order, which no poll here is for. */
+static unsigned  hooks_removed;
+
+
+/* Only the end of an order with hooks gets here: publish_dns is a stub. */
 static ngx_int_t
 ngx_autocert_order_dns_hook(ngx_autocert_order_t *order, ngx_keyval_t *conf,
     ngx_uint_t is_add)
 {
-    (void) order; (void) conf; (void) is_add;
-    abort();
+    assert(!is_add && order->dns_set && conf == &order->dns_hook_remove);
+    hooks_removed++;
+    return NGX_OK;
 }
 
 
@@ -2239,6 +2243,53 @@ check_dns_delay(void)
 }
 
 
+/* The claim is asked for after the wait, not only when the order starts. */
+static int
+check_dns_claim(ngx_int_t answer)
+{
+    int                     failed, goes = answer == NGX_OK;
+    share_probe_t           probe = {0};
+    ngx_autocert_account_t  account = {0};
+    ngx_autocert_order_t    order = { .may_commit = gate,
+                                      .dns_propagation_delay = 2 };
+
+    ngx_str_set(&order.dns_hook_remove.key, "/hook/remove");
+    hooks_removed = 0;
+    gate_answer = NGX_OK;
+
+    start_challenge(&order, &account, &probe, NGX_AUTOCERT_CHALLENGE_DNS_01);
+    actions = 0;
+    gate_asked = 0;
+    advance_delay(&order, 1999);
+    failed = share_check("DNS asks for no claim before the wait is over",
+                         posts == 0 && gate_asked == 0 && hooks_removed == 0);
+
+    gate_answer = answer;               /* lost during the wait, or not */
+    advance_delay(&order, 1);
+
+    if (goes) {
+        failed |= share_check("DNS answers with the claim held",
+                              gate_asked == 1 && posts == 1
+                              && post_handler == ngx_autocert_order_respond_done
+                              && !order.done && !order.refused
+                              && hooks_removed == 0);
+        ngx_autocert_order_finish(&order, NGX_ERROR);
+    } else {
+        failed |= share_check("DNS with a lost claim ends without an answer",
+                              gate_asked == 1 && posts == 0 && order.done
+                              && order.refused && actions == FAILED
+                              && !order.dns_delay_timer.timer_set);
+    }
+
+    failed |= share_check("DNS removes its record once",
+                          hooks_removed == 1 && !order.dns_set);
+    ngx_autocert_order_free(&order);
+    failed |= share_check("free after that runs no second hook",
+                          hooks_removed == 1 && order.pool == NULL);
+    return failed;
+}
+
+
 static int
 check_optional_unpublish(void)
 {
@@ -2289,6 +2340,8 @@ check_shared_answers(void)
     failed |= check_share_busy(NGX_BUSY, 1);
     failed |= check_share_busy(NGX_ERROR, 1);
     failed |= check_dns_delay();
+    failed |= check_dns_claim(NGX_OK);
+    failed |= check_dns_claim(NGX_ERROR);
     failed |= check_optional_unpublish();
     return failed;
 }
