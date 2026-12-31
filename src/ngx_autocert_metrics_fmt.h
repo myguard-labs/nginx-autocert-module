@@ -29,6 +29,8 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 
+#include "ngx_autocert_pqc_status.h"
+
 
 typedef struct {
     u_char      *pos;       /* NULL: measure only */
@@ -89,6 +91,19 @@ ngx_autocert_metrics_escape(u_char *dst, const u_char *s, size_t len)
     }
 
     return dst;
+}
+
+
+/* A label value from a fixed name list. */
+static ngx_inline ngx_str_t
+ngx_autocert_metrics_str(const char *s)
+{
+    ngx_str_t  v;
+
+    v.data = (u_char *) s;
+    v.len = ngx_strlen(s);
+
+    return v;
 }
 
 
@@ -290,6 +305,15 @@ typedef struct {
     ngx_uint_t                    npq;
     ngx_autocert_metrics_rt_t    *rt;
     ngx_uint_t                    nrt;
+
+    /* Server blocks by mode and key exchange status, CA groups by what they
+     * order. */
+    ngx_uint_t                    pqc_servers[NGX_AUTOCERT_PQC_NMODES]
+                                             [NGX_AUTOCERT_PQC_NREASONS];
+    ngx_uint_t                    pqc_ca[NGX_AUTOCERT_PQC_NCA];
+    ngx_uint_t                    hs_active;   /* handshakes are counted */
+    uint64_t                      hs[NGX_AUTOCERT_HS_NGROUPS]
+                                    [NGX_AUTOCERT_HS_NAUTHS];
 } ngx_autocert_metrics_snapshot_t;
 
 
@@ -362,6 +386,9 @@ struct ngx_autocert_metrics_node_s {
 
 typedef struct {
     ngx_uint_t                     generation;    /* bumped by each sync */
+    /* Completed handshakes on managed contexts; added to without the mutex. */
+    ngx_atomic_t                   handshakes[NGX_AUTOCERT_HS_NGROUPS]
+                                             [NGX_AUTOCERT_HS_NAUTHS];
     ngx_autocert_metrics_node_t   *buckets[NGX_AUTOCERT_METRICS_BUCKETS];
 } ngx_autocert_metrics_table_t;
 
@@ -814,6 +841,78 @@ ngx_autocert_metrics_render_orders(ngx_autocert_metrics_out_t *out,
  * empty; any other family is written only when it has a sample, which keeps
  * every family in the output non-empty for strict parsers.
  */
+/* The post-quantum families: configured policy, CA groups, handshakes. */
+static ngx_inline void
+ngx_autocert_metrics_render_pqc(ngx_autocert_metrics_out_t *out,
+    const ngx_autocert_metrics_snapshot_t *s)
+{
+    ngx_uint_t                     i, j, seen;
+    ngx_autocert_metrics_label_t   l[2];
+
+    for (seen = 0, i = 0; i < NGX_AUTOCERT_PQC_NMODES; i++) {
+        for (j = 0; j < NGX_AUTOCERT_PQC_NREASONS; j++) {
+            if (s->pqc_servers[i][j] == 0) {
+                continue;
+            }
+
+            if (!seen) {
+                seen = 1;
+                ngx_autocert_metrics_family(out, "autocert_pqc_servers",
+                    "gauge", "Managed HTTPS server blocks by autocert_pqc "
+                    "mode and configured key exchange status.");
+            }
+
+            l[0].name = "mode";
+            l[0].value = ngx_autocert_metrics_str(
+                             ngx_autocert_pqc_mode_name(i));
+            l[1].name = "key_exchange";
+            l[1].value = ngx_autocert_metrics_str(
+                             ngx_autocert_pqc_reason_name(j));
+            ngx_autocert_metrics_sample(out, "autocert_pqc_servers", l, 2,
+                                        (int64_t) s->pqc_servers[i][j]);
+        }
+    }
+
+    for (seen = 0, i = 0; i < NGX_AUTOCERT_PQC_NCA; i++) {
+        if (s->pqc_ca[i] == 0) {
+            continue;
+        }
+
+        if (!seen) {
+            seen = 1;
+            ngx_autocert_metrics_family(out, "autocert_pqc_ca_groups",
+                "gauge", "CA groups by post-quantum order status.");
+        }
+
+        l[0].name = "certificates";
+        l[0].value = ngx_autocert_metrics_str(ngx_autocert_pqc_ca_name(i));
+        ngx_autocert_metrics_sample(out, "autocert_pqc_ca_groups", l, 1,
+                                    (int64_t) s->pqc_ca[i]);
+    }
+
+    if (!s->hs_active) {
+        return;
+    }
+
+    ngx_autocert_metrics_family(out, "autocert_tls_handshakes_total",
+        "counter", "Completed TLS handshakes on managed servers, by "
+        "negotiated group class and server authentication.");
+
+    for (i = 0; i < NGX_AUTOCERT_HS_NGROUPS; i++) {
+        for (j = 0; j < NGX_AUTOCERT_HS_NAUTHS; j++) {
+            l[0].name = "group";
+            l[0].value = ngx_autocert_metrics_str(
+                             ngx_autocert_hs_group_name(i));
+            l[1].name = "authentication";
+            l[1].value = ngx_autocert_metrics_str(
+                             ngx_autocert_hs_auth_name(j));
+            ngx_autocert_metrics_sample(out, "autocert_tls_handshakes_total",
+                                        l, 2, (int64_t) s->hs[i][j]);
+        }
+    }
+}
+
+
 static ngx_inline void
 ngx_autocert_metrics_render(ngx_autocert_metrics_out_t *out,
     const ngx_autocert_metrics_snapshot_t *s)
@@ -942,6 +1041,7 @@ ngx_autocert_metrics_render(ngx_autocert_metrics_out_t *out,
     }
 
     ngx_autocert_metrics_render_orders(out, s);
+    ngx_autocert_metrics_render_pqc(out, s);
 
     /* Runtime request registry. */
     if (!s->rt_active) {

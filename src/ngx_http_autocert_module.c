@@ -41,6 +41,7 @@
 #include "ngx_autocert_order.h" /* ngx_autocert_order_mtc_ca_check */
 #endif
 #include "ngx_autocert_shared.h"
+#include "ngx_autocert_pqc_status.h"
 #include "ngx_autocert_account.h" /* ngx_autocert_account_json_safe */
 #include "ngx_autocert_acme.h"    /* ngx_autocert_acme_log_url */
 #include "ngx_autocert_tls_caps.h"
@@ -3268,24 +3269,12 @@ ngx_http_autocert_effective_ca(ngx_http_autocert_main_conf_t *amcf,
 static const char *
 ngx_http_autocert_pqc_reason(ngx_autocert_pqc_status_e status)
 {
-    static const char *const  reasons[] = {
-        "disabled",
-        "no-tls-context",
-        "operator-groups",
-        "tls13-disabled",
-        "backend-algorithms-unavailable",
-        "early-sni-hook-unavailable",
-        "custom-ca-unqualified",
-        "classic-profile",
-        "not-implemented",
-        "pq-order-configured",
-        "hybrid-groups-configured",
-        "openssl-conf-groups",
-        "require-groups-enforced",
-        "no-threads"
-    };
+    /* The name list must cover every status. */
+    typedef char  covered[NGX_AUTOCERT_PQC_NO_THREADS + 1
+                          == NGX_AUTOCERT_PQC_NREASONS ? 1 : -1];
+    (void) sizeof(covered);
 
-    return reasons[status];
+    return ngx_autocert_pqc_reason_name(status);
 }
 
 
@@ -3896,8 +3885,8 @@ ngx_http_autocert_pqc_notice(ngx_conf_t *cf,
         return NGX_ERROR;
     }
 
-    mode = ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF ? "off"
-           : ascf->pqc_mode == NGX_AUTOCERT_PQC_HYBRID ? "hybrid" : "auto";
+    mode = ngx_autocert_pqc_mode_name(
+               ngx_autocert_pqc_mode_index(ascf->pqc_mode));
 
     if (ascf->pqc_mode == NGX_AUTOCERT_PQC_OFF) {
         key = ngx_http_autocert_pqc_key_text(NGX_AUTOCERT_PQC_DISABLED);

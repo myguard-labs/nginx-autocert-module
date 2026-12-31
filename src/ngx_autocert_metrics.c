@@ -37,6 +37,14 @@
 #include "ngx_autocert_metrics.h"
 #include "ngx_autocert_metrics_fmt.h"
 
+/* SSL_group_to_name() is OpenSSL 3.0. */
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)                                    \
+    && !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL)
+#define NGX_AUTOCERT_HAVE_HANDSHAKE_STATUS  1
+#else
+#define NGX_AUTOCERT_HAVE_HANDSHAKE_STATUS  0
+#endif
+
 
 /* Certificate plus PQ entries per response. Bounds both the store reads one
  * scrape performs and, with the name length cap, the response size. */
@@ -645,6 +653,239 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
 }
 
 
+#if (NGX_AUTOCERT_HAVE_HANDSHAKE_STATUS)
+
+typedef void (*ngx_autocert_info_pt)(const SSL *ssl, int where, int ret);
+
+typedef struct {
+    ngx_autocert_info_pt   next;    /* the callback this one wraps */
+    ngx_shm_zone_t        *zone;
+} ngx_autocert_hs_watch_t;
+
+static int  ngx_autocert_hs_ctx_index = -1;
+
+static void ngx_autocert_hs_info(const SSL *ssl, int where, int ret);
+
+
+static ngx_inline ngx_autocert_hs_watch_t *
+ngx_autocert_hs_forward(const SSL *ssl, int where, int ret)
+{
+    SSL_CTX                 *ctx;
+    ngx_autocert_hs_watch_t  *w;
+    ngx_autocert_info_pt     next;
+
+    ctx = SSL_get_SSL_CTX(ssl);
+    w = SSL_CTX_get_ex_data(ctx, ngx_autocert_hs_ctx_index);
+
+    if (w != NULL) {
+        next = w->next;
+
+    } else {
+        /* A state machine can retain the wrapper across a context switch. */
+        next = SSL_CTX_get_info_callback(ctx);
+        if (next == ngx_autocert_hs_info) {
+            return NULL;
+        }
+    }
+
+    if (next != NULL) {
+        next(ssl, where, ret);
+    }
+
+    return w;
+}
+
+
+static ngx_uint_t
+ngx_autocert_hs_negotiated_group(SSL *ssl, int reused)
+{
+    EVP_PKEY  *peer_key;
+
+    if (reused) {
+        /* OpenSSL can inherit the session's group on resumption. */
+        if (SSL_version(ssl) != TLS1_3_VERSION
+            || SSL_get_peer_tmp_key(ssl, &peer_key) != 1)
+        {
+            return NGX_AUTOCERT_HS_GROUP_OTHER;
+        }
+
+        EVP_PKEY_free(peer_key);
+    }
+
+    return ngx_autocert_hs_group(
+                SSL_group_to_name(ssl, SSL_get_negotiated_group(ssl)));
+}
+
+
+/*
+ * Runs for every handshake state change and records a counted handshake
+ * with one atomic add. Only resumed TLS 1.3 handshakes probe the peer key.
+ */
+static void
+ngx_autocert_hs_info(const SSL *ssl, int where, int ret)
+{
+    SSL                           *s = (SSL *) ssl;
+    int                            nid, reused;
+    unsigned                       len;
+    ngx_uint_t                     group, auth;
+    const u_char                  *alpn;
+    ngx_slab_pool_t               *shpool;
+    ngx_autocert_hs_watch_t       *w;
+    ngx_autocert_metrics_table_t  *t;
+
+    w = ngx_autocert_hs_forward(ssl, where, ret);
+    if (w == NULL) {
+        return;
+    }
+
+    if (!(where & SSL_CB_HANDSHAKE_DONE) || !SSL_is_server(s)) {
+        return;
+    }
+
+    /*
+     * With "ssl_early_data on" the event occurs at the early data pause and
+     * again at the end. Accepted early data counts at the pause, as nginx may
+     * answer it and close before the end. All else counts at the end.
+     */
+    if ((SSL_get_state(s) == TLS_ST_EARLY_DATA)
+        != (SSL_get_early_data_status(s) == SSL_EARLY_DATA_ACCEPTED))
+    {
+        return;
+    }
+
+    /* A CA's tls-alpn-01 validation is not a client's handshake. */
+    SSL_get0_alpn_selected(ssl, &alpn, &len);
+    if (len == sizeof("acme-tls/1") - 1
+        && ngx_memcmp(alpn, "acme-tls/1", len) == 0)
+    {
+        return;
+    }
+
+    reused = SSL_session_reused(s);
+    group = ngx_autocert_hs_negotiated_group(s, reused);
+
+    if (reused) {
+        auth = NGX_AUTOCERT_HS_RESUMED;
+
+    } else {
+        nid = NID_undef;
+        if (SSL_get_signature_type_nid(s, &nid) != 1) {
+            nid = NID_undef;
+        }
+        auth = ngx_autocert_hs_auth(nid);
+    }
+
+    shpool = (ngx_slab_pool_t *) w->zone->shm.addr;
+    t = shpool->data;
+    (void) ngx_atomic_fetch_add(&t->handshakes[group][auth], 1);
+}
+
+#endif
+
+
+ngx_int_t
+ngx_autocert_metrics_watch_handshakes(ngx_conf_t *cf, ngx_shm_zone_t *zone,
+    SSL_CTX *ctx)
+{
+#if (NGX_AUTOCERT_HAVE_HANDSHAKE_STATUS)
+    ngx_autocert_hs_watch_t  *w;
+
+    if (SSL_CTX_get_info_callback(ctx) == ngx_autocert_hs_info) {
+        return NGX_OK;
+    }
+
+    if (ngx_autocert_hs_ctx_index == -1) {
+        ngx_autocert_hs_ctx_index =
+            SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, NULL);
+    }
+
+    w = ngx_palloc(cf->pool, sizeof(ngx_autocert_hs_watch_t));
+    if (w == NULL || ngx_autocert_hs_ctx_index == -1) {
+        return NGX_ERROR;
+    }
+
+    w->next = SSL_CTX_get_info_callback(ctx);
+    w->zone = zone;
+
+    if (SSL_CTX_set_ex_data(ctx, ngx_autocert_hs_ctx_index, w) != 1) {
+        ngx_ssl_error(NGX_LOG_EMERG, cf->log, 0,
+                      "autocert: SSL_CTX_set_ex_data() failed");
+        return NGX_ERROR;
+    }
+
+    SSL_CTX_set_info_callback(ctx, ngx_autocert_hs_info);
+#else
+    (void) cf;
+    (void) zone;
+    (void) ctx;
+#endif
+
+    return NGX_OK;
+}
+
+
+/* The configured policy and the handshake counters. Reads only. */
+static void
+ngx_autocert_metrics_pqc(ngx_http_request_t *r,
+    ngx_http_autocert_main_conf_t *amcf, ngx_autocert_metrics_snapshot_t *s)
+{
+    ngx_uint_t                     i, mode;
+    ngx_http_core_srv_conf_t     **cscfp;
+    ngx_http_core_main_conf_t     *cmcf;
+    ngx_http_autocert_srv_conf_t  *ascf;
+    ngx_autocert_ca_entry_t       *ca;
+#if (NGX_AUTOCERT_HAVE_HANDSHAKE_STATUS)
+    ngx_uint_t                     j;
+    ngx_slab_pool_t               *shpool;
+    ngx_autocert_metrics_table_t  *t;
+#endif
+
+    cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+    cscfp = cmcf->servers.elts;
+
+    for (i = 0; i < cmcf->servers.nelts; i++) {
+        ascf = cscfp[i]->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
+        if (ascf->enable != 1 || !ascf->tls_managed) {
+            continue;
+        }
+
+        mode = ngx_autocert_pqc_mode_index(ascf->pqc_mode);
+        if (mode < NGX_AUTOCERT_PQC_NMODES
+            && (ngx_uint_t) ascf->pqc_tls < NGX_AUTOCERT_PQC_NREASONS)
+        {
+            s->pqc_servers[mode][ascf->pqc_tls]++;
+        }
+    }
+
+    if (amcf->ca_list != NULL) {
+        ca = amcf->ca_list->elts;
+        for (i = 0; i < amcf->ca_list->nelts; i++) {
+            mode = ngx_autocert_pqc_ca_status(ca[i].pqc_profile.len != 0,
+                       ca[i].pqc_modes, ca[i].pqc_acme);
+            if (mode < NGX_AUTOCERT_PQC_NCA) {
+                s->pqc_ca[mode]++;
+            }
+        }
+    }
+
+#if (NGX_AUTOCERT_HAVE_HANDSHAKE_STATUS)
+    shpool = ngx_autocert_metrics_pool(amcf);
+    if (shpool == NULL) {
+        return;
+    }
+
+    t = shpool->data;
+    s->hs_active = 1;
+
+    for (i = 0; i < NGX_AUTOCERT_HS_NGROUPS; i++) {
+        for (j = 0; j < NGX_AUTOCERT_HS_NAUTHS; j++) {
+            s->hs[i][j] = t->handshakes[i][j];
+        }
+    }
+#endif
+}
+
+
 static ngx_int_t
 ngx_http_autocert_metrics_handler(ngx_http_request_t *r)
 {
@@ -681,6 +922,8 @@ ngx_http_autocert_metrics_handler(ngx_http_request_t *r)
     if (ngx_autocert_metrics_collect(r, amcf, &s) != NGX_OK) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
+
+    ngx_autocert_metrics_pqc(r, amcf, &s);
 
     /* Measure, then write into a buffer of exactly that size. */
     ngx_memzero(&w, sizeof(ngx_autocert_metrics_out_t));

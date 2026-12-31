@@ -57,6 +57,7 @@ struct ngx_autocert_ca_state_s {
     ngx_autocert_account_t      *account;
     ngx_uint_t                   account_live;
     time_t                       pqc_retry_after;
+    time_t                       ari_hold;
     ngx_autocert_backoff_t      *backoff;
     ngx_uint_t                   backoff_n, backoff_nkt;
     ngx_autocert_ari_classic_t  *classic_ari;
@@ -114,7 +115,8 @@ static ngx_uint_t  ngx_autocert_sched_runtime, ngx_autocert_sched_cur_ca,
     ngx_autocert_sched_mark_index, ngx_autocert_sched_mark_kt,
     ngx_autocert_sched_replayed, ngx_autocert_ari_starting,
     ngx_autocert_order_claimed, ngx_autocert_sched_waiting,
-    ngx_autocert_pqc_ca, ngx_autocert_pqc_index,
+    ngx_autocert_pqc_ca, ngx_autocert_pqc_index, ngx_autocert_pqc_revisit,
+    ngx_autocert_pqc_recheck,
     ngx_autocert_runtime_poll_order, ngx_autocert_test_seeded,
     ngx_autocert_test_alpn_seeded, ngx_autocert_test_runtime_seeded;
 static time_t  ngx_autocert_sched_classic_at, ngx_autocert_sched_due_at;
@@ -1089,13 +1091,27 @@ ngx_autocert_metrics_pq_order_done(ngx_cycle_t *c, ngx_str_t *name, ngx_int_t rc
 }
 
 
+static ngx_uint_t  pq_due;     /* no usable PQ snapshot is stored */
+
+
 static ngx_uint_t
 ngx_autocert_pqc_due(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
     ngx_str_t *name, const ngx_autocert_mldsa_t *alg,
     ngx_autocert_pqc_attempt_t *try)
 {
     (void) c; (void) acf; (void) name; (void) alg; (void) try;
-    return NGX_AUTOCERT_PQC_NOT_DUE;
+    return pq_due ? NGX_AUTOCERT_PQC_DUE : NGX_AUTOCERT_PQC_NOT_DUE;
+}
+
+
+/* The account here has no renewalInfo. */
+static ngx_int_t
+ngx_autocert_ari_fetch(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
+    ngx_autocert_ca_state_t *state, ngx_str_t *name,
+    ngx_autocert_pqc_attempt_t *try)
+{
+    (void) c; (void) acf; (void) state; (void) name; (void) try;
+    abort();
 }
 
 
@@ -3408,7 +3424,7 @@ test_refused_file(void)
     restart();
     for (i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         put_record(files[i].text);
-        until = ngx_autocert_refused_until(&cycle, &conf, &host, P256);
+        until = ngx_autocert_refused_until(&cycle, &conf, &host, P256, NULL);
         if (until != files[i].until) {
             printf("\"%s\": %ld\n", files[i].text, (long) until);
         }
@@ -3420,25 +3436,25 @@ test_refused_file(void)
     put_record("1700000000");
     REQUIRE(rename(refused_file, target) == 0
             && symlink("../target", refused_file) == 0, "a link");
-    CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256) == 0,
+    CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256, NULL) == 0,
           "a link is not read");
     told_refused[0] = '\0';
-    CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256)
+    CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256, NULL)
           == T0 + 2 * DAY && strstr(told_refused, "cannot be stored") != NULL,
           "nor written, and that is logged");
     CHECK(stat(target, &st) == 0 && st.st_size == 10, "its target stays");
 
     REQUIRE(unlink(refused_file) == 0 && mkfifo(refused_file, 0600) == 0,
             "a FIFO");
-    CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256) == 0
-          && ngx_autocert_refused_record(&cycle, &conf, &host, P256)
+    CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256, NULL) == 0
+          && ngx_autocert_refused_record(&cycle, &conf, &host, P256, NULL)
              == T0 + 2 * DAY, "a FIFO does not block");
 
     REQUIRE(unlink(refused_file) == 0 && link(target, refused_file) == 0,
             "a second name");
     clock_now.sec = T0 + 5;
     told_refused[0] = '\0';
-    (void) ngx_autocert_refused_record(&cycle, &conf, &host, P256);
+    (void) ngx_autocert_refused_record(&cycle, &conf, &host, P256, NULL);
     clock_now.sec = T0;
     CHECK(strstr(told_refused, "cannot be stored") != NULL,
           "a file with two names is not written");
@@ -3446,23 +3462,177 @@ test_refused_file(void)
 
     REQUIRE(rmdir(dir) == 0 && symlink(".", dir) == 0, "a linked directory");
     told_refused[0] = '\0';
-    (void) ngx_autocert_refused_record(&cycle, &conf, &host, P256);
+    (void) ngx_autocert_refused_record(&cycle, &conf, &host, P256, NULL);
     CHECK(strstr(told_refused, "cannot be stored") != NULL,
           "a linked directory is not used");
     REQUIRE(unlink(dir) == 0 && unlink(target) == 0, "the links go");
 
-    until = ngx_autocert_refused_record(&cycle, &conf, &wild, P256);
+    until = ngx_autocert_refused_record(&cycle, &conf, &wild, P256, NULL);
     CHECK(until == T0 + 2 * DAY
-          && ngx_autocert_refused_until(&cycle, &conf, &wild, P256) == until
-          && ngx_autocert_refused_until(&cycle, &conf, &base, P256) == 0
+          && ngx_autocert_refused_until(&cycle, &conf, &wild, P256, NULL) == until
+          && ngx_autocert_refused_until(&cycle, &conf, &base, P256, NULL) == 0
           && ngx_autocert_refused_until(&cycle, &conf, &wild,
-                                        NGX_HTTP_AUTOCERT_KEY_RSA2048) == 0,
+                                        NGX_HTTP_AUTOCERT_KEY_RSA2048, NULL) == 0,
           "a wildcard has its own record, for this key type");
     CHECK(stat(dir, &st) == 0 && (st.st_mode & 0777) == 0700,
           "the directory is private");
-    ngx_autocert_refused_clear(&cycle, &conf, &wild, P256);
-    CHECK(ngx_autocert_refused_until(&cycle, &conf, &wild, P256) == 0,
+    ngx_autocert_refused_clear(&cycle, &conf, &wild, P256, NULL);
+    CHECK(ngx_autocert_refused_until(&cycle, &conf, &wild, P256, NULL) == 0,
           "and it can be removed");
+}
+
+
+/* Let the PQ pump look at the name, and end an order that it starts. */
+static ngx_uint_t
+pq_turn(ngx_uint_t refused, ngx_int_t rc)
+{
+    ngx_autocert_order_t  *order;
+
+    ngx_autocert_pqc_ca = ngx_autocert_pqc_index = 0;
+    ngx_autocert_sched_pump_pqc(&cycle, &conf);
+    order = ngx_autocert_order;
+    if (order == NULL) {
+        return 0;
+    }
+
+    CHECK(order->pqc && order->pqc_alg == entry.pqc_alg, "a PQ order");
+    order->pqc_created = refused || rc == NGX_OK;
+    order->cert_refused = refused;
+    pq_due = rc != NGX_OK;
+    ngx_autocert_pqc_complete(order, rc);
+    pq_due = 1;
+    return 1;
+}
+
+
+/* A refused PQ certificate waits like a classical one, on its own: the other
+ * algorithm and the classical certificate of the name are not held. */
+static void
+test_refused_pq(ngx_array_t *keys)
+{
+    char                   dir[sizeof(store) + 64], pq_file[sizeof(dir) + 16];
+    char                  *from, *to;
+    time_t                 t, every, first, last;
+    ngx_uint_t             i, orders, classic;
+    ngx_str_t              host = ngx_string(HOST);
+    ngx_autocert_mldsa_t   other = { .name = "ML-DSA-44" };
+
+    snprintf(dir, sizeof(dir), "%s/%s.%s", store, NGX_AUTOCERT_REFUSED_DIR,
+             mldsa.name);
+    snprintf(pq_file, sizeof(pq_file), "%s/%s", dir, HOST);
+    ngx_str_set(&entry.pqc_profile, "mldsa");
+    pq_due = 1;
+    (void) unlink(refused_file);
+
+    for (i = 0; i < 4; i++) {
+        at = "PQ refused for a week";
+        keys->nelts = states[0].backoff_nkt = 1 + i / 2;
+        every = i % 2 ? 3600 : 36 * 3600;
+        (void) unlink(pq_file);
+        restart();
+        orders = classic = 0;
+        first = last = -1;
+        for (t = 0; t < 7 * DAY; t += 60) {
+            clock_now.sec = T0 + t;
+            if (t != 0 && t % every == 0) {
+                restart();
+            }
+            if (pq_turn(1, NGX_ERROR)) {
+                orders++;
+                first = first == -1 ? t : first;
+                last = t;
+            }
+            /* Once a day the classical certificate of the name is due. */
+            if (t % DAY == 60) {
+                classic += turn(0, 0, 0, NGX_OK);
+            }
+        }
+        clock_now.sec = T0;
+        printf("%s, %u key types, restart every %u h: %u orders\n", at,
+               (unsigned) keys->nelts, (unsigned) (every / 3600),
+               (unsigned) orders);
+        CHECK(orders >= 2 && orders <= 4, "at most four orders");
+        CHECK(first == 0 && last - first
+              == (time_t) (orders - 1) * 2 * DAY * (time_t) keys->nelts,
+              "each as soon as the hold ends");
+        CHECK(classic == 7, "the classical orders of the name do not wait");
+    }
+    keys->nelts = states[0].backoff_nkt = 1;
+
+    at = "after a PQ refusal";
+    (void) unlink(pq_file);
+    restart();
+    CHECK(pq_turn(1, NGX_ERROR) == 1 && access(pq_file, F_OK) == 0,
+          "a refusal is recorded");
+    CHECK(attempt.backoff.next_eligible == T0 + 2 * DAY, "the name waits");
+    CHECK(states[0].pqc_retry_after == 0, "other names of the CA do not");
+    CHECK(!has_record() && backoff[0].next_eligible == 0
+          && ngx_autocert_refused_until(&cycle, &conf, &host, P256, NULL) == 0,
+          "nor does the classical certificate");
+    restart();
+    CHECK(pq_turn(0, NGX_OK) == 0
+          && attempt.backoff.next_eligible == T0 + 2 * DAY,
+          "it waits as long after a restart");
+
+    entry.pqc_alg = &other;
+    restart();
+    CHECK(pq_turn(0, NGX_OK) == 1, "the other algorithm is not held");
+    CHECK(access(pq_file, F_OK) == 0, "and its success leaves the record");
+    entry.pqc_alg = &mldsa;
+
+    /* What the log tells the operator to do, also with a shared store. */
+    from = strstr(told_refused, "remove \"");
+    REQUIRE(from != NULL, "the log names the file");
+    from += sizeof("remove \"") - 1;
+    to = strchr(from, '"');
+    REQUIRE(to != NULL && strcmp(to, "\" and restart") == 0, "and the restart");
+    *to = '\0';
+    CHECK(strcmp(from, pq_file) == 0 && unlink(from) == 0, "it is the record");
+    restart();
+    CHECK(pq_turn(1, NGX_ERROR) == 1, "it ends the wait");
+
+    clock_now.sec = T0 + 2 * DAY;
+    CHECK(pq_turn(0, NGX_OK) == 1 && access(pq_file, F_OK) == -1,
+          "a usable certificate removes the record");
+    clock_now.sec = T0;
+
+    at = "a classical refusal beside PQ";
+    restart();
+    CHECK(turn(0, 0, 1, NGX_ERROR) == 1 && has_record(), "it is recorded");
+    CHECK(pq_turn(0, NGX_OK) == 1 && has_record(),
+          "PQ orders go on and leave that record");
+
+    at = "a PQ failure before the CA has issued";
+    restart();
+    CHECK(pq_turn(0, NGX_ERROR) == 1 && access(pq_file, F_OK) == -1
+          && attempt.backoff.next_eligible == T0 + 60,
+          "no record, and the ordinary wait");
+    restart();
+    CHECK(pq_turn(0, NGX_ERROR) == 1, "not over a restart");
+
+    at = "a PQ refusal with a shared store";
+    conf.shared = (ngx_autocert_shared_conf_t *) &conf;
+    restart();
+    CHECK(pq_turn(1, NGX_ERROR) == 1
+          && strstr(told_refused, "shared store") == NULL,
+          "the log names no hold that PQ orders do not have");
+    conf.shared = NULL;
+
+    at = "a PQ refusal that cannot be stored";
+    REQUIRE(unlink(pq_file) == 0 && rmdir(dir) == 0 && symlink(".", dir) == 0,
+            "a linked directory");
+    restart();
+    CHECK(pq_turn(1, NGX_ERROR) == 1
+          && strstr(told_refused, "cannot be stored") != NULL
+          && attempt.backoff.next_eligible == T0 + 2 * DAY,
+          "is logged, and this process still waits");
+    REQUIRE(unlink(dir) == 0, "the link goes");
+
+    snprintf(dir, sizeof(dir), "%s/%s.%s", store, NGX_AUTOCERT_REFUSED_DIR,
+             other.name);
+    CHECK(access(dir, F_OK) == -1, "a success makes no directory");
+    pq_due = 0;
+    ngx_str_null(&entry.pqc_profile);
 }
 
 
@@ -3486,12 +3656,12 @@ test_refused_replace(void)
         put_record("1700000000");
         told_refused[0] = '\0';
         record_fault = i;
-        CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256)
+        CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256, NULL)
               == T0 + 5 + 2 * DAY
               && strstr(told_refused, "cannot be stored") != NULL,
               "a failure is logged");
         record_fault = RECORD_OK;
-        CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256)
+        CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256, NULL)
               == T0 + 2 * DAY, "after a failure the old record holds");
         CHECK(lstat(tmp, &st) == -1 && errno == ENOENT,
               "a failure leaves no other file");
@@ -3510,10 +3680,10 @@ test_refused_replace(void)
                  : i == 2 ? link(target, tmp) : mkfifo(tmp, 0600)) == 0,
                 "a file under the other name");
         told_refused[0] = '\0';
-        CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256)
+        CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256, NULL)
               == T0 + 5 + 2 * DAY
               && strstr(told_refused, "To order sooner") != NULL
-              && ngx_autocert_refused_until(&cycle, &conf, &host, P256)
+              && ngx_autocert_refused_until(&cycle, &conf, &host, P256, NULL)
                  == T0 + 5 + 2 * DAY, "a file left behind does not block");
         CHECK(strcmp(record_then, "1700000000") == 0,
               "a crash during the write leaves the old record");
@@ -3569,7 +3739,7 @@ test_refused_flush(void)
         told_refused[0] = '\0';
         did.told_flush = 0;
         record_fault = runs[i].fault;
-        CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256)
+        CHECK(ngx_autocert_refused_record(&cycle, &conf, &host, P256, NULL)
               == T0 + 5 + 2 * DAY
               && strstr(told_refused, runs[i].log) != NULL,
               "the hold and what is said of it");
@@ -3581,7 +3751,7 @@ test_refused_flush(void)
         CHECK(strcmp(record_calls, runs[i].calls) == 0,
               "the order of the flushes and the rename");
         CHECK(did.told_flush == runs[i].told, "a failed flush is logged");
-        CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256)
+        CHECK(ngx_autocert_refused_until(&cycle, &conf, &host, P256, NULL)
               == runs[i].holds, "the record in place stays");
     }
 
@@ -3689,6 +3859,7 @@ test_refused_pace(void)
     }
 
     test_refused_file();
+    test_refused_pq(&keys);
     test_refused_replace();
     test_refused_flush();
 

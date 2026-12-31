@@ -275,6 +275,38 @@ ngx_autocert_account_settle(ngx_autocert_account_t *acct, ngx_int_t rc)
     (void) rc;
 }
 
+/* The record of a refused certificate: the driver's own is in
+ * test_shared_gate.c. */
+static ngx_uint_t                   recorded, cleared;
+static const ngx_autocert_mldsa_t  *refused_alg;
+
+static time_t
+ngx_autocert_refused_until(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, const ngx_autocert_mldsa_t *pqc_alg)
+{
+    (void) cycle; (void) acf; (void) name; (void) key_type; (void) pqc_alg;
+    return 0;
+}
+
+static time_t
+ngx_autocert_refused_record(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, const ngx_autocert_mldsa_t *pqc_alg)
+{
+    (void) cycle; (void) acf; (void) name; (void) key_type;
+    recorded++;
+    refused_alg = pqc_alg;
+    return fake_now + 2 * 86400;
+}
+
+static void
+ngx_autocert_refused_clear(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, const ngx_autocert_mldsa_t *pqc_alg)
+{
+    (void) cycle; (void) acf; (void) name; (void) key_type;
+    cleared++;
+    refused_alg = pqc_alg;
+}
+
 #include "pq_hooks.inc"
 
 
@@ -314,6 +346,9 @@ window(time_t start, time_t end, time_t nb, time_t na)
 }
 
 
+static ngx_uint_t  cert_refused;       /* of the next order */
+
+
 static void
 complete(ngx_int_t rc)
 {
@@ -325,6 +360,9 @@ complete(ngx_int_t rc)
     order.domain = name;
     order.pqc_created = 1;
     order.pqc_alg = ca_state.entry->pqc_alg;
+    order.cert_refused = cert_refused;
+    recorded = cleared = 0;
+    refused_alg = NULL;
     ngx_autocert_order = &order;
     ngx_autocert_pqc_index = 1;
     ngx_autocert_pqc_complete(&order, rc);
@@ -388,11 +426,13 @@ static void
 candidate(ngx_autocert_order_t *order, ngx_uint_t variant, ngx_int_t answer,
     ngx_int_t want, ngx_uint_t asked, ngx_uint_t publishes, const char *what)
 {
+    order->cert_refused = 0;
     replaceable = answer;
     replaceable_asked = replaceable_pqc = published = 0;
     CHECK(ngx_autocert_pqc_candidate(order, variant, NULL) == want
           && replaceable_asked == asked && published == publishes
           && replaceable_pqc == asked
+          && order->cert_refused == (asked && answer == NGX_DECLINED)
           && (!asked || order->unservable == (answer == NGX_DONE)), what);
 }
 
@@ -483,6 +523,28 @@ main(void)
     CHECK(!backoff_cleared && attempt.next_due == 0,
           "the other algorithm still stored takes a backoff step");
     stored_alg = "ML-DSA-65";
+
+    /* Only an issued certificate that was refused starts the long wait, and
+     * the stored snapshot, which is still fresh, does not end it. */
+    complete(NGX_OK);
+    CHECK(cleared == 1 && recorded == 0 && refused_alg == entry.pqc_alg,
+          "a success ends the wait of its algorithm");
+    complete(NGX_ERROR);
+    CHECK(cleared == 0 && recorded == 0
+          && attempt.backoff.next_eligible == fake_now + 3600,
+          "another failure leaves it alone");
+    cert_refused = 1;
+    complete(NGX_ERROR);
+    CHECK(cleared == 0 && recorded == 1 && refused_alg == entry.pqc_alg
+          && attempt.backoff.next_eligible == fake_now + 2 * 86400
+          && ca_state.pqc_retry_after == 0,
+          "a refused certificate makes this name wait");
+    conf_result = NGX_ERROR;
+    complete(NGX_ERROR);
+    CHECK(recorded == 0 && attempt.backoff.next_eligible == fake_now + 3600,
+          "no configuration: the ordinary wait");
+    conf_result = NGX_OK;
+    cert_refused = 0;
     ngx_memzero(&attempt, sizeof(attempt));
     renewal_info(200, NULL);
 

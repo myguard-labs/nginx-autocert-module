@@ -244,6 +244,19 @@ ngx_autocert_name_check(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     return ngx_autocert_name_due(cycle, acf, name, key_type, next_at);
 }
 
+static time_t  refused_hold;       /* of the name "a...", 0: none */
+
+static time_t
+ngx_autocert_refused_until(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
+    ngx_str_t *name, ngx_uint_t key_type, const ngx_autocert_mldsa_t *pqc_alg)
+{
+    (void) cycle;
+    (void) acf;
+    (void) key_type;
+    CHECK(pqc_alg == ca_state.entry->pqc_alg, "asks about the algorithm");
+    return name->data[0] == 'a' ? refused_hold : 0;
+}
+
 #include "pq_sched.inc"
 
 static ngx_uint_t  pump_on_done;
@@ -572,6 +585,13 @@ test_tail_due(ngx_array_t *array)
 
     tail_due(array, NGX_ERROR);
     CHECK(strcmp(ordered, "a") == 0, "a failed start is not repeated");
+
+    refused_hold = fake_now + 365 * 86400;
+    tail_due(array, NGX_OK);
+    CHECK(ordered[0] == '\0'
+          && ca_state.pqc[0].backoff.next_eligible == refused_hold,
+          "a due name whose last certificate was refused waits");
+    refused_hold = 0;
     short_na = 0;
     start_rc = NGX_ERROR;
 }

@@ -31,12 +31,18 @@
  *   - order families: absent without entries, counters typed "counter"
  *   - collect pass: the certificate array is sized to the names in use (zero,
  *     one, mixed PQ, over-limit), the omission limit is unchanged
+ *   - post-quantum status: every mode and key exchange status has its own
+ *     name, CA group outcomes, handshake group and authentication classes,
+ *     the rendered families, and one "other" for anything unknown
+ *   - a running, failed and declined ML-DSA order and a stale certificate are
+ *     told apart; every label of a full response comes from a fixed list
  *
  * Exit 0 = all pass; non-zero on first failure.
  */
 
 #include "../../../src/ngx_autocert_metrics_fmt.h"
 #include "../../../src/ngx_autocert_ratecap.h"
+#include "generated_pqc_enums.inc"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,11 +51,22 @@
 
 volatile ngx_cycle_t  *ngx_cycle;
 
-void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
-    const char *fmt, ...);
-void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
-    const char *fmt, ...)
-{ (void) level; (void) log; (void) err; (void) fmt; }
+void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
+#ifdef ngx_src_file                         /* Angie passes the source file */
+    const char *filename,
+#endif
+    ngx_err_t err, const char *fmt, ...);
+void ngx_log_error_core(ngx_uint_t level, ngx_log_t *log,
+#ifdef ngx_src_file
+    const char *filename,
+#endif
+    ngx_err_t err, const char *fmt, ...)
+{
+#ifdef ngx_src_file
+    (void) filename;
+#endif
+    (void) level; (void) log; (void) err; (void) fmt;
+}
 
 void *ngx_pnalloc(ngx_pool_t *pool, size_t size);
 void *ngx_pnalloc(ngx_pool_t *pool, size_t size)
@@ -987,7 +1004,98 @@ ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
     return NGX_DECLINED;
 }
 
+/* Model the selected context at the callback boundary without a handshake. */
+typedef struct metrics_test_ssl_s metrics_test_ssl_t;
+typedef void (*ngx_autocert_info_pt)(const metrics_test_ssl_t *, int, int);
+
+typedef struct {
+    ngx_autocert_info_pt  next;
+} ngx_autocert_hs_watch_t;
+
+typedef struct {
+    ngx_autocert_hs_watch_t  *watch;
+    ngx_autocert_info_pt     info;
+} metrics_test_ssl_ctx_t;
+
+struct metrics_test_ssl_s {
+    metrics_test_ssl_ctx_t  *ctx;
+};
+
+static const int                ngx_autocert_hs_ctx_index = 1;
+static int                      info_lookups, info_calls, wrapper_calls;
+static int                      info_where, info_ret;
+static const metrics_test_ssl_t *info_ssl;
+
+static void
+record_info(const metrics_test_ssl_t *ssl, int where, int ret)
+{
+    info_calls++;
+    info_ssl = ssl;
+    info_where = where;
+    info_ret = ret;
+}
+
+static void
+ngx_autocert_hs_info(const metrics_test_ssl_t *ssl, int where, int ret)
+{
+    (void) ssl;
+    (void) where;
+    (void) ret;
+    wrapper_calls++;
+}
+
+static ngx_autocert_info_pt
+selected_info(metrics_test_ssl_ctx_t *ctx)
+{
+    info_lookups++;
+    return ctx->info;
+}
+
+#define SSL metrics_test_ssl_t
+#define SSL_CTX metrics_test_ssl_ctx_t
+#define SSL_get_SSL_CTX(ssl) ((ssl)->ctx)
+#define SSL_CTX_get_ex_data(ctx, index) ((index) == 1 ? (ctx)->watch : NULL)
+#define SSL_CTX_get_info_callback(ctx) selected_info(ctx)
 #include "generated_metrics_sync.inc"
+#undef SSL_CTX_get_info_callback
+#undef SSL_CTX_get_ex_data
+#undef SSL_get_SSL_CTX
+#undef SSL_CTX
+#undef SSL
+
+
+static void
+test_handshake_forward(void)
+{
+    ngx_autocert_hs_watch_t   watch = { record_info };
+    metrics_test_ssl_ctx_t   watched = { &watch, ngx_autocert_hs_info };
+    metrics_test_ssl_ctx_t   unwatched = { NULL, record_info };
+    metrics_test_ssl_t       ssl = { &watched };
+
+    CHECK(ngx_autocert_hs_forward(&ssl, 1, 0) == &watch,
+          "watched context returns its metrics watcher");
+    CHECK(info_calls == 1 && info_ssl == &ssl && info_where == 1 && info_ret == 0,
+          "watched context forwards the event to its saved callback");
+    CHECK(info_lookups == 0 && wrapper_calls == 0,
+          "watched context does not read or invoke its current callback");
+
+    ssl.ctx = &unwatched;
+    CHECK(ngx_autocert_hs_forward(&ssl, 2, -1) == NULL,
+          "unwatched context returns no metrics watcher");
+    CHECK(info_calls == 2 && info_ssl == &ssl && info_where == 2 && info_ret == -1,
+          "unwatched context forwards the event to its current callback");
+
+    info_calls = 0;
+    unwatched.info = NULL;
+    CHECK(ngx_autocert_hs_forward(&ssl, 2, -1) == NULL && info_calls == 0,
+          "unwatched context with no callback has no effect");
+
+    unwatched.info = ngx_autocert_hs_info;
+    CHECK(ngx_autocert_hs_forward(&ssl, 2, -1) == NULL && info_calls == 0
+          && wrapper_calls == 0,
+          "unwatched context with the wrapper callback has no effect");
+    info_ssl = NULL;
+}
 
 
 static ngx_int_t
@@ -1394,6 +1502,384 @@ test_order_families(void)
 }
 
 
+static void
+test_pqc_names(void)
+{
+    static const struct {
+        ngx_uint_t   value;
+        const char  *name;
+    } modes[] = {
+        { NGX_AUTOCERT_PQC_AUTO, "auto" },
+        { NGX_AUTOCERT_PQC_OFF, "off" },
+        { NGX_AUTOCERT_PQC_REQUIRE, "require" },
+        { NGX_AUTOCERT_PQC_HYBRID, "hybrid" }
+    }, reasons[] = {
+        { NGX_AUTOCERT_PQC_DISABLED, "disabled" },
+        { NGX_AUTOCERT_PQC_NO_TLS_CONTEXT, "no-tls-context" },
+        { NGX_AUTOCERT_PQC_OPERATOR_GROUPS, "operator-groups" },
+        { NGX_AUTOCERT_PQC_TLS13_DISABLED, "tls13-disabled" },
+        { NGX_AUTOCERT_PQC_NO_ALGORITHMS, "backend-algorithms-unavailable" },
+        { NGX_AUTOCERT_PQC_NO_EARLY_SNI, "early-sni-hook-unavailable" },
+        { NGX_AUTOCERT_PQC_CUSTOM_CA, "custom-ca-unqualified" },
+        { NGX_AUTOCERT_PQC_CLASSIC_PROFILE, "classic-profile" },
+        { NGX_AUTOCERT_PQC_NOT_IMPLEMENTED, "not-implemented" },
+        { NGX_AUTOCERT_PQC_ORDER_CONFIGURED, "pq-order-configured" },
+        { NGX_AUTOCERT_PQC_HYBRID_GROUPS, "hybrid-groups-configured" },
+        { NGX_AUTOCERT_PQC_OPENSSL_CONF_GROUPS, "openssl-conf-groups" },
+        { NGX_AUTOCERT_PQC_REQUIRE_GROUPS, "require-groups-enforced" },
+        { NGX_AUTOCERT_PQC_NO_THREADS, "no-threads" }
+    };
+
+    ngx_uint_t  i, ok;
+
+    for (ok = 1, i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        ok &= strcmp(ngx_autocert_pqc_mode_name(
+                         ngx_autocert_pqc_mode_index(modes[i].value)),
+                     modes[i].name) == 0;
+    }
+    CHECK(ok, "pqc: every mode has its own name");
+    CHECK(strcmp(ngx_autocert_pqc_mode_name(
+                     ngx_autocert_pqc_mode_index(3)), "other") == 0,
+          "pqc: an unknown mode is other");
+
+    CHECK(sizeof(reasons) / sizeof(reasons[0]) == NGX_AUTOCERT_PQC_NREASONS,
+          "pqc: every status is listed");
+    for (ok = 1, i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {
+        ok &= strcmp(ngx_autocert_pqc_reason_name(reasons[i].value),
+                     reasons[i].name) == 0;
+    }
+    CHECK(ok, "pqc: every status has its own name");
+    CHECK(strcmp(ngx_autocert_pqc_reason_name(NGX_AUTOCERT_PQC_NREASONS),
+                 "other") == 0, "pqc: an unknown status is other");
+
+    CHECK(ngx_autocert_pqc_ca_status(1, NGX_AUTOCERT_PQC_AUTO,
+              NGX_AUTOCERT_PQC_ORDER_CONFIGURED)
+          == NGX_AUTOCERT_PQC_ORDER_CONFIGURED, "pqc: CA group orders PQ");
+    CHECK(ngx_autocert_pqc_ca_status(0, NGX_AUTOCERT_PQC_OFF, 0)
+          == NGX_AUTOCERT_PQC_DISABLED, "pqc: CA group all off");
+    CHECK(ngx_autocert_pqc_ca_status(0,
+              NGX_AUTOCERT_PQC_AUTO | NGX_AUTOCERT_PQC_OFF,
+              NGX_AUTOCERT_PQC_ORDER_CONFIGURED) == NGX_AUTOCERT_PQC_CA_MIXED,
+          "pqc: a mixed CA group orders no PQ");
+    CHECK(ngx_autocert_pqc_ca_status(0, NGX_AUTOCERT_PQC_AUTO,
+              NGX_AUTOCERT_PQC_NO_ALGORITHMS)
+          == NGX_AUTOCERT_PQC_NO_ALGORITHMS, "pqc: unsupported provider");
+
+    CHECK(ngx_autocert_hs_group("X25519MLKEM768") == NGX_AUTOCERT_HS_HYBRID
+          && ngx_autocert_hs_group("SecP384r1MLKEM1024")
+             == NGX_AUTOCERT_HS_HYBRID
+          && ngx_autocert_hs_group("MLKEM768") == NGX_AUTOCERT_HS_PQ
+          && ngx_autocert_hs_group("x25519") == NGX_AUTOCERT_HS_CLASSICAL
+          && ngx_autocert_hs_group("secp256r1") == NGX_AUTOCERT_HS_CLASSICAL,
+          "pqc: group classes");
+    CHECK(ngx_autocert_hs_group(NULL) == NGX_AUTOCERT_HS_GROUP_OTHER
+          && ngx_autocert_hs_group("client-made-up")
+             == NGX_AUTOCERT_HS_GROUP_OTHER
+          && ngx_autocert_hs_group("x25519x") == NGX_AUTOCERT_HS_GROUP_OTHER,
+          "pqc: unknown groups are other");
+    CHECK(ngx_autocert_hs_auth(EVP_PKEY_EC) == NGX_AUTOCERT_HS_ECDSA
+          && ngx_autocert_hs_auth(EVP_PKEY_RSA) == NGX_AUTOCERT_HS_RSA
+          && ngx_autocert_hs_auth(EVP_PKEY_RSA_PSS) == NGX_AUTOCERT_HS_RSA
+          && ngx_autocert_hs_auth(NID_undef) == NGX_AUTOCERT_HS_AUTH_OTHER
+          && ngx_autocert_hs_auth(EVP_PKEY_ED25519)
+             == NGX_AUTOCERT_HS_AUTH_OTHER, "pqc: authentication classes");
+#ifdef NID_ML_DSA_65
+    CHECK(ngx_autocert_hs_auth(NID_ML_DSA_65) == NGX_AUTOCERT_HS_MLDSA,
+          "pqc: ML-DSA authentication");
+#endif
+}
+
+
+/*
+ * What an operator tells apart from the existing series: an ML-DSA order still
+ * running (nothing counted), one that failed (a suspicious CA answer is a
+ * failure), one the CA declined, and a certificate that was stored but has
+ * gone stale (valid, its notAfter in the past).
+ */
+static void
+test_pqc_states(void)
+{
+    char                             *b;
+    size_t                            len, i;
+    ngx_autocert_metrics_pq_t         pq[4];
+    ngx_autocert_metrics_cert_t       c[1];
+    ngx_autocert_metrics_snapshot_t   s;
+    static const char *const          want[] = {
+        "autocert_pq_orders_total{name=\"run.test\",result=\"success\"} 0\n",
+        "autocert_pq_orders_total{name=\"run.test\",result=\"failure\"} 0\n",
+        "autocert_pq_orders_total{name=\"run.test\",result=\"declined\"} 0\n",
+        "autocert_pq_orders_total{name=\"bad.test\",result=\"failure\"} 1\n",
+        "autocert_pq_orders_total{name=\"bad.test\",result=\"declined\"} 0\n",
+        "autocert_pq_orders_total{name=\"no.test\",result=\"failure\"} 0\n",
+        "autocert_pq_orders_total{name=\"no.test\",result=\"declined\"} 1\n",
+        "autocert_pq_last_order_timestamp_seconds{name=\"bad.test\"} 1700\n",
+        "autocert_pq_certificate_status{name=\"run.test\","
+            "status=\"unusable\"} 1\n",
+        "autocert_pq_certificate_status{name=\"old.test\","
+            "status=\"valid\"} 1\n",
+        "autocert_pq_certificate_expiry_timestamp_seconds{name=\"old.test\"}"
+            " 1000\n",
+        "autocert_certificate_expiry_timestamp_seconds{name=\"old.test\","
+            "key_type=\"p384\"} 2000000000\n"
+    };
+
+    memset(&s, 0, sizeof(s));
+    memset(c, 0, sizeof(c));
+    memset(pq, 0, sizeof(pq));
+
+    ngx_str_set(&pq[0].name, "run.test");
+    ngx_str_set(&pq[1].name, "bad.test");
+    ngx_str_set(&pq[2].name, "no.test");
+    ngx_str_set(&pq[3].name, "old.test");
+    for (i = 0; i < 3; i++) {
+        pq[i].status = NGX_AUTOCERT_METRICS_PQ_UNUSABLE;
+        pq[i].order.known = 1;
+    }
+    pq[1].order.failure = 1;
+    pq[1].order.last_order = 1700;
+    pq[2].order.declined = 1;
+    pq[2].order.last_order = 1800;
+    pq[3].status = NGX_AUTOCERT_METRICS_PQ_VALID;
+    pq[3].not_after = 1000;
+
+    /* The fresh classical leaf of the stale name does not hide it. */
+    ngx_str_set(&c[0].name, "old.test");
+    ngx_str_set(&c[0].key_type, "p384");
+    c[0].status = NGX_AUTOCERT_METRICS_CERT_VALID;
+    c[0].not_after = (time_t) 2000000000;
+
+    s.pq = pq;
+    s.npq = 4;
+    s.certs = c;
+    s.ncerts = 1;
+
+    b = render(&s, &len);
+    CHECK(b != NULL && check_exposition(b, len) > 0, "pqc states: renders");
+    if (b == NULL) {
+        return;
+    }
+
+    for (i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        CHECK(strstr(b, want[i]) != NULL, want[i]);
+    }
+    CHECK(strstr(b, "last_order_timestamp_seconds{name=\"run.test\"") == NULL,
+          "pqc states: a running order has finished nothing");
+    free(b);
+}
+
+
+/*
+ * Every label of the whole response: "name" carries a configured name, every
+ * other label a value from its fixed list. So no secret, no SNI value and no
+ * CA or client text can become a label.
+ */
+static void
+test_label_values(void)
+{
+    static const struct {
+        const char  *label;
+        const char  *values;        /* space separated and space delimited */
+    } fixed[] = {
+        { "name", " a.test rt.test " },
+        { "key_type", " p384 " },
+        { "source", " config runtime " },
+        { "status", " valid missing invalid error unusable " },
+        { "result", " success failure declined " },
+        { "state", " unknown requested pending issued failed denied " },
+        { "mode", " auto off require hybrid " },
+        { "key_exchange", " disabled no-tls-context operator-groups "
+          "tls13-disabled backend-algorithms-unavailable "
+          "early-sni-hook-unavailable custom-ca-unqualified classic-profile "
+          "not-implemented pq-order-configured hybrid-groups-configured "
+          "openssl-conf-groups require-groups-enforced no-threads " },
+        { "certificates", " disabled no-tls-context operator-groups "
+          "tls13-disabled backend-algorithms-unavailable "
+          "early-sni-hook-unavailable custom-ca-unqualified classic-profile "
+          "not-implemented pq-order-configured hybrid-groups-configured "
+          "openssl-conf-groups require-groups-enforced no-threads "
+          "mixed-server-modes " },
+        { "group", " hybrid pq classical other " },
+        { "authentication", " mldsa ecdsa rsa resumed other " }
+    };
+
+    char                             *b, *p, *q, *eol, label[32], value[100];
+    int                               used;
+    size_t                            len, i, j, seen[11];
+    ngx_uint_t                        bad;
+    ngx_autocert_metrics_cert_t       c[2];
+    ngx_autocert_metrics_pq_t         pq[1];
+    ngx_autocert_metrics_rt_t         rt[1];
+    ngx_autocert_metrics_snapshot_t   s;
+
+    memset(&s, 0, sizeof(s));
+    memset(c, 0, sizeof(c));
+    memset(pq, 0, sizeof(pq));
+    memset(rt, 0, sizeof(rt));
+    memset(seen, 0, sizeof(seen));
+
+    ngx_str_set(&c[0].name, "a.test");
+    ngx_str_set(&c[0].key_type, "p384");
+    c[0].status = NGX_AUTOCERT_METRICS_CERT_VALID;
+    c[0].order.known = 1;
+    c[0].order.last_order = 1;
+    c[1] = c[0];
+    ngx_str_set(&c[1].name, "rt.test");
+    c[1].runtime = 1;
+    c[1].status = 99;               /* out of range stays in the list */
+    ngx_str_set(&pq[0].name, "a.test");
+    pq[0].order.known = 1;
+    pq[0].order.last_order = 1;
+    ngx_str_set(&rt[0].name, "rt.test");
+    rt[0].state = 99;
+    rt[0].last_attempt = 1;
+    rt[0].next_eligible = 1;
+
+    s.certs = c;
+    s.ncerts = 2;
+    s.pq = pq;
+    s.npq = 1;
+    s.rt = rt;
+    s.nrt = 1;
+    s.rt_active = 1;
+    s.hs_active = 1;
+    for (i = 0; i < NGX_AUTOCERT_PQC_NMODES; i++) {
+        for (j = 0; j < NGX_AUTOCERT_PQC_NREASONS; j++) {
+            s.pqc_servers[i][j] = 1;
+        }
+    }
+    for (i = 0; i < NGX_AUTOCERT_PQC_NCA; i++) {
+        s.pqc_ca[i] = 1;
+    }
+
+    b = render(&s, &len);
+    CHECK(b != NULL, "labels: renders");
+    if (b == NULL) {
+        return;
+    }
+
+    bad = 0;
+    for (p = b; *p != '\0'; p = eol + 1) {
+        eol = strchr(p, '\n');
+        if (eol == NULL) {
+            bad = 1;
+            break;
+        }
+        q = memchr(p, '{', eol - p);
+        if (*p == '#' || q == NULL) {
+            continue;
+        }
+        while (*q == '{' || *q == ',') {
+            /* %n is reached only past the closing quote. */
+            used = 0;
+            if (sscanf(q + 1, "%31[a-z_]=\"%95[^\"]\"%n", label + 0,
+                       value + 1, &used) != 2
+                || used == 0 || q + 1 + used >= eol)
+            {
+                bad = 1;
+                break;
+            }
+            value[0] = ' ';
+            strcat(value, " ");
+            for (i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
+                if (strcmp(label, fixed[i].label) == 0) {
+                    break;
+                }
+            }
+            /* One word only: two listed neighbours are no listed value. */
+            if (i == sizeof(fixed) / sizeof(fixed[0])
+                || strchr(value + 1, ' ') != value + strlen(value) - 1
+                || strstr(fixed[i].values, value) == NULL)
+            {
+                fprintf(stderr, "      label %s=%s\n", label, value);
+                bad = 1;
+            } else {
+                seen[i]++;
+            }
+            q += 1 + used;
+        }
+        if (*q != '}') {
+            bad = 1;
+        }
+    }
+    CHECK(!bad, "labels: every value comes from its fixed list or the names");
+
+    for (i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
+        CHECK(seen[i] != 0, fixed[i].label);
+    }
+    free(b);
+}
+
+
+static void
+test_pqc_render(void)
+{
+    char                             *b;
+    size_t                            len;
+    ngx_uint_t                        i, j;
+    ngx_autocert_metrics_snapshot_t   s;
+
+    memset(&s, 0, sizeof(s));
+    s.pqc_servers[0][NGX_AUTOCERT_PQC_HYBRID_GROUPS] = 2;
+    s.pqc_servers[1][NGX_AUTOCERT_PQC_DISABLED] = 1;
+    s.pqc_ca[NGX_AUTOCERT_PQC_CA_MIXED] = 1;
+    s.hs_active = 1;
+    s.hs[NGX_AUTOCERT_HS_CLASSICAL][NGX_AUTOCERT_HS_ECDSA] = 7;
+    s.hs[NGX_AUTOCERT_HS_HYBRID][NGX_AUTOCERT_HS_MLDSA] = 3;
+
+    b = render(&s, &len);
+    CHECK(b != NULL, "pqc: measure == write");
+    if (b == NULL) {
+        return;
+    }
+
+    CHECK(check_exposition(b, len)
+          == 2 + 2 + 1 + NGX_AUTOCERT_HS_NGROUPS * NGX_AUTOCERT_HS_NAUTHS,
+          "pqc: strict exposition, a fixed series count");
+    CHECK(strstr(b, "autocert_pqc_servers{mode=\"auto\","
+                 "key_exchange=\"hybrid-groups-configured\"} 2\n") != NULL,
+          "pqc: servers by mode and key exchange");
+    CHECK(strstr(b, "autocert_pqc_servers{mode=\"off\","
+                 "key_exchange=\"disabled\"} 1\n") != NULL,
+          "pqc: off servers told apart");
+    CHECK(strstr(b, "autocert_pqc_ca_groups{certificates="
+                 "\"mixed-server-modes\"} 1\n") != NULL,
+          "pqc: CA group status");
+    CHECK(strstr(b, "autocert_tls_handshakes_total{group=\"classical\","
+                 "authentication=\"ecdsa\"} 7\n") != NULL,
+          "pqc: classical fallback handshakes");
+    CHECK(strstr(b, "autocert_tls_handshakes_total{group=\"hybrid\","
+                 "authentication=\"mldsa\"} 3\n") != NULL,
+          "pqc: hybrid ML-DSA handshakes");
+    CHECK(strstr(b, "autocert_tls_handshakes_total{group=\"hybrid\","
+                 "authentication=\"ecdsa\"} 0\n") != NULL,
+          "pqc: hybrid exchange is not ML-DSA authentication");
+    free(b);
+
+    /* A library that cannot name the group counts nothing. */
+    s.hs_active = 0;
+    b = render(&s, &len);
+    CHECK(b != NULL && strstr(b, "autocert_tls_handshakes") == NULL,
+          "pqc: unsupported provider has no handshake series");
+    free(b);
+
+    /* Every cell at once stays strict text. */
+    for (i = 0; i < NGX_AUTOCERT_PQC_NMODES; i++) {
+        for (j = 0; j < NGX_AUTOCERT_PQC_NREASONS; j++) {
+            s.pqc_servers[i][j] = 1;
+        }
+    }
+    for (i = 0; i < NGX_AUTOCERT_PQC_NCA; i++) {
+        s.pqc_ca[i] = 1;
+    }
+    b = render(&s, &len);
+    CHECK(b != NULL && check_exposition(b, len)
+          == 2 + NGX_AUTOCERT_PQC_NMODES * NGX_AUTOCERT_PQC_NREASONS
+             + NGX_AUTOCERT_PQC_NCA && strstr(b, "other") == NULL,
+          "pqc: every enum value renders");
+    free(b);
+}
+
+
 int
 main(void)
 {
@@ -1406,8 +1892,13 @@ main(void)
     test_order_table();
     test_sync_pass_full_zone();
     test_order_families();
+    test_handshake_forward();
     test_pq_certid();
     test_collect_size();
+    test_pqc_names();
+    test_pqc_render();
+    test_pqc_states();
+    test_label_values();
 
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);

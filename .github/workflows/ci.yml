@@ -1,4 +1,4 @@
-# sync-sha: 7432632cf42ce7147bf75134e2ffb12c4da101cdb217cbf043c443a3f17571c8
+# sync-sha: bf69b956ac5a41dc656943b4b055fee02f5c0d35bd33d5aa26811d0f25cdd7a0
 name: CI
 
 # The only workflow that a pull request starts: quick checks of what the change
@@ -97,6 +97,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: The gate passed
         env:
           GATE: ${{ needs.gate.result }}

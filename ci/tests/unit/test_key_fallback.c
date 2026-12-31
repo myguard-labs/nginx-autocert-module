@@ -460,11 +460,26 @@ run(const case_t *c, ngx_uint_t stop_waiting)
     expect(c->log == NULL || strstr(logged, c->log) != NULL, "log line");
     expect(c->not_log == NULL || strstr(logged, c->not_log) == NULL,
            "line that must not be logged");
+    p = strstr(logged, "finalize failed");
+    expect(p == NULL || strstr(p + 1, "finalize failed") == NULL,
+           "a failure is logged once");
     for (p = logged; *p; p++) {
         if ((u_char) *p < ' ' && *p != '\n') {
             expect(0, "no control byte in the log");
             break;
         }
+    }
+
+    /* What a refused PQ order keeps: after a 400 or 403 one poll, plus one to
+     * see the certificate, and one retry if a second CSR went out. No key
+     * step, no hold. */
+    if (c->pqc) {
+        i = c->finalize[0].status == 400 || c->finalize[0].status == 403;
+        expect(polls == i + c->issued
+               && order.finalize_retried == (finalizes == 2),
+               "PQ: polls and retries");
+        expect(!order.finalized && !order.key_step && !order.refused
+               && order.retry_after == 0, "PQ: no key step, no hold");
     }
 
     /* The wipe is checked before the pool with the PEM goes. */
@@ -552,8 +567,26 @@ static const case_t  cases[] = {
     { "explicit rsa2048", { BAD_CSR }, "rsa2048 rsa2048", 0,
       FINAL "400 (badCSR: no)" ADVICE, "refused", {0},
       EXPLICIT(NGX_HTTP_AUTOCERT_KEY_RSA2048), 0 },
-    { "ML-DSA-65 order", { BAD_CSR }, "pq pq", 0, "finalize got 400",
-      "refused", {0}, 0, 1 },
+    /* A PQ order: the reason in both lines, no key step, no key advice. */
+    { "ML-DSA-65 order", { BAD_CSR }, "pq pq", 0,
+      FINAL "400 (badCSR: no)\n", "autocert_key_type", {0}, 0, 1 },
+    { "PQ: the order turns invalid", { BAD_CSR }, "pq", 0,
+      "finalize got 400 for \"a.example.com\" (badCSR: no); polling",
+      "autocert_key_type", { "invalid" }, 0, 1 },
+    { "PQ: 403, then accepted", { EARLY, ACCEPT }, "pq pq", 1,
+      "finalize got 403 for \"a.example.com\" (orderNotReady: no); polling",
+      "finalize failed", {0}, 0, 1 },
+    { "PQ: no reason", { { 400, "" } }, "pq pq", 0, FINAL "400\n", "(",
+      {0}, 0, 1 },
+    { "PQ: server error", { { 500, PROBLEM("serverInternal") } }, "pq", 0,
+      FINAL "500 (serverInternal: no)\n", "polling", {0}, 0, 1 },
+    { "PQ: answer cut off", { { 0, PROBLEM("badCSR") } }, "pq", 0,
+      FINAL "400\n", "badCSR", {0}, 0, 1 },
+    { "PQ: quotes and control bytes in detail",
+      { { 400, "{\"type\":\"" URN "badCSR\",\"detail\":"
+               "\"a\\\"b\\r\\n[crit] c\\u0000\\u001b\"}" } }, "pq pq", 0,
+      FINAL "400 (badCSR: a\\\"b\\r\\n[crit] c\\u0000\\u001B)\n", NULL,
+      {0}, 0, 1 },
 
     /* The key step and the early retry do not use up each other. */
     { "early, then refused", { EARLY, BAD_CSR, ACCEPT }, "p384 p384 p256", 1,
@@ -622,7 +655,7 @@ check_members(const char *name, ngx_uint_t n, const char *want,
 static int
 check_cut(const char *name, const char *type, ngx_uint_t type_n, ngx_uint_t n,
     ngx_uint_t want_type, ngx_uint_t want, const char *want_csrs,
-    const char *tail)
+    const char *tail, ngx_uint_t pqc)
 {
     static char  body[8192], log[2048];
     char        *p;
@@ -654,6 +687,7 @@ check_cut(const char *name, const char *type, ngx_uint_t type_n, ngx_uint_t n,
     c.finalize[0].body = body;
     c.csrs = want_csrs;
     c.log = log;
+    c.pqc = pqc;
     return run(&c, 0);
 }
 
@@ -770,13 +804,17 @@ main(void)
                             FINAL "400 (badCSR)" ADVICE);
     failed |= check_members("65 members", 65, "p384 p384", FINAL "400\n");
     failed |= check_cut("detail of 200 bytes", "badCSR", 0, 200, 0, 200,
-                        "p384 p256", ADVICE);
+                        "p384 p256", ADVICE, 0);
     failed |= check_cut("detail of 201 bytes", "badCSR", 0, 201, 0, 200,
-                        "p384 p256", ADVICE);
+                        "p384 p256", ADVICE, 0);
     failed |= check_cut("detail of 1000 bytes", "badCSR", 0, 1000, 0, 200,
-                        "p384 p256", ADVICE);
+                        "p384 p256", ADVICE, 0);
     failed |= check_cut("type and detail both too long", "", 100, 300, 32, 200,
-                        "p384 p384", "\n");
+                        "p384 p384", "\n", 0);
+    failed |= check_cut("PQ: detail of 1000 bytes", "badCSR", 0, 1000, 0, 200,
+                        "pq pq", "\n", 1);
+    failed |= check_cut("PQ: type and detail both too long", "", 100, 300, 32,
+                        200, "pq pq", "\n", 1);
     failed |= check_gate("finalize the gate refuses", 0);
     failed |= check_gate("P-256 second finalize the gate refuses", 1);
     return failed;

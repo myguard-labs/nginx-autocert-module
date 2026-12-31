@@ -1,5 +1,20 @@
 Changes unreleased
 
+    *) Bugfix: when a CA refused the finalize of an ML-DSA order, the log
+       did not name the CA's reason. The problem type and detail are now
+       logged, cut short and escaped as for classical orders.
+
+    *) Feature: "autocert_metrics" now tells post-quantum states apart:
+       server blocks by "autocert_pqc" mode and key exchange status, CA
+       groups by certificate order status, and completed handshakes by
+       negotiated group class and authentication.
+
+    *) Feature: an error line now says that a CA answered the finalize
+       request of an ML-DSA order with no usable order.
+
+    *) Bugfix: the startup notice of an "autocert_pqc require" server named
+       the mode "auto".
+
     *) Feature: "autocert_pqc_profile" also accepts ML-DSA-44 as the
        algorithm of the certificate. Account keys are
        unchanged.
@@ -70,7 +85,10 @@ Changes unreleased
        restart. The next order for that name and key type now waits two
        days per key type of the name. The wait is stored in
        "<store>/.autocert-refused/<name>" (".autocert-refused.rsa" for
-       RSA); the error log says how to end it early.
+       RSA); the error log says how to end it early. A refused ML-DSA
+       certificate waits as long, for that name and algorithm only, with
+       its own file in ".autocert-refused.ML-DSA-44" or
+       ".autocert-refused.ML-DSA-65".
 
     *) Bugfix: a certificate path that is valid now is preferred over one
        with an issuer that is not valid yet; a chain read that runs out of

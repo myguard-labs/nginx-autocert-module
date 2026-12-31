@@ -112,6 +112,7 @@ AUTOCERT_DEPS="$ngx_addon_dir/src/ngx_autocert_driver.h \
                $ngx_addon_dir/src/ngx_autocert_win32.h \
                $ngx_addon_dir/src/ngx_autocert_metrics.h \
                $ngx_addon_dir/src/ngx_autocert_metrics_fmt.h \
+               $ngx_addon_dir/src/ngx_autocert_pqc_status.h \
                $ngx_addon_dir/src/ngx_autocert_seal.h \
                $ngx_addon_dir/src/ngx_autocert_kv.h \
                $ngx_addon_dir/src/ngx_autocert_shared_store.h \

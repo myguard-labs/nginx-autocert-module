@@ -3343,8 +3343,11 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
                    "autocert: finalize done rc:%i status:%ui", rc,
                    req->status);
 
-    refused = rc == NGX_OK && req->status >= 400 && !order->pqc
-              && ngx_autocert_order_key_refused(req, buf, &reason);
+    /* The reason is read for every order. The key step and the key type
+     * advice are for classical keys, so a PQ order is never `refused`. */
+    refused = rc == NGX_OK && req->status >= 400
+              && ngx_autocert_order_key_refused(req, buf, &reason)
+              && !order->pqc;
 
     /* One step per order: the CSR key is P-256 from here on. The old key stays
      * until the next finalize replaces it. */
@@ -3369,11 +3372,17 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             order->key_step = 1;
 
         } else {
+            /* A PQ order can turn invalid before the next finalize, so its
+             * reason is named here already. */
+            if (!order->pqc) {
+                ngx_str_null(&reason);
+            }
+
             ngx_log_error(
                 NGX_LOG_WARN, order->log, 0,
-                "autocert: finalize got %ui for \"%V\"; polling order "
+                "autocert: finalize got %ui for \"%V\"%V; polling order "
                 "until ready, then retrying",
-                req->status, &order->domain );
+                req->status, &order->domain, &reason);
         }
         ngx_destroy_pool(req->pool);
 
@@ -3427,6 +3436,22 @@ ngx_autocert_order_finalize_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             {
                 result = NGX_OK;
             }
+        }
+
+        /* One line per failure. An answer that is not the order object has the
+         * CA's reason; without the second line an order object that cannot be
+         * trusted reads like any other failed order. Nothing the CA sent is
+         * quoted there. */
+        if (rc != NGX_OK || req->status != 200) {
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: finalize failed for \"%V\", status %ui%V",
+                          &order->domain, req->status, &reason);
+
+        } else if (result != NGX_OK) {
+            ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                          "autocert: finalize failed for \"%V\", status %ui: "
+                          "no usable ML-DSA order in the CA's answer",
+                          &order->domain, req->status);
         }
 
         ngx_destroy_pool(req->pool);
