@@ -304,6 +304,14 @@ done
 	"$NGX/objs/src/core/ngx_string.o" -o test_pqdue
 ./test_pqdue
 
+# PQC-18a: which validation counts as post-quantum (ngx_autocert_pqpolicy.h).
+# Header-only; links ONLY ngx_string.o, same idiom as test_pqdue.c above.
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
+	"$WORKSPACE/ci/tests/unit/test_pqpolicy.c" \
+	"$NGX/objs/src/core/ngx_string.o" -o test_pqpolicy
+./test_pqpolicy
+
 # autocert_metrics Prometheus text writer and label escaping
 # (ngx_autocert_metrics_fmt.h), checked by a strict 0.0.4 reader in the test.
 # Header-only; links ONLY ngx_string.o, same idiom as test_pqdue.c above.
@@ -371,6 +379,10 @@ env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 # The ML-DSA-65 metric hooks, driven by the driver code that calls them.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
 	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_pq_hooks.sh"
+
+# Which CA group and which name get post-quantum orders, per kind of build.
+env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \
+	EXTRA_CFLAGS="$EXTRA_CFLAGS" bash "$WORKSPACE/ci/tests/unit/test_pqc_groups.sh"
 
 # PQ snapshot publication on real files: stages left by a crash.
 env NGX_BUILD_DIR="$NGX_BUILD_DIR" CC="$CC" SANITIZE="${SANITIZE:-}" \

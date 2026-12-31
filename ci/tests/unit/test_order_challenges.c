@@ -12,6 +12,7 @@
 #include "ngx_autocert_ident.h"
 #include "ngx_autocert_json.h"
 #include "ngx_autocert_order.h"
+#include "ngx_autocert_pqpolicy.h"
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_timeconv.h"
 #include "ngx_http_autocert_conf.h"
@@ -26,7 +27,7 @@
 
 enum { PUBLISHED_HTTP = 1, PUBLISHED_ALPN = 2, PUBLISHED_DNS = 4,
        RESPONDED = 8, FINALIZED = 16, FAILED = 32, PAUSED = 64,
-       SETTLED = 128, WAITING = 256, UNPUBLISHED = 512 };
+       SETTLED = 128, WAITING = 256, UNPUBLISHED = 512, PUBLISHED_STRICT = 1024 };
 
 static unsigned  actions, visits, rescans, copy_calls, fail_copy;
 static ngx_log_t test_log = { .log_level = NGX_LOG_INFO };
@@ -85,13 +86,17 @@ ngx_autocert_order_finalize(ngx_autocert_order_t *order)
 
 ngx_int_t
 ngx_autocert_alpn_publish_answer(ngx_shm_zone_t *zone, ngx_str_t *identifier,
-    ngx_str_t *keyauth, ngx_log_t *log, uint64_t *publication)
+    ngx_str_t *keyauth, ngx_log_t *log, ngx_uint_t strict, uint64_t *publication)
 {
-    (void) zone; (void) log;
+    (void) log;
     assert(identifier->len != 0 && keyauth->len != 0 && *publication == 0);
     actions |= PUBLISHED_ALPN;
     if (alpn_rc == NGX_OK) {
         *publication = 42;
+        if (strict) {
+            assert(zone == &test_zone && !(actions & RESPONDED));
+            actions |= PUBLISHED_STRICT;
+        }
     }
     return alpn_rc;
 }
@@ -2601,6 +2606,205 @@ check_shared_answers(void)
 }
 
 
+/* One step of a strict order: name, what was done, and the log text. */
+static int
+strict_step(const char *name, unsigned want, const char *text)
+{
+    int  ok = actions == want && (text == NULL || strstr(logged, text) != NULL);
+
+    printf("%s strict: %s (actions=%u want=%u)\n", ok ? "PASS" : "FAIL", name,
+           actions, want);
+    if (!ok) {
+        printf("log:  %s", logged);
+    }
+    logged[0] = '\0';
+    return !ok;
+}
+
+
+static void
+strict_order(ngx_autocert_order_t *order, ngx_autocert_account_t *account)
+{
+    ngx_memzero(order, sizeof(ngx_autocert_order_t));
+    ngx_memzero(account, sizeof(ngx_autocert_account_t));
+    order->handler = test_order_done;
+    order->log = &test_log;
+    order->account = account;
+    ngx_str_set(&account->kid, "https://ca.example/acct/1");
+    ngx_str_set(&order->directory_url, "https://ca.example/dir");
+    ngx_str_set(&order->domain, "a.example.com");
+    order->pqc = 1;
+    order->pqc_strict = 1;
+    order->challenge = NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01;
+    order->alpn_zone = &test_zone;
+    order->pool = ngx_create_pool(4096, &test_log);
+    assert(order->pool != NULL);
+    alpn_rc = NGX_OK;
+    logged[0] = '\0';
+}
+
+
+/* The authorization answer of a strict order. */
+static int
+check_strict_authz(const char *name, const char *body, ngx_uint_t fallback,
+    ngx_int_t rc, unsigned want, const char *text)
+{
+    int                     failed;
+    ngx_autocert_order_t    order;
+    ngx_autocert_account_t  account;
+
+    strict_order(&order, &account);
+    order.http01_fallback = fallback;
+    alpn_rc = rc;
+    reply(&order, ngx_autocert_order_authz_done, 200, body, NULL, 0);
+    alpn_rc = NGX_OK;
+    failed = strict_step(name, want, text);
+    failed |= order.challenge != NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01
+              || order.pqc_proven;
+    ngx_destroy_pool(order.pool);
+    return failed;
+}
+
+
+/* A strict order whose authorization becomes valid with this answer. */
+static int
+check_strict_valid(const char *name, const char *body, ngx_uint_t strict,
+    ngx_uint_t uncertain, unsigned want, ngx_uint_t proven)
+{
+    int                     failed;
+    ngx_autocert_order_t    order;
+    ngx_autocert_account_t  account;
+
+    strict_order(&order, &account);
+    order.pqc_strict = strict;
+    reply(&order, ngx_autocert_order_authz_done, 200, LIST(HTTP "," ALPN),
+          NULL, 0);
+    failed = !(actions & PUBLISHED_STRICT) != !strict;
+    reply(&order, ngx_autocert_order_respond_done, 200, "{}", NULL, 0);
+    reply(&order, ngx_autocert_order_poll_done, 200,
+          "{\"status\":\"pending\",\"challenges\":["
+          CHALLENGE("tls-alpn-01", "tls", ",\"status\":\"valid\"") "]}",
+          NULL, 0);
+    failed |= order.pqc_proven || !(actions & PAUSED);
+    order.authz_uncertain = uncertain;
+    logged[0] = '\0';
+    reply(&order, ngx_autocert_order_poll_done, 200, body, NULL, 0);
+    failed |= strict_step(name, want, want & FAILED ? "is not proven" : NULL);
+    if (order.pqc_proven != proven || failed) {
+        printf("FAIL strict: %s: proven=%lu\n", name,
+               (unsigned long) order.pqc_proven);
+        failed = 1;
+    }
+    ngx_destroy_pool(order.pool);
+    return failed;
+}
+
+
+#define VALID(items)  "{\"status\":\"valid\",\"challenges\":[" items "]}"
+#define OVER(kind, token)                                                     \
+    VALID(CHALLENGE(kind, token, ",\"status\":\"valid\""))
+#define TLS(status)  VALID(CHALLENGE("tls-alpn-01", "tls", status))
+
+
+/* PQC-18a: an order of a CA group with only "require" servers ends before its
+ * CSR unless its own tls-alpn-01 answer made the authorization valid. */
+static int
+check_strict(void)
+{
+    int                     failed;
+    size_t                  i;
+    ngx_autocert_order_t    order;
+    ngx_autocert_account_t  account;
+    static const ngx_uint_t  refused[] = { NGX_AUTOCERT_CHALLENGE_HTTP_01,
+                                           NGX_AUTOCERT_CHALLENGE_DNS_01 };
+    static const char *const  unproven[][2] = {
+        { "no challenge listed", VALID("") },
+        { "no challenge array", "{\"status\":\"valid\"}" },
+        { "challenges is an object", "{\"status\":\"valid\","
+                                     "\"challenges\":{}}" },
+        { "entries without a type", VALID("null,{},7") },
+        { "tls-alpn-01 pending", TLS(PENDING) },
+        { "tls-alpn-01 without a status", TLS("") },
+        { "tls-alpn-01 with a longer status", TLS(",\"status\":\"validx\"") },
+        { "tls-alpn-01 of another answer", OVER("tls-alpn-01", "tlt") },
+        { "tls-alpn-01 of a longer token", OVER("tls-alpn-01", "tlsx") },
+        { "http-01 valid", OVER("http-01", "tls") },
+        { "dns-01 valid, tls-alpn-01 pending",
+          VALID(CHALLENGE("dns-01", "tls", ",\"status\":\"valid\"") ","
+                ALPN) },
+    };
+
+    failed = check_strict_authz("published strict before telling the CA",
+                                LIST(HTTP "," ALPN), 0, NGX_OK,
+                                PUBLISHED_ALPN | PUBLISHED_STRICT | RESPONDED,
+                                NULL);
+    failed |= check_strict_authz("publication is busy", LIST(ALPN),
+                                 0, NGX_BUSY, PUBLISHED_ALPN | FAILED, NULL);
+    failed |= check_strict_authz("publication fails", LIST(ALPN),
+                                 0, NGX_ERROR, PUBLISHED_ALPN | FAILED, NULL);
+    failed |= check_strict_authz("reused authorization",
+                                 OVER("tls-alpn-01", "tls"), 0, NGX_OK, FAILED,
+                                 "reuses an earlier authorization");
+    failed |= check_strict_authz("no http-01 fallback", LIST(HTTP),
+                                 NGX_AUTOCERT_HTTP01_PORT80, NGX_OK, FAILED,
+                                 UNUSABLE("tls-alpn-01", "http-01"));
+
+    strict_order(&order, &account);
+    reply(&order, ngx_autocert_order_authz_done, 200, LIST(ALPN), NULL, 0);
+    logged[0] = '\0';
+    reply(&order, ngx_autocert_order_respond_done, 400, "{}", NULL, 0);
+    failed |= strict_step("400 for the challenge", UNPUBLISHED | FAILED,
+                          "challenge respond failed, status 400");
+    failed |= timer != 0 || order.authz_uncertain;
+    ngx_destroy_pool(order.pool);
+
+    failed |= check_strict_valid("tls-alpn-01 valid",
+                                 VALID(HTTP ","
+                                       CHALLENGE("tls-alpn-01", "tls",
+                                                 ",\"status\":\"valid\"")),
+                                 1, 0, UNPUBLISHED | FINALIZED, 1);
+    failed |= check_strict_valid("uncertain authorization",
+                                 OVER("tls-alpn-01", "tls"), 1, 1,
+                                 UNPUBLISHED | FAILED, 0);
+    failed |= check_strict_valid("another order needs no proof", VALID(""),
+                                 0, 0, UNPUBLISHED | FINALIZED, 0);
+    failed |= check_strict_valid("another order is never proven",
+                                 OVER("tls-alpn-01", "tls"), 0, 0,
+                                 UNPUBLISHED | FINALIZED, 0);
+
+    for (i = 0; i < sizeof(unproven) / sizeof(unproven[0]); i++) {
+        failed |= check_strict_valid(unproven[i][0], unproven[i][1], 1, 0,
+                                     UNPUBLISHED | FAILED, 0);
+    }
+
+    for (i = 0; i < 2; i++) {
+        strict_order(&order, &account);
+        ngx_destroy_pool(order.pool);
+        order.pool = NULL;
+        order.challenge = refused[i];
+        actions = 0;
+        if (ngx_autocert_order_open(&order) != NGX_ERROR || order.pool != NULL) {
+            actions |= SETTLED;
+        }
+        failed |= strict_step(i ? "dns-01 does not start"
+                                : "http-01 does not start", 0,
+                              "only tls-alpn-01 can prove");
+    }
+
+    strict_order(&order, &account);
+    ngx_destroy_pool(order.pool);
+    order.pqc_proven = 1;
+    actions = 0;
+    if (ngx_autocert_order_open(&order) != NGX_OK || order.pqc_proven) {
+        actions |= FAILED;
+    }
+    failed |= strict_step("tls-alpn-01 starts unproven", 0, NULL);
+    ngx_destroy_pool(order.pool);
+
+    return failed;
+}
+
+
 int
 main(void)
 {
@@ -2634,5 +2838,5 @@ main(void)
            | check_wait_cap() | check_budgets() | check_resumes()
            | check_status_logs()
            | check_refinalize() | check_profiles() | check_replacement_orders()
-           | check_gates() | check_shared_answers();
+           | check_gates() | check_shared_answers() | check_strict();
 }

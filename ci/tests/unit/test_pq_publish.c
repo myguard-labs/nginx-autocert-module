@@ -347,14 +347,15 @@ header(void)
 }
 
 
-/* Copy the generation id of a version 2 header. */
+/* Copy the generation id of a header of this version. */
 static void
-generation(char id[NGX_AUTOCERT_PQ_GENERATION_LEN + 1])
+generation(char version, char id[NGX_AUTOCERT_PQ_GENERATION_LEN + 1])
 {
     size_t              i;
     const char         *p = header();
-    static const char   first[] = "autocert-pq 2\ngeneration=";
+    char                first[] = "autocert-pq ?\ngeneration=";
 
+    *strchr(first, '?') = version;
     CHECK(strncmp(p, first, sizeof(first) - 1) == 0);
     p += sizeof(first) - 1;
     for (i = 0; i < NGX_AUTOCERT_PQ_GENERATION_LEN; i++) {
@@ -401,9 +402,9 @@ check_header(void)
 
     /* The earliest expiry in the chain: the leaf's, or an intermediate's. */
     check_chain_expiry(0, 86400);
-    generation(a);
+    generation('2', a);
     check_chain_expiry(3600, 3600);
-    generation(b);
+    generation('2', b);
     CHECK(strcmp(a, b) != 0);
     check_chain_expiry(2 * 86400, 86400);
 
@@ -492,6 +493,107 @@ check_algorithm(void)
 }
 
 
+/* PQC-18a: only a proven strict order writes version 3, which is version 2
+ * with one more line at the end. A strict order without the proof stores
+ * nothing. */
+static void
+check_strict(void)
+{
+    static const char  last[] = "\nvalidator=pq-tls-alpn-01\n";
+    char               id[NGX_AUTOCERT_PQ_GENERATION_LEN + 1];
+    char               v2[NGX_AUTOCERT_PQ_HEADER_MAX + 1], *p;
+    size_t             len;
+    unsigned           before;
+    struct stat        was, is;
+
+    frozen_now = time(NULL);
+    CHECK(publish(0, 0) == NGX_OK);
+    generation('2', id);
+    CHECK(strstr(header(), "validator") == NULL);
+    snprintf(v2, sizeof(v2), "%s", header());
+
+    CHECK(stat(path_of("standalone"), &was) == 0);
+    before = installs;
+    order.pqc_strict = 1;
+    CHECK(publish(0, 0) == NGX_ERROR);
+    CHECK(strstr(last_error, "is not proven") != NULL);
+    CHECK(publish(2, 0) == NGX_ERROR);
+    CHECK(installs == before && !present("alternate-2"));
+    CHECK(stat(path_of("standalone"), &is) == 0 && is.st_ino == was.st_ino);
+
+    order.pqc_proven = 1;
+    CHECK(publish(0, 0) == NGX_OK);
+    generation('3', id);
+    len = strlen(header());
+    CHECK(len > sizeof(last) - 1
+          && strcmp(header() + len - (sizeof(last) - 1), last) == 0);
+
+    /* The rest is version 2: only the version and the random id differ, and
+     * the certificate and key lengths of the new ECDSA signature. */
+    p = strstr(v2, "\nvariant=");
+    CHECK(p != NULL && strstr(v2, "\nchain_bytes=") != NULL
+          && strstr(header(), "\nvariant=") != NULL);
+    CHECK(strncmp(p, strstr(header(), "\nvariant="),
+                  strstr(v2, "\nchain_bytes=") - p) == 0);
+    p = strstr(v2, "\nchain_not_after=");
+    CHECK(p != NULL && strstr(header(), p) != NULL);
+
+    order.pqc_strict = 0;
+    order.pqc_proven = 0;
+    frozen_now = 0;
+}
+
+
+/* The longest header of each version, against what the reader accepts. */
+static void
+check_longest(void)
+{
+    u_char                         domain[253], profile[64];
+    u_char                         buf[NGX_AUTOCERT_PQ_HEADER_MAX + 256];
+    ngx_uint_t                     proven;
+    ngx_str_t                      name = ngx_string("alternate-2"), header;
+    ngx_str_t                      saved_domain = order.domain;
+    ngx_str_t                      saved_profile = order.profile;
+    ngx_autocert_pqc_validation_t  v;
+
+    ngx_memset(domain, 'd', sizeof(domain));
+    ngx_memset(profile, 'p', sizeof(profile));
+    order.domain.data = domain;
+    order.domain.len = sizeof(domain);
+    order.profile.data = profile;
+    order.profile.len = sizeof(profile);
+    order.challenge = NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01;
+
+    ngx_memzero(&v, sizeof(v));
+    ngx_str_set(&v.certificate_url, "https://ca.test/cert/1");
+    set_time(&v.not_before, -7200);
+    set_time(&v.not_after, 86400);
+    v.mtc = 1;
+    v.x509_verified = 1;
+    v.mtc_landmarks_loaded = 1;
+    v.chain.len = 256 * 1024;
+    header.data = buf;
+
+    for (proven = 0; proven < 2; proven++) {
+        order.pqc_proven = proven;
+        order.authz_uncertain = !proven;
+        CHECK(ngx_autocert_order_pq_header(&order, &v, &v.not_after, &name,
+                                           &header, sizeof(buf) - 1, 16 * 1024)
+              == NGX_OK);
+        printf("longest version %lu header: %lu of %d bytes\n",
+               (unsigned long) proven + 2, (unsigned long) header.len,
+               NGX_AUTOCERT_PQ_HEADER_MAX);
+        CHECK(header.len < NGX_AUTOCERT_PQ_HEADER_MAX);
+    }
+
+    order.domain = saved_domain;
+    order.profile = saved_profile;
+    order.challenge = NGX_AUTOCERT_CHALLENGE_HTTP_01;
+    order.pqc_proven = 0;
+    order.authz_uncertain = 0;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -518,6 +620,8 @@ main(int argc, char **argv)
     check_stale_stages();
     check_header();
     check_algorithm();
+    check_strict();
+    check_longest();
 
     CHECK(installs != 0);
     EVP_PKEY_free(order.cert_key);

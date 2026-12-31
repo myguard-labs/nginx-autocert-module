@@ -138,7 +138,7 @@ static ngx_int_t   start_result;
 static ngx_int_t
 ngx_autocert_pq_snapshot_validity(ngx_str_t *path, ngx_str_t *seg,
     time_t *not_before, time_t *not_after, const ngx_autocert_mldsa_t **alg,
-    ngx_log_t *log)
+    ngx_uint_t *proven, ngx_log_t *log)
 {
     (void) path;
     (void) seg;
@@ -147,6 +147,7 @@ ngx_autocert_pq_snapshot_validity(ngx_str_t *path, ngx_str_t *seg,
     *not_after = snapshot_na;
     *alg = ngx_autocert_mldsa_by_name((const u_char *) stored_alg,
                                       strlen(stored_alg));
+    *proven = 0;
     return NGX_OK;
 }
 
@@ -606,13 +607,13 @@ main(void)
     attempt.ari_at = fake_now;
 
     same_cert_result = NGX_OK;
-    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, entry.pqc_alg, &attempt)
+    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, &entry, &attempt)
           == NGX_AUTOCERT_PQC_DUE, "the hinted leaf is due");
     CHECK(window(start, end, snapshot_nb, snapshot_na),
           "and keeps its window");
 
     same_cert_result = NGX_DECLINED;
-    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, entry.pqc_alg, &attempt)
+    CHECK(ngx_autocert_pqc_due(&cycle, &acf, &name, &entry, &attempt)
           == NGX_AUTOCERT_PQC_NOT_DUE, "another leaf is not due");
     CHECK(window(0, 0, 0, 0), "a dropped hint clears the window");
     CHECK(counts(1, 2, 1), "window hooks leave the counters alone");

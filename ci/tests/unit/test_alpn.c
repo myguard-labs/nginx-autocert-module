@@ -10,6 +10,7 @@
  *   - remove -> get returns NGX_DECLINED; remove of an absent domain is OK
  *   - result allocation runs unlocked and rechecks the current pair
  *   - order publication and removal honor ownership across zone reuse
+ *   - the strict mark follows one publication and never outlives it
  *   - bounds: domain / cert / key each rejected at len 0 and len > MAX
  *   - three domains incl. a forced crc32 collision pair, all retrievable
  *
@@ -193,7 +194,7 @@ test_allocation_boundary(ngx_shm_zone_t *zone, unsigned replacements,
         alloc_probe.key[1] = SL(max_key, sizeof(max_key));
     }
 
-    CHECK(ngx_autocert_alpn_get(zone, &dom, pool, &oc, &ok) == rc,
+    CHECK(ngx_autocert_alpn_get(zone, &dom, pool, &oc, &ok, NULL) == rc,
           "get returns the expected status after allocation");
     alloc_probe.zone = NULL;
     CHECK(alloc_probe.allocations == allocations, "bounded allocation count");
@@ -259,12 +260,12 @@ test_identifier_keys(ngx_shm_zone_t *zone)
         CHECK(!ngx_autocert_alpn_name_equal(&id, &unrelated),
               "an unrelated identifier uses a different key");
         publication = 0;
-        CHECK(ngx_autocert_alpn_publish(zone, &name, &cert, &key, &publication)
+        CHECK(ngx_autocert_alpn_publish(zone, &name, &cert, &key, 0, &publication)
               == NGX_OK && publication != 0,
               "publish challenge under the identifier's SNI key");
-        CHECK(ngx_autocert_alpn_get(zone, &sni, pool, &oc, &ok) == NGX_OK
+        CHECK(ngx_autocert_alpn_get(zone, &sni, pool, &oc, &ok, NULL) == NGX_OK
               && eq(&oc, &cert) && eq(&ok, &key), "SNI retrieves the pair");
-        CHECK(ngx_autocert_alpn_get(zone, &unrelated, pool, &oc, &ok)
+        CHECK(ngx_autocert_alpn_get(zone, &unrelated, pool, &oc, &ok, NULL)
               == NGX_DECLINED, "unrelated name has no challenge");
 
         cleanup_id = S(cases[i].cleanup_id);
@@ -274,7 +275,8 @@ test_identifier_keys(ngx_shm_zone_t *zone)
         CHECK(eq(&name, &sni), "cleanup derives the same key");
         CHECK(ngx_autocert_alpn_release(zone, &name, publication) == NGX_OK,
               "remove the published challenge");
-        CHECK(ngx_autocert_alpn_get(zone, &sni, pool, &oc, &ok) == NGX_DECLINED,
+        CHECK(ngx_autocert_alpn_get(zone, &sni, pool, &oc, &ok, NULL)
+              == NGX_DECLINED,
               "SNI has no challenge after removal");
     }
 }
@@ -291,7 +293,7 @@ test_roundtrip(ngx_shm_zone_t *zone)
     CHECK(ngx_autocert_alpn_set(zone, &dom, &cert, &key) == NGX_OK, "set domain");
 
     oc.len = 0; oc.data = NULL; ok.len = 0; ok.data = NULL;
-    CHECK(ngx_autocert_alpn_get(zone, &dom, pool, &oc, &ok) == NGX_OK
+    CHECK(ngx_autocert_alpn_get(zone, &dom, pool, &oc, &ok, NULL) == NGX_OK
           && eq(&oc, &cert) && eq(&ok, &key),
           "get returns the stored cert + key");
 }
@@ -312,7 +314,7 @@ test_replace(ngx_shm_zone_t *zone)
           "set v2 (replace)");
 
     oc.len = 0; oc.data = NULL; ok.len = 0; ok.data = NULL;
-    CHECK(ngx_autocert_alpn_get(zone, &dom, pool, &oc, &ok) == NGX_OK
+    CHECK(ngx_autocert_alpn_get(zone, &dom, pool, &oc, &ok, NULL) == NGX_OK
           && eq(&oc, &c2) && eq(&ok, &k2),
           "get returns the replacement cert + key");
 }
@@ -328,7 +330,7 @@ test_remove(ngx_shm_zone_t *zone)
 
     CHECK(ngx_autocert_alpn_set(zone, &dom, &c, &k) == NGX_OK, "set");
     CHECK(ngx_autocert_alpn_remove(zone, &dom) == NGX_OK, "remove present");
-    CHECK(ngx_autocert_alpn_get(zone, &dom, pool, &oc, &ok) == NGX_DECLINED,
+    CHECK(ngx_autocert_alpn_get(zone, &dom, pool, &oc, &ok, NULL) == NGX_DECLINED,
           "get after remove -> DECLINED");
 
     {
@@ -374,7 +376,8 @@ test_bounds(ngx_shm_zone_t *zone)
           "set rejects over-long key");
 
     /* get/remove of an over-long domain bounce too */
-    CHECK(ngx_autocert_alpn_get(zone, &overd, pool, &oc, &ok) == NGX_DECLINED,
+    CHECK(ngx_autocert_alpn_get(zone, &overd, pool, &oc, &ok, NULL)
+          == NGX_DECLINED,
           "get rejects over-long domain");
     CHECK(ngx_autocert_alpn_remove(zone, &overd) == NGX_OK,
           "remove of over-long domain -> OK (no-op)");
@@ -424,18 +427,18 @@ test_three_and_collision(ngx_shm_zone_t *zone)
           "collision: set domain B");
 
     oc.len = 0; oc.data = NULL; ok.len = 0; ok.data = NULL;
-    CHECK(ngx_autocert_alpn_get(zone, &da, pool, &oc, &ok) == NGX_OK
+    CHECK(ngx_autocert_alpn_get(zone, &da, pool, &oc, &ok, NULL) == NGX_OK
           && eq(&oc, &ca) && eq(&ok, &ka),
           "collision: A retrievable with its own cert/key");
 
     oc.len = 0; oc.data = NULL; ok.len = 0; ok.data = NULL;
-    CHECK(ngx_autocert_alpn_get(zone, &db, pool, &oc, &ok) == NGX_OK
+    CHECK(ngx_autocert_alpn_get(zone, &db, pool, &oc, &ok, NULL) == NGX_OK
           && eq(&oc, &cb) && eq(&ok, &kb),
           "collision: B retrievable with its own cert/key");
 
     /* first domain still intact alongside the collision pair */
     oc.len = 0; oc.data = NULL; ok.len = 0; ok.data = NULL;
-    CHECK(ngx_autocert_alpn_get(zone, &d1, pool, &oc, &ok) == NGX_OK
+    CHECK(ngx_autocert_alpn_get(zone, &d1, pool, &oc, &ok, NULL) == NGX_OK
           && eq(&oc, &c1) && eq(&ok, &k1),
           "third domain unaffected by the collision pair");
 }
@@ -608,7 +611,7 @@ test_reload_preserves_certs(void)
     sh_before = ((ngx_slab_pool_t *) old->shm.addr)->data;
     CHECK(sh_before != NULL, "reload: fresh init allocates the header");
 
-    CHECK(ngx_autocert_alpn_publish(old, &d, &c, &k, &original) == NGX_OK
+    CHECK(ngx_autocert_alpn_publish(old, &d, &c, &k, 0, &original) == NGX_OK
           && original != 0,
           "reload: challenge cert stored before the reload");
 
@@ -622,7 +625,7 @@ test_reload_preserves_certs(void)
           "reload: header ADOPTED, not re-allocated (no orphaned tree, no leak)");
 
     oc.len = 0; oc.data = NULL; ok.len = 0; ok.data = NULL;
-    CHECK(ngx_autocert_alpn_get(new_zone, &d, pool, &oc, &ok) == NGX_OK
+    CHECK(ngx_autocert_alpn_get(new_zone, &d, pool, &oc, &ok, NULL) == NGX_OK
           && eq(&oc, &c) && eq(&ok, &k),
           "reload: in-flight tls-alpn-01 cert still served after reload");
 
@@ -655,9 +658,9 @@ test_reload_preserves_certs(void)
 
     owner_probe_error = NGX_EPERM;
     CHECK(ngx_autocert_alpn_publish(new_zone, &d, &replacement, &new_key,
-                                  &current) == NGX_BUSY && current == 0,
+                                    0, &current) == NGX_BUSY && current == 0,
           "reload: inconclusive liveness refuses publication without an ID");
-    CHECK(ngx_autocert_alpn_get(new_zone, &d, pool, &oc, &ok) == NGX_OK
+    CHECK(ngx_autocert_alpn_get(new_zone, &d, pool, &oc, &ok, NULL) == NGX_OK
           && eq(&oc, &c) && eq(&ok, &k),
           "reload: refusal keeps the original cert and key");
 
@@ -665,11 +668,12 @@ test_reload_preserves_certs(void)
     CHECK(!ngx_autocert_alpn_busy(new_zone, &d),
           "reload: a confirmed dead owner leaves its key available");
     CHECK(ngx_autocert_alpn_publish(new_zone, &d, &replacement, &new_key,
-                                  &current) == NGX_OK && current != original,
+                                    0, &current) == NGX_OK
+          && current != original,
           "reload: recovery publishes the new pair with a different ID");
     CHECK(ngx_autocert_alpn_release(old, &d, original) == NGX_DECLINED,
           "reload: a stale publication ID cannot remove the current pair");
-    CHECK(ngx_autocert_alpn_get(new_zone, &d, pool, &oc, &ok) == NGX_OK
+    CHECK(ngx_autocert_alpn_get(new_zone, &d, pool, &oc, &ok, NULL) == NGX_OK
           && eq(&oc, &replacement) && eq(&ok, &new_key),
           "reload: the replacement cert and key remain available");
     CHECK(ngx_autocert_alpn_release(new_zone, &d, 0) == NGX_ERROR,
@@ -678,21 +682,21 @@ test_reload_preserves_certs(void)
           "reload: matching process and ID release the pair");
     CHECK(ngx_autocert_alpn_release(new_zone, &d, current) == NGX_DECLINED,
           "reload: releasing an absent publication has no effect");
-    CHECK(ngx_autocert_alpn_get(new_zone, &d, pool, &oc, &ok) == NGX_DECLINED,
+    CHECK(ngx_autocert_alpn_get(new_zone, &d, pool, &oc, &ok, NULL) == NGX_DECLINED,
           "reload: successful release removes the current pair");
     current = 0;
-    CHECK(ngx_autocert_alpn_publish(new_zone, &d, &empty, &new_key, &current)
+    CHECK(ngx_autocert_alpn_publish(new_zone, &d, &empty, &new_key, 0, &current)
           == NGX_ERROR && current == 0,
           "reload: a malformed pair does not return a publication ID");
 
     sh_after->last_publication = 0xfffffffe;
-    CHECK(ngx_autocert_alpn_publish(new_zone, &d, &c, &k, &current) == NGX_OK
+    CHECK(ngx_autocert_alpn_publish(new_zone, &d, &c, &k, 0, &current) == NGX_OK
           && (uint32_t) current == 0xffffffff,
           "reload: final representable ID succeeds");
     CHECK(ngx_autocert_alpn_release(new_zone, &d, current) == NGX_OK,
           "reload: final representable ID can be released");
     original = current;
-    CHECK(ngx_autocert_alpn_publish(new_zone, &d, &c, &k, &current) == NGX_ERROR
+    CHECK(ngx_autocert_alpn_publish(new_zone, &d, &c, &k, 0, &current) == NGX_ERROR
           && current == original && sh_after->last_publication == 0xffffffff,
           "reload: publication IDs never wrap");
     CHECK(ngx_autocert_alpn_set(new_zone, &d, &c, &k) == NGX_OK,
@@ -752,7 +756,7 @@ test_owner_incarnation(void)
     live = live_process(&right);
     if (zone == NULL || live <= 0
         || ngx_autocert_alpn_init_zone(zone, NULL) != NGX_OK
-        || ngx_autocert_alpn_publish(zone, &d, &c, &k, &id) != NGX_OK)
+        || ngx_autocert_alpn_publish(zone, &d, &c, &k, 0, &id) != NGX_OK)
     {
         CHECK(0, "incarnation: prepare fixture");
         if (live > 0) {
@@ -787,7 +791,7 @@ test_owner_incarnation(void)
     node->owner_pid = live;
     node->publication = ((uint64_t) right << 32) | 1;
     CHECK(ngx_autocert_alpn_busy(zone, &d)
-          && ngx_autocert_alpn_publish(zone, &d, &c2, &k2, &next) == NGX_BUSY,
+          && ngx_autocert_alpn_publish(zone, &d, &c2, &k2, 0, &next) == NGX_BUSY,
           "incarnation: a live owner keeps its pair");
     owner_probe_error = NGX_EPERM;
     CHECK(ngx_autocert_alpn_busy(zone, &d),
@@ -795,7 +799,7 @@ test_owner_incarnation(void)
     owner_probe_error = 0;
     node->publication = 1;
     CHECK(ngx_autocert_alpn_busy(zone, &d)
-          && ngx_autocert_alpn_publish(zone, &d, &c2, &k2, &next) == NGX_BUSY
+          && ngx_autocert_alpn_publish(zone, &d, &c2, &k2, 0, &next) == NGX_BUSY
           && next == 0,
           "incarnation: an untagged pair of a live PID is kept");
 
@@ -803,11 +807,11 @@ test_owner_incarnation(void)
     node->publication = ((uint64_t) other << 32) | 1;
     CHECK(!ngx_autocert_alpn_busy(zone, &d),
           "incarnation: a recycled PID leaves the key available");
-    CHECK(ngx_autocert_alpn_publish(zone, &d, &c2, &k2, &next) == NGX_OK
+    CHECK(ngx_autocert_alpn_publish(zone, &d, &c2, &k2, 0, &next) == NGX_OK
           && next == (((uint64_t) own << 32) | 2) && node->owner_pid == ngx_pid,
           "incarnation: the pair of a recycled PID is replaced");
     oc.len = 0; oc.data = NULL; ok.len = 0; ok.data = NULL;
-    CHECK(ngx_autocert_alpn_get(zone, &d, pool, &oc, &ok) == NGX_OK
+    CHECK(ngx_autocert_alpn_get(zone, &d, pool, &oc, &ok, NULL) == NGX_OK
           && eq(&oc, &c2) && eq(&ok, &k2),
           "incarnation: the new pair is served");
     CHECK(ngx_autocert_alpn_release(zone, &d, 2) == NGX_DECLINED
@@ -819,6 +823,59 @@ test_owner_incarnation(void)
     ngx_autocert_test_zone_destroy();
 }
 
+
+/* Copies keep the policy and bytes of the publication they read. */
+static void
+test_strict(void)
+{
+    ngx_shm_zone_t  *zone;
+    ngx_str_t        d = S("strict.example.com");
+    ngx_str_t        c = S("first cert"), k = S("first key");
+    ngx_str_t        c2 = S("second cert"), k2 = S("second key");
+    ngx_str_t        oc = ngx_null_string, ok = ngx_null_string;
+    ngx_str_t        nc = ngx_null_string, nk = ngx_null_string;
+    ngx_uint_t       strict = 0, ordinary = 1;
+    uint64_t         id = 0, next = 0;
+
+    zone = ngx_autocert_test_zone_create();
+    if (zone == NULL || ngx_autocert_alpn_init_zone(zone, NULL) != NGX_OK
+        || ngx_autocert_alpn_publish(zone, &d, &c, &k, 1, &id) != NGX_OK)
+    {
+        CHECK(0, "strict: prepare fixture");
+        ngx_autocert_test_zone_destroy();
+        return;
+    }
+
+    CHECK(ngx_autocert_alpn_get(zone, &d, pool, &oc, &ok, &strict) == NGX_OK
+          && strict == 1 && eq(&oc, &c) && eq(&ok, &k),
+          "strict: copy policy with the strict pair");
+    CHECK(ngx_autocert_alpn_release(zone, &d, id) == NGX_OK,
+          "strict: release the order-owned pair");
+    CHECK(ngx_autocert_alpn_get(zone, &d, pool, &nc, &nk, &ordinary)
+          == NGX_DECLINED && nc.data == NULL && nc.len == 0
+          && nk.data == NULL && nk.len == 0 && ordinary == 1,
+          "strict: a miss leaves all outputs untouched");
+
+    CHECK(ngx_autocert_alpn_publish(zone, &d, &c2, &k2, 0, &next) == NGX_OK
+          && next != id, "strict: publish an ordinary successor");
+    CHECK(ngx_autocert_alpn_release(zone, &d, id) == NGX_DECLINED,
+          "strict: retiring the old ID leaves the successor in place");
+    CHECK(ngx_autocert_alpn_get(zone, &d, pool, &nc, &nk, &ordinary) == NGX_OK
+          && ordinary == 0 && eq(&nc, &c2) && eq(&nk, &k2),
+          "strict: copy ordinary policy with the successor");
+    CHECK(strict == 1 && eq(&oc, &c) && eq(&ok, &k),
+          "strict: previously copied policy and pair stay intact");
+
+    CHECK(ngx_autocert_alpn_release(zone, &d, next) == NGX_OK
+          && ngx_autocert_alpn_set(zone, &d, &c, &k) == NGX_OK,
+          "strict: manually seed an unowned pair");
+    ordinary = 1;
+    CHECK(ngx_autocert_alpn_get(zone, &d, pool, &nc, &nk, &ordinary) == NGX_OK
+          && ordinary == 0 && eq(&nc, &c) && eq(&nk, &k),
+          "strict: manual pairs use ordinary policy");
+
+    ngx_autocert_test_zone_destroy();
+}
 
 int
 main(void)
@@ -870,6 +927,7 @@ main(void)
 
     test_reload_preserves_certs();   /* owns its own zone */
     test_owner_incarnation();        /* likewise */
+    test_strict();                   /* likewise */
 
     ngx_destroy_pool(pool);
 

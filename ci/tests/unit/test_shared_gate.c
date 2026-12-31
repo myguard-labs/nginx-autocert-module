@@ -1096,10 +1096,10 @@ static ngx_uint_t  pq_due;     /* no usable PQ snapshot is stored */
 
 static ngx_uint_t
 ngx_autocert_pqc_due(ngx_cycle_t *c, ngx_autocert_conf_t *acf,
-    ngx_str_t *name, const ngx_autocert_mldsa_t *alg,
+    ngx_str_t *name, ngx_autocert_ca_entry_t *entry,
     ngx_autocert_pqc_attempt_t *try)
 {
-    (void) c; (void) acf; (void) name; (void) alg; (void) try;
+    (void) c; (void) acf; (void) name; (void) entry; (void) try;
     return pq_due ? NGX_AUTOCERT_PQC_DUE : NGX_AUTOCERT_PQC_NOT_DUE;
 }
 
@@ -2222,6 +2222,30 @@ test_no_store(void)
 }
 
 
+/* Only the PQ order of a strict group asks for a proven PQ validation. */
+static void
+test_strict(void)
+{
+    ngx_str_t   host = ngx_string("a.example.com");
+    ngx_uint_t  strict, pqc;
+
+    at = "strict";
+    for (strict = 0; strict < 2; strict++) {
+        for (pqc = 0; pqc < 2; pqc++) {
+            reset();
+            entry.pqc_strict = strict;
+            CHECK(ngx_autocert_start_order_for(&cycle, &conf, &states[0],
+                                               &host, P256, 0, pqc) == NGX_OK
+                  && running_order()->pqc == pqc
+                  && running_order()->pqc_strict == (strict && pqc),
+                  "strict for a PQ order of a strict group only");
+            clean();
+        }
+    }
+    entry.pqc_strict = 0;
+}
+
+
 /* The record in the store: a pair of 90 days that has `left` seconds to go. In
  * the pool of the job, as the session opens it. */
 static void
@@ -2712,6 +2736,11 @@ test_walk_names(void)
     ngx_array_t                  first_names = { .elts = first, .nelts = 2 };
     ngx_array_t                  last_names = { .elts = last, .nelts = 1 };
     ngx_array_t                  key_types = { .elts = keys, .nelts = 2 };
+    ngx_uint_t                   modes[] = {
+        NGX_AUTOCERT_PQC_REQUIRE | NGX_AUTOCERT_PQC_AUTO,
+        NGX_AUTOCERT_PQC_REQUIRE
+    };
+    ngx_array_t                  name_modes = { .elts = modes, .nelts = 2 };
     ngx_array_t                  cas = { .elts = list, .nelts = 3 };
     ngx_uint_t                   n;
     ngx_pool_t                  *pool;
@@ -2757,6 +2786,31 @@ test_walk_names(void)
           && items[6].ca.data == list[0].ca_conf.ca.data && wn->runtime
           && wn->key_type == P256,
           "a runtime name is of the first CA and key type");
+
+    list[0].pqc_name_modes = &name_modes;
+    list[0].pqc_modes = NGX_AUTOCERT_PQC_REQUIRE | NGX_AUTOCERT_PQC_AUTO;
+    REQUIRE(ngx_autocert_walk_callbacks.names(&cycle, pool, &items, &n)
+            == NGX_OK && n == 5,
+            "only-require names and covered runtime entries stay out");
+    wn = items[1].data;
+    CHECK(items[1].name.data == first[0].data && items[1].rsa
+          && wn->slot == 1, "both key types of a mixed name keep their slots");
+    wn = items[4].data;
+    CHECK(items[4].name.data == registry.names[0].data && wn->runtime,
+          "an uncovered runtime name stays in a mixed cohort");
+
+    list[0].pqc_modes = NGX_AUTOCERT_PQC_REQUIRE;
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    REQUIRE(ngx_autocert_walk_callbacks.names(&cycle, pool, &items, &n)
+            == NGX_OK && n == 4, "a require-only cohort has no runtime import");
+    CHECK(items[3].name.data == last[0].data && items[3].rsa,
+          "excluding the runtime cohort leaves other CA items intact");
+#else
+    REQUIRE(ngx_autocert_walk_callbacks.names(&cycle, pool, &items, &n)
+            == NGX_OK && n == 5, "a key-exchange-only build keeps runtime import");
+#endif
+    list[0].pqc_name_modes = NULL;
+    list[0].pqc_modes = 0;
 
     conf.cert_key_types = NULL;
     REQUIRE(ngx_autocert_walk_callbacks.names(&cycle, pool, &items, &n)
@@ -4028,6 +4082,7 @@ main(int argc, char **argv)
     test_refused();
     test_launch();
     test_no_store();
+    test_strict();
     test_import();
     test_retiring();
     test_teardown();

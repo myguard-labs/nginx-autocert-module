@@ -259,7 +259,7 @@ ngx_autocert_answers_publish(ngx_autocert_answers_t *a,
         already_set = 0;
         /* The copier reports its own rate-limited publication failures. */
         rc = ngx_autocert_alpn_publish_answer(a->alpn_zone, &copy->name,
-                                             &copy->keyauth, &quiet,
+                                             &copy->keyauth, &quiet, 0,
                                              &copy->publication);
         if (rc == NGX_OK) {
             a->alpn_count++;

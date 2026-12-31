@@ -32,8 +32,11 @@ certificates.
 - *Names can arrive while the server runs.* Another module can ask for a
   certificate for a host that is not in the configuration.
 - *Post-quantum beside classical.* Hybrid key exchange can be preferred, and
-  experimental builds can add an ML-DSA-65 certificate. A client without support
-  keeps getting the classical certificate.
+  experimental builds can add an ML-DSA-65 certificate. In `auto`, a client
+  without support keeps getting the classical certificate. The authentication
+  test build's `require` mode uses PQ certificates with a version 3 snapshot
+  that records a fresh TLS-ALPN-01 validation over hybrid TLS. The CA must
+  validate a new challenge for each strict order, including renewal.
 
 **What it does not do.**
 
@@ -371,7 +374,7 @@ End-to-end (e2e) tests are in `ci/tests/e2e/`. The CI jobs are described in
 | [Checks of a new certificate](security.md#the-issued-certificate) | classical and PQC orders both use them | `test_validate_cert.c`; `cert-validate-reject.sh` | unit tests, e2e suite |
 | The HTTP client or a parser | log lines with values from the CA, and the fuzz targets, which cut the parser code from the sources | `test_http.c`, `test_json.c`, `test_acme_urlcmp.c`, `test_acme_logsafe.c`; `mock-origin-pin.sh`, `slowloris-read.sh` | unit tests, guard suite, e2e suite, `fuzzing.yml`, `lint.yml` |
 | [Serving](runtime.md#serving-on-the-handshake-path) | references held over a reload, two key types, the load limit | `test_worker_cache.c`, `test_slot_fresh.c`, `test_loadcap.c`; `tls-serve.sh`, `dual-cert-serve.sh`, `worker-cache-reload.sh` | build and load, e2e suite, `valgrind.yml`, `asan.yml` |
-| [PQC](issuance.md#post-quantum-cryptography-pqc) | that the classical certificate and its hold do not change | `test_ari.c`, `test_pqdue.c`, `test_pq_sched.c`, `test_pq_publish.c`, `test_pq_hooks.c`; `pqc-policy.sh`; `ci/pqc/run.sh` | unit tests, e2e suite, PQC jobs |
+| [PQC](issuance.md#post-quantum-cryptography-pqc) | that the classical certificate and its hold do not change | `test_ari.c`, `test_pqdue.c`, `test_pqpolicy.c`, `test_pqc_groups.c`, `test_pq_sched.c`, `test_pq_publish.c`, `test_pq_hooks.c`; `pqc-policy.sh`; `ci/pqc/run.sh` | unit tests, e2e suite, PQC jobs |
 | [Metrics](runtime.md#metrics) | [metrics.md](metrics.md), [the dashboard](grafana-autocert-dashboard.json), the fixed size of the order table | `test_metrics.c`; `metrics-endpoint.sh` | unit tests, e2e suite |
 | A directive or a default | the [directive reference](../README.md#directive-reference) and `CHANGES` | `config-rejects.sh`, `zero-config.sh` | guard suite, e2e suite |
 | The name or shape of a function | unit tests and fuzz targets cut some functions from the sources by name (`extract_*.sh`) | `test_slicer_guards.sh` | unit tests, `fuzzing.yml` |
@@ -418,6 +421,7 @@ All sources are in `src/`. A `.c` file with a header has its contract in that he
 | `ngx_autocert_loadcap.h` | Cap on certificate loads per second per worker on the handshake path. |
 | `ngx_autocert_ari.h` | RFC 9773 helpers for EC, RSA and ML-DSA-65 renewals. |
 | `ngx_autocert_pqdue.h` | Renewal-window arithmetic for ML-DSA-65 snapshots. |
+| `ngx_autocert_pqpolicy.h` | Decides which validation of a name counts as post-quantum. |
 | `ngx_autocert_tls_caps.c` | Detects which post-quantum features the TLS library offers. |
 | `ngx_autocert_tls_caps.h` | Feature flags and the report of the above. |
 | `ngx_autocert_tls_policy.c` | Managed host native cert order; TLS reports. |

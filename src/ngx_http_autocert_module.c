@@ -42,6 +42,7 @@
 #endif
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_pqc_status.h"
+#include "ngx_autocert_pqpolicy.h"
 #include "ngx_autocert_account.h" /* ngx_autocert_account_json_safe */
 #include "ngx_autocert_acme.h"    /* ngx_autocert_acme_log_url */
 #include "ngx_autocert_tls_caps.h"
@@ -179,7 +180,7 @@ static ngx_int_t ngx_http_autocert_name_covered(ngx_str_t *name,
     ngx_array_t *wildcards);
 static ngx_int_t ngx_http_autocert_add_name(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf, ngx_autocert_ca_conf_t *cac,
-    ngx_http_autocert_srv_conf_t *ascf, ngx_str_t name);
+    ngx_http_core_srv_conf_t *cscf, ngx_str_t name);
 static ngx_flag_t ngx_http_autocert_placeholder(ngx_str_t *name);
 static ngx_int_t ngx_http_autocert_catchall(ngx_conf_t *cf,
     ngx_http_core_main_conf_t *cmcf, ngx_http_core_srv_conf_t *cscf,
@@ -4107,6 +4108,13 @@ ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
             if (mode == NGX_AUTOCERT_PQC_AUTO) {
                 entries[n].pqc_acme = ascf->pqc_acme;
             }
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+            if (mode == NGX_AUTOCERT_PQC_REQUIRE
+                && entries[n].pqc_acme == NGX_AUTOCERT_PQC_DISABLED)
+            {
+                entries[n].pqc_acme = ascf->pqc_acme;
+            }
+#endif
             break;
         }
     }
@@ -4562,6 +4570,40 @@ ngx_http_autocert_name_covered(ngx_str_t *name, ngx_array_t *wildcards)
     return 0;
 }
 
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+
+/* Add the PQC mode of a server that uses names[i] of this CA group. The new
+ * name of a group is always the last one. */
+static ngx_int_t
+ngx_http_autocert_add_name_mode(ngx_conf_t *cf, ngx_autocert_ca_entry_t *ce,
+    ngx_uint_t i, ngx_uint_t mode)
+{
+    ngx_uint_t  *modes;
+
+    if (ce->pqc_name_modes == NULL) {
+        ce->pqc_name_modes = ngx_array_create(cf->pool, 4, sizeof(ngx_uint_t));
+        if (ce->pqc_name_modes == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    if (i == ce->pqc_name_modes->nelts) {
+        modes = ngx_array_push(ce->pqc_name_modes);
+        if (modes == NULL) {
+            return NGX_ERROR;
+        }
+        *modes = 0;
+    }
+
+    modes = ce->pqc_name_modes->elts;
+    modes[i] |= mode;
+
+    return NGX_OK;
+}
+
+#endif
+
+
 /*
  * D5: add one issuable name to the global set + its CA group (the per-name body
  * lifted out of postconfig so both the server_name loop and the
@@ -4572,12 +4614,26 @@ ngx_http_autocert_name_covered(ngx_str_t *name, ngx_array_t *wildcards)
  */
 static ngx_int_t
 ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
-    ngx_autocert_ca_conf_t *cac, ngx_http_autocert_srv_conf_t *ascf,
+    ngx_autocert_ca_conf_t *cac, ngx_http_core_srv_conf_t *cscf,
     ngx_str_t name)
 {
-    ngx_uint_t                i;
-    ngx_autocert_ca_entry_t  *ce;
-    ngx_str_t                *slot;
+    ngx_uint_t                    i;
+    ngx_autocert_ca_entry_t      *ce;
+    ngx_str_t                    *slot;
+    ngx_http_autocert_srv_conf_t *ascf;
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    ngx_uint_t                    mode;
+    ngx_http_ssl_srv_conf_t      *sscf;
+#endif
+
+    ascf = cscf->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    sscf = cscf->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
+    mode = ascf->pqc_mode;
+    if (sscf->reject_handshake && mode != NGX_AUTOCERT_PQC_REQUIRE) {
+        mode = 0;
+    }
+#endif
 
     /*
      * Config-time LDH gate (audit MINOR): server_name/autocert_wildcard values
@@ -4631,6 +4687,13 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
                 if (gn[m].len == name.len
                     && ngx_strncmp(gn[m].data, name.data, name.len) == 0)
                 {
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+                    if (ngx_http_autocert_add_name_mode(cf, &ce[k], m, mode)
+                        != NGX_OK)
+                    {
+                        return NGX_ERROR;
+                    }
+#endif
                     owner = &ce[k];
                     break;
                 }
@@ -4713,7 +4776,11 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
     }
     *slot = name;
 
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    return ngx_http_autocert_add_name_mode(cf, ce, ce->names->nelts - 1, mode);
+#else
     return NGX_OK;
+#endif
 }
 
 
@@ -5445,6 +5512,130 @@ ngx_http_autocert_server_answers(ngx_http_core_srv_conf_t *cscf)
 
     return ascf->enable == 1 && !sscf->reject_handshake;
 }
+
+
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+
+/* A managed TLS context can serve any known name routed to it, even when
+ * that server added no name or uses a different CA. */
+static ngx_int_t
+ngx_http_autocert_pqc_classical_route(ngx_conf_t *cf, ngx_array_t *ports,
+    ngx_str_t *name, ngx_pool_t **scratch)
+{
+    ngx_int_t                      rc;
+    ngx_uint_t                     p, a;
+    ngx_http_conf_port_t          *port;
+    ngx_http_conf_addr_t          *addr;
+    ngx_http_core_srv_conf_t      *server;
+    ngx_http_autocert_srv_conf_t  *ascf;
+
+    port = ports->elts;
+    for (p = 0; p < ports->nelts; p++) {
+        addr = port[p].addrs.elts;
+        for (a = 0; a < port[p].addrs.nelts; a++) {
+            if (!addr[a].opt.ssl && !addr[a].opt.quic) {
+                continue;
+            }
+
+            rc = ngx_http_autocert_sni_server(cf, &addr[a], name, scratch,
+                                              &server);
+            if (rc == NGX_ERROR) {
+                return NGX_ERROR;
+            }
+            if (rc != NGX_OK || !ngx_http_autocert_server_answers(server)) {
+                continue;
+            }
+
+            ascf = server->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
+            if (ascf->pqc_mode != NGX_AUTOCERT_PQC_REQUIRE) {
+                return (ngx_int_t) ascf->pqc_mode;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * A literal lookup cannot rule out an ordinary route for an entire wildcard
+ * suffix. Keep the SAN eligible if any ordinary managed TLS server can
+ * accept a handshake. The configured wildcard set is shared across servers.
+ */
+static ngx_int_t
+ngx_http_autocert_pqc_classical_wildcard_mode(ngx_http_core_main_conf_t *cmcf)
+{
+    ngx_uint_t                     s;
+    ngx_http_core_srv_conf_t      **servers;
+    ngx_http_autocert_srv_conf_t   *ascf;
+
+    servers = cmcf->servers.elts;
+    for (s = 0; s < cmcf->servers.nelts; s++) {
+        ascf = servers[s]->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
+        if (ascf->tls_managed && ascf->pqc_mode != NGX_AUTOCERT_PQC_REQUIRE
+            && ngx_http_autocert_server_answers(servers[s]))
+        {
+            return (ngx_int_t) ascf->pqc_mode;
+        }
+    }
+
+    return 0;
+}
+
+
+/* Check serving routes before suppressing classical scheduling. */
+static ngx_int_t
+ngx_http_autocert_pqc_name_routes(ngx_conf_t *cf,
+    ngx_http_autocert_main_conf_t *amcf, ngx_http_core_main_conf_t *cmcf)
+{
+    ngx_int_t                 mode, rc, wildcard_mode = NGX_DECLINED;
+    ngx_uint_t                g, n, *modes;
+    ngx_str_t                *names;
+    ngx_pool_t               *scratch = NULL;
+    ngx_autocert_ca_entry_t  *entry;
+
+    if (!amcf->pqc_require || cmcf->ports == NULL) {
+        return NGX_OK;
+    }
+
+    rc = NGX_OK;
+    entry = amcf->ca_list->elts;
+    for (g = 0; g < amcf->ca_list->nelts; g++) {
+        names = entry[g].names->elts;
+        for (n = 0; n < entry[g].names->nelts; n++) {
+            if (!ngx_autocert_ca_only_require(&entry[g], n)) {
+                continue;
+            }
+
+            if (ngx_http_autocert_is_wildcard(&names[n])) {
+                if (wildcard_mode == NGX_DECLINED) {
+                    wildcard_mode =
+                        ngx_http_autocert_pqc_classical_wildcard_mode(cmcf);
+                }
+                mode = wildcard_mode;
+
+            } else {
+                mode = ngx_http_autocert_pqc_classical_route(cf, cmcf->ports,
+                                                       &names[n], &scratch);
+                if (mode == NGX_ERROR) {
+                    rc = NGX_ERROR;
+                    goto done;
+                }
+            }
+
+            modes = entry[g].pqc_name_modes->elts;
+            modes[n] |= (ngx_uint_t) mode;
+        }
+    }
+
+done:
+    if (scratch != NULL) {
+        ngx_destroy_pool(scratch);
+    }
+    return rc;
+}
+
+#endif
 
 
 static ngx_int_t
@@ -6419,9 +6610,8 @@ ngx_http_autocert_default_challenge(ngx_conf_t *cf,
 static ngx_int_t
 ngx_http_autocert_add_server_names(ngx_conf_t *cf,
     ngx_http_autocert_main_conf_t *amcf, ngx_autocert_ca_conf_t *cac,
-    ngx_http_autocert_srv_conf_t *ascf, ngx_http_core_srv_conf_t *cscf,
-    ngx_array_t *wc, ngx_uint_t *placeholders, ngx_uint_t *underscores,
-    ngx_uint_t *issued)
+    ngx_http_core_srv_conf_t *cscf, ngx_array_t *wc, ngx_uint_t *placeholders,
+    ngx_uint_t *underscores, ngx_uint_t *issued)
 {
     ngx_str_t                name;
     ngx_uint_t               n;
@@ -6496,7 +6686,7 @@ ngx_http_autocert_add_server_names(ngx_conf_t *cf,
             continue;
         }
 
-        if (ngx_http_autocert_add_name(cf, amcf, cac, ascf, name)
+        if (ngx_http_autocert_add_name(cf, amcf, cac, cscf, name)
             != NGX_OK)
         {
             return NGX_ERROR;
@@ -6575,7 +6765,7 @@ ngx_http_autocert_add_server(ngx_conf_t *cf,
         return NGX_ERROR;
     }
 
-    if (ngx_http_autocert_add_server_names(cf, amcf, cac, ascf, cscf, wc,
+    if (ngx_http_autocert_add_server_names(cf, amcf, cac, cscf, wc,
             &placeholders, &underscores, &issued)
         != NGX_OK)
     {
@@ -6596,7 +6786,7 @@ ngx_http_autocert_add_server(ngx_conf_t *cf,
         ngx_str_t  *wn = wc->elts;
 
         for (n = 0; n < wc->nelts; n++) {
-            if (ngx_http_autocert_add_name(cf, amcf, cac, ascf, wn[n])
+            if (ngx_http_autocert_add_name(cf, amcf, cac, cscf, wn[n])
                 != NGX_OK)
             {
                 return NGX_ERROR;
@@ -6668,6 +6858,20 @@ ngx_http_autocert_runtime_ca(ngx_conf_t *cf,
 }
 
 
+/* Order post-quantum certificates for this CA group. */
+static void
+ngx_http_autocert_set_pqc_order(ngx_autocert_ca_entry_t *entry,
+    ngx_http_autocert_main_conf_t *amcf)
+{
+    entry->pqc_profile = amcf->pqc_profile;
+    entry->pqc_alg = amcf->pqc_alg;
+    entry->pqc_account_rollover = amcf->pqc_account_rollover;
+    entry->pqc_mtc_ca = amcf->pqc_mtc_ca;
+    entry->pqc_mtc_landmarks = amcf->pqc_mtc_landmarks;
+    entry->pqc_mtc_subtrees = amcf->pqc_mtc_subtrees;
+}
+
+
 /* Decide the PQC policy of each CA group and report it. */
 static void
 ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
@@ -6676,21 +6880,48 @@ ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
     ngx_uint_t                n;
     ngx_str_t                 url;
     ngx_autocert_ca_entry_t  *entries;
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    const char               *refusal;
+#endif
 
     ngx_http_autocert_pqc_group_policy(amcf->ca_list, &cmcf->servers);
     entries = amcf->ca_list->elts;
     for (n = 0; n < amcf->ca_list->nelts; n++) {
         url = ngx_autocert_acme_log_url(cf->pool, &entries[n].ca_conf.ca);
 
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+        if (entries[n].pqc_modes & NGX_AUTOCERT_PQC_REQUIRE) {
+            refusal = ngx_autocert_pqpolicy_refusal(
+                          entries[n].pqc_modes == NGX_AUTOCERT_PQC_REQUIRE,
+                          entries[n].pqc_acme
+                          == NGX_AUTOCERT_PQC_ORDER_CONFIGURED,
+                          amcf->challenge, amcf->shared != NULL);
+            if (refusal != NULL) {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                              "autocert: pqc CA group %ui (\"%V\"): no "
+                              "post-quantum certificates are ordered, as %s; "
+                              "names that only servers with autocert_pqc "
+                              "require use get no certificate, other names "
+                              "get a classical (RSA or ECDSA) one",
+                              n + 1, &url, refusal);
+                continue;
+            }
+
+            entries[n].pqc_strict = 1;
+            ngx_http_autocert_set_pqc_order(&entries[n], amcf);
+            ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                          "autocert: pqc CA group %ui (\"%V\"): only %s "
+                          "(post-quantum) certificates are ordered, with a "
+                          "post-quantum tls-alpn-01 validation",
+                          n + 1, &url, amcf->pqc_alg->name);
+            continue;
+        }
+#endif
+
         if (entries[n].pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
             && entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO)
         {
-            entries[n].pqc_profile = amcf->pqc_profile;
-            entries[n].pqc_alg = amcf->pqc_alg;
-            entries[n].pqc_account_rollover = amcf->pqc_account_rollover;
-            entries[n].pqc_mtc_ca = amcf->pqc_mtc_ca;
-            entries[n].pqc_mtc_landmarks = amcf->pqc_mtc_landmarks;
-            entries[n].pqc_mtc_subtrees = amcf->pqc_mtc_subtrees;
+            ngx_http_autocert_set_pqc_order(&entries[n], amcf);
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                           "autocert: pqc CA group %ui (\"%V\"): classical and "
                           "%s (post-quantum) certificates are ordered, "
@@ -6993,6 +7224,12 @@ ngx_http_autocert_postconfig(ngx_conf_t *cf)
     if (ngx_http_autocert_shared_load(cf, amcf) != NGX_OK) {
         return NGX_ERROR;
     }
+
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    if (ngx_http_autocert_pqc_name_routes(cf, amcf, cmcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+#endif
 
     ngx_http_autocert_apply_pqc_groups(cf, amcf, cmcf);
 

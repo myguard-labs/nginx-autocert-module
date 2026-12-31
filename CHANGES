@@ -1,5 +1,9 @@
 Changes unreleased
 
+    *) Feature: in test builds, "autocert_pqc require" uses fresh issuance
+       with a proven local TLS-ALPN-01 validation path and serves only
+       certificates with recorded issuance provenance.
+
     *) Bugfix: when a CA refused the finalize of an ML-DSA order, the log
        did not name the CA's reason. The problem type and detail are now
        logged, cut short and escaped as for classical orders.

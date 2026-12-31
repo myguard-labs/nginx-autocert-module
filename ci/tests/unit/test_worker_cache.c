@@ -1312,6 +1312,8 @@ static mode_t pq_file_mode;
  * a random one), and an authority key identifier in the leaf. */
 static const char *pq_hdr_chain;
 static const char *pq_generation;
+static const char *pq_validator, *pq_challenge, *pq_authz;
+static int pq_v3;
 static int pq_aki;
 /* The leaf's Key Usage, the key that signs it (else its own) and the header's
  * trust and proof lines (else "x"). */
@@ -1490,10 +1492,11 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     if (pq_v1) {
         fprintf(file, "autocert-pq 1\n");
     } else if (pq_generation != NULL) {
-        fprintf(file, "autocert-pq 2\ngeneration=%s\n", pq_generation);
+        fprintf(file, "autocert-pq %d\ngeneration=%s\n", pq_v3 ? 3 : 2,
+                pq_generation);
     } else {
         CHECK(RAND_bytes(id, sizeof(id)) == 1);
-        fprintf(file, "autocert-pq 2\ngeneration=");
+        fprintf(file, "autocert-pq %d\ngeneration=", pq_v3 ? 3 : 2);
         for (i = 0; i < sizeof(id); i++) {
             fprintf(file, "%02x", id[i]);
         }
@@ -1510,13 +1513,20 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
                 : strcmp(fields[i], "trust") == 0 && pq_hdr_trust != NULL
                 ? pq_hdr_trust
                 : strcmp(fields[i], "proof") == 0 && pq_hdr_proof != NULL
-                ? pq_hdr_proof : "x");
+                ? pq_hdr_proof
+                : strcmp(fields[i], "challenge") == 0 && pq_challenge != NULL
+                ? pq_challenge
+                : strcmp(fields[i], "authorization") == 0 && pq_authz != NULL
+                ? pq_authz : "x");
     }
     fprintf(file, "chain_bytes=%ld\nkey_bytes=%ld\n", chain_len, key_len);
     if (!pq_v1) {
         fprintf(file, "chain_not_after=%s\n",
                 pq_hdr_chain != NULL ? pq_hdr_chain
                 : pq_hdr_na != NULL ? pq_hdr_na : "x");
+    }
+    if (pq_validator != NULL) {
+        fprintf(file, "validator=%s\n", pq_validator);
     }
     fprintf(file, "\n");
     if (pq_bad_chain) {             /* "X----BEGIN": no PEM start line */
@@ -1543,6 +1553,8 @@ write_pq_file(const char *segment, const char *file_name, const char *variant,
     pq_hdr_na = NULL;
     pq_hdr_chain = NULL;
     pq_generation = NULL;
+    pq_validator = pq_challenge = pq_authz = NULL;
+    pq_v3 = 0;
     pq_aki = 0;
     pq_key_usage = NULL;
     pq_signer = NULL;
@@ -1656,7 +1668,69 @@ pq_expiry(const char *chain, time_t *nb, time_t *na)
     pq_hdr_chain = chain;
     write_pq_snapshot("expiry.example.com", "expiry.example.com",
                       "expiry.example.com");
-    return ngx_autocert_pq_snapshot_validity(&rt, &seg, nb, na, NULL, cycle.log);
+    return ngx_autocert_pq_snapshot_validity(&rt, &seg, nb, na, NULL, NULL,
+                                           cycle.log);
+}
+
+static void
+check_pq_snapshot_provenance(void)
+{
+    static const struct {
+        const char *label, *validator, *challenge, *authz;
+        int version;
+        ngx_int_t rc;
+        ngx_uint_t proven;
+    } cases[] = {
+        { "v1", NULL, "tls-alpn-01", "fresh", 1, NGX_OK, 0 },
+        { "v2", NULL, "tls-alpn-01", "fresh", 2, NGX_OK, 0 },
+        { "v2 extra field", "pq-tls-alpn-01", "tls-alpn-01", "fresh", 2,
+          NGX_DECLINED, 0 },
+        { "v3 exact proof", "pq-tls-alpn-01", "tls-alpn-01", "fresh", 3,
+          NGX_OK, 1 },
+        { "v3 altered validator", "pq-tls-alpn-01x", "tls-alpn-01", "fresh",
+          3, NGX_OK, 0 },
+        { "v3 different challenge", "pq-tls-alpn-01", "http-01", "fresh", 3,
+          NGX_OK, 0 },
+        { "v3 reused authorization", "pq-tls-alpn-01", "tls-alpn-01", "reused",
+          3, NGX_OK, 0 },
+        { "v3 unknown authorization", "pq-tls-alpn-01", "tls-alpn-01",
+          "unknown", 3, NGX_OK, 0 },
+        { "v3 missing field", NULL, "tls-alpn-01", "fresh", 3, NGX_DECLINED, 0 },
+    };
+    ngx_str_t  rt = str(root), seg = ngx_string("provenance.example.com");
+    ngx_uint_t i, proven, saved = ngx_worker;
+    time_t     nb, na;
+    ngx_int_t  rc;
+
+    if (!pq_supported("PQ snapshot provenance")) {
+        return;
+    }
+
+    /* Only worker 0 cross-checks these synthetic dates against the leaf. */
+    ngx_worker = 1;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_step = cases[i].label;
+        pq_v1 = cases[i].version == 1;
+        pq_v3 = cases[i].version == 3;
+        pq_validator = cases[i].validator;
+        pq_challenge = cases[i].challenge;
+        pq_authz = cases[i].authz;
+        pq_hdr_nb = "2026-12-17T16:22:44Z";
+        pq_hdr_na = "2027-03-17T16:22:44Z";
+        write_pq_snapshot((char *) seg.data, (char *) seg.data,
+                          (char *) seg.data);
+        proven = 2;
+        rc = ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL,
+                                                &proven, cycle.log);
+        CHECK(rc == cases[i].rc);
+        CHECK(proven == (rc == NGX_OK ? cases[i].proven : 2));
+        printf("PASS snapshot provenance %s\n", cases[i].label);
+    }
+
+    pq_v1 = 0;
+    ngx_worker = saved;
+    remove_pq_snapshot((char *) seg.data);
+    check_step = NULL;
 }
 
 /*
@@ -1757,7 +1831,8 @@ content_is(ngx_int_t rc, unsigned reads)
     ngx_str_t  rt = { strlen(root), (u_char *) root };
     ngx_str_t  seg = ngx_string(CONTENT);
 
-    got = ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log);
+    got = ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log);
     if (got != rc || pq_reads - before != reads || pq_fd != -1
         || ERR_peek_error() != 0)
     {
@@ -1935,7 +2010,7 @@ check_pq_algorithms(void)
         alg = NULL;
         reads = pq_reads;
         rc = ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, &alg,
-                                               cycle.log);
+                                               NULL, cycle.log);
         CHECK(pq_reads - reads == cases[i].reads);
         if (cases[i].reason == NULL) {
             CHECK(rc == NGX_OK && alg != NULL);
@@ -1978,14 +2053,16 @@ check_pq_snapshot_validity(void)
     seg.data = (u_char *) "validity.example.com";
     seg.len = sizeof("validity.example.com") - 1;
 
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_DECLINED);
 
     pq_hdr_nb = "2026-12-17T16:22:44Z";
     pq_hdr_na = "2027-03-17T16:22:44Z";
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_OK);
     CHECK(nb == 1797524564 && na == 1797524564 + 90 * 86400);
     remove_pq_snapshot("validity.example.com");
@@ -1995,7 +2072,8 @@ check_pq_snapshot_validity(void)
     pq_hdr_na = "2027-03-17T16:22:44Z";
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_DECLINED);
     remove_pq_snapshot("validity.example.com");
 
@@ -2003,7 +2081,8 @@ check_pq_snapshot_validity(void)
     pq_hdr_na = "2027-02-30T16:22:44Z";
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_DECLINED);
     remove_pq_snapshot("validity.example.com");
 
@@ -2011,7 +2090,8 @@ check_pq_snapshot_validity(void)
     pq_hdr_na = "2027-03-17T16:22:44Z";
     write_pq_snapshot("validity.example.com", "other.example.org",
                       "validity.example.com");
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_DECLINED);
     remove_pq_snapshot("validity.example.com");
 
@@ -2030,12 +2110,13 @@ check_pq_snapshot_validity(void)
         CHECK(rename(real, link) == 0);
         CHECK(symlink("real", real) == 0);
         CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL,
-                                                cycle.log) == NGX_DECLINED);
+                                                NULL, cycle.log) == NGX_DECLINED);
         CHECK(unlink(real) == 0);
         CHECK(rename(link, real) == 0);
     }
     /* Back as a regular file it is valid again. */
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_OK);
 
     /* A UNIX socket fails to open (ENXIO): persistent, like a FIFO. */
@@ -2054,7 +2135,7 @@ check_pq_snapshot_validity(void)
         CHECK(bind(s, (struct sockaddr *) &addr, sizeof(addr)) == 0);
         CHECK(close(s) == 0);
         CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL,
-                                                cycle.log) == NGX_DECLINED);
+                                                NULL, cycle.log) == NGX_DECLINED);
         CHECK(unlink(addr.sun_path) == 0);
         CHECK(rename(saved, addr.sun_path) == 0);
     }
@@ -2069,7 +2150,7 @@ check_pq_snapshot_validity(void)
                  root);
         CHECK(chmod(path, 0) == 0);
         CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL,
-                                                cycle.log) == NGX_DECLINED);
+                                                NULL, cycle.log) == NGX_DECLINED);
         CHECK(chmod(path, 0600) == 0);
     }
     remove_pq_snapshot("validity.example.com");
@@ -2086,13 +2167,16 @@ check_pq_snapshot_validity(void)
     write_pq_snapshot("validity.example.com", "validity.example.com",
                       "validity.example.com");
     owner_fault = NGX_ERROR;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_AGAIN);
     owner_fault = NGX_DECLINED;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_DECLINED);
     owner_fault = NGX_OK;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_OK);
     remove_pq_snapshot("validity.example.com");
     ngx_worker = 0;
@@ -2100,14 +2184,17 @@ check_pq_snapshot_validity(void)
     /* A store key that cannot name a snapshot path is deterministic. */
     seg.data = (u_char *) ".hidden";
     seg.len = sizeof(".hidden") - 1;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_ABORT);
     seg.data = (u_char *) "a/b";
     seg.len = sizeof("a/b") - 1;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_ABORT);
     seg.len = 0;
-    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, cycle.log)
+    CHECK(ngx_autocert_pq_snapshot_validity(&rt, &seg, &nb, &na, NULL, NULL,
+                                           cycle.log)
           == NGX_ABORT);
 
     puts("PASS PQ snapshot validity: absent, valid, bad mode, malformed time, other identifier, symlink, socket, mode 000, unstorable key");
@@ -4607,6 +4694,67 @@ check_pq_trusts(void)
 #endif
 
 #if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+static void
+check_strict_alpn(void)
+{
+    ngx_shm_zone_t zone = { .shm = { .size = 256 * 1024, .log = cycle.log } };
+    ngx_connection_t connection = { .log = cycle.log };
+    ngx_str_t name = ngx_string(PQS);
+    ngx_str_t keyauth = ngx_string("fixture-token.test-thumbprint");
+    ngx_slab_pool_t *slab;
+    void *arena;
+    uint64_t publication;
+    SSL *ssl;
+    int index = ngx_autocert_alpn_conn_index;
+
+    CHECK(posix_memalign(&arena, ngx_pagesize, zone.shm.size) == 0);
+    ngx_memzero(arena, zone.shm.size);
+    zone.shm.addr = arena;
+    slab = arena;
+    slab->addr = zone.shm.addr;
+    slab->end = slab->addr + zone.shm.size;
+    slab->min_shift = 3;
+    CHECK(ngx_shmtx_create(&slab->mutex, &slab->lock, NULL) == NGX_OK);
+    ngx_slab_init(slab);
+    CHECK(ngx_autocert_alpn_init_zone(&zone, NULL) == NGX_OK);
+    CHECK(ngx_autocert_alpn_publish_answer(&zone, &name, &keyauth, cycle.log,
+                                          0, &publication) == NGX_OK);
+
+    connection.pool = ngx_create_pool(4096, cycle.log);
+    CHECK(connection.pool != NULL);
+    ssl = SSL_new(ssl_ctx);
+    CHECK(ssl != NULL && SSL_set_tlsext_host_name(ssl, PQS) == 1);
+    CHECK(SSL_set_ex_data(ssl, ngx_ssl_connection_index, &connection) == 1);
+    ngx_autocert_alpn_conn_index = SSL_get_ex_new_index(0, NULL, NULL, NULL,
+                                                       NULL);
+    CHECK(ngx_autocert_alpn_conn_index >= 0);
+    CHECK(SSL_set_ex_data(ssl, ngx_autocert_alpn_conn_index, &connection) == 1);
+    ctx.alpn_zone = &zone;
+
+    vhost.pq_load = NGX_AUTOCERT_PQ_SERVE_AUTO;
+    check_step = "auto serves an ordinary ALPN challenge";
+    CHECK(ngx_http_autocert_cert_cb(ssl, &vhost) == 1);
+    CHECK(ngx_autocert_alpn_release(&zone, &name, publication) == NGX_OK);
+    CHECK(ngx_autocert_alpn_publish_answer(&zone, &name, &keyauth, cycle.log,
+                                          1, &publication) == NGX_OK);
+    check_step = "auto refuses a strict ALPN challenge";
+    CHECK(ngx_http_autocert_cert_cb(ssl, &vhost) == 0);
+    vhost.pq_load = NGX_AUTOCERT_PQ_SERVE_REQUIRE;
+    check_step = "require serves a strict ALPN challenge";
+    CHECK(ngx_http_autocert_cert_cb(ssl, &vhost) == 1);
+    CHECK(ngx_autocert_alpn_release(&zone, &name, publication) == NGX_OK);
+
+    ctx.alpn_zone = NULL;
+    ngx_autocert_alpn_conn_index = index;
+    vhost.pq_load = NGX_AUTOCERT_PQ_SERVE_AUTO;
+    SSL_free(ssl);
+    ngx_destroy_pool(connection.pool);
+    free(zone.shm.addr);
+    check_step = NULL;
+    puts("PASS ALPN challenge eligibility");
+}
+
+
 static ngx_int_t
 strict_consumer(SSL *ssl, void *arg)
 {
@@ -4623,17 +4771,19 @@ strict_consumer(SSL *ssl, void *arg)
 
 
 static void
-check_pq_strict_callback(ngx_autocert_slot_t *slot)
+check_pq_strict_callback(ngx_autocert_pq_variant_t *pv)
 {
     static const struct {
         const char *label;
         ngx_int_t verdict;
-        int accepted, bad_key;
+        int accepted, bad_key, proven;
     } cases[] = {
-        { "strict consumer NGX_ERROR", NGX_ERROR, 0, 0 },
-        { "strict consumer NGX_OK", NGX_OK, 0, 0 },
-        { "strict consumer NGX_DECLINED", NGX_DECLINED, 1, 0 },
-        { "strict standalone install failure", NGX_DECLINED, 0, 1 },
+        { "strict consumer NGX_ERROR", NGX_ERROR, 0, 0, 1 },
+        { "strict consumer NGX_OK", NGX_OK, 0, 0, 1 },
+        { "strict consumer NGX_DECLINED", NGX_DECLINED, 1, 0, 1 },
+        { "strict standalone install failure", NGX_DECLINED, 0, 1, 1 },
+        { "strict standalone rejects unproven provenance",
+          NGX_DECLINED, 0, 0, 0 },
     };
     struct sockaddr peer = { .sa_family = AF_INET };
     ngx_listening_t listener = { .type = SOCK_STREAM };
@@ -4641,6 +4791,8 @@ check_pq_strict_callback(ngx_autocert_slot_t *slot)
         .log = &connection_log, .listening = &listener, .sockaddr = &peer
     };
     SSL *ssl;
+    ngx_autocert_slot_t *slot = &pv->slot;
+    unsigned proven = pv->proven;
     EVP_PKEY *good = slot->key;
     EVP_PKEY *wrong = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
     unsigned i;
@@ -4656,13 +4808,15 @@ check_pq_strict_callback(ngx_autocert_slot_t *slot)
         check_step = cases[i].label;
         ngx_autocert_cert_cb_next_arg = &verdict;
         slot->key = cases[i].bad_key ? wrong : good;
+        pv->proven = cases[i].proven;
         pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_CA));
         ssl = SSL_new(ssl_ctx);
         CHECK(ssl != NULL && SSL_set_tlsext_host_name(ssl, PQS) == 1);
         CHECK(SSL_set_ex_data(ssl, ngx_ssl_connection_index, &connection) == 1);
         CHECK(ngx_http_autocert_cert_cb(ssl, &vhost) == cases[i].accepted);
         CHECK(verdict == NGX_AGAIN);
-        CHECK(fake_version_calls == (cases[i].verdict == NGX_DECLINED ? 1U : 0U));
+        CHECK(fake_version_calls
+              == (cases[i].verdict == NGX_DECLINED && cases[i].proven ? 1U : 0U));
         if (cases[i].accepted) {
             CHECK(SSL_get_certificate(ssl) == slot->cert);
             CHECK(pqs_certs(ssl) == 1);
@@ -4679,6 +4833,7 @@ check_pq_strict_callback(ngx_autocert_slot_t *slot)
     ngx_autocert_cert_cb_next_cycle = NULL;
     ngx_autocert_cert_cb_next = NULL;
     slot->key = good;
+    pv->proven = proven;
     EVP_PKEY_free(wrong);
     vhost.pq_load = NGX_AUTOCERT_PQ_SERVE_AUTO;
     pqs_client(0, NULL, 0, NULL);
@@ -5082,7 +5237,8 @@ check_pq_select(void)
     ERR_clear_error();
     check_step = NULL;
 #if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
-    check_pq_strict_callback(&c->pq[0].slot);
+    check_pq_strict_callback(&c->pq[0]);
+    check_strict_alpn();
 #endif
     pqs_client(TLS1_3_VERSION, pqs_offer_pq, 2, pqs_cas(PQS_ROOT));
     SSL_free(pqs_serve("select: mldsa65, the intermediate's issuer", PQS, 1));
@@ -7900,6 +8056,7 @@ int main(void)
     check_pq_admit();
     check_pq_identifier();
     check_pq_snapshot_validity();
+    check_pq_snapshot_provenance();
     check_pq_warm();
     check_pq_loadcap();
     check_deferred_second();
