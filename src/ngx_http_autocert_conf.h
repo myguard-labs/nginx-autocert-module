@@ -401,6 +401,7 @@ typedef struct {
      * driver. NULL unless autocert is enabled and a location uses the
      * directive. */
     ngx_shm_zone_t  *metrics_zone;
+    ngx_shm_zone_t  *metrics_cert_zone; /* completed handshake variants */
     ngx_uint_t       metrics;       /* a location has autocert_metrics */
 
     /* M10b test-only seed: autocert_test_alpn <domain> <keyauth>; the helper

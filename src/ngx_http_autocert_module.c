@@ -7009,6 +7009,11 @@ ngx_http_autocert_add_zones(ngx_conf_t *cf,
             return NGX_ERROR;
         }
         amcf->metrics_zone->init = ngx_autocert_metrics_init_zone;
+        if (ngx_autocert_metrics_cert_zone(cf, &amcf->metrics_cert_zone)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
     }
 
     /*

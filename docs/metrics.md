@@ -103,6 +103,7 @@ runtime; `key_type` is one of `p256`, `p384`, `rsa2048`, `rsa3072`, `rsa4096`.
 | `autocert_pqc_servers` | `mode`, `key_exchange` | Managed HTTPS server blocks with this `autocert_pqc` mode and configured key exchange status. This is the configuration, not a handshake. |
 | `autocert_pqc_ca_groups` | `certificates` | CA groups by post-quantum certificate order status. |
 | `autocert_tls_handshakes_total` | `group`, `authentication` | Completed handshakes on managed servers. `group` is `hybrid`, `pq`, `classical` or `other`; `authentication` is `mldsa`, `ecdsa`, `rsa`, `resumed` or `other`. A resumption with accepted early data counts when that data is accepted. |
+| `autocert_tls_certificate_variants_total` | `variant` | Completed handshakes by observed certificate variant on managed servers. Values are `classical`, `standalone`, `alternate-1`, `alternate-2`, `none` (resumption), and `unknown`. |
 | `autocert_runtime_requests` | `state` | Runtime registry size by state: `requested`, `pending`, `issued`, `failed`, `denied`. Present while the registry is active. |
 | `autocert_runtime_request_state` | `name`, `state` | One series per runtime name, value `1`. |
 | `autocert_runtime_request_failures` | `name` | Consecutive failed orders since the name's last issuance. |
@@ -111,16 +112,17 @@ runtime; `key_type` is one of `p256`, `p384`, `rsa2048`, `rsa3072`, `rsa4096`.
 
 ### Post-quantum status
 
-These series answer four different questions:
+Use these series to compare configuration, handshakes, storage, and ACME activity.
 
 | Question | Series |
 |---|---|
 | What is a server configured to do? | `autocert_pqc_servers` |
 | What did handshakes really negotiate? | `autocert_tls_handshakes_total` |
+| Which certificate variant did the handshake serve? | `autocert_tls_certificate_variants_total` |
 | Which certificate variants are stored? | `autocert_certificate_status` (classical, by `key_type`), `autocert_pq_certificate_status` (ML-DSA standalone) |
 | How do ACME post-quantum orders go? | `autocert_pqc_ca_groups`, `autocert_pq_orders_total` |
 
-Every label of the three `autocert_pqc_*` and `autocert_tls_*` series comes
+Every label of the `autocert_pqc_*` and `autocert_tls_*` series comes
 from a fixed list; none holds a server name, an SNI value or a group a client
 made up.
 
@@ -146,6 +148,9 @@ Telling order and certificate states apart:
 | The stored certificate is stale | `status="valid"` with an `autocert_pq_certificate_expiry_timestamp_seconds` (classical: `autocert_certificate_expiry_timestamp_seconds`) below `time()` | |
 
 An order parked for a long CA wait also logs `waiting for the CA until`.
+An alternate download can return HTTP 202 after the standalone was published.
+The order counter advances once the alternates settle. A quarantined alternate
+can coexist with a successful order and a valid standalone.
 
 The handshake counters exist with OpenSSL 3.0 or later. They count each
 completed handshake once, including resumed ones (`authentication="resumed"`),
@@ -155,6 +160,14 @@ Resumptions with a fresh exchange report that exchange's group class.
 The counters attribute handshakes to the server selected by SNI and count
 managed servers only. They survive a reload and start at 0 when the server
 restarts.
+
+The variant counter uses the TLS library's selected private key to identify
+the loaded snapshot without exporting any key or certificate data. A bootstrap
+certificate, a certificate supplied by another module, or an unavailable
+selection has `variant="unknown"`. The packaged credential backend can report
+negotiated alternates. Backends without per-connection credentials can report
+only the classical and standalone snapshots selected through the ordinary
+certificate slots.
 
 A runtime name that a configured wildcard covers is served from the wildcard's
 certificate, so it gets no `autocert_certificate_*` series of its own; its

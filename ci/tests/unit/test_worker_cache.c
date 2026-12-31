@@ -840,6 +840,14 @@ cache_signature_info(X509 *x, int *md, int *pk, int *bits, uint32_t *flags)
 /* Exercise strict selection in this private copy of the serve callback. */
 #define NGX_AUTOCERT_REQUIRE_STANDALONE_TEST 1
 #include "../../../src/ngx_autocert_serve.c"
+
+void
+ngx_autocert_metrics_tag_key(EVP_PKEY *key, ngx_uint_t variant)
+{
+    /* The cache fixture has no metrics location. */
+    (void) key;
+    (void) variant;
+}
 _Static_assert(PQ_HEAD == NGX_AUTOCERT_PQ_PREFIX_LEN, "PQ_HEAD is stale");
 #undef SSL_new
 #undef X509_cmp_current_time

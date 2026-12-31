@@ -149,6 +149,17 @@ ngx_autocert_hs_auth_name(ngx_uint_t auth)
 }
 
 
+enum {
+    NGX_AUTOCERT_HS_CERT_UNKNOWN = 0,
+    NGX_AUTOCERT_HS_CERT_NONE,
+    NGX_AUTOCERT_HS_CERT_CLASSICAL,
+    NGX_AUTOCERT_HS_CERT_STANDALONE,
+    NGX_AUTOCERT_HS_CERT_ALTERNATE_1,
+    NGX_AUTOCERT_HS_CERT_ALTERNATE_2,
+    NGX_AUTOCERT_HS_NCERTS
+};
+
+
 /* The class of a TLS group name as the library spells it; NULL is "other". */
 static ngx_inline ngx_uint_t
 ngx_autocert_hs_group(const char *name)

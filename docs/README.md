@@ -349,7 +349,7 @@ Details: [ci.md](ci.md).
 | Store | A Linux file system without directory exchange defers renewals | [Store](runtime.md#store-layout-and-crash-safety) |
 | Store | Weaker crash guarantees on FreeBSD and Windows | [Store](runtime.md#store-layout-and-crash-safety) |
 | Keys | Not encrypted on disk; readable by `root`, the worker user and every module in nginx | [Security](security.md#what-is-not-protected) |
-| Metrics | The number of entries is capped; counters start again after a restart | [Metrics](runtime.md#metrics) |
+| Metrics | Capped per-name entries and fixed handshake labels; counters reset on restart | [Metrics](metrics.md#post-quantum-status) |
 | `master_process off` | No issuance after a reload until a restart | [Processes](runtime.md#processes) |
 | Platforms | FreeBSD on amd64 only; Windows x64 with static linking only | [Operating systems](platforms.md#operating-systems) |
 | TLS library | OpenSSL 3.0.0 or later; other libraries are not built in CI | [TLS libraries](platforms.md#tls-libraries) |

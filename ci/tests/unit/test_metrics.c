@@ -1701,12 +1701,13 @@ test_label_values(void)
           "openssl-conf-groups require-groups-enforced no-threads "
           "mixed-server-modes " },
         { "group", " hybrid pq classical other " },
-        { "authentication", " mldsa ecdsa rsa resumed other " }
+        { "authentication", " mldsa ecdsa rsa resumed other " },
+        { "variant", " unknown none classical standalone alternate-1 alternate-2 " }
     };
 
     char                             *b, *p, *q, *eol, label[32], value[100];
     int                               used;
-    size_t                            len, i, j, seen[11];
+    size_t                            len, i, j, seen[sizeof(fixed) / sizeof(fixed[0])];
     ngx_uint_t                        bad;
     ngx_autocert_metrics_cert_t       c[2];
     ngx_autocert_metrics_pq_t         pq[1];
@@ -1744,6 +1745,7 @@ test_label_values(void)
     s.nrt = 1;
     s.rt_active = 1;
     s.hs_active = 1;
+    s.hs_certs_active = 1;
     for (i = 0; i < NGX_AUTOCERT_PQC_NMODES; i++) {
         for (j = 0; j < NGX_AUTOCERT_PQC_NREASONS; j++) {
             s.pqc_servers[i][j] = 1;
@@ -1827,6 +1829,11 @@ test_pqc_render(void)
     s.hs_active = 1;
     s.hs[NGX_AUTOCERT_HS_CLASSICAL][NGX_AUTOCERT_HS_ECDSA] = 7;
     s.hs[NGX_AUTOCERT_HS_HYBRID][NGX_AUTOCERT_HS_MLDSA] = 3;
+    s.hs_certs_active = 1;
+    s.hs_certs[NGX_AUTOCERT_HS_CERT_STANDALONE] = 2;
+    s.hs_certs[NGX_AUTOCERT_HS_CERT_ALTERNATE_1] = 1;
+    s.hs_certs[NGX_AUTOCERT_HS_CERT_NONE] = 4;
+    s.hs_certs[NGX_AUTOCERT_HS_CERT_UNKNOWN] = 5;
 
     b = render(&s, &len);
     CHECK(b != NULL, "pqc: measure == write");
@@ -1835,7 +1842,8 @@ test_pqc_render(void)
     }
 
     CHECK(check_exposition(b, len)
-          == 2 + 2 + 1 + NGX_AUTOCERT_HS_NGROUPS * NGX_AUTOCERT_HS_NAUTHS,
+          == 2 + 2 + 1 + NGX_AUTOCERT_HS_NGROUPS * NGX_AUTOCERT_HS_NAUTHS
+             + NGX_AUTOCERT_HS_NCERTS,
           "pqc: strict exposition, a fixed series count");
     CHECK(strstr(b, "autocert_pqc_servers{mode=\"auto\","
                  "key_exchange=\"hybrid-groups-configured\"} 2\n") != NULL,
@@ -1855,6 +1863,16 @@ test_pqc_render(void)
     CHECK(strstr(b, "autocert_tls_handshakes_total{group=\"hybrid\","
                  "authentication=\"ecdsa\"} 0\n") != NULL,
           "pqc: hybrid exchange is not ML-DSA authentication");
+    CHECK(strstr(b, "autocert_tls_certificate_variants_total{variant=\"standalone\"} 2\n")
+          != NULL, "pqc: distinct standalone variant");
+    CHECK(strstr(b, "autocert_tls_certificate_variants_total{variant=\"alternate-1\"} 1\n")
+          != NULL, "pqc: distinct selected alternate variant");
+    CHECK(strstr(b, "autocert_tls_certificate_variants_total{variant=\"alternate-2\"} 0\n")
+          != NULL, "pqc: unused alternate variant starts at zero");
+    CHECK(strstr(b, "autocert_tls_certificate_variants_total{variant=\"none\"} 4\n")
+          != NULL, "pqc: resumption sends no fresh certificate");
+    CHECK(strstr(b, "autocert_tls_certificate_variants_total{variant=\"unknown\"} 5\n")
+          != NULL, "pqc: unknown variant is distinct from resumption");
     free(b);
 
     /* A library that cannot name the group counts nothing. */
@@ -1862,6 +1880,8 @@ test_pqc_render(void)
     b = render(&s, &len);
     CHECK(b != NULL && strstr(b, "autocert_tls_handshakes") == NULL,
           "pqc: unsupported provider has no handshake series");
+    CHECK(b != NULL && strstr(b, "autocert_tls_certificate_variants") == NULL,
+          "pqc: unsupported provider has no variant series");
     free(b);
 
     /* Every cell at once stays strict text. */

@@ -2361,7 +2361,7 @@ def classical_tls(path, ca, chain):
             )
 
 
-def pq_store_due(snapshot):
+def pq_store_due(snapshot, *, expires=None):
     """PQC-11a: age the stored header into its renewal window.
 
     A new generation no longer re-orders a fresh snapshot; a test that needs
@@ -2369,11 +2369,12 @@ def pq_store_due(snapshot):
     validity changes (L = 2d + 1h, 1h left, W = 16h20m). Returns the digest.
     """
     now = int(time.time())
+    expires = now + 3600 if expires is None else expires
     aged = pq_snapshot_rebuild(
         snapshot.read_bytes(),
         not_before=pq_renew_stamp(now - 2 * PQ_RENEW_DAY),
-        not_after=pq_renew_stamp(now + 3600),
-        chain_not_after=pq_renew_stamp(now + 3600),
+        not_after=pq_renew_stamp(expires),
+        chain_not_after=pq_renew_stamp(expires),
     )
     snapshot.write_bytes(aged)
     return sha256(aged)
@@ -3069,7 +3070,9 @@ class PQLandmarkFixture:
         )  # fmt: skip
 
 
-def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, other):
+def check_pq_tai(
+    path, sock, off_sock, log, ca, proc, snapshot, standalone, classic, other
+):
     """Run only with the registered shared package server and pinned test CLI."""
     issuer_pem, leaf_pem, leaf_key = standalone
     trusted = path / "tai-trusted.pem"
@@ -3089,6 +3092,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         label,
         expected,
         *args,
+        variant=None,
         name=NAME,
         listener=sock,
         signature="ecdsa_secp384r1_sha384",
@@ -3103,6 +3107,9 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
             "-no-CAstore", "-sigalgs", f"mldsa65:{PQ_SELECT_SIGALGS}", *args,
         ]  # fmt: skip
         cmd += ["-noservername"] if name is None else ["-servername", name]
+        before = None
+        if variant is not None:
+            before = tls_variants(path)
         result = subprocess.run(
             cmd, input=b"", capture_output=True, timeout=10, check=False
         )
@@ -3138,6 +3145,23 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
             ], label
         assert "Verify return code: 0 (ok)" in notes, notes
         assert f"Peer signature type: {signature}" in notes, notes
+        if before is not None:
+            expected_variants = {**before, variant: before[variant] + 1}
+
+            def variant_recorded():
+                # The client can exit before nginx processes TLS Finished.
+                actual = tls_variants(path)
+                if actual == before:
+                    return False
+                assert actual == expected_variants, (
+                    f"{label}: served variant {actual}, want {expected_variants}"
+                )
+                return True
+
+            wait_for(
+                variant_recorded, proc, ca, log,
+                f"{label}: served variant {variant} was not recorded",
+            )  # fmt: skip
         print(
             f"PASS pq-tai {label}: leaf SHA-256={observed}, verify=0, sig={signature}"
         )
@@ -3157,6 +3181,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         "-request-tais",
         landmark_tai,
         *fixture.trust(subtrees),
+        variant="alternate-1",
         signature="mldsa65",
     )
     client(
@@ -3164,6 +3189,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         standalone_der,
         "-request-tais",
         standalone_tai,
+        variant="standalone",
         signature="mldsa65",
     )
     client(
@@ -3172,10 +3198,11 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         "-request-tais",
         f"{standalone_tai},{landmark_tai}",
         *fixture.trust(subtrees),
+        variant="alternate-1",
         signature="mldsa65",
     )
-    client("no-TAI", classic)
-    client("unmatched-TAI", classic, "-request-tais", "32473.3")
+    client("no-TAI", classic, variant="classical")
+    client("unmatched-TAI", classic, "-request-tais", "32473.3", variant="classical")
     client(
         "unmatched-TAI-issuer-fallback",
         standalone_der,
@@ -3183,6 +3210,7 @@ def check_pq_tai(path, sock, off_sock, log, ca, snapshot, standalone, classic, o
         "32473.3",
         "-requestCAfile",
         str(issuer_pem),
+        variant="standalone",
         signature="mldsa65",
     )
     client(
@@ -3648,8 +3676,8 @@ def check_pq_select(path, ca, nginx_args, proc):
         time.sleep(1.1)
         if os.environ.get("PQC_TEST_TAI") == "1":
             check_pq_tai(
-                path, sock, off_sock, log, ca, valid, (issuer_pem, leaf_pem, leaf_key),
-                classic, pem_der(other_chain),
+                path, sock, off_sock, log, ca, child, valid,
+                (issuer_pem, leaf_pem, leaf_key), classic, pem_der(other_chain),
             )  # fmt: skip
         assert not ca.failures, ca.failures
     finally:
@@ -7074,6 +7102,30 @@ def check_pq_handover(ca, start, verify_publication, chain, first_trust):
         "renewal did not reach the late alternate-1",
     )
     assert ca.orders[4]["alt1_at_wait"] == old_first
+    metrics = pq_metrics(ca.path)
+    check_pq_order_metrics(metrics, success=0, failure=0, completed=False)
+    assert (
+        metrics[f'autocert_pq_certificate_status{{name="{NAME}",status="valid"}}'] == 1
+    )
+    expiry = f'autocert_pq_certificate_expiry_timestamp_seconds{{name="{NAME}"}}'
+    assert metrics[expiry] > time.time(), metrics[expiry]
+
+    # The standalone is published, but keep the order parked at the alternate
+    # until both the fresh and stale snapshot scrapes have completed.
+    fresh = standalone.read_bytes()
+    expired = int(time.time()) - 10
+    try:
+        pq_store_due(standalone, expires=expired)
+        stale = pq_metrics(ca.path)
+        check_pq_order_metrics(stale, success=0, failure=0, completed=False)
+        valid = f'autocert_pq_certificate_status{{name="{NAME}",status="valid"}}'
+        assert stale[valid] == 1 and stale[expiry] == expired, (
+            stale[valid],
+            stale[expiry],
+        )
+    finally:
+        standalone.write_bytes(fresh)
+
     loaded = 'loaded PQ alternate-{} snapshot for "' + NAME + '"'
     classical_tls(late_sock, ca, chain)
     wait_for(
@@ -7101,6 +7153,7 @@ def check_pq_handover(ca, start, verify_publication, chain, first_trust):
     )
     notes = late_log.read_text()
     assert f'PQ alternate 2 for "{NAME}" is not usable; quarantined' in notes
+    check_pq_order_metrics(pq_metrics(ca.path), success=1, failure=0, completed=True)
     assert ca.orders[4]["alt2_at_poll"] == old_second
     assert sha256(second.read_bytes()) == old_second
     assert check_pq_snapshot(ca, first, 4, *first_trust, alternate=1) != old_first
@@ -7348,6 +7401,19 @@ def check_pq_download(scenario, log, proc, ca, hashes):
         assert PQ_VALIDATED not in notes
     if not mtc:
         assert PQ_REJECTED[scenario] in notes, notes[-2500:]
+        if scenario == "pq-truncated":
+            metrics = pq_metrics(ca.path)
+            check_pq_order_metrics(metrics, success=0, failure=1, completed=True)
+            assert (
+                metrics[
+                    f'autocert_pq_certificate_status{{name="{NAME}",status="unusable"}}'
+                ]
+                == 1
+            )
+            assert (
+                f'autocert_pq_certificate_expiry_timestamp_seconds{{name="{NAME}"}}'
+                not in metrics
+            )
     elif not verify:
         # The no-MTC control: a corrupt, wrong-CA, out-of-range, unanchored
         # or FIFO-anchored proof passes unverified, with the upgrade warning.
@@ -7938,25 +8004,68 @@ def mismatched_ec_private(pem):
     return header + b"\n" + body + b"\n" + footer + b"\n"
 
 
-def fetch_key_authorization(path, token, name):
+def unix_http_get(sock, uri, name):
     import http.client
-    import socket
 
     class UnixHTTP(http.client.HTTPConnection):
         def connect(self):
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self.sock.settimeout(5)
-            self.sock.connect(str(path / "http.sock"))
+            self.sock.connect(str(sock))
 
     connection = UnixHTTP(name, timeout=5)
     try:
-        connection.request("GET", f"/.well-known/acme-challenge/{token}")
+        connection.request("GET", uri)
         response = connection.getresponse()
         body = response.read()
     finally:
         connection.close()
     assert response.status == 200, (response.status, body[:200])
     return body.decode("ascii")
+
+
+def fetch_key_authorization(path, token, name):
+    return unix_http_get(
+        path / "http.sock", f"/.well-known/acme-challenge/{token}", name
+    )
+
+
+def pq_metrics(path):
+    body = unix_http_get(path / "metrics.sock", "/metrics", NAME)
+    return {
+        label: int(value)
+        for label, value in (
+            line.rsplit(" ", 1)
+            for line in body.splitlines()
+            if not line.startswith("#")
+        )
+    }
+
+
+def tls_variants(path):
+    prefix = 'autocert_tls_certificate_variants_total{variant="'
+    observed = {
+        label[len(prefix) : -2]: value
+        for label, value in pq_metrics(path).items()
+        if label.startswith(prefix)
+    }
+    assert set(observed) == {
+        "unknown",
+        "none",
+        "classical",
+        "standalone",
+        "alternate-1",
+        "alternate-2",
+    }, observed
+    return observed
+
+
+def check_pq_order_metrics(metrics, *, success, failure, completed):
+    for result, want in (("success", success), ("failure", failure), ("declined", 0)):
+        label = f'autocert_pq_orders_total{{name="{NAME}",result="{result}"}}'
+        assert metrics[label] == want, f"{label}: got {metrics[label]}, want {want}"
+    stamp = f'autocert_pq_last_order_timestamp_seconds{{name="{NAME}"}}'
+    assert (stamp in metrics) == completed, stamp
 
 
 class MldsaHandler(Handler):
@@ -12306,6 +12415,12 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
     primary_names = NAME if scenario == "mixed-policy" else " ".join(ca.names)
     if scenario == "ari-chain-due-first":
         primary_names = f"{OTHER} {THIRD}"  # check_ari_chain adds NAME
+    metrics = (
+        f"server {{ listen unix:{path}/metrics.sock;"
+        " location = /metrics { autocert_metrics; } }"
+        if scenario in {"pq-select", "pq-truncated", *ALT_STORE_CASES}
+        else ""
+    )
     config.write_text(
         f"""
 daemon off;
@@ -12330,6 +12445,7 @@ http {{
     }}
     {shared_server}
     {other_server}
+    {metrics}
 }}
 """,
         encoding="ascii",
