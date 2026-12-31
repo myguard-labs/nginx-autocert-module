@@ -458,20 +458,24 @@ ML-DSA order.
 certificate. A PQC order that fails does not replace the classical certificate
 and does not add to its hold.
 
-| `autocert_pqc` | Effect |
+|`autocert_pqc`|Effect|
 |---|---|
-| `auto` (default) | Prefers `X25519MLKEM768` for TLS 1.3, unless `openssl.cnf` sets the groups. Classical clients can still connect. |
-| `off` | The PQC features of the module are disabled. Groups that the library or the operator enabled stay on. |
-| `hybrid` | Like `auto`, but also replaces groups set in `openssl.cnf`. |
-| `require` | `nginx -t` fails for managed servers, because strict PQC cannot be enforced in a normal build. |
+|`auto` (default)|Prefer hybrid and preserve system groups. Classical fallback.|
+|`off`|Disable module PQC policy. Keep library and operator groups.|
+|`hybrid`|Prefer hybrid and replace system groups. Classical fallback.|
+|`require`|Local test builds only. Ordinary builds reject managed servers.|
 
 Rules:
 
 - `require` must never fall back to classical for a managed certificate. This is
   why it is refused when it cannot be enforced.
-- An `ssl_ecdh_curve` other than `auto`, or `ssl_conf_command Groups`,
-  `Curves` or `ECDHParameters`, must win over `auto` and `hybrid`.
+- A server-level `autocert_pqc` overrides the `http` value. A non-`auto`
+  `ssl_ecdh_curve`, or `ssl_conf_command Groups`, `Curves` or
+  `ECDHParameters`, wins over `auto` and `hybrid`, including when inherited.
   `ECDHParameters automatic` and `+automatic` set no group and do not count.
+  `auto` preserves groups from `openssl.cnf`; `hybrid` replaces those groups.
+  If the library cannot provide the hybrid, `auto` logs a notice and `hybrid`
+  warns; both keep the library's groups. `off` leaves all groups untouched.
 - A PQC order has a lower priority than an ordinary renewal. While it waits on a
   timer it must release the order slot, and it must not send a second `newOrder`
   when it goes on (`ngx_autocert_order_pause`).
@@ -484,6 +488,48 @@ setting needs. `hybrid` without `X25519MLKEM768` only warns, and `auto` only
 logs a notice. When a server has `autocert on`, each load of the configuration
 logs what the library offers (`ngx_http_autocert_log_tls_report`; the probe is
 `src/ngx_autocert_tls_caps.c`).
+
+Check a configuration before reloading it. For example, with the module already
+loaded by the normal nginx configuration:
+
+```sh
+sudo nginx -t -c /etc/nginx/nginx.conf &&
+    sudo nginx -s reload -c /etc/nginx/nginx.conf
+```
+
+The test checks configuration and backend capabilities. The module's notice
+and `autocert_pqc_servers` report configured mode and key-exchange status.
+Use handshake telemetry and a compatible client to confirm negotiation.
+For a disposable static candidate built against a backend offering
+`X25519MLKEM768`, these config-only fixture cases exercise the modes and
+inheritance. Set `SERVER_BIN` to that candidate. The fixture creates its own
+local certificate and store and runs `nginx -t`.
+
+```sh
+export SERVER_BIN=/absolute/path/to/nginx
+export PQC_POLICY_STATIC=1 PQC_POLICY_HYBRID=1
+PQC_POLICY_CASE=explicit-auto ci/tests/e2e/pqc-policy.sh
+PQC_POLICY_CASE=server-hybrid ci/tests/e2e/pqc-policy.sh
+PQC_POLICY_CASE=report-all-off ci/tests/e2e/pqc-policy.sh
+PQC_POLICY_CASE=inherited-require-fails-closed ci/tests/e2e/pqc-policy.sh
+PQC_POLICY_CASE=unknown-mode ci/tests/e2e/pqc-policy.sh
+```
+
+The last two cases pass when the ordinary build rejects the configurations.
+The [local fixture guide](../ci/pqc/README.md#experimental-local-pqc-fixture)
+describes the pinned OpenSSL backend. The
+[TLS group fixture](../ci/pqc/README.md#tls-groups-on-real-vhosts) covers the
+distro OpenSSL policy. The [hosted Deep PQC run](https://github.com/myguard-labs/nginx-autocert-module/actions/runs/53047492506)
+records the exact backends and the passing fixture and package jobs. These
+checks use local certificates and loopback services.
+
+Keep `require` in local test builds until production acceptance (PQC-18b).
+The key-exchange fixture uses `AUTOCERT_TEST=1` and
+`AUTOCERT_TEST_PQC_REQUIRE=1`. Authentication fixtures use a separate opt-in.
+Production acceptance needs published packages built against `libssl-myguard4`,
+a production CA with a proven PQ validator, and tests on those packages. Public
+landmark coverage (PQC-20b) needs a staging CA that offers landmark-relative
+certificates and a browser release that can test them.
 
 **PQC certificates (experimental).** The directives `autocert_pqc_profile`,
 `autocert_pqc_account_rollover` and `autocert_pqc_mtc_ca` exist only in a module
@@ -500,6 +546,22 @@ algorithm, every stored certificate of the other one is due at once.
 - A CA that declines the profile is not asked again for that name for 12 hours.
   When its directory does not list the profile, the log says so at `notice`,
   with the CA and the profile.
+
+Check the served certificate's expiry through the same certificate inspection
+and monitoring used for classical certificates. For a local PEM copy, for
+example, check whether it expires within the next 30 days. A zero exit status
+means the certificate has more than 30 days left before expiry.
+
+```sh
+openssl x509 -in /path/to/certificate.pem -noout -checkend 2592000
+```
+
+PQ renewal follows the stored certificate lifetime and ARI. Keep alerts for
+expiry and failed renewal. To roll back PQ issuance, verify that the classical
+certificate is available, remove the `autocert_pqc_profile` for the affected CA
+and keep the classical certificate store. If you also need to turn off the
+module's hybrid preference, set `autocert_pqc off;` at server scope. Library and
+operator group settings still apply. Run `nginx -t` before reload.
 
 Limits:
 
