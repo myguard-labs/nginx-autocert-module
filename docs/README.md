@@ -76,7 +76,7 @@ The parts, each in its own file:
 | [issuance.md](issuance.md) | Challenges, DNS hooks, retries, renewal information, account keys, post-quantum certificates, OCSP and revocation |
 | [security.md](security.md) | Trust boundaries, and what is not protected |
 | [platforms.md](platforms.md) | Operating systems, nginx and Angie, compilers, TLS libraries |
-| [ci.md](ci.md) | Each workflow: what it proves, when it runs, whether it blocks a merge |
+| [ci.md](ci.md) | Workflow checks, merge gates and [required PQC fixture coverage](ci.md#pqcyml) |
 
 Reference material: [API.md](API.md) for modules that ask for certificates,
 [metrics.md](metrics.md) for the metrics, [.github/CI.md](../.github/CI.md) for

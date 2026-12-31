@@ -264,6 +264,10 @@ documentation drift and sync stamps. Shared files under `.github/` carry a
 content hash (`ci/tools/sync-stamp.sh`) so that drift from the common project
 skeleton is visible.
 
+PQC CI aggregates completed-case manifests from each fixture shard and the
+separate package run in a terminal acceptance job. That job enforces required
+case completion and fails when the evidence is missing.
+
 ## Version pins
 
 | What | Pinned in |

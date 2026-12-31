@@ -23,6 +23,12 @@ module-order scenarios, and part 1 also runs every other fixture and build.
 Without it `run.sh` runs everything. `DEFAULT_SCENARIOS` in
 `test-module-order.py` is the only scenario list; the parts are computed from it,
 balanced by `SCENARIO_WEIGHTS`, and `test-shards.py` checks that they cover it.
+Each completed case is appended to its fixture manifest only after the actual
+functional run returns successfully. CI's terminal acceptance job checks the
+configured shard manifests and the independent package manifest. The fixture census
+is pinned by a sorted-name count and SHA-256 in `test-shards.py`; strict cases
+and package cases have explicit identities. Required mode fails when a manifest
+is absent or empty, and the checker includes an omitted `ari-429-hold` control.
 The `TIME` lines in a CI log give the figures for rebalancing. To change the
 shard count, edit the matrix in `.github/workflows/pqc.yml`.
 
