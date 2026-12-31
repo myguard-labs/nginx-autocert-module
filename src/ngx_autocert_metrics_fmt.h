@@ -314,6 +314,8 @@ typedef struct {
     ngx_uint_t                    hs_active;   /* handshakes are counted */
     uint64_t                      hs[NGX_AUTOCERT_HS_NGROUPS]
                                     [NGX_AUTOCERT_HS_NAUTHS];
+    ngx_uint_t                    hs_certs_active;
+    uint64_t                      hs_certs[NGX_AUTOCERT_HS_NCERTS];
 } ngx_autocert_metrics_snapshot_t;
 
 
@@ -908,6 +910,24 @@ ngx_autocert_metrics_render_pqc(ngx_autocert_metrics_out_t *out,
                              ngx_autocert_hs_auth_name(j));
             ngx_autocert_metrics_sample(out, "autocert_tls_handshakes_total",
                                         l, 2, (int64_t) s->hs[i][j]);
+        }
+    }
+
+    if (s->hs_certs_active) {
+        static const char *variants[NGX_AUTOCERT_HS_NCERTS] = {
+            "unknown", "none", "classical", "standalone",
+            "alternate-1", "alternate-2"
+        };
+
+        static const char family[] = "autocert_tls_certificate_variants_total";
+
+        ngx_autocert_metrics_family(out, family, "counter",
+            "Completed TLS handshakes by served certificate variant.");
+        l[0].name = "variant";
+        for (i = 0; i < NGX_AUTOCERT_HS_NCERTS; i++) {
+            l[0].value = ngx_autocert_metrics_str(variants[i]);
+            ngx_autocert_metrics_sample(out, family, l, 1,
+                (int64_t) s->hs_certs[i]);
         }
     }
 }

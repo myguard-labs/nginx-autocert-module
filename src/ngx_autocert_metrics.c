@@ -655,11 +655,50 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
 
 #if (NGX_AUTOCERT_HAVE_HANDSHAKE_STATUS)
 
+typedef struct {
+    ngx_atomic_t  variants[NGX_AUTOCERT_HS_NCERTS];
+} ngx_autocert_hs_certs_t;
+
+
+static int  ngx_autocert_hs_key_index = -1;
+
+
+static ngx_int_t
+ngx_autocert_hs_cert_init(ngx_shm_zone_t *zone, void *data)
+{
+    ngx_slab_pool_t  *shpool = (ngx_slab_pool_t *) zone->shm.addr;
+
+    (void) data;
+
+    if (shpool->data == NULL) {
+        shpool->data = ngx_slab_calloc(shpool,
+                                      sizeof(ngx_autocert_hs_certs_t));
+    }
+
+    return shpool->data != NULL ? NGX_OK : NGX_ERROR;
+}
+
+
+static ngx_autocert_hs_certs_t *
+ngx_autocert_hs_certs(ngx_shm_zone_t *zone)
+{
+    ngx_slab_pool_t  *shpool;
+
+    if (zone == NULL || zone->shm.addr == NULL) {
+        return NULL;
+    }
+
+    shpool = (ngx_slab_pool_t *) zone->shm.addr;
+    return shpool->data;
+}
+
+
 typedef void (*ngx_autocert_info_pt)(const SSL *ssl, int where, int ret);
 
 typedef struct {
     ngx_autocert_info_pt   next;    /* the callback this one wraps */
     ngx_shm_zone_t        *zone;
+    ngx_shm_zone_t        *cert_zone;
 } ngx_autocert_hs_watch_t;
 
 static int  ngx_autocert_hs_ctx_index = -1;
@@ -717,20 +756,45 @@ ngx_autocert_hs_negotiated_group(SSL *ssl, int reused)
 }
 
 
-/*
- * Runs for every handshake state change and records a counted handshake
- * with one atomic add. Only resumed TLS 1.3 handshakes probe the peer key.
+/* The shared credential backend returns the selected credential's borrowed
+ * key, as ordinary OpenSSL does for a selected legacy certificate slot.
+ * Looking at the key preserves the tag even if two variants use the same
+ * key material, without decoding the credential leaf or touching the cache.
  */
+static ngx_uint_t
+ngx_autocert_hs_cert_variant(SSL *ssl, int reused)
+{
+    EVP_PKEY          *key;
+    const ngx_uint_t  *variant;
+
+    if (reused) {
+        return NGX_AUTOCERT_HS_CERT_NONE;
+    }
+
+    if (ngx_autocert_hs_key_index == -1) {
+        return NGX_AUTOCERT_HS_CERT_UNKNOWN;
+    }
+
+    key = SSL_get_privatekey(ssl);
+    variant = key != NULL
+              ? EVP_PKEY_get_ex_data(key, ngx_autocert_hs_key_index) : NULL;
+
+    return variant != NULL ? *variant : NGX_AUTOCERT_HS_CERT_UNKNOWN;
+}
+
+
+/* Only the completion event updates the bounded shared counters. */
 static void
 ngx_autocert_hs_info(const SSL *ssl, int where, int ret)
 {
     SSL                           *s = (SSL *) ssl;
     int                            nid, reused;
     unsigned                       len;
-    ngx_uint_t                     group, auth;
+    ngx_uint_t                     group, auth, variant;
     const u_char                  *alpn;
     ngx_slab_pool_t               *shpool;
     ngx_autocert_hs_watch_t       *w;
+    ngx_autocert_hs_certs_t       *certs;
     ngx_autocert_metrics_table_t  *t;
 
     w = ngx_autocert_hs_forward(ssl, where, ret);
@@ -778,14 +842,87 @@ ngx_autocert_hs_info(const SSL *ssl, int where, int ret)
     shpool = (ngx_slab_pool_t *) w->zone->shm.addr;
     t = shpool->data;
     (void) ngx_atomic_fetch_add(&t->handshakes[group][auth], 1);
+
+    certs = ngx_autocert_hs_certs(w->cert_zone);
+    if (certs != NULL) {
+        variant = ngx_autocert_hs_cert_variant(s, reused);
+        (void) ngx_atomic_fetch_add(&certs->variants[variant], 1);
+    }
 }
 
 #endif
 
 
 ngx_int_t
+ngx_autocert_metrics_cert_zone(ngx_conf_t *cf, ngx_shm_zone_t **zone)
+{
+#if (NGX_AUTOCERT_HAVE_HANDSHAKE_STATUS)
+    int        marked;
+    ngx_str_t  name = ngx_string("autocert_metrics_tls_certificates");
+
+    *zone = ngx_shared_memory_add(cf, &name, 8 * ngx_pagesize,
+                                  &ngx_http_autocert_module);
+    if (*zone == NULL) {
+        return NGX_ERROR;
+    }
+
+    (*zone)->init = ngx_autocert_hs_cert_init;
+
+    if (ngx_autocert_hs_key_index == -1) {
+        marked = ERR_set_mark();
+        ngx_autocert_hs_key_index =
+            EVP_PKEY_get_ex_new_index(0, NULL, NULL, NULL, NULL);
+        if (marked) {
+            ERR_pop_to_mark();
+        } else {
+            ERR_clear_error();
+        }
+    }
+#else
+    (void) cf;
+    (void) zone;
+#endif
+
+    return NGX_OK;
+}
+
+
+void
+ngx_autocert_metrics_tag_key(EVP_PKEY *key, ngx_uint_t variant)
+{
+#if (NGX_AUTOCERT_HAVE_HANDSHAKE_STATUS)
+    static ngx_uint_t  tags[NGX_AUTOCERT_HS_NCERTS] = {
+        NGX_AUTOCERT_HS_CERT_UNKNOWN,
+        NGX_AUTOCERT_HS_CERT_NONE,
+        NGX_AUTOCERT_HS_CERT_CLASSICAL,
+        NGX_AUTOCERT_HS_CERT_STANDALONE,
+        NGX_AUTOCERT_HS_CERT_ALTERNATE_1,
+        NGX_AUTOCERT_HS_CERT_ALTERNATE_2
+    };
+
+    int  marked;
+
+    if (ngx_autocert_hs_key_index == -1) {
+        return;
+    }
+
+    marked = ERR_set_mark();
+    (void) EVP_PKEY_set_ex_data(key, ngx_autocert_hs_key_index, &tags[variant]);
+    if (marked) {
+        ERR_pop_to_mark();
+    } else {
+        ERR_clear_error();
+    }
+#else
+    (void) key;
+    (void) variant;
+#endif
+}
+
+
+ngx_int_t
 ngx_autocert_metrics_watch_handshakes(ngx_conf_t *cf, ngx_shm_zone_t *zone,
-    SSL_CTX *ctx)
+    ngx_shm_zone_t *cert_zone, SSL_CTX *ctx)
 {
 #if (NGX_AUTOCERT_HAVE_HANDSHAKE_STATUS)
     ngx_autocert_hs_watch_t  *w;
@@ -806,6 +943,7 @@ ngx_autocert_metrics_watch_handshakes(ngx_conf_t *cf, ngx_shm_zone_t *zone,
 
     w->next = SSL_CTX_get_info_callback(ctx);
     w->zone = zone;
+    w->cert_zone = cert_zone;
 
     if (SSL_CTX_set_ex_data(ctx, ngx_autocert_hs_ctx_index, w) != 1) {
         ngx_ssl_error(NGX_LOG_EMERG, cf->log, 0,
@@ -817,6 +955,7 @@ ngx_autocert_metrics_watch_handshakes(ngx_conf_t *cf, ngx_shm_zone_t *zone,
 #else
     (void) cf;
     (void) zone;
+    (void) cert_zone;
     (void) ctx;
 #endif
 
@@ -837,6 +976,7 @@ ngx_autocert_metrics_pqc(ngx_http_request_t *r,
 #if (NGX_AUTOCERT_HAVE_HANDSHAKE_STATUS)
     ngx_uint_t                     j;
     ngx_slab_pool_t               *shpool;
+    ngx_autocert_hs_certs_t       *certs;
     ngx_autocert_metrics_table_t  *t;
 #endif
 
@@ -880,6 +1020,14 @@ ngx_autocert_metrics_pqc(ngx_http_request_t *r,
     for (i = 0; i < NGX_AUTOCERT_HS_NGROUPS; i++) {
         for (j = 0; j < NGX_AUTOCERT_HS_NAUTHS; j++) {
             s->hs[i][j] = t->handshakes[i][j];
+        }
+    }
+
+    certs = ngx_autocert_hs_certs(amcf->metrics_cert_zone);
+    if (certs != NULL) {
+        s->hs_certs_active = 1;
+        for (i = 0; i < NGX_AUTOCERT_HS_NCERTS; i++) {
+            s->hs_certs[i] = certs->variants[i];
         }
     }
 #endif

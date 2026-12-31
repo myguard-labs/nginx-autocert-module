@@ -158,6 +158,10 @@ typedef struct {
  */
 #define NGX_AUTOCERT_PQ_NVARIANTS   (1 + NGX_AUTOCERT_ORDER_ALT_MAX)
 
+typedef char ngx_autocert_variant_metrics_count[
+    (NGX_AUTOCERT_HS_CERT_STANDALONE + NGX_AUTOCERT_PQ_NVARIANTS
+     == NGX_AUTOCERT_HS_NCERTS) ? 1 : -1];
+
 /* One PQ snapshot variant. Each is validated, adopted, kept, removed, purged
  * and backed off on its own: one variant's state never changes another's. */
 typedef struct {
@@ -252,6 +256,7 @@ typedef struct {
     ngx_array_t        *names;       /* ngx_str_t: the issuable name set */
     ngx_shm_zone_t     *alpn_zone;   /* M10b tls-alpn-01 cert store; NULL=off */
     ngx_shm_zone_t     *requests_zone; /* A4: runtime-issued names; NULL=off */
+    ngx_uint_t          tag_keys;   /* handshake variant metrics enabled */
     ngx_uint_t          load_limit; /* max synchronous cert loads per worker per
                                      * second on the handshake path; 0 = off.
                                      * autocert_handshake_load_limit. */
@@ -997,6 +1002,7 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     sctx->alpn_zone = amcf->alpn_zone; /* M10b: NULL unless tls-alpn-01 wired */
     sctx->requests_zone =
         amcf->requests_zone; /* A4: NULL unless autolabel wired */
+    sctx->tag_keys = amcf->metrics_cert_zone != NULL;
     sctx->load_limit = amcf->handshake_load_limit;
     amcf->serve = sctx;
     sctx->contexts = ngx_array_create(cf->pool, 4,
@@ -1229,7 +1235,7 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
 
         if (amcf->metrics_zone != NULL
             && ngx_autocert_metrics_watch_handshakes(cf, amcf->metrics_zone,
-                                                     sscf->ssl.ctx)
+                                      amcf->metrics_cert_zone, sscf->ssl.ctx)
                != NGX_OK)
         {
             return NGX_ERROR;
@@ -3574,6 +3580,10 @@ ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c, ngx_uint_t slot,
         }
     }
 
+    if (sctx->tag_keys) {
+        ngx_autocert_metrics_tag_key(key, NGX_AUTOCERT_HS_CERT_CLASSICAL);
+    }
+
     /* Commit: free this slot's previous generation, adopt the new one. */
     if (sl->cert != NULL) {
         X509_free(sl->cert);
@@ -4648,6 +4658,13 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
     }
 
     if (reason == NULL) {
+        /* Each snapshot decodes its own key object. The attached credential
+         * holds a reference to that object through handshake completion. */
+        if (sctx->tag_keys) {
+            ngx_autocert_metrics_tag_key(sl.key,
+                                         NGX_AUTOCERT_HS_CERT_STANDALONE + v);
+        }
+
         /* Generation swap: the previous one is released only now. */
         ngx_autocert_cache_pq_drop(pv);
         sl.mtime = st->st_mtime;
