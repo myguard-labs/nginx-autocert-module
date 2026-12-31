@@ -39,6 +39,9 @@ static char         notice[1024];
 
 volatile ngx_cycle_t  *ngx_cycle;
 ngx_module_t           ngx_http_autocert_module = { .ctx_index = 0 };
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+ngx_module_t           ngx_http_ssl_module = { .ctx_index = 1 };
+#endif
 
 #define CHECK(cond, msg)                                                      \
     do {                                                                      \
@@ -138,7 +141,10 @@ static ngx_http_core_main_conf_t      cmcf;
 static ngx_http_core_srv_conf_t       cscf[NSERVERS];
 static ngx_http_conf_ctx_t            ctx[NSERVERS];
 static ngx_http_autocert_srv_conf_t   ascf[NSERVERS];
-static void                          *srv_conf[NSERVERS][1];
+static void                          *srv_conf[NSERVERS][2];
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+static ngx_http_ssl_srv_conf_t        sslcf[NSERVERS];
+#endif
 static ngx_autocert_mldsa_t           alg;
 static struct ngx_autocert_shared_conf_s  *shared_store = (void *) &alg;
 
@@ -149,6 +155,9 @@ begin(ngx_uint_t challenge)
     ngx_memzero(&amcf, sizeof(amcf));
     ngx_memzero(&cmcf, sizeof(cmcf));
     ngx_memzero(ascf, sizeof(ascf));
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    ngx_memzero(sslcf, sizeof(sslcf));
+#endif
     ngx_memzero(&cf, sizeof(cf));
     cf.pool = pool;
     cf.log = &test_log;
@@ -183,6 +192,9 @@ server(ngx_uint_t mode, ngx_autocert_pqc_status_e acme, const char *name)
     ascf[i].pqc_acme = acme;
     ngx_str_set(&ascf[i].ca_conf.ca, URL);
     srv_conf[i][0] = &ascf[i];
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    srv_conf[i][1] = &sslcf[i];
+#endif
     ctx[i].srv_conf = srv_conf[i];
     cscf[i].ctx = &ctx[i];
     *p = &cscf[i];
@@ -190,7 +202,7 @@ server(ngx_uint_t mode, ngx_autocert_pqc_status_e acme, const char *name)
     if (name != NULL) {
         s.data = (u_char *) name;
         s.len = strlen(name);
-        if (ngx_http_autocert_add_name(&cf, &amcf, &ascf[i].ca_conf, &ascf[i],
+        if (ngx_http_autocert_add_name(&cf, &amcf, &ascf[i].ca_conf, &cscf[i],
                                        s)
             != NGX_OK)
         {
@@ -358,7 +370,7 @@ test_shared_names(void)
         server(modes[other], ORDER, "last.example.test");
         server(REQUIRE, ORDER, "only.example.test");
         /* The mode of the last server for a name that is already there. */
-        if (ngx_http_autocert_add_name(&cf, &amcf, &ascf[3].ca_conf, &ascf[3],
+        if (ngx_http_autocert_add_name(&cf, &amcf, &ascf[3].ca_conf, &cscf[3],
                 *((ngx_str_t *) amcf.names->elts + 1))
             != NGX_OK)
         {
