@@ -121,6 +121,10 @@ Actions are pinned to commit SHAs, and `.github/dependabot.yml` updates them. A 
 under `.github/` with a `# sync-sha:` line needs `ci/tools/sync-stamp.sh` after an
 edit.
 
+The PQC workflow's terminal acceptance job aggregates completed-case manifests
+from every fixture shard and the independent package fixture. Required-case
+acceptance fails if a manifest is absent or a required case did not complete.
+
 ## Port bands
 
 `ci/tests/e2e/run-all.sh` takes one of twelve blocks of 1000 ports, from 20000 to

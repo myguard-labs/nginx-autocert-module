@@ -76,6 +76,7 @@ sha256sum "$root/ci/pqc/acme-fixture.py"
 module_order() {
   # The pinned backend can verify MTC proofs, so an unanchored proof fails closed.
   PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" PYTHONUNBUFFERED=1 \
+    PQC_COMPLETION_MANIFEST="${PQC_COMPLETION_MANIFEST:-}" \
     python3 "$root/ci/pqc/test-module-order.py" "$scratch/nginx/objs/nginx" "$@"
 }
 if [[ -n $shard && $shard != 1/* ]]; then
@@ -175,6 +176,7 @@ build_require objs-require-standalone 1 --with-http_v3_module
 SERVER_BIN="$scratch/nginx/objs-require-standalone/nginx" \
   PQC_POLICY_STATIC=1 PQC_POLICY_QUIC=1 bash "$root/ci/tests/e2e/pqc-policy.sh"
 PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" \
+  PQC_COMPLETION_MANIFEST="${PQC_COMPLETION_MANIFEST:-}" \
   python3 "$root/ci/pqc/test-module-order.py" \
   "$scratch/nginx/objs-require-standalone/nginx" \
   pq-strict-order pq-select-strict pq-strict-routing pq-strict-credentials pq-strict-lifecycle \

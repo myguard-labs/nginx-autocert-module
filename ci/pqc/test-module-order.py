@@ -13066,6 +13066,11 @@ def main():
             began = time.monotonic()
             run_case(args.nginx, root, cert, key, scenario)
             print(f"TIME {scenario} {time.monotonic() - began:.1f}s", flush=True)
+            if os.environ.get("PQC_COMPLETION_MANIFEST"):
+                manifest_path = os.environ["PQC_COMPLETION_MANIFEST"]
+                completion_id = os.environ.get("PQC_COMPLETION_ID", "fixture")
+                with open(manifest_path, "a", encoding="utf-8") as manifest:
+                    manifest.write(f"{completion_id}:{scenario}\n")
 
 
 if __name__ == "__main__":

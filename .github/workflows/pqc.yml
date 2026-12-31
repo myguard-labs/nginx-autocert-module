@@ -1,4 +1,4 @@
-# sync-sha: de0416e511b5725080f21ed84131171b0adbd7de6f6b6a09ec129b539227870c
+# sync-sha: f86ea4a6183bdf563332733a640b7ad2053705266fc935179162c095fe4e4df5
 name: PQC
 
 # The experimental post-quantum support, against OpenSSL versions that are newer than
@@ -37,7 +37,14 @@ jobs:
       - name: Build and verify local fixture
         env:
           PQC_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          PQC_COMPLETION_MANIFEST: ${{ runner.temp }}/pqc-completed-${{ matrix.shard }}.txt
         run: bash ci/pqc/run.sh
+      - name: Upload completed fixture cases
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pqc-completed-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pqc-completed-${{ matrix.shard }}.txt
+          if-no-files-found: error
 
   package:
     name: Package fixture
@@ -54,7 +61,39 @@ jobs:
       - name: Verify package input controls
         run: bash ci/pqc/test-package-controls.sh
       - name: Build and verify package fixture
+        env:
+          PQC_COMPLETION_MANIFEST: ${{ runner.temp }}/pqc-completed-package.txt
         run: bash ci/pqc/run-package.sh
+      - name: Upload completed package cases
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pqc-completed-package
+          path: ${{ runner.temp }}/pqc-completed-package.txt
+          if-no-files-found: error
+
+  acceptance:
+    name: Fixture completion acceptance
+    needs: [fixture, package]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful producers
+        env:
+          FIXTURE_RESULT: ${{ needs.fixture.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+        run: test "$FIXTURE_RESULT" = success && test "$PACKAGE_RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pqc-completed-*
+          path: ${{ runner.temp }}/pqc-completed
+      - name: Verify all fixture and package cases completed
+        env:
+          PQC_COMPLETION_REQUIRED: '1'
+          PQC_COMPLETION_DIR: ${{ runner.temp }}/pqc-completed
+        run: python3 ci/pqc/test-shards.py
 
   distro:
     name: Distro OpenSSL policy
