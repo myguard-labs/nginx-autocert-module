@@ -696,15 +696,36 @@ ngx_autocert_hs_forward(const SSL *ssl, int where, int ret)
 }
 
 
+static ngx_uint_t
+ngx_autocert_hs_negotiated_group(SSL *ssl, int reused)
+{
+    EVP_PKEY  *peer_key;
+
+    if (reused) {
+        /* OpenSSL can inherit the session's group on resumption. */
+        if (SSL_version(ssl) != TLS1_3_VERSION
+            || SSL_get_peer_tmp_key(ssl, &peer_key) != 1)
+        {
+            return NGX_AUTOCERT_HS_GROUP_OTHER;
+        }
+
+        EVP_PKEY_free(peer_key);
+    }
+
+    return ngx_autocert_hs_group(
+                SSL_group_to_name(ssl, SSL_get_negotiated_group(ssl)));
+}
+
+
 /*
- * Runs for every handshake state change. A completed handshake costs one
- * atomic add: no allocation, lock, system call or log line.
+ * Runs for every handshake state change and records a counted handshake
+ * with one atomic add. Only resumed TLS 1.3 handshakes probe the peer key.
  */
 static void
 ngx_autocert_hs_info(const SSL *ssl, int where, int ret)
 {
     SSL                           *s = (SSL *) ssl;
-    int                            nid;
+    int                            nid, reused;
     unsigned                       len;
     ngx_uint_t                     group, auth;
     const u_char                  *alpn;
@@ -740,10 +761,10 @@ ngx_autocert_hs_info(const SSL *ssl, int where, int ret)
         return;
     }
 
-    group = ngx_autocert_hs_group(
-                SSL_group_to_name(s, SSL_get_negotiated_group(s)));
+    reused = SSL_session_reused(s);
+    group = ngx_autocert_hs_negotiated_group(s, reused);
 
-    if (SSL_session_reused(s)) {
+    if (reused) {
         auth = NGX_AUTOCERT_HS_RESUMED;
 
     } else {

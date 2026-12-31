@@ -41,7 +41,7 @@
 static ngx_int_t  transient;
 
 static ngx_int_t
-ngx_http_autocert_openssl_error_transient(ngx_err_t read_errno)
+ngx_autocert_openssl_transient(ngx_err_t read_errno)
 {
     (void) read_errno;
     return transient;

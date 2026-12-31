@@ -73,12 +73,15 @@ class Workflow(unittest.TestCase):
         # A job that needs only the gate repeats its verdict under an older name.
         # It must always run, because a skipped check counts as passed.
         repeats = {n: j for n, j in self.jobs.items() if j.get("needs") == "gate"}
-        for job in repeats.values():
-            self.assertEqual(job["if"], "${{ always() }}")
-            self.assertEqual(
-                job["steps"][0]["env"], {"GATE": "${{ needs.gate.result }}"}
-            )
-            self.assertEqual(job["steps"][0]["run"], 'test "$GATE" = success')
+        for name, job in repeats.items():
+            with self.subTest(job=name):
+                self.assertEqual(job["if"], "${{ always() }}")
+                self.assertEqual(len(job["steps"]), 2)
+                checkout, assertion = job["steps"]
+                self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+                self.assertIs(checkout["with"]["persist-credentials"], False)
+                self.assertEqual(assertion["env"], {"GATE": "${{ needs.gate.result }}"})
+                self.assertEqual(assertion["run"], 'test "$GATE" = success')
         self.assertEqual(
             set(self.jobs["gate"]["needs"]), set(self.jobs) - {"gate"} - set(repeats)
         )

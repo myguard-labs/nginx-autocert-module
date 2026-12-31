@@ -129,9 +129,11 @@ made up.
   `early-sni-hook-unavailable`, `hybrid-groups-configured`,
   `openssl-conf-groups` or `require-groups-enforced` (test builds).
 - `certificates` is one of `pq-order-configured`, `disabled` (`autocert_pqc
-  off`), `mixed-server-modes` (the servers of the CA group do not all use
-  `auto` or `hybrid`), `classic-profile`, `custom-ca-unqualified`,
+  off`), `mixed-server-modes`, `classic-profile`, `custom-ca-unqualified`,
   `not-implemented`, `backend-algorithms-unavailable` or `no-threads`.
+  Mixed server modes yield `mixed-server-modes` only when the CA status
+  would otherwise be `pq-order-configured`. Other reasons, including
+  `classic-profile`, take precedence.
 - `mode` is `auto`, `hybrid`, `off` or `require`.
 
 Telling order and certificate states apart:
@@ -147,9 +149,12 @@ An order parked for a long CA wait also logs `waiting for the CA until`.
 
 The handshake counters exist with OpenSSL 3.0 or later. They count each
 completed handshake once, including resumed ones (`authentication="resumed"`),
-and leave out tls-alpn-01 validation handshakes. They count a handshake on the
-server it was routed to by SNI, so unmanaged servers are not counted. The
-counters survive a reload and start at 0 when the server restarts.
+and leave out tls-alpn-01 validation handshakes. Resumptions without a new
+key exchange, including TLS 1.3 PSK-only resumptions, count as `group="other"`.
+Resumptions with a fresh exchange report that exchange's group class.
+The counters attribute handshakes to the server selected by SNI and count
+managed servers only. They survive a reload and start at 0 when the server
+restarts.
 
 A runtime name that a configured wildcard covers is served from the wildcard's
 certificate, so it gets no `autocert_certificate_*` series of its own; its
