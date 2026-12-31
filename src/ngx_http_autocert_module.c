@@ -42,6 +42,7 @@
 #endif
 #include "ngx_autocert_shared.h"
 #include "ngx_autocert_pqc_status.h"
+#include "ngx_autocert_pqpolicy.h"
 #include "ngx_autocert_account.h" /* ngx_autocert_account_json_safe */
 #include "ngx_autocert_acme.h"    /* ngx_autocert_acme_log_url */
 #include "ngx_autocert_tls_caps.h"
@@ -4107,6 +4108,13 @@ ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
             if (mode == NGX_AUTOCERT_PQC_AUTO) {
                 entries[n].pqc_acme = ascf->pqc_acme;
             }
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+            if (mode == NGX_AUTOCERT_PQC_REQUIRE
+                && entries[n].pqc_acme == NGX_AUTOCERT_PQC_DISABLED)
+            {
+                entries[n].pqc_acme = ascf->pqc_acme;
+            }
+#endif
             break;
         }
     }
@@ -4562,6 +4570,40 @@ ngx_http_autocert_name_covered(ngx_str_t *name, ngx_array_t *wildcards)
     return 0;
 }
 
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+
+/* Add the PQC mode of a server that uses names[i] of this CA group. The new
+ * name of a group is always the last one. */
+static ngx_int_t
+ngx_http_autocert_add_name_mode(ngx_conf_t *cf, ngx_autocert_ca_entry_t *ce,
+    ngx_uint_t i, ngx_uint_t mode)
+{
+    ngx_uint_t  *modes;
+
+    if (ce->pqc_name_modes == NULL) {
+        ce->pqc_name_modes = ngx_array_create(cf->pool, 4, sizeof(ngx_uint_t));
+        if (ce->pqc_name_modes == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    if (i == ce->pqc_name_modes->nelts) {
+        modes = ngx_array_push(ce->pqc_name_modes);
+        if (modes == NULL) {
+            return NGX_ERROR;
+        }
+        *modes = 0;
+    }
+
+    modes = ce->pqc_name_modes->elts;
+    modes[i] |= mode;
+
+    return NGX_OK;
+}
+
+#endif
+
+
 /*
  * D5: add one issuable name to the global set + its CA group (the per-name body
  * lifted out of postconfig so both the server_name loop and the
@@ -4631,6 +4673,14 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
                 if (gn[m].len == name.len
                     && ngx_strncmp(gn[m].data, name.data, name.len) == 0)
                 {
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+                    if (ngx_http_autocert_add_name_mode(cf, &ce[k], m,
+                                                        ascf->pqc_mode)
+                        != NGX_OK)
+                    {
+                        return NGX_ERROR;
+                    }
+#endif
                     owner = &ce[k];
                     break;
                 }
@@ -4713,7 +4763,12 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
     }
     *slot = name;
 
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    return ngx_http_autocert_add_name_mode(cf, ce, ce->names->nelts - 1,
+                                           ascf->pqc_mode);
+#else
     return NGX_OK;
+#endif
 }
 
 
@@ -6668,6 +6723,20 @@ ngx_http_autocert_runtime_ca(ngx_conf_t *cf,
 }
 
 
+/* Order post-quantum certificates for this CA group. */
+static void
+ngx_http_autocert_set_pqc_order(ngx_autocert_ca_entry_t *entry,
+    ngx_http_autocert_main_conf_t *amcf)
+{
+    entry->pqc_profile = amcf->pqc_profile;
+    entry->pqc_alg = amcf->pqc_alg;
+    entry->pqc_account_rollover = amcf->pqc_account_rollover;
+    entry->pqc_mtc_ca = amcf->pqc_mtc_ca;
+    entry->pqc_mtc_landmarks = amcf->pqc_mtc_landmarks;
+    entry->pqc_mtc_subtrees = amcf->pqc_mtc_subtrees;
+}
+
+
 /* Decide the PQC policy of each CA group and report it. */
 static void
 ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
@@ -6676,21 +6745,48 @@ ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
     ngx_uint_t                n;
     ngx_str_t                 url;
     ngx_autocert_ca_entry_t  *entries;
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    const char               *refusal;
+#endif
 
     ngx_http_autocert_pqc_group_policy(amcf->ca_list, &cmcf->servers);
     entries = amcf->ca_list->elts;
     for (n = 0; n < amcf->ca_list->nelts; n++) {
         url = ngx_autocert_acme_log_url(cf->pool, &entries[n].ca_conf.ca);
 
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+        if (entries[n].pqc_modes & NGX_AUTOCERT_PQC_REQUIRE) {
+            refusal = ngx_autocert_pqpolicy_refusal(
+                          entries[n].pqc_modes == NGX_AUTOCERT_PQC_REQUIRE,
+                          entries[n].pqc_acme
+                          == NGX_AUTOCERT_PQC_ORDER_CONFIGURED,
+                          amcf->challenge, amcf->shared != NULL);
+            if (refusal != NULL) {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                              "autocert: pqc CA group %ui (\"%V\"): no "
+                              "post-quantum certificates are ordered, as %s; "
+                              "names that only servers with autocert_pqc "
+                              "require use get no certificate, other names "
+                              "get a classical (RSA or ECDSA) one",
+                              n + 1, &url, refusal);
+                continue;
+            }
+
+            entries[n].pqc_strict = 1;
+            ngx_http_autocert_set_pqc_order(&entries[n], amcf);
+            ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                          "autocert: pqc CA group %ui (\"%V\"): only %s "
+                          "(post-quantum) certificates are ordered, with a "
+                          "post-quantum tls-alpn-01 validation",
+                          n + 1, &url, amcf->pqc_alg->name);
+            continue;
+        }
+#endif
+
         if (entries[n].pqc_acme == NGX_AUTOCERT_PQC_ORDER_CONFIGURED
             && entries[n].pqc_modes == NGX_AUTOCERT_PQC_AUTO)
         {
-            entries[n].pqc_profile = amcf->pqc_profile;
-            entries[n].pqc_alg = amcf->pqc_alg;
-            entries[n].pqc_account_rollover = amcf->pqc_account_rollover;
-            entries[n].pqc_mtc_ca = amcf->pqc_mtc_ca;
-            entries[n].pqc_mtc_landmarks = amcf->pqc_mtc_landmarks;
-            entries[n].pqc_mtc_subtrees = amcf->pqc_mtc_subtrees;
+            ngx_http_autocert_set_pqc_order(&entries[n], amcf);
             ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
                           "autocert: pqc CA group %ui (\"%V\"): classical and "
                           "%s (post-quantum) certificates are ordered, "

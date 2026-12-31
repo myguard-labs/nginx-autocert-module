@@ -47,7 +47,7 @@ done >"$build/order_challenges.inc"
 	grep -E '^#define NGX_AUTOCERT_(ORDER_(FIN_(POLL_MAX|DELAY)|POLL_(DELAY|MAX)|RESUME_DELAY|PROFILE_MEMBERS)|LOG_(TYPE|DETAIL)_MAX) ' "$src"
 	for fn in url_target alt_url_normal url_escapes cert_url_usable \
 		date_shape http_date retry_delay note_retry_after poll_delay \
-		authz_delay authz_unfinished respond_done poll_done \
+		authz_delay authz_unfinished respond_done prove poll_done \
 		resume_timer poll_timer poll_order_timer \
 		classic_hold_excessive hold_rc domain_identifier_safe open \
 		unique_member unique_string key_refused finalize_done \

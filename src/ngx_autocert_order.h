@@ -138,6 +138,11 @@ struct ngx_autocert_order_s {
     ngx_uint_t                       pqc_created;    /* CA accepted newOrder */
     ngx_uint_t                       authz_reused;   /* CA already said valid */
     ngx_uint_t                       authz_uncertain; /* recovery poll valid */
+    /* Set by the caller, PQ orders only: end the order before its CSR unless
+     * the CA validated the name over a post-quantum connection made for this
+     * order (ngx_autocert_pqpolicy.h). */
+    ngx_uint_t                       pqc_strict;
+    ngx_uint_t                       pqc_proven;     /* and the CA did */
 
     /* M10c challenge selection: NGX_AUTOCERT_CHALLENGE_* (0 = http-01).
      * tls-alpn-01 publishes a challenge cert into alpn_zone instead of a token

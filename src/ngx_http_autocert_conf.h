@@ -208,8 +208,16 @@ typedef struct {
      * = one account = one contact). "" if no vhost in the group set an email.
      */
     ngx_str_t               email;
-    ngx_uint_t              pqc_modes; /* bitwise union of AUTO and OFF */
+    ngx_uint_t              pqc_modes; /* bitwise union of AUTO, OFF and
+                                        * REQUIRE */
     ngx_autocert_pqc_status_e pqc_acme;
+    /* Every server uses "require" and its orders can prove a post-quantum
+     * validation (ngx_autocert_pqpolicy.h). Always 0 in a build that does
+     * not enforce PQ authentication. */
+    ngx_flag_t              pqc_strict;
+    /* ngx_uint_t per entry of names: the ngx_autocert_pqc_mode_e bits of all
+     * servers that use the name. NULL in such a build. */
+    ngx_array_t            *pqc_name_modes;
     ngx_str_t               pqc_profile; /* qualified ML-DSA order profile */
     const ngx_autocert_mldsa_t  *pqc_alg; /* leaf algorithm of that profile */
     ngx_flag_t              pqc_account_rollover;
@@ -217,6 +225,37 @@ typedef struct {
     ngx_str_t               pqc_mtc_landmarks;
     ngx_str_t               pqc_mtc_subtrees;
 } ngx_autocert_ca_entry_t;
+
+
+/* Whether only "autocert_pqc require" servers use names[i] of this group. They
+ * serve no classical certificate, so none is ordered for that name. */
+static ngx_inline ngx_uint_t
+ngx_autocert_ca_only_require(const ngx_autocert_ca_entry_t *entry, ngx_uint_t i)
+{
+    const ngx_uint_t  *modes;
+
+    if (entry->pqc_name_modes == NULL || i >= entry->pqc_name_modes->nelts) {
+        return 0;
+    }
+
+    modes = entry->pqc_name_modes->elts;
+    return modes[i] == NGX_AUTOCERT_PQC_REQUIRE;
+}
+
+
+/* Whether every server of this group uses "autocert_pqc require". A name that
+ * is not in the configuration then has no use for a classical certificate.
+ * Always 0 in a build that does not enforce PQ authentication. */
+static ngx_inline ngx_uint_t
+ngx_autocert_ca_all_require(const ngx_autocert_ca_entry_t *entry)
+{
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    return entry->pqc_modes == NGX_AUTOCERT_PQC_REQUIRE;
+#else
+    (void) entry;
+    return 0;
+#endif
+}
 
 
 /* Per-server config: the on/off switch + optional contact (M0). */

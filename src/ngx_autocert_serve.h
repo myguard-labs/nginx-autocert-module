@@ -70,14 +70,15 @@ ngx_int_t ngx_autocert_serve_replaceable(void *serve, ngx_str_t *id,
  * segment `store` under store root `root`, read through the cache's strict
  * header parser. Worker 0 also checks once per file that the chain and key
  * load, unless the dates already make the name due. NGX_OK fills both times
- * and, unless NULL, *alg with the algorithm of the stored key;
+ * and, when requested, *alg with the algorithm of the stored key and *proven
+ * with whether the snapshot records a fresh post-quantum validation.
  * NGX_DECLINED: no usable snapshot; NGX_AGAIN: transient failure, retry later;
  * NGX_ABORT: the store key cannot name a snapshot path (unsafe key, path too
  * long).
  */
 ngx_int_t ngx_autocert_pq_snapshot_validity(ngx_str_t *root,
     ngx_str_t *store, time_t *not_before, time_t *not_after,
-    const ngx_autocert_mldsa_t **alg, ngx_log_t *log);
+    const ngx_autocert_mldsa_t **alg, ngx_uint_t *proven, ngx_log_t *log);
 
 /* In both functions *not_after is the earliest expiry of the leaf and the
  * stored intermediates; a version 1 snapshot records only the leaf's. */

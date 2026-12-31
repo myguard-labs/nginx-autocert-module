@@ -317,12 +317,14 @@ static ngx_autocert_answers_t      *ngx_autocert_answers;
 static ngx_autocert_order_answer_t  ngx_autocert_order_answers[2];
 /* Set only during the synchronous finish of a refused HTTP/ALPN answer. */
 static ngx_autocert_order_t        *ngx_autocert_answer_full;
-/* When to log each kind of trouble with the shared store again. */
+/* When to log each kind of trouble with the shared store, or the refusal of a
+ * runtime host, again. */
 static struct {
     time_t                          order;      /* ordered without a claim */
     time_t                          wait;       /* no certificate, no order */
     time_t                          foreign;    /* a key we lack */
     time_t                          refused;    /* not presentable, kept here */
+    time_t                          require;    /* host of a require group */
 } ngx_autocert_shared_told;
 /*
  * PQC-11c: a renewalInfo GET shares the scheduler cursors with the order:
@@ -1478,8 +1480,8 @@ static void ngx_autocert_sched_rescan(void);
 static ngx_uint_t ngx_autocert_sched_past_mark(void);
 static void ngx_autocert_sched_recheck(void);
 static ngx_uint_t ngx_autocert_pqc_due(ngx_cycle_t *cycle,
-    ngx_autocert_conf_t *acf, ngx_str_t *name,
-    const ngx_autocert_mldsa_t *alg, ngx_autocert_pqc_attempt_t *attempt);
+    ngx_autocert_conf_t *acf, ngx_str_t *name, ngx_autocert_ca_entry_t *entry,
+    ngx_autocert_pqc_attempt_t *attempt);
 static ngx_msec_t ngx_autocert_sweep_interval(ngx_msec_t ceiling,
     time_t window);
 static void ngx_autocert_sched_tighten(void);
@@ -1946,6 +1948,11 @@ ngx_autocert_sched_try_variant(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     ngx_uint_t   slot = i * state->backoff_nkt + k;
     time_t       until, next_at = NGX_MAX_TIME_T_VALUE;
     ngx_int_t    rc;
+
+    /* No server presents a classical certificate for this name. */
+    if (ngx_autocert_ca_only_require(state->entry, i)) {
+        return 0;
+    }
 
     /* Per-(name,keytype) failure backoff before any disk/clock
      * check. */
@@ -2906,15 +2913,15 @@ ngx_autocert_ari_same_cert(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
  */
 static ngx_uint_t
 ngx_autocert_pqc_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
-    ngx_str_t *name, const ngx_autocert_mldsa_t *alg,
+    ngx_str_t *name, ngx_autocert_ca_entry_t *entry,
     ngx_autocert_pqc_attempt_t *attempt)
 {
     time_t      now, not_before, not_after, next;
     ngx_int_t   rc;
-    ngx_uint_t  due;
+    ngx_uint_t  due, proven;
     ngx_str_t   seg;
     u_char      seg_buf[NGX_AUTOCERT_DOMAIN_SEG_MAX];
-    const ngx_autocert_mldsa_t  *held;
+    const ngx_autocert_mldsa_t  *held, *alg = entry->pqc_alg;
 
     attempt->next_due = 0;
     attempt->ari_ok = 0;
@@ -2932,7 +2939,8 @@ ngx_autocert_pqc_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     }
 
     rc = ngx_autocert_pq_snapshot_validity(&acf->path, &seg, &not_before,
-                                           &not_after, &held, cycle->log);
+                                           &not_after, &held, &proven,
+                                           cycle->log);
     if (rc == NGX_DECLINED) {
         ngx_log_debug2(NGX_LOG_DEBUG_CORE, cycle->log, 0,
                        "autocert: %s name \"%V\" due: no usable "
@@ -2950,6 +2958,14 @@ ngx_autocert_pqc_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
          * interval, and a persistent error warns at most once a minute. */
         attempt->next_due = ngx_time() + NGX_AUTOCERT_PQC_UNKNOWN_RETRY;
         return NGX_AUTOCERT_PQC_UNKNOWN;
+    }
+
+    if (entry->pqc_strict && !proven) {
+        ngx_log_debug2(NGX_LOG_DEBUG_CORE, cycle->log, 0,
+                       "autocert: %s name \"%V\" due: no proven PQ validation",
+                       alg->name, name);
+        attempt->notyet_logged = 0;
+        return NGX_AUTOCERT_PQC_DUE;
     }
 
     if (held != alg) {
@@ -3595,6 +3611,7 @@ ngx_autocert_start_order_for(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     order->store_path = acf->path;
     order->pqc = pqc;
     order->pqc_alg = pqc ? state->entry->pqc_alg : NULL;
+    order->pqc_strict = pqc && state->entry->pqc_strict;
     order->profile = pqc ? state->entry->pqc_profile : acf->profile;
     if (pqc) {
         order->pqc_mtc_ca = state->entry->pqc_mtc_ca;
@@ -4191,8 +4208,7 @@ ngx_autocert_pqc_first_due(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
         {
             continue;
         }
-        if (ngx_autocert_pqc_due(cycle, acf, &names[j],
-                                 state->entry->pqc_alg, attempt)
+        if (ngx_autocert_pqc_due(cycle, acf, &names[j], state->entry, attempt)
             == NGX_AUTOCERT_PQC_DUE)
         {
             return j;
@@ -4264,8 +4280,8 @@ again:
                                attempt->backoff.next_eligible);
                 continue;
             }
-            verdict = ngx_autocert_pqc_due(cycle, acf, &names[i],
-                                           state->entry->pqc_alg, attempt);
+            verdict = ngx_autocert_pqc_due(cycle, acf, &names[i], state->entry,
+                                           attempt);
             if (verdict != NGX_AUTOCERT_PQC_DUE) {
                 /* A fresh snapshot ends the failure run: the next renewal
                  * starts at the first backoff step. UNKNOWN proves nothing. */
@@ -4759,6 +4775,20 @@ ngx_autocert_sched_pump_runtime(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
                                                           h, ngx_time() + 5);
                 continue;
             }
+        }
+
+        /* A runtime order is a classical one, and no server would present its
+         * certificate. FAILED sets the backoff of the node. */
+        if (ngx_autocert_ca_all_require(state->entry)) {
+            if (ngx_autocert_shared_tell(&ngx_autocert_shared_told.require)) {
+                ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                              "autocert: no certificate is ordered for the "
+                              "runtime host \"%V\", as all servers of its CA "
+                              "use autocert_pqc require", h);
+            }
+            (void) ngx_autocert_requests_set_state(acf->requests_zone, h,
+                                                   NGX_AUTOCERT_REQ_FAILED, 0);
+            continue;
         }
 
         /*
@@ -5443,8 +5473,8 @@ typedef struct {
 } ngx_autocert_walk_name_t;
 
 
-/* Every configured name with each key type, then the issued runtime names that
- * no configured one covers. */
+/* Classical names with each configured key type, then the issued runtime
+ * names that no configured one covers and whose group uses classical certs. */
 static ngx_int_t
 ngx_autocert_walk_names(void *data, ngx_pool_t *pool,
     ngx_autocert_shared_item_t **items, ngx_uint_t *n)
@@ -5457,7 +5487,7 @@ ngx_autocert_walk_names(void *data, ngx_pool_t *pool,
     ngx_autocert_conf_t          acf;
     ngx_autocert_ca_entry_t     *ca;
     ngx_autocert_walk_name_t    *wn;
-    ngx_autocert_shared_item_t  *item;
+    ngx_autocert_shared_item_t  *item, *src, *eligible;
 
     *items = NULL;
     *n = 0;
@@ -5481,13 +5511,13 @@ ngx_autocert_walk_names(void *data, ngx_pool_t *pool,
         nkt = acf.cert_key_types->nelts;
     }
 
-    if (acf.requests_zone != NULL) {
+    ca = acf.ca_list->elts;
+    if (acf.requests_zone != NULL && !ngx_autocert_ca_all_require(&ca[0])) {
         /* What it cannot list waits for the next walk. */
         (void) ngx_autocert_requests_list_issued(acf.requests_zone, pool,
                                                  &issued, 0);
     }
 
-    ca = acf.ca_list->elts;
     configured = 0;
 
     for (c = 0; c < acf.ca_list->nelts; c++) {
@@ -5554,13 +5584,23 @@ ngx_autocert_walk_names(void *data, ngx_pool_t *pool,
         item++;
     }
 
-    *n = item - *items;
+    /* Keep all configured names for the runtime coverage check above. An
+     * old runtime entry covered by an only-require name must also stay out. */
+    for (src = *items, eligible = *items; src < item; src++) {
+        wn = src->data;
+        if (!wn->runtime
+            && ngx_autocert_ca_only_require(wn->ca, wn->slot / nkt))
+        {
+            continue;
+        }
 
-    for (i = 0, item = *items; i < *n; i++) {
-        wn = item[i].data;
-        item[i].ca = wn->ca->ca_conf.ca;
-        item[i].rsa = ngx_http_autocert_keytype_is_rsa(wn->key_type);
+        *eligible = *src;
+        eligible->ca = wn->ca->ca_conf.ca;
+        eligible->rsa = ngx_http_autocert_keytype_is_rsa(wn->key_type);
+        eligible++;
     }
+
+    *n = eligible - *items;
 
     return NGX_OK;
 }
@@ -6105,7 +6145,7 @@ ngx_autocert_pqc_complete(ngx_autocert_order_t *order, ngx_int_t rc)
             verdict = ngx_autocert_pqc_due(cycle, &acf,
                                            &((ngx_str_t *)
                                              state->entry->names->elts)[i],
-                                           state->entry->pqc_alg, attempt);
+                                           state->entry, attempt);
         }
         due = verdict != NGX_AUTOCERT_PQC_NOT_DUE;
         /* UNKNOWN after a successful order (transient snapshot read error)

@@ -48,6 +48,7 @@
 "termsOfService"
 "http-01"
 "dns-01"
+"tls-alpn-01"
 "pending"
 "valid"
 "invalid"

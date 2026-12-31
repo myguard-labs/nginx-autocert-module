@@ -76,6 +76,7 @@ typedef struct {
                                         a counter in the low 32 */
     ngx_pid_t           owner_pid;
     u_short             domain_len;
+    u_char              strict;      /* pair requires a strict vhost */
     u_char              domain[1];   /* domain_len bytes, inline */
 } ngx_autocert_alpn_node_t;
 
@@ -127,19 +128,18 @@ ngx_int_t ngx_autocert_alpn_remove(ngx_shm_zone_t *shm_zone, ngx_str_t *domain);
  * preparation, with the same lock as insertion or replacement. */
 ngx_uint_t ngx_autocert_alpn_busy(ngx_shm_zone_t *shm_zone, ngx_str_t *domain);
 
-/* Publish for the current process. Returns the new zone-local publication ID
- * on NGX_OK and leaves it untouched on NGX_BUSY or NGX_ERROR. Compare IDs for
- * equality only. A live or unknown owner keeps its pair. The pair of an owner
- * that is certainly gone is reusable, also when its PID was given to another
- * process. */
+/* Publish the pair and its strict policy for the current process. Returns the
+ * new zone-local ID on NGX_OK and leaves it untouched on failure. Compare IDs
+ * for equality only. A live or unknown owner keeps its pair. The pair of an
+ * owner that is certainly gone is reusable even if its PID has been reused. */
 ngx_int_t ngx_autocert_alpn_publish(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
-    ngx_str_t *cert, ngx_str_t *key, uint64_t *publication);
+    ngx_str_t *cert, ngx_str_t *key, ngx_uint_t strict, uint64_t *publication);
 
 /* Generate an ephemeral P-384 answer and publish it with the same ownership
  * and result contract as ngx_autocert_alpn_publish(). */
 ngx_int_t ngx_autocert_alpn_publish_answer(ngx_shm_zone_t *zone,
     ngx_str_t *identifier, ngx_str_t *keyauth, ngx_log_t *log,
-    uint64_t *publication);
+    ngx_uint_t strict, uint64_t *publication);
 
 /* Remove the pair for this process and publication ID. Returns NGX_DECLINED
  * for an absent or different publication, NGX_ERROR for invalid input. */
@@ -147,14 +147,13 @@ ngx_int_t ngx_autocert_alpn_release(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
     uint64_t publication);
 
 /*
- * Look up a domain and copy its cert+key PEM into the *cert and *key outputs,
- * allocated from `pool` (worker side, in the handshake). Returns NGX_OK if
- * found, NGX_DECLINED
- * if absent, NGX_ERROR on a bad argument / OOM. Copying out under the lock
- * keeps the values stable if the worker-0 driver removes them right after.
+ * Copy the domain's cert+key PEM into `pool` and return the strict policy of
+ * the same publication when `strict` is supplied. The copy is made under the
+ * store lock. Returns NGX_OK on success, NGX_DECLINED for a miss, NGX_ERROR on
+ * allocation failure. Outputs are left untouched on failure.
  */
 ngx_int_t ngx_autocert_alpn_get(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
-    ngx_pool_t *pool, ngx_str_t *cert, ngx_str_t *key);
+    ngx_pool_t *pool, ngx_str_t *cert, ngx_str_t *key, ngx_uint_t *strict);
 
 
 #endif /* _NGX_AUTOCERT_ALPN_H_INCLUDED_ */

@@ -268,9 +268,15 @@ http_get(ngx_shm_zone_t *zone, const char *lit, const char *expected)
 static ngx_int_t
 alpn_get(ngx_shm_zone_t *zone, const char *sni, ngx_str_t *cert, ngx_str_t *key)
 {
-    ngx_str_t  name = str(sni);
+    ngx_str_t   name = str(sni);
+    ngx_int_t   rc;
+    ngx_uint_t  strict = 1;
 
-    return ngx_autocert_alpn_get(zone, &name, results, cert, key);
+    rc = ngx_autocert_alpn_get(zone, &name, results, cert, key, &strict);
+    if (rc == NGX_OK) {
+        CHECK(strict == 0, "shared and ordinary local answers stay ordinary");
+    }
+    return rc;
 }
 
 
@@ -287,16 +293,16 @@ static void
 alpn_check_certificate(ngx_str_t *pem, ngx_str_t *key, ngx_str_t *keyauth,
     const char *ip)
 {
-    BIO                   *bio;
-    X509                  *cert;
-    EVP_PKEY              *pkey;
-    X509_EXTENSION        *ext;
-    ASN1_OBJECT           *oid;
-    ASN1_OCTET_STRING     *value;
-    int                    idx;
-    unsigned int           len;
-    const unsigned char   *der;
-    unsigned char          hash[EVP_MAX_MD_SIZE];
+    BIO                     *bio;
+    X509                    *cert;
+    EVP_PKEY                *pkey;
+    X509_EXTENSION          *ext;
+    ASN1_OBJECT             *oid;
+    const ASN1_OCTET_STRING  *value;
+    int                      idx;
+    unsigned int             len;
+    const unsigned char     *der;
+    unsigned char            hash[EVP_MAX_MD_SIZE];
 
     bio = BIO_new_mem_buf(pem->data, (int) pem->len);
     CHECK(bio != NULL, "open challenge certificate PEM");
@@ -315,7 +321,7 @@ alpn_check_certificate(ngx_str_t *pem, ngx_str_t *key, ngx_str_t *keyauth,
     idx = X509_get_ext_by_OBJ(cert, oid, -1);
     ASN1_OBJECT_free(oid);
     CHECK(idx >= 0, "challenge certificate contains acmeIdentifier");
-    ext = X509_get_ext(cert, idx);
+    ext = sk_X509_EXTENSION_value(X509_get0_extensions(cert), idx);
     value = X509_EXTENSION_get_data(ext);
     der = ASN1_STRING_get0_data(value);
     CHECK(EVP_Digest(keyauth->data, keyauth->len, hash, &len,
@@ -346,35 +352,35 @@ test_alpn_helper_errors(ngx_shm_zone_t *alpn)
     untouched = 0;
 
     CHECK(ngx_autocert_alpn_publish_answer(NULL, &host, &keyauth,
-                                           &test_log, &untouched) == NGX_ERROR,
+                                           &test_log, 0, &untouched) == NGX_ERROR,
           "answer helper reports a missing zone");
 
     fail_create_pool = 1;
     CHECK(ngx_autocert_alpn_publish_answer(alpn, &host, &keyauth,
-                                           &test_log, &untouched) == NGX_ERROR,
+                                           &test_log, 0, &untouched) == NGX_ERROR,
           "answer helper reports temporary pool failure");
 
     fail_key = 1;
     CHECK(ngx_autocert_alpn_publish_answer(alpn, &host, &keyauth,
-                                           &test_log, &untouched) == NGX_ERROR,
+                                           &test_log, 0, &untouched) == NGX_ERROR,
           "answer helper reports unavailable P-384 key generation");
 
     CHECK(ngx_autocert_alpn_publish_answer(alpn, &empty, &keyauth,
-                                           &test_log, &untouched) == NGX_ERROR,
+                                           &test_log, 0, &untouched) == NGX_ERROR,
           "answer helper reports an unbuildable certificate");
 
     fail_pem = 1;
     CHECK(ngx_autocert_alpn_publish_answer(alpn, &host, &keyauth,
-                                           &test_log, &untouched) == NGX_ERROR,
+                                           &test_log, 0, &untouched) == NGX_ERROR,
           "answer helper reports PEM encoding failure");
     CHECK(!alpn_present(alpn, "alpn.example") && untouched == 0,
           "failed answer generation never publishes or assigns an ID");
 
     CHECK(ngx_autocert_alpn_publish_answer(alpn, &host, &keyauth,
-                                           &test_log, &id) == NGX_OK,
+                                           &test_log, 0, &id) == NGX_OK,
           "helper can publish after a transient local failure");
     CHECK(ngx_autocert_alpn_publish_answer(alpn, &host, &keyauth,
-                                           &test_log, &untouched) == NGX_BUSY
+                                           &test_log, 0, &untouched) == NGX_BUSY
           && untouched == 0, "helper returns busy without replacing a live pair");
     CHECK(ngx_autocert_alpn_release(alpn, &host, id) == NGX_OK,
           "helper's successful publication can be released by ID");
@@ -442,7 +448,7 @@ test_ownership(ngx_shm_zone_t *http, ngx_shm_zone_t *alpn)
     local = str("local." THUMBPRINT);
     CHECK(ngx_autocert_challenge_set(http, &own, &local) == NGX_OK,
           "seed active local HTTP order");
-    CHECK(ngx_autocert_alpn_publish_answer(alpn, &host, &local, &test_log, &id)
+    CHECK(ngx_autocert_alpn_publish_answer(alpn, &host, &local, &test_log, 0, &id)
           == NGX_OK, "seed active local ALPN order");
 
     ngx_autocert_answers_apply(a, 2, items);
@@ -490,7 +496,7 @@ test_ownership(ngx_shm_zone_t *http, ngx_shm_zone_t *alpn)
               | sh->last_publication;
     CHECK(ngx_autocert_alpn_release(alpn, &host, copy_id) == NGX_OK,
           "retire initial ALPN publication");
-    CHECK(ngx_autocert_alpn_publish_answer(alpn, &host, &local, &test_log, &id)
+    CHECK(ngx_autocert_alpn_publish_answer(alpn, &host, &local, &test_log, 0, &id)
           == NGX_OK, "local successor publishes a different ID");
 
     ngx_autocert_answers_destroy(a);
@@ -717,7 +723,7 @@ test_capacity(ngx_shm_zone_t *http, ngx_shm_zone_t *alpn)
 
     local = str("local.example");
     keyauth = str(FIRST_AUTH);
-    CHECK(ngx_autocert_alpn_publish_answer(alpn, &local, &keyauth, &test_log, &id)
+    CHECK(ngx_autocert_alpn_publish_answer(alpn, &local, &keyauth, &test_log, 0, &id)
           == NGX_OK, "an own ALPN pair fits beside 64 long-name copies");
 
     for (i = 0; i <= MAX; i++) {
@@ -768,7 +774,7 @@ test_large_pages(ngx_shm_zone_t *http, ngx_shm_zone_t *alpn)
     owned = str(own_name);
     keyauth = str(FIRST_AUTH);
 
-    CHECK(ngx_autocert_alpn_publish_answer(alpn, &owned, &keyauth, &test_log, &id)
+    CHECK(ngx_autocert_alpn_publish_answer(alpn, &owned, &keyauth, &test_log, 0, &id)
           == NGX_OK, "baseline own long-name certificate fits on 64 KiB pages");
     CHECK(alpn_get(alpn, own_name, &cert, &key) == NGX_OK,
           "measure production certificate and key in the real slab");
@@ -785,10 +791,10 @@ test_large_pages(ngx_shm_zone_t *http, ngx_shm_zone_t *alpn)
     }
     for (i = 0; i < 63; i++) {
         CHECK(ngx_autocert_alpn_publish_answer(alpn, &inputs[i].name, &keyauth,
-                                               &test_log, &copy_ids[i]) == NGX_OK,
+                                               &test_log, 0, &copy_ids[i]) == NGX_OK,
               "unrestricted zone accepts 63 long-name answers");
     }
-    CHECK(ngx_autocert_alpn_publish_answer(alpn, &owned, &keyauth, &test_log, &id)
+    CHECK(ngx_autocert_alpn_publish_answer(alpn, &owned, &keyauth, &test_log, 0, &id)
           == NGX_ERROR, "63 long-name copies block another long-name own pair");
     for (i = 0; i < 63; i++) {
         CHECK(ngx_autocert_alpn_release(alpn, &inputs[i].name, copy_ids[i])
@@ -804,7 +810,7 @@ test_large_pages(ngx_shm_zone_t *http, ngx_shm_zone_t *alpn)
     CHECK(full == old_full + 1 && !alpn_present(alpn, names[62])
           && !alpn_present(alpn, names[63]),
           "large-page copier stops at 62 and reports ALPN space limit once");
-    CHECK(ngx_autocert_alpn_publish_answer(alpn, &owned, &keyauth, &test_log, &id)
+    CHECK(ngx_autocert_alpn_publish_answer(alpn, &owned, &keyauth, &test_log, 0, &id)
           == NGX_OK, "large-page cap leaves room for local TLS issuance");
 
     /* The existing HTTP zone only has one page, of the header's class.
@@ -834,7 +840,7 @@ test_large_pages(ngx_shm_zone_t *http, ngx_shm_zone_t *alpn)
     /* Use the actual P-384 path again for a short certificate. */
     copied = str("short.test");
     keyauth = str(FIRST_AUTH);
-    CHECK(ngx_autocert_alpn_publish_answer(alpn, &copied, &keyauth, &test_log, &id)
+    CHECK(ngx_autocert_alpn_publish_answer(alpn, &copied, &keyauth, &test_log, 0, &id)
           == NGX_OK, "short-name certificate also fits on 64 KiB pages");
     CHECK(alpn_get(alpn, "short.test", &cert, &key) == NGX_OK && cert.len > 512
           && cert.len <= 1024, "short and long certificates share a slab class");

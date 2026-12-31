@@ -6,8 +6,10 @@
  * idle collection must not remove the node of an order that the same call
  * launches, and a name the configuration covers must be reported by what its
  * stored pair is. The rate caps hold a new order, not one that waited for its
- * CA, and that one is not resumed before the CA's deadline. The registry itself
- * is tested in test_requests.c.
+ * CA, and that one is not resumed before the CA's deadline. A build that
+ * enforces PQ authentication (PUMP_TEST_EXPECT_REFUSAL) orders nothing for a
+ * host whose CA has "autocert_pqc require" servers only. The registry itself is
+ * tested in test_requests.c.
  */
 #include <ngx_config.h>
 #include <ngx_core.h>
@@ -34,7 +36,8 @@ static unsigned  failures;
 #undef ngx_time
 #define ngx_time() ((time_t) 1700000000)
 #undef ngx_log_error
-#define ngx_log_error(level, ...) (notices += (level) == NGX_LOG_NOTICE)
+#define ngx_log_error(level, ...)                                           \
+    (notices += (level) == NGX_LOG_NOTICE, warnings += (level) == NGX_LOG_WARN)
 #undef ngx_log_debug1
 #define ngx_log_debug1(...)
 #define ngx_create_pool(size, log) (&test_pool)
@@ -48,8 +51,9 @@ static unsigned  failures;
 #define NGX_AUTOCERT_RT_FAIL_WINDOW   1
 
 typedef struct {
-    ngx_uint_t   account_live;
-    void        *account;
+    ngx_uint_t                account_live;
+    void                     *account;
+    ngx_autocert_ca_entry_t  *entry;
 } ngx_autocert_ca_state_t;
 
 typedef struct {
@@ -61,7 +65,8 @@ typedef struct {
     time_t  retry_after;
 } ngx_autocert_parked_t;
 
-static ngx_autocert_ca_state_t   ca_state = { 1, &test_pool };
+static ngx_autocert_ca_entry_t   ca_entry;
+static ngx_autocert_ca_state_t   ca_state = { 1, &test_pool, &ca_entry };
 static ngx_autocert_ca_state_t  *ngx_autocert_ca_states = &ca_state;
 static ngx_uint_t                ngx_autocert_ca_states_n = 1;
 static struct {
@@ -78,7 +83,7 @@ static ngx_uint_t   node_state;
 static time_t       node_age;
 static ngx_str_t    node_host = ngx_string("host.example.com");
 static ngx_uint_t   markers_removed;
-static ngx_uint_t   notices;
+static ngx_uint_t   notices, warnings;
 static ngx_int_t    start_result;
 static time_t       node_hold;
 
@@ -92,6 +97,7 @@ static ngx_uint_t   pair_available;
 static ngx_uint_t   pair_due;
 static ngx_uint_t   config_checks;
 static ngx_uint_t   launches, issued_lists, hold_ari;
+static ngx_uint_t   retained;    /* a usable pair of the host is on disk */
 
 /* The rate caps, and an order for the host that waits for its CA. */
 static ngx_uint_t   order_cap, fail_cap;
@@ -261,6 +267,10 @@ ngx_autocert_runtime_reuse(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
     (void) acf;
     (void) host;
     (void) key_type;
+    if (retained) {
+        node_state = NGX_AUTOCERT_REQ_ISSUED;
+        return NGX_OK;
+    }
     return NGX_DECLINED;
 }
 
@@ -379,7 +389,7 @@ run_pump(time_t ttl, ngx_uint_t maintenance)
     acf.runtime_ttl = ttl;
     ngx_autocert_order = NULL;
     markers_removed = 0;
-    notices = 0;
+    notices = warnings = 0;
 
     ngx_autocert_sched_pump_runtime(&cycle, &acf, maintenance);
 }
@@ -517,6 +527,60 @@ stale_issued_scan(ngx_uint_t state, const char *what)
           "ARI consumes the stale snapshot without relisting");
 }
 
+/* One request for a host of a group whose servers use these modes. */
+static void
+grouped(ngx_uint_t modes, ngx_uint_t want, const char *what)
+{
+    ca_entry.pqc_modes = modes;
+    launches = 0;
+    pump(NGX_AUTOCERT_REQ_REQUESTED, 0, TTL, 0, NGX_OK, want, what);
+    CHECK(launches == (want == NGX_AUTOCERT_REQ_PENDING), what);
+    ca_entry.pqc_modes = 0;
+}
+
+static void
+required(void)
+{
+    grouped(NGX_AUTOCERT_PQC_AUTO, NGX_AUTOCERT_REQ_PENDING, "an auto group");
+    grouped(NGX_AUTOCERT_PQC_OFF, NGX_AUTOCERT_REQ_PENDING, "an off group");
+    grouped(NGX_AUTOCERT_PQC_REQUIRE | NGX_AUTOCERT_PQC_AUTO,
+            NGX_AUTOCERT_REQ_PENDING, "a group of require and auto");
+    grouped(NGX_AUTOCERT_PQC_REQUIRE | NGX_AUTOCERT_PQC_OFF,
+            NGX_AUTOCERT_REQ_PENDING, "a group of require and off");
+
+#if (PUMP_TEST_EXPECT_REFUSAL)
+    grouped(NGX_AUTOCERT_PQC_REQUIRE, NGX_AUTOCERT_REQ_FAILED,
+            "a require group has no classical order");
+    CHECK(node_hold == 0 && warnings == 1,
+          "the node sets its backoff, and the refusal is logged");
+
+    /* One line an hour, whatever the number of hosts. Refused before the caps
+     * and the ticket, so neither can turn it into a plain wait. */
+    order_cap = fail_cap = 1;
+    grouped(NGX_AUTOCERT_PQC_REQUIRE, NGX_AUTOCERT_REQ_FAILED,
+            "a require group at the caps");
+    CHECK(warnings == 0, "the next refusal is not logged");
+    order_cap = fail_cap = 0;
+
+    waiting = &ticket;
+    ticket.retry_after = ngx_time();
+    ca_entry.pqc_strict = 1;
+    grouped(NGX_AUTOCERT_PQC_REQUIRE, NGX_AUTOCERT_REQ_FAILED,
+            "a waiting classical order of a strict group");
+    ca_entry.pqc_strict = 0;
+    waiting = NULL;
+#else
+    grouped(NGX_AUTOCERT_PQC_REQUIRE, NGX_AUTOCERT_REQ_PENDING,
+            "a build without PQ authentication keeps the order");
+    CHECK(warnings == 0, "and logs no refusal");
+#endif
+
+    retained = 1;
+    grouped(NGX_AUTOCERT_PQC_REQUIRE, NGX_AUTOCERT_REQ_ISSUED,
+            "a retained pair needs no order");
+    retained = 0;
+}
+
 int
 main(void)
 {
@@ -560,6 +624,7 @@ main(void)
 
     refused();
     evicted();
+    required();
 
     covered(1, 0, NGX_AUTOCERT_REQ_ISSUED, "a fresh configured pair");
     covered(1, 1, NGX_AUTOCERT_REQ_ISSUED, "a valid pair due for renewal");

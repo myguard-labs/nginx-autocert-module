@@ -637,7 +637,7 @@ ngx_autocert_metrics_collect(ngx_http_request_t *r,
 
             rc = ngx_autocert_pq_snapshot_validity(&amcf->path, &seg,
                                                    &pq->not_before,
-                                                   &pq->not_after, NULL,
+                                                   &pq->not_after, NULL, NULL,
                                                    &quiet);
             if (rc == NGX_OK) {
                 pq->status = NGX_AUTOCERT_METRICS_PQ_VALID;

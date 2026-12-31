@@ -260,7 +260,7 @@ ngx_autocert_alpn_busy(ngx_shm_zone_t *shm_zone, ngx_str_t *domain)
 
 static ngx_int_t
 ngx_autocert_alpn_store(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
-    ngx_str_t *cert, ngx_str_t *key, uint64_t *publication)
+    ngx_str_t *cert, ngx_str_t *key, ngx_uint_t strict, uint64_t *publication)
 {
     ngx_slab_pool_t           *shpool;
     ngx_autocert_alpn_sh_t    *sh;
@@ -376,6 +376,8 @@ ngx_autocert_alpn_store(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
 
 published:
 
+    an->strict = (strict != 0);
+
     if (publication == NULL) {
         an->owner_pid = 0;
         an->publication = 0;
@@ -395,25 +397,27 @@ ngx_int_t
 ngx_autocert_alpn_set(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
     ngx_str_t *cert, ngx_str_t *key)
 {
-    return ngx_autocert_alpn_store(shm_zone, domain, cert, key, NULL);
+    return ngx_autocert_alpn_store(shm_zone, domain, cert, key, 0, NULL);
 }
 
 
 ngx_int_t
 ngx_autocert_alpn_publish(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
-    ngx_str_t *cert, ngx_str_t *key, uint64_t *publication)
+    ngx_str_t *cert, ngx_str_t *key, ngx_uint_t strict, uint64_t *publication)
 {
     if (publication == NULL) {
         return NGX_ERROR;
     }
 
-    return ngx_autocert_alpn_store(shm_zone, domain, cert, key, publication);
+    return ngx_autocert_alpn_store(shm_zone, domain, cert, key, strict,
+                                   publication);
 }
 
 
 ngx_int_t
 ngx_autocert_alpn_publish_answer(ngx_shm_zone_t *zone, ngx_str_t *identifier,
-    ngx_str_t *keyauth, ngx_log_t *log, uint64_t *publication)
+    ngx_str_t *keyauth, ngx_log_t *log, ngx_uint_t strict,
+    uint64_t *publication)
 {
     EVP_PKEY    *key;
     X509        *cert;
@@ -467,7 +471,7 @@ ngx_autocert_alpn_publish_answer(ngx_shm_zone_t *zone, ngx_str_t *identifier,
     }
 
     name = ngx_autocert_alpn_name(identifier, reverse);
-    rc = ngx_autocert_alpn_publish(zone, &name, &cert_pem, &key_pem,
+    rc = ngx_autocert_alpn_publish(zone, &name, &cert_pem, &key_pem, strict,
                                    publication);
     if (rc == NGX_OK) {
         ngx_log_debug1(NGX_LOG_DEBUG_CORE, log, 0,
@@ -563,7 +567,7 @@ ngx_autocert_alpn_release(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
 
 ngx_int_t
 ngx_autocert_alpn_get(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
-    ngx_pool_t *pool, ngx_str_t *cert, ngx_str_t *key)
+    ngx_pool_t *pool, ngx_str_t *cert, ngx_str_t *key, ngx_uint_t *strict)
 {
     ngx_slab_pool_t  *shpool;
     uint32_t          hash;
@@ -610,6 +614,9 @@ ngx_autocert_alpn_get(ngx_shm_zone_t *shm_zone, ngx_str_t *domain,
                 if (cp != NULL && size <= capacity) {
                     ngx_memcpy(cp, an->cert.data, cert_len);
                     ngx_memcpy(cp + cert_len, an->key.data, an->key.len);
+                    if (strict != NULL) {
+                        *strict = an->strict;
+                    }
                 }
             }
         }

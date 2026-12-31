@@ -177,6 +177,6 @@ SERVER_BIN="$scratch/nginx/objs-require-standalone/nginx" \
 PQC_EXPECT_MTC=verify PQC_OPENSSL="$openssl" PQC_TMPDIR="$scratch" \
   python3 "$root/ci/pqc/test-module-order.py" \
   "$scratch/nginx/objs-require-standalone/nginx" \
-  pq-select-strict pq-strict-routing pq-strict-credentials pq-strict-lifecycle \
+  pq-strict-order pq-select-strict pq-strict-routing pq-strict-credentials pq-strict-lifecycle \
   pq-strict-separate-listeners
 printf '%s\n' "contract: nginx=$NGINX_VERSION openssl=$openssl_commit ietf=$ietf_commit backend-fixtures=plants-06 ietf-demo=plants-07"

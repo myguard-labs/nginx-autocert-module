@@ -16,6 +16,7 @@
 /* per-worker per-second handshake cert-load cap */
 #include "ngx_autocert_loadcap.h"
 #include "ngx_autocert_pqdue.h"
+#include "ngx_autocert_pqpolicy.h"
 #include "ngx_autocert_ari.h"
 #include "ngx_autocert_order.h"     /* NGX_AUTOCERT_ORDER_ALT_MAX */
 #include "ngx_autocert_metrics.h"
@@ -168,6 +169,7 @@ typedef struct {
     ngx_uint_t          cert_schemes; /* signature schemes: the whole path of
                                        * an annotated one, else the leaf */
     unsigned            mtc:1;   /* the leaf carries a proof, no signature */
+    unsigned            proven:1;   /* fresh validation over hybrid TLS */
     time_t              seen_mtime; /* PQC-10b: identity of the last */
     off_t               seen_size;  /* snapshot file given a final */
     ngx_file_uniq_t     seen_uniq;  /* verdict (adopted or rejected) */
@@ -466,7 +468,7 @@ typedef char ngx_autocert_cert_schemes_fit[
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
 static ngx_uint_t ngx_autocert_pq_offer_tai(SSL *ssl_conn,
     ngx_autocert_cert_t *cert, ngx_str_t *host, ngx_uint_t sni, time_t now,
-    ngx_log_t *log);
+    ngx_uint_t require_proven, ngx_log_t *log);
 #endif
 static ngx_int_t ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c,
     ngx_uint_t slot, ngx_str_t *host, ngx_str_t *verify,
@@ -496,7 +498,8 @@ static int ngx_http_autocert_alpn_default(ngx_ssl_conn_t *ssl_conn,
     const unsigned char **out, unsigned char *outlen, const unsigned char *in,
     unsigned int inlen);
 static int ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c,
-    SSL *ssl_conn, ngx_autocert_serve_ctx_t *sctx, ngx_str_t *host);
+    SSL *ssl_conn, ngx_autocert_serve_ctx_t *sctx, ngx_str_t *host,
+    ngx_uint_t strict_vhost);
 
 
 static ngx_uint_t
@@ -1414,6 +1417,7 @@ ngx_autocert_cache_pq_drop(ngx_autocert_pq_variant_t *pv)
     }
     ngx_autocert_slot_release(&pv->slot);
     pv->alg = NULL;
+    pv->proven = 0;
     pv->slot.mtime = -1;
     pv->slot.size = 0;
     pv->slot.uniq = NGX_AUTOCERT_UNIQ_NEVER_LOADED;
@@ -1774,7 +1778,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     const char                *servername;
     uint32_t                   hash, store_hash;
     ngx_uint_t                 runtime = 0;
-    ngx_uint_t                 require_pq = 0;
+    ngx_uint_t                 require_pq = 0, strict_vhost = 0;
 #if (NGX_AUTOCERT_REQUIRE_LANDMARK_TEST \
      && NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     ngx_uint_t                 tai_attached = 0;
@@ -1784,6 +1788,10 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
     if (c == NULL) {
         return 1;
     }
+
+#if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
+    strict_vhost = vhost->pq_load == NGX_AUTOCERT_PQ_SERVE_REQUIRE;
+#endif
 
     servername = SSL_get_servername(ssl_conn, TLSEXT_NAMETYPE_host_name);
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
@@ -1823,13 +1831,14 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
                        "autocert: acme-tls/1 challenge for \"%V\"", &host);
 
-        return ngx_http_autocert_serve_alpn_cert(c, ssl_conn, sctx, &host);
+        return ngx_http_autocert_serve_alpn_cert(c, ssl_conn, sctx, &host,
+                                                 strict_vhost);
     }
 
 #if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
     /* Scope this test policy to full HTTP handshakes over TCP.
      * The challenge branch above retains its own credential policy. */
-    require_pq = vhost->pq_load == NGX_AUTOCERT_PQ_SERVE_REQUIRE
+    require_pq = strict_vhost
                  && !SSL_session_reused(ssl_conn)
                  && c->listening->type == SOCK_STREAM
                  && (c->sockaddr->sa_family == AF_INET
@@ -2190,12 +2199,12 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 #if (NGX_AUTOCERT_REQUIRE_LANDMARK_TEST)
         if (require_pq) {
             tai_attached = ngx_autocert_pq_offer_tai(ssl_conn, cert, &host,
-                                          servername != NULL, now, c->log);
+                                          servername != NULL, now, 1, c->log);
         }
 #endif
         if (vhost->pq_load == NGX_AUTOCERT_PQ_SERVE_AUTO) {
             ngx_autocert_pq_offer_tai(ssl_conn, cert, &host,
-                                      servername != NULL, now, c->log);
+                                      servername != NULL, now, 0, c->log);
         }
 #endif
 
@@ -2211,6 +2220,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
          * test alone, before any OpenSSL query.
          */
         if (vhost->pq_load && cert->pq[0].slot.cert != NULL
+            && (!strict_vhost || cert->pq[0].proven)
             && ngx_autocert_pq_client_shares(ssl_conn, cert->pq[0].alg)
             && ngx_autocert_pq_client_trusts(ssl_conn, &cert->pq[0].slot)
             && ngx_autocert_pq_selectable(&cert->pq[0].slot, &host,
@@ -2927,7 +2937,8 @@ done:
  */
 static ngx_uint_t
 ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
-    ngx_str_t *host, ngx_uint_t sni, time_t now, ngx_log_t *log)
+    ngx_str_t *host, ngx_uint_t sni, time_t now, ngx_uint_t require_proven,
+    ngx_log_t *log)
 {
     ngx_uint_t                  i, v, attached = 0;
     ngx_autocert_pq_variant_t  *pv;
@@ -2937,7 +2948,7 @@ ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
         v = (i == NGX_AUTOCERT_PQ_NVARIANTS) ? 0 : i;
         pv = &cert->pq[v];
 
-        if (pv->credential == NULL
+        if (pv->credential == NULL || (require_proven && !pv->proven)
             || !ngx_autocert_pq_client_shares(ssl_conn, pv->alg))
         {
             continue;
@@ -3667,14 +3678,17 @@ typedef char ngx_autocert_pq_variants_match_alt_max[
 #define NGX_AUTOCERT_PQ_F_VARIANT     0
 #define NGX_AUTOCERT_PQ_F_ALGORITHM   1
 #define NGX_AUTOCERT_PQ_F_IDENTIFIER  2
+#define NGX_AUTOCERT_PQ_F_CHALLENGE   4
+#define NGX_AUTOCERT_PQ_F_AUTHZ       5
 #define NGX_AUTOCERT_PQ_F_NOT_BEFORE  9
 #define NGX_AUTOCERT_PQ_F_NOT_AFTER   10
 #define NGX_AUTOCERT_PQ_F_TRUST       11
 #define NGX_AUTOCERT_PQ_F_PROOF       12
 #define NGX_AUTOCERT_PQ_F_CHAIN       16
 #define NGX_AUTOCERT_PQ_F_KEY         17
-#define NGX_AUTOCERT_PQ_F_CHAIN_EXPIRY  18    /* version 2 only */
-#define NGX_AUTOCERT_PQ_NFIELDS       19
+#define NGX_AUTOCERT_PQ_F_CHAIN_EXPIRY  18    /* version 2 onward */
+#define NGX_AUTOCERT_PQ_F_VALIDATOR   19      /* version 3 only */
+#define NGX_AUTOCERT_PQ_NFIELDS       20
 
 static const ngx_str_t  ngx_autocert_pq_fields[NGX_AUTOCERT_PQ_NFIELDS] = {
     ngx_string("variant"), ngx_string("algorithm"), ngx_string("identifier"),
@@ -3685,12 +3699,14 @@ static const ngx_str_t  ngx_autocert_pq_fields[NGX_AUTOCERT_PQ_NFIELDS] = {
     ngx_string("proof"), ngx_string("anchor_sha256"),
     ngx_string("landmarks_sha256"), ngx_string("subtrees_sha256"),
     ngx_string("chain_bytes"), ngx_string("key_bytes"),
-    ngx_string("chain_not_after")
+    ngx_string("chain_not_after"), ngx_string("validator")
 };
 
-/* A version 2 file starts with this, the generation id and a newline. */
+/* Versions 2 and 3 share the generation line and its offset. */
 static const ngx_str_t  ngx_autocert_pq_v2 =
     ngx_string("autocert-pq 2\ngeneration=");
+static const ngx_str_t  ngx_autocert_pq_v3 =
+    ngx_string("autocert-pq 3\ngeneration=");
 
 #define NGX_AUTOCERT_PQ_PREFIX_LEN                                           \
     (sizeof("autocert-pq 2\ngeneration=") - 1                                \
@@ -3705,6 +3721,7 @@ typedef struct {
     size_t      chain_bytes;
     size_t      key_bytes;
     ngx_uint_t  mtc;
+    ngx_uint_t  proven;
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
     ngx_uint_t  x509;
 #endif
@@ -3776,7 +3793,7 @@ ngx_autocert_pq_value_is(ngx_str_t *value, const char *want)
 }
 
 
-/* The generation id in the first bytes of a version 2 file, else NULL. */
+/* The generation id in the first bytes of a version 2 or 3 file. */
 static u_char *
 ngx_autocert_pq_generation(u_char *data, size_t len)
 {
@@ -3784,8 +3801,10 @@ ngx_autocert_pq_generation(u_char *data, size_t len)
     ngx_uint_t   i;
 
     if (len < NGX_AUTOCERT_PQ_PREFIX_LEN
-        || ngx_memcmp(data, ngx_autocert_pq_v2.data, ngx_autocert_pq_v2.len)
-           != 0)
+        || (ngx_memcmp(data, ngx_autocert_pq_v2.data, ngx_autocert_pq_v2.len)
+            != 0
+            && ngx_memcmp(data, ngx_autocert_pq_v3.data, ngx_autocert_pq_v3.len)
+               != 0))
     {
         return NULL;
     }
@@ -3909,7 +3928,9 @@ ngx_autocert_pq_parse_header(u_char *data, size_t len,
 
     if (ngx_autocert_pq_generation(data, end - data) != NULL) {
         p = data + NGX_AUTOCERT_PQ_PREFIX_LEN;
-        nfields = NGX_AUTOCERT_PQ_NFIELDS;
+        nfields = ngx_memcmp(data, ngx_autocert_pq_v3.data,
+                              ngx_autocert_pq_v3.len) == 0
+                  ? NGX_AUTOCERT_PQ_NFIELDS : NGX_AUTOCERT_PQ_F_VALIDATOR;
 
     } else if ((size_t) (end - data) >= magic.len
                && ngx_memcmp(data, magic.data, magic.len) == 0)
@@ -3943,6 +3964,13 @@ ngx_autocert_pq_parse_header(u_char *data, size_t len,
     }
 
     h->header_len = (size_t) (p + 1 - data);
+    h->proven = nfields == NGX_AUTOCERT_PQ_NFIELDS
+                && ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_VALIDATOR],
+                                           NGX_AUTOCERT_PQPOLICY_VALIDATOR)
+                && ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_CHALLENGE],
+                                           "tls-alpn-01")
+                && ngx_autocert_pq_value_is(&value[NGX_AUTOCERT_PQ_F_AUTHZ],
+                                           "fresh");
 
     return ngx_autocert_pq_check_header(value, len, variant, h);
 }
@@ -4632,6 +4660,7 @@ ngx_autocert_cache_pq_read(ngx_autocert_pq_variant_t *pv, ngx_uint_t v,
         pv->alg = ngx_autocert_mldsa_by_key(sl.key);
         pv->cert_schemes = cert_schemes;
         pv->mtc = h.mtc != 0;
+        pv->proven = h.proven != 0;
         ngx_autocert_cache_pq_bytes += st->st_size;
 
         ngx_log_error(NGX_LOG_NOTICE, log, 0,
@@ -5015,7 +5044,7 @@ ngx_autocert_pq_snapshot_content(u_char *path, int fd,
 ngx_int_t
 ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
     time_t *not_before, time_t *not_after, const ngx_autocert_mldsa_t **alg,
-    ngx_log_t *log)
+    ngx_uint_t *proven, ngx_log_t *log)
 {
     int                        fd, err;
     size_t                     want;
@@ -5132,6 +5161,10 @@ ngx_autocert_pq_snapshot_validity(ngx_str_t *root, ngx_str_t *store,
 
     /* A short header leaves part of the payload, possibly key bytes, here. */
     ngx_explicit_memzero(buf, sizeof(buf));
+
+    if (rc == NGX_OK && proven != NULL) {
+        *proven = h.proven;
+    }
 
     if (rc != NGX_DECLINED) {
         return rc;
@@ -5997,11 +6030,11 @@ ngx_http_autocert_alpn_default(ngx_ssl_conn_t *ssl_conn,
  */
 static int
 ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c, SSL *ssl_conn,
-    ngx_autocert_serve_ctx_t *sctx, ngx_str_t *host)
+    ngx_autocert_serve_ctx_t *sctx, ngx_str_t *host, ngx_uint_t strict_vhost)
 {
     static ngx_autocert_log_stamp_t  bad_cert_logged, bad_key_logged,
                                      bad_install_logged;
-    ngx_uint_t                       level;
+    ngx_uint_t                       level, strict;
     ngx_str_t   cert_pem, key_pem;
     ngx_int_t   rc;
     BIO        *bio = NULL;
@@ -6012,12 +6045,16 @@ ngx_http_autocert_serve_alpn_cert(ngx_connection_t *c, SSL *ssl_conn,
     ngx_str_null(&key_pem);
 
     rc = ngx_autocert_alpn_get(sctx->alpn_zone, host, c->pool,
-                               &cert_pem, &key_pem);
+                               &cert_pem, &key_pem, &strict);
     if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_INFO, c->log, 0,
                       "autocert: no tls-alpn-01 challenge cert for \"%V\"",
                       host);
         return 0;
+    }
+
+    if (strict && !strict_vhost) {
+        goto done;
     }
 
     bio = BIO_new_mem_buf(cert_pem.data, (int) cert_pem.len);

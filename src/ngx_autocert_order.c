@@ -20,6 +20,7 @@
 #include "ngx_autocert_json.h"
 #include "ngx_autocert_challenge.h"
 #include "ngx_autocert_alpn.h"
+#include "ngx_autocert_pqpolicy.h"
 #include "ngx_http_autocert_crypto.h"
 #include "ngx_http_autocert_conf.h"     /* key-type enum mapping */
 #include "ngx_autocert_shared.h"        /* shared ngx_autocert_renameat2() */
@@ -496,6 +497,7 @@ ngx_autocert_order_open(ngx_autocert_order_t *order)
     order->retry_after = 0;
     order->refused = 0;
     order->cert_refused = 0;
+    order->pqc_proven = 0;
     order->alt_n = 0;
     order->alt_cur = 0;
     ngx_str_null(&order->order_url);
@@ -519,6 +521,15 @@ ngx_autocert_order_open(ngx_autocert_order_t *order)
         ngx_log_error(NGX_LOG_ERR, order->log, 0,
                       "autocert: refusing unsafe domain identifier \"%V\"",
                       &order->domain);
+        return NGX_ERROR;
+    }
+
+    if (order->pqc_strict
+        && order->challenge != NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01)
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: no order for \"%V\": only tls-alpn-01 can "
+                      "prove a post-quantum validation", &order->domain);
         return NGX_ERROR;
     }
 
@@ -1440,6 +1451,7 @@ ngx_autocert_order_publish_challenge(ngx_autocert_order_t *order)
     if (order->challenge == NGX_AUTOCERT_CHALLENGE_TLS_ALPN_01) {
         rc = ngx_autocert_alpn_publish_answer(order->alpn_zone, &order->domain,
                                     &order->keyauth, order->log,
+                                    order->pqc_strict,
                                     &order->alpn_publication);
         if (rc != NGX_OK) {
             if (rc == NGX_BUSY && order->on_publish != NULL) {
@@ -1504,6 +1516,11 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         challenges = (root != NULL)
                      ? ngx_autocert_json_object_get(root, "challenges") : NULL;
 
+        /* Validation over http-01 cannot be proven to be post-quantum. */
+        if (order->pqc_strict) {
+            order->http01_fallback = NGX_AUTOCERT_HTTP01_FALLBACK_OFF;
+        }
+
         /* The default tls-alpn-01 is only a guess about the CA: follow what it
          * offers. Before the reuse check, as the PQ record names the type. */
         if (order->http01_fallback != NGX_AUTOCERT_HTTP01_FALLBACK_OFF
@@ -1528,6 +1545,15 @@ ngx_autocert_order_authz_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
         {
             order->authz_reused = 1;
             ngx_destroy_pool(req->pool);
+            if (order->pqc_strict) {
+                ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                              "autocert: the CA reuses an earlier "
+                              "authorization for \"%V\", which does not prove "
+                              "a post-quantum validation; no certificate until "
+                              "it expires", &order->domain);
+                ngx_autocert_order_finish(order, NGX_ERROR);
+                return;
+            }
             ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
                           "autocert: authorization for \"%V\" already valid; "
                           "skipping challenge", &order->domain);
@@ -2568,9 +2594,10 @@ ngx_autocert_order_respond_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
          * "pending" and POSTing it "ready" is rejected. The authz itself may
          * already be valid -- poll it instead of failing the order: poll_done
          * routes valid->finalize, still-pending->keep polling, invalid->fail.
-         * Any other outcome (transport error, 5xx, ...) stays terminal.
+         * Any other outcome (transport error, 5xx, ...) stays terminal, and so
+         * is a 400 for a strict order: "valid" would not prove its validation.
          */
-        if (rc == NGX_OK && req->status == 400) {
+        if (rc == NGX_OK && req->status == 400 && !order->pqc_strict) {
             order->authz_uncertain = 1;
             ngx_log_error(NGX_LOG_WARN, order->log, 0,
                           "autocert: challenge respond got 400 for \"%V\"; "
@@ -2648,6 +2675,53 @@ ngx_autocert_order_poll_timer(ngx_event_t *ev)
 }
 
 
+/*
+ * Whether the valid authorization proves a post-quantum validation: the CA
+ * must list the tls-alpn-01 challenge this order answered as valid. Another
+ * challenge can have made the authorization valid without a connection to the
+ * restricted answer.
+ */
+static ngx_uint_t
+ngx_autocert_order_prove(ngx_autocert_order_t *order,
+    ngx_autocert_json_value_t *root)
+{
+    ngx_str_t                     type, token, status;
+    ngx_autocert_json_value_t    *challenges, *ch;
+    ngx_autocert_json_element_t  *element;
+
+    challenges = ngx_autocert_json_object_get(root, "challenges");
+
+    if (challenges == NULL || challenges->type != NGX_AUTOCERT_JSON_ARRAY) {
+        return 0;
+    }
+
+    for (element = challenges->u.elements;
+         element != NULL;
+         element = element->next)
+    {
+        ch = element->value;
+
+        if (ch != NULL
+            && ngx_autocert_json_object_str(ch, "type", &type) == NGX_OK
+            && type.len == sizeof("tls-alpn-01") - 1
+            && ngx_strncmp(type.data, "tls-alpn-01", type.len) == 0
+            && ngx_autocert_json_object_str(ch, "token", &token) == NGX_OK
+            && token.len == order->token.len
+            && ngx_strncmp(token.data, order->token.data, token.len) == 0
+            && ngx_autocert_json_object_str(ch, "status", &status) == NGX_OK
+            && status.len == sizeof("valid") - 1
+            && ngx_strncmp(status.data, "valid", status.len) == 0)
+        {
+            return ngx_autocert_pqpolicy_proven(order->challenge,
+                                                order->authz_reused,
+                                                order->authz_uncertain);
+        }
+    }
+
+    return 0;
+}
+
+
 static void
 ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
 {
@@ -2681,6 +2755,10 @@ ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
             {
                 valid = 1;
 
+                if (order->pqc_strict) {
+                    order->pqc_proven = ngx_autocert_order_prove(order, root);
+                }
+
             } else if (ngx_autocert_order_authz_unfinished(&status)) {
                 pending = 1;
             }
@@ -2689,6 +2767,15 @@ ngx_autocert_order_poll_done(ngx_autocert_acme_request_t *req, ngx_int_t rc)
     }
 
     ngx_destroy_pool(req->pool);
+
+    if (valid && order->pqc_strict && !order->pqc_proven) {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: the CA did not validate \"%V\" with the "
+                      "tls-alpn-01 answer of this order, so a post-quantum "
+                      "validation is not proven", &order->domain);
+        ngx_autocert_order_finish(order, NGX_ERROR);
+        return;
+    }
 
     if (valid) {
         ngx_log_error(NGX_LOG_NOTICE, order->log, 0,
@@ -6565,7 +6652,9 @@ done:
  * Lengths delimit the two payloads, even if the response ends without LF.
  * Its second line is a random id, at a fixed offset, that tells two
  * snapshots apart when their file times and size are equal. Version 1 had
- * neither that line nor chain_not_after.
+ * neither that line nor chain_not_after. Version 3 is version 2 with a last
+ * line "validator", and only an order with a proven post-quantum validation
+ * writes it.
  */
 static ngx_int_t
 ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
@@ -6631,7 +6720,7 @@ ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
     after = &validation->not_after;
 
     end = ngx_snprintf(header->data, capacity,
-        "autocert-pq 2\ngeneration=%V\nvariant=%V\nalgorithm=%s\n"
+        "autocert-pq %s\ngeneration=%V\nvariant=%V\nalgorithm=%s\n"
         "identifier=%V\nprofile=%V\nchallenge=%s\nauthorization=%s\n"
         "directory_sha256=%V\norder_sha256=%V\ncertificate_url_sha256=%V\n"
         "not_before=%04d-%02d-%02dT%02d:%02d:%02dZ\n"
@@ -6639,7 +6728,8 @@ ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
         "trust=%s\nproof=%s\nanchor_sha256=%V\n"
         "landmarks_sha256=%V\nsubtrees_sha256=%V\n"
         "chain_bytes=%uz\nkey_bytes=%uz\n"
-        "chain_not_after=%04d-%02d-%02dT%02d:%02d:%02dZ\n\n",
+        "chain_not_after=%04d-%02d-%02dT%02d:%02d:%02dZ\n%s\n",
+        order->pqc_proven ? "3" : "2",
         &generation, name, alg->name, &order->domain, &order->profile,
         challenge,
         order->authz_uncertain ? "unknown"
@@ -6652,7 +6742,9 @@ ngx_autocert_order_pq_header(ngx_autocert_order_t *order,
         trust, proof, &hex[3], &hex[4], &hex[5], validation->chain.len,
         key_len,
         expiry->tm_year + 1900, expiry->tm_mon + 1, expiry->tm_mday,
-        expiry->tm_hour, expiry->tm_min, expiry->tm_sec);
+        expiry->tm_hour, expiry->tm_min, expiry->tm_sec,
+        order->pqc_proven
+        ? "validator=" NGX_AUTOCERT_PQPOLICY_VALIDATOR "\n" : "");
 
     header->len = end - header->data;
     return header->len < capacity ? NGX_OK : NGX_ERROR;
@@ -6796,6 +6888,13 @@ ngx_autocert_order_publish_pq(ngx_autocert_order_t *order,
         || order->store_path.len == 0
         || ngx_autocert_order_domain_safe(&order->domain) != NGX_OK)
     {
+        return NGX_ERROR;
+    }
+
+    if (order->pqc_strict && !order->pqc_proven) {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: PQ certificate for \"%V\" not stored: its "
+                      "post-quantum validation is not proven", &order->domain);
         return NGX_ERROR;
     }
 
