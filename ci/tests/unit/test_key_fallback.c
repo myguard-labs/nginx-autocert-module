@@ -7,6 +7,7 @@
  */
 
 #include "ngx_autocert_ident.h"
+#include "ngx_autocert_alpn.h"
 #include "ngx_autocert_json.h"
 #include "ngx_autocert_order.h"
 #include "ngx_http_autocert_conf.h"

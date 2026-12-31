@@ -1681,6 +1681,8 @@ class Handler(BaseHTTPRequestHandler):
         token = order.get("token", f"token-{index}")
         if action == "authz":
             assert payload == b""
+            name = order["name"]
+            wildcard = name.startswith("*.")
             pending_pq_alpn = (
                 ca.scenario in {"alpn-crossed-hold", "alpn-crossed-error"}
                 and order["profile"] == PQ
@@ -1697,7 +1699,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(
                 200,
                 {
-                    "identifier": {"type": "dns", "value": order["name"]},
+                    "identifier": {"type": "dns", "value": name.removeprefix("*.")},
+                    **({"wildcard": True} if wildcard else {}),
                     "status": (
                         "invalid"
                         if invalid_pq_alpn
@@ -4516,7 +4519,7 @@ class LiveChallengeCA(CA):
         if challenge == "dns-01":
             # The local provider hook records the TXT owner and value it publishes.
             txt = b64url(hashlib.sha256(keyauth.encode()).digest())
-            self.dns_record = f"_acme-challenge.{name}\n{txt}\n"
+            self.dns_record = f"_acme-challenge.{name.removeprefix('*.')}\n{txt}\n"
             assert (self.path / "dns-record").read_text() == self.dns_record
             print(f"PASS {self.scenario}: CA verified the published TXT record")
             return
@@ -4558,6 +4561,35 @@ class LiveChallengeCA(CA):
         )
 
 
+def pq_live_ca_tls(path):
+    cert, server_cert, server_key = pq_select_chain(
+        path, "Loopback PQ CA", "directory", san="IP:127.0.0.1"
+    )
+    chain = path / "directory-chain.pem"
+    chain.write_bytes(server_cert.read_bytes() + cert.read_bytes())
+    return cert, path / "directory-ca.key", (chain, server_key)
+
+
+def live_dns_hooks(path):
+    add, remove = path / "dns-add", path / "dns-remove"
+    for hook, script in (
+        (add, """printf '%s\\n' "$@" > "${0%/*}/dns-record"\n"""),
+        (
+            remove,
+            """printf '%s\\n' "$@" > "${0%/*}/dns-removed"
+unlink "${0%/*}/dns-record"
+""",
+        ),
+    ):
+        hook.write_text(f"#!/bin/sh\nset -eu\n{script}", encoding="ascii")
+        hook.chmod(0o700)
+    return f"""
+    autocert_dns_hook_add {add};
+    autocert_dns_hook_remove {remove};
+    autocert_dns_propagation_delay 0;
+"""
+
+
 def check_live_challenge_order(nginx, path, cert, key, scenario):
     strict = scenario == STRICT_ORDER
     challenge = LIVE_CHALLENGES[scenario]
@@ -4566,35 +4598,11 @@ def check_live_challenge_order(nginx, path, cert, key, scenario):
     (path / "logs").mkdir()
     (path / "store").mkdir(mode=0o700)
     config, log = path / "nginx.conf", path / "error.log"
+    log.touch()
     tls = None
     if strict:
-        cert, server_cert, server_key = pq_select_chain(
-            path, "Loopback PQ CA", "directory", san="IP:127.0.0.1"
-        )
-        key = path / "directory-ca.key"
-        chain = path / "directory-chain.pem"
-        chain.write_bytes(server_cert.read_bytes() + cert.read_bytes())
-        tls = (chain, server_key)
-
-    hooks = ""
-    if challenge == "dns-01":
-        add, remove = path / "dns-add", path / "dns-remove"
-        for hook, script in (
-            (add, """printf '%s\\n' "$@" > "${0%/*}/dns-record"\n"""),
-            (
-                remove,
-                """printf '%s\\n' "$@" > "${0%/*}/dns-removed"
-unlink "${0%/*}/dns-record"
-""",
-            ),
-        ):
-            hook.write_text(f"#!/bin/sh\nset -eu\n{script}", encoding="ascii")
-            hook.chmod(0o700)
-        hooks = f"""
-    autocert_dns_hook_add {add};
-    autocert_dns_hook_remove {remove};
-    autocert_dns_propagation_delay 0;
-"""
+        cert, key, tls = pq_live_ca_tls(path)
+    hooks = live_dns_hooks(path) if challenge == "dns-01" else ""
 
     def factory(*args):
         ca = LiveChallengeCA(*args, tls=tls)
@@ -4646,7 +4654,18 @@ unlink "${0%/*}/dns-record"
             reserve.close()
             proc = subprocess.Popen(args, stdout=subprocess.DEVNULL)
             try:
-                wait_for(snapshot.is_file, proc, ca, log, "fresh order did not publish")
+                if strict:
+                    wait_for(
+                        lambda: PQ_VALIDATED in log.read_text(),
+                        proc,
+                        ca,
+                        log,
+                        "fresh strict order did not validate",
+                    )
+                else:
+                    wait_for(
+                        snapshot.is_file, proc, ca, log, "fresh order did not publish"
+                    )
                 issued = ca.orders[0]["leaf"]
                 if strict:
                     root_hash = sha256(pem_der(cert.read_bytes()))
@@ -4702,6 +4721,230 @@ unlink "${0%/*}/dns-record"
             stop_nginx(proc)
     else:
         print(f"PASS {scenario}: fresh CA-validated certificate issued and stored")
+
+
+def check_pq_classical_routes(nginx, path):
+    """Order classical certificates for names reachable on an auto listener."""
+    path.mkdir()
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    conf, log = path / "nginx.conf", path / "error.log"
+    log.touch()
+    cert, key, tls = pq_live_ca_tls(path)
+    mixed = "mixed.example.test"
+    names = (NAME, OTHER, THIRD, DEAD, mixed)
+
+    def factory(*args):
+        ca = LiveChallengeCA(*args, tls=tls)
+        ca.validator_port = auto_port
+        return ca
+
+    with socket.socket() as primary, socket.socket() as secondary:
+        primary.bind(("127.0.0.1", 0))
+        secondary.bind(("127.0.0.1", 0))
+        strict_port, auto_port = primary.getsockname()[1], secondary.getsockname()[1]
+        with running_ca(
+            path, "auto-tls-alpn-order", cert, key, names, factory=factory
+        ) as ca:
+            conf.write_text(
+                f"""
+daemon off;
+master_process off;
+pid {path}/nginx.pid;
+error_log {log} debug;
+events {{ worker_connections 64; }}
+http {{
+    ssl_protocols TLSv1.3;
+    autocert_ca {ca.base}/directory;
+    autocert_ca_trusted_certificate {cert};
+    autocert_ca_issuance_certificate {cert};
+    autocert_store_path {path}/store;
+    autocert_challenge tls-alpn-01;
+    autocert_profile {CLASSIC};
+
+    server {{
+        listen 127.0.0.1:{strict_port} ssl;
+        server_name {" ".join(names)};
+        autocert on;
+        autocert_pqc require;
+    }}
+    server {{
+        listen 127.0.0.1:{auto_port} ssl default_server;
+        server_name "";
+        autocert on;
+    }}
+    server {{
+        listen 127.0.0.1:{auto_port} ssl;
+        server_name {OTHER};
+        autocert on;
+        autocert_pqc require;
+    }}
+    server {{
+        listen 127.0.0.1:{auto_port} ssl;
+        server_name {THIRD};
+        autocert off;
+        ssl_certificate {cert};
+        ssl_certificate_key {key};
+    }}
+    server {{
+        listen 127.0.0.1:{auto_port} ssl;
+        server_name {DEAD};
+        autocert on;
+        ssl_reject_handshake on;
+    }}
+    server {{
+        listen 127.0.0.1:{auto_port} ssl;
+        server_name {mixed};
+        autocert on;
+        autocert_pqc auto;
+    }}
+}}
+""",
+                encoding="ascii",
+            )
+            primary.close()
+            secondary.close()
+            proc = subprocess.Popen(
+                [nginx, "-p", str(path), "-c", str(conf), "-e", str(log)],
+                stdout=subprocess.DEVNULL,
+            )
+            try:
+                wait_for(
+                    lambda: PQ_SWEEP_DONE in log.read_text(),
+                    proc,
+                    ca,
+                    log,
+                    "classical route fixture did not finish its first sweep",
+                )
+                assert {name for name, _ in ca.classic_orders} == {NAME, mixed}, (
+                    "classical orders must match the auto default and exact routes",
+                    ca.classic_orders,
+                )
+                assert ca.created == ca.finalized == ca.downloads == [CLASSIC] * 2
+                issued = next(
+                    o["leaf"] for o in ca.orders.values() if o["name"] == NAME
+                )
+                _, peer = pq_fixture_peer(auto_port, NAME, "P-256")
+                assert pem_der(peer) == pem_der(issued)
+            finally:
+                stop_nginx(proc)
+            drain_ca(ca)
+            assert not ca.failures, ca.failures
+
+    print("PASS classical orders on auto default and exact routes only")
+
+
+def check_pq_classical_wildcard(nginx, path, *, mixed):
+    """Keep a DNS-01 wildcard eligible for an ordinary managed listener."""
+    path.mkdir()
+    (path / "logs").mkdir()
+    (path / "store").mkdir(mode=0o700)
+    conf, log = path / "nginx.conf", path / "error.log"
+    log.touch()
+    cert, key, tls = pq_live_ca_tls(path)
+    hooks = live_dns_hooks(path)
+    wildcard = "*.example.test"
+
+    def factory(*args):
+        return LiveChallengeCA(*args, tls=tls)
+
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(3)]
+        for sock in sockets:
+            sock.bind(("127.0.0.1", 0))
+        strict_port, secondary_port, plain_port = (
+            sock.getsockname()[1] for sock in sockets
+        )
+        ca = stack.enter_context(
+            running_ca(path, "auto-dns-order", cert, key, (wildcard,), factory=factory)
+        )
+        directory = f"{ca.base}/directory"
+        conf.write_text(
+            f"""
+daemon off;
+master_process off;
+pid {path}/nginx.pid;
+error_log {log} debug;
+events {{ worker_connections 64; }}
+http {{
+    ssl_protocols TLSv1.3;
+    autocert_ca {directory};
+    autocert_ca_trusted_certificate {cert};
+    autocert_ca_issuance_certificate {cert};
+    autocert_store_path {path}/store;
+    autocert_challenge dns-01;
+    autocert_profile {CLASSIC};
+    autocert_pqc_profile {directory} {PQ} ML-DSA-65;
+    {hooks}
+
+    server {{
+        listen 127.0.0.1:{strict_port} ssl default_server;
+        server_name {wildcard};
+        autocert on;
+        autocert_pqc require;
+    }}
+    server {{
+        listen 127.0.0.1:{secondary_port} ssl;
+        server_name "";
+        autocert on;
+        autocert_pqc {"auto" if mixed else "require"};
+    }}
+    server {{
+        listen 127.0.0.1:{strict_port} ssl;
+        server_name disabled.example.test;
+        autocert off;
+        ssl_certificate {tls[0]};
+        ssl_certificate_key {tls[1]};
+    }}
+    server {{
+        listen 127.0.0.1:{strict_port} ssl;
+        server_name ~^reject;
+        autocert on;
+        ssl_reject_handshake on;
+    }}
+    server {{
+        listen 127.0.0.1:{plain_port};
+        server_name "";
+        autocert on;
+    }}
+}}
+""",
+            encoding="ascii",
+        )
+        for sock in sockets:
+            sock.close()
+        proc = subprocess.Popen(
+            [nginx, "-p", str(path), "-c", str(conf), "-e", str(log)],
+            stdout=subprocess.DEVNULL,
+        )
+        try:
+            wait_for(
+                lambda: PQ_SWEEP_DONE in log.read_text(),
+                proc,
+                ca,
+                log,
+                "wildcard fixture did not finish its first sweep",
+            )
+            expected = [wildcard] if mixed else []
+            assert [name for name, _ in ca.classic_orders] == expected, (
+                "classical wildcard orders must match ordinary TLS availability",
+                expected,
+                ca.classic_orders,
+            )
+            assert ca.created == ca.finalized == ca.downloads == [CLASSIC] * mixed
+            assert not ca.pq_names, ca.pq_names
+            if mixed:
+                assert not (path / "dns-record").exists()
+                assert (path / "dns-removed").read_text() == ca.dns_record
+                _, peer = pq_fixture_peer(secondary_port, NAME, "P-256")
+                assert pem_der(peer) == pem_der(ca.orders[0]["leaf"])
+        finally:
+            stop_nginx(proc)
+        drain_ca(ca)
+        assert not ca.failures, ca.failures
+
+    outcome = "issued and served on the auto listener" if mixed else "skipped"
+    print(f"PASS classical wildcard {outcome}")
 
 
 def check_pq_strict_lifecycle(nginx, path):
@@ -11901,6 +12144,9 @@ def run_case(nginx, root, cert, key, scenario):
         return
     if scenario == "pq-strict-separate-listeners":
         check_pq_strict_separate_listeners(nginx, root / scenario)
+        check_pq_classical_routes(nginx, root / "pq-classical-routes")
+        for mixed in (False, True):
+            check_pq_classical_wildcard(nginx, root / f"wildcard-{mixed}", mixed=mixed)
         return
     if scenario == "pq-strict-routing":
         check_pq_strict_routing(nginx, root / scenario)

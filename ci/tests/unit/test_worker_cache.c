@@ -4697,18 +4697,20 @@ check_pq_trusts(void)
 static void
 check_strict_alpn(void)
 {
-    ngx_shm_zone_t zone = { .shm = { .size = 128 * 1024, .log = cycle.log } };
+    ngx_shm_zone_t zone = { .shm = { .size = 256 * 1024, .log = cycle.log } };
     ngx_connection_t connection = { .log = cycle.log };
     ngx_str_t name = ngx_string(PQS);
     ngx_str_t keyauth = ngx_string("fixture-token.test-thumbprint");
     ngx_slab_pool_t *slab;
+    void *arena;
     uint64_t publication;
     SSL *ssl;
     int index = ngx_autocert_alpn_conn_index;
 
-    zone.shm.addr = calloc(1, zone.shm.size);
-    CHECK(zone.shm.addr != NULL);
-    slab = (ngx_slab_pool_t *) zone.shm.addr;
+    CHECK(posix_memalign(&arena, ngx_pagesize, zone.shm.size) == 0);
+    ngx_memzero(arena, zone.shm.size);
+    zone.shm.addr = arena;
+    slab = arena;
     slab->addr = zone.shm.addr;
     slab->end = slab->addr + zone.shm.size;
     slab->min_shift = 3;

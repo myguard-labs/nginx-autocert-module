@@ -215,8 +215,9 @@ typedef struct {
      * validation (ngx_autocert_pqpolicy.h). Always 0 in a build that does
      * not enforce PQ authentication. */
     ngx_flag_t              pqc_strict;
-    /* ngx_uint_t per entry of names: the ngx_autocert_pqc_mode_e bits of all
-     * servers that use the name. NULL in such a build. */
+    /* Per name, the explicit PQC modes plus ordinary managed TLS use:
+     * an exact route for literal SNI or possible use of a wildcard SAN.
+     * NULL in builds without strict authentication. */
     ngx_array_t            *pqc_name_modes;
     ngx_str_t               pqc_profile; /* qualified ML-DSA order profile */
     const ngx_autocert_mldsa_t  *pqc_alg; /* leaf algorithm of that profile */
@@ -227,8 +228,7 @@ typedef struct {
 } ngx_autocert_ca_entry_t;
 
 
-/* Whether only "autocert_pqc require" servers use names[i] of this group. They
- * serve no classical certificate, so none is ordered for that name. */
+/* Whether names[i] belongs to a require server and has no ordinary use. */
 static ngx_inline ngx_uint_t
 ngx_autocert_ca_only_require(const ngx_autocert_ca_entry_t *entry, ngx_uint_t i)
 {
