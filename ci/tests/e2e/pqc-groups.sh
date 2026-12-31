@@ -292,6 +292,96 @@ for policy in '' 'autocert_pqc auto;'; do
     check "$label, TLS 1.2 client" "$port_a" auto.example.test 12 P-256 "$classical" auto
     stop
 done
+
+# autocert_metrics tells the configured policy from what handshakes negotiated.
+port_c=${PQC_GROUPS_PORT_C:-28445}
+scrape() {
+    exec 3<>"/dev/tcp/127.0.0.1/$port_c"
+    printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3
+    timeout 5 cat <&3 > "$prefix/metrics.txt"
+    exec 3<&- 3>&-
+    grep -Fq 'autocert_metrics_names_omitted 0' "$prefix/metrics.txt" || fail 'metrics scrape'
+}
+handshakes() {
+    local line="autocert_tls_handshakes_total{group=\"$1\",authentication=\"$2\"} "
+    awk -v want="$line" 'index($0, want) == 1 { print $2; found = 1 } END { exit !found }' \
+        "$prefix/metrics.txt" || fail "no handshake series $1/$2"
+}
+all_handshakes() {
+    awk '/^autocert_tls_handshakes_total[{]/ { sum += $2 } END { print sum + 0 }' "$prefix/metrics.txt"
+}
+mixed_config "$candidate_so" "server {
+        listen 127.0.0.1:$port_c;
+        autocert off;
+        location = /metrics { autocert_metrics; }
+    }
+    ssl_early_data on;" 'ssl_session_tickets on;'
+start "$candidate" unmanaged "$classical"
+scrape
+hybrid_before=$(handshakes hybrid ecdsa)
+classical_before=$(handshakes classical ecdsa)
+check 'metrics: hybrid handshake' "$port_a" auto.example.test 13 "$both" "$hybrid" auto
+check 'metrics: classical TLS 1.3 fallback' "$port_a" auto.example.test 13 P-256 "$classical" auto
+check 'metrics: classical TLS 1.2 fallback' "$port_a" auto.example.test 12 P-256 "$classical" auto
+scrape
+managed=$(all_handshakes)
+check 'metrics: unmanaged handshake' "$port_a" - 13 "$both" "$hybrid" unmanaged
+check 'metrics: unmanaged server behind a managed default' \
+    "$port_b" unmanaged.example.test 13 "$both" "$hybrid" unmanaged
+scrape
+(( $(all_handshakes) == managed )) || fail 'an unmanaged handshake was counted'
+hybrid_after=$(handshakes hybrid ecdsa)
+classical_after=$(handshakes classical ecdsa)
+(( hybrid_after - hybrid_before == 1 && classical_after - classical_before == 2 )) \
+    || fail "handshake counts: hybrid $hybrid_before->$hybrid_after classical $classical_before->$classical_after"
+# OpenSSL reports a handshake twice when it pauses for early data, and once
+# only when nginx closes after answering that data. Each still counts once.
+printf 'GET / HTTP/1.0\r\nHost: auto.example.test\r\n\r\n' > "$prefix/closing"
+printf 'GET / HTTP/1.1\r\nHost: auto.example.test\r\n\r\n' > "$prefix/keepalive"
+# counts_once LABEL AUTHENTICATION EXPECTED_CLIENT_OUTPUT INPUT [s_client arguments]
+counts_once() {
+    local label="metrics: $1" authentication=$2 expected=$3 input=$4 series total
+    shift 4
+    scrape
+    series=$(handshakes classical "$authentication")
+    total=$(all_handshakes)
+    OPENSSL_CONF=/dev/null timeout 5 openssl s_client -connect "127.0.0.1:$port_a" \
+        -servername auto.example.test -ign_eof "$@" < "$input" > "$probe_log" 2>&1 \
+        || fail "$label: handshake"
+    grep -Fq "$expected" "$probe_log" || fail "$label: client did not report '$expected'"
+    scrape
+    series=$(( $(handshakes classical "$authentication") - series ))
+    total=$(( $(all_handshakes) - total ))
+    (( series == 1 && total == 1 )) \
+        || fail "$label: counted $series times as $authentication, $total times in all"
+    printf 'PASS %s counts once\n' "$label"
+}
+ticket=$prefix/session.pem
+counts_once 'full TLS 1.3 handshake' ecdsa 'New, TLSv1.3' "$prefix/closing" \
+    -tls1_3 -groups P-256 -sess_out "$ticket"
+counts_once 'resumption without early data' resumed 'Early data was not sent' "$prefix/closing" \
+    -tls1_3 -groups P-256 -sess_in "$ticket"
+counts_once 'accepted early data, then close' resumed 'Early data was accepted' /dev/null \
+    -tls1_3 -groups P-256 -sess_in "$ticket" -early_data "$prefix/closing"
+counts_once 'accepted early data, then a second request' resumed 'Early data was accepted' \
+    "$prefix/closing" -tls1_3 -groups P-256 -sess_in "$ticket" -early_data "$prefix/keepalive"
+# The key share of the first group makes the server ask for another one.
+counts_once 'rejected early data' resumed 'Early data was rejected' "$prefix/closing" \
+    -tls1_3 -groups brainpoolP256r1tls13:P-256 -sess_in "$ticket" -early_data "$prefix/closing"
+counts_once 'full TLS 1.2 handshake' ecdsa 'New, TLSv1.2' "$prefix/closing" \
+    -tls1_2 -groups P-256 -sess_out "$ticket"
+counts_once 'TLS 1.2 resumption' resumed 'Reused, TLSv1.2' "$prefix/closing" \
+    -tls1_2 -groups P-256 -sess_in "$ticket"
+for line in 'autocert_pqc_servers{mode="auto",key_exchange="hybrid-groups-configured"} 1' \
+            'autocert_pqc_servers{mode="off",key_exchange="disabled"} 1' \
+            'autocert_pqc_ca_groups{certificates="classic-profile"} 1'; do
+    grep -Fxq "$line" "$prefix/metrics.txt" || fail "missing metric: $line"
+done
+if grep -Eq '^autocert_(pqc|tls)_.*example[.]test' "$prefix/metrics.txt"; then
+    fail 'a server name became a post-quantum label'
+fi
+printf 'PASS handshake and policy metrics\n'
+stop
 server_cnf=$prefix/openssl.cnf
 
 opt_in='autocert_pqc hybrid;'

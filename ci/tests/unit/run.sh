@@ -307,8 +307,7 @@ done
 # autocert_metrics Prometheus text writer and label escaping
 # (ngx_autocert_metrics_fmt.h), checked by a strict 0.0.4 reader in the test.
 # Header-only; links ONLY ngx_string.o, same idiom as test_pqdue.c above.
-# The sync and collect passes are static in ngx_autocert_metrics.c: slice them,
-# do not copy them.
+# Slice the sync, collect and callback forwarding functions from the module.
 (
 	# shellcheck source=ci/tests/unit/lib/slice.sh
 	source "$WORKSPACE/ci/tests/unit/lib/slice.sh"
@@ -316,11 +315,18 @@ done
 	grep '^#define NGX_AUTOCERT_METRICS_ENTRIES_MAX ' "$src" || exit 1
 	for fn in ngx_autocert_metrics_key_types ngx_autocert_metrics_sync_pass \
 		ngx_autocert_metrics_pq_certid ngx_autocert_metrics_key_type_name \
-		ngx_autocert_metrics_add_cert ngx_autocert_metrics_collect; do
+		ngx_autocert_metrics_add_cert ngx_autocert_metrics_collect \
+		ngx_autocert_hs_forward; do
 		start=$(slice_find_start "$src" "$fn") &&
 			slice_function "$src" "$start" "$fn" || exit 1
 	done
 ) >"$WORKSPACE/ci/tests/unit/generated_metrics_sync.inc"
+# The PQC enums, so the name lists are checked against the real values.
+awk '/^typedef enum \{$/ { buf = ""; on = 1 }
+	on { buf = buf $0 "\n" }
+	on && /^\}/ { if (buf ~ /NGX_AUTOCERT_PQC_/) printf "%s", buf; on = 0 }' \
+	"$WORKSPACE/src/ngx_http_autocert_conf.h" \
+	>"$WORKSPACE/ci/tests/unit/generated_pqc_enums.inc"
 # shellcheck disable=SC2086
 "$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -Wall -Wextra -Werror $CORE_INC \
 	"$WORKSPACE/ci/tests/unit/test_metrics.c" \

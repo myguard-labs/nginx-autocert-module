@@ -353,12 +353,13 @@ ngx_autocert_shared_publishing(ngx_autocert_shared_t *sh)
 
 static time_t
 ngx_autocert_refused_until(ngx_cycle_t *cycle, ngx_autocert_conf_t *acf,
-    ngx_str_t *name, ngx_uint_t key_type)
+    ngx_str_t *name, ngx_uint_t key_type, const ngx_autocert_mldsa_t *pqc_alg)
 {
     (void) cycle;
     (void) acf;
     CHECK(name->data == node_host.data
-          && key_type == NGX_HTTP_AUTOCERT_KEY_P256, "the claimed host");
+          && key_type == NGX_HTTP_AUTOCERT_KEY_P256 && pqc_alg == NULL,
+          "the claimed host");
     return refused_until;
 }
 

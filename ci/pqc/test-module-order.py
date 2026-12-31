@@ -29,6 +29,8 @@ THIRD = "third.example.test"
 # The only name of the dead CA of ari-bootstrap-overlap.
 DEAD = "dead.example.test"
 PQ = "test-mldsa65"
+# Scenarios whose PQ profile maps to another leaf parameter set than ML-DSA-65.
+PQ_LEAF_ALGS = {"pq-order-44": "ML-DSA-44"}
 DESCRIPTION = "data:text/plain,Fixture%20ML-DSA-65"
 CLASSIC = "test-classic"
 # A classical order leaves its slot on a CA wait over 10 s.
@@ -799,8 +801,9 @@ class CA(HTTPServer):
             rb"^\s*DNS:" + re.escape(name.encode()) + rb"\s*$", text, re.MULTILINE
         )
         if pq:
-            assert b"Public Key Algorithm: ML-DSA-65" in text
-            assert b"Signature Algorithm: ML-DSA-65" in text
+            algorithm = PQ_LEAF_ALGS.get(self.scenario, "ML-DSA-65").encode()
+            assert b"Public Key Algorithm: " + algorithm in text, text
+            assert b"Signature Algorithm: " + algorithm in text, text
         else:
             assert b"ASN1 OID: secp384r1" in text
             assert b"Signature Algorithm: ecdsa-with-SHA384" in text
@@ -2237,6 +2240,7 @@ def pq_chain_expiry(chain):
 def check_pq_snapshot(
     ca, path, index, trust, anchor, proof="absent", *, alternate=None
 ):
+    algorithm = PQ_LEAF_ALGS.get(ca.scenario, "ML-DSA-65")
     assert path.is_file(), f"validated certificate has no private snapshot: {path.name}"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     for directory in (path.parent, path.parent.parent):
@@ -2266,7 +2270,7 @@ def check_pq_snapshot(
     ]
     assert [fields["not_before"], fields["not_after"]] == validity
     assert fields["chain_not_after"] == pq_chain_expiry(chain)
-    assert fields["identifier"] == NAME and fields["algorithm"] == "ML-DSA-65"
+    assert fields["identifier"] == NAME and fields["algorithm"] == algorithm
     expected_variant = (
         "standalone"
         if alternate is None
@@ -2344,6 +2348,42 @@ def pq_store_due(snapshot):
     )
     snapshot.write_bytes(aged)
     return sha256(aged)
+
+
+def check_pq_order_44(path, ca, proc):
+    """PQC-24a: an order for an ML-DSA-44 profile stores and serves a 44 leaf."""
+    log = path / "error.log"
+    snapshot = pq_snapshot(path)
+    wait_for(
+        lambda: "ML-DSA-44 order validated" in log.read_text(),
+        proc,
+        ca,
+        log,
+        "ML-DSA-44 order was not validated",
+    )
+    assert not ca.failures, ca.failures
+    assert ca.finalized == ca.downloads == [CLASSIC, PQ], ca.finalized
+    anchor = sha256(pem_der(ca.cert.read_bytes()))
+    check_pq_snapshot(ca, snapshot, 1, "x509", anchor)
+    payload = snapshot.read_bytes().partition(b"\n\n")[2]
+    text, _ = openssl("x509", "-noout", "-text", data=payload)
+    assert b"Public Key Algorithm: ML-DSA-44" in text, text
+    leaf = pem_der(ca.orders[1]["leaf"])
+    classic = pem_der((path / "store" / NAME / "fullchain.pem").read_bytes())
+    sock = path / "nginx.sock"
+    # ecdsa_secp256r1_sha256 only covers the issuer's signature on the leaf;
+    # the only ML-DSA scheme offered is mldsa44.
+    only44 = "mldsa44:ECDSA+SHA256:ECDSA+SHA384"
+    pq_select_client(sock, NAME, only44, ca_file=ca.cert)
+    assert f'loaded PQ standalone snapshot for "{NAME}"' in log.read_text()
+    time.sleep(1.1)
+    der, output = pq_select_client(sock, NAME, only44, ca_file=ca.cert)
+    assert der == leaf, "ML-DSA-44 client did not get the 44 leaf"
+    assert re.search(r"Peer signature type: mldsa44\b", output), output[-1500:]
+    only65 = only44.replace("mldsa44", "mldsa65")
+    der, output = pq_select_client(sock, NAME, only65, ca_file=ca.cert)
+    assert der == classic, "ML-DSA-65 client got the 44 leaf"
+    print("PASS pq-order-44: ML-DSA-44 ordered, stored and served")
 
 
 def check_pq_store(path, ca, nginx_args, proc, cleanup):
@@ -11701,7 +11741,8 @@ def exercise_case(nginx, path, cert, log, ca, other, cleanup):
         else f"{ca.base}{selected_directory}"
     )
     mapping = (
-        f"autocert_pqc_profile {pqc_directory} {PQ} ML-DSA-65;"
+        f"autocert_pqc_profile {pqc_directory} {PQ} "
+        f"{PQ_LEAF_ALGS.get(scenario, 'ML-DSA-65')};"
         if classic and scenario != "mtc-ca-without-profile"
         else ""
     )
@@ -11868,6 +11909,9 @@ http {{
         return
     if scenario.startswith("pq-store-noreplace"):
         check_pq_noreplace(path, ca, nginx_args, proc, cleanup, scenario)
+        return
+    if scenario == "pq-order-44":
+        check_pq_order_44(path, ca, proc)
         return
     if scenario == "pq-cache":
         check_pq_cache(path, ca, nginx_args, proc)
@@ -12266,6 +12310,7 @@ DEFAULT_SCENARIOS = (
     "pq-poll-exhausted",
     "mixed-policy",
     "pq-store-default",
+    "pq-order-44",
     "pq-cache",
     "pq-select",
     "pq-hot",

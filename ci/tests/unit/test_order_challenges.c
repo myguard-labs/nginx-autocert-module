@@ -796,23 +796,25 @@ check_refused_cert(void)
         { "issued certificate cannot be checked", 200, 0, NGX_ERROR },
     };
 
-    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    for (i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); i++) {
         ngx_memzero(&order, sizeof(order));
         order.handler = test_order_done;
         order.log = &test_log;
         order.account = &account;
+        order.pqc = i / 3;
         order.pool = ngx_create_pool(4096, &test_log);
         assert(order.pool != NULL);
         ngx_str_set(&order.domain, "a.example.com");
 
-        refuse_cert = cases[i].verdict;
-        reply(&order, ngx_autocert_order_download_done, cases[i].status,
+        refuse_cert = cases[i % 3].verdict;
+        reply(&order, ngx_autocert_order_download_done, cases[i % 3].status,
               "not a certificate", NULL, 0);
         refuse_cert = 0;
 
-        ok = actions == FAILED && order.cert_refused == cases[i].refused;
-        printf("%s %s (actions=%u refused=%lu)\n", ok ? "PASS" : "FAIL",
-               cases[i].name, actions, (unsigned long) order.cert_refused);
+        ok = actions == FAILED && order.cert_refused == cases[i % 3].refused;
+        printf("%s %s%s (actions=%u refused=%lu)\n", ok ? "PASS" : "FAIL",
+               i / 3 ? "PQ " : "", cases[i % 3].name, actions,
+               (unsigned long) order.cert_refused);
         failed |= !ok;
         ngx_destroy_pool(order.pool);
     }
@@ -1121,6 +1123,65 @@ check_waits(void)
                          PAUSED, 5000, 5);
     failed |= check_wait("503 for an order", ORDER, 0, 1, 503, "", "7200",
                          WAITING, 0, 7200);
+    return failed;
+}
+
+
+/* The log an operator reads tells an order the CA is still working on from an
+ * answer it cannot use: only the second logs an error. error NULL: none. */
+static int
+check_answer_log(const char *name, int step, ngx_uint_t pqc,
+    ngx_uint_t status, const char *body, unsigned want, const char *error)
+{
+    int   failed;
+    char  level[8];
+
+    failed = check_wait(name, step, pqc, step == ORDER, status, body, NULL,
+                        want, want == PAUSED ? PLAIN_DELAY : 0, 0);
+    snprintf(level, sizeof(level), "%d:", NGX_LOG_ERR);
+
+    if (error == NULL
+        ? strncmp(logged, level, strlen(level)) == 0
+          || strstr(logged, "finalize failed") != NULL
+          || strstr(logged, "did not become valid") != NULL
+        : strncmp(logged, level, strlen(level)) != 0
+          || strstr(logged, error) == NULL)
+    {
+        printf("FAIL log: %s (\"%s\")\n", name, logged);
+        return 1;
+    }
+    /* The CA's words stay out of the line. */
+    if (strstr(logged, "surprise") != NULL) {
+        printf("FAIL log: %s: CA text quoted (\"%s\")\n", name, logged);
+        return 1;
+    }
+    printf("PASS log: %s\n", name);
+    return failed;
+}
+
+
+static int
+check_status_logs(void)
+{
+    int  failed;
+
+    failed = check_answer_log("order still processing", ORDER, 0, 200,
+                              STATUS("processing"), PAUSED, NULL);
+    failed |= check_answer_log("PQ order still processing", ORDER, 1, 200,
+                               STATUS("processing"), PAUSED, NULL);
+    failed |= check_answer_log("PQ finalize accepted, processing", FINALIZE, 1,
+                               200, STATUS("processing"), PAUSED, NULL);
+    failed |= check_answer_log("suspicious order status", ORDER, 0, 200,
+                               STATUS("surprise"), FAILED,
+                               "order did not become valid");
+    failed |= check_answer_log("suspicious PQ order status", ORDER, 1, 200,
+                               STATUS("surprise"), FAILED,
+                               "order did not become valid");
+    failed |= check_answer_log("suspicious PQ finalize answer", FINALIZE, 1,
+                               200, STATUS("surprise"), FAILED,
+                               "no usable ML-DSA order");
+    failed |= check_answer_log("PQ finalize answered without JSON", FINALIZE,
+                               1, 200, "", FAILED, "no usable ML-DSA order");
     return failed;
 }
 
@@ -2571,6 +2632,7 @@ main(void)
            | check_lost_account() | check_refused_cert() | check_stores()
            | check_holds() | check_waits()
            | check_wait_cap() | check_budgets() | check_resumes()
+           | check_status_logs()
            | check_refinalize() | check_profiles() | check_replacement_orders()
            | check_gates() | check_shared_answers();
 }
