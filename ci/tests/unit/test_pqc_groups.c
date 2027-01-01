@@ -188,6 +188,7 @@ server(ngx_uint_t mode, ngx_autocert_pqc_status_e acme, const char *name)
     ngx_http_core_srv_conf_t **p = ngx_array_push(&cmcf.servers);
 
     ascf[i].enable = 1;
+    ascf[i].tls_managed = 1;
     ascf[i].pqc_mode = mode;
     ascf[i].pqc_acme = acme;
     ngx_str_set(&ascf[i].ca_conf.ca, URL);
