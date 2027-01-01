@@ -234,12 +234,19 @@ failures with their next retry, and ML-DSA snapshot expiry.
 
 ## Cost and bounds
 
-A scrape reads, per configured name and key type, the stored leaf certificate
-(not the private key), and for PQ names the snapshot header. Because the
-private key is never read, a leaf whose key file no longer pairs with it still
-reads `valid` here; the scheduler detects that pair mismatch and reissues. The runtime
-registry is copied out under its shared-memory mutex, which is held only for
-the copy of at most 64 entries. Nothing on the TLS handshake path changes.
+A scrape reads the stored classical leaf certificate per configured name and
+key type. The classical status check skips the private key, so the leaf can
+still read `valid` if its key file no longer matches. The scheduler detects
+the mismatch and reissues the certificate.
+
+For PQ names, workers other than the renewal worker read only the snapshot
+header. The renewal worker can also read and validate the stored chain and
+key. If the bounded validation cache has no free entry, it may use only the
+header and defer payload validation.
+
+The runtime registry is copied out under its shared-memory mutex, which is
+held only for the copy of at most 64 entries. Nothing on the TLS handshake
+path changes.
 
 Order results live in a 512 KB shared memory zone, `autocert_metrics`, which
 exists only while autocert is enabled and a location uses the directive. The
