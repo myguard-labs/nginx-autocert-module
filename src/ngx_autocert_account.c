@@ -3297,21 +3297,120 @@ ngx_autocert_account_rollover_algorithms(ngx_autocert_account_t *acct,
 }
 
 
+static const u_char *
+ngx_autocert_account_media_skip_ows(const u_char *p, const u_char *last)
+{
+    while (p < last && (*p == ' ' || *p == '\t')) {
+        p++;
+    }
+
+    return p;
+}
+
+
+/* Scan RFC 9110 tchar bytes. An empty token leaves p unchanged. */
+static const u_char *
+ngx_autocert_account_media_token_end(const u_char *p, const u_char *last)
+{
+    u_char  c;
+
+    for ( ; p < last; p++) {
+        c = *p;
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')
+              || (c >= 'a' && c <= 'z')
+              || (c != '\0' && ngx_strchr("!#$%&'*+-.^_`|~", c) != NULL)))
+        {
+            break;
+        }
+    }
+
+    return p;
+}
+
+
+/* Scan from after the opening quote to past the closing quote. */
+static const u_char *
+ngx_autocert_account_media_quoted_end(const u_char *p, const u_char *last)
+{
+    u_char  c;
+
+    while (p < last && *p != '"') {
+        c = *p++;
+        if (c == '\\') {
+            if (p == last) {
+                return NULL;
+            }
+            c = *p++;
+        }
+        /* qdtext and quoted-pair both exclude controls except HTAB. */
+        if ((c < ' ' && c != '\t') || c == 0x7f) {
+            return NULL;
+        }
+    }
+
+    return p < last ? p + 1 : NULL;
+}
+
+
+/* RFC 9110 s5.6.6 and s8.3.1. The HTTP parser trims field whitespace. */
+static ngx_uint_t
+ngx_autocert_account_problem_media_type(const ngx_str_t *type)
+{
+    static const u_char  media[] = "application/problem+json";
+    const size_t         len = sizeof(media) - 1;
+    const u_char        *p, *last, *start;
+
+    if (type->len < len
+        || ngx_strncasecmp(type->data, (u_char *) media, len) != 0)
+    {
+        return 0;
+    }
+
+    p = type->data + len;
+    last = type->data + type->len;
+
+    for ( ;; ) {
+        p = ngx_autocert_account_media_skip_ows(p, last);
+        if (p == last) {
+            return 1;
+        }
+        if (*p++ != ';') {
+            return 0;
+        }
+        p = ngx_autocert_account_media_skip_ows(p, last);
+        if (p == last || *p == ';') {
+            continue;
+        }
+
+        start = p;
+        p = ngx_autocert_account_media_token_end(p, last);
+        if (p == start || last - p < 2 || *p++ != '=') {
+            return 0;
+        }
+
+        start = p;
+        if (*p == '"') {
+            p = ngx_autocert_account_media_quoted_end(p + 1, last);
+        } else {
+            p = ngx_autocert_account_media_token_end(p, last);
+        }
+        if (p == NULL || p == start) {
+            return 0;
+        }
+    }
+}
+
+
 /* Whether the response has the media type of an ACME problem document (RFC
  * 8555 s6.7), with or without parameters. */
 static ngx_uint_t
 ngx_autocert_account_is_problem(ngx_autocert_acme_request_t *req)
 {
-    static const u_char  media[] = "application/problem+json";
-    const size_t         len = sizeof(media) - 1;
-    ngx_str_t           *type;
+    ngx_str_t  *type;
 
     return ngx_autocert_account_single_header(req, "Content-Type", &type)
                == NGX_OK
-           && type->len >= len
-           && ngx_strncasecmp(type->data, (u_char *) media, len) == 0
-           && (type->len == len || type->data[len] == ';'
-               || type->data[len] == ' ' || type->data[len] == '\t');
+           && ngx_autocert_account_problem_media_type(type);
 }
 
 
