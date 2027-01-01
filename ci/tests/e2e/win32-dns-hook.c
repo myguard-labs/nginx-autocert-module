@@ -76,7 +76,8 @@ state(const char *file)
 int
 main(int argc, char **argv)
 {
-    char                 self[MAX_PATH], cmd[MAX_PATH + 16], text[64];
+    char                 self[MAX_PATH] = {0};
+    char                 cmd[MAX_PATH + 16], text[64];
     char                *name;
     int                  n;
     STARTUPINFOA         si;
@@ -91,7 +92,7 @@ main(int argc, char **argv)
         return 2;
     }
 
-    strcpy(dir, self);
+    memcpy(dir, self, sizeof(dir));
 
     name = strrchr(dir, '\\');
     if (name == NULL) {
