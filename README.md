@@ -1396,12 +1396,8 @@ negotiated, the stored certificate variant and the ACME order status.
 `require` fails `nginx -t` for managed HTTPS servers because the module cannot
 enforce strict PQC on HTTPS and ACME. The mode forbids a classical fallback for
 a managed certificate. Servers with `autocert off` keep their existing TLS and
-certificate settings. The standalone authentication test build accepts supported
-`require` over TCP only and rejects a managed `require` server on a QUIC listener,
-also one configured for TCP and QUIC. In strict TLS test builds, a managed
-`require` connection always does a full TLS 1.3 handshake. It issues no session
-tickets, cannot resume a session and disables early data even when the listener
-enables it. Other servers on the listener keep their settings.
+certificate settings. Test-build details are in
+[CI](.github/CI.md#strict-require-test-builds).
 
 ### Lab: PQ certificates
 
