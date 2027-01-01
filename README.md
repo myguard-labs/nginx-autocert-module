@@ -1339,20 +1339,21 @@ names. Example consumer:
 
 ## Post-quantum (PQC)
 
-A server setting overrides the `http` setting. The default `autocert_pqc auto`
-prefers [hybrid key exchange](#hybrid-key-exchange) where the TLS library and the
-server support it. `off` disables the module's PQ features and leaves the TLS
-groups alone.
+On a managed server with an HTTPS listener, a server setting overrides the
+`http` setting. The default `autocert_pqc auto` prefers
+[hybrid key exchange](#hybrid-key-exchange) where the TLS library and the server
+support it. `off` disables the module's PQ features and leaves the TLS groups
+alone. HTTP-only servers skip the policy and its notice.
 
 When a server has `autocert on`, each configuration load logs at `notice` the
 OpenSSL version and whether it offers X25519MLKEM768, ML-DSA-65 and P-384.
 `nginx -t` fails if the library lacks what a setting needs. An
 `autocert_key_type` with `p384` needs P-384, and the `landmarks=` of
 `autocert_pqc_mtc_ca` needs the MTC proof and landmark APIs. Both are checked
-whenever they are set. `autocert_pqc_profile` needs its ML-DSA algorithm,
-checked only when a server with `autocert on` uses the CA of that profile. `autocert_pqc hybrid`
-without X25519MLKEM768 only warns and keeps the library's groups. `auto` does the
-same with a notice instead of a warning.
+whenever they are set. The module checks the ML-DSA algorithm for
+`autocert_pqc_profile` when a managed HTTPS server uses the CA of that profile.
+`autocert_pqc hybrid` without X25519MLKEM768 only warns and keeps the library's
+groups. `auto` does the same with a notice instead of a warning.
 
 ### Hybrid key exchange
 
@@ -1377,11 +1378,11 @@ Groups`/`Curves`/`ECDHParameters` (except the value `automatic` or
 `+automatic`), on the listener default or the selected server wins, also when
 inherited from `http`. Unsupported backends, `autocert_pqc off` and unmanaged
 servers keep their groups. `off` does not turn off hybrid groups you or the
-backend already enabled. At `notice`, the module says per server block and CA
-group which key exchange it prefers and which certificate type it orders, and
-why. A server line names its listen addresses and config line. It reports the
-configuration, not the algorithms of a connection. Group selection does not
-change the CA directory or `autocert_profile`, and needs no PQ certificate.
+backend already enabled. At `notice`, the module reports the key exchange
+preference for each managed HTTPS server block and the certificate order policy
+for its CA group. A server line names its listen addresses and config line.
+It describes the configured policy. Group selection needs no PQ certificate
+and leaves the CA directory and `autocert_profile` in place.
 In everything else, `hybrid` works like `auto`, also for account key rollover.
 
 ### Status
@@ -1392,15 +1393,11 @@ negotiated, the stored certificate variant and the ACME order status.
 
 ### `require`
 
-`require` fails `nginx -t` for managed servers: this draft cannot enforce strict
-PQC on HTTPS and ACME, and it never allows a classical fallback for a managed
-certificate. It has no effect on servers with `autocert off`, including their
-static certificates. The standalone authentication test build accepts supported
-`require` over TCP only; it rejects a managed `require` server on a QUIC listener,
-also one configured for TCP and QUIC. In strict TLS test builds, a managed
-`require` connection always does a full TLS 1.3 handshake. It issues no session
-tickets, cannot resume a session and disables early data even when the listener
-enables it. Other servers on the listener keep their settings.
+`require` fails `nginx -t` for managed HTTPS servers because the module cannot
+enforce strict PQC on HTTPS and ACME. The mode forbids a classical fallback for
+a managed certificate. Servers with `autocert off` keep their existing TLS and
+certificate settings. Test-build details are in
+[CI](.github/CI.md#strict-require-test-builds).
 
 ### Lab: PQ certificates
 
@@ -1414,7 +1411,7 @@ profile must differ from any explicit `autocert_profile`. The module needs a
 threaded build, a working provider for that algorithm and an advertisement from the
 authenticated directory. It uses the `default` thread pool for PQ key and CSR
 generation and does not fetch the profile description. CA groups shared by `auto`
-and `off` servers, and runtime names, stay classical.
+and `off` HTTPS servers, and runtime names, stay classical.
 
 After finalize, the PQ order polls and downloads over the same authenticated
 connection. It checks the certificate like a classical one: the key matches the
@@ -1476,9 +1473,9 @@ for 12 hours.
 
 `autocert_pqc_account_rollover on;` in `http` moves a P-256 or P-384 account to
 ML-DSA-65 before any order starts. It applies to the exact HTTPS directory of
-`autocert_pqc_profile` (which it requires) when every managed server in that CA
-group uses `auto` or `hybrid`, nginx has `--with-threads`, the library supports
-ML-DSA-65 and the directory advertises `keyChange` on its own origin. A
+`autocert_pqc_profile` (which it requires) when every managed HTTPS server in
+that CA group uses `auto` or `hybrid`, nginx has `--with-threads`, the library
+supports ML-DSA-65 and the directory advertises `keyChange` on its own origin. A
 `keyChange` URL on another origin, or one that is not a plain request target
 (fragment, bad `%` escape, dot segment, non-URI byte), counts as missing. Without
 a usable URL the account keeps its old key, orders go on, and the error log says

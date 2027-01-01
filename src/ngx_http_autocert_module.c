@@ -3898,10 +3898,6 @@ ngx_http_autocert_pqc_notice(ngx_conf_t *cf,
         cert = ngx_http_autocert_pqc_cert_text(ascf->pqc_acme);
     }
 
-    if (!ascf->tls_managed) {
-        key = "no HTTPS listener in this block, so no key exchange to set";
-    }
-
     len = cscf->server_name.len + listen.len + ngx_strlen(key)
           + ngx_strlen(cert) + 128;
 
@@ -4084,11 +4080,11 @@ ngx_http_autocert_pqc_group_policy(ngx_array_t *groups, ngx_array_t *servers)
     ngx_http_autocert_srv_conf_t  *ascf;
     ngx_uint_t                     s, n, mode;
 
-    /* Catch-all vhosts may add no name but still contribute policy to an
+    /* Managed TLS vhosts may add no name but still contribute policy to an
      * existing group. Do not create a group or revalidate its account here. */
     for (s = 0; s < servers->nelts; s++) {
         ascf = cscfp[s]->ctx->srv_conf[ngx_http_autocert_module.ctx_index];
-        if (ascf->enable != 1) {
+        if (!ascf->tls_managed) {
             continue;
         }
 
@@ -4630,7 +4626,9 @@ ngx_http_autocert_add_name(ngx_conf_t *cf, ngx_http_autocert_main_conf_t *amcf,
 #if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)
     sscf = cscf->ctx->srv_conf[ngx_http_ssl_module.ctx_index];
     mode = ascf->pqc_mode;
-    if (sscf->reject_handshake && mode != NGX_AUTOCERT_PQC_REQUIRE) {
+    if (!ascf->tls_managed
+        || (sscf->reject_handshake && mode != NGX_AUTOCERT_PQC_REQUIRE))
+    {
         mode = 0;
     }
 #endif
@@ -6743,9 +6741,10 @@ ngx_http_autocert_add_server(ngx_conf_t *cf,
         return NGX_ERROR;
     }
 
-    if (ngx_http_autocert_resolve_pqc(cf, amcf, ascf, cscf, pqc_caps,
-                                     pqc_probed, conf_groups)
-        != NGX_OK)
+    if (ascf->tls_managed
+        && ngx_http_autocert_resolve_pqc(cf, amcf, ascf, cscf, pqc_caps,
+                                         pqc_probed, conf_groups)
+           != NGX_OK)
     {
         return NGX_ERROR;
     }
@@ -6887,6 +6886,10 @@ ngx_http_autocert_apply_pqc_groups(ngx_conf_t *cf,
     ngx_http_autocert_pqc_group_policy(amcf->ca_list, &cmcf->servers);
     entries = amcf->ca_list->elts;
     for (n = 0; n < amcf->ca_list->nelts; n++) {
+        if (entries[n].pqc_modes == 0) {
+            continue;
+        }
+
         url = ngx_autocert_acme_log_url(cf->pool, &entries[n].ca_conf.ca);
 
 #if (NGX_AUTOCERT_REQUIRE_AUTH_TEST)

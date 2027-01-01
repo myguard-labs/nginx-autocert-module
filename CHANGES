@@ -1,5 +1,8 @@
 Changes unreleased
 
+    *) Bugfix: HTTP-only server blocks skip autocert PQC policy and no longer
+       log a PQC notice.
+
     *) Bugfix: an ACME HTTP reason phrase must follow a space after the
        three-digit status code.
 

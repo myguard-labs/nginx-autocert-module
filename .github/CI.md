@@ -42,6 +42,15 @@ Nothing slow runs on a pull request or on `master`. So run the part of CI Deep t
 change can break: `windows` or `freebsd` for the store and the hooks, `e2e` for the
 ACME client, `pqc` for key exchange and certificate selection.
 
+### Strict `require` test builds
+
+The standalone authentication test build accepts supported `require` over TCP
+only and rejects a managed `require` server on a QUIC listener, including one
+configured for TCP and QUIC. In strict TLS test builds, a managed `require`
+connection always does a full TLS 1.3 handshake. It issues no session tickets,
+cannot resume a session and disables early data even when the listener enables
+it. Other servers on the listener keep their settings.
+
 ## Runners
 
 `runs-on` is a hosted runner, or the pool in the organization variable `POOL`. A pull

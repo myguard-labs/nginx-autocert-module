@@ -463,13 +463,14 @@ and does not add to its hold.
 |`auto` (default)|Prefer hybrid and preserve system groups. Classical fallback.|
 |`off`|Disable module PQC policy. Keep library and operator groups.|
 |`hybrid`|Prefer hybrid and replace system groups. Classical fallback.|
-|`require`|Local test builds only. Ordinary builds reject managed servers.|
+|`require`|Local test builds only. Ordinary builds reject managed HTTPS servers.|
 
 Rules:
 
 - `require` must never fall back to classical for a managed certificate. This is
   why it is refused when it cannot be enforced.
-- A server-level `autocert_pqc` overrides the `http` value. A non-`auto`
+- HTTP-only server blocks skip PQC policy. On HTTPS servers a server-level
+  `autocert_pqc` overrides the `http` value. A non-`auto`
   `ssl_ecdh_curve`, or `ssl_conf_command Groups`, `Curves` or
   `ECDHParameters`, wins over `auto` and `hybrid`, including when inherited.
   `ECDHParameters automatic` and `+automatic` set no group and do not count.
