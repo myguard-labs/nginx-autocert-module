@@ -1554,19 +1554,6 @@ test_pqc_names(void)
     CHECK(strcmp(ngx_autocert_pqc_reason_name(NGX_AUTOCERT_PQC_NREASONS),
                  "other") == 0, "pqc: an unknown status is other");
 
-    CHECK(ngx_autocert_pqc_ca_status(1, NGX_AUTOCERT_PQC_AUTO,
-              NGX_AUTOCERT_PQC_ORDER_CONFIGURED)
-          == NGX_AUTOCERT_PQC_ORDER_CONFIGURED, "pqc: CA group orders PQ");
-    CHECK(ngx_autocert_pqc_ca_status(0, NGX_AUTOCERT_PQC_OFF, 0)
-          == NGX_AUTOCERT_PQC_DISABLED, "pqc: CA group all off");
-    CHECK(ngx_autocert_pqc_ca_status(0,
-              NGX_AUTOCERT_PQC_AUTO | NGX_AUTOCERT_PQC_OFF,
-              NGX_AUTOCERT_PQC_ORDER_CONFIGURED) == NGX_AUTOCERT_PQC_CA_MIXED,
-          "pqc: a mixed CA group orders no PQ");
-    CHECK(ngx_autocert_pqc_ca_status(0, NGX_AUTOCERT_PQC_AUTO,
-              NGX_AUTOCERT_PQC_NO_ALGORITHMS)
-          == NGX_AUTOCERT_PQC_NO_ALGORITHMS, "pqc: unsupported provider");
-
     CHECK(ngx_autocert_hs_group("X25519MLKEM768") == NGX_AUTOCERT_HS_HYBRID
           && ngx_autocert_hs_group("SecP384r1MLKEM1024")
              == NGX_AUTOCERT_HS_HYBRID
@@ -1589,6 +1576,37 @@ test_pqc_names(void)
     CHECK(ngx_autocert_hs_auth(NID_ML_DSA_65) == NGX_AUTOCERT_HS_MLDSA,
           "pqc: ML-DSA authentication");
 #endif
+}
+
+
+static void
+test_pqc_ca_status(void)
+{
+    CHECK(NGX_AUTOCERT_PQC_ORDER_CONFIGURED == NGX_AUTOCERT_PQC_REASON_ORDER
+          && NGX_AUTOCERT_PQC_OFF == 2 && NGX_AUTOCERT_PQC_REQUIRE == 4,
+          "pqc: classification constants match enums");
+    CHECK(ngx_autocert_pqc_ca_status(1, NGX_AUTOCERT_PQC_AUTO,
+              NGX_AUTOCERT_PQC_ORDER_CONFIGURED)
+          == NGX_AUTOCERT_PQC_ORDER_CONFIGURED, "pqc: CA group orders PQ");
+    CHECK(ngx_autocert_pqc_ca_status(1, NGX_AUTOCERT_PQC_REQUIRE,
+              NGX_AUTOCERT_PQC_ORDER_CONFIGURED)
+          == NGX_AUTOCERT_PQC_ORDER_CONFIGURED, "pqc: require group orders PQ");
+    CHECK(strcmp(ngx_autocert_pqc_ca_name(ngx_autocert_pqc_ca_status(0,
+              NGX_AUTOCERT_PQC_REQUIRE, NGX_AUTOCERT_PQC_ORDER_CONFIGURED)),
+              "strict-policy-refused") == 0, "pqc: strict policy refused");
+    CHECK(ngx_autocert_pqc_ca_status(0, NGX_AUTOCERT_PQC_REQUIRE,
+              NGX_AUTOCERT_PQC_CUSTOM_CA) == NGX_AUTOCERT_PQC_CUSTOM_CA,
+          "pqc: unqualified require CA retains reason");
+    CHECK(ngx_autocert_pqc_ca_status(0, NGX_AUTOCERT_PQC_OFF, 0)
+          == NGX_AUTOCERT_PQC_DISABLED, "pqc: CA group all off");
+    CHECK(ngx_autocert_pqc_ca_status(0,
+              NGX_AUTOCERT_PQC_AUTO | NGX_AUTOCERT_PQC_OFF,
+              NGX_AUTOCERT_PQC_ORDER_CONFIGURED) == NGX_AUTOCERT_PQC_CA_MIXED,
+          "pqc: a mixed CA group orders no PQ");
+    CHECK(ngx_autocert_pqc_ca_status(0, NGX_AUTOCERT_PQC_AUTO,
+              NGX_AUTOCERT_PQC_NO_ALGORITHMS)
+          == NGX_AUTOCERT_PQC_NO_ALGORITHMS, "pqc: unsupported provider");
+
 }
 
 
@@ -1699,7 +1717,7 @@ test_label_values(void)
           "early-sni-hook-unavailable custom-ca-unqualified classic-profile "
           "not-implemented pq-order-configured hybrid-groups-configured "
           "openssl-conf-groups require-groups-enforced no-threads "
-          "mixed-server-modes " },
+          "mixed-server-modes strict-policy-refused " },
         { "group", " hybrid pq classical other " },
         { "authentication", " mldsa ecdsa rsa resumed other " },
         { "variant", " unknown none classical standalone alternate-1 alternate-2 " }
@@ -1826,6 +1844,8 @@ test_pqc_render(void)
     s.pqc_servers[0][NGX_AUTOCERT_PQC_HYBRID_GROUPS] = 2;
     s.pqc_servers[1][NGX_AUTOCERT_PQC_DISABLED] = 1;
     s.pqc_ca[NGX_AUTOCERT_PQC_CA_MIXED] = 1;
+    s.pqc_ca[ngx_autocert_pqc_ca_status(0, NGX_AUTOCERT_PQC_REQUIRE,
+             NGX_AUTOCERT_PQC_ORDER_CONFIGURED)] = 1;
     s.hs_active = 1;
     s.hs[NGX_AUTOCERT_HS_CLASSICAL][NGX_AUTOCERT_HS_ECDSA] = 7;
     s.hs[NGX_AUTOCERT_HS_HYBRID][NGX_AUTOCERT_HS_MLDSA] = 3;
@@ -1842,7 +1862,7 @@ test_pqc_render(void)
     }
 
     CHECK(check_exposition(b, len)
-          == 2 + 2 + 1 + NGX_AUTOCERT_HS_NGROUPS * NGX_AUTOCERT_HS_NAUTHS
+          == 2 + 2 + 2 + NGX_AUTOCERT_HS_NGROUPS * NGX_AUTOCERT_HS_NAUTHS
              + NGX_AUTOCERT_HS_NCERTS,
           "pqc: strict exposition, a fixed series count");
     CHECK(strstr(b, "autocert_pqc_servers{mode=\"auto\","
@@ -1854,6 +1874,9 @@ test_pqc_render(void)
     CHECK(strstr(b, "autocert_pqc_ca_groups{certificates="
                  "\"mixed-server-modes\"} 1\n") != NULL,
           "pqc: CA group status");
+    CHECK(strstr(b, "autocert_pqc_ca_groups{certificates="
+                 "\"strict-policy-refused\"} 1\n") != NULL,
+          "pqc: strict policy refusal label");
     CHECK(strstr(b, "autocert_tls_handshakes_total{group=\"classical\","
                  "authentication=\"ecdsa\"} 7\n") != NULL,
           "pqc: classical fallback handshakes");
@@ -1918,6 +1941,7 @@ main(void)
     test_pq_certid();
     test_collect_size();
     test_pqc_names();
+    test_pqc_ca_status();
     test_pqc_render();
     test_pqc_states();
     test_label_values();
