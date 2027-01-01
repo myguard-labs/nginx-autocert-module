@@ -59,3 +59,9 @@ grep -q '^ngx_autocert_order_validate_cert(' "$OUT" || {
 	echo "x ${FN} missing from generated output" >&2
 	exit 1
 }
+
+# Exercise the serving scanner against the same final-line boundary cases.
+serve="$DIR/../../../src/ngx_autocert_serve.c"
+name=ngx_autocert_pq_chain_text
+start=$(slice_find_start "$serve" "$name")
+slice_function "$serve" "$start" "$name" >>"$OUT"
