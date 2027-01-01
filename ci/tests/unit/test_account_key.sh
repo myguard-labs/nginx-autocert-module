@@ -27,6 +27,7 @@ ACCOUNT="$ROOT/src/ngx_autocert_account.c"
 	sed -n '/^#ifndef RENAME_NOREPLACE/,/^#endif/p' "$ACCOUNT"
 	grep -E '^#define NGX_AUTOCERT_(ROLLOVER_(TAG|VERSION)|ACCOUNT_KEY_(LIMIT|STAGE))[[:space:]]' "$ACCOUNT"
 	sed -n '/^struct ngx_autocert_account_recovery_s {/,/^};/p' "$ACCOUNT"
+	bash "$DIR/extract_problem_media_type.sh"
 	for name in open_keydir dup json_safe read_marker read_pem free_pem \
 		parse_key read_key key_contents_unchanged check_pem_inline check_pem read_file write \
 		publish_key save_key load_key single_header location url_comparable \

@@ -730,6 +730,15 @@ bash "$WORKSPACE/ci/tests/unit/extract_http_date.sh"
 	"$NGX/objs/src/core/ngx_string.o" "$NGX/objs/src/core/ngx_parse_time.o"
 "$BUILD_DIR/test_http_date"
 
+# Standalone Content-Type grammar check against the shipped matcher.
+bash "$WORKSPACE/ci/tests/unit/extract_problem_media_type.sh" \
+  >"$BUILD_DIR/generated_problem_media_type.inc"
+# shellcheck disable=SC2086
+"$CC" $SANITIZE_CFLAGS $EXTRA_CFLAGS -std=c11 -O2 -Wall -Wextra -Werror \
+  -I"$BUILD_DIR" -o "$BUILD_DIR/test_problem_media_type" \
+  "$WORKSPACE/ci/tests/unit/test_problem_media_type.c"
+"$BUILD_DIR/test_problem_media_type"
+
 # Actual cert callback + runtime TTL/GC churn, allocation faults and SSL refs.
 env NGX_BUILD_DIR="$NGX" CC="$CC" SANITIZE_CFLAGS="$SANITIZE_CFLAGS" \
     EXTRA_CFLAGS="$EXTRA_CFLAGS" \
