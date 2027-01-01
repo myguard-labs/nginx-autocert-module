@@ -313,7 +313,9 @@ it keeps both keys until the CA has confirmed which one it uses.
 Per-server PQC policy applies to managed servers on SSL or QUIC listeners.
 HTTP-only server blocks skip this policy and its startup notice. A block
 sharing an SSL listener participates even when another block sets `ssl` on
-the shared address.
+the shared address. The default `auto` mode prefers the hybrid group over
+nginx group directives while retaining the system `openssl.cnf` group policy.
+Explicit `hybrid` honors operator group directives.
 
 The cost: a second order, and a feature that stays experimental while CAs do not
 issue such certificates.

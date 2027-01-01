@@ -1,5 +1,13 @@
 Changes unreleased
 
+    *) Change: on managed HTTPS servers, "autocert_pqc auto" prefers hybrid
+       groups over nginx group directives where supported. Explicit "hybrid"
+       still honors those directives.
+
+    *) Change: prefer the strongest compatible available PQ certificate,
+       with classical fallback. The per-server startup notice reports the
+       associated CA, group and certificate policies, and configured key types.
+
     *) Bugfix: HTTP-only server blocks skip autocert PQC policy and no longer
        log a PQC notice.
 

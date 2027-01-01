@@ -3038,10 +3038,10 @@ class PQLandmarkFixture:
             f"1\n3 {int(time.time()) + 600}\n0 0\n", encoding="ascii"
         )
 
-    def publish(self, variant, tai, *, not_after=None):
+    def publish(self, variant, tai, *, not_after=None, algorithm="ML-DSA-65"):
         key = self.path / f"tai-{variant}.key"
         csr, _ = openssl(
-            "req", "-new", "-newkey", "ML-DSA-65", "-nodes", "-keyout", key,
+            "req", "-new", "-newkey", algorithm, "-nodes", "-keyout", key,
             "-subj", f"/CN={NAME}", "-addext", f"subjectAltName=DNS:{NAME}",
             "-outform", "DER",
         )  # fmt: skip
@@ -3056,7 +3056,8 @@ class PQLandmarkFixture:
         pq_tai_publish(
             self.snapshot, alternate_snapshot(self.path, variant),
             pq_tai_chain(self.path, leaf, tai), key.read_bytes(),
-            variant=f"alternate-{variant}", trust="mtc", proof="verified",
+            variant=f"alternate-{variant}", algorithm=algorithm,
+            trust="mtc", proof="verified",
             anchor_sha256=sha256(pem_der(self.anchor.read_bytes())),
             landmarks_sha256=sha256(self.landmarks.read_bytes()),
             subtrees_sha256=sha256(subtrees.read_bytes()),
@@ -3201,6 +3202,35 @@ def check_pq_tai(
         variant="alternate-1",
         signature="mldsa65",
     )
+    # Retained generations can carry different levels in independent slots.
+    weak_leaf, weak_subtrees = fixture.publish(1, landmark_tai, algorithm="ML-DSA-44")
+    weak_der = pem_der(weak_leaf.read_bytes())
+    time.sleep(1.1)
+    client(
+        "mixed-level-strongest", standalone_der,
+        "-request-tais", f"{landmark_tai},{standalone_tai}",
+        *fixture.trust(weak_subtrees),
+        "-sigalgs", f"mldsa44:mldsa65:{PQ_SELECT_SIGALGS}",
+        variant="standalone", signature="mldsa65",
+    )  # fmt: skip
+    client(
+        "mixed-level-issuer-over-weak-tai", standalone_der,
+        "-request-tais", landmark_tai,
+        *fixture.trust(weak_subtrees),
+        "-requestCAfile", str(issuer_pem),
+        "-sigalgs", f"mldsa44:mldsa65:{PQ_SELECT_SIGALGS}",
+        variant="standalone", signature="mldsa65",
+    )  # fmt: skip
+    client(
+        "mixed-level-44-fallback", weak_der,
+        "-request-tais", f"{landmark_tai},{standalone_tai}",
+        *fixture.trust(weak_subtrees),
+        "-sigalgs", f"mldsa44:{PQ_SELECT_SIGALGS}",
+        variant="alternate-1", signature="mldsa44",
+    )  # fmt: skip
+    landmark_leaf, subtrees = fixture.publish(1, landmark_tai)
+    landmark_der = pem_der(landmark_leaf.read_bytes())
+    time.sleep(1.1)
     client("no-TAI", classic, variant="classical")
     client("unmatched-TAI", classic, "-request-tais", "32473.3", variant="classical")
     client(
@@ -3555,7 +3585,10 @@ def check_pq_select(path, ca, nginx_args, proc):
         assert loaded in log.read_text(), "snapshot not loaded"
         time.sleep(1.1)
 
-        der, text = pq_select_client(sock, NAME, pq_sigalgs, ca_file=issuer_pem)
+        der, text = pq_select_client(
+            sock, NAME, pq_sigalgs, ca_file=issuer_pem, anchor=issuer_pem
+        )
+        assert der == pem_der(leaf_pem.read_bytes()), "PQ leaf not selected"
         assert spki_sha256(cert_pem=der_pem(der)) == pq_spki, "PQ leaf not selected"
         assert re.search(r"Peer signature type: mldsa65", text), text[-1500:]
         print("PASS pq-select selected: ML-DSA-65 client naming the issuer")
@@ -3570,7 +3603,9 @@ def check_pq_select(path, ca, nginx_args, proc):
         assert der == classic, "unrelated CA got the PQ leaf"
         print("PASS pq-select unrelated-ca: EC/RSA")
 
-        der, _ = pq_select_client(sock, NAME, PQ_SELECT_SIGALGS, ca_file=issuer_pem)
+        der, _ = pq_select_client(
+            sock, NAME, PQ_SELECT_SIGALGS, ca_file=issuer_pem, anchor=ca.cert
+        )
         assert der == classic, "classic-only client got the PQ leaf"
         print("PASS pq-select classic-only: EC/RSA")
 
@@ -3582,7 +3617,13 @@ def check_pq_select(path, ca, nginx_args, proc):
 
         # The loader binds the snapshot to its store segment, so a real SNI
         # mismatch on one entry is unreachable: this is the second-name check.
-        der, _ = pq_select_client(sock, OTHER, pq_sigalgs, ca_file=issuer_pem)
+        der, _ = pq_select_client(
+            sock,
+            OTHER,
+            pq_sigalgs,
+            ca_file=issuer_pem,
+            anchor=other_dir / "fullchain.pem",
+        )
         assert der == pem_der(other_chain), "second name did not get its own cert"
         assert spki_sha256(cert_pem=der_pem(der)) != pq_spki
         print("PASS pq-select cross-sni: second name never gets the PQ leaf")

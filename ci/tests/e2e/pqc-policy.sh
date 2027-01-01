@@ -116,7 +116,7 @@ managed="listen $PORT ssl; server_name managed.example.test;"
 k_hybrid='TLS 1[.]3 prefers the post-quantum hybrid key exchange X25519MLKEM768'
 k_cnf='key exchange unchanged, as openssl[.]cnf sets the groups [(]"autocert_pqc hybrid" replaces them[)]'
 k_lib='key exchange unchanged, as the OpenSSL library offers no X25519MLKEM768'
-k_hook='key exchange unchanged, as this server lacks the ClientHello hook'
+k_hook='key exchange unchanged, as this server lacks the ClientHello hook [(]nginx 1[.]29[.]2[+] or Angie 1[.]12[.]0[+][)]'
 kept_status="($k_cnf|$k_lib|$k_hook)"
 tls_status="($k_hybrid|$k_lib|$k_hook)"
 classic='classical [(]RSA or ECDSA[)] certificates are ordered, as '
@@ -486,6 +486,9 @@ fi
 two="server_name two.example.test;"
 check notice-one-block accept "$static server { $managed }" \
     'count:1:autocert: pqc server ' \
+    "$(server_line managed.example.test auto "$tls_status").*certificate choice: [^;[:space:]][^;]*" \
+    "$(server_line managed.example.test auto "$tls_status").*configured certificate types: [^;[:space:]][^;]*" \
+    "$(server_line managed.example.test auto "$tls_status").*runtime certificate availability: not observed; active certificate: not observed;" \
     "regex:; listens on 0[.]0[.]0[.]0:$PORT default_server, server at .*nginx[.]conf:[0-9]+"
 check notice-two-ports accept "$static
     server { listen $PORT ssl; $two }
@@ -506,9 +509,12 @@ check notice-different-result accept "$static
     server { listen $PORT ssl; $two }
     server { listen $PORT ssl; $two autocert_pqc off; }" \
     'count:2:pqc server "two[.]example[.]test"'
-check notice-custom-ca accept "$static server { $managed
+check notice-custom-ca accept "$static autocert_key_type p256; server { $managed
     autocert_ca https://custom.example.test/directory; }" \
-    "$(server_line managed.example.test auto "$tls_status")$c_custom"
+    "$(server_line managed.example.test auto "$tls_status")$c_custom" \
+    "$(server_line managed.example.test auto "$tls_status").*associated CA: \"https://custom[.]example[.]test/directory\"; certificate choice: [^;[:space:]][^;]*" \
+    "$(server_line managed.example.test auto "$tls_status").*configured certificate types: ECDSA [(]p256[)];" \
+    "$(server_line managed.example.test auto "$tls_status").*runtime certificate availability: not observed; active certificate: not observed;"
 check notice-profile accept "$static autocert_profile shortlived;
     server { $managed }" \
     "$(server_line managed.example.test auto "$tls_status")$c_profile"

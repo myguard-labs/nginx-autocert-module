@@ -473,7 +473,8 @@ typedef char ngx_autocert_cert_schemes_fit[
 #if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
 static ngx_uint_t ngx_autocert_pq_offer_tai(SSL *ssl_conn,
     ngx_autocert_cert_t *cert, ngx_str_t *host, ngx_uint_t sni, time_t now,
-    ngx_uint_t require_proven, ngx_log_t *log);
+    ngx_uint_t require_proven, const ngx_autocert_mldsa_t *legacy_alg,
+    ngx_log_t *log);
 #endif
 static ngx_int_t ngx_http_autocert_cache_reload(ngx_autocert_cert_t *c,
     ngx_uint_t slot, ngx_str_t *host, ngx_str_t *verify,
@@ -616,7 +617,7 @@ typedef struct {
     ngx_ssl_client_hello_arg  arg;
     ngx_ssl_servername_pt     next;
     ngx_flag_t                alpn;
-    ngx_flag_t                pqc;
+    ngx_uint_t                pqc;
     ngx_flag_t                require;
 } ngx_autocert_client_hello_arg_t;
 
@@ -733,7 +734,8 @@ ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
         return rc;
     }
 
-    if (!cb->pqc || ascf->pqc_tls != NGX_AUTOCERT_PQC_HYBRID_GROUPS
+    if (!(cb->pqc & ascf->pqc_mode)
+        || ascf->pqc_tls != NGX_AUTOCERT_PQC_HYBRID_GROUPS
         || !ngx_http_autocert_offers_tls13(ssl_conn))
     {
         return rc;
@@ -766,7 +768,7 @@ ngx_http_autocert_client_hello(SSL *ssl_conn, int *ad, void *host)
 
 static ngx_int_t
 ngx_http_autocert_chain_client_hello(ngx_conf_t *cf, SSL_CTX *ctx,
-    ngx_flag_t alpn, ngx_flag_t pqc, ngx_flag_t require)
+    ngx_flag_t alpn, ngx_uint_t pqc, ngx_flag_t require)
 {
     ngx_ssl_client_hello_arg         *original;
     ngx_autocert_client_hello_arg_t  *cb;
@@ -986,7 +988,8 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
     ngx_autocert_serve_vhost_t    *shared, *vhost;
     ngx_flag_t                     credentials = 0, observe_sigalgs;
 #if (NGX_AUTOCERT_HAVE_NATIVE_CLIENT_HELLO)
-    ngx_flag_t                     pqc, require;
+    ngx_uint_t                     pqc;
+    ngx_flag_t                     require;
 #endif
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
@@ -1135,11 +1138,13 @@ ngx_http_autocert_serve_init(ngx_conf_t *cf,
         if (sscf->ssl.ctx != NULL) {
 #if (NGX_AUTOCERT_HAVE_NATIVE_CLIENT_HELLO)
 #if (NGX_AUTOCERT_HAVE_EARLY_SNI)
-            /* Keep operator group policy on the initial listener, even when
-             * wrapping it for ALPN. */
-            pqc = amcf->pqc_groups
-                  && !ngx_http_autocert_pqc_operator_groups(
-                          &sscf->ecdh_curve, sscf->conf_commands);
+            /* Only AUTO takes precedence over explicit listener groups. */
+            pqc = amcf->pqc_groups;
+            if (pqc != 0 && ngx_http_autocert_pqc_operator_groups(
+                                &sscf->ecdh_curve, sscf->conf_commands))
+            {
+                pqc &= NGX_AUTOCERT_PQC_AUTO;
+            }
             /* A strict vhost is enforced on every initial listener context,
              * including one whose default server sets operator groups. */
             require = amcf->pqc_require;
@@ -2085,7 +2090,7 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
      */
     {
         ngx_uint_t  s, pq = 0, usable = 0, installed = 0, pq_failed = 0;
-        ngx_uint_t  rest;
+        ngx_uint_t  rest, pq_installed = 0;
         time_t      now = ngx_time();
 
         /*
@@ -2205,13 +2210,9 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
 #if (NGX_AUTOCERT_REQUIRE_LANDMARK_TEST)
         if (require_pq) {
             tai_attached = ngx_autocert_pq_offer_tai(ssl_conn, cert, &host,
-                                          servername != NULL, now, 1, c->log);
+                                    servername != NULL, now, 1, NULL, c->log);
         }
 #endif
-        if (vhost->pq_load == NGX_AUTOCERT_PQ_SERVE_AUTO) {
-            ngx_autocert_pq_offer_tai(ssl_conn, cert, &host,
-                                      servername != NULL, now, 0, c->log);
-        }
 #endif
 
         /*
@@ -2243,19 +2244,34 @@ ngx_http_autocert_cert_cb(SSL *ssl_conn, void *arg)
             SSL_certs_clear(ssl_conn);
 
             if (ngx_autocert_slot_install(ssl_conn, sl)) {
+                pq_installed = 1;
                 ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
                                "autocert: PQ standalone certificate for "
                                "\"%V\"", &host);
-                return 1;
-            }
 
-            SSL_certs_clear(ssl_conn);
-            pq_failed = 1;
-            level = ngx_autocert_log_level(&pq_install_logged, 0, NGX_LOG_ERR);
-            ngx_ssl_error(level, c->log, 0,
-                          "autocert: installing PQ standalone certificate "
-                          "for \"%V\" failed%s", &host,
-                          require_pq ? "" : ", serving EC/RSA");
+            } else {
+                SSL_certs_clear(ssl_conn);
+                pq_failed = 1;
+                level = ngx_autocert_log_level(&pq_install_logged, 0,
+                                               NGX_LOG_ERR);
+                ngx_ssl_error(level, c->log, 0,
+                              "autocert: installing PQ standalone certificate "
+                              "for \"%V\" failed%s", &host,
+                              require_pq ? "" : ", serving EC/RSA");
+            }
+        }
+
+#if (NGX_AUTOCERT_TLS_HAVE_CONN_CREDENTIALS)
+        if (vhost->pq_load == NGX_AUTOCERT_PQ_SERVE_AUTO) {
+            ngx_autocert_pq_offer_tai(ssl_conn, cert, &host,
+                                      servername != NULL, now, 0,
+                                      pq_installed ? cert->pq[0].alg : NULL,
+                                      c->log);
+        }
+#endif
+
+        if (pq_installed) {
+            return 1;
         }
 
         if (require_pq) {
@@ -2944,36 +2960,57 @@ done:
 static ngx_uint_t
 ngx_autocert_pq_offer_tai(SSL *ssl_conn, ngx_autocert_cert_t *cert,
     ngx_str_t *host, ngx_uint_t sni, time_t now, ngx_uint_t require_proven,
-    ngx_log_t *log)
+    const ngx_autocert_mldsa_t *legacy_alg, ngx_log_t *log)
 {
+    unsigned                    mask, weaker;
     ngx_uint_t                  i, v, attached = 0;
     ngx_autocert_pq_variant_t  *pv;
 
-    /* A matching alternate takes precedence over a matching standalone. */
-    for (i = 1; i <= NGX_AUTOCERT_PQ_NVARIANTS; i++) {
-        v = (i == NGX_AUTOCERT_PQ_NVARIANTS) ? 0 : i;
-        pv = &cert->pq[v];
+    /* libssl tries attached credentials in order before the legacy slots.
+     * Auto offers ML-DSA-65 first, and a successfully installed standalone
+     * of that strength must not be displaced by ML-DSA-44. Require retains
+     * its original order, as does auto within each parameter set. */
+    mask = NGX_AUTOCERT_MLDSA_65;
+    weaker = NGX_AUTOCERT_MLDSA_44;
 
-        if (pv->credential == NULL || (require_proven && !pv->proven)
-            || !ngx_autocert_pq_client_shares(ssl_conn, pv->alg))
-        {
-            continue;
-        }
+    if (require_proven) {
+        mask |= weaker;
+        weaker = 0;
 
-        if (!ngx_autocert_pq_selectable(&pv->slot, host, sni, now)
-            || (!pv->mtc && !ngx_autocert_pq_chain_ok(ssl_conn, pv, log)))
-        {
-            continue;
-        }
+    } else if (legacy_alg != NULL && legacy_alg->bit == NGX_AUTOCERT_MLDSA_65) {
+        weaker = 0;
+    }
 
-        if (ngx_autocert_credential_api.add(ssl_conn, pv->credential) != 1) {
-            ngx_ssl_error(NGX_LOG_ERR, log, 0,
-                          "autocert: attaching PQ credential "
-                          "for \"%V\" failed",
-                          host);
+    for ( ; mask != 0; mask = weaker, weaker = 0) {
+        /* Within this pass, alternates take precedence over standalone. */
+        for (i = 1; i <= NGX_AUTOCERT_PQ_NVARIANTS; i++) {
+            v = (i == NGX_AUTOCERT_PQ_NVARIANTS) ? 0 : i;
+            pv = &cert->pq[v];
 
-        } else {
-            attached = 1;
+            if (pv->credential == NULL || pv->alg == NULL
+                || !(pv->alg->bit & mask) || (require_proven && !pv->proven)
+                || !ngx_autocert_pq_client_shares(ssl_conn, pv->alg))
+            {
+                continue;
+            }
+
+            if (!ngx_autocert_pq_selectable(&pv->slot, host, sni, now)
+                || (!pv->mtc && !ngx_autocert_pq_chain_ok(ssl_conn, pv, log)))
+            {
+                continue;
+            }
+
+            if (ngx_autocert_credential_api.add(ssl_conn, pv->credential)
+                != 1)
+            {
+                ngx_ssl_error(NGX_LOG_ERR, log, 0,
+                              "autocert: attaching PQ credential "
+                              "for \"%V\" failed",
+                              host);
+
+            } else {
+                attached = 1;
+            }
         }
     }
 

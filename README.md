@@ -277,7 +277,7 @@ Longer notes follow the table.
 | `autocert_runtime_ttl <time>` | http | (none) | Deprecated, no effect. [Notes](#deprecated-directives). | Never. |
 | `autocert_handshake_load_limit <n>` | http | `64` | Certificate loads per worker per second. `0` = no limit. [Notes](#handshake-load-limit). | More than about 80 busy names start at once. |
 | `autocert_profile <name>` | http | (none) | ACME profile asked for in every order. [Notes](#profile). | The CA offers a profile you need. |
-| `autocert_pqc auto\|hybrid\|off` | http, server | `auto` | Post-quantum policy; `auto` prefers hybrid key exchange. [Details](#post-quantum-pqc). | You want the TLS groups left alone (`off`), or preferred over `openssl.cnf` (`hybrid`). |
+| `autocert_pqc auto\|hybrid\|off` | http, server | `auto` | Post-quantum policy; omitted and explicit `auto` use the managed HTTPS default, preferring hybrid key exchange when supported. [Details](#post-quantum-pqc). | You want the TLS groups left alone (`off`), or preferred over `openssl.cnf` (`hybrid`). |
 | `autocert_resolver <addr> [addr…]` | http | see [resolver](#default-resolver) | DNS servers to reach the CA. Same `address[:port] valid= ipv6=` syntax as `resolver`. | The system resolver cannot see the CA, or you are on Windows. |
 | `autocert_resolver_timeout <time>` | http | `30s` | Timeout for that lookup, at most `3600s` (rejected at load). | Your DNS is slow. |
 | `autocert_dns_hook_add <path> [end_of_options]` | http | (none) | Program that publishes the TXT record. Absolute path. `end_of_options` passes `--` before the record name. [Notes](#dns-01-hook-contract). | You use `dns-01`. |
@@ -1368,21 +1368,27 @@ This needs OpenSSL support and the ClientHello hook (stock nginx 1.29.2+ or Angi
 1.12.0+). It replaces the connection's group list with the hybrid preference plus
 OpenSSL's built-in `DEFAULT` list, so classical clients can still connect.
 
-The two modes differ when `openssl.cnf` sets `Groups` or `Curves` for all TLS
-contexts (`system_default`). `auto` keeps those groups and says
-`key exchange unchanged, as openssl.cnf sets the groups`. `hybrid` replaces them.
+Omitting `autocert_pqc` selects `auto`. This mode takes precedence over
+`ssl_ecdh_curve` and `ssl_conf_command Groups`, `Curves` or `ECDHParameters` on
+the managed server. When `openssl.cnf` sets system groups, `auto` leaves the
+native group configuration in effect, including any nginx group directive.
+Explicit `hybrid` can replace the system list when nginx supplies no group
+override.
+Other SSL directives keep their usual effect.
 
 The preference follows the SNI-selected server, or the listener default without
-SNI. TLS 1.2 is unchanged. A non-`auto` `ssl_ecdh_curve`, or `ssl_conf_command
-Groups`/`Curves`/`ECDHParameters` (except the value `automatic` or
-`+automatic`), on the listener default or the selected server wins, also when
-inherited from `http`. Unsupported backends, `autocert_pqc off` and unmanaged
-servers keep their groups. `off` does not turn off hybrid groups you or the
-backend already enabled. At `notice`, the module reports the key exchange
-preference for each managed HTTPS server block and the certificate order policy
-for its CA group. A server line names its listen addresses and config line.
-It describes the configured policy. Group selection needs no PQ certificate
-and leaves the CA directory and `autocert_profile` in place.
+SNI. With explicit `hybrid`, a non-`auto` `ssl_ecdh_curve` or a group-setting
+`ssl_conf_command` still wins on the listener default or selected server,
+including inherited settings. `ECDHParameters automatic` and `+automatic` set
+no group. TLS 1.2, unsupported backends, unmanaged servers and `off` follow the
+configured backend group policy.
+
+The server startup notice reports key exchange, the associated CA and its order
+policy, certificate choice and configured key types, listen addresses, and the
+config line. Runtime certificate availability and active authentication are
+unobserved at startup. When several compatible PQ certificates are available,
+the module prefers the strongest one and falls back to classical certificates
+as needed. Group selection leaves the CA directory and `autocert_profile` in place.
 In everything else, `hybrid` works like `auto`, also for account key rollover.
 
 ### Status

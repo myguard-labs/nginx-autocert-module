@@ -293,6 +293,41 @@ for policy in '' 'autocert_pqc auto;'; do
     stop
 done
 
+# A listener's unmanaged default and its managed siblings have independent
+# group policies, even though they share the same listening socket.
+begin_config "$candidate_so" ''
+vhost unmanaged "listen 127.0.0.1:$port_a ssl default_server;" \
+    'autocert off; ssl_ecdh_curve secp384r1;'
+vhost auto "listen 127.0.0.1:$port_a ssl;" 'autocert_pqc auto;'
+vhost override "listen 127.0.0.1:$port_a ssl;" \
+    'autocert_pqc hybrid; ssl_ecdh_curve secp384r1;'
+printf '}\n' >> "$conf"
+start "$candidate" unmanaged secp384r1
+check 'unmanaged default without SNI preserves P-384' \
+    "$port_a" - 13 "P-384:$hybrid" secp384r1 unmanaged
+check 'auto sibling selects hybrid behind P-384 default' \
+    "$port_a" auto.example.test 13 "P-384:$hybrid" "$hybrid" auto
+check 'hybrid sibling preserves explicit P-384 behind default' \
+    "$port_a" override.example.test 13 "P-384:$hybrid" secp384r1 override
+stop
+
+# A system group policy makes auto abstain; nginx's explicit group still
+# determines the negotiated group when both are configured.
+server_cnf=$prefix/openssl.cnf
+begin_config "$candidate_so" ''
+vhost unmanaged "listen 127.0.0.1:$port_a ssl default_server;" \
+    'autocert off; ssl_ecdh_curve secp384r1;'
+vhost auto "listen 127.0.0.1:$port_a ssl;" \
+    'autocert_pqc auto; ssl_ecdh_curve secp384r1;'
+printf '}\n' >> "$conf"
+start "$candidate" unmanaged secp384r1
+check 'auto with system P-256 and nginx P-384 uses nginx groups' \
+    "$port_a" auto.example.test 13 "P-256:P-384:$hybrid" secp384r1 auto
+grep -Fq '(autocert_pqc auto): key exchange unchanged, as openssl.cnf sets the groups' "$log" "$prefix/server.out" \
+    || fail 'auto with system and nginx groups status'
+stop
+server_cnf=/dev/null
+
 # autocert_metrics tells the configured policy from what handshakes negotiated.
 port_c=${PQC_GROUPS_PORT_C:-28445}
 scrape() {
@@ -433,28 +468,66 @@ check 'ACME ALPN without SNI fails without an ordinary leaf' \
     "$port_b" - 13 P-256 internal auto acme-tls/1
 stop
 
-# Groups set by a directive win under the default policy and under "hybrid".
-# openssl.cnf sets no groups here, or it would keep the default on its own.
+# Auto owns group selection even when an operator configured native groups.
+# The prior candidate is optional locally, but supplies the exact regression
+# control when comparing the repaired build to the immediately preceding one.
 server_cnf=/dev/null
-for policy in '' "$opt_in"; do
+prior=${PQC_GROUPS_PRIOR_BIN:-}
+prior_so=${PQC_GROUPS_PRIOR_SO:-}
+if [[ -n $prior ]]; then
+    identify "$prior" "$prior_so"
+    [[ $(sha256sum < "$candidate") != "$(sha256sum < "$prior")" || \
+        ( -n $candidate_so && -n $prior_so && \
+          $(sha256sum < "$candidate_so") != "$(sha256sum < "$prior_so")" ) ]] \
+        || fail 'candidate and prior artifacts are identical'
+else
+    printf 'NOT RUN prior auto directive regression control (no PQC_GROUPS_PRIOR_BIN supplied)\n'
+fi
+for policy in '' 'autocert_pqc auto;' "$opt_in" 'autocert_pqc off;'; do
     for directive in 'ssl_ecdh_curve secp384r1;' 'ssl_conf_command Groups P-384;' \
                      'ssl_conf_command Curves P-384;' \
                      'ssl_conf_command ECDHParameters P-384;'; do
         for scope in http server; do
             label="${policy:-implicit auto} $scope $directive"
-            if [[ $scope = http ]]; then
-                begin_config "$candidate_so" "$policy $directive"
-                vhost override "listen 127.0.0.1:$port_a ssl;"
-            else
-                begin_config "$candidate_so" "$policy"
-                vhost override "listen 127.0.0.1:$port_a ssl;" "$directive"
-            fi
-            printf '}\n' >> "$conf"
-            start "$candidate" bootstrap secp384r1
-            check "$label" \
-                "$port_a" override.example.test 13 "P-384:$hybrid" secp384r1 override
-            grep -Fq 'key exchange unchanged, as ssl_ecdh_curve or ssl_conf_command sets the groups' "$log" "$prefix/server.out" || fail "$label status"
-            stop
+            for version in prior candidate; do
+                if [[ $version = prior ]]; then
+                    [[ -n $prior && ( -z $policy || $policy = 'autocert_pqc auto;' ) ]] || continue
+                    bin=$prior module=$prior_so expected=secp384r1
+                else
+                    bin=$candidate module=$candidate_so expected=$hybrid
+                    [[ $policy != "$opt_in" && $policy != 'autocert_pqc off;' ]] || expected=secp384r1
+                fi
+                if [[ $scope = http ]]; then
+                    begin_config "$module" "$policy $directive ssl_conf_command MinProtocol TLSv1.3;"
+                    vhost override "listen 127.0.0.1:$port_a ssl;"
+                else
+                    begin_config "$module" "$policy"
+                    vhost override "listen 127.0.0.1:$port_a ssl;" \
+                        "$directive ssl_conf_command MinProtocol TLSv1.3;"
+                fi
+                printf '}\n' >> "$conf"
+                ready=secp384r1
+                [[ $expected != "$hybrid" ]] || ready=$classical
+                start "$bin" bootstrap "$ready"
+                if [[ $version = prior ]]; then
+                    rc=0
+                    probe "$port_a" override.example.test 13 "P-384:$hybrid" "$hybrid" override || rc=$?
+                    if [[ $rc != 3 ]] || ! grep -Fxq \
+                        "TLSv1.3 group-mismatch expected=$hybrid actual=secp384r1 leaf=verified" "$probe_log"; then
+                        fail "prior $label did not fail the hybrid assertion on group alone"
+                    fi
+                fi
+                check "$version $label" \
+                    "$port_a" override.example.test 13 "P-384:$hybrid" "$expected" override
+                check "$version $label preserves MinProtocol" \
+                    "$port_a" override.example.test 12 P-384 protocol override
+                if [[ $version = prior || $policy = "$opt_in" ]]; then
+                    grep -Fq 'key exchange unchanged, as ssl_ecdh_curve or ssl_conf_command sets the groups' "$log" "$prefix/server.out" || fail "$version $label status"
+                elif [[ $policy != 'autocert_pqc off;' ]]; then
+                    grep -Fq 'TLS 1.3 prefers the post-quantum hybrid key exchange X25519MLKEM768' "$log" "$prefix/server.out" || fail "$version $label hybrid status"
+                fi
+                stop
+            done
         done
     done
 done

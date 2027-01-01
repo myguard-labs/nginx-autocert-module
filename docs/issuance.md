@@ -460,9 +460,9 @@ and does not add to its hold.
 
 |`autocert_pqc`|Effect|
 |---|---|
-|`auto` (default)|Prefer hybrid and preserve system groups. Classical fallback.|
+|`auto` (default)|Prefer hybrid for managed HTTPS and preserve system `openssl.cnf` groups. Classical fallback.|
 |`off`|Disable module PQC policy. Keep library and operator groups.|
-|`hybrid`|Prefer hybrid and replace system groups. Classical fallback.|
+|`hybrid`|Prefer hybrid while retaining operator group directives. Classical fallback.|
 |`require`|Local test builds only. Ordinary builds reject managed HTTPS servers.|
 
 Rules:
@@ -470,13 +470,16 @@ Rules:
 - `require` must never fall back to classical for a managed certificate. This is
   why it is refused when it cannot be enforced.
 - HTTP-only server blocks skip PQC policy. On HTTPS servers a server-level
-  `autocert_pqc` overrides the `http` value. A non-`auto`
-  `ssl_ecdh_curve`, or `ssl_conf_command Groups`, `Curves` or
-  `ECDHParameters`, wins over `auto` and `hybrid`, including when inherited.
-  `ECDHParameters automatic` and `+automatic` set no group and do not count.
-  `auto` preserves groups from `openssl.cnf`; `hybrid` replaces those groups.
-  If the library cannot provide the hybrid, `auto` logs a notice and `hybrid`
-  warns; both keep the library's groups. `off` leaves all groups untouched.
+  `autocert_pqc` overrides the `http` value. The default `auto` mode prefers
+  hybrid over nginx group directives (`ssl_ecdh_curve` and `ssl_conf_command
+  Groups`, `Curves` or `ECDHParameters`). Other SSL directives keep their usual
+  effect. `ECDHParameters automatic` and `+automatic` set no group. When
+  `openssl.cnf` sets system groups, `auto` leaves the native group configuration
+  in effect, including nginx group directives. Explicit `hybrid` honors nginx
+  group directives and otherwise replaces the system groups. If the library
+  lacks the hybrid, `auto` logs a notice and `hybrid` warns. Both keep the
+  library's groups.
+  `off` leaves group policy untouched.
 - A PQC order has a lower priority than an ordinary renewal. While it waits on a
   timer it must release the order slot, and it must not send a second `newOrder`
   when it goes on (`ngx_autocert_order_pause`).
@@ -501,7 +504,10 @@ sudo nginx -t -c /etc/nginx/nginx.conf &&
 
 The test checks configuration and backend capabilities. The module's notice
 and `autocert_pqc_servers` report configured mode and key-exchange status.
-Use handshake telemetry and a compatible client to confirm negotiation.
+The notice also reports the associated CA, certificate policy and configured
+key types. Runtime availability and active authentication remain unobserved
+at configuration time. Use handshake telemetry and a compatible client to
+confirm the negotiated group and served certificate.
 For a disposable static candidate built against a backend offering
 `X25519MLKEM768`, these config-only fixture cases exercise the modes and
 inheritance. Set `SERVER_BIN` to that candidate. The fixture creates its own
