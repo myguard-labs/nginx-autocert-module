@@ -19,6 +19,7 @@
 #   ngx_autocert_acme_read_url        static parse_url plus the literal check
 #   ngx_autocert_memmem               static NUL-free needle search
 #   ngx_autocert_acme_header          public header lookup
+#   ngx_autocert_acme_status_separator static status separator predicate
 #   ngx_autocert_acme_parse_response  static incremental response parser
 #   ngx_autocert_acme_chunk_size      static guarded hex chunk-size parser
 #   ngx_autocert_acme_dechunk         static chunked-body decoder
@@ -51,6 +52,7 @@ fns=(
     "ngx_autocert_acme_read_url"
     "ngx_autocert_memmem"
     "ngx_autocert_acme_header"
+    "ngx_autocert_acme_status_separator"
     "ngx_autocert_acme_parse_response"
     "ngx_autocert_acme_chunk_size"
     "ngx_autocert_acme_dechunk"
