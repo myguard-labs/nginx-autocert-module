@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Config-only PQC policy checks against the linked nginx/Angie module.
+# PQC policy checks against the linked nginx/Angie module.
 set -euo pipefail
 
 # shellcheck source=ci/tests/e2e/prefix-guard.sh
@@ -15,19 +15,52 @@ if [ "${PQC_POLICY_STATIC:-0}" != 1 ]; then
 fi
 
 PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/ac-pqc-policy.XXXXXX")
-trap 'ac_rm_rf "$PREFIX"' EXIT
+server_pid=
+cleanup() {
+    if [ -n "$server_pid" ]; then
+        kill "$server_pid" 2>/dev/null || true
+        wait "$server_pid" || true
+    fi
+    ac_rm_rf "$PREFIX"
+}
+trap cleanup EXIT
 mkdir -p "$PREFIX/logs" "$PREFIX/store"
 chmod 0700 "$PREFIX/store"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$PREFIX/key.pem" -out "$PREFIX/cert.pem" -days 1 \
     -subj /CN=static.example.test > "$PREFIX/logs/openssl.log" 2>&1
 PORT="${AC_PORT_8443:-8443}"
+plain_port="${AC_PORT_8080:-8080}"
 CONF="$PREFIX/nginx.conf"
 LOG="$PREFIX/logs/error.log"
 checks_run=0
 
+serve_plain_http() {
+    local address expected actual
+    "$SERVER_BIN" -p "$PREFIX" -c "$CONF" \
+        -g "daemon off; master_process off; pid $PREFIX/nginx.pid;" \
+        > "$PREFIX/server.out" 2>&1 &
+    server_pid=$!
+    for address in 127.0.0.1 '[::1]'; do
+        expected="http-only $address"
+        if ! actual=$(curl -gfsS --noproxy '*' --max-time 2 --retry 5 \
+                           --retry-delay 1 --retry-connrefused \
+                           "http://$address:$plain_port/") \
+           || [ "$actual" != "$expected" ]; then
+            printf 'FAIL http-only-auto: %s returned %s, expected %s\n' \
+                "$address" "$actual" "$expected"
+            cat "$PREFIX/server.out" "$LOG"
+            exit 1
+        fi
+        printf 'PASS http-only-auto (%s returned %s)\n' "$address" "$actual"
+    done
+    kill "$server_pid"
+    wait "$server_pid"
+    server_pid=
+}
+
 check() {
-    local label="$1" verdict="$2" body="$3" rc=0 want
+    local label="$1" verdict="$2" body="$3" rc=0
     shift 3
     if [ -n "${PQC_POLICY_CASE:-}" ] && [ "$PQC_POLICY_CASE" != "$label" ]; then
         return
@@ -51,20 +84,30 @@ EOF
         cat "$PREFIX/output" "$LOG"
         exit 1
     fi
+    check_log "$label" "$@"
+    printf 'PASS %s (%s)\n' "$label" "$verdict"
+}
+
+check_log() {
+    local label="$1" want rc
+    shift
     for want in "$@"; do
         case "$want" in
             regex:*) grep -Eq -- "${want#regex:}" "$PREFIX/output" "$LOG" && continue ;;
+            absent:*)
+                rc=0
+                grep -Fq -- "${want#absent:}" "$PREFIX/output" "$LOG" || rc=$?
+                [ "$rc" -eq 1 ] && continue ;;
             # count:<lines>:<regex>, in the error log only
             count:*)
                 want=${want#count:}
                 [ "$(grep -Ec -- "${want#*:}" "$LOG")" = "${want%%:*}" ] && continue ;;
             *) grep -Fq -- "$want" "$PREFIX/output" "$LOG" && continue ;;
         esac
-        printf 'FAIL %s: missing %s\n' "$label" "$want"
+        printf 'FAIL %s: expected %s\n' "$label" "$want"
         cat "$PREFIX/output" "$LOG"
         exit 1
     done
-    printf 'PASS %s (%s)\n' "$label" "$verdict"
 }
 
 static="ssl_certificate $PREFIX/cert.pem; ssl_certificate_key $PREFIX/key.pem;"
@@ -369,7 +412,7 @@ check inherited-hybrid-require-fails-closed reject "$static autocert_pqc hybrid;
     'strict PQC is not implemented'
 check shared-listener-and-ca-require reject "$static
     server { $managed autocert_pqc off; }
-    server { listen $PORT ssl; server_name strict.example.test; autocert_pqc require; }" \
+    server { listen $PORT; server_name strict.example.test; autocert_pqc require; }" \
     '"autocert_pqc require" cannot be enforced for server "strict.example.test"'
 check unmanaged-location reject 'server {
     location / { autocert_pqc off; }
@@ -379,9 +422,10 @@ check missing-mode reject 'autocert_pqc;' \
     'invalid number of arguments in "autocert_pqc" directive'
 check duplicate-mode reject 'autocert_pqc auto; autocert_pqc off;' \
     '"autocert_pqc" directive is duplicate'
-check no-tls-context reject "autocert_pqc require;
-    server { listen $PORT; server_name plaintext.example.test; }" \
-    'TLS: no-tls-context'
+check plaintext-inherited-require accept "autocert_pqc require;
+    server { listen $plain_port; server_name plaintext.example.test; }" \
+    'test is successful' 'absent:autocert: pqc server "plaintext.example.test"' \
+    'absent:autocert: pqc CA group '
 check explicit-curves accept "$static autocert_pqc hybrid;
     ssl_ecdh_curve prime256v1;
     server { $managed }" 'key exchange unchanged, as ssl_ecdh_curve or ssl_conf_command sets the groups'
@@ -407,19 +451,50 @@ check runtime-only-group accept "$static
     "$(group_line 1 "$c_off")" \
     '0 name(s) enabled for issuance across 1 CA(s)'
 
-# One block logs one notice; blocks with one name and different listeners say
-# which is which; blocks with the same name, listeners and result log once.
+# Both loopback listener families serve their own response and both names
+# still participate in CA setup. The only configured CA is on loopback.
+if [ -z "${PQC_POLICY_CASE:-}" ] || [ "$PQC_POLICY_CASE" = http-only-auto ]; then
+    checks_run=$((checks_run + 1))
+    : > "$LOG"
+    : > "$PREFIX/output"
+    cat > "$CONF" <<EOF
+$load_module
+error_log $LOG notice;
+events {}
+http {
+    autocert on;
+    autocert_store_path $PREFIX/store;
+    autocert_ca https://127.0.0.1:1/directory;
+    autocert_ca_trusted_certificate $PREFIX/cert.pem;
+    server { listen 127.0.0.1:$plain_port; server_name plain4.example.test;
+             autocert_pqc auto; return 200 'http-only 127.0.0.1'; }
+    server { listen [::1]:$plain_port; server_name plain6.example.test;
+             autocert_pqc auto; return 200 'http-only [::1]'; }
+}
+EOF
+    serve_plain_http
+    check_log http-only-auto \
+        'absent:no HTTPS listener in this block, so no key exchange to set' \
+        'absent:autocert: pqc server "plain4.example.test"' \
+        'absent:autocert: pqc server "plain6.example.test"' \
+        'absent:autocert: pqc CA group ' \
+        '2 name(s) enabled for issuance across 1 CA(s)'
+fi
+
+# HTTPS-only and mixed blocks keep their notices. The later HTTP-only block
+# for the same name must not affect the shared CA's PQC status.
 two="server_name two.example.test;"
-plain_port="${AC_PORT_8080:-8080}"
 check notice-one-block accept "$static server { $managed }" \
     'count:1:autocert: pqc server ' \
     "regex:; listens on 0[.]0[.]0[.]0:$PORT default_server, server at .*nginx[.]conf:[0-9]+"
 check notice-two-ports accept "$static
-    server { listen $plain_port; $two }
-    server { listen $PORT ssl; $two }" \
+    server { listen $PORT ssl; $two }
+    server { listen $PORT ssl; listen $plain_port; server_name mixed.example.test; }
+    server { listen $plain_port; $two }" \
     'count:2:autocert: pqc server ' \
-    "regex:no HTTPS listener in this block, so no key exchange to set; .*listens on 0[.]0[.]0[.]0:$plain_port" \
-    "$(server_line two.example.test auto "$tls_status")$classic.*listens on 0[.]0[.]0[.]0:$PORT"
+    "$(server_line two.example.test auto "$tls_status")$classic.*listens on 0[.]0[.]0[.]0:$PORT" \
+    "$(server_line mixed.example.test auto "$tls_status")$classic.*listens on 0[.]0[.]0[.]0:$PORT.*0[.]0[.]0[.]0:$plain_port" \
+    "$(group_line 1 "$acme_fallback")"
 check notice-same-blocks-once accept "$static
     server { listen $PORT ssl; server_name first.example.test; autocert_pqc off; }
     server { listen $PORT ssl; $two }
