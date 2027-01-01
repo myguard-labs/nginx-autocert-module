@@ -2079,6 +2079,14 @@ ngx_autocert_acme_header(ngx_autocert_acme_request_t *r, const char *name)
 }
 
 
+/* code_end is at or before eol, after the three status digits. */
+static ngx_int_t
+ngx_autocert_acme_status_separator(const u_char *code_end, const u_char *eol)
+{
+    return code_end == eol || *code_end == ' ';
+}
+
+
 /*
  * Incremental response parse. Returns NGX_DONE when a complete response is
  * available (Content-Length satisfied), NGX_AGAIN to read more, or NGX_ERROR on
@@ -2146,7 +2154,7 @@ ngx_autocert_acme_parse_response(ngx_autocert_acme_request_t *r)
                 || ngx_strncmp(start, "HTTP/1.", sizeof("HTTP/1.") - 1) != 0
                 || (start[7] != '0' && start[7] != '1')
                 || start[8] != ' '
-                || (eol - start > code_end && start[code_end] != ' '))
+                || !ngx_autocert_acme_status_separator(start + code_end, eol))
             {
                 ngx_log_error(NGX_LOG_ERR, r->log, 0,
                               "autocert: malformed status line from \"%V\"",

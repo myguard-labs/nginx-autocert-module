@@ -229,6 +229,25 @@ parse_resp(const char *resp, size_t len, ngx_autocert_acme_request_t *r)
 #define RESP(s)  (s), (sizeof(s) - 1)
 
 static void
+test_status_separator(void)
+{
+    const u_char  space[] = { ' ' };
+    const u_char  rejected[] = { '\t', '0', 'A', 0, 0xff };
+    size_t        i;
+
+    CHECK(ngx_autocert_acme_status_separator(space + 1, space + 1),
+          "status separator: immediate boundary accepted");
+    CHECK(ngx_autocert_acme_status_separator(space, space + 1),
+          "status separator: space accepted");
+    for (i = 0; i < sizeof(rejected); i++) {
+        CHECK(!ngx_autocert_acme_status_separator(rejected + i,
+                                                  rejected + i + 1),
+              "status separator: non-space byte rejected");
+    }
+}
+
+
+static void
 test_status_line(void)
 {
     ngx_autocert_acme_request_t  r;
@@ -1372,6 +1391,7 @@ main(void)
     ngx_http_fuzz_pool_init(&pool, NULL, NGX_HTTP_FUZZ_NO_BUDGET);
 
     test_parse_url();
+    test_status_separator();
     test_status_line();
     test_interim_replies();
     test_framing_trailing_blanks();
