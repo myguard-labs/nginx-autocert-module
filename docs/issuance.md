@@ -481,7 +481,8 @@ Rules:
   when it goes on (`ngx_autocert_order_pause`).
 - A PQC certificate must only be served to a TLS 1.3 client that supports its
   ML-DSA algorithm and signals trust in the path, and only while the certificate is
-  valid and covers the name. Every other case uses EC or RSA.
+  valid and covers the name. In `auto` and `hybrid`, every other case uses
+  EC or RSA. `require` fails closed and never serves a classical fallback.
 
 **What the library offers.** `nginx -t` fails when the library lacks what a
 setting needs. `hybrid` without `X25519MLKEM768` only warns, and `auto` only
@@ -557,11 +558,16 @@ openssl x509 -in /path/to/certificate.pem -noout -checkend 2592000
 ```
 
 PQ renewal follows the stored certificate lifetime and ARI. Keep alerts for
-expiry and failed renewal. To roll back PQ issuance, verify that the classical
-certificate is available, remove the `autocert_pqc_profile` for the affected CA
-and keep the classical certificate store. If you also need to turn off the
-module's hybrid preference, set `autocert_pqc off;` at server scope. Library and
-operator group settings still apply. Run `nginx -t` before reload.
+expiry and failed renewal. Verify that the classical certificate is available
+before returning a strict server to a mode that can use it. Set
+`autocert_pqc auto;` (or `hybrid` or `off`, as appropriate) at server scope.
+Remove the `autocert_pqc_profile` for the affected CA to stop PQ orders. Set
+`autocert_pqc_account_rollover off;` and remove `autocert_pqc_mtc_ca` plus any
+`landmarks=` and `subtrees=` file arguments when they depend on that profile.
+Turning rollover off does not convert an account key that has already rolled
+over. Keep both the classical certificate and account credential stores. To
+disable the hybrid preference too, set `autocert_pqc off;`. Library and operator
+group settings still apply. Run `nginx -t` before reload.
 
 Limits:
 
