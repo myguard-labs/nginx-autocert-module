@@ -229,10 +229,19 @@ an account request can start. Its server-only OpenSSL config starts from
 P-256 without an nginx TLS group directive on either auto vhost. The exact
 hybrid assertion must fail against baseline with a verified leaf and an
 observed P-256 group, then pass against the candidate with `X25519MLKEM768`
-and `autocert_pqc hybrid`. The candidate keeps P-256 for implicit and
-explicit `auto`, including a server that overrides an inherited `hybrid`, because
-`openssl.cnf` sets it. Without that setting, implicit and explicit `auto` must
-negotiate the hybrid. The baseline then differs in its start-up status only: the
+and `autocert_pqc hybrid`. A prior regression control is optional locally: set `PQC_GROUPS_PRIOR_BIN`
+to the exact immediately preceding module candidate and, for dynamic modules,
+`PQC_GROUPS_PRIOR_SO` to its matching module. This is distinct from the
+unchanged baseline above: the prior candidate must fail the hybrid assertion
+for implicit and explicit `auto` when nginx configures
+`ssl_ecdh_curve secp384r1` or `ssl_conf_command Groups`, `Curves` or
+`ECDHParameters` to P-384 at either `http` or `server` scope. The repaired
+candidate must negotiate hybrid for both default forms under each directive,
+while `off` and explicit `hybrid` retain operator group control. Each case
+configures unrelated `ssl_conf_command MinProtocol TLSv1.3` and verifies it
+remains effective. System `openssl.cnf` cases remain the separate check.
+Without that system group setting, implicit and explicit `auto` must negotiate
+the hybrid. The baseline then differs in its start-up status only: the
 built-in list of OpenSSL 3.5 and later already prefers the hybrid. A separate
 hybrid-only baseline check must fail at TLS key-share selection. The
 unsupported-backend simulation rejects hybrid group configuration on the
@@ -370,9 +379,11 @@ changed inputs fail without network fallback. The original source and distro
 fixtures remain independent.
 
 The package lane's `pq-select` test also runs TLS 1.3 handshakes against nginx
-with local annotated ML-DSA-65 snapshots. It compares the peer leaf's SHA-256
-fingerprint and CertificateVerify algorithm and requires successful client
-verification. It checks landmark preference, standalone selection via both
+with local annotated ML-DSA-44 and ML-DSA-65 snapshots. It compares the peer
+leaf's SHA-256 fingerprint with the exact expected verified leaf and checks
+CertificateVerify algorithm and successful client verification. It exercises
+ML-DSA-44 selection when that exact leaf is eligible, and ordinary classical
+fallback when no eligible PQ leaf is available. It checks landmark preference, standalone selection via both
 trust signals, and EC fallback for unmatched or absent TAI and classical-only
 signature offers. It also checks a neighboring name on the same SSL context,
 a connection without SNI, policy off, a proof that fails verification against
