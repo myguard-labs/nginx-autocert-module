@@ -131,11 +131,15 @@ made up.
   `early-sni-hook-unavailable`, `hybrid-groups-configured`,
   `openssl-conf-groups` or `require-groups-enforced` (test builds).
 - `certificates` is one of `pq-order-configured`, `disabled` (`autocert_pqc
-  off`), `mixed-server-modes`, `classic-profile`, `custom-ca-unqualified`,
+  off`), `mixed-server-modes`, `strict-policy-refused`, `classic-profile`,
+  `custom-ca-unqualified`,
   `not-implemented`, `backend-algorithms-unavailable` or `no-threads`.
   Mixed server modes yield `mixed-server-modes` only when the CA status
   would otherwise be `pq-order-configured`. Other reasons, including
-  `classic-profile`, take precedence.
+  `classic-profile`, take precedence. A group consisting entirely of `require`
+  servers reports `strict-policy-refused` when the CA supports PQ orders but
+  the group has no PQ order profile, for example when its challenge or shared
+  store configuration refuses those orders.
 - `mode` is `auto`, `hybrid`, `off` or `require`.
 
 Telling order and certificate states apart:

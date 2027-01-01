@@ -25,9 +25,10 @@
 #define NGX_AUTOCERT_PQC_NREASONS      14
 #define NGX_AUTOCERT_PQC_REASON_ORDER  9    /* pq-order-configured */
 
-/* CA group outcomes: the reasons, plus servers that do not agree. */
+/* CA group outcomes: the reasons, mixed modes, and strict refusal. */
 #define NGX_AUTOCERT_PQC_CA_MIXED      NGX_AUTOCERT_PQC_NREASONS
-#define NGX_AUTOCERT_PQC_NCA           (NGX_AUTOCERT_PQC_NREASONS + 1)
+#define NGX_AUTOCERT_PQC_CA_STRICT_REFUSED     (NGX_AUTOCERT_PQC_NREASONS + 1)
+#define NGX_AUTOCERT_PQC_NCA           (NGX_AUTOCERT_PQC_NREASONS + 2)
 
 /* What a handshake negotiated. */
 #define NGX_AUTOCERT_HS_HYBRID         0
@@ -98,15 +99,20 @@ ngx_autocert_pqc_reason_name(ngx_uint_t status)
 static ngx_inline const char *
 ngx_autocert_pqc_ca_name(ngx_uint_t status)
 {
-    return status == NGX_AUTOCERT_PQC_CA_MIXED
-           ? "mixed-server-modes" : ngx_autocert_pqc_reason_name(status);
+    if (status == NGX_AUTOCERT_PQC_CA_MIXED) {
+        return "mixed-server-modes";
+    }
+
+    return status == NGX_AUTOCERT_PQC_CA_STRICT_REFUSED
+           ? "strict-policy-refused" : ngx_autocert_pqc_reason_name(status);
 }
 
 
 /*
  * What a CA group orders. profile: the group has the PQ order profile; modes:
  * the OR of its servers' mode bits (hybrid counted as auto); acme: the status
- * an auto server of the group resolved to.
+ * collected from an auto server, or a require server in test builds when no
+ * auto status has been collected.
  */
 static ngx_inline ngx_uint_t
 ngx_autocert_pqc_ca_status(ngx_uint_t profile, ngx_uint_t modes,
@@ -120,8 +126,15 @@ ngx_autocert_pqc_ca_status(ngx_uint_t profile, ngx_uint_t modes,
         return 0;
     }
 
-    return acme == NGX_AUTOCERT_PQC_REASON_ORDER
-           ? NGX_AUTOCERT_PQC_CA_MIXED : acme;
+    if (acme != NGX_AUTOCERT_PQC_REASON_ORDER) {
+        return acme;
+    }
+
+    if (modes == 4) {                       /* every server is require */
+        return NGX_AUTOCERT_PQC_CA_STRICT_REFUSED;
+    }
+
+    return NGX_AUTOCERT_PQC_CA_MIXED;
 }
 
 
