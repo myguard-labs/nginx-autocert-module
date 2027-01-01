@@ -1,5 +1,8 @@
 Changes unreleased
 
+    *) Bugfix: an ACME HTTP reason phrase must follow a space after the
+       three-digit status code.
+
     *) Feature: in test builds, "autocert_pqc require" uses fresh issuance
        with a proven local TLS-ALPN-01 validation path and serves only
        certificates with recorded issuance provenance.

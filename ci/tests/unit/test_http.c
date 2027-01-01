@@ -246,6 +246,16 @@ test_status_line(void)
     CHECK(rc == NGX_DONE && r.status == 404, "status line: HTTP/1.0 accepted");
     ngx_http_fuzz_pool_reset(&pool);
 
+    rc = parse_resp(RESP("HTTP/1.1 204 \r\n\r\n"), &r);
+    CHECK(rc == NGX_DONE && r.status == 204,
+          "status line: separator and empty reason phrase accepted");
+    ngx_http_fuzz_pool_reset(&pool);
+
+    rc = parse_resp(RESP("HTTP/1.0 204\r\n\r\n"), &r);
+    CHECK(rc == NGX_DONE && r.status == 204,
+          "status line: line ending after status code accepted");
+    ngx_http_fuzz_pool_reset(&pool);
+
     /* non-HTTP/1.x version rejected */
     rc = parse_resp(RESP("HTTP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n"), &r);
     CHECK(rc == NGX_ERROR, "status line: HTTP/2.0 rejected");

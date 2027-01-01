@@ -2101,6 +2101,8 @@ ngx_autocert_acme_parse_response(ngx_autocert_acme_request_t *r)
         size_t     back;
         ngx_int_t  code;
 
+        const ssize_t  code_end = sizeof("HTTP/1.0 000") - 1;
+
         /* cap on interim (1xx) header blocks skipped before the final one */
         const size_t  interim_max = 16 * 1024;
 
@@ -2135,14 +2137,16 @@ ngx_autocert_acme_parse_response(ngx_autocert_acme_request_t *r)
             }
             hdr_end += sizeof(CRLF CRLF) - 1;
 
-            /* status line: "HTTP/1.x SSS ..." */
+            /* A reason phrase must follow a space. Also accept CRLF
+             * immediately after the code for compatibility. */
             eol = ngx_autocert_memmem(start, hdr_end - start, CRLF,
                                       sizeof(CRLF) - 1);
             if (eol == NULL
-                || eol - start < (ssize_t) (sizeof("HTTP/1.0 000") - 1)
+                || eol - start < code_end
                 || ngx_strncmp(start, "HTTP/1.", sizeof("HTTP/1.") - 1) != 0
                 || (start[7] != '0' && start[7] != '1')
-                || start[8] != ' ')
+                || start[8] != ' '
+                || (eol - start > code_end && start[code_end] != ' '))
             {
                 ngx_log_error(NGX_LOG_ERR, r->log, 0,
                               "autocert: malformed status line from \"%V\"",

@@ -110,6 +110,10 @@ The module runs its ACME client, the *driver*, in the event loop of worker 0. It
 needs no extra process and no extra privileges. The other workers do not take
 part; they only read what the driver produces.
 
+The ACME client accepts HTTP/1.0 and HTTP/1.1 response status lines. The
+three-digit code can end the line. A reason phrase must be separated from
+the code by a space.
+
 A reload or a binary upgrade makes this harder, because for a while two workers
 have the number 0. A lock file in the store decides which one is the driver. The
 kernel drops that lock when its owner dies, so a crash leaves nothing to clean
