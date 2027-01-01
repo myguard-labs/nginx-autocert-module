@@ -4655,7 +4655,7 @@ ngx_autocert_order_chain_text(ngx_autocert_order_t *order, ngx_str_t *chain)
     p = chain->data;
     last = p + chain->len;
 
-    for (inside = 0; p < last; p = eol + 1) {
+    for (inside = 0; p < last; p = eol < last ? eol + 1 : last) {
         eol = ngx_strlchr(p, last, '\n');
         if (eol == NULL) {
             eol = last;

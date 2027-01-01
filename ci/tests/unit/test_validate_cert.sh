@@ -15,6 +15,29 @@ ln -s "$root/src" "$build/module/src"
 cp "$dir/test_validate_cert.c" "$dir/extract_validate_cert.sh" "$unit/"
 cp "$dir/lib/slice.sh" "$unit/lib/"
 bash "$unit/extract_validate_cert.sh"
+# Observe the post-update cursor in both shipped scanners. Keep an unmodified
+# extraction for independent controls restoring each pre-fix increment.
+cp "$unit/generated_validate_cert.inc" "$build/scanners.inc"
+instrument() {
+	python3 - "$unit/generated_validate_cert.inc" "$build/scanners.inc" "$1" <<'PYBOUND'
+from pathlib import Path
+import sys
+out, source, mutant = sys.argv[1:]
+s = Path(source).read_text()
+if mutant:
+    name = {'order': 'ngx_autocert_order_chain_text',
+            'serve': 'ngx_autocert_pq_chain_text'}[mutant]
+    start = s.index(name + '(')
+    old = 'p = eol < last ? eol + 1 : last'
+    at = s.index(old, start)
+    s = s[:at] + 'p = eol + 1' + s[at + len(old):]
+old = 'for (inside = 0; p < last;'
+assert s.count(old) == 2, 'both scanner loops must be instrumented'
+s = s.replace(old, 'for (inside = 0; chain_cursor_in_bounds(p, last) && p < last;')
+Path(out).write_text(s)
+PYBOUND
+}
+instrument ""
 
 # Instrument only this private source copy. No fault can target a shared path.
 python3 - "$unit/test_validate_cert.c" "$build/paths" <<'PY'
@@ -52,14 +75,17 @@ san_flags=()
 if [[ -n ${SANITIZE:-} ]]; then
 	san_flags=("-fsanitize=address,undefined" -fno-sanitize-recover=all)
 fi
-# shellcheck disable=SC2086
-"${CC:-gcc}" ${EXTRA_CFLAGS:-} "${san_flags[@]}" -Wall -Wextra -Werror \
-	-I"$ngx/src/core" -I"$ngx/src/event" -I"$ngx/src/event/modules" \
-	-I"$ngx/src/event/quic" -I"$ngx/src/os/unix" -I"$ngx/objs" \
-	-I"$ngx/src/http" -I"$ngx/src/http/modules" -I"$ngx/src/http/v2" \
-	"$unit/test_validate_cert.c" "$ngx/objs/src/core/ngx_string.o" \
-	"$ngx/objs/src/core/ngx_inet.o" "$ngx/objs/src/core/ngx_palloc.o" \
-	"$ngx/objs/src/os/unix/ngx_alloc.o" -lssl -lcrypto -o "$build/test_validate_cert"
+compile() {
+	# shellcheck disable=SC2086
+	"${CC:-gcc}" ${EXTRA_CFLAGS:-} "${san_flags[@]}" -Wall -Wextra -Werror \
+		-I"$ngx/src/core" -I"$ngx/src/event" -I"$ngx/src/event/modules" \
+		-I"$ngx/src/event/quic" -I"$ngx/src/os/unix" -I"$ngx/objs" \
+		-I"$ngx/src/http" -I"$ngx/src/http/modules" -I"$ngx/src/http/v2" \
+		"$unit/test_validate_cert.c" "$ngx/objs/src/core/ngx_string.o" \
+		"$ngx/objs/src/core/ngx_inet.o" "$ngx/objs/src/core/ngx_palloc.o" \
+		"$ngx/objs/src/os/unix/ngx_alloc.o" -lssl -lcrypto -o "$build/test_validate_cert"
+}
+compile
 stat -c 'binary mtime=%y size=%s path=%n' "$build/test_validate_cert"
 sha256sum "$build/test_validate_cert"
 
@@ -108,4 +134,19 @@ check directory-create 1 FAIL_DIR=1
 for n in 1 2 3 4; do
 	check "anchor-create-$n" 1 "FAIL_MKSTEMP=$n"
 	check "anchor-fdopen-$n" 1 "FAIL_FDOPEN=$n"
+done
+
+# Each sibling must independently reject the old final-line cursor update.
+for mutant in order serve; do
+	instrument "$mutant"
+	compile
+	rc=0
+	"$build/test_validate_cert" >"$build/control-$mutant.log" 2>&1 || rc=$?
+	if [[ $rc != 2 ]] ||
+		! grep -qx 'chain cursor advanced past end' "$build/control-$mutant.log"; then
+		cat "$build/control-$mutant.log"
+		echo "FAIL chain cursor regression control: $mutant (exit=$rc)" >&2
+		exit 1
+	fi
+	echo "PASS chain cursor regression control: $mutant old increment rejected"
 done

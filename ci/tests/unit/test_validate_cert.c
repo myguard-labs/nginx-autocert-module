@@ -158,6 +158,18 @@ ngx_autocert_order_store(ngx_autocert_order_t *order)
     return NGX_OK;
 }
 
+/* The private extraction checks each loop cursor, including its final update.
+ * Sanitizers alone need not diagnose a pointer formed but never dereferenced. */
+static int
+chain_cursor_in_bounds(const u_char *p, const u_char *last)
+{
+    if ((uintptr_t) p > (uintptr_t) last) {
+        fputs("chain cursor advanced past end\n", stderr);
+        exit(2);
+    }
+    return 1;
+}
+
 #include "generated_validate_cert.inc"
 
 /* A self-signed, currently valid leaf carrying one DNS SAN. */
@@ -249,6 +261,30 @@ check_case(EVP_PKEY *key, ngx_str_t *key_pem, ngx_uint_t pqc,
               || strstr(last_log, "does not cover") != NULL), msg);
 }
 
+/* Exact-sized inputs keep the scanner's one-past-end boundary observable. */
+static void
+check_chain_text(const char *text, size_t len, ngx_int_t want, const char *msg)
+{
+    ngx_autocert_order_t  order;
+    ngx_log_t             log;
+    ngx_str_t             chain;
+
+    ngx_memzero(&order, sizeof(order));
+    ngx_memzero(&log, sizeof(log));
+    order.log = &log;
+    chain.len = len;
+    chain.data = malloc(len != 0 ? len : 1);
+    if (chain.data == NULL) {
+        CHECK(0, "chain text allocation");
+        return;
+    }
+    memcpy(chain.data, text, len);
+    CHECK(ngx_autocert_order_chain_text(&order, &chain) == want, msg);
+    CHECK(ngx_autocert_pq_chain_text(chain.data, len)
+          == (want == NGX_OK ? NGX_OK : NGX_DECLINED), msg);
+    free(chain.data);
+}
+
 /* A covering leaf, then `mid` and `tail` around a second certificate whose
  * first byte is replaced by `first`. */
 static void
@@ -292,6 +328,16 @@ check_chain(EVP_PKEY *key, ngx_str_t *key_pem, ngx_uint_t pqc,
     CHECK(chain.len < sizeof(pem) && rc == want
           && (want == NGX_OK
               || strstr(last_log, "malformed certificate") != NULL), msg);
+
+    if (pqc && want == NGX_OK && chain.len < sizeof(pem)
+        && chain.len != 0 && pem[chain.len - 1] == '\n')
+    {
+        chain.len--;
+        rc = ngx_autocert_order_validate_cert(&order, &chain, &url, NULL);
+        CHECK(rc == NGX_OK, "PQ order: valid chain without final LF accepted");
+        check_chain_text(pem, chain.len, NGX_OK,
+                         "both scanners: valid chain without final LF accepted");
+    }
 }
 
 /* A certificate for `cn`, valid from `from` to `to` seconds from now, signed
@@ -868,6 +914,15 @@ main(void)
         return 1;
     }
 
+    check_chain_text("", 0, NGX_OK, "empty text boundary");
+    check_chain_text("\n", 1, NGX_OK, "one LF boundary");
+    check_chain_text(" ", 1, NGX_OK, "one byte without LF boundary");
+    check_chain_text(" \t\r", 3, NGX_OK, "blank final line without LF");
+    check_chain_text("\n \t\r", 4, NGX_OK, "blank unterminated second line");
+    check_chain_text("x", 1, NGX_ERROR, "stray final text refused");
+    check_chain_text("-----BEGIN CERTIFICATE----", 26, NGX_ERROR,
+                     "damaged BEGIN without LF refused");
+
     key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
     bio = BIO_new(BIO_s_mem());
     if (key == NULL || bio == NULL
@@ -923,6 +978,14 @@ main(void)
     check_chain(key, &key_pem, 0, "", '-',
                 "-----BEGIN CERTIFICATE-----\nAAAA\n", NGX_ABORT,
                 "classical order: truncated later certificate refused");
+
+    check_chain(key, &key_pem, 1, "", '-',
+                "-----BEGIN CERTIFICATE-----\nAAAA", NGX_ABORT,
+                "PQ order: truncated block without LF refused");
+    check_chain(key, &key_pem, 1, "", '-',
+                "-----BEGIN CERTIFICATE-----\nAAAA\n"
+                "-----END CERTIFICATE-----", NGX_ABORT,
+                "PQ order: undecodable block without LF refused");
 
     check_anchor(key, &key_pem);
     check_imports();

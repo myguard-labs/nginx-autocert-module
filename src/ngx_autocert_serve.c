@@ -4151,7 +4151,7 @@ ngx_autocert_pq_chain_text(u_char *p, size_t len)
 
     last = p + len;
 
-    for (inside = 0; p < last; p = eol + 1) {
+    for (inside = 0; p < last; p = eol < last ? eol + 1 : last) {
         eol = ngx_strlchr(p, last, '\n');
         if (eol == NULL) {
             eol = last;
