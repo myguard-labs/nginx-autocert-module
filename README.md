@@ -487,8 +487,9 @@ mistake.
 
 The window counts back from the first `notAfter` on the stored chain: that of
 the certificate itself, or of an intermediate that ends before it. A self-signed
-root in the file does not count, and neither does a certificate outside the
-chain.
+root normally does not count. If a supplied root did not sign the preceding
+certificate and no signer is known, its expiry can still bound the broken path.
+Certificates outside the chain do not count.
 
 A CA can keep sending an intermediate that ends early, and then every new
 certificate would be due at once. To stay within the limits of the CA, the chain

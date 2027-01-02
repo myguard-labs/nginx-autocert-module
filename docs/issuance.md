@@ -337,9 +337,10 @@ does not verify against it is then neither shared nor taken.
 ## Downloaded certificate chains
 
 Without a configured issuance anchor, the module logs a warning if it confirms
-a broken link between certificates in the downloaded chain. The certificate
-remains admissible. The renewal bound uses the leaf and relevant issuers, so a
-broken link cannot extend it.
+a broken link between non-MTC certificates in the downloaded chain. This warning
+is suppressed for MTC certificates. The certificate remains admissible. The
+renewal bound uses the leaf and relevant issuers, so a broken link cannot extend
+it.
 
 ## Certificate keys when a CA refuses one
 
