@@ -2271,10 +2271,10 @@ check_root_without_checks(time_t now, EVP_PKEY *key)
           { { "I", "R", -99 * DAYS, 60 * DAYS },
             { "*I", "R", -99 * DAYS, 20 * DAYS },
             { "J", "J", -99 * DAYS, 5 * DAYS } }, 1, 20 * DAYS, 0 },
-        { "with the checks left the longest of the refuted counts",
+        { "with the checks left the earliest of the refuted counts",
           { { "*I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
-            { "J", "J", -99 * DAYS, 5 * DAYS } }, 2, 60 * DAYS, 0 },
+            { "J", "J", -99 * DAYS, 5 * DAYS } }, 2, 20 * DAYS, 0 },
         { "a proven root beside a known signer needs its own check",
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
@@ -2291,10 +2291,10 @@ check_root_without_checks(time_t now, EVP_PKEY *key)
           { { "I", "R", -99 * DAYS, 20 * DAYS },
             { "*I", "R", -99 * DAYS, 60 * DAYS },
             { "I", NULL, -99 * DAYS, 5 * DAYS } }, 3, 20 * DAYS, 0 },
-        { "a root that did not sign says nothing about another one",
+        { "a root refuted before the checks run out bounds the renewal",
           { { "I", "I", -99 * DAYS, 5 * DAYS },
             { "I", "R", -99 * DAYS, 20 * DAYS },
-            { "I", "I", -99 * DAYS, 5 * DAYS } }, 1, 20 * DAYS, 1 }
+            { "I", "I", -99 * DAYS, 5 * DAYS } }, 1, 5 * DAYS, 1 }
     };
 
     leaf = make_chain_cert(&below, now, key, 1);
@@ -2473,8 +2473,9 @@ typedef struct {
     int           n;                    /* with the leaf */
     model_cert_t  cert[MODEL_CERTS];
     int           on_path[MODEL_CERTS];
-    int           cycle;
+    int           cycle, broken;
     long          valid_end, any_end;   /* 0: no path that is valid, or none */
+    long          broken_valid_end, broken_any_end;
 } model_t;
 
 
@@ -2571,24 +2572,37 @@ model_make(model_t *m)
 }
 
 
-/* Who comes after `c` in a path when every signature is known: nobody below a
- * root that signed it, else those that signed it, else all of the name. */
 static int
-model_next(const model_t *m, int c, int *next)
+model_root(const model_cert_t *cert)
 {
-    int                  i, n = 0, signers = 0;
+    return cert->issuer == cert->subject && cert->signer == cert->key;
+}
+
+
+/* With every signature known, stop at a signing root, follow known signers,
+ * or retain the named issuers. Several refuted issuers or a refuted root
+ * make a link ambiguous. A refuted root's own expiry counts as a boundary. */
+static int
+model_next(const model_t *m, int c, int *next, int *broken)
+{
+    int                  i, n = 0, signers = 0, refuted_root = 0;
     const model_cert_t  *x, *cert = &m->cert[c];
+
+    *broken = 0;
+    if (model_root(cert)) {
+        return 0;
+    }
 
     for (i = 1; i < m->n; i++) {
         x = &m->cert[i];
         if (i == c || x->subject != cert->issuer) {
             continue;
         }
-        if (x->issuer == x->subject && x->signer == x->key) {
+        if (model_root(x)) {
             if (x->key == cert->signer) {
                 return 0;
             }
-            continue;
+            refuted_root = 1;
         }
         signers += (x->key == cert->signer);
         next[n++] = i;
@@ -2603,23 +2617,36 @@ model_next(const model_t *m, int c, int *next)
                 next[n++] = i;
             }
         }
+    } else {
+        *broken = n > 1 || refuted_root;
     }
 
     return n;
 }
 
 
-/* Try every path from `c` that does not meet a certificate twice. */
+/* Try every path with resolved links from `c` that meets each certificate
+ * at most once. */
 static void
 model_paths(model_t *m, int c, long end, int valid)
 {
-    int                  i, n, next[MODEL_CERTS];
+    int                  i, n, broken, next[MODEL_CERTS];
     const model_cert_t  *cert = &m->cert[c];
 
     end = cert->end < end ? cert->end : end;
     valid = valid && cert->start < 0 && cert->end > 0;
 
-    n = model_next(m, c, next);
+    n = model_next(m, c, next, &broken);
+    if (broken) {
+        m->broken = 1;
+        if (m->broken_any_end == 0 || end > m->broken_any_end) {
+            m->broken_any_end = end;
+        }
+        if (valid && end > m->broken_valid_end) {
+            m->broken_valid_end = end;
+        }
+        return;
+    }
     if (n == 0) {
         if (m->any_end == 0 || end > m->any_end) {
             m->any_end = end;
@@ -2642,14 +2669,16 @@ model_paths(model_t *m, int c, long end, int valid)
 }
 
 
-/* The earliest end that can be reached from the leaf: over model_next(), or
- * with `named` over the names alone. */
+/* Intersect the dates reachable from the leaf. The names alone give a lower
+ * bound on expiry. A check limit can leave a root's link untested, in which
+ * case the root's dates need not enter the intersection. */
 static long
-model_reach(const model_t *m, int named)
+model_reach(const model_t *m, int named, int omit_roots, long *start)
 {
-    int   i, c, n, again, next[MODEL_CERTS], seen[MODEL_CERTS] = { 1 };
+    int   i, c, n, again, broken, next[MODEL_CERTS], seen[MODEL_CERTS] = { 1 };
     long  end = m->cert[0].end;
 
+    *start = m->cert[0].start;
     do {
         again = 0;
         for (c = 0; c < m->n; c++) {
@@ -2658,7 +2687,7 @@ model_reach(const model_t *m, int named)
             }
             n = 0;
             if (!named) {
-                n = model_next(m, c, next);
+                n = model_next(m, c, next, &broken);
             } else {
                 for (i = 1; i < m->n; i++) {
                     if (m->cert[i].subject == m->cert[c].issuer) {
@@ -2667,11 +2696,15 @@ model_reach(const model_t *m, int named)
                 }
             }
             for (i = 0; i < n; i++) {
-                if (!seen[next[i]]) {
-                    seen[next[i]] = again = 1;
-                    end = m->cert[next[i]].end < end ? m->cert[next[i]].end
-                                                     : end;
+                if (seen[next[i]]
+                    || (omit_roots && model_root(&m->cert[next[i]])))
+                {
+                    continue;
                 }
+                seen[next[i]] = again = 1;
+                end = m->cert[next[i]].end < end ? m->cert[next[i]].end : end;
+                *start = m->cert[next[i]].start > *start
+                         ? m->cert[next[i]].start : *start;
             }
         }
     } while (again);
@@ -2701,8 +2734,9 @@ static void
 check_random_chains(time_t now)
 {
     int              i, j, wrong = 0, late = 0, early = 0, start_wrong = 0;
-    int              circles = 0, cut = 0, bounded = 0;
+    int              circles = 0, cut = 0, bounded = 0, broken_competes;
     long             end, exact, reach, named, start, full, full_start;
+    long             omit_end, omit_start, last_end, first_start;
     X509            *leaf;
     model_t          m;
     EVP_PKEY        *keys[MODEL_KEYS];
@@ -2728,16 +2762,23 @@ check_random_chains(time_t now)
 
         model_paths(&m, 0, m.cert[0].end, 1);
         exact = (m.valid_end != 0 ? m.valid_end : m.any_end) * DAYS;
-        reach = model_reach(&m, 0) * DAYS;
-        named = model_reach(&m, 1) * DAYS;
+        reach = model_reach(&m, 0, 0, &start) * DAYS;
+        named = model_reach(&m, 1, 0, &start) * DAYS;
+        omit_end = model_reach(&m, 0, 1, &omit_start) * DAYS;
 
-        /* A walk past a circle is exact, and one that met it takes the first
-         * end. */
+        /* A broken prefix can only lose validity or expiry as it continues. */
+        broken_competes = m.broken && (m.any_end == 0
+            || (m.valid_end != 0 && m.broken_valid_end >= m.valid_end)
+            || (m.valid_end == 0 && (m.broken_valid_end != 0
+                                    || m.broken_any_end >= m.any_end)));
+
+        /* A resolved walk is exact. A walk through a circle or a broken link
+         * takes the first reachable end. */
         full = walk_end(leaf, chain, 1024, now, &full_start, &rc);
         all = test_verify_calls;
         if (rc != NGX_OK
             || !((m.any_end != 0 && full == exact)
-                 || (m.cycle && full == reach)))
+                 || ((m.cycle || broken_competes) && full == reach)))
         {
             if (wrong++ == 0) {
                 model_show(&m, "not exact", 1024, full,
@@ -2746,19 +2787,27 @@ check_random_chains(time_t now)
         }
         circles += m.cycle;
 
+        last_end = full;
+        first_start = full_start;
+        if (m.broken && full == reach) {
+            last_end = omit_end > full ? omit_end : full;
+            first_start = omit_start * DAYS < full_start ? omit_start * DAYS
+                                                         : full_start;
+        }
+
         for (limit = 0; limit < all; limit += 1 + all / 12) {
             end = walk_end(leaf, chain, limit, now, &start, &rc);
             cut++;
             bounded += (end < full);
-            if ((rc != NGX_OK || end > full || end > m.cert[0].end * DAYS)
+            if ((rc != NGX_OK || end > last_end || end > m.cert[0].end * DAYS)
                 && late++ == 0)
             {
-                model_show(&m, "too late", limit, end, full);
+                model_show(&m, "too late", limit, end, last_end);
             }
             if (end < named && early++ == 0) {
                 model_show(&m, "too early", limit, end, named);
             }
-            start_wrong += (start < full_start);
+            start_wrong += (start < first_start);
         }
 
         sk_X509_pop_free(chain, X509_free);
@@ -2987,7 +3036,18 @@ test_cert_chain_end(void)
             { "I", "S", -99 * DAYS, 30 * DAYS } }, 30 * DAYS },
         { "two issuers of other keys, none signed",
           { { "*I", "R", -99 * DAYS, 20 * DAYS },
-            { "*I", "R", -99 * DAYS, 60 * DAYS } }, 60 * DAYS },
+            { "*I", "R", -99 * DAYS, 60 * DAYS } }, 20 * DAYS },
+        { "two refuted issuers with the earlier one last",
+          { { "*I", "R", -99 * DAYS, 60 * DAYS },
+            { "*I", "R", -99 * DAYS, 20 * DAYS } }, 20 * DAYS },
+        { "the leaf ends before both refuted issuers",
+          { { "*I", "R", -99 * DAYS, 90 * DAYS },
+            { "*I", "R", -99 * DAYS, 100 * DAYS } }, 80 * DAYS },
+        { "the only issuer is a root that did not sign",
+          { { "I", NULL, -99 * DAYS, 5 * DAYS } }, 5 * DAYS },
+        { "a refuted root is ignored when the intermediate signed",
+          { { "I", NULL, -99 * DAYS, 5 * DAYS },
+            { "I", "R", -99 * DAYS, 20 * DAYS } }, 20 * DAYS },
         { "lone issuer of another key is taken on its name",
           { { "*I", "R", -99 * DAYS, 20 * DAYS } }, 20 * DAYS }
     };

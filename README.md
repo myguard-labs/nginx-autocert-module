@@ -359,6 +359,10 @@ rejected. Point it at the CA's issuing certificate or its root. An intermediate
 is accepted as the terminating anchor. The check is off unless you set it. It
 runs before a new certificate can replace the live one.
 
+Without this anchor, a confirmed broken issuer link in the CA's chain logs a
+warning but does not make the certificate inadmissible. Renewal remains bounded
+by the leaf and relevant issuers.
+
 Both are tied to a CA: a server that overrides the CA does not inherit them. A
 relative path is resolved against the directory of `nginx.conf`.
 
@@ -483,8 +487,9 @@ mistake.
 
 The window counts back from the first `notAfter` on the stored chain: that of
 the certificate itself, or of an intermediate that ends before it. A self-signed
-root in the file does not count, and neither does a certificate outside the
-chain.
+root normally does not count. If a supplied root did not sign the preceding
+certificate and no signer is known, its expiry can still bound the broken path.
+Certificates outside the chain do not count.
 
 A CA can keep sending an intermediate that ends early, and then every new
 certificate would be due at once. To stay within the limits of the CA, the chain

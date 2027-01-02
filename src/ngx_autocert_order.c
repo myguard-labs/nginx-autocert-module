@@ -37,6 +37,7 @@
 #include <unistd.h>
 #endif
 
+#include <openssl/asn1.h>
 #include <openssl/bio.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
@@ -4598,13 +4599,18 @@ ngx_autocert_order_mtc_ca_check(ngx_log_t *log, ngx_str_t *path,
 }
 
 
-/* Read the certificates after the leaf up to a clean end of the data, into
- * `untrusted` when it is not NULL. */
+/* Read to a clean end of the data. Keep the chain for an anchor check, or
+ * check the supplied links in PEM order for a warning. A missing root is
+ * normal and a signature the TLS library cannot check is inconclusive. */
 static ngx_int_t
-ngx_autocert_order_read_chain(ngx_autocert_order_t *order, BIO *bio,
-    STACK_OF(X509) *untrusted)
+ngx_autocert_order_read_chain(ngx_autocert_order_t *order, BIO *bio, X509 *leaf,
+    STACK_OF(X509) *untrusted, ngx_uint_t *broken)
 {
-    X509  *x;
+    int            cmp, rc;
+    ngx_err_t      read_errno;
+    unsigned long  err;
+    EVP_PKEY      *key;
+    X509          *x, *prev = leaf;
 
     while ((x = PEM_read_bio_X509(bio, NULL,
                                   ngx_http_autocert_no_passphrase_cb, NULL))
@@ -4617,20 +4623,50 @@ ngx_autocert_order_read_chain(ngx_autocert_order_t *order, BIO *bio,
             }
             continue;       /* owned by the stack now */
         }
-        X509_free(x);
-    }
-    {
-        unsigned long err = ERR_peek_last_error();
 
-        if (ERR_GET_LIB(err) != ERR_LIB_PEM
-            || ERR_GET_REASON(err) != PEM_R_NO_START_LINE)
-        {
-            ngx_log_error(NGX_LOG_ERR, order->log, 0,
-                          "autocert: downloaded chain has a malformed "
-                          "certificate");
+        if (!*broken) {
+            cmp = X509_NAME_cmp(X509_get_issuer_name(prev),
+                                X509_get_subject_name(x));
+            *broken = cmp != 0 && cmp != -2;
+            if (cmp == 0) {
+                ERR_clear_error();
+                errno = 0;
+                key = X509_get0_pubkey(x);
+                rc = (key != NULL) ? X509_verify(prev, key) : -1;
+                read_errno = errno == ENOMEM ? errno : 0;
+
+                /* Read the specific mismatch before the resource check
+                 * drains the verification error queue. */
+                err = (rc < 0 && key != NULL) ? ERR_peek_last_error() : 0;
+                *broken = rc <= 0
+                          && !ngx_http_autocert_openssl_error_transient(
+                                 read_errno)
+                          && (rc == 0
+                              || (ERR_GET_LIB(err) == ERR_LIB_ASN1
+                                  && ERR_GET_REASON(err)
+                                     == ASN1_R_WRONG_PUBLIC_KEY_TYPE));
+            }
             ERR_clear_error();
-            return NGX_ERROR;
+            errno = 0;
         }
+
+        if (prev != leaf) {
+            X509_free(prev);
+        }
+        prev = x;
+    }
+    err = ERR_peek_last_error();
+    if (prev != leaf) {
+        X509_free(prev);
+    }
+
+    if (ERR_GET_LIB(err) != ERR_LIB_PEM
+        || ERR_GET_REASON(err) != PEM_R_NO_START_LINE)
+    {
+        ngx_log_error(NGX_LOG_ERR, order->log, 0,
+                      "autocert: downloaded chain has a malformed certificate");
+        ERR_clear_error();
+        return NGX_ERROR;
     }
     ERR_clear_error();
 
@@ -4970,7 +5006,7 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
     X509             *leaf;
     STACK_OF(X509)   *untrusted;
     ngx_int_t         rc = NGX_ERROR;
-    ngx_uint_t        mtc, mtc_verify;
+    ngx_uint_t        mtc, mtc_verify, broken = 0;
 
     leaf = NULL;
     untrusted = NULL;
@@ -5004,7 +5040,8 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
         }
     }
 
-    if (ngx_autocert_order_read_chain(order, bio, untrusted) != NGX_OK
+    if (ngx_autocert_order_read_chain(order, bio, leaf, untrusted, &broken)
+        != NGX_OK
         || (order->pqc
             && ngx_autocert_order_chain_text(order, chain) != NGX_OK)
         || ngx_autocert_order_mtc_allowed(order, leaf, &mtc, &mtc_verify)
@@ -5035,9 +5072,9 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
 
     /*
      * Defence in depth against a buggy or compromised CA: verify the chain to
-     * a configured trust anchor. Opt-in — with no anchor configured the check
-     * is skipped, because there is no safe default here. The transport anchor
-     * (autocert_ca_trusted_certificate) is deliberately NOT reused: it attests
+     * a configured trust anchor. With no issuance anchor, a broken link only
+     * warrants a warning. The transport anchor
+     * (autocert_ca_trusted_certificate) attests
      * the CA's TLS endpoint, and a CA may legitimately serve its API under one
      * root while signing end-entity certificates under another (Pebble does
      * exactly this), so anchoring issuance on it breaks real deployments.
@@ -5048,6 +5085,13 @@ ngx_autocert_order_validate_cert(ngx_autocert_order_t *order, ngx_str_t *chain,
            != NGX_OK)
     {
         goto done;
+    }
+
+    if (broken && !mtc) {
+        ngx_log_error(NGX_LOG_WARN, order->log, 0,
+                      "autocert: downloaded chain for \"%V\" has a broken "
+                      "issuer link; accepting it without an issuance anchor",
+                      &order->domain);
     }
 
     if (validation != NULL) {

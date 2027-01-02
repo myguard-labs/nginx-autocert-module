@@ -38,6 +38,7 @@
 
 static int  failures;
 static char last_log[512];
+static ngx_uint_t last_log_level;
 
 #define CHECK(cond, msg)                                                      \
     do {                                                                      \
@@ -49,14 +50,14 @@ static char last_log[512];
         }                                                                     \
     } while (0)
 
-/* Keep the format of the last rejection so each case can name its reason. */
+/* Keep the last diagnostic's format and level for assertions. */
 void
 ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     const char *fmt, ...)
 {
-    (void) level;
     (void) log;
     (void) err;
+    last_log_level = level;
     snprintf(last_log, sizeof(last_log), "%s", fmt);
 }
 
@@ -527,8 +528,9 @@ static void
 check_anchor(EVP_PKEY *key, ngx_str_t *key_pem)
 {
     ngx_autocert_pqc_validation_t  v;
-    EVP_PKEY                      *ca_key;
-    X509                          *root, *other, *inter, *leaf;
+    EVP_PKEY                      *ca_key, *rsa;
+    X509                          *root, *other, *inter, *wrong_issuer, *leaf;
+    X509                          *rsa_issuer;
     BIO                           *bio;
     BUF_MEM                       *mem;
     ngx_str_t                      chain;
@@ -539,15 +541,20 @@ check_anchor(EVP_PKEY *key, ngx_str_t *key_pem)
     int                            good_created = 0, bad_created = 0;
 
     ca_key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    rsa = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t) 2048);
     bio = BIO_new(BIO_s_mem());
     root = make_cert(ca_key, "root", NULL, NULL, NULL, -600, 86400);
     other = make_cert(ca_key, "other root", NULL, NULL, NULL, -600, 86400);
     /* The intermediate starts last and ends first. */
     inter = make_cert(ca_key, "intermediate", NULL, root, ca_key, -30, 3600);
+    wrong_issuer = make_cert(key, "intermediate", NULL, root, ca_key, -30,
+                             3600);
+    rsa_issuer = make_cert(rsa, "intermediate", NULL, root, ca_key, -30, 3600);
     leaf = make_cert(key, "leaf", "host.example.com", inter, ca_key, -60,
                      7200);
     if (ca_key == NULL || bio == NULL || root == NULL || other == NULL
-        || inter == NULL || leaf == NULL
+        || inter == NULL || wrong_issuer == NULL || rsa_issuer == NULL
+        || leaf == NULL
         || !PEM_write_bio_X509(bio, leaf) || !PEM_write_bio_X509(bio, inter)
         || !write_anchor(good, root, &good_created)
         || !write_anchor(bad, other, &bad_created))
@@ -591,8 +598,64 @@ check_anchor(EVP_PKEY *key, ngx_str_t *key_pem)
           "the leaf keeps its own expiry");
 
     CHECK(run_order(key_pem, NULL, &chain, &v) == NGX_OK
-          && v.recordable && !v.x509_verified,
-          "without an anchor no path is recorded");
+          && v.recordable && !v.x509_verified && last_log[0] == '\0',
+          "without an anchor a valid partial chain needs no warning");
+
+    if (BIO_reset(bio) != 1 || !PEM_write_bio_X509(bio, leaf)
+        || !PEM_write_bio_X509(bio, wrong_issuer)
+        || !PEM_write_bio_X509(bio, root))
+    {
+        CHECK(0, "broken issuer link setup");
+        goto done;
+    }
+    BIO_get_mem_ptr(bio, &mem);
+    chain.data = (u_char *) mem->data;
+    chain.len = mem->length;
+
+    CHECK(run_order(key_pem, NULL, &chain, &v) == NGX_OK
+          && v.recordable && !v.x509_verified
+          && v.chain.data == chain.data && v.chain.len == chain.len
+          && last_log_level == NGX_LOG_WARN
+          && strstr(last_log, "has a broken issuer link") != NULL,
+          "without an anchor a broken issuer link is accepted with a warning");
+    CHECK(run_order(key_pem, good, &chain, NULL) == NGX_ABORT
+          && strstr(last_log, "does not verify against") != NULL,
+          "an explicit anchor still refuses a broken issuer link");
+
+    if (BIO_reset(bio) != 1 || !PEM_write_bio_X509(bio, leaf)
+        || !PEM_write_bio_X509(bio, rsa_issuer))
+    {
+        CHECK(0, "incompatible issuer key setup");
+        goto done;
+    }
+    BIO_get_mem_ptr(bio, &mem);
+    chain.data = (u_char *) mem->data;
+    chain.len = mem->length;
+    rc = run_order(key_pem, NULL, &chain, &v);
+    CHECK(rc == NGX_OK && v.recordable && !v.x509_verified
+          && v.chain.data == chain.data && v.chain.len == chain.len,
+          "without an anchor an incompatible issuer key is admissible");
+    CHECK(last_log_level == NGX_LOG_WARN
+          && strstr(last_log, "has a broken issuer link") != NULL,
+          "without an anchor an incompatible issuer key warns");
+
+    /* A digest OID in SubjectPublicKeyInfo makes the issuer key undecodable. */
+    if (!X509_PUBKEY_set0_param(X509_get_X509_PUBKEY(rsa_issuer),
+                                OBJ_nid2obj(NID_sha256), V_ASN1_UNDEF, NULL,
+                                NULL, 0)
+        || !X509_sign(rsa_issuer, ca_key, EVP_sha256())
+        || BIO_reset(bio) != 1 || !PEM_write_bio_X509(bio, leaf)
+        || !PEM_write_bio_X509(bio, rsa_issuer))
+    {
+        CHECK(0, "undecodable issuer key setup");
+        goto done;
+    }
+    BIO_get_mem_ptr(bio, &mem);
+    chain.data = (u_char *) mem->data;
+    chain.len = mem->length;
+    CHECK(run_order(key_pem, NULL, &chain, &v) == NGX_OK
+          && v.recordable && !v.x509_verified && last_log[0] == '\0',
+          "without an anchor an undecodable issuer key is inconclusive");
 
 done:
     if (good_created) {
@@ -603,9 +666,12 @@ done:
     }
     BIO_free(bio);
     X509_free(leaf);
+    X509_free(rsa_issuer);
+    X509_free(wrong_issuer);
     X509_free(inter);
     X509_free(other);
     X509_free(root);
+    EVP_PKEY_free(rsa);
     EVP_PKEY_free(ca_key);
 }
 
@@ -788,6 +854,7 @@ check_imports(void)
     char       ec_pem[4096], rsa_pem[4096];
     char       good[8192], other_key[8192], other_name[8192], expired[8192];
     char       early[8192], rsa_leaf[8192], broken[8192], under[8192];
+    char       wrong_signature[8192];
     char       anchor[] = "/tmp/autocert-anchor-XXXXXX";
     char       wrong[] = "/tmp/autocert-anchor-XXXXXX";
     char       path[sizeof(store_dir) + 16];
@@ -833,7 +900,9 @@ check_imports(void)
                       "-----BEGIN CERTIFICATE-----\nAAAA\n"
                       "-----END CERTIFICATE-----\n", broken, sizeof(broken))
         || !pem_chain(ec, HOST, root, ca_key, -60, 3600, "", under,
-                      sizeof(under)))
+                      sizeof(under))
+        || !pem_chain(ec, HOST, root, other_ec, -60, 3600, "",
+                      wrong_signature, sizeof(wrong_signature)))
     {
         CHECK(0, "import setup");
         goto done;
@@ -847,6 +916,8 @@ check_imports(void)
                  "a chain under the issuance anchor stored");
     check_import(EC_SLOT, 0, ec_pem, under, wrong, NGX_OK, NGX_DECLINED,
                  "a chain under another root refused");
+    check_import(EC_SLOT, 0, ec_pem, wrong_signature, NULL, NGX_OK, NGX_OK,
+                 "a chain with a refuted issuer is still stored without a pin");
     check_import(EC_SLOT, 0, ec_pem, other_key, NULL, NGX_OK, NGX_DECLINED,
                  "a leaf of another key refused");
     check_import(EC_SLOT, 0, ec_pem, other_name, NULL, NGX_OK, NGX_DECLINED,

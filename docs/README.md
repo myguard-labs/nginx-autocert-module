@@ -73,7 +73,7 @@ The parts, each in its own file:
 | File | Subject |
 |---|---|
 | [runtime.md](runtime.md) | Processes, scheduling, locks, shared memory, the store, serving, metrics, the API for other modules |
-| [issuance.md](issuance.md) | Challenges, DNS hooks, retries, renewal information, account keys, post-quantum certificates, OCSP and revocation |
+| [issuance.md](issuance.md) | Challenges, DNS hooks, retries, renewal information, account keys, post-quantum certificates, OCSP and revocation, [certificate-chain validation](issuance.md#downloaded-certificate-chains) |
 | [security.md](security.md) | Trust boundaries, and what is not protected |
 | [platforms.md](platforms.md) | Operating systems, nginx and Angie, compilers, TLS libraries |
 | [ci.md](ci.md) | Workflow checks, merge gates and [required PQC fixture coverage](ci.md#pqcyml) |
