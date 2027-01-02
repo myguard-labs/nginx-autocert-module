@@ -27,8 +27,13 @@ body=$(slice_function "$SRC" "$((line - 1))" "$FN") || {
 	echo "x could not extract ${FN}() from $SRC" >&2
 	exit 1
 }
-# Its helpers, in source order.
+# Its helpers, in source order, with the shared signature check.
 helpers=
+crypto="$DIR/../../../src/ngx_http_autocert_crypto.c"
+for name in ngx_http_autocert_openssl_error_transient ngx_http_autocert_cert_signed_by; do
+	start=$(slice_find_start "$crypto" "$name")
+	helpers+=$(slice_function "$crypto" "$start" "$name")$'\n\n'
+done
 for fn in read_chain chain_text mtc_allowed check_leaf record_path verify_anchor; do
 	name="ngx_autocert_order_$fn"
 	start=$(slice_find_start "$SRC" "$name")
@@ -42,7 +47,6 @@ struct=$(sed -n '/^struct ngx_autocert_pqc_validation_s {/,/^};/p' "$SRC")
 }
 # The import, its copy helper, the real wipe and the key family test.
 import=
-crypto="$DIR/../../../src/ngx_http_autocert_crypto.c"
 start=$(slice_find_start "$crypto" ngx_http_autocert_cleanse)
 import+=$(slice_function "$crypto" "$start" ngx_http_autocert_cleanse)$'\n\n'
 import+=$(grep '^#define ngx_autocert_keytype_is_rsa(kt)' "$SRC")$'\n\n'

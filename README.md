@@ -359,6 +359,10 @@ rejected. Point it at the CA's issuing certificate or its root. An intermediate
 is accepted as the terminating anchor. The check is off unless you set it. It
 runs before a new certificate can replace the live one.
 
+Without this anchor, a confirmed broken issuer link in the CA's chain logs a
+warning but does not make the certificate inadmissible. Renewal remains bounded
+by the leaf and relevant issuers.
+
 Both are tied to a CA: a server that overrides the CA does not inherit them. A
 relative path is resolved against the directory of `nginx.conf`.
 

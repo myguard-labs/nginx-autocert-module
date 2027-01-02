@@ -1,5 +1,11 @@
 Changes unreleased
 
+    *) Bugfix: when a CA sent a confirmed broken issuer link and no
+       autocert_ca_issuance_certificate anchor was configured, the certificate
+       remained admissible but the module did not warn. It now warns and keeps
+       the certificate admissible. Renewal is bounded by the leaf and relevant
+       issuers, so a broken link cannot extend the usable period.
+
     *) Change: on managed HTTPS servers, "autocert_pqc auto" prefers hybrid
        groups over nginx group directives where supported. Explicit "hybrid"
        still honors those directives.

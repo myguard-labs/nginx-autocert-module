@@ -1716,17 +1716,17 @@ ngx_http_autocert_cert_decoded(X509 *x)
  * it. If nobody is known to have signed the other one, the refuted ones stay
  * too: a broken link is followed by name.
  *
- * As long as completed checks decide between the issuers, or there is only one,
- * the walk follows the best path, see path_better. When it cannot tell, because
- * a limit is reached, a key cannot be used, or certificates name each other as
- * issuer, the dates are those of all certificates that could be in the path:
- * the earliest end, the latest start. A renewal may come too early then, but
- * never too late.
+ * The walk follows the best path when checks identify a signer or there is
+ * only one candidate and it has not been refuted. Otherwise (all checked
+ * signatures fail, a limit is reached, a key cannot be used, or the path
+ * loops), it uses the earliest end and latest start of the possible path
+ * certificates.
  *
  * A path ends below a self-signed root, which is the client's own copy. One is
  * a root when its own signature verifies: a rollover certificate, with the same
  * names but signed by the previous key, is an ordinary issuer. A root is never
- * in the path itself, and only a check shows that a path ends below it. */
+ * in a path it signed. If it did not sign and there is no known signer,
+ * its dates still bound the broken path. */
 
 
 /* What a signature check found. */
@@ -1836,30 +1836,17 @@ ngx_http_autocert_issued_by(const ngx_http_autocert_walk_t *w, int c, int i)
 }
 
 
-/* *by is what the key of `i` says about the signature of `c`. NGX_DECLINED when
- * no check is left. */
-static ngx_int_t
-ngx_http_autocert_signed_by(ngx_http_autocert_walk_t *w, int c, int i,
-    ngx_uint_t *by)
+ngx_int_t
+ngx_http_autocert_cert_signed_by(X509 *cert, X509 *issuer)
 {
     int        rc;
     EVP_PKEY  *key;
 
-    *by = NGX_AUTOCERT_SIGNED_UNKNOWN;
-
-    if (w->checks == 0) {
-        return NGX_DECLINED;
-    }
-    w->checks--;
-
     ERR_clear_error();
     errno = 0;
-    key = X509_get0_pubkey(sk_X509_value(w->chain, i));
-    rc = (key != NULL) ? X509_verify(ngx_http_autocert_walk_cert(w, c), key)
-                       : -1;
+    key = X509_get0_pubkey(issuer);
+    rc = (key != NULL) ? X509_verify(cert, key) : -1;
     if (rc == 1) {
-        *by = NGX_AUTOCERT_SIGNED_PROVEN;
-        w->path[c].has_signer = 1;
         return NGX_OK;
     }
 
@@ -1869,7 +1856,35 @@ ngx_http_autocert_signed_by(ngx_http_autocert_walk_t *w, int c, int i,
         return NGX_ERROR;
     }
 
-    if (rc == 0) {
+    return rc == 0 ? NGX_ABORT : NGX_DECLINED;
+}
+
+
+/* *by is what the key of `i` says about the signature of `c`. NGX_DECLINED when
+ * no check is left. */
+static ngx_int_t
+ngx_http_autocert_signed_by(ngx_http_autocert_walk_t *w, int c, int i,
+    ngx_uint_t *by)
+{
+    ngx_int_t  rc;
+
+    *by = NGX_AUTOCERT_SIGNED_UNKNOWN;
+
+    if (w->checks == 0) {
+        return NGX_DECLINED;
+    }
+    w->checks--;
+
+    rc = ngx_http_autocert_cert_signed_by(ngx_http_autocert_walk_cert(w, c),
+                                         sk_X509_value(w->chain, i));
+    if (rc == NGX_ERROR) {
+        return rc;
+    }
+
+    if (rc == NGX_OK) {
+        *by = NGX_AUTOCERT_SIGNED_PROVEN;
+        w->path[c].has_signer = 1;
+    } else if (rc == NGX_ABORT) {
         *by = NGX_AUTOCERT_SIGNED_REFUTED;
         w->refuted[w->nrefuted].cert = c;
         w->refuted[w->nrefuted++].issuer = i;
@@ -1881,6 +1896,8 @@ ngx_http_autocert_signed_by(ngx_http_autocert_walk_t *w, int c, int i,
 
 /* The issuer of `c` in the chain: of several, one that signed it before one
  * that did not, then the one with the best path, see path_better for `valid`.
+ * If none is proven and any check was inconclusive or refuted an issuer,
+ * mark this choice as uncertain so the walk considers all possible dates.
  * A lone issuer is taken on its name, so a key type that cannot be verified
  * does not end the path there.
  * -1 in *out when the path ends here. NGX_DECLINED: no check is left to
@@ -1892,7 +1909,7 @@ ngx_http_autocert_path_issuer(ngx_http_autocert_walk_t *w, int c,
     int                        i, cmp, best = -1;
     ngx_int_t                  rc;
     ngx_uint_t                 by, best_by = NGX_AUTOCERT_SIGNED_UNKNOWN;
-    ngx_uint_t                 best_checked = 0, unknown = 0;
+    ngx_uint_t                 best_checked = 0, unproven = 0;
     ngx_http_autocert_path_t  *path = w->path;
 
     *out = -1;
@@ -1926,6 +1943,7 @@ ngx_http_autocert_path_issuer(ngx_http_autocert_walk_t *w, int c,
                     path[c].top = 1;
                     return NGX_OK;
                 }
+                unproven |= (by == NGX_AUTOCERT_SIGNED_REFUTED);
                 continue;
             }
         }
@@ -1942,13 +1960,13 @@ ngx_http_autocert_path_issuer(ngx_http_autocert_walk_t *w, int c,
                 return rc;
             }
             best_checked = 1;
-            unknown = (best_by == NGX_AUTOCERT_SIGNED_UNKNOWN);
+            unproven |= (best_by != NGX_AUTOCERT_SIGNED_PROVEN);
         }
         rc = ngx_http_autocert_signed_by(w, c, i, &by);
         if (rc != NGX_OK) {
             return rc;
         }
-        unknown |= (by == NGX_AUTOCERT_SIGNED_UNKNOWN);
+        unproven |= (by != NGX_AUTOCERT_SIGNED_PROVEN);
 
         if ((by == NGX_AUTOCERT_SIGNED_PROVEN)
             == (best_by == NGX_AUTOCERT_SIGNED_PROVEN))
@@ -1968,7 +1986,15 @@ ngx_http_autocert_path_issuer(ngx_http_autocert_walk_t *w, int c,
         best_by = by;
     }
 
-    w->unsure = unknown && best_by != NGX_AUTOCERT_SIGNED_PROVEN;
+    /* A refuted root and an ordinary issuer are two candidates too. */
+    if (unproven && best != -1 && !best_checked) {
+        rc = ngx_http_autocert_signed_by(w, c, best, &best_by);
+        if (rc != NGX_OK) {
+            return rc;
+        }
+    }
+
+    w->unsure = unproven && best_by != NGX_AUTOCERT_SIGNED_PROVEN;
     *out = best;
     return NGX_OK;
 }
@@ -2088,8 +2114,11 @@ ngx_http_autocert_path_walk(ngx_http_autocert_walk_t *w, time_t now,
     /* After n certificates none is left. */
     for (left = w->n; left > 0; left--) {
         rc = ngx_http_autocert_path_issuer(w, c, valid, &best);
-        if (rc != NGX_OK || best == -1) {
+        if (rc != NGX_OK) {
             return rc;
+        }
+        if (best == -1) {
+            return w->unsure ? NGX_DECLINED : NGX_OK;
         }
         if (w->unsure || w->path[best].seen) {
             return NGX_DECLINED;
@@ -2129,19 +2158,21 @@ ngx_http_autocert_path_reach(ngx_http_autocert_walk_t *w,
 
     for (k = 0; k < count; k++) {
         c = path[k].reached;
-        if (path[c].top) {
+        if (path[c].top || path[c].root == NGX_AUTOCERT_SIGNED_PROVEN) {
             continue;
         }
 
-        for (r = 0; path[c].has_signer && r < w->nrefuted; r++) {
+        for (r = 0; r < w->nrefuted; r++) {
             if (w->refuted[r].cert == c) {
                 path[w->refuted[r].issuer].refuted_for = c;
             }
         }
 
         for (i = 0; i < w->n; i++) {
-            if (path[i].seen || path[i].refuted_for == c
-                || path[i].root == NGX_AUTOCERT_SIGNED_PROVEN)
+            if (path[i].seen
+                || (path[i].refuted_for == c && path[c].has_signer)
+                || (path[i].root == NGX_AUTOCERT_SIGNED_PROVEN
+                    && path[i].refuted_for != c))
             {
                 continue;
             }

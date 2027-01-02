@@ -254,14 +254,15 @@ typedef struct {
  * The time in which every certificate on the path of the leaf is valid: the
  * leaf, its issuer in `chain` (nullable), the issuer of that one, and so on. Of
  * several paths, one that is valid now, and among those or with none the one
- * that lasts longest. A self-signed issuer is the client's own copy and does
- * not count, and neither does a certificate outside the path. Issuers are
- * matched as OpenSSL does when it builds a chain. The signature is checked for
+ * that lasts longest. A self-signed certificate that signed the preceding
+ * certificate ends the path below it. Issuers are matched as OpenSSL does
+ * when it builds a chain. The signature is checked for
  * a self-signed issuer, and to rank several issuers of one certificate: one
  * that signed it goes first. A lone issuer is taken without that check. When
  * the path cannot be told, because the walk reaches a limit or a circle or a
  * signature cannot be checked, it is the time in which every certificate that
- * could be in the path is valid. The times belong to the certificates.
+ * could be in the path is valid. If every checked issuer failed to sign, their
+ * dates still bound the broken path. The times belong to the certificates.
  * NGX_ABORT: a malformed time; NGX_ERROR: out of memory.
  */
 ngx_int_t ngx_http_autocert_path_validity(X509 *leaf, STACK_OF(X509) *chain,
@@ -349,6 +350,11 @@ ngx_int_t ngx_http_autocert_read_key_at(ngx_pool_t *pool, const char *path,
  * The caller owns the BIO and any certificates added to the stack. */
 ngx_int_t ngx_http_autocert_read_intermediates(BIO *bio,
     STACK_OF(X509) *chain);
+
+/* Verify a certificate signature with the supplied issuer's key.
+ * NGX_OK: verified; NGX_ABORT: refuted; NGX_DECLINED: cannot be checked;
+ * NGX_ERROR: transient SSL failure. */
+ngx_int_t ngx_http_autocert_cert_signed_by(X509 *cert, X509 *issuer);
 
 /* Consume the OpenSSL error queue: 1 when it (or a nonzero read_errno) shows
  * a system, BIO or allocation failure a retry may cure, 0 for format-only

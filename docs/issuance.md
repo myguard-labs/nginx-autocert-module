@@ -15,6 +15,7 @@ at the CA, and how post-quantum certificates are added. It is part of the
 - [Kept orders: a long wait at the CA](#kept-orders-a-long-wait-at-the-ca)
 - [Renewal information (ARI)](#renewal-information-ari)
 - [Certificates in the shared store](#certificates-in-the-shared-store)
+- [Downloaded certificate chains](#downloaded-certificate-chains)
 - [Certificate keys when a CA refuses one](#certificate-keys-when-a-ca-refuses-one)
 - [Account keys](#account-keys)
 - [Account key rollover to ML-DSA-65](#account-key-rollover-to-ml-dsa-65)
@@ -332,6 +333,13 @@ change `autocert_ca`, a host shares its still valid certificate of the old CA
 under the new one, and other hosts can take it from there. To prevent this, set
 `autocert_ca_issuance_certificate` to the anchor of the new CA. A certificate that
 does not verify against it is then neither shared nor taken.
+
+## Downloaded certificate chains
+
+Without a configured issuance anchor, the module logs a warning if it confirms
+a broken link between certificates in the downloaded chain. The certificate
+remains admissible. The renewal bound uses the leaf and relevant issuers, so a
+broken link cannot extend it.
 
 ## Certificate keys when a CA refuses one
 
